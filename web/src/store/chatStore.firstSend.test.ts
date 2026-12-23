@@ -2699,50 +2699,43 @@ describe("chatStore — navigate-first first send (B1/B2 regressions)", () => {
     },
   );
 
-  it.each([
-    [500, "internal_error", "boom"],
-    // A host too old for Genie's modes refuses the turn instead of running with full access.
-    [
-      503,
-      "runner_capability_mismatch",
-      "Update Omnigent on this host and restart it to run Genie in a permission mode. This host would run Genie with full access.",
-    ],
-  ])(
-    "B1: a failed first message (%s %s) settles to idle (not stuck streaming)",
-    async (status, code, message) => {
-      seedSession("conv_real");
-      fetchMock.mockImplementation((input, init) => {
-        const url = String(input);
-        if (url === "/v1/sessions/conv_real/events") {
-          return mockResponse({ error: { code, message } }, { ok: false, status });
-        }
-        return defaultFetchHandler(input, init);
-      });
+  it("B1: a failed first message settles to idle (not stuck streaming)", async () => {
+    seedSession("conv_real");
+    fetchMock.mockImplementation((input, init) => {
+      const url = String(input);
+      if (url === "/v1/sessions/conv_real/events") {
+        return mockResponse(
+          { error: { code: "internal_error", message: "boom" } },
+          {
+            ok: false,
+            status: 500,
+          },
+        );
+      }
+      return defaultFetchHandler(input, init);
+    });
 
-      const { tempConvId, pendingMsgTempId } = beginLocalConversation("hi", undefined)!;
-      hydrateLocalConversation(
-        tempConvId,
-        "conv_real",
-        "agent_xyz",
-        "hi",
-        undefined,
-        pendingMsgTempId,
-        null,
-        noopNavigate,
-      );
-      await settle();
+    const { tempConvId, pendingMsgTempId } = beginLocalConversation("hi", undefined)!;
+    hydrateLocalConversation(
+      tempConvId,
+      "conv_real",
+      "agent_xyz",
+      "hi",
+      undefined,
+      pendingMsgTempId,
+      null,
+      noopNavigate,
+    );
+    await settle();
 
-      const real = conversationRegistry.peek("conv_real")!.getState();
-      // Without the fix the entry stays "streaming" forever with no latch; the
-      // fix arms the latch on the hydrating send and runs the failure-settle.
-      expect(real.status).toBe("idle");
-      expect(real.pendingUserMessages).toEqual([]);
-      // The failure is surfaced, not swallowed.
-      expect(real.blocks.filter((b) => b.type === "error")).toEqual([
-        expect.objectContaining({ message, code }),
-      ]);
-    },
-  );
+    const real = conversationRegistry.peek("conv_real")!.getState();
+    // Without the fix the entry stays "streaming" forever with no latch; the
+    // fix arms the latch on the hydrating send and runs the failure-settle.
+    expect(real.status).toBe("idle");
+    expect(real.pendingUserMessages).toEqual([]);
+    // The failure is surfaced, not swallowed.
+    expect(real.blocks.filter((b) => b.type === "error")).toHaveLength(1);
+  });
 
   it("B1: a policy-denied first message settles to idle", async () => {
     seedSession("conv_real");

@@ -7189,21 +7189,6 @@ describe("automation harness settings", () => {
     },
   );
 
-  it("sends the explicit Genie default even when harness settings are unavailable", async () => {
-    mockHarness("genie");
-    render(
-      <CapabilitiesProvider
-        info={{ ...REFUSES_APPROVAL_SKIPPING, scheduled_task_harness_settings: false }}
-      >
-        <CreateScheduledTaskDialog open onOpenChange={vi.fn()} initialName="R" initialPrompt="P" />
-      </CapabilitiesProvider>,
-    );
-    expect(screen.queryByTestId("task-permission-trigger")).toBeNull();
-    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
-    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
-    expect(mutateAsync.mock.calls[0][0].permissionMode).toBe("approve-for-me");
-  });
-
   // The session runs in its own mode, so a mode the edit added could refuse to continue it.
   it.each([null, "approve-for-me"])(
     "leaves a continued Genie session's mode alone when editing (%s)",

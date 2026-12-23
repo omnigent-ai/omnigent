@@ -90,9 +90,6 @@ CAP_PLUGINS = "plugins"
 CAP_SKILL_CONTENT = "skill_content"
 CAP_WORKFLOWS = "workflows"
 CAP_MCP_TOOLS = "mcp_tools"
-# A host (for its runners) or a runner applies a Genie session's permission mode
-# (``--genie-permission-mode``); an older one ignores it and runs Genie with full access:
-CAP_GENIE_PERMISSION_MODES = "genie_permission_modes"
 CAP_MCP_SERVER_ENABLED = "mcp_server_enabled"
 CAP_REFRESH_HARNESSES = "refresh_harnesses"
 CAP_HARNESS_ACCOUNTS = "harness_accounts"
@@ -154,7 +151,6 @@ HOST_CAPABILITIES: list[str] = [
     CAP_SKILL_CONTENT,
     CAP_WORKFLOWS,
     CAP_MCP_TOOLS,
-    CAP_GENIE_PERMISSION_MODES,
     CAP_MCP_SERVER_ENABLED,
     CAP_MCP_REGISTRY,
     CAP_TCP_EGRESS,

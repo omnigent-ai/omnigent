@@ -6812,21 +6812,6 @@ describe("NewChatLandingScreen", () => {
     expect(body.terminal_launch_args).toBeUndefined();
   });
 
-  it("blocks Genie asking modes on older servers rather than sending raw args", () => {
-    mockAgents([...DEFAULT_LANDING_AGENTS, testAgent("g1", "genie", { harness: "genie" })]);
-    localStorage.setItem(LAST_AGENT_KEY, "g1");
-    renderLanding();
-    pickPermissionOption("ask-for-approval");
-    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
-      target: { value: "ship it" },
-    });
-    expect(screen.getByTestId("new-chat-landing-submit")).toBeDisabled();
-    fireEvent.submit(screen.getByTestId("new-chat-landing-composer"));
-    expect(authenticatedFetchMock).not.toHaveBeenCalled();
-    pickPermissionOption("full-access");
-    expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled();
-  });
-
   it("orders native built-ins together in the agent picker", () => {
     mockAgents([
       testAgent("a_pi", "pi-native-ui", { display_name: "Pi", harness: "pi-native" }),

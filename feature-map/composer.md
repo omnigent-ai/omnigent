@@ -160,11 +160,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   remembered under `smart-routing`; servers without the choice show the locked
   Default row and receive no field.
   For Genie, New Chat offers Genie's own rows: Ask for approval, Approve for me,
-  and Full Access (the default, matching a session that names no mode). The
-  picker is offered across hosts and sandboxes where harness controls are available; asking
-  modes require `session_create_permission_modes` and a saved agent. Older hosts and runners
-  reject asking modes rather than silently starting with Full Access. A running Genie
-  session keeps its mode and shows no chip.
+  and Full Access (the default, matching a session that names no mode), on hosts
+  and sandboxes alike. An unsaved custom agent starts only in Full Access. A
+  running Genie session keeps its mode and shows no chip.
 - `permissions-command`: in Codex native sessions, `/permissions` opens the
   composer's approval-mode menu instead of Codex's own popup. Other sessions,
   including Claude Code (whose `/permissions` edits tool rules) and Devin, don't

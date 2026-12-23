@@ -6,7 +6,7 @@ from collections.abc import Collection
 from typing import TYPE_CHECKING
 
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
-from omnigent.host.frames import CAP_GENIE_PERMISSION_MODES, CAP_MCP_REGISTRY, CAP_TCP_EGRESS
+from omnigent.host.frames import CAP_MCP_REGISTRY, CAP_TCP_EGRESS
 from omnigent.inner.datamodel import OSEnvSpec
 
 if TYPE_CHECKING:
@@ -76,40 +76,6 @@ def require_registry_mcp_support(
         )
 
 
-def genie_mode_asks(conversation: Conversation) -> bool:
-    """Whether *conversation* names a Genie mode that asks, which an older build ignores.
-
-    A session with no mode, or in Full Access, runs as it asked on any build.
-    """
-    from omnigent.native.permission_modes import (
-        GENIE_UNFLAGGED_PERMISSION_MODE,
-        genie_permission_mode_from_launch_args,
-    )
-
-    mode = genie_permission_mode_from_launch_args(conversation.terminal_launch_args)
-    return mode not in (None, GENIE_UNFLAGGED_PERMISSION_MODE)
-
-
-def require_genie_permission_mode_support(
-    conversation: Conversation, capabilities: Collection[str]
-) -> None:
-    """Refuse a Genie mode that asks on a build that would run it with full access.
-
-    A host or runner older than Genie's modes ignores them, while the server's approval
-    checks trust the stored mode.
-
-    :param conversation: The session about to be launched, set up or sent a turn.
-    :param capabilities: What the host or runner advertised in its hello.
-    :raises OmnigentError: ``RUNNER_CAPABILITY_MISMATCH`` when the modes aren't advertised.
-    """
-    if genie_mode_asks(conversation) and CAP_GENIE_PERMISSION_MODES not in capabilities:
-        raise OmnigentError(
-            "Update Omnigent on this host and restart it to run Genie in a permission "
-            "mode. This host would run Genie with full access.",
-            code=ErrorCode.RUNNER_CAPABILITY_MISMATCH,
-        )
-
-
 def require_session_runtime_support(
     conversation: Conversation,
     capabilities: Collection[str],
@@ -118,8 +84,7 @@ def require_session_runtime_support(
     agent_store: AgentStore,
     agent_cache: AgentCache,
 ) -> None:
-    """Check a saved session before launching, initializing or dispatching to its runtime."""
-    require_genie_permission_mode_support(conversation, capabilities)
+    """Check a saved bundle before launching or initializing its runtime."""
     if {CAP_MCP_REGISTRY, CAP_TCP_EGRESS}.issubset(capabilities) or conversation.agent_id is None:
         return
     agent = agent_store.get(conversation.agent_id)

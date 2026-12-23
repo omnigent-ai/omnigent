@@ -6499,9 +6499,6 @@ function NewChatLandingContent({
       if (effectiveAgentId === PENDING_AGENT_ID) {
         return { field: "other", message: "Save this agent or choose Full Access to start." };
       }
-      if (info === "loading" || info.session_create_permission_modes !== true) {
-        return { field: "other", message: "Update the server to use this Genie permission mode." };
-      }
     }
     if (
       effectiveAgentId === PENDING_AGENT_ID &&

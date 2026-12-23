@@ -1,4 +1,4 @@
-"""Reject session requirements an older host or runner would ignore."""
+"""Reject named TCP policies before an older runtime can ignore them."""
 
 import asyncio
 import dataclasses
@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.host.frames import CAP_GENIE_PERMISSION_MODES, CAP_MCP_REGISTRY, CAP_TCP_EGRESS
+from omnigent.host.frames import CAP_MCP_REGISTRY, CAP_TCP_EGRESS
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, TcpEgressRoute, TerminalEnvSpec
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runtime import get_agent_store, get_conversation_store
@@ -435,129 +435,3 @@ async def test_plain_agent_requirement_reads_in_resource_helpers_run_off_loop(
         assert await _get_runner_client_impl(sid, router, for_control=True) is not None
     finally:
         app.state.tunnel_registry.deregister("pre-tcp", session=connection)
-
-
-_GENIE_ASKS = ["--genie-permission-mode", "ask-for-approval"]
-
-
-def _genie_bundle() -> bytes:
-    return build_agent_bundle("genie-run", executor={"config": {"harness": "genie"}})
-
-
-def _register_old_runner(app, runner_id: str):
-    """A runner that advertises everything but Genie's modes, so it runs Genie with full access."""
-    return app.state.tunnel_registry.register(
-        runner_id,
-        Mock(),
-        HelloFrame(
-            runner_version="same-version",
-            frame_protocol_version=1,
-            capabilities=[CAP_MCP_REGISTRY, CAP_TCP_EGRESS],
-        ),
-        owner=RESERVED_USER_LOCAL,
-    )
-
-
-async def test_old_runner_cannot_bind_initialize_or_dispatch_a_genie_session_that_asks(
-    client, app
-):
-    from omnigent.server.routes._sessions.orchestration import (
-        _dispatch_session_event_to_runner_impl,
-    )
-    from omnigent.server.schemas import SessionEventInput
-
-    session = await create_test_session(client, bundle=_genie_bundle())
-    sid = session["id"]
-    store = get_conversation_store()
-    store.update_conversation(sid, terminal_launch_args=_GENIE_ASKS)
-    connection = _register_old_runner(app, "old-runner")
-    runner = AsyncMock()
-    runner.post.return_value = httpx.Response(
-        200, json={}, request=httpx.Request("POST", "http://runner/v1/sessions")
-    )
-    initializer = app.state.runner_session_initializer
-
-    async def dispatch(conv):
-        await _dispatch_session_event_to_runner_impl(
-            sid,
-            conv,
-            SessionEventInput(type="message", role="user", content="hello"),
-            store,
-            runner,
-            agent_name=None,
-            file_store=None,
-            artifact_store=None,
-            runner_router=app.state.runner_router,
-            factory=None,
-        )
-
-    try:
-        response = await client.patch(f"/v1/sessions/{sid}", json={"runner_id": "old-runner"})
-        assert response.status_code == 503, response.text
-        assert "run Genie in a permission mode" in response.text
-        assert store.get_conversation(sid).runner_id is None
-        conv = dataclasses.replace(store.get_conversation(sid), runner_id="old-runner")
-        with pytest.raises(OmnigentError, match="run Genie in a permission mode"):
-            await initializer.initialize(conv, runner, timeout=1)
-        with pytest.raises(OmnigentError, match="run Genie in a permission mode"):
-            await dispatch(conv)
-        runner.post.assert_not_awaited()
-
-        # Set up unflagged, which that runner runs as asked, then edited to ask: the
-        # cached setup isn't reused, and no turn reaches the runner.
-        unflagged = dataclasses.replace(conv, terminal_launch_args=[])
-        assert (await initializer.initialize(unflagged, runner, timeout=1)).status_code == 200
-        runner.post.assert_awaited_once()
-        with pytest.raises(OmnigentError, match="run Genie in a permission mode"):
-            await initializer.initialize(conv, runner, timeout=1)
-        with pytest.raises(OmnigentError, match="run Genie in a permission mode"):
-            await dispatch(conv)
-        runner.post.assert_awaited_once()
-    finally:
-        app.state.tunnel_registry.deregister("old-runner", session=connection)
-
-
-async def test_an_agent_created_genie_child_is_not_set_up_on_its_parents_old_runner(
-    client, app, monkeypatch
-):
-    """A child inherits its parent's runner and asks, so the create fails before setup."""
-    source = await create_test_session(client, bundle=_genie_bundle())
-    store = get_conversation_store()
-    store.replace_runner_id(source["id"], "parent-runner")
-    connection = _register_old_runner(app, "parent-runner")
-    setups: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "POST" and request.url.path == "/v1/sessions":
-            setups.append(json.loads(request.content)["session_id"])
-        return httpx.Response(200, json={})
-
-    async def create_child() -> httpx.Response:
-        return await client.post(
-            "/v1/sessions",
-            json={"agent_id": source["agent_id"], "parent_session_id": source["id"]},
-        )
-
-    def children() -> list[str]:
-        listed = store.list_conversations(kind=None, parent_conversation_id=source["id"])
-        return [conv.id for conv in listed.data]
-
-    try:
-        async with httpx.AsyncClient(
-            base_url="http://runner.test", transport=httpx.MockTransport(handler)
-        ) as runner:
-            monkeypatch.setattr(app.state.runner_router, "_client_for_runner", lambda _: runner)
-            response = await create_child()
-            assert response.status_code == 503, response.text
-            assert response.json()["error"]["code"] == ErrorCode.RUNNER_CAPABILITY_MISMATCH
-            assert "run Genie in a permission mode" in response.text
-            assert not setups
-            assert not children(), "the refused create left its session behind"
-            connection.hello.capabilities.append(CAP_GENIE_PERMISSION_MODES)
-            response = await create_child()
-            assert response.status_code == 201, response.text
-            child_id = response.json()["id"]
-            assert store.get_conversation(child_id).terminal_launch_args == _GENIE_ASKS
-            assert setups == [child_id]
-    finally:
-        app.state.tunnel_registry.deregister("parent-runner", session=connection)

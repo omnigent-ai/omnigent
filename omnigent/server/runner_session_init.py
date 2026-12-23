@@ -284,19 +284,6 @@ class RunnerSessionInitializer:
         runner_id, agent_id = conversation.runner_id, conversation.agent_id
         if runner_id is None or agent_id is None:
             return await send
-        connection = self._registry.get(runner_id)
-        from omnigent.server.runtime_compatibility import (
-            genie_mode_asks,
-            require_genie_permission_mode_support,
-        )
-
-        if connection is not None and genie_mode_asks(conversation):
-            try:
-                # An agent-created session is set up here, not through initialize.
-                require_genie_permission_mode_support(conversation, connection.hello.capabilities)
-            except OmnigentError:
-                send.close()
-                raise
         key = (
             runner_id,
             self.generation_for(runner_id, runner_client),
@@ -371,14 +358,6 @@ class RunnerSessionInitializer:
             generation = self.generation_for(runner_id, runner_client)
         self.require_generation(runner_id, runner_client, generation)
         connection = self._registry.get(runner_id)
-        from omnigent.server.runtime_compatibility import (
-            genie_mode_asks,
-            require_genie_permission_mode_support,
-        )
-
-        if connection is not None and genie_mode_asks(conversation):
-            # Before any reuse: a session set up in one mode may have been edited to ask.
-            require_genie_permission_mode_support(conversation, connection.hello.capabilities)
         if (
             connection is not None
             and self._agent_store is not None
