@@ -319,6 +319,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_terminal_pending_cache,
     _session_turn_end_notifications,
     _unbound_managed_launch_tasks,
+    genie_permission_turn_fields,
     get_caps,
     get_server_runner_router,
     session_stream,
@@ -9785,6 +9786,7 @@ async def _forward_event_to_runner(
     user_authored: bool,
     factory: FactoryRuntime | None,
     factory_live: bool | None = None,
+    runs_genie: bool = False,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -10266,6 +10268,7 @@ async def _forward_event_to_runner(
     # raw dict (extra keys ignored) and the value never changes after create.
     if conv.reasoning_effort is not None:
         runner_body["reasoning"] = {"effort": conv.reasoning_effort}
+    runner_body.update(genie_permission_turn_fields(conv, runs_genie=runs_genie))
     # Per-session brain-harness override — create-time only, so no
     # per-event value exists; the persisted column is the source.
     # _routed_harness is non-None when the child routing path resolved one
@@ -10773,6 +10776,7 @@ async def _dispatch_session_event_to_runner_impl(
     user_authored: bool = False,
     factory_live: bool | None = None,
     factory_project: Project | None = None,
+    runs_genie: bool = False,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -11294,6 +11298,7 @@ async def _dispatch_session_event_to_runner_impl(
         startup_input_id=startup_input.input_id if startup_input is not None else None,
         waiting_inputs=startup_input.waiting_inputs if startup_input else (),
         sender_context=sender_context,
+        runs_genie=runs_genie,
         user_authored=user_authored and (startup_input is None or startup_input.user_authored),
         factory=factory,
         factory_live=factory_live,
@@ -15847,6 +15852,17 @@ async def _create_session_from_existing_agent(
             spec=own_spec,
         )
 
+    # An unflagged Genie session runs with full access, which only a person picks, so a
+    # Genie session another session or an automation starts asks unless it names a mode.
+    if selected_harness == "genie" and (
+        body.parent_session_id is not None
+        or created_by is not None
+        or created_by_scheduled_task_id is not None
+    ):
+        from omnigent.native.permission_modes import genie_agent_created_launch_args
+
+        validated_launch_args = genie_agent_created_launch_args(validated_launch_args)
+
     # No Factory role's session, the Lead's included, and no Factory child that inherits
     # its creator's mode runs in a mode that skips approval, even when the owner asks for
     # it in person. Auto is as hands-off as a role's session gets.
@@ -16737,6 +16753,11 @@ def _create_session_from_bundle(
             terminal_launch_args = _inherited_parent_permission_launch_args(
                 parent, _spec_harness(spec), spec
             )
+        if _spec_harness(spec) == "genie":
+            from omnigent.native.permission_modes import genie_agent_created_launch_args
+
+            # A child never runs Genie unflagged, which means full access.
+            terminal_launch_args = genie_agent_created_launch_args(terminal_launch_args)
         metadata = metadata.model_copy(update={"terminal_launch_args": terminal_launch_args})
     elif metadata.terminal_launch_args is None:
         # Top-level bundle create (the ``omnigent run <dir>`` shape): honor the
