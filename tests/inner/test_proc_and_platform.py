@@ -119,25 +119,21 @@ def test_default_interactive_shell_trusts_shell_absolute_path_off_path(
     monkeypatch.setattr(_platform, "_INTERACTIVE_SHELL_DIRS", ())
     monkeypatch.setenv("SHELL", str(zsh))
     assert _platform.default_interactive_shell() == "zsh"
+    assert _platform._resolve_interactive_shell("zsh") == str(zsh)
 
 
 @pytest.mark.posix_only
-@pytest.mark.parametrize("source", ["environment", "account"])
 def test_resolve_interactive_shell_uses_matching_absolute_login_shell(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    source: str,
 ) -> None:
-    """A Nix-style login shell remains executable under a stripped PATH."""
+    """An account's Nix-style login shell remains executable with SHELL unset."""
     fish = tmp_path / "profiles" / "default" / "bin" / "fish"
     fish.parent.mkdir(parents=True)
     fish.write_text("#!/bin/sh\n")
     fish.chmod(0o755)
-    if source == "environment":
-        monkeypatch.setenv("SHELL", str(fish))
-    else:
-        monkeypatch.delenv("SHELL", raising=False)
-        monkeypatch.setattr("pwd.getpwuid", lambda uid: Mock(pw_shell=str(fish)))
+    monkeypatch.delenv("SHELL", raising=False)
+    monkeypatch.setattr("pwd.getpwuid", lambda uid: Mock(pw_shell=str(fish)))
     monkeypatch.setattr("shutil.which", lambda _name: None)
     monkeypatch.setattr(_platform, "_INTERACTIVE_SHELL_DIRS", ())
 
@@ -164,25 +160,18 @@ def _set_installed_shells(monkeypatch: pytest.MonkeyPatch, installed: set[str]) 
 
 
 @pytest.mark.posix_only
+@pytest.mark.parametrize(
+    ("shell", "expected"),
+    [("zsh", ["zsh", "bash", "fish"]), ("bash", ["bash", "zsh"])],
+    ids=["zsh-first", "fish-absent"],
+)
 def test_installed_interactive_shells_lists_default_first_then_alternatives(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, shell: str, expected: list[str]
 ) -> None:
-    """The default ($SHELL) leads; installed alternatives follow, deduped."""
-    _set_installed_shells(monkeypatch, {"bash", "zsh", "fish"})
-    monkeypatch.setenv("SHELL", "zsh")
-    # zsh is the default → first; bash/fish follow in offer order; no dupes.
-    assert _platform.installed_interactive_shells() == ["zsh", "bash", "fish"]
-
-
-@pytest.mark.posix_only
-def test_installed_interactive_shells_skips_uninstalled(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Alternatives that resolve nowhere are omitted."""
-    # Only bash and zsh installed; fish absent.
-    _set_installed_shells(monkeypatch, {"bash", "zsh"})
-    monkeypatch.setenv("SHELL", "bash")
-    assert _platform.installed_interactive_shells() == ["bash", "zsh"]
+    """The default leads, followed only by installed alternatives, without duplicates."""
+    _set_installed_shells(monkeypatch, set(expected))
+    monkeypatch.setenv("SHELL", shell)
+    assert _platform.installed_interactive_shells() == expected
 
 
 @pytest.mark.posix_only
