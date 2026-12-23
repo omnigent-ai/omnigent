@@ -3227,11 +3227,41 @@ class SqlAlchemyConversationStore(ConversationStore):
         conversation_id: str,
         expected: dict[str, str | None],
         updates: dict[str, str],
+        *,
+        terminal_launch_args: list[str] | None = None,
+        expected_terminal_launch_args: list[str] | None = None,
     ) -> bool:
-        """Write labels only if their current values still match the snapshot."""
-        if not updates:
+        """Compare launch args in metadata before conditionally writing labels."""
+        if not updates and terminal_launch_args is None:
             return True
         stamp = now_epoch()
+
+        if terminal_launch_args is not None:
+
+            def write_metadata(session: Session) -> bool:
+                meta = session.get(
+                    SqlConversationMetadata,
+                    (current_workspace_id(), conversation_id),
+                    with_for_update=self._meta_supports_for_update,
+                )
+                if meta is None:
+                    return False
+                current_args = (
+                    json.loads(meta.terminal_launch_args)
+                    if meta.terminal_launch_args is not None
+                    else None
+                )
+                if current_args != expected_terminal_launch_args:
+                    return False
+                meta.terminal_launch_args = json.dumps(terminal_launch_args)
+                return True
+
+            # Commit arguments first; labels never authorize a launch. A later
+            # label conflict leaves the validated arguments available for retry.
+            if not run_write_transaction(
+                self._session_immediate, "reconcile_role_launch_args", write_metadata
+            ):
+                return False
 
         def write(session: Session) -> bool:
             self._lock_conversation(session, conversation_id)

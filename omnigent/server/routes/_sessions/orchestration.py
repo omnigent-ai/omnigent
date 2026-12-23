@@ -112,6 +112,7 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_wrapper_label,
 )
 from omnigent.native.permission_modes import (
+    PERMISSION_LAUNCH_ARGS,
     SPEC_PERMISSION_MODE_KEYS,
     automatic_review_launch_args,
     manual_review_launch_args,
@@ -15999,6 +16000,46 @@ async def _create_session_from_existing_agent(
     # Server-set after the reserved-label check: the HTTP resolution's and a role's launch window.
     initial_labels.update(project_resolution.launch_labels)
     initial_labels.update(getattr(request.state, "role_launch_labels", None) or {})
+    from omnigent.factory.role_launch import (
+        ROLE_PERMISSION_CONFIG_LABEL_KEY,
+        ROLE_PERMISSION_MODE_LABEL_KEY,
+        ROLE_PERMISSION_MODE_LABELS,
+        role_permission_config_labels,
+    )
+
+    permission_record = initial_labels.pop(ROLE_PERMISSION_CONFIG_LABEL_KEY, None)
+    if continuation is not None:
+        for key in (ROLE_PERMISSION_CONFIG_LABEL_KEY, ROLE_PERMISSION_MODE_LABEL_KEY):
+            if key in continuation.labels:
+                initial_labels[key] = continuation.labels[key]
+    if (
+        project_identity_id is not None
+        and selected_harness in ROLE_PERMISSION_MODE_LABELS
+        and permission_record is not None
+    ):
+        from omnigent.factory.role_launch import factory_default_launch_args, role_permission_args
+
+        role_spec = sub_spec if sub_spec is not None else own_spec
+        default_mode = (
+            role_spec.executor.config.get("permission_mode")
+            if role_spec is not None and _spec_harness(role_spec) == selected_harness
+            else None
+        )
+        default_args = (
+            role_permission_args(selected_harness, default_mode)
+            if default_mode is not None
+            else factory_default_launch_args(selected_harness)
+        )
+        initial_labels.update(
+            role_permission_config_labels(
+                selected_harness, json.loads(permission_record)["configured_mode"], default_args
+            )
+        )
+        initial_labels[ROLE_PERMISSION_MODE_LABEL_KEY] = next(
+            mode
+            for mode, flags in PERMISSION_LAUNCH_ARGS[selected_harness].items()
+            if flags == validated_launch_args
+        )
     if role_session is not None and role_session.started_by is not None:
         from omnigent.stores.conversation_store import FACTORY_STARTED_BY_LABEL_KEY
 

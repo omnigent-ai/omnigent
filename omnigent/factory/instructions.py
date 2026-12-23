@@ -25,12 +25,13 @@ import functools
 import html
 import logging
 import re
+import secrets
 import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from omnigent.db.db_models import current_workspace_id
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import role_guidance
 from omnigent.factory.background import background_scope
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
@@ -275,6 +276,68 @@ class FactoryInstructionsProvider:
         identity = (
             self._runtime.identities.get_identity(project.id, identity_id) if identity_id else None
         )
+        launch = session_init_launch()
+        if launch is not None and identity is not None:
+            from omnigent.factory.identities import identity_launch_settings
+            from omnigent.factory.role_launch import (
+                ROLE_PERMISSION_CONFIG_LABEL_KEY,
+                ROLE_PERMISSION_MODE_LABEL_KEY,
+                ROLE_PERMISSION_MODE_LABELS,
+                role_permission_args,
+                role_permission_harness,
+                role_permission_launch_labels,
+                role_session_permission_args,
+            )
+
+            try:
+                mode = identity_launch_settings(project, identity).get("permission_mode")
+                harness = role_permission_harness(conversation)
+                updates = role_permission_launch_labels(conversation, mode)
+                args = None
+                if harness in ROLE_PERMISSION_MODE_LABELS:
+                    args = (
+                        role_permission_args(
+                            harness, updates[ROLE_PERMISSION_MODE_LABELS[harness]]
+                        )
+                        if updates
+                        else role_session_permission_args(
+                            harness, conversation.labels, conversation.terminal_launch_args
+                        )
+                    )
+                if updates:
+                    revision_key = "omnigent.claude_native.permission_mode_revision"
+                    if ROLE_PERMISSION_MODE_LABELS["claude-native"] in updates:
+                        updates[revision_key] = secrets.token_hex(16)
+                    expected = {
+                        key: conversation.labels.get(key)
+                        for key in (
+                            ROLE_PERMISSION_CONFIG_LABEL_KEY,
+                            ROLE_PERMISSION_MODE_LABEL_KEY,
+                            *ROLE_PERMISSION_MODE_LABELS.values(),
+                            revision_key,
+                            "omnigent.claude_native.launch_permission_mode",
+                        )
+                    }
+                    store = self._runtime.conversation_store
+                    if store is None or not store.set_labels_if_match(
+                        conversation.id,
+                        expected,
+                        updates,
+                        terminal_launch_args=args,
+                        expected_terminal_launch_args=conversation.terminal_launch_args,
+                    ):
+                        raise OmnigentError(
+                            "The role permission mode changed during initialization; retry",
+                            code=ErrorCode.CONFLICT,
+                        )
+                    launch.permission_labels = updates
+                if harness in ROLE_PERMISSION_MODE_LABELS:
+                    launch.permission_launch_args = args
+                launch.permission_error = None
+            except Exception as exc:
+                # Instruction-provider failures are normally optional; permission refusals are not.
+                launch.permission_error = exc
+                raise
         window = _launch_window(
             conversation, project, identity.session_overrides if identity is not None else {}
         )
