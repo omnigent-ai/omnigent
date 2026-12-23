@@ -57,6 +57,8 @@ ignore-missing-imports = [
     "omnigent.onboarding.internal_beta",
     "openshell",
     "openshell.*",
+    "pypdfium2",
+    "pypdfium2.*",
 ]
 
 ignore-errors-in-generated-code = true
