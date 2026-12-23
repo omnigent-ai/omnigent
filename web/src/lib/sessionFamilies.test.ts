@@ -27,6 +27,16 @@ describe("session families", () => {
     expect(orderSessionFamilies(promoted).map((row) => row.id)).toEqual(["b", "c"]);
     expect(isIndentedSibling(promoted[1])).toBe(false);
     expect(orderSessionFamilies([b])).toEqual([b]);
+    // Nested members keep the sorted order they arrive in, or a separate member order.
+    expect(orderSessionFamilies([standalone, b, a, c]).map((row) => row.id)).toEqual([
+      "x",
+      "a",
+      "b",
+      "c",
+    ]);
+    expect(
+      orderSessionFamilies([b, standalone, a, c], undefined, [c, b, a]).map((row) => row.id),
+    ).toEqual(["a", "c", "b", "x"]);
     // Removal reaches the list before the server's replacement metadata.
     expect(orderSessionFamilies([c, standalone, b]).map((row) => row.id)).toEqual(["b", "c", "x"]);
     expect(b.family?.representative_id).toBe("a");
@@ -54,6 +64,7 @@ describe("session families", () => {
     const ids = (held: Conversation[]) => held.map((row) => row.id);
     const none = new Set<string>();
     expect(ids(heldFolderRows(rows, "b", none))).toEqual(["a", "c", "b"]);
+    expect(ids(heldFolderRows([standalone, b, a, c], "b", none))).toEqual(["a", "b", "c"]);
     expect(ids(heldFolderRows(rows, "x", none))).toEqual(["x"]);
     expect(heldFolderRows(rows, "missing", none)).toEqual([]);
     const collapsed = new Set(["family"]);

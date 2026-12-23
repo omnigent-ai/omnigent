@@ -105,6 +105,20 @@ describe("nested draft sidebar rows", () => {
     client.clear();
   });
 
+  it("sorts a created session at its start time until its row arrives", () => {
+    const client = new QueryClient();
+    addNestedSessionDraft(client, "temp:nested", source);
+    const [draft] = drafts(client);
+    expect(withNestedSessionDrafts([row], drafts(client))[1].updated_at).toBe(row.updated_at);
+    updateNestedSessionDraft(client, "temp:nested", "created");
+    expect(withNestedSessionDrafts([row], drafts(client))[1]).toMatchObject({
+      id: "created",
+      created_at: draft.createdAt,
+      updated_at: draft.createdAt,
+    });
+    client.clear();
+  });
+
   it("removes cancelled drafts and inherits existing family pins and project even off-page", () => {
     const client = new QueryClient();
     const family = { id: "family", representative_id: "parent", pinned: true, pinned_at: "50" };

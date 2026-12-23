@@ -3379,6 +3379,43 @@ describe("Sidebar sections", () => {
     },
   );
 
+  it.each(["sessions", "project", "pinned"] as const)(
+    "lists nested sessions by the Updated ordering beneath their parent (%s)",
+    (scope) => {
+      const pinned = scope === "pinned";
+      const family = {
+        id: "family",
+        representative_id: "conv_parent",
+        pinned,
+        ...(pinned ? { pinned_at: "1" } : {}),
+      };
+      if (scope === "project") projectsMock.push("Customer X");
+      mockConversations(
+        (
+          [
+            ["conv_parent", 1, 10],
+            ["conv_newer", 3, 30],
+            ["conv_older", 2, 50],
+          ] as const
+        ).map(([id, created_at, updated_at]) =>
+          conv(id, "Claude Code", {
+            created_at,
+            updated_at,
+            family,
+            project_id: scope === "project" ? "p_Customer X" : null,
+            labels: {},
+          }),
+        ),
+      );
+      if (pinned) seedPins(["conv_parent"]);
+      renderSidebar();
+      if (scope === "project") fireEvent.click(screen.getByRole("button", { name: /^Customer X/ }));
+      expect(
+        screen.getAllByRole("link", { name: /^conv_/ }).map((link) => link.textContent),
+      ).toEqual(["conv_parent", "conv_older", "conv_newer"]);
+    },
+  );
+
   it("names each row's family role in its tooltip", async () => {
     const family = { id: "family", representative_id: "conv_parent", pinned: false };
     mockConversations([
