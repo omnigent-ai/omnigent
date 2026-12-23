@@ -1,5 +1,5 @@
 // In-memory host for the space preview: it answers the SDK's calls over the frame's MessagePort.
-// It does not enforce record schemas, constraints, or session and ticket access; inject those
+// It does not enforce record schemas, constraints, or session access; inject those
 // with `failures`. The API is documented in references/local-preview.md.
 (function () {
   'use strict';
@@ -38,6 +38,8 @@
     navigations: [],
     timers: [],
     documentCounter: 0,
+    hidden: false,
+    ticketConsent: 'granted',
   };
 
   function now() {
@@ -362,6 +364,58 @@
     return outcome;
   }
 
+  // Seeded tickets: { stages: [{id, name, outcome}], items: [{..., stageId, updatedAgoSeconds}] }.
+  // Like the real host, a read fails while the space is hidden (UNAVAILABLE) or declined.
+  function ticketsRead(method, params) {
+    if (state.hidden) {
+      return failure('UNAVAILABLE', 'Show this space to read tickets.');
+    }
+    if (state.ticketConsent === 'denied') {
+      return failure('PERMISSION_DENIED', 'The viewer did not allow this space to read tickets.');
+    }
+    var seeded = state.seed.tickets || { stages: [], items: [] };
+    var stamp = Math.floor(Date.now() / 1000);
+    var items = (seeded.items || []).map(function (item, index) {
+      var out = clone(item);
+      out.id = out.id || 'ticket-' + (index + 1);
+      out.number = out.number === undefined ? index + 1 : out.number;
+      out.needsInput = out.needsInput === true;
+      out.assignee = out.assignee || null;
+      out.ownedByViewer = out.ownedByViewer === true;
+      out.ownerKey = out.ownerKey || null;
+      out.updatedAt = stamp - (out.updatedAgoSeconds || 0);
+      delete out.updatedAgoSeconds;
+      // Pages are newest-created first, as the server's are; seed order stands in for creation
+      // order unless an item gives createdAgoSeconds.
+      out.createdOrder = out.createdAgoSeconds === undefined ? index : out.createdAgoSeconds;
+      delete out.createdAgoSeconds;
+      return out;
+    }).sort(function (a, b) { return a.createdOrder - b.createdOrder; });
+    if (method === 'tickets.v1.summary') {
+      return { result: { stages: (seeded.stages || []).map(function (stage) {
+        return {
+          id: stage.id, name: stage.name, outcome: stage.outcome || null,
+          count: items.filter(function (item) { return item.stageId === stage.id; }).length,
+          more: false,
+        };
+      }) } };
+    }
+    var matching = items.filter(function (item) { return !params.stageId || item.stageId === params.stageId; });
+    var start = params.cursor ? Number(params.cursor) : 0;
+    var limits = state.contract.bootstrapConfig.limits;
+    var limit = params.limit == null ? limits.defaultTicketListLimit : params.limit;
+    if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > limits.maxTicketListLimit) {
+      return failure('INVALID_ARGUMENT', '"limit" must be an integer from 1 to ' + limits.maxTicketListLimit);
+    }
+    var next = start + limit < matching.length ? String(start + limit) : null;
+    var page = matching.slice(start, start + limit).map(function (item) {
+      var out = clone(item);
+      delete out.createdOrder;
+      return out;
+    });
+    return { result: { items: page, nextCursor: next } };
+  }
+
   function writeOrRead(method, params) {
     switch (method) {
       case 'data.v1.get': {
@@ -398,9 +452,8 @@
       case 'sessions.v1.showPendingInput':
         return { result: { answered: false } };
       case 'tickets.v1.summary':
-        return { result: { stages: [] } };
       case 'tickets.v1.list':
-        return { result: { items: [], nextCursor: null } };
+        return ticketsRead(method, params);
       case 'navigation.v1.newSession':
       case 'navigation.v1.openSession':
       case 'navigation.v1.newAutomation':
@@ -479,6 +532,8 @@
     state.context = options.context;
     state.seed = options.seed || {};
     seedCollections(state.seed);
+    state.hidden = options.context && options.context.hidden === true;
+    state.ticketConsent = state.seed.ticketConsent === 'denied' ? 'denied' : 'granted';
     if (options.context) {
       options.context.cachedReads = cachedReadsFor(state.seed);
     }
@@ -510,6 +565,17 @@
             message: rule.message, appliedButLost: rule.appliedButLost === true,
           });
         });
+      }
+      if (settings.tickets) {
+        // Replaces the seeded tickets, so a test can change what later reads see.
+        state.seed.tickets = clone(settings.tickets);
+      }
+      if (typeof settings.hidden === 'boolean') {
+        state.hidden = settings.hidden;
+        if (state.port) state.port.postMessage({ v: 1, kind: 'event', event: 'ui.visibility', hidden: settings.hidden });
+      }
+      if (settings.ticketConsent === 'granted' || settings.ticketConsent === 'denied') {
+        state.ticketConsent = settings.ticketConsent;
       }
       if (typeof settings.hold === 'boolean') {
         state.hold = settings.hold;
