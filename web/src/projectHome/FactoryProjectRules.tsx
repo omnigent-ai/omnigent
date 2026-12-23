@@ -17,7 +17,6 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Link, useLocation, useNavigate, useSearchParams } from "@/lib/routing";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { FactoryTeamEditor, TEAM_ROUTING, teamAccess } from "./FactoryTeamDialog";
-import { FactoryReviewerStatus } from "./FactoryReviewerStatus";
 import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import {
   type TeamEditorReturn,
@@ -60,7 +59,6 @@ export function FactoryProjectRules({
   projectName,
   active,
   viewActive,
-  reviewWorkflow,
   onStages,
   onSettings,
   settings,
@@ -78,7 +76,6 @@ export function FactoryProjectRules({
   /** Config is the selected view, even while a phone panel temporarily covers it. */
   viewActive: boolean;
   active: boolean;
-  reviewWorkflow: boolean;
   onStages?: () => void;
   onSettings?: () => void;
   /** Called as Back leaves the team editor for the chat whose team card opened it. */
@@ -221,17 +218,7 @@ export function FactoryProjectRules({
                     active={viewActive}
                     focusOnEntry={focusTeamEntry}
                     initialSelection={teamSelection}
-                    reviewWorkflow={reviewWorkflow}
                     rulesRefusal
-                    routingStatus={
-                      <FactoryReviewerStatus
-                        projectId={projectId}
-                        owner={owner}
-                        repair
-                        reviewWorkflow={reviewWorkflow}
-                        label="Reviewer setup"
-                      />
-                    }
                     onSelectionChange={openTeam}
                   />
                 )}

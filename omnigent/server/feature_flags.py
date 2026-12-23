@@ -65,6 +65,7 @@ class Feature(StrEnum):
     AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
     AUTOMATION_POLICIES = "automation_policies"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
+    AUTOMATION_RANDOM_MINUTE = "automation_random_minute"
     SESSION_TIMERS = "session_timers"
     TIMER_IDENTITY_RETRIES = "timer_identity_retries"
     SESSION_LOOPS = "session_loops"
@@ -375,6 +376,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="web",
         review_by_release="0.27.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_RANDOM_MINUTE,
+        description=(
+            "A new automation's default schedule runs at a random minute past 9:00, drawn "
+            "once per draft, so automations left at the default don't all start at once; "
+            "off, it runs at 9:00"
+        ),
+        owner="web",
+        review_by_release="0.34.0",
+        default_enabled=True,
     ),
     FeatureDefinition(
         feature=Feature.SESSION_LOOPS,
