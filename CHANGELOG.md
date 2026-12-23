@@ -593,7 +593,7 @@ under `/releases`.
 - [UI / Feature] feat(web): read the PR list and chat's PR links from the pull request metadata catalog ([#18726](https://github.com/omnigent-ai/omnigent/pull/18726), [@olafurpg](https://github.com/olafurpg))
 - [Bug fix] fix(desktop): keep a done Mac Chrome action done; release only what the step still holds ([#18728](https://github.com/omnigent-ai/omnigent/pull/18728), [@zhengwin](https://github.com/zhengwin))
 - [Bug fix] Show Repair for a Slack watcher whose startup failed ([#18729](https://github.com/omnigent-ai/omnigent/pull/18729), [@aarondav](https://github.com/aarondav))
-- [Bug fix] fix(chrome-browser): Mac Chrome viewer and pane follow-ups (PR C review, Arca demo) ([#18730](https://github.com/omnigent-ai/omnigent/pull/18730), [@zhengwin](https://github.com/zhengwin))
+- [Bug fix] fix(chrome-browser): Mac Chrome viewer and pane follow-ups (PR C review) ([#18730](https://github.com/omnigent-ai/omnigent/pull/18730), [@zhengwin](https://github.com/zhengwin))
 - [UI] fix(web): drop the grey tag chips from compact ticket cards ([#18731](https://github.com/omnigent-ai/omnigent/pull/18731), [@serena-ruan](https://github.com/serena-ruan))
 - [UI / Bug fix] Rename the Factory Rules tab to Config and tidy its nav, stages and sharing ([#18733](https://github.com/omnigent-ai/omnigent/pull/18733), [@serena-ruan](https://github.com/serena-ruan))
 - [UI / Feature] Show a Factory project's Lead and waiting roles in the left nav ([#18734](https://github.com/omnigent-ai/omnigent/pull/18734), [@serena-ruan](https://github.com/serena-ruan))
