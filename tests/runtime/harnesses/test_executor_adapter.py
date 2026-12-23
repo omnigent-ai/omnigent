@@ -2770,13 +2770,17 @@ async def test_executor_adapter_builds_config_from_request() -> None:
             assert config is not None
             captured["model"] = config.model
             captured["extra"] = dict(config.extra)
+            captured["factory_role_automation"] = config.factory_role_automation
             yield TurnComplete(response="ok")
 
     adapter = ExecutorAdapter(executor_factory=lambda: _CaptureExecutor())
     import asyncio
 
     ctx = TurnContext(
-        response_id="resp_reason", event_queue=asyncio.Queue(), cancelled=asyncio.Event()
+        response_id="resp_reason",
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+        factory_role_automation=True,
     )
     request = CreateResponseRequest(
         model="my_coding_agent",  # agent routing name, not an LLM
@@ -2785,8 +2789,52 @@ async def test_executor_adapter_builds_config_from_request() -> None:
         max_output_tokens=65536,
     )
     await adapter.run_turn(request, ctx)
+    # The role signal stays out of extra, which providers splat into the request body.
     assert captured["extra"] == {"reasoning_effort": "medium", "max_tokens": 65536}
+    assert captured["factory_role_automation"] is True
     assert captured["model"] is None
+
+
+@pytest.mark.asyncio
+async def test_executor_adapter_forwards_conversation_id_not_session_key() -> None:
+    """The turn's server conversation id reaches the executor, not the local session key."""
+    import asyncio
+
+    from omnigent.inner.executor import (
+        CONVERSATION_ID_EXTRA_KEY,
+        Executor,
+        ExecutorConfig,
+        Message,
+        ToolSpec,
+        TurnComplete,
+    )
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    captured: dict[str, object] = {}
+
+    class _CaptureExecutor(Executor):
+        async def run_turn(
+            self,
+            messages: list[Message],
+            tools: list[ToolSpec],
+            system_prompt: str,
+            config: ExecutorConfig | None = None,
+        ):
+            assert config is not None
+            captured["extra"] = dict(config.extra)
+            yield TurnComplete(response="ok")
+
+    adapter = ExecutorAdapter(executor_factory=lambda: _CaptureExecutor(), session_key="local-key")
+    ctx = TurnContext(
+        response_id="resp_conv",
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+        session_id="conv_server_id",
+    )
+    await adapter.run_turn(CreateResponseRequest(model="agent", input="hi"), ctx)
+    assert captured["extra"][CONVERSATION_ID_EXTRA_KEY] == "conv_server_id"
 
 
 @pytest.mark.asyncio
@@ -3521,6 +3569,19 @@ async def test_watch_injections_marks_ambiguous_delivery_consumed(
     assert finished == [logged]
     markers = [event for event in ctx.emitted if isinstance(event, InjectionConsumedEvent)]
     assert [marker.injection_id for marker in markers] == (["inj_x"] if consumed else [])
+    # The runner tells the person about a steer the harness may not have taken.
+    assert [marker.delivery_unconfirmed for marker in markers] == (
+        [outcome is None] if consumed else []
+    )
+    # Nobody sees an ambiguous steer, so it is logged, by type only: its text can quote the screen.
+    ambiguous_warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "InjectionDeliveryAmbiguous" in record.getMessage()
+    ]
+    assert bool(ambiguous_warnings) is (outcome is None)
+    assert not [record for record in caplog.records if "reply lost" in record.getMessage()]
 
 
 @pytest.mark.asyncio

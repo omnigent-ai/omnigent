@@ -15,7 +15,8 @@ filters rows, and `batch` grows or shrinks the tree, for example after a lazily
 listed directory loads. Directory paths end with `/`.
 
 Hosts theme the tree with the `--trees-*-override` custom properties listed at
-the top of `file-tree.css`.
+the top of `file-tree.css`. These theme tokens also apply to
+`[data-workspace-file-list]`, used by the project files list.
 
 ## Provenance
 
