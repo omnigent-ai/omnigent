@@ -283,7 +283,17 @@ the header menu), and each place is a separate entry point.
   The board’s **Team** tool, on the rail beside it (`?tool=team`), lists the
   Lead and the active roles. Selecting any member with an active session opens
   its chat beside the board; the row remains a normal full-session link for new-tab
-  and modified-click actions. A role with no session says **No session** and opens
+  and modified-click actions. Pinned roles appear first under **Pinned**, with the
+  remaining roles under **Other roles**. With nothing pinned, the list has no section headings.
+  Each row has a **Pin** toggle overlaid at its right edge on hover or keyboard
+  focus, with a transparent background and the status visually hidden while the pin is shown.
+  The status stays in the row's accessible description. Desktop rows reserve no column or
+  extra width while the pin is hidden. On touch it stays
+  at the right edge, with padding keeping it clear of the status, including **No session**.
+  Its tooltip says **Pin to sidebar**
+  or **Unpin from sidebar**. Pins belong to the viewer and project in this browser,
+  including for Viewers; toggling a pin does not open the session. The Lead is pinned
+  by default, and unpinning it is remembered. A role with no session says **No session** and opens
   in the Team dialog, where it starts. On desktop the
   rail and its open tool run the window's full height, beside the project header.
   **Edit team**, in the tool's header beside close, opens the roles and role-session controls,
@@ -1473,10 +1483,21 @@ Projects header holds Grouping, Owner, Ordering, Property visibility and a separ
 Status, Harness, Created or Updated grouping, Projects is hidden and the funnel sits in the same spot on the
 first group's header. The Select sessions button sits beside it and selects
 project, Shared and Sessions rows together; the Sessions header keeps only New
-session. Owner defaults to Me, which lists only owned projects; a picked Owner is remembered. While someone else's shared Factory project is open, the Projects list shows it temporarily with its owner's name and a trailing Show shared pill styled like Needs response. Its tooltip and accessible name are Show projects shared with me; clicking it selects and remembers both Me and Others without opening the project. Others shows shared projects and sessions, and selecting both lists all accessible work. For Factory projects recognized from loaded sessions, owned folders show the Lead and roles that need a response or whose session failed as flat session rows, using cached roster summaries for sessions outside the loaded pages. They update when another client requests or resolves input, or when a role's session fails or recovers. Owned folders keep their own management actions; shared projects keep a read-only link and a separate expand control. Expansion is remembered
+session. Owner defaults to Me, which lists only owned projects; a picked Owner is remembered. While someone else's shared Factory project is open, the Projects list shows it temporarily with its owner's name and a trailing Show shared pill styled like Needs response. Its tooltip and accessible name are Show projects shared with me; clicking it selects and remembers both Me and Others without opening the project. Others shows shared projects and sessions, and selecting both lists all accessible work. For Factory projects recognized from loaded sessions or cached rosters, owned folders show pinned roles plus roles that need a response or whose session failed as flat session rows, using cached roster summaries for sessions outside the loaded pages. The Lead is pinned by default; unpinning hides it unless it needs a response or its session failed. They update when another client requests or resolves input, or when a role's session fails or recovers. Owned folders keep their own management actions; shared projects keep a read-only link and a separate expand control. Expansion is remembered
 per shared project. Its expand control toggles the session list without opening the
-project. Expanding a shared folder loads only the role roster, showing the Lead and
-roles that need a response or whose session failed without fetching session pages. Expand all opens owned
+project. Expanding a shared folder loads only the role roster, showing pinned roles
+(the Lead by default) plus roles that need a response or whose session failed without fetching
+session pages. An unpinned Lead follows the same response/failure rule as other roles.
+Role and ordinary session rows inside Factory folders share the same leading position,
+with no extra label row. With Harness icons hidden, ordinary sessions move left to the Lead's
+avatar position without extra folder indentation. Role rows always show a small role avatar
+in the normal icon slot; with Harness icons shown it replaces the session icon and preserves
+the existing alignment. Ordinary session icons follow the Harness setting. Pins come from the Team panel; pinned roles without an active
+session and retired or removed roles add no row, and pinned roles that need attention appear once.
+Coverage: `web/src/projectHome/FactoryTeamPanel.test.tsx`,
+`web/src/projectHome/useFactorySessionRole.test.tsx`,
+`web/src/shell/Sidebar.sharedProjects.test.tsx` and
+`web/src/lib/factoryRolePinPreferences.test.tsx`. Expand all opens owned
 folders only; Collapse all closes both owned and shared folders. Hovering a row opens
 its tooltip; the repo and PR rows load from the session's GitHub info only once
 the tooltip opens, and fall back to the PR the server stored for the session

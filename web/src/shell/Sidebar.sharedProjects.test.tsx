@@ -5,7 +5,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { useState } from "react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
@@ -17,6 +18,7 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import type { Conversation } from "@/hooks/useConversations";
 import { writeProjectFolderCollapse } from "@/lib/projectFolderPaginationPreferences";
 import { sidebarConfig } from "@/lib/sidebarConfig";
+import { DEFAULT_SIDEBAR_VIEW, writeSidebarViewPreferences } from "@/lib/sidebarViewPreferences";
 import { projectByIdKey } from "@/lib/projectsApi";
 import { readSidebarOwnerFilter, writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
 import { ProjectHomeTitle, ProjectNewSessionButton } from "@/projectHome/ProjectHomeHeader";
@@ -26,8 +28,28 @@ import { FACTORY_SHARED_PROJECT_KEY, useFactoryProject } from "@/projectHome/use
 import { Sidebar } from "./Sidebar";
 import { SIDEBAR_ACTIVE_HIGHLIGHT } from "./sidebarStyles";
 import { EXPANDED_PROJECT_SECTIONS_STORAGE_KEY } from "./sidebarNav";
+import { FactoryTeamPanel } from "@/projectHome/FactoryTeamPanel";
 
 const activeHighlight = SIDEBAR_ACTIVE_HIGHLIGHT.split(" ");
+
+function TeamPinControls({ projectId }: { projectId: string }) {
+  const [open, setOpen] = useState(false);
+  const navigate = useNavigate();
+  return open ? (
+    <FactoryTeamPanel
+      projectId={projectId}
+      reviewerSetupNeeded={false}
+      focusOnOpen={false}
+      onClose={() => setOpen(false)}
+      onEditTeam={() => {}}
+      onOpenSession={(role) => navigate(`/c/${role.active_session_id}`)}
+    />
+  ) : (
+    <button type="button" onClick={() => setOpen(true)}>
+      Open pin controls
+    </button>
+  );
+}
 
 function OpenProject() {
   const location = useLocation();
@@ -96,8 +118,11 @@ function renderSharedProjects(
   ownerFilter?: "mine" | "shared" | "all",
   factoryOn = false,
   stream = false,
+  teamScope?: "owned" | "shared",
+  showHarness = false,
 ) {
   localStorage.clear();
+  writeSidebarViewPreferences({ ...DEFAULT_SIDEBAR_VIEW, show: showHarness ? ["harness"] : [] });
   if (ownerFilter) writeSidebarOwnerFilter(ownerFilter);
   const sharing = {
     requests: [] as string[],
@@ -246,6 +271,7 @@ function renderSharedProjects(
     <>
       <Sidebar open onClose={() => {}} />
       <OpenProject />
+      {teamScope && <TeamPinControls projectId={teamScope === "shared" ? other.id : namesake.id} />}
       <Link to="/projects/Shared%20launch%20plan">Name-only project link</Link>
       <Link to={`/projects/Shared%20launch%20plan?projectId=${other.id}`}>Open shared project</Link>
       <Link to="/c/shared_session">Open shared session</Link>
@@ -606,6 +632,201 @@ it.each([
 );
 
 it.each(["shared", "owned"] as const)(
+  "persists %s role pins and an unpinned Lead across remount and opens the pinned session",
+  async (scope) => {
+    const { other, namesake, mine, sharing, remount } = renderSharedProjects(
+      "all",
+      true,
+      false,
+      scope,
+    );
+    const projectId = scope === "shared" ? other.id : namesake.id;
+    const role = (id: string, name: string, isLead = false): ProjectIdentity => ({
+      id,
+      name,
+      is_lead: isLead,
+      instructions: "",
+      session_overrides: {},
+      active_session_id: `${id}-session`,
+      active_session: {
+        id: `${id}-session`,
+        title: `${name} session`,
+        state: "idle",
+        pending_elicitations_count: 0,
+        blocked_on: null,
+        updated_at: 1,
+      },
+      created_by_session_id: null,
+      router: false,
+      retired: null,
+    });
+    const lead = role("orchestrator", "Lead", true);
+    const reviewer = role("reviewer", "Reviewer");
+    const noSession = {
+      ...role("writer", "Writer"),
+      active_session_id: null,
+    };
+    const roster = [lead, reviewer, noSession];
+    if (scope === "shared") sharing.identities = roster;
+    else {
+      sharing.ownedFactory = true;
+      sharing.ownedIdentities = roster;
+      // Neither the global window nor the folder page supplies a session for this project.
+      sharing.loadedOwnedSessions = [];
+      sharing.ownedProjectSessions = [];
+    }
+    await screen.findByText(mine.title);
+    await act(() => client.invalidateQueries({ queryKey: ["conversations"] }));
+    const expandFolder = async () => {
+      if (scope === "shared") {
+        fireEvent.click(
+          await screen.findByRole("button", { name: `Expand shared project ${other.name}` }),
+        );
+        return screen.getByTitle(`Shared project: ${other.name}`).closest("section")!;
+      }
+      const header = await screen.findByRole("button", { name: namesake.name });
+      fireEvent.click(header.querySelector("[data-section-toggle]")!);
+      return header.closest("section")!;
+    };
+    let folder = await expandFolder();
+    fireEvent.click(screen.getByText("Open pin controls", { selector: "button" }));
+    const leadTitle = await within(folder).findByText("Lead session");
+    expect(within(leadTitle.closest("a")!).getByTestId("factory-avatar")).toBeVisible();
+    let team = within(screen.getByRole("list", { name: "Team members" }));
+    expect(within(folder).queryByText("Sessions")).toBeNull();
+    expect(within(folder).queryByText("Reviewer session")).toBeNull();
+    expect(
+      Object.keys(localStorage).filter((key) => key.startsWith("omnigent:factory-role-pins:")),
+    ).toEqual([]);
+    const locationBeforePin = screen.getByTestId("opened-location").textContent;
+    // Keyboard activation changes pins without opening the session.
+    act(() => team.getByRole("button", { name: "Pin Reviewer" }).focus());
+    expect(team.getByRole("button", { name: "Pin Reviewer" })).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    expect(team.getByRole("button", { name: "Pin Reviewer" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    const reviewerTitle = await within(folder).findByText("Reviewer session");
+    expect(within(reviewerTitle.closest("a")!).getByTestId("factory-avatar")).toBeVisible();
+    expect(screen.getByTestId("opened-location")).toHaveTextContent(locationBeforePin!);
+    fireEvent.click(reviewerTitle.closest("a")!);
+    expect(screen.getByTestId("opened-location")).toHaveTextContent("/c/reviewer-session");
+    // Return to the pin to verify Space after following the session link.
+    act(() => team.getByRole("button", { name: "Pin Reviewer" }).focus());
+    await userEvent.keyboard(" ");
+    await waitFor(() => expect(within(folder).queryByText("Reviewer session")).toBeNull());
+    fireEvent.click(team.getByRole("button", { name: "Pin Reviewer" }));
+    const awaiting = roster.map((member) =>
+      member.id === reviewer.id
+        ? {
+            ...member,
+            active_session: { ...member.active_session!, pending_elicitations_count: 1 },
+          }
+        : member,
+    );
+    act(() =>
+      client.setQueryData(factoryKeys.identities(projectId), { data: awaiting, next_cursor: null }),
+    );
+    await waitFor(() => {
+      expect(within(folder).getAllByText("Reviewer session")).toHaveLength(1);
+      const row = within(folder).getByText("Reviewer session").closest("li")!;
+      expect(within(row).getByText("Needs response")).toBeVisible();
+    });
+    fireEvent.click(team.getByRole("button", { name: "Pin Reviewer" }));
+    expect(within(folder).getAllByText("Reviewer session")).toHaveLength(1);
+    fireEvent.click(team.getByRole("button", { name: "Pin Writer" }));
+    expect(team.getByRole("button", { name: "Pin Writer" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(within(folder).queryByText("Writer session")).toBeNull();
+    fireEvent.click(team.getByRole("button", { name: "Pin Reviewer" }));
+    expect(team.getByRole("button", { name: "Pin Reviewer" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    fireEvent.click(team.getByRole("button", { name: "Pin Lead" }));
+    await waitFor(() => expect(within(folder).queryByText("Lead session")).toBeNull());
+    if (scope === "shared") {
+      const checkCollapsedMarker = async (runningRole: ProjectIdentity) => {
+        act(() =>
+          client.setQueryData(factoryKeys.identities(projectId), {
+            data: roster.map((member) => ({
+              ...member,
+              active_session: {
+                ...member.active_session!,
+                state: member.id === runningRole.id ? "running" : "idle",
+              },
+            })),
+            next_cursor: null,
+          }),
+        );
+        const runningMarker = '[data-testid="session-state-badge"][data-state="running"]';
+        await waitFor(() => {
+          const row = within(folder).getByText("Reviewer session").closest("li")!;
+          expect(!!row.querySelector(runningMarker)).toBe(runningRole === reviewer);
+        });
+        fireEvent.click(
+          within(folder).getByRole("button", { name: `Collapse shared project ${other.name}` }),
+        );
+        expect(
+          within(folder).getByRole("button", { name: `Expand shared project ${other.name}` }),
+        ).toHaveAttribute("aria-expanded", "false");
+        await waitFor(() => expect(!!folder.querySelector(runningMarker)).toBe(false));
+        folder = await expandFolder();
+      };
+      await checkCollapsedMarker(reviewer);
+      await checkCollapsedMarker(lead);
+    }
+    remount();
+    folder =
+      scope === "shared"
+        ? (await screen.findByTitle(`Shared project: ${other.name}`)).closest("section")!
+        : (await screen.findByRole("button", { name: namesake.name })).closest("section")!;
+    fireEvent.click(screen.getByText("Open pin controls", { selector: "button" }));
+    team = within(screen.getByRole("list", { name: "Team members" }));
+    expect(await team.findByRole("button", { name: "Pin Lead" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(team.getByRole("button", { name: "Pin Reviewer" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await within(folder).findByText("Reviewer session");
+    expect(
+      within(folder).getByRole("button", {
+        name: scope === "shared" ? `Collapse shared project ${other.name}` : namesake.name,
+      }),
+    ).toHaveAttribute("aria-expanded", "true");
+    expect(within(folder).queryByText("Lead session")).toBeNull();
+    act(() =>
+      client.setQueryData(factoryKeys.identities(projectId), {
+        data: roster.map((member) =>
+          member.id === reviewer.id
+            ? {
+                ...member,
+                retired: { retired_at: 2, reason: "Retired" },
+              }
+            : member,
+        ),
+        next_cursor: null,
+      }),
+    );
+    await waitFor(() => expect(within(folder).queryByText("Reviewer session")).toBeNull());
+    act(() =>
+      client.setQueryData(factoryKeys.identities(projectId), { data: roster, next_cursor: null }),
+    );
+    await within(folder).findByText("Reviewer session");
+    act(() =>
+      client.setQueryData(factoryKeys.identities(projectId), { data: [lead], next_cursor: null }),
+    );
+    await waitFor(() => expect(within(folder).queryByText("Reviewer session")).toBeNull());
+  },
+);
+
+it.each(["shared", "owned"] as const)(
   "updates off-window %s role summaries, including failed ones, through the existing session watch",
   async (scope) => {
     vi.stubGlobal("WebSocket", SidebarSocket);
@@ -917,10 +1138,20 @@ it("shows a retryable roster failure instead of an empty shared folder", async (
   expect(sharing.identityRequests).toHaveLength(2);
 });
 
-it.each([false, true, "legacy"] as const)(
-  "shows awaiting Factory roles without extra indent (folder: %s)",
-  async (folder) => {
-    const { namesake, mine, sharing } = renderSharedProjects("all", true);
+it.each(
+  ([false, true, "legacy"] as const).flatMap((folder) =>
+    (folder ? [false, true] : [false]).map((showHarness) => ({ folder, showHarness })),
+  ),
+)(
+  "flattens Factory role families and aligns titles (folder: $folder, Harness: $showHarness)",
+  async ({ folder, showHarness }) => {
+    const { namesake, own, mine, sharing } = renderSharedProjects(
+      "all",
+      true,
+      false,
+      undefined,
+      showHarness,
+    );
     const projectId = folder ? namesake.id : "f".repeat(32);
     sharing.ownedRoleProjectId = projectId;
     sharing.ownedFactory = true;
@@ -945,6 +1176,11 @@ it.each([false, true, "legacy"] as const)(
     sharing.loadedOwnedSessions = folder
       ? [lead, ordinary, idle, child]
       : [lead, waiting, ordinary, idle, child];
+    const otherProjectSession = wireListRow("other-project-session", {
+      owner: mine.owner,
+      project_id: own.id,
+    });
+    if (folder) sharing.loadedOwnedSessions.push(otherProjectSession);
     sharing.ownedProjectSessions = [lead, waiting, ordinary, idle, child];
     sharing.ownedIdentities = [lead, waiting, idle].map((row) => ({
       id: row.id === "lead" ? "orchestrator" : row.id,
@@ -971,7 +1207,14 @@ it.each([false, true, "legacy"] as const)(
       );
     await waitFor(() => expect(screen.queryByText(idle.title!)).toBeNull());
     const ordinaryRow = (await screen.findByText(ordinary.title!)).closest("li")!;
+    if (folder) {
+      const ordinaryHeader = screen.getByRole("button", { name: own.name });
+      fireEvent.click(ordinaryHeader.querySelector("[data-section-toggle]")!);
+      await screen.findByText(otherProjectSession.title!);
+    }
     await screen.findByRole("link", { name: new RegExp(waiting.title!) });
+    if (!folder)
+      await waitFor(() => expect(screen.getAllByTestId("factory-avatar")).toHaveLength(2));
     for (const session of [lead, waiting]) {
       const link = screen.getByRole("link", { name: new RegExp(session.title!) });
       expect(link).toHaveAttribute("href", `/c/${session.id}`);
@@ -979,6 +1222,38 @@ it.each([false, true, "legacy"] as const)(
       expect(row).not.toHaveAttribute("data-sibling-session");
       expect(row.className).toBe(ordinaryRow.className);
       expect(row.parentElement).toBe(ordinaryRow.parentElement);
+      if (folder) {
+        const ordinaryLink = within(ordinaryRow).getByRole("link");
+        const otherProjectLink = screen.getByRole("link", {
+          name: new RegExp(otherProjectSession.title!),
+        });
+        expect(link.classList.contains("pl-8")).toBe(ordinaryLink.classList.contains("pl-8"));
+        expect(link.classList.contains("pl-8")).toBe(otherProjectLink.classList.contains("pl-8"));
+        expect(row.parentElement!.classList.contains("pl-6")).toBe(showHarness);
+        expect(otherProjectLink.closest("ul")).toHaveClass("pl-6");
+        expect(link).toHaveClass("px-2");
+        expect(ordinaryLink).toHaveClass("px-2");
+        const avatar = within(link).getByTestId("factory-avatar");
+        expect(avatar).toBeVisible();
+        expect(within(ordinaryLink).queryByTestId("session-row-harness") !== null).toBe(
+          showHarness,
+        );
+        expect(within(otherProjectLink).queryByTestId("session-row-harness") !== null).toBe(
+          showHarness,
+        );
+        expect(link).toHaveClass("items-center");
+        expect(avatar.parentElement).toHaveClass("size-4");
+        expect(avatar.parentElement).not.toHaveClass("absolute", "-left-6");
+        if (showHarness) {
+          expect(avatar.parentElement!.className).toBe(
+            within(ordinaryLink).getByTestId("session-row-harness").parentElement!.className,
+          );
+        } else {
+          expect(ordinaryLink).toHaveClass("flex-col", "justify-center");
+        }
+      } else {
+        expect(within(link).getByTestId("factory-avatar")).toBeVisible();
+      }
     }
     expect(
       within(screen.getByText(waiting.title!).closest("li")!).getByText("Needs response"),
@@ -1083,12 +1358,12 @@ it.each([true, false])(
       expect(within(folder).queryByText("Team idle")).toBeNull();
       expect(within(folder).queryByText("Team blocked-idle")).toBeNull();
       expect(within(folder).queryByText("Team retired")).toBeNull();
-      // Both folders use the same indented session-list container.
+      // Ordinary projects retain their indentation; Factory rows start at the Lead's avatar.
       fireEvent.click(
         screen.getByRole("button", { name: own.name }).querySelector("[data-section-toggle]")!,
       );
       const ownedFolder = screen.getByRole("button", { name: own.name }).closest("section")!;
-      expect(lead.closest("ul")).toHaveClass("pl-6");
+      expect(lead.closest("ul")).not.toHaveClass("pl-6");
       await waitFor(() => expect(ownedFolder.querySelector(".pl-6")).not.toBeNull());
     } else {
       await within(folder).findByText("Loaded awaiting role");
