@@ -53,6 +53,7 @@ import { useChatStore } from "@/store/chatStore";
 import { useFileFinderStore } from "@/store/fileFinder";
 import type { TerminalGroup } from "@/lib/terminalGroups";
 import {
+  defaultWorkspaceTabs,
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
   writeDefaultWorkspaceTab,
   writePinnedWorkspaceTabs,
@@ -822,8 +823,17 @@ describe("WorkspaceTabsPanel and the Workspace settings", () => {
     await waitFor(() => expect(store.selectedTab()?.place.kind).toBe("files"));
   });
 
-  it("keeps a file a link opened before the sidebar first showed, with Settings as shipped", async () => {
+  it("pins no pages in a new session with Settings as shipped", async () => {
     window.localStorage.removeItem(PINNED_WORKSPACE_TABS_STORAGE_KEY);
+    renderPanels([{ conversationId: "s-settings-shipped" }]);
+    const { store } = workspaceTabsSession("s-settings-shipped");
+    await waitFor(() => expect(store.selectedTab()?.place.kind).toBe("new"));
+    await act(async () => {});
+    expect(store.tabs().map((tab) => ("place" in tab ? tab.place.kind : null))).toEqual(["new"]);
+  });
+
+  it("keeps a file a link opened before the sidebar first showed, with every page pinned", async () => {
+    writePinnedWorkspaceTabs(defaultWorkspaceTabs);
     const sessionId = "s-settings-link";
     await openWorkspaceFile(sessionId, "src/linked.ts", { line: 7, commentId: "c1" }, "link");
     const { store } = workspaceTabsSession(sessionId);
