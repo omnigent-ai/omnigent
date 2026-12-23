@@ -111,7 +111,7 @@ describe("nested draft sidebar rows", () => {
     addNestedSessionDraft(client, "temp:nested", source);
     const open = withNestedSessionDrafts([row], drafts(client))[1];
     now.mockReturnValue(90_000);
-    updateNestedSessionDraft(client, "temp:nested", "created");
+    updateNestedSessionDraft(client, "temp:nested");
     now.mockReturnValue(120_000);
     updateNestedSessionDraft(client, "temp:nested", "created");
     now.mockRestore();

@@ -81,7 +81,7 @@ export function updateNestedSessionDraft(client: QueryClient, key: string, realI
             id: realId ?? draft.id,
             creating: true,
             created: realId !== undefined,
-            createdAt: realId !== undefined && !draft.created ? Date.now() / 1000 : draft.createdAt,
+            createdAt: draft.creating ? draft.createdAt : Date.now() / 1000,
           }
         : draft,
     ),
