@@ -10744,6 +10744,8 @@ def _codex_side_chat_runner_error(resp: httpx.Response) -> OmnigentError:
         detail = detail or "Codex rejected this message."
         if "multi-agent v2" in detail:
             detail = f"This Codex sub-agent cannot take direct input ({detail})."
+    elif resp.status_code == 400:
+        code = ErrorCode.INVALID_INPUT
     else:
         code = ErrorCode.RUNNER_UNAVAILABLE
     return OmnigentError(
