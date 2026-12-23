@@ -12,9 +12,9 @@ keeps a history of every run.
   It uses that agent's skills and tools, and works as you, with your
   permissions.
 - **Run on a schedule:** every hour, day, weekday or week, or a custom
-  schedule, in your time zone. Runs can be as close as 10 minutes apart if the
-  automation runs on a connected host or continues the same chat, otherwise an
-  hour. Edits to the schedule take effect from the next run.
+  schedule, in your time zone. Runs can be as close as 10 minutes apart (5 where
+  the server allows it) if the automation runs on a connected host or continues
+  the same chat, otherwise an hour. Edits to the schedule take effect from the next run.
 - **Run where you choose:** on one of your connected hosts (your laptop or a
   remote dev machine, optionally in a specific folder), or on a fresh sandbox for each
   run.

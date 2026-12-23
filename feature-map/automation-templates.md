@@ -207,7 +207,9 @@ to customize.
   Custom schedule remains available for other recurrence patterns.
   The shared modal supports ten-minute schedules on connected hosts and in sandboxes, in
   either session mode; against a server without `scheduled_task_subhour_new_sandbox`,
-  new sandbox sessions stay hourly.
+  new sandbox sessions stay hourly. A server that advertises
+  `scheduled_task_min_interval_minutes: 5` (the `five_minute_automations` flag) lowers
+  that sub-hour minimum to five minutes, and a saved five-minute rule reopens as Interval.
 - `rrule-editor`: the schedule picker opens with a Visual | RRULE toggle (RRULE needs
   `automations_v2`). RRULE takes one rule line, seeded from the current schedule, with
   the timezone below it and the end under Ends; the form checks only its shape, and the

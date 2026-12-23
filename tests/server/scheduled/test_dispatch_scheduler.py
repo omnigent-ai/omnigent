@@ -2395,6 +2395,30 @@ async def test_a_due_occurrence_follows_the_overlap_mode(
     assert session_busy.await_count == asked
 
 
+async def test_a_five_minute_schedule_runs_and_still_skips_an_overlap(store) -> None:
+    # Saves gate five-minute schedules; every scheduler runs one, with no pause.
+    task = _task(store, rrule="FREQ=MINUTELY;INTERVAL=5", overlap_mode="skip")
+    clock = FakeClock(task.next_run_at)
+    fire = AsyncMock(side_effect=_start_running)
+    scheduler = PersistentTaskScheduler(
+        store, fire, AsyncMock(), session_busy=AsyncMock(return_value=False), now=clock.now
+    )
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    clock.advance(300)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+
+    fire.assert_awaited_once()
+    runs = sorted(store.list_runs(task.id)[0], key=lambda run: run.scheduled_at)
+    assert [(run.status, run.error_code) for run in runs] == [
+        ("running", None),
+        ("skipped", "previous_run_active"),
+    ]
+    assert store.get(task.id).state == "active"
+    assert store.get(task.id).next_run_at == task.next_run_at + 600
+
+
 async def test_stale_runs_do_not_keep_a_skip_automation_from_running(store, monkeypatch) -> None:
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import _RUNNING_RUN_READ_LIMIT
 

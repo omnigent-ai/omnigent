@@ -2627,13 +2627,18 @@ describe("CreateScheduledTaskDialog submit", () => {
   );
 
   it.each([
-    { sandbox: false, subhour: true, newSandbox: false, minimum: 10 },
-    { sandbox: true, subhour: true, newSandbox: false, minimum: 60 },
-    { sandbox: true, subhour: true, newSandbox: true, minimum: 10 },
-    { sandbox: false, subhour: false, newSandbox: false, minimum: 60 },
+    { sandbox: false, subhour: true, newSandbox: false, serverMinimum: undefined, minimum: 10 },
+    { sandbox: true, subhour: true, newSandbox: false, serverMinimum: undefined, minimum: 60 },
+    { sandbox: true, subhour: true, newSandbox: true, serverMinimum: undefined, minimum: 10 },
+    { sandbox: false, subhour: false, newSandbox: false, serverMinimum: undefined, minimum: 60 },
+    // A server with five-minute schedules on advertises its minimum.
+    { sandbox: false, subhour: true, newSandbox: false, serverMinimum: 5, minimum: 5 },
+    { sandbox: true, subhour: true, newSandbox: true, serverMinimum: 5, minimum: 5 },
+    { sandbox: true, subhour: true, newSandbox: false, serverMinimum: 5, minimum: 60 },
+    { sandbox: false, subhour: false, newSandbox: false, serverMinimum: 5, minimum: 60 },
   ])(
-    "offers minutes directly through Interval (sandbox=$sandbox, subhour=$subhour, newSandbox=$newSandbox)",
-    async ({ sandbox, subhour, newSandbox, minimum }) => {
+    "offers minutes directly through Interval (sandbox=$sandbox, subhour=$subhour, newSandbox=$newSandbox, serverMinimum=$serverMinimum)",
+    async ({ sandbox, subhour, newSandbox, serverMinimum, minimum }) => {
       render(
         <CapabilitiesProvider
           info={{
@@ -2642,6 +2647,7 @@ describe("CreateScheduledTaskDialog submit", () => {
             managed_sandboxes_enabled: sandbox,
             scheduled_task_subhour: subhour,
             scheduled_task_subhour_new_sandbox: newSandbox,
+            scheduled_task_min_interval_minutes: serverMinimum,
           }}
         >
           <CreateScheduledTaskDialog open onOpenChange={vi.fn()} />
@@ -8318,6 +8324,45 @@ describe("CreateScheduledTaskDialog workflow", () => {
     expect(mutateAsync.mock.calls[0][0]).toMatchObject({
       name: "Triage flaky tests",
       prompt: run(""),
+    });
+  });
+
+  it("keeps a saved five-minute schedule editable once the server's minimum is back at ten", async () => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ prompt: run(""), rrule: "FREQ=MINUTELY;INTERVAL=5" })}
+      />,
+      {
+        info: {
+          ...SESSION_MODE_INFO,
+          scheduled_task_subhour: true,
+          scheduled_task_subhour_new_sandbox: true,
+          scheduled_task_min_interval_minutes: 10,
+        },
+      },
+    );
+    openAutomationSection("Schedule");
+    const interval = screen.getByLabelText("Repeat every");
+    expect(interval).toHaveValue(5);
+    expect(screen.queryByTestId("schedule-error")).toBeNull();
+    // A changed interval must meet the server's current minimum.
+    fireEvent.change(interval, { target: { value: "6" } });
+    expect(screen.getByTestId("schedule-error")).toHaveTextContent("at least 10");
+    fireEvent.change(interval, { target: { value: "5" } });
+    expect(screen.queryByTestId("schedule-error")).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("Automation title"), {
+      target: { value: "Frequent triage" },
+    });
+    const submit = screen.getByTestId("create-scheduled-task-submit");
+    await waitFor(() => expect(submit).toBeEnabled());
+    fireEvent.click(submit);
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    expect(updateMutateAsync.mock.calls[0][0].input).toMatchObject({
+      name: "Frequent triage",
+      rrule: "FREQ=MINUTELY;INTERVAL=5",
     });
   });
 

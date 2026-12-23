@@ -226,6 +226,7 @@ from omnigent.server.scheduled.dispatch_scheduler import (
     PersistentTaskScheduler,
     ScheduledTaskDispatchHooks,
 )
+from omnigent.server.scheduled.rrule import creation_min_interval_seconds
 from omnigent.server.seeded_agents import (
     SEEDED_AGENTS_ENV,
     seeded_agent_allowed,
@@ -449,11 +450,14 @@ class ServerInfoResponse(BaseModel):
     # Scheduled tasks accept ``workflow_id`` and ``workflow_details`` and write the prompt
     # that runs the saved workflow; older servers reject them.
     scheduled_task_workflow_id: bool = True
-    # Connected hosts and continued sandbox sessions accept ten-minute schedules.
+    # Connected hosts and continued sandbox sessions accept sub-hour schedules.
     scheduled_task_subhour: bool = True
-    # A sandbox that starts a new session each run also accepts ten-minute schedules;
+    # A sandbox that starts a new session each run also accepts sub-hour schedules;
     # older servers require an hour.
     scheduled_task_subhour_new_sandbox: bool = True
+    # The shortest sub-hour schedule a new or changed automation may have; 5 while
+    # ``five_minute_automations`` is on. Older servers omit it and require 10.
+    scheduled_task_min_interval_minutes: int = 10
     # Scheduled tasks accept an explicit ``COUNT=1`` rule that fires once, such as
     # a reminder, and ``first_run_at``. Needs the database scheduler and the
     # ``one_time_automations`` release feature; absent on older servers.
@@ -5666,6 +5670,10 @@ def create_app(
                 "scheduled_task_session_triggers": session_triggers_on,
                 "scheduled_task_one_time": automations_enabled
                 and bool(app.state.one_time_automations_enabled),
+                "scheduled_task_min_interval_minutes": creation_min_interval_seconds(
+                    app.state.feature_flags.enabled(Feature.FIVE_MINUTE_AUTOMATIONS)
+                )
+                // 60,
                 "scheduled_task_sharing": automation_sharing,
                 "scheduled_task_shared_with_me": automation_sharing,
                 "scheduled_task_clone": automations_enabled

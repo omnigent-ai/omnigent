@@ -14,8 +14,10 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from omnigent.server.scheduled.rrule import (
+    CREATION_MIN_INTERVAL_SECONDS,
     MIN_INTERVAL_SECONDS,
     RRuleValidationError,
+    creation_min_interval_seconds,
     get_next_fire_time,
     is_one_time_rule,
     validate_rrule,
@@ -207,8 +209,11 @@ def test_validate_floor_is_deterministic() -> None:
         assert validate_rrule("FREQ=HOURLY").rule == "FREQ=HOURLY"
 
 
-def test_min_interval_constant() -> None:
-    assert MIN_INTERVAL_SECONDS == 600
+def test_min_interval_constants() -> None:
+    assert MIN_INTERVAL_SECONDS == 300
+    assert CREATION_MIN_INTERVAL_SECONDS == 600
+    assert creation_min_interval_seconds(True) == 300
+    assert creation_min_interval_seconds(False) == 600
 
 
 @pytest.mark.parametrize(
@@ -465,28 +470,39 @@ def test_legacy_search_horizon_remains_midnight_based() -> None:
     assert get_next_fire_time(rule, after, UTC, anchor=after) == _dt(2034, 1, 1, 1)
 
 
-@pytest.mark.parametrize("minutes", [1, 5, 9, 10, 11, 15, 30, 59, 60])
-def test_minimum_interval_is_ten_minutes(minutes):
+@pytest.mark.parametrize("minutes", [1, 4, 5, 6, 9, 10, 11, 15, 30, 59, 60])
+def test_minimum_interval_is_five_minutes(minutes):
     rule = f"FREQ=MINUTELY;INTERVAL={minutes}"
-    if minutes < 10:
-        with pytest.raises(RRuleValidationError, match="Minimum interval is 10 minutes"):
+    if minutes < 5:
+        with pytest.raises(RRuleValidationError, match="Minimum interval is 5 minutes"):
             validate_rrule(rule)
     else:
         assert validate_rrule(rule).rule == rule
 
 
+@pytest.mark.parametrize("minutes", [5, 9, 10, 15])
+def test_creation_floor_keeps_ten_minutes(minutes):
+    rule = f"FREQ=MINUTELY;INTERVAL={minutes}"
+    if minutes < 10:
+        with pytest.raises(RRuleValidationError, match="Minimum interval is 10 minutes"):
+            validate_rrule(rule, min_interval_seconds=CREATION_MIN_INTERVAL_SECONDS)
+    else:
+        rule_check = validate_rrule(rule, min_interval_seconds=CREATION_MIN_INTERVAL_SECONDS)
+        assert rule_check.rule == rule
+
+
 @pytest.mark.parametrize(
     "rule,allowed",
     [
-        ("FREQ=HOURLY;BYMINUTE=5,15,25,35,45,55", True),
-        ("FREQ=HOURLY;BYMINUTE=0,10,19,30", False),
-        ("FREQ=SECONDLY;INTERVAL=600", True),
-        ("FREQ=SECONDLY;INTERVAL=599", False),
+        ("FREQ=HOURLY;BYMINUTE=0,5,10,15,20,25,30,35,40,45,50,55", True),
+        ("FREQ=HOURLY;BYMINUTE=0,10,14,30", False),
+        ("FREQ=SECONDLY;INTERVAL=300", True),
+        ("FREQ=SECONDLY;INTERVAL=299", False),
     ],
 )
 def test_minimum_interval_checks_actual_gaps(rule, allowed):
     if allowed:
         assert validate_rrule(rule).rule == rule
     else:
-        with pytest.raises(RRuleValidationError, match="Minimum interval is 10 minutes"):
+        with pytest.raises(RRuleValidationError, match="Minimum interval is 5 minutes"):
             validate_rrule(rule)

@@ -97,8 +97,10 @@ _RRULE_DESC = (
     "RFC 5545 recurrence rule, e.g. 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0' (daily at "
     "9am) or 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0' (weekday "
     "mornings). Must fire at least twice. The minimum is 10 minutes "
-    "(e.g. 'FREQ=MINUTELY;INTERVAL=10'). Older servers require 1 hour for "
-    "new sandbox sessions, or for every schedule without sub-hour support."
+    "(e.g. 'FREQ=MINUTELY;INTERVAL=10'), or 5 minutes where the server allows "
+    "five-minute schedules; a rejection names the server's minimum. Older servers "
+    "require 1 hour for new sandbox sessions, or for every schedule without sub-hour "
+    "support."
 )
 
 

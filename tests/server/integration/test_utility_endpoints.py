@@ -174,6 +174,8 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
     assert data["scheduled_task_subhour"] is True
     # Without it, the automation dialog keeps new sandbox sessions hourly.
     assert data["scheduled_task_subhour_new_sandbox"] is True
+    # five_minute_automations is off by default, so saves keep the 10-minute minimum.
+    assert data["scheduled_task_min_interval_minutes"] == 10
     # The one_time_automations release feature is off by default.
     assert data["scheduled_task_one_time"] is False
     # So is automation_retries.
@@ -254,6 +256,26 @@ async def test_info_advertises_chrome_browser_setup_with_the_flag(
 
     assert response.status_code == 200, response.text
     assert response.json()["chrome_browser_profile_setup"] is True
+
+
+async def test_info_advertises_five_minute_schedules_with_the_flag(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The automation form's minimum follows the flag on each request."""
+    from omnigent.server.feature_flags import resolve_feature_flags
+
+    monkeypatch.setattr(
+        app.state,
+        "feature_flags",
+        resolve_feature_flags({"OMNIGENT_FEATURES": "five_minute_automations"}),
+    )
+
+    response = await client.get("/v1/info")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["scheduled_task_min_interval_minutes"] == 5
 
 
 async def test_info_disables_config_edit_for_unsupported_store(

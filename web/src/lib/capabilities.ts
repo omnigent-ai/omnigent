@@ -358,10 +358,12 @@ export interface ServerInfo {
    * automation…" item. Fails to ``false``.
    */
   scheduled_task_source_sessions?: boolean;
-  /** Connected hosts and continued sandboxes accept ten-minute schedules. */
+  /** Connected hosts and continued sandboxes accept sub-hour schedules. */
   scheduled_task_subhour?: boolean;
-  /** A sandbox starting a new session each run also accepts ten-minute schedules. */
+  /** A sandbox starting a new session each run also accepts sub-hour schedules. */
   scheduled_task_subhour_new_sandbox?: boolean;
+  /** Shortest sub-hour schedule a save accepts, e.g. 5; older servers omit it and require 10. */
+  scheduled_task_min_interval_minutes?: number;
   /** Runs drop a trigger prompt's header line before dispatch, so the form can save one. */
   scheduled_task_trigger_headers?: boolean;
   /** Server default for new trigger templates, from 10 to 240 minutes. */
@@ -977,6 +979,13 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         scheduled_task_source_sessions: data.scheduled_task_source_sessions === true,
         scheduled_task_subhour: data.scheduled_task_subhour === true,
         scheduled_task_subhour_new_sandbox: data.scheduled_task_subhour_new_sandbox === true,
+        scheduled_task_min_interval_minutes:
+          typeof data.scheduled_task_min_interval_minutes === "number" &&
+          Number.isInteger(data.scheduled_task_min_interval_minutes) &&
+          data.scheduled_task_min_interval_minutes >= 1 &&
+          data.scheduled_task_min_interval_minutes < 60
+            ? data.scheduled_task_min_interval_minutes
+            : undefined,
         scheduled_task_trigger_headers: data.scheduled_task_trigger_headers === true,
         session_message_max_chars:
           typeof data.session_message_max_chars === "number" &&

@@ -45,7 +45,12 @@ from typing import Any, cast
 
 import jsonschema
 
-from omnigent.server.scheduled.rrule import RRuleValidationError, validate_rrule
+from omnigent.server.feature_flags import five_minute_automations_enabled
+from omnigent.server.scheduled.rrule import (
+    RRuleValidationError,
+    creation_min_interval_seconds,
+    validate_rrule,
+)
 from omnigent.spaces.access import (
     MAX_SHARED_SPACES,
     NO_ACCESS,
@@ -2470,7 +2475,12 @@ class SpaceService:
             # Only on upload, so a stored revision never stops loading over a stricter check.
             if "schedule" in automation:
                 try:
-                    validate_rrule(automation["schedule"])
+                    validate_rrule(
+                        automation["schedule"],
+                        min_interval_seconds=creation_min_interval_seconds(
+                            five_minute_automations_enabled()
+                        ),
+                    )
                 except RRuleValidationError as exc:
                     raise InvalidInput(f"automation schedule can't be used: {exc}") from exc
             value["automation"] = automation

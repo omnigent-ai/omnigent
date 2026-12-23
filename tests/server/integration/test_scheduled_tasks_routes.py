@@ -41,7 +41,7 @@ from omnigent.runner.identity import (
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ, SharingMode
-from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
 from omnigent.server.routes import scheduled_tasks as scheduled_tasks_routes
 from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
@@ -7962,6 +7962,55 @@ async def test_update_allows_ten_minutes_for_every_target_and_session_mode(auth_
     assert response.json()["session_mode"] == "new"
 
 
+async def test_five_minute_schedules_follow_the_flag_live(auth_client, auth_app):
+    """Off, saves keep 10 minutes; on, 5 minutes saves anywhere; off again, only resends."""
+    auth_app.state.sandbox_config = _sandbox_deployment()
+    flags_off = auth_app.state.feature_flags
+    five_minutes = "FREQ=MINUTELY;INTERVAL=5"
+    body = _create_body(
+        execution_target="managed_sandbox", host_id=None, workspace=None, rrule=five_minutes
+    )
+    refused = await auth_client.post("/v1/scheduled-tasks", json=body, headers=_headers())
+    assert refused.status_code == 400, refused.text
+    assert "Minimum interval is 10 minutes" in refused.text
+
+    auth_app.state.feature_flags = dataclasses.replace(
+        flags_off,
+        enabled_features=flags_off.enabled_features | {Feature.FIVE_MINUTE_AUTOMATIONS},
+    )
+    created = await auth_client.post("/v1/scheduled-tasks", json=body, headers=_headers())
+    assert created.status_code == 200, created.text
+    url = f"/v1/scheduled-tasks/{created.json()['id']}"
+    too_short = await auth_client.patch(
+        url, json={"rrule": "FREQ=MINUTELY;INTERVAL=4"}, headers=_headers()
+    )
+    assert too_short.status_code == 400, too_short.text
+    assert "Minimum interval is 5 minutes" in too_short.text
+    for patch in [
+        {"session_mode": "continue"},
+        {"execution_target": "connected_host", "session_mode": "new"},
+        {"execution_target": "connected_host", "session_mode": "continue"},
+        {"execution_target": "managed_sandbox", "session_mode": "new"},
+    ]:
+        response = await auth_client.patch(
+            url, json={**patch, "rrule": five_minutes}, headers=_headers()
+        )
+        assert response.status_code == 200, response.text
+
+    auth_app.state.feature_flags = flags_off
+    resent = await auth_client.patch(
+        url, json={"name": "Renamed", "rrule": five_minutes}, headers=_headers()
+    )
+    assert resent.status_code == 200, resent.text
+    changed = await auth_client.patch(
+        url, json={"rrule": "FREQ=MINUTELY;INTERVAL=6"}, headers=_headers()
+    )
+    assert changed.status_code == 400, changed.text
+    assert "Minimum interval is 10 minutes" in changed.text
+    saved = (await auth_client.get(url, headers=_headers())).json()
+    assert (saved["name"], saved["rrule"], saved["state"]) == ("Renamed", five_minutes, "active")
+
+
 @pytest.mark.parametrize("ten_minutes_first", [False, True])
 async def test_concurrent_schedule_edits_reject_stale_validation(
     auth_client, auth_app, monkeypatch, ten_minutes_first
@@ -7977,8 +8026,8 @@ async def test_concurrent_schedule_edits_reject_stale_validation(
     validated = asyncio.Barrier(2)
     first_saved = asyncio.Event()
 
-    async def validate_together(rrule, *, allow_single_fire):
-        await validate(rrule, allow_single_fire=allow_single_fire)
+    async def validate_together(rrule, **checks):
+        await validate(rrule, **checks)
         await validated.wait()
         if (rrule == ten_minutes["rrule"]) != ten_minutes_first:
             await first_saved.wait()

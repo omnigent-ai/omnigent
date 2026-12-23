@@ -9,7 +9,7 @@ caller-supplied IANA timezone so a preset such as "Daily at 9:00 AM" fires at
 The rule is anchored at midnight of the reference day (localized to the task
 timezone), so occurrence phase is deterministic: an hourly rule fires on the
 hour, a daily rule at its ``BYHOUR``/``BYMINUTE``. :func:`validate_rrule`
-additionally enforces a ten-minute minimum interval and
+additionally enforces a minimum interval (five minutes by default) and
 rejects rules that never fire or fire only once within the search window — each
 fire starts or continues real agent work, so a runaway cadence is expensive. A
 caller whose scheduler counts ``COUNT`` from the task's creation can opt in to
@@ -34,8 +34,11 @@ from dateutil.rrule import rrule, rrulestr  # type: ignore[import-untyped]
 
 from omnigent.server.scheduled._bounded_rrule import RRuleSearchLimitError, iter_bounded
 
-# The same floor applies to every execution target and session mode.
-MIN_INTERVAL_SECONDS = 10 * 60
+# The floor both schedulers accept, on every execution target and session mode.
+MIN_INTERVAL_SECONDS = 5 * 60
+# New or changed schedules keep the older floor until ``five_minute_automations`` is on,
+# since an older database scheduler pauses a five-minute task as invalid.
+CREATION_MIN_INTERVAL_SECONDS = 10 * 60
 
 _UTC = ZoneInfo("UTC")
 
@@ -62,6 +65,11 @@ _SEARCH_YEARS = 8
 _MAX_SEARCH_STEPS = 100_000
 _MAX_SEARCH_SECONDS = 0.25
 _MAX_BY_VALUES = 24
+
+
+def creation_min_interval_seconds(five_minute_automations: bool) -> int:
+    """The shortest gap a new or changed schedule may have, given that feature's value."""
+    return MIN_INTERVAL_SECONDS if five_minute_automations else CREATION_MIN_INTERVAL_SECONDS
 
 
 class RRuleValidationError(ValueError):
@@ -290,12 +298,13 @@ def validate_rrule(
     tz: ZoneInfo | None = None,  # noqa: ARG001
     *,
     allow_single_fire: bool = False,
+    min_interval_seconds: int = MIN_INTERVAL_SECONDS,
 ) -> RRuleTrigger:
     """Parse and validate an RRULE string for use as a recurring trigger.
 
     Beyond syntax, enforces that the rule (a) fires at least twice within the
-    search window and (b) has a minimum gap of at least ten minutes between
-    sampled consecutive fires.
+    search window and (b) has a minimum gap of at least *min_interval_seconds*
+    between sampled consecutive fires.
 
     The interval check samples fires from a fixed UTC anchor, so the verdict is
     deterministic (independent of the wall-clock instant it runs at) and immune
@@ -308,6 +317,9 @@ def validate_rrule(
         reminder. Only the database scheduler, which counts ``COUNT`` from the
         task's creation, may pass ``True``: the legacy timer counts from midnight
         of each re-arm, so a one-time rule would fire again after a restart.
+    :param min_interval_seconds: The shortest gap allowed. Schedulers use the default;
+        API writes pass :data:`CREATION_MIN_INTERVAL_SECONDS` while five-minute
+        schedules are off.
     :returns: An :class:`RRuleTrigger`.
     :raises RRuleValidationError: On bad syntax, never-fires, fires-once, or a
         sub-minimum interval.
@@ -340,9 +352,9 @@ def validate_rrule(
         if not (allow_single_fire and is_one_time_rule(rule_str)):
             raise RRuleValidationError("RRULE fires only once")
         return RRuleTrigger(rule=rule_str)
-    if min_gap < MIN_INTERVAL_SECONDS:
+    if min_gap < min_interval_seconds:
         raise RRuleValidationError(
-            f"Minimum interval is {MIN_INTERVAL_SECONDS // 60} minutes "
+            f"Minimum interval is {min_interval_seconds // 60} minutes "
             f"(this rule fires every {int(min_gap)}s)"
         )
     return RRuleTrigger(rule=rule_str)

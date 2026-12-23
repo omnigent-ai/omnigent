@@ -40,24 +40,29 @@ export interface ScheduleModel {
 }
 
 export const MAX_MINUTE_INTERVAL = 366 * 60;
+/** The sub-hour minimum of a server that doesn't advertise its own. */
 export const MIN_SUBHOUR_MINUTE_INTERVAL = 10;
+/** The shortest minute interval any server accepts. */
+export const LOWEST_MINUTE_INTERVAL = 5;
 export const MIN_HOURLY_MINUTE_INTERVAL = 60;
 
 /** @param newSandboxSubhourSupported False on older servers, which need an hour for a
- * sandbox that starts a new session each run. */
+ * sandbox that starts a new session each run.
+ * @param subhourMinimum The server's `scheduled_task_min_interval_minutes`. */
 export function minimumScheduleInterval(
   frequency: CustomFreq,
   sessionMode: "new" | "continue",
   subhourSupported: boolean,
   executionTarget?: ScheduledTaskExecutionTarget,
   newSandboxSubhourSupported = false,
+  subhourMinimum = MIN_SUBHOUR_MINUTE_INTERVAL,
 ): number {
   if (frequency !== "minutely") return 1;
   return subhourSupported &&
     (newSandboxSubhourSupported ||
       sessionMode === "continue" ||
       executionTarget === "connected_host")
-    ? MIN_SUBHOUR_MINUTE_INTERVAL
+    ? subhourMinimum
     : MIN_HOURLY_MINUTE_INTERVAL;
 }
 
@@ -205,6 +210,7 @@ function parseVisualRule(parts: Map<string, string>): ScheduleModel | null {
     allowPastEnd: true,
     sessionMode: "continue",
     subhourSupported: true,
+    subhourMinimum: LOWEST_MINUTE_INTERVAL,
   }) === null
     ? model
     : null;
@@ -312,6 +318,7 @@ export function validateSchedule(
     executionTarget,
     subhourSupported = false,
     newSandboxSubhourSupported = false,
+    subhourMinimum = MIN_SUBHOUR_MINUTE_INTERVAL,
   }: {
     allowPastEnd?: boolean;
     now?: Date;
@@ -319,6 +326,7 @@ export function validateSchedule(
     executionTarget?: ScheduledTaskExecutionTarget;
     subhourSupported?: boolean;
     newSandboxSubhourSupported?: boolean;
+    subhourMinimum?: number;
   } = {},
 ): string | null {
   if (model.preset === "custom" && model.customFreq === "rule") {
@@ -347,6 +355,7 @@ export function validateSchedule(
       subhourSupported,
       executionTarget,
       newSandboxSubhourSupported,
+      subhourMinimum,
     );
     const maximum = model.customFreq === "minutely" ? MAX_MINUTE_INTERVAL : 366;
     if (!Number.isInteger(model.interval) || model.interval < minimum || model.interval > maximum) {

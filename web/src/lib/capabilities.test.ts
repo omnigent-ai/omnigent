@@ -548,6 +548,21 @@ it.each([
 });
 
 it.each([
+  [undefined, undefined],
+  [5, 5],
+  [10, 10],
+  [0, undefined],
+  [60, undefined],
+  [5.5, undefined],
+  ["5", undefined],
+])("parses the automation minimum interval %j as %j", async (advertised, expected) => {
+  expect(
+    (await probe({ scheduled_task_min_interval_minutes: advertised }))
+      .scheduled_task_min_interval_minutes,
+  ).toBe(expected);
+});
+
+it.each([
   [32000, 32000],
   [undefined, undefined],
   [0, undefined],
