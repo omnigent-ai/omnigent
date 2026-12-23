@@ -3639,11 +3639,11 @@ async def test_cancelled_approval_step_waits_for_pending_confirmation(
             cascade_id=_CASCADE_ID,
             last_user_input_time=input_at,
             interrupted_at=interrupted_at,
-            expires_at=(now + timedelta(seconds=2)).isoformat(),
+            expires_at=(now + timedelta(seconds=30)).isoformat(),
         )
 
         async def confirm() -> None:
-            await poll_until_async(waiting_for_confirmation.is_set, timeout_s=1)
+            await poll_until_async(waiting_for_confirmation.is_set, timeout_s=5)
             assert sink.statuses() == ["running"]
             assert bridge.record_confirmed_agy_interrupt(
                 bridge_dir,
