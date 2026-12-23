@@ -578,6 +578,12 @@ function serve({
     // Project settings' repository picker lists GitHub repos; none are connected here.
     if (path === "/v1/connections/github/repos" && method === "GET")
       return json({ connected: false, repos: [] });
+    // Project settings' MCP field reads the project's disabled servers; none are disabled here.
+    if (path === `${PROJECT}/mcp-disabled` && method === "GET")
+      return json({ project_id: PROJECT_ID, active_harnesses: [], disabled: [] });
+    // The MCP field suggests servers from the project's host; it reports none here.
+    if (/^\/v1\/hosts\/[^/]+\/mcp-servers$/.test(path) && method === "GET")
+      return json({ mcp_servers: [] });
     unhandled.push(`${method} ${path}`);
     return json(
       { error: { code: "not_found", message: `Unexpected request: ${method} ${path}` } },
