@@ -572,6 +572,8 @@ function serve({
       state.links = state.links.filter((link) => link.id !== path.slice(LINKS.length + 1));
       return json({ deleted: true });
     }
+    // Project settings' MCP services default lists the registry; it has no services here.
+    if (path === "/v1/mcp-registry/services" && method === "GET") return json({ data: [] });
     // The owner's ⋯ menu counts waiting mandate proposals; none wait here.
     if (path === `${PROJECT}/factory/mandate-proposals` && method === "GET")
       return json({ items: [], next_cursor: null });
