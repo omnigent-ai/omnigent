@@ -25,6 +25,7 @@ from omnigent.errors import (
     is_before_harness_start,
     is_cancelled_rpc_error,
     is_permission_denied_rpc_error,
+    is_unavailable_rpc_error,
     phase_for_code,
     restart_on_stale_cursor,
 )
@@ -88,6 +89,7 @@ def test_omnigent_error_with_harness_violation_code_returns_500() -> None:
         (ErrorCode.HOST_OFFLINE, 503),
         (ErrorCode.UPSTREAM_CANCELLED, 499),
         (ErrorCode.UPSTREAM_PERMISSION_DENIED, 403),
+        (ErrorCode.UPSTREAM_UNAVAILABLE, 503),
         (ErrorCode.STALE_CURSOR, 400),
         (ErrorCode.RATE_LIMITED, 429),
     ],
@@ -135,6 +137,7 @@ def test_every_error_code_has_a_concrete_category() -> None:
         (ErrorCode.WORKSPACE_MISSING, ErrorCategory.USER),
         (ErrorCode.UPSTREAM_CANCELLED, ErrorCategory.UPSTREAM),
         (ErrorCode.UPSTREAM_PERMISSION_DENIED, ErrorCategory.UPSTREAM),
+        (ErrorCode.UPSTREAM_UNAVAILABLE, ErrorCategory.UPSTREAM),
         (ErrorCode.STALE_CURSOR, ErrorCategory.USER),
         (ErrorCode.RATE_LIMITED, ErrorCategory.USER),
     ],
@@ -208,6 +211,7 @@ def test_every_error_code_has_an_impact() -> None:
         (ErrorCode.HOST_OFFLINE, ErrorImpact.TRANSIENT),
         (ErrorCode.WRONG_REPLICA, ErrorImpact.TRANSIENT),
         (ErrorCode.UPSTREAM_CANCELLED, ErrorImpact.TRANSIENT),
+        (ErrorCode.UPSTREAM_UNAVAILABLE, ErrorImpact.TRANSIENT),
         (ErrorCode.RATE_LIMITED, ErrorImpact.TRANSIENT),
         # Benign: a rejected request that leaves the session healthy.
         (ErrorCode.NOT_FOUND, ErrorImpact.BENIGN),
@@ -332,6 +336,14 @@ def test_is_cancelled_rpc_error_ignores_other_statuses() -> None:
     assert is_cancelled_rpc_error(_make_rpc_error(None)) is False
 
 
+def test_is_unavailable_rpc_error_matches_only_unavailable() -> None:
+    """A throttling or restarting dependency matches by shape; other statuses do not."""
+    assert is_unavailable_rpc_error(_make_rpc_error("UNAVAILABLE")) is True
+    assert is_unavailable_rpc_error(_make_rpc_error("CANCELLED")) is False
+    assert is_unavailable_rpc_error(_make_rpc_error(None)) is False
+    assert is_cancelled_rpc_error(_make_rpc_error("UNAVAILABLE")) is False
+
+
 def test_is_cancelled_rpc_error_requires_rpc_error_ancestry() -> None:
     """A non-RpcError exception never matches, even with a cancelled code()."""
 
@@ -396,16 +408,22 @@ def test_is_permission_denied_rpc_error_requires_rpc_error_ancestry() -> None:
     assert is_permission_denied_rpc_error(ValueError("nope")) is False
 
 
-def test_classify_exception_cancelled_rpc_is_transient_upstream() -> None:
-    """A peer-cancelled RPC buckets as a transient upstream blip, and its wire
-    code stays pinned (clients dispatch on the string)."""
+def test_classify_exception_cancelled_or_unavailable_rpc_is_transient_upstream() -> None:
+    """A peer-cancelled or unavailable RPC buckets as a transient upstream blip,
+    and the wire codes stay pinned (clients dispatch on the string)."""
     assert ErrorCode.UPSTREAM_CANCELLED == "upstream_cancelled"
     assert classify_exception(_make_rpc_error("CANCELLED")) == (
         ErrorCategory.UPSTREAM,
         ErrorImpact.TRANSIENT,
     )
-    # A non-cancelled RpcError keeps the honest UNKNOWN bucket.
+    # A throttling or restarting dependency reads the same way.
+    assert ErrorCode.UPSTREAM_UNAVAILABLE == "upstream_unavailable"
     assert classify_exception(_make_rpc_error("UNAVAILABLE")) == (
+        ErrorCategory.UPSTREAM,
+        ErrorImpact.TRANSIENT,
+    )
+    # Any other RpcError keeps the honest UNKNOWN bucket.
+    assert classify_exception(_make_rpc_error("INTERNAL")) == (
         ErrorCategory.UNKNOWN,
         ErrorImpact.UNKNOWN,
     )
@@ -446,6 +464,7 @@ def test_every_error_code_has_a_phase() -> None:
         (ErrorCode.INTERNAL_ERROR, ErrorPhase.UNKNOWN, False),
         (ErrorCode.UPSTREAM_CANCELLED, ErrorPhase.UNKNOWN, False),
         (ErrorCode.UPSTREAM_PERMISSION_DENIED, ErrorPhase.UNKNOWN, False),
+        (ErrorCode.UPSTREAM_UNAVAILABLE, ErrorPhase.UNKNOWN, False),
         (ErrorCode.RATE_LIMITED, ErrorPhase.UNKNOWN, False),
     ],
 )

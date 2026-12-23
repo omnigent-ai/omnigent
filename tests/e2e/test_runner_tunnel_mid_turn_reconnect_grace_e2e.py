@@ -795,7 +795,8 @@ def test_reconnect_to_another_replica_does_not_fail_the_turn(
         if stack.store_fault is not None:
             stack.store_fault.touch()
             response = stack.client.get(f"/v1/sessions/{session_id}")
-            assert response.status_code == 500, response.text
+            assert response.status_code == 503, response.text
+            assert response.json()["error"]["code"] == "upstream_unavailable"
             _poll_until(
                 lambda: (
                     "StatusCode.UNAVAILABLE: injected conversation backend outage"
@@ -946,7 +947,8 @@ def test_server_retired_tunnel_handoff_does_not_fail_the_turn_when_store_reads_f
         # A drains: its store reads fail before its disconnect grace runs out.
         stack.store_fault.touch()
         response = stack.client.get(f"/v1/sessions/{session_id}")
-        assert response.status_code == 500, response.text
+        assert response.status_code == 503, response.text
+        assert response.json()["error"]["code"] == "upstream_unavailable"
         _poll_until(
             lambda: (
                 "StatusCode.UNAVAILABLE: injected store read outage"

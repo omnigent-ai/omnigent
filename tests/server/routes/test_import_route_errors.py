@@ -637,7 +637,7 @@ class AuditRowTest(ImportPatchTestCase):
                 assert _DRIVER_ERROR not in response.text
                 assert self._final(operation)["error_id"] == error["error_id"]
 
-    def test_an_upstream_cancel_or_denial_keeps_the_servers_answer(self) -> None:
+    def test_an_upstream_cancel_denial_or_outage_keeps_the_servers_answer(self) -> None:
         # Not storage faults, so not `internal`: answered as on any other route.
         lenient = self.enterContext(
             TestClient(
@@ -653,6 +653,7 @@ class AuditRowTest(ImportPatchTestCase):
             for status_name, status, code in (
                 ("CANCELLED", 499, ErrorCode.UPSTREAM_CANCELLED),
                 ("PERMISSION_DENIED", 403, ErrorCode.UPSTREAM_PERMISSION_DENIED),
+                ("UNAVAILABLE", 503, ErrorCode.UPSTREAM_UNAVAILABLE),
             ):
                 with self.subTest(step=step, status=status_name):
                     with self._failing_statements(pattern, _make_rpc_error(status_name)):
@@ -706,11 +707,12 @@ class AuditRowTest(ImportPatchTestCase):
 
     def test_a_mapped_failure_in_a_host_session_is_internal(self) -> None:
         # One session's storage failure is that session's `internal`, even one the
-        # server would answer a whole request with (an upstream cancel or denial, an
-        # undecodable row, which is a ValueError and so not a malformed transcript).
+        # server would answer a whole request with (an upstream cancel, denial or outage,
+        # an undecodable row, which is a ValueError and so not a malformed transcript).
         errors: dict[str, Callable[[], Exception]] = {
             "cancelled": lambda: _make_rpc_error("CANCELLED"),
             "denied": lambda: _make_rpc_error("PERMISSION_DENIED"),
+            "unavailable": lambda: _make_rpc_error("UNAVAILABLE"),
             "undecodable": lambda: EnvelopeDecodeError("stored row is corrupt"),
         }
         for step, failing in (

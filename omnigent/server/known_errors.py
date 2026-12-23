@@ -14,6 +14,7 @@ from omnigent.errors import (
     OmnigentError,
     is_cancelled_rpc_error,
     is_permission_denied_rpc_error,
+    is_unavailable_rpc_error,
 )
 from omnigent.stores.conversation_store import ConversationNotFoundError
 from omnigent.util.uuid import InvalidUuidError
@@ -54,5 +55,10 @@ def known_exception_error(exc: BaseException, path: str) -> OmnigentError | None
             "service. Verify you still have access to the underlying "
             "resource, or ask an administrator to grant it.",
             code=ErrorCode.UPSTREAM_PERMISSION_DENIED,
+        )
+    if is_unavailable_rpc_error(exc):
+        return OmnigentError(
+            "A backing service is temporarily unavailable; please retry.",
+            code=ErrorCode.UPSTREAM_UNAVAILABLE,
         )
     return None

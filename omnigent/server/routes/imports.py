@@ -1057,8 +1057,8 @@ def _store_failures_classified(
     An ``OmnigentError`` or ``HTTPException`` is already a deliberate response
     (an unknown project, the owner check, the host-ownership 403/404) and passes
     through. So does an exception the server's handlers map to their own answer
-    (:func:`known_exception_error`: a malformed id's 404, an upstream cancel or
-    denial), unless the store classifies it.
+    (:func:`known_exception_error`: a malformed id's 404, an upstream cancel,
+    denial or outage), unless the store classifies it.
     """
     try:
         yield
