@@ -2929,7 +2929,7 @@ describe("Factory routing and opt-in", () => {
         betaAvailable: true,
         reviewerIds: [],
         reviewStage,
-        workRules: { format: 2, kinds: [], approvals: [] },
+        workRules: { format: 3, kinds: [], approvals: [] },
       });
       renderHome();
       const section = await openReviewerSection(
