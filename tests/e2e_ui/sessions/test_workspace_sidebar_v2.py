@@ -457,20 +457,23 @@ def test_all_tabs_groups_the_tabs_and_closes_them_by_row_and_by_group(
     expect(other.get_by_role("option", name=re.compile("Current"))).to_have_count(1)
 
 
-def test_a_new_strip_starts_on_the_new_tab_with_nothing_pinned(
+def test_a_new_strip_starts_with_nothing_pinned(
     page: Page, workspace_session: tuple[str, str]
 ) -> None:
-    """With Settings as shipped, a session's first strip pins no pages and shows its New tab."""
+    """With Settings as shipped, a session's first strip pins no pages: opening Files from the
+    tool strip opens no other page."""
     base_url, session_id = workspace_session
     _set_flag(page, True, settings_pins=True)
     _open_session(page, base_url, session_id, "desktop")
     open_right_rail(page)
     sidebar = page.get_by_role("complementary", name="Workspace")
     expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
-    new_tab = sidebar.get_by_role("tab", name="New tab", exact=True)
-    expect(new_tab).to_have_attribute("aria-selected", "true", timeout=30_000)
-    for page_name in ("Files", "Diffs", "Agents"):
-        expect(sidebar.get_by_role("tab", name=re.compile(rf"^{page_name}"))).to_have_count(0)
+    files_tab = sidebar.get_by_role("tab", name=re.compile(r"^Files"))
+    expect(files_tab).to_have_attribute("aria-selected", "true", timeout=30_000)
+    tabs = _search_tabs(page)
+    expect(tabs.get_by_role("option", name=re.compile(r"^Files"))).to_have_count(1)
+    for page_name in ("Diffs", "Agents"):
+        expect(tabs.get_by_role("option", name=re.compile(rf"^{page_name}"))).to_have_count(0)
 
 
 def test_a_new_strip_starts_on_the_settings_pinned_pages(
