@@ -317,11 +317,16 @@ async def test_composed_observer_keeps_subagent_notifier(monkeypatch, db_uri):
     remove_notifier = configure_subagent_block_notifier(store, None)
     event = {"type": "response.elicitation_request", "elicitation_id": "request"}
     pending_elicitations.record_publish("child", event)
-    primary.assert_called_once_with("child", event)
+    # The notifier holds the observer slot while installed; push still runs beside it.
+    primary.assert_not_called()
     push.assert_called_once_with("child", event)
     notifier.observe.assert_called_once_with("child", event)
     remove_notifier()
     assert notifier.close.call_count == 1
+    later = {"type": "response.elicitation_request", "elicitation_id": "later"}
+    pending_elicitations.record_publish("child", later)
+    primary.assert_called_once_with("child", later)
+    assert push.call_count == 2
     remove_push()
     pending_elicitations.reset_for_tests()
 
