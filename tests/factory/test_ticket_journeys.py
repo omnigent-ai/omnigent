@@ -1,11 +1,14 @@
-"""Ticket journeys through HTTP, project access, the service and the database."""
+"""Guards ticket journeys, structured asks and atomic validation through HTTP and real stores."""
 
+import hashlib
+import json
 import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import parse_qs
 
 import pytest
 import pytest_asyncio
@@ -13,11 +16,14 @@ import sqlalchemy as sa
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from omnigent.db.db_models import SqlProjectTicket, SqlProjectTicketSession
+from omnigent.errors import OmnigentError
 from omnigent.factory import ticket_store, tickets
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server import github_pr_status
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.stores.project_store.access import Grant, Page
 
 # Reuse the existing ASGI server fixtures.
 from tests._helpers.statements import recorded_statements
@@ -84,7 +90,7 @@ async def test_create_can_attach_an_external_link_without_changing_ordinary_tick
     created = await call("POST", title="Linked work", external_ref=url, user=agent)
     events = (await call("GET", f"/{created['id']}/events"))["data"]
     assert [event["kind"] for event in events] == ["created", "output"]
-    assert events[1]["payload"] == {"type": "link", "url": url}
+    assert events[1]["payload"] == {"type": "link", "url": url, "ticket_owner_id": ALICE}
     repeated = await call("POST", title="Linked work", external_ref=url)
     assert repeated["id"] != created["id"]
 
@@ -180,6 +186,193 @@ async def test_shared_roles_hold_their_levels_and_owner_gates(board: Any, db_uri
     assert board.factory.tickets.count_project_tickets(board.project) == before
     await call("POST", ":delete-all", user=_from_agent(db_uri, ALICE), status=403)
     assert (await call("POST", ":delete-all", user=AS_BOB))["remaining"] == 0
+
+
+async def test_follow_up_uses_source_owner_with_fresh_approvals(board: Any, db_uri: str) -> None:
+    from omnigent.factory.work_rules import software_template, work_rules_fingerprint
+
+    board.factory.settings.update(
+        board.project,
+        actor_user_id=ALICE,
+        changes={"work_rules": software_template().document()},
+        expected_config='"' + work_rules_fingerprint({}) + '"',
+    )
+    call = board.request
+    source = await call(
+        "POST",
+        title="Original request",
+        labels=[
+            {"key": "kind", "value": "feature"},
+            {"key": "product-ok"},
+            {"key": "risk-ok"},
+            {"key": "push-ok"},
+            {"key": "owner-ok", "value": "a" * 40},
+            {"key": "approved", "value": "a" * 40},
+        ],
+    )
+    before = board.factory.tickets.count_project_tickets(board.project)
+    for level, status in ((None, 404), (LEVEL_READ, 403)):
+        if level is not None:
+            _share(db_uri, board.project, level)
+        await call(
+            "POST", title="Refused", source_ticket_id=source["id"], user=AS_BOB, status=status
+        )
+    other_project = await _project(board.client, db_uri)
+    foreign = await board.client.post(
+        f"/v1/projects/{other_project}/tickets", headers=AS_ALICE, json={"title": "Private"}
+    )
+    assert foreign.status_code == 200
+    for source_id in (foreign.json()["id"], uuid.uuid4().hex, "not-an-id"):
+        refused = await call("POST", title="Refused", source_ticket_id=source_id, status=404)
+        assert refused["error"]["message"] == "Ticket not found"
+    for override in ("requested_by", "owner_id"):
+        await call(
+            "POST", title="Refused", source_ticket_id=source["id"], status=422, **{override: BOB}
+        )
+    assert board.factory.tickets.count_project_tickets(board.project) == before
+
+    board.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,factory_owner_handoffs"}
+    )
+    await call("POST", f"/{source['id']}/owner", owner_id=BOB, expected_owner_id=ALICE)
+    board.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    agent = _from_agent(db_uri, ALICE)
+    follow_up = await call(
+        "POST",
+        title="Follow-up",
+        source_ticket_id=source["id"],
+        related_ids=[source["id"]],
+        user=agent,
+    )
+    assert follow_up["requested_by"] == follow_up["owner_id"] == BOB
+    assert follow_up["labels"] == [] and follow_up["ask"] is None
+    assert follow_up["related_ids"] == [source["id"]]
+    events = (await call("GET", f"/{follow_up['id']}/events"))["data"]
+    assert len(events) == 1 and events[0]["kind"] == "created"
+    assert events[0]["user_id"] == ALICE and events[0]["session_id"] is not None
+    assert events[0]["payload"]["source_ticket_id"] == source["id"]
+    await call("PATCH", f"/{follow_up['id']}", add_labels=[{"key": "kind", "value": "feature"}])
+    gates = await call("GET", f"/{follow_up['id']}/sign-offs")
+    assert "product-ok" in {gate["key"] for gate in gates["pending"]}
+    original = await call("GET", f"/{source['id']}")
+    assert original["requested_by"] == ALICE and original["owner_id"] == BOB
+    assert original["labels"] == source["labels"]
+    asked = await call(
+        "POST",
+        title="Question about the source",
+        follow_up_for="source_owner",
+        user=agent,
+        source_ticket_id=source["id"],
+        labels=[{"key": "needs-human", "value": "What should we do next?"}],
+        external_ref="https://example.test/context",
+    )
+    assert asked["ask"]["responders"] == [BOB]
+    activity = (await call("GET", f"/{asked['id']}/events"))["data"]
+    assert [event["kind"] for event in activity] == ["created", "ask", "output"]
+
+    ordinary = await call("POST", title="Ordinary", user=agent)
+    assert ordinary["requested_by"] == ordinary["owner_id"] == ALICE
+    plain = (await call("GET", f"/{ordinary['id']}/events"))["data"]
+    assert "source_ticket_id" not in plain[0]["payload"]
+    _share(db_uri, board.project, LEVEL_MANAGE)
+    owner_follow_up = await call(
+        "POST",
+        title="Owner's follow-up",
+        source_ticket_id=ordinary["id"],
+        labels=[
+            {"key": "kind", "value": "feature"},
+            {"key": "risk", "value": "Review the rollout"},
+            {"key": "needs-human", "value": "product-ok please"},
+        ],
+        user=AS_BOB,
+    )
+    assert owner_follow_up["requested_by"] == owner_follow_up["owner_id"] == BOB
+    gates = await call("GET", f"/{owner_follow_up['id']}/sign-offs")
+    assert "product-ok" in {gate["key"] for gate in gates["pending"]}
+    assert owner_follow_up["ask"]["reason"] == "product-ok"
+    # A risk approval cannot settle the distinct product requirement.
+    partial = await call(
+        "POST", f"/{owner_follow_up['id']}/sign-offs", key="risk-ok", snapshot=gates["snapshot"]
+    )
+    assert {gate["key"] for gate in partial["pending"]} == {"product-ok"}
+    assert (await call("GET", f"/{owner_follow_up['id']}"))["ask"] is not None
+    # Related links are editable; persisted requester attribution remains unchanged.
+    await call("PATCH", f"/{owner_follow_up['id']}", related_ids=[])
+    gates = await call("GET", f"/{owner_follow_up['id']}/sign-offs")
+    assert "product-ok" in {gate["key"] for gate in gates["pending"]}
+    approved = await call(
+        "POST", f"/{owner_follow_up['id']}/sign-offs", key="product-ok", snapshot=gates["snapshot"]
+    )
+    assert approved["pending"] == []
+    assert (await call("GET", f"/{owner_follow_up['id']}"))["ask"] is None
+
+    # Automatic work on an owner-owned source follows that owner, irrespective of audit actor.
+    automatic_agent = _from_agent(db_uri, BOB)
+    automatic = await call(
+        "POST",
+        title="Automatic owner follow-up",
+        source_ticket_id=ordinary["id"],
+        user=automatic_agent,
+    )
+    assert automatic["requested_by"] == automatic["owner_id"] == ALICE
+    await call(
+        "PATCH",
+        f"/{automatic['id']}",
+        add_labels=[
+            {"key": "kind", "value": "feature"},
+            {"key": "risk", "value": "Review"},
+            {"key": "needs-human", "value": "risk-ok please"},
+        ],
+    )
+    automatic_gates = await call("GET", f"/{automatic['id']}/sign-offs")
+    assert {gate["key"] for gate in automatic_gates["pending"]} == {"risk-ok"}
+    audit = (await call("GET", f"/{automatic['id']}/events"))["data"][0]
+    assert audit["user_id"] == BOB and audit["session_id"] is not None
+    # The same agent explicitly filing for its human caller preserves that caller.
+    deliberate = await call(
+        "POST",
+        title="Human-directed follow-up",
+        source_ticket_id=ordinary["id"],
+        follow_up_for="caller",
+        user=_from_agent(db_uri, BOB),
+    )
+    assert deliberate["requested_by"] == deliberate["owner_id"] == BOB
+    await call("PATCH", f"/{deliberate['id']}", add_labels=[{"key": "kind", "value": "feature"}])
+    deliberate_gates = await call("GET", f"/{deliberate['id']}/sign-offs")
+    assert {gate["key"] for gate in deliberate_gates["pending"]} == {"product-ok"}
+    # Approval rules need only the persisted requester and labels, not provenance.
+    from omnigent.factory.signoffs import pending_sign_offs
+
+    for item, expected in ((automatic, {"risk-ok"}), (deliberate, {"product-ok"})):
+        stored = board.factory.tickets.get_ticket(board.project, item["id"])
+        assert stored is not None
+        assert (
+            set(
+                pending_sign_offs(
+                    stored.labels,
+                    requested_by=stored.requested_by,
+                    owner=ALICE,
+                    settings={"work_rules": software_template().document()},
+                )
+            )
+            == expected
+        )
+    await call(
+        "POST",
+        title="Invalid selection",
+        source_ticket_id=ordinary["id"],
+        follow_up_for=BOB,
+        status=422,
+    )
+    await call("POST", title="Missing source", follow_up_for="caller", status=400)
+    await call(
+        "POST",
+        title="Direct human source-owner selection",
+        source_ticket_id=ordinary["id"],
+        follow_up_for="source_owner",
+        user=AS_BOB,
+        status=400,
+    )
 
 
 async def test_ticket_owner_handoff_preserves_requester_and_rejects_stale_or_revoked_targets(
@@ -484,6 +677,98 @@ async def test_agent_text_is_redacted_and_audited_but_human_text_is_preserved(
     assert (await call("GET", human_path + "/pull-requests"))["data"] == [{"url": url.lower()}]
 
 
+async def test_activity_resolves_visible_person_mentions_without_changing_stored_comments(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call = board.request
+    _share(db_uri, board.project, LEVEL_EDIT)
+    ticket = await call("POST", title="Mention presentation")
+    text = f"Thanks @Bob. Keep `@Alice`, @{BOB}, and @unknown as written."
+
+    posted = await call("POST", f"/{ticket['id']}/comments", text=text)
+    expected = [
+        {"form": "bob", "label": "Bob"},
+        {"form": BOB, "label": "Bob"},
+    ]
+    assert posted["comment"]["payload"]["person_mentions"] == expected
+
+    stored = board.factory.tickets.list_events(board.project, ticket["id"]).items[-1]
+    assert stored.payload == {"text": text, "audience": "human", "ticket_owner_id": ALICE}
+    activity = (await call("GET", f"/{ticket['id']}/events"))["data"][-1]
+    assert activity["payload"]["person_mentions"] == expected
+
+    project = board.factory.project(board.project)
+    assert project is not None
+    hidden = "charlie@example.test"
+    board.factory.grant_project(project, hidden, LEVEL_READ, actor=ALICE)
+    hidden_comment = await call("POST", f"/{ticket['id']}/comments", text="Ask @Charlie.")
+    assert hidden_comment["comment"]["payload"]["person_mentions"] == [
+        {"form": "charlie", "label": "Charlie"}
+    ]
+    reader_activity = await call("GET", f"/{ticket['id']}/events", user=AS_BOB)
+    assert "person_mentions" not in reader_activity["data"][-1]["payload"]
+
+    reader_ticket = await call("POST", user=AS_BOB, title="Reader-owned ticket")
+    reader_comment = await call(
+        "POST", f"/{reader_ticket['id']}/comments", user=AS_BOB, text="Ask @Alice."
+    )
+    assert "person_mentions" not in reader_comment["comment"]["payload"]
+
+    control_ticket = await call("POST", title="No mention")
+    control_path = f"/{control_ticket['id']}"
+    with recorded_statements(db_uri) as baseline:
+        await call("POST", control_path + "/comments", text="No person mentioned")
+        await call("GET", control_path + "/events")
+
+    code_ticket = await call("POST", title="Code mention")
+    code_path = f"/{code_ticket['id']}"
+    with recorded_statements(db_uri) as code_statements:
+        await call("POST", code_path + "/comments", text="~~~\n@Bob\n~~~ and ``@Bob``")
+        await call("GET", code_path + "/events")
+    assert sum("project_shares" in statement for statement in code_statements) == sum(
+        "project_shares" in statement for statement in baseline
+    )
+
+    provider = board.factory._access_provider
+
+    def incomplete_grants(_project: Any, *, after: str | None, limit: int) -> Page[Grant]:
+        start = int(after or 0)
+        return Page(
+            [
+                Grant(user_id=f"member{index:03d}@example.test", level=LEVEL_READ)
+                for index in range(start, start + limit)
+            ],
+            str(start + limit),
+        )
+
+    truncated_ticket = await call("POST", title="Large membership")
+    truncated_path = f"/{truncated_ticket['id']}"
+    with monkeypatch.context() as patched:
+        patched.setattr(provider, "grants", incomplete_grants)
+        truncated_comment = await call(
+            "POST", truncated_path + "/comments", text="Ask @member000."
+        )
+        assert "person_mentions" not in truncated_comment["comment"]["payload"]
+        truncated_activity = (await call("GET", truncated_path + "/events"))["data"][-1]
+        assert truncated_activity["payload"] == {
+            "text": "Ask @member000.",
+            "audience": "human",
+            "ticket_owner_id": ALICE,
+        }
+
+    def fail_grants(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("lookup unavailable")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(provider, "grants", fail_grants)
+        fallback = await call("GET", f"/{ticket['id']}/events")
+        assert fallback["data"][-1]["payload"] == {
+            "text": "Ask @Charlie.",
+            "audience": "human",
+            "ticket_owner_id": ALICE,
+        }
+
+
 async def test_search_and_owner_filters_page_at_the_public_maximum(board: Any) -> None:
     """Guards public search and paging; request parsing and database continuation interact."""
     call = board.request
@@ -518,6 +803,110 @@ async def test_search_and_owner_filters_page_at_the_public_maximum(board: Any) -
     await call("GET", "?owner=missing&after=" + owner["next_cursor"], status=400)
     await call("GET", "/search?q=login&after=x:y", status=400)
     await call("GET", "/lanes?group=owner&after=" + "x" * 1401, status=422)
+
+
+async def test_number_search_puts_the_named_ticket_first_without_longer_numbers(
+    board: Any, server: Any, db_uri: str
+) -> None:
+    """Guards number search: direct read, exact-number mentions, access and word search."""
+    call = board.request
+    made = [await call("POST", title=f"Filler {index}") for index in range(12)]
+    target = made[1]
+    number = target["number"]
+    assert number is not None
+    longer = await call(
+        "POST", title="Release notes", description=f"Production T-{number}65 rolled out"
+    )
+    mention = await call(
+        "POST",
+        title="Follow-up",
+        description=f"Supersedes T-{number}3. " + "Notes. " * 60 + f"Blocked on #{number} today",
+    )
+    newest = await call("POST", title=f"Retry T{number}")
+    await call("PATCH", "/" + target["id"], stage_id="done", comment=FINAL, final=True)
+    for form in (f"T-{number}", f"t-{number}", f"T{number}", f"#{number}", f" T-{number} "):
+        found = (await call("GET", "/search?q=" + form.replace("#", "%23")))["data"]
+        assert found[0]["id"] == target["id"], form
+        assert sorted(item["id"] for item in found[1:]) == sorted([newest["id"], mention["id"]])
+        assert found[0]["match"] == {"field": "number", "snippet": ""}
+        quoted = next(item for item in found if item["id"] == mention["id"])
+        assert quoted["match"]["snippet"].endswith(f"Blocked on #{number} today")
+    counts = (await call("GET", f"/summary?q=T-{number}"))["stages"]
+    assert {stage["id"]: stage["count"] for stage in counts if stage["count"]} == {
+        "open": 2,
+        "done": 1,
+    }
+    expected = [item["id"] for item in found]
+    owned = (await call("GET", f"/search?q=T-{number}&owner={ALICE}"))["data"]
+    assert [item["id"] for item in owned] == expected
+    assert (await call("GET", f"/search?q=T-{number}&owner=missing"))["data"] == []
+    assert (await call("GET", "/search?q=T-999"))["data"] == []
+    words = (await call("GET", f"/search?q=production+T-{number}65"))["data"]
+    assert [item["id"] for item in words] == [longer["id"]]
+    fillers = (await call("GET", "/search?q=filler&limit=50"))["data"]
+    assert sorted(item["id"] for item in fillers) == sorted(item["id"] for item in made)
+    assert all(item["match"]["field"] == "title" for item in fillers)
+    for filtered in ("", f"&owner={ALICE}"):
+        cursor, pages = None, []
+        while True:
+            suffix = f"&after={cursor}" if cursor else ""
+            page = await call("GET", f"/search?q=T-{number}&limit=1{filtered}{suffix}")
+            assert len(page["data"]) <= 1
+            pages += [item["id"] for item in page["data"]]
+            if not (cursor := page["next_cursor"]):
+                break
+        assert pages == expected, filtered
+    # Servers that predate number search refuse its cursors with their usual 400.
+    first = await call("GET", f"/search?q=T-{number}&limit=1&owner={ALICE}")
+    plain = await call("GET", f"/search?q=T-{number}&limit=1")
+    old_mark = _main_search_mark(board.project, f"t-{number}", ALICE)
+    for refused, fingerprint in ((first, old_mark), (plain, None)):
+        with pytest.raises(OmnigentError):
+            tickets._store_cursor(refused["next_cursor"], fingerprint)
+    await call("GET", f"/search?q=T-{number}", user=AS_BOB, status=404)
+
+
+def _main_search_mark(project: str, term: str, owner: str | None) -> str:
+    """The filtered-search cursor fingerprint servers without number search compute."""
+    scope = [0, project, ALICE, "search", None, [term], None, owner]
+    return hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()[:16]
+
+
+async def test_number_search_continues_an_older_servers_cursor_without_skipping(
+    board: Any, db_uri: str
+) -> None:
+    """Guards rolling deploys: an older server's search cursor loses no ticket here."""
+    call = board.request
+    order = (15, 14, 12)
+    ids = {}
+    for number in range(1, 16):
+        title = "Work T-12" if number in order else f"Filler {number}"
+        ids[number] = (await call("POST", title=title))["id"]
+    # Each match gets its own creation second, the highest number newest, as on a real board.
+    stamps = {number: 1_700_000_000 + number for number in order}
+    with sa.create_engine(db_uri).begin() as connection:
+        for number, stamp in stamps.items():
+            connection.execute(
+                sa.update(SqlProjectTicket)
+                .where(SqlProjectTicket.id == ids[number])
+                .values(created_at=stamp)
+            )
+    matches = [ids[number] for number in order]
+    resume = f"{stamps[order[0]]}:{matches[0]}"
+    mark = _main_search_mark(board.project, "t-12", ALICE)
+    for filtered, cursor, old_mark in (
+        ("", resume, None),
+        (f"&owner={ALICE}", f"f1.{mark}.{resume}", mark),
+    ):
+        delivered = [matches[0]]
+        while cursor:
+            page = await call("GET", f"/search?q=T-12&limit=1{filtered}&after={cursor}")
+            delivered += [item["id"] for item in page["data"]]
+            if cursor := page["next_cursor"]:
+                # Every cursor this server hands out is one an older server refuses.
+                with pytest.raises(OmnigentError):
+                    tickets._store_cursor(cursor, old_mark)
+        assert delivered == matches, filtered
 
 
 async def test_activity_capacity_preserves_stage_moves_and_final_updates(
@@ -618,6 +1007,27 @@ async def test_outputs_are_distinct_and_activity_cursors_resume_in_both_directio
     assert (await call("GET", ticket + "/related"))["data"] == []
 
 
+async def test_activity_position_window_pages_backwards(board: Any, db_uri: str) -> None:
+    # Guards exclusive position bounds and reverse cursors with one bounded listing query.
+    call = board.request
+    ticket = "/" + (await call("POST", title="Long discussion"))["id"]
+    for index in range(12):
+        await call("POST", ticket + "/comments", text=f"Update {index}")
+
+    window = ticket + "/events?newest_first=true&before_position=10&limit=3"
+    with recorded_statements(db_uri) as statements:
+        page = await call("GET", window)
+    assert sum("FROM project_ticket_events" in sql for sql in statements) == 1
+    assert [event["position"] for event in page["data"]] == [9, 8, 7]
+    assert page["next_cursor"]
+    resumed = await call("GET", window + "&after=" + page["next_cursor"])
+    assert [event["position"] for event in resumed["data"]] == [6, 5, 4]
+
+    page = await call("GET", ticket + "/events?since_position=3&before_position=8")
+    assert [event["position"] for event in page["data"]] == [4, 5, 6, 7]
+    assert page["next_cursor"] is None
+
+
 async def test_cleanup_keeps_committed_batches(
     board: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -627,6 +1037,8 @@ async def test_cleanup_keeps_committed_batches(
         await board.request("POST", "/" + ticket + "/comments", text="History")
     store = board.factory.tickets
     batches = 0
+    hints: list[Any] = []
+    stop = board.factory.on_ticket_activity(hints.append)
 
     def interrupted(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
         nonlocal batches
@@ -647,7 +1059,10 @@ async def test_cleanup_keeps_committed_batches(
                 await board.request("POST", ":delete-all")
         finally:
             sa.event.remove(store._engine, "before_cursor_execute", interrupted)
+            stop()
     assert len(store.list_events(board.project, ticket).items) == 2
+    # The committed batch still reaches open panels: one whole-project hint.
+    assert [(hint.project_id, hint.ticket_ids) for hint in hints] == [(board.project, None)]
     assert (await board.request("POST", ":delete-all")) == {
         "deleted": 1,
         "removed_rows": 3,
@@ -786,14 +1201,17 @@ async def test_kind_grouping_pages_counts_and_gates(
     )
     store = board.factory.tickets
     settings_path = f"/v1/projects/{board.project}/factory"
-    rules = (await board.client.get(settings_path, headers=AS_ALICE)).json()["work_rules"]
+    opened = await board.client.get(settings_path, headers=AS_ALICE)
+    rules = opened.json()["software_template"]
     for entry in rules["kinds"]:
         if entry["id"] == "bug":
             entry["name"] = "Defect"
-        elif entry["id"] == "feature":
+        if entry["id"] == "feature":
             entry["name"] = "Enhancement"
     configured = await board.client.patch(
-        settings_path + "/settings", headers=AS_ALICE, json={"work_rules": rules}
+        settings_path + "/settings",
+        headers={**AS_ALICE, "If-Match": opened.headers["ETag"]},
+        json={"work_rules": rules},
     )
     assert configured.status_code == 200, configured.text
     seeds = []
@@ -835,17 +1253,19 @@ async def test_kind_grouping_pages_counts_and_gates(
             actor=ticket_store.EventActor(user_id=ALICE),
         )
         seeds.append((ticket, "feature" if kind == "feature" else None, False))
+    incident = ""
     if scenario == "custom":
-        rules["kinds"].append({"id": "incident", "name": "Incident"})
+        fingerprint = configured.json()["work_rules_fingerprint"]
         configured = await board.client.patch(
-            settings_path + "/settings", headers=AS_ALICE, json={"work_rules": rules}
+            settings_path + "/settings",
+            headers={**AS_ALICE, "If-Match": f'"{fingerprint}"'},
+            json={"work_rules": {"action": "add", "value": "Incident"}},
         )
         assert configured.status_code == 200, configured.text
+        incident = configured.json()["work_rules"]["kinds"][-1]["id"]
         unclassified = seeds[-2][0]
-        await call(
-            "PATCH", "/" + unclassified.id, add_labels=[{"key": "kind", "value": "incident"}]
-        )
-        seeds[-2] = (store.get_ticket(board.project, unclassified.id), "incident", False)
+        await call("PATCH", "/" + unclassified.id, add_labels=[{"key": "kind", "value": incident}])
+        seeds[-2] = (store.get_ticket(board.project, unclassified.id), incident, False)
     if scenario == "malformed":
         with store._session_immediate("seed_legacy_kind_metadata") as session:
             row = session.get(SqlProject, (0, board.project))
@@ -868,6 +1288,18 @@ async def test_kind_grouping_pages_counts_and_gates(
     if scenario == "tenant":
         for workspace, project in ((17, board.project), (0, uuid.uuid4().hex)):
             with workspace_scope(workspace):
+                with store._engine.begin() as connection:
+                    connection.execute(
+                        sa.insert(SqlProject).values(
+                            workspace_id=workspace,
+                            id=project,
+                            name=f"Tenant project {workspace}",
+                            user_id=ALICE,
+                            created_at=0,
+                            updated_at=None,
+                            config=None,
+                        )
+                    )
                 store.create_ticket(
                     project,
                     title="Other tenant or project",
@@ -892,7 +1324,7 @@ async def test_kind_grouping_pages_counts_and_gates(
         {"value": "", "no_value": True},
     ]
     if scenario == "custom":
-        expected_lanes.insert(-1, {"value": "incident", "label": "Incident"})
+        expected_lanes.insert(-1, {"value": incident, "label": "Incident"})
     assert lanes["lanes"] == expected_lanes
     action = {"owner": BOB} if scenario == "yours" else {"needs": needs} if needs else {}
     eligible = [
@@ -985,7 +1417,14 @@ async def test_ticket_watch_gates(server: Any, db_uri: str, header: str | None) 
         actor=ticket_store.EventActor(user_id=ALICE),
     )
     headers = {**AS_ALICE, **({header: "present"} if header else {})}
-    listeners, allowed = len(runtime._ticket_listeners), header is None
+
+    def watched() -> bool:
+        return any(
+            key_project == project for _workspace, key_project in runtime._activity_by_project
+        )
+
+    allowed = header is None
+    assert not watched()
     watch = {
         "type": "watch",
         "session_ids": [],
@@ -1001,14 +1440,14 @@ async def test_ticket_watch_gates(server: Any, db_uri: str, header: str | None) 
                 snapshots, deadline = 0, time.monotonic() + 5
                 while snapshots < 2:
                     snapshots += receive_json_before(socket, deadline)["type"] == "snapshot"
-                assert len(runtime._ticket_listeners) == listeners + 1
+                assert watched()
         else:
             with pytest.raises(WebSocketDisconnect) as rejected:
                 with TestClient(app).websocket_connect("/v1/factory/updates", headers=headers):
                     pytest.fail("Agent requests must be rejected before accepting the socket")
             assert rejected.value.code == 1008
         assert any("FROM project_tickets" in sql for sql in statements) is allowed
-    assert len(runtime._ticket_listeners) == listeners
+    assert not watched()
     # Old ticket watch fields must not disrupt ordinary session snapshots or read Factory data.
     with TestClient(app).websocket_connect("/v1/sessions/updates", headers=headers) as socket:
         with recorded_statements(db_uri) as statements:
@@ -1017,7 +1456,7 @@ async def test_ticket_watch_gates(server: Any, db_uri: str, header: str | None) 
                 "type": "snapshot",
                 "items": [],
             }
-            assert len(runtime._ticket_listeners) == listeners
+            assert not watched()
         assert not any("FROM project_tickets" in sql for sql in statements)
 
 
@@ -1074,10 +1513,11 @@ async def test_list_card_status_preserves_session_privacy(
     expect_respond: bool,
 ) -> None:
     """Guards four-session truncation, independent access and Respond against the panel rules."""
-    from omnigent.db.db_models import SqlProjectTicketSession
-    from omnigent.db.utils import now_epoch
+    from omnigent.db.db_models import SqlConversation, SqlProjectTicketSession
+    from omnigent.db.utils import get_or_create_engine, now_epoch
     from omnigent.factory.ticket_store import EventActor
     from omnigent.server.auth import SharingMode
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
     from tests.server.test_project_access_provider import _seed_session
 
@@ -1104,10 +1544,20 @@ async def test_list_card_status_preserves_session_privacy(
                 .values(created_at=now + index)
             )
     sessions.touch_runner_liveness(["roster-runner"], now)
+    # A session the caller can read but that has no title, agent or role name isn't redacted.
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlConversation)
+            .where(SqlConversation.workspace_id == 0, SqlConversation.id == linked[1])
+            .values(title="", agent_id=None)
+        )
     role = board.factory.identities.create_identity(
         board.project, actor_user_id=ALICE, name="Builder"
     )
     board.factory.identities.set_active_session(board.project, role.id, linked[3])
+    # The role's earlier session keeps its label but no longer carries the role's name.
+    for session_id in (linked[1], linked[3]):
+        sessions.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
     await board.request("PATCH", f"/{ticket['id']}", add_labels=[{"key": "needs-human"}])
     # Keep the existing routed ask's origin on the linked session.
     board.factory.tickets.append_event(
@@ -1130,16 +1580,32 @@ async def test_list_card_status_preserves_session_privacy(
         "running",
     ]
     assert agents[0]["name"] == "Builder" and agents[0]["raised_ask"] is expect_raised
+    assert agents[0]["identity_id"] == role.id and agents[0]["redacted"] is False
     assert agents[0]["can_respond"] is expect_respond and agents[0]["last_update"] is not None
     assert agents[1] == {
         "session_id": linked[2],
         "name": None,
+        "identity_id": None,
+        "redacted": True,
         "state": "unknown",
         "last_update": None,
         "raised_ask": False,
         "can_respond": False,
     }
-    assert agents[2]["name"] == "test-agent" and agents[2]["raised_ask"] is False
+    assert agents[2]["name"] is None and agents[2]["redacted"] is False
+    assert agents[2]["identity_id"] is None and agents[2]["raised_ask"] is False
+    # The card's tooltip reads every link's name later, under the same session access.
+    named = (await board.request("GET", f"/{ticket['id']}/sessions?names=true"))["data"]
+    assert {
+        row["session_id"]: (row["name"], row["identity_id"], row["redacted"]) for row in named
+    } == {
+        linked[3]: ("Builder", role.id, False),
+        linked[2]: (None, None, True),
+        linked[1]: (None, None, False),
+        linked[0]: ("test-agent", None, False),
+    }
+    plain = (await board.request("GET", f"/{ticket['id']}/sessions"))["data"]
+    assert all("name" not in row for row in plain)
     assert agents[2]["can_respond"] is False
     await board.request("PATCH", f"/{ticket['id']}", remove_labels=["needs-human"])
     answered = (await board.request("GET"))["data"][0]["card_status"]["agents"]
@@ -1226,12 +1692,641 @@ async def test_list_card_wait_contract(board: Any, reason: Any, waiting: Any, ki
             }
 
 
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "quiet",
+        "moving",
+        "reminded",
+        "waiting",
+        "untimed-wait",
+        "subagents",
+        "failed-background",
+        "overflow",
+    ],
+)
+async def test_list_card_stall_clock_follows_the_scanner(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    """Guards the card's stall clock: the scanner's activity signal, skipping its own reminders."""
+    from omnigent.factory.assignees import identity_assignee
+    from omnigent.factory.board_scan import SYSTEM_ACTOR, SYSTEM_MESSAGE_PREFIX
+    from omnigent.factory.ticket_store import EventActor
+
+    real_now = ticket_store.now_epoch
+    long_ago = real_now() - 3 * 3600
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: long_ago)
+    role = board.factory.identities.create_identity(
+        board.project, actor_user_id=ALICE, name="Builder"
+    )
+    labels = [{"key": "assignee", "value": identity_assignee(role.id)}]
+    if scenario == "waiting":
+        labels.append({"key": "waiting", "value": "2030-01-01T10:00Z Later"})
+    if scenario == "untimed-wait":
+        labels.append({"key": "waiting", "value": "tomorrow Check the schema"})
+    ticket = board.factory.tickets.create_ticket(
+        board.project,
+        title="Stuck work",
+        description="",
+        stage_id="in_progress",
+        actor=EventActor(user_id=ALICE),
+        labels=labels,
+    )
+    monkeypatch.setattr(ticket_store, "now_epoch", real_now)
+    if scenario == "moving":
+        await board.request("POST", f"/{ticket.id}/comments", text="Still on it")
+    if scenario in ("subagents", "failed-background", "overflow"):
+        from omnigent.db.utils import now_epoch
+        from omnigent.stores.conversation_store.sqlalchemy_store import (
+            SqlAlchemyConversationStore,
+        )
+        from tests.server.test_project_access_provider import _seed_session
+
+        # The one linked session is waiting on its sub-agents, or its turn failed while its
+        # background work still runs: either way, work is still going on.
+        # For overflow, three readable idle sessions fill the card's sample while the oldest
+        # link, outside it, still runs.
+        sessions = SqlAlchemyConversationStore(db_uri)
+        states = {
+            "subagents": ["waiting"],
+            "failed-background": ["failed"],
+            "overflow": ["running", "idle", "idle", "idle"],
+        }[scenario]
+        linked = []
+        for state in states:
+            session_id = _seed_session(db_uri, ALICE)
+            linked.append(session_id)
+            sessions.set_conversation_project(session_id, board.project)
+            sessions.set_runner_id(session_id, "busy-runner")
+            sessions.set_session_live_status(session_id, state)
+            if scenario == "failed-background":
+                sessions.set_background_work_running(session_id, True, runner_id="busy-runner")
+            await board.request("PUT", f"/{ticket.id}/sessions/{session_id}")
+            # Links are sampled newest first, so each one is made a second after the last.
+            with board.factory.tickets._engine.begin() as connection:
+                connection.execute(
+                    sa.update(SqlProjectTicketSession)
+                    .where(SqlProjectTicketSession.session_id == session_id)
+                    .values(created_at=now_epoch() + len(linked))
+                )
+        sessions.touch_runner_liveness(["busy-runner"], now_epoch())
+    if scenario == "reminded":
+        board.factory.tickets.append_scan_reminder(
+            ticket,
+            event_id=uuid.uuid4().hex,
+            actor=EventActor(user_id=ALICE, agent_id=SYSTEM_ACTOR),
+            text=SYSTEM_MESSAGE_PREFIX + "The ticket has stalled.",
+        )
+    listed = (await board.request("GET"))["data"][0]
+    stall = listed["card_status"]["stall"]
+    if scenario == "overflow":
+        assert listed["card_status"]["agents_total"] == 4 and stall is None
+        # With the running session unlinked, every link is in view and idle.
+        await board.request("DELETE", f"/{ticket.id}/sessions/{linked[0]}")
+        assert (await board.request("GET"))["data"][0]["card_status"]["stall"] is not None
+    elif scenario in ("waiting", "subagents", "failed-background"):
+        assert stall is None
+    elif scenario == "untimed-wait":
+        # An untimed wait's clock runs from the last activity, and shows the day it waits.
+        assert stall == {"idle_since": long_ago, "after_s": 24 * 3600}
+    elif scenario == "quiet" or scenario == "reminded":
+        assert stall == {"idle_since": long_ago, "after_s": 1800}
+    else:
+        assert stall["after_s"] == 1800 and stall["idle_since"] > long_ago
+
+
+@pytest.mark.parametrize(
+    ("text", "kind", "expected"),
+    [
+        ("/side explain this", "side", "explain this"),
+        ("!pwd", "shell", "pwd"),
+        ("/goal finish the task", "goal", "finish the task"),
+    ],
+    ids=["side", "shell", "goal"],
+)
+async def test_role_backlog_preserves_codex_control_commands(
+    text: str, kind: str, expected: str
+) -> None:
+    """Guard command classification and cooldown when an assigned role is stalled."""
+    from omnigent.entities import Conversation
+    from omnigent.factory.backlog import RoleBacklog
+    from omnigent.harnesses.codex_native.shell_input import (
+        shell_command_from_content,
+    )
+    from omnigent.harnesses.codex_native.side_chat import side_chat_question_from_content
+    from omnigent.inner.codex_goal_command import goal_objective_from_content
+    from omnigent.inner.native_attachments import framework_notices
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    now = int(time.time())
+    conversation = Conversation(
+        id="session_example",
+        root_conversation_id="session_example",
+        created_at=now,
+        updated_at=now,
+        project_id="project_example",
+        harness_override="codex-native",
+        labels={PROJECT_IDENTITY_LABEL_KEY: "role_example"},
+    )
+    backlog = RoleBacklog()
+    backlog.enabled = lambda: True
+    backlog.observe(
+        conversation.project_id, "stalled_work", conversation.id, "generation", True, now
+    )
+    original = [{"type": "input_text", "text": text}]
+    forwarded = await backlog.content(conversation, original, (), "codex-native")
+    parsers = {
+        "side": side_chat_question_from_content,
+        "shell": shell_command_from_content,
+        "goal": goal_objective_from_content,
+    }
+    assert not framework_notices(forwarded)
+    assert forwarded == original
+    parsed = parsers[kind](forwarded)
+    assert parsed == expected
+    backlog.delivered(conversation, forwarded, context_injected=False)
+    assert not backlog.notes
+    assert not backlog.attempts
+    plain = [{"type": "input_text", "text": "Read the waiting messages"}]
+    assert framework_notices(await backlog.content(conversation, plain, (), "codex-native"))
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "behind-session",
+        "delayed-receipt",
+        "sdk-blocked",
+        "native-turn-failed",
+        "healthy-session",
+        "completed-before-forward",
+        "factory-off",
+        "native-injected",
+        "native-dropped",
+        "native-unsupported",
+        "native-unconfirmed",
+        "native-buffered",
+        "native-no-receipt",
+        "native-live",
+    ],
+)
+async def test_role_backlog_note_and_router_grace(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    """Guard delivery-only notes, cooldown and scanner grace across the real event route."""
+    import asyncio
+
+    import httpx
+    from fastapi import HTTPException
+    from starlette.datastructures import Headers
+
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.factory.assignees import identity_assignee
+    from omnigent.factory.board_scan import BoardScan, reminder_id
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.inner.native_attachments import framework_context_ids, framework_notices
+    from omnigent.runner.transports.ws_tunnel.frames import CAP_NATIVE_STREAM_RECOVERY
+    from omnigent.server.routes._sessions.common import _runner_relay_tasks
+    from omnigent.server.routes._sessions.orchestration import _forward_native_terminal_message
+    from omnigent.server.schemas import SessionEventInput
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from tests._helpers.polling import poll_until_async
+    from tests.server.helpers import (
+        create_test_agent,
+        register_test_runner,
+    )
+
+    clock = [int(time.time())]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    factory, app = board.factory, board.app
+    role = factory.identities.create_identity(board.project, actor_user_id=ALICE, name="Builder")
+    agent = await create_test_agent(board.client, user=ALICE)
+    store, inputs = factory.conversation_store, app.state.session_inputs
+    for identity in (LEAD_IDENTITY_UUID, role.id):
+        created = await board.client.post(
+            "/v1/sessions",
+            headers=AS_ALICE,
+            json={"agent_id": agent["id"], "project_id": board.project},
+        )
+        assert created.status_code == 201, created.text
+        session = created.json()["id"]
+        store.update_conversation(
+            session,
+            harness_override="claude-sdk"
+            if scenario in ("behind-session", "sdk-blocked")
+            else "openai-agents",
+        )
+        store.set_conversation_project(session, board.project)
+        store.set_labels(session, {PROJECT_IDENTITY_LABEL_KEY: identity})
+        factory.identities.set_active_session(board.project, identity, session)
+    clock[0] -= 3600 if scenario != "healthy-session" else 0
+    ticket = await board.request(
+        "POST",
+        title="Stuck work",
+        stage_id="in_progress",
+        labels=[{"key": "assignee", "value": identity_assignee(role.id)}],
+    )
+    deleted_ticket = None
+    if scenario == "completed-before-forward":
+        deleted_ticket = await board.request(
+            "POST",
+            title="Removed work",
+            stage_id="in_progress",
+            labels=[{"key": "assignee", "value": identity_assignee(role.id)}],
+        )
+    for index in range(
+        0 if scenario == "completed-before-forward" else 5 if scenario != "healthy-session" else 1
+    ):
+        await inputs.enqueue(
+            session,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": f"Waiting message {index}"}],
+                },
+            ),
+            user_id=ALICE,
+            headers=Headers(),
+            first=False,
+        )
+    clock[0] += 3600 if scenario != "healthy-session" else 0
+    existing = app.state.factory_push._board_scan
+    scanner = BoardScan(
+        factory,
+        existing._owner_scope,
+        existing._digest_writes,
+        existing._router,
+        clock=lambda: clock[0],
+        monotonic=lambda: clock[0],
+    )
+    if scenario == "factory-off":
+        await scanner.maybe_scan(leased=False)
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "-factory"})
+    with recorded_statements(db_uri) as scan_sql:
+        await scanner.maybe_scan(leased=False)
+    if scenario == "factory-off":
+        assert scan_sql == []
+    clock[0] += 1200  # The note lands well after the scanner's first role reminder.
+    if scenario == "completed-before-forward":
+        assert deleted_ticket is not None
+        assert (current_workspace_id(), board.project, ticket["id"]) in factory.backlog.stalls
+        assert (
+            current_workspace_id(),
+            board.project,
+            deleted_ticket["id"],
+        ) in factory.backlog.stalls
+        await board.request(
+            "PATCH", f"/{ticket['id']}", stage_id="done", comment=FINAL, final=True
+        )
+        assert await asyncio.to_thread(factory.delete_ticket, board.project, deleted_ticket["id"])
+        clock[0] += 61
+        await scanner.maybe_scan(leased=False)
+        await inputs.enqueue(
+            session,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Fresh message"}],
+                },
+            ),
+            user_id=ALICE,
+            headers=Headers(),
+            first=False,
+        )
+    store.set_runner_id(session, "backlog-runner")
+    # The delayed receipt row drives acceptance explicitly, with no live runner.
+    if scenario != "delayed-receipt":
+        register_test_runner(
+            app,
+            "backlog-runner",
+            owner=ALICE,
+            harnesses=["openai-agents", "claude-sdk"],
+            capabilities=[CAP_NATIVE_STREAM_RECOVERY],
+        )
+    received = []
+    conversation = store.get_conversation(session)
+    waiting = store.list_pending_inputs(session)
+    original = [{"type": "input_text", "text": "Read the waiting ticket"}]
+    if scenario not in ("healthy-session", "factory-off", "completed-before-forward"):
+        preview = await factory.backlog.content(conversation, original, waiting, "openai-agents")
+        assert framework_notices(preview)
+        clock[0] += 60
+        assert not framework_notices(
+            await factory.backlog.content(conversation, original, waiting, "openai-agents")
+        )
+        assert all(not stall.noted_at for stall in factory.backlog.stalls.values())
+        if scenario != "delayed-receipt":
+            factory.backlog.release(conversation, preview)
+    collision = ticket["id"][:-1]
+
+    release, report_turn, turn_reported = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class RunnerStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"type": "session.heartbeat"}\n\n'
+            await report_turn.wait()
+            blocked = scenario == "sdk-blocked"
+            event = {
+                "type": "response.failed" if blocked else "response.completed",
+                "response": {"id": "resp_backlog", "status": "failed" if blocked else "completed"},
+            }
+            if blocked:
+                event["error"] = {
+                    "code": "setup_failed",
+                    "message": "Turn blocked before model delivery",
+                }
+            else:
+                event.update(
+                    framework_context_injected=True,
+                    framework_context_ids=list(framework_context_ids(received[0]["content"])),
+                )
+            yield ("data: " + json.dumps(event) + "\n\n").encode()
+            turn_reported.set()
+            await release.wait()
+            yield b"data: [DONE]\n\n"
+
+    async def answer(request: Any) -> Any:
+        if request.url.path.endswith("/stream"):
+            return httpx.Response(200, stream=RunnerStream())
+
+        if request.url.path.endswith("/events"):
+            event = json.loads(request.content)
+            received.append(event)
+            if len(received) == 1 and framework_notices(event.get("content")):
+                factory.backlog.observe(
+                    board.project, collision, session, "generation", True, clock[0]
+                )
+            if scenario in ("native-injected", "native-dropped", "native-unsupported"):
+                if len(received) == 1:
+                    assert request.url.params.get("stream") == "true"
+                return httpx.Response(
+                    200,
+                    text="data: "
+                    + json.dumps(
+                        {
+                            "type": "response.completed",
+                            "framework_context_injected": None
+                            if scenario == "native-unsupported"
+                            else scenario == "native-injected",
+                        }
+                    )
+                    + "\n\n",
+                    headers={"content-type": "text/event-stream"},
+                )
+            if scenario == "native-turn-failed" and len(received) == 1:
+                return httpx.Response(
+                    200,
+                    text=(
+                        'data: {"type":"response.failed",'
+                        '"error":{"message":"Context insert unacknowledged",'
+                        '"undelivered":true}}\n\n'
+                    ),
+                    headers={"content-type": "text/event-stream"},
+                )
+            if scenario in ("native-unconfirmed", "native-buffered"):
+                if len(received) == 1:
+                    assert request.url.params.get("stream") == "true"
+                if scenario == "native-buffered":
+                    return httpx.Response(
+                        202,
+                        json={
+                            "status": "buffered",
+                            "detail": "Message buffered; active turn will process it.",
+                        },
+                    )
+                return httpx.Response(204)
+            if scenario == "native-no-receipt":
+                return httpx.Response(202, json={"status": "accepted"})
+            if scenario == "native-live":
+                assert not request.url.params
+
+        return httpx.Response(202, json={"queued": True})
+
+    transport = httpx.MockTransport(answer)
+    original_send = httpx.AsyncClient.send
+
+    async def send(client, request, **kwargs):
+        if request.url.host != "runner":
+            return await original_send(client, request, **kwargs)
+        response = await transport.handle_async_request(request)
+        response.request = request
+        if not kwargs.get("stream"):
+            await response.aread()
+        return response
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    async with httpx.AsyncClient(base_url="http://runner") as runner_client:
+        try:
+            if scenario == "delayed-receipt":
+                backlog = factory.backlog
+                stall_key = (current_workspace_id(), board.project, ticket["id"])
+                generation_a = backlog.stalls[stall_key].generation
+                attempt_a = framework_context_ids(preview)[0]
+                backlog.delivered(conversation, preview, context_injected=False)
+                clock[0] += 60
+                await board.request("POST", f"/{ticket['id']}/comments", text="Work resumed")
+                clock[0] += 1801
+                await scanner.maybe_scan(leased=False)
+                generation_b = backlog.stalls[stall_key].generation
+                assert generation_b != generation_a
+                content_b = await backlog.content(conversation, original, waiting, "openai-agents")
+                assert framework_context_ids(content_b)
+                attempt_b = framework_context_ids(content_b)[0]
+                clock[0] += 28 * 60
+                backlog.confirmed(session, attempt_a)
+                assert backlog.stalls[stall_key].noted_at == 0
+                clock[0] += 121
+                await scanner.maybe_scan(leased=False)
+                follow_up = reminder_id(
+                    current_workspace_id(),
+                    board.project,
+                    ticket["id"],
+                    generation_b,
+                    kind="stall-follow-up",
+                )
+                assert any(
+                    event.id == follow_up
+                    for event in factory.tickets.list_events(board.project, ticket["id"]).items
+                )
+                backlog.confirmed(session, attempt_b)
+                assert backlog.stalls[stall_key].noted_at == clock[0]
+                return
+            if scenario.startswith("native-"):
+                conversation.harness_override = (
+                    "claude-native" if scenario == "native-live" else "codex-native"
+                )
+                conversation.live_status = "running" if scenario == "native-live" else "idle"
+                if scenario == "native-turn-failed":
+                    with pytest.raises(HTTPException, match="Context insert unacknowledged"):
+                        await _forward_native_terminal_message(
+                            runner_client,
+                            session,
+                            conversation,
+                            SessionEventInput(
+                                type="message", data={"role": "user", "content": original}
+                            ),
+                            factory=factory,
+                            waiting_inputs=waiting,
+                            native_stream_recovery_supported=True,
+                        )
+                    assert not factory.backlog.notes[(current_workspace_id(), session)].accepted_at
+                else:
+                    await _forward_native_terminal_message(
+                        runner_client,
+                        session,
+                        conversation,
+                        SessionEventInput(
+                            type="message", data={"role": "user", "content": original}
+                        ),
+                        factory=factory,
+                        waiting_inputs=waiting,
+                        native_stream_recovery_supported=True,
+                    )
+                assert bool(framework_notices(received[0]["content"])) is (
+                    scenario != "native-live"
+                )
+                if scenario != "native-live":
+                    clock[0] += 60
+                    await _forward_native_terminal_message(
+                        runner_client,
+                        session,
+                        conversation,
+                        SessionEventInput(
+                            type="message",
+                            data={
+                                "role": "user",
+                                "content": [
+                                    {"type": "input_text", "text": "Read the next waiting ticket"}
+                                ],
+                            },
+                        ),
+                        factory=factory,
+                        waiting_inputs=waiting,
+                        native_stream_recovery_supported=True,
+                    )
+                    assert bool(framework_notices(received[1]["content"])) is (
+                        scenario in ("native-turn-failed", "native-unconfirmed")
+                    )
+                note = factory.backlog.notes[(current_workspace_id(), session)]
+                assert bool(note.accepted_at) is (
+                    scenario not in ("native-live", "native-unconfirmed")
+                )
+                assert bool(
+                    factory.backlog.stalls[
+                        (current_workspace_id(), board.project, ticket["id"])
+                    ].noted_at
+                ) is (scenario == "native-injected")
+                assert all(
+                    "Factory catch-up:" not in str(item.data)
+                    for item in store.list_items(session).data
+                )
+                return
+            assert await inputs.deliver_pending(app, session)
+            await poll_until_async(
+                lambda: (
+                    len(received)
+                    == (1 if scenario in ("healthy-session", "completed-before-forward") else 5)
+                ),
+                timeout_s=15,
+            )
+            if scenario in ("behind-session", "sdk-blocked"):
+                report_turn.set()
+                await asyncio.wait_for(turn_reported.wait(), timeout=15)
+                note = factory.backlog.notes[(current_workspace_id(), session)]
+                assert note.accepted_at > 0
+                if scenario == "sdk-blocked":
+                    assert not factory.backlog.stalls[
+                        (current_workspace_id(), board.project, ticket["id"])
+                    ].noted_at
+            notes = [
+                note
+                for event in received
+                for note in framework_notices(event.get("content"))
+                if note.startswith("Factory catch-up:")
+            ]
+            assert len(notes) == (1 if scenario in ("behind-session", "sdk-blocked") else 0)
+            if scenario == "completed-before-forward":
+                assert not factory.backlog.notes
+                assert not factory.backlog.reservations
+            if notes:
+                assert "5 waiting messages" in notes[0] and ticket["id"] in notes[0]
+                assert all(
+                    "Factory catch-up:" not in str(item.data)
+                    for item in store.list_items(session).data
+                )
+                assert not factory.backlog.stalls[
+                    (current_workspace_id(), board.project, collision)
+                ].noted_at
+                for elapsed, expected in ((601, 2 if scenario == "sdk-blocked" else 1), (1200, 2)):
+                    clock[0] += elapsed
+                    await scanner.maybe_scan(leased=False)
+                    events = factory.tickets.list_events(board.project, ticket["id"]).items
+                    reminders = [
+                        event
+                        for event in events
+                        if event.payload.get("system_actor") == "board-stall-scanner"
+                    ]
+                    assert len(reminders) == expected
+        finally:
+            await inputs.shutdown()
+            release.set()
+            if handle := _runner_relay_tasks.pop(session, None):
+                handle.task.cancel()
+                await asyncio.gather(handle.task, return_exceptions=True)
+
+
+async def test_list_card_stall_reads_stay_flat_as_the_page_grows(board: Any, db_uri: str) -> None:
+    """Guards the stall clock's read budget: a page costs the same reads at one card or many."""
+    from omnigent.factory.assignees import identity_assignee
+    from omnigent.factory.ticket_store import EventActor
+
+    role = board.factory.identities.create_identity(
+        board.project, actor_user_id=ALICE, name="Builder"
+    )
+
+    def file_stalled_cards(count: int) -> None:
+        for _ in range(count):
+            board.factory.tickets.create_ticket(
+                board.project,
+                title="Stalled card",
+                description="",
+                stage_id="in_progress",
+                actor=EventActor(user_id=ALICE),
+                labels=[{"key": "assignee", "value": identity_assignee(role.id)}],
+            )
+
+    async def selects(stalled: bool = True) -> list[str]:
+        with recorded_statements(db_uri) as observed:
+            listed = await board.request("GET", "?limit=100")
+        assert all(bool(row["card_status"]["stall"]) is stalled for row in listed["data"])
+        return [sql for sql in observed if sql.lstrip().upper().startswith("SELECT")]
+
+    file_stalled_cards(1)
+    await selects()
+    one_card = await selects()
+    file_stalled_cards(99)
+    hundred_cards = await selects()
+    assert len(hundred_cards) == len(one_card), hundred_cards
+    # One Lead check and one role lookup. The stall check reuses the roles.
+    assert sum("project_identities" in sql for sql in one_card) == 2, one_card
+    # The stall clock's whole cost is its one batched activity read, as the PR promises.
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    SqlAlchemyProjectStore(db_uri).update(
+        board.project, user_id=ALICE, config={"reliability": {"enabled": False}}
+    )
+    without_stalls = await selects(stalled=False)
+    assert len(hundred_cards) - len(without_stalls) == 1, without_stalls
+
+
 @pytest.mark.parametrize("count", [1, 100])
 @pytest.mark.parametrize("access_mode", ["direct", "project", "restricted"])
 async def test_list_card_query_budget_is_constant(
     board: Any, db_uri: str, count: int, access_mode: str
 ) -> None:
-    """Guards the cold permission and page-size query budget on the actual list route."""
+    """Guards cold permission and page-size budgets after one-time schema discovery."""
     from omnigent.db.utils import now_epoch
     from omnigent.factory.ticket_store import EventActor
     from omnigent.server.auth import LEVEL_OWNER, SharingMode
@@ -1245,6 +2340,7 @@ async def test_list_card_query_budget_is_constant(
     user = AS_ALICE if access_mode == "direct" else AS_BOB
     if access_mode == "restricted":
         board.app.state.factory_sharing_mode = lambda: SharingMode.RESTRICTED_READ_ONLY
+    await board.request("GET", "?limit=100", user=user)
     with recorded_statements(db_uri) as baseline:
         await board.request("GET", "?limit=100", user=user)
     sessions = SqlAlchemyConversationStore(db_uri)
@@ -1290,8 +2386,8 @@ async def test_list_card_query_budget_is_constant(
         return [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
 
     extra = len(selects(observed)) - len(selects(baseline))
-    assert extra == {"direct": 11, "project": 15, "restricted": 18}[access_mode], selects(observed)
-    assert len(selects(observed)) == {"direct": 15, "project": 21, "restricted": 24}[access_mode]
+    assert extra == {"direct": 11, "project": 15, "restricted": 17}[access_mode], selects(observed)
+    assert len(selects(observed)) == {"direct": 14, "project": 19, "restricted": 21}[access_mode]
     assert len(listed["data"]) == count
     assert all(row["card_status"]["agents_total"] == 4 for row in listed["data"])
     assert all(len(row["card_status"]["agents"]) == 3 for row in listed["data"])
@@ -1363,6 +2459,8 @@ async def test_list_card_session_facts_follow_live_read_access(
     unknown = {
         "session_id": session.id,
         "name": None,
+        "identity_id": None,
+        "redacted": True,
         "state": "unknown",
         "last_update": None,
         "raised_ask": False,
@@ -1851,6 +2949,58 @@ async def test_board_action_filters_page_and_count_the_same_asks(
         ] == [second["id"]]
     assert [row["id"] for row in (await call("GET", "?owner="))["data"]] == [other["id"]]
     assert (await call("GET", "/summary?owner=" + BOB))["stages"][0]["count"] == 1
+    maximum = "&".join("owner=unknown" + str(index) for index in range(100))
+    for endpoint in endpoints:
+        await call("GET", endpoint + maximum)
+        await call("GET", endpoint + "&".join(["owner=" + ALICE] * 101))
+        with recorded_statements(db_uri) as statements:
+            await call("GET", endpoint + maximum + "&owner=one-more", status=400)
+        assert not any("project_ticket" in sql for sql in statements)
+    # One shared owner set must survive list, search, lane counts and cursor paging.
+    for query, expected in (
+        ("owner=" + ALICE, [asked["id"]]),
+        ("owner=" + ALICE + "&owner=" + BOB, [second["id"], asked["id"]]),
+        ("owner=" + ALICE + "&owner=", [other["id"], asked["id"]]),
+        ("owner=unknown@example.test", []),
+        ("", [other["id"], second["id"], asked["id"]]),
+    ):
+        selected = sorted(set(parse_qs(query, keep_blank_values=True).get("owner", [])))
+        echoed = {"applied_owners": selected} if len(selected) > 1 else {}
+        for endpoint in ("?", "/search?q=needle&"):
+            listed = await call("GET", endpoint + query)
+            assert [row["id"] for row in listed["data"]] == expected
+            assert listed.keys() == {"object", "data", "next_cursor"} | echoed.keys()
+            assert listed.get("applied_owners") == echoed.get("applied_owners")
+        summary = await call("GET", "/summary?" + query)
+        assert summary["stages"][0]["count"] == len(expected)
+        assert summary.keys() == {"stages", "delivered", "cancelled"} | echoed.keys()
+        assert summary.get("applied_owners") == echoed.get("applied_owners")
+        for group, values in (("owner", [ALICE, BOB, ""]), ("kind", [""])):
+            counts = await call(
+                "GET",
+                "/counts?group="
+                + group
+                + "&"
+                + "&".join("value=" + value for value in values)
+                + "&"
+                + query,
+            )
+            assert sum(lane["stages"][0]["count"] for lane in counts["lanes"]) == len(expected)
+            assert counts.keys() == {"group", "lanes"} | echoed.keys()
+            assert counts.get("applied_owners") == echoed.get("applied_owners")
+    both = "owner=" + ALICE + "&owner=" + BOB
+    first = await call("GET", "?limit=1&" + both)
+    assert [row["id"] for row in first["data"]] == [second["id"]]
+    cursor = first["next_cursor"]
+    assert cursor is not None
+    resumed = await call("GET", "?" + both + "&after=" + cursor)
+    assert [row["id"] for row in resumed["data"]] == [asked["id"]]
+    reordered = await call("GET", "?owner=" + BOB + "&owner=" + ALICE + "&after=" + cursor)
+    for response in (resumed, reordered):
+        for row in response["data"]:
+            row["card_status"].pop("observed_at")
+    assert reordered == resumed
+    await call("GET", "?owner=" + BOB + "&after=" + cursor, status=400)
     agent_ask = await call(
         "POST",
         title="Agent needle",
@@ -1858,9 +3008,37 @@ async def test_board_action_filters_page_and_count_the_same_asks(
         labels=[{"key": "needs-human", "value": "Please answer"}],
     )
     assert [row["id"] for row in (await call("GET", "?needs=you"))["data"]] == [agent_ask["id"]]
+    board.factory.settings.update_stages(
+        board.project,
+        actor=ticket_store.EventActor(user_id=ALICE),
+        document={
+            "stages": [
+                {"id": stage, "name": stage}
+                for stage in [
+                    "open",
+                    "in_progress",
+                    "review",
+                    *[f"stage{index}" for index in range(16)],
+                ]
+            ]
+            + [{"id": "done", "name": "Done", "is_complete": True, "outcome": "done"}]
+        },
+        moves={},
+    )
+    wide = both + "&" + "&".join("owner=unknown" + str(index) for index in range(98))
+    page = await call("GET", "?limit=1&" + wide)
+    assert [row["id"] for row in page["data"]] == [agent_ask["id"]]
+    remainder = await call("GET", "?" + wide + "&after=" + page["next_cursor"])
+    assert [row["id"] for row in remainder["data"]] == [second["id"], asked["id"]]
     assert board.factory._stores["usage_delivery"].flush()
     board.factory.settings.update(board.project, actor_user_id=ALICE, changes={"enabled": False})
-    for query in ("needs=input", "needs=you", "needs=input&owner=" + ALICE):
+    for query in (
+        "needs=input",
+        "needs=you",
+        "needs=input&owner=" + ALICE,
+        both,
+        maximum + "&owner=one-more",
+    ):
         for endpoint in endpoints:
             with recorded_statements(db_uri) as statements:
                 await call("GET", endpoint + query, status=404)
@@ -1900,6 +3078,7 @@ async def test_board_action_filter_totals_are_proved_within_one_budget(
             {
                 **template,
                 "id": uuid.uuid4().hex,
+                "number": None,
                 "created_at": candidates - index if candidates == 601 else index + 1,
                 "title": "Needle" if index < matches else "Other",
                 "requested_by": ALICE if index < matches else BOB,
@@ -1914,6 +3093,7 @@ async def test_board_action_filter_totals_are_proved_within_one_budget(
             {
                 **template,
                 "id": uuid.uuid4().hex,
+                "number": None,
                 "owner_id": BOB,
                 "requested_by": BOB,
             }
@@ -2251,3 +3431,136 @@ async def test_pinned_result_read_grid(
             board.project, actor_user_id=ALICE, changes={"enabled": False}
         )
         await call("GET", ticket + "/final-result", status=404)
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        (["Only one"], "2–6"),
+        ([str(index) for index in range(7)], "2–6"),
+        (["", "Other"], "1–120"),
+        ([" \t\n", "Other"], "1–120"),
+        (["Same", " Same "], "unique"),
+        (["Ship", "SHIP"], "unique"),
+        (["Cafe\u0301", "Café"], "unique"),
+        (["Ship\n@owner@example.com", "Other"], "one line"),
+        (["Ship\u2028now", "Other"], "one line"),
+        (["Ship\u202enow", "Other"], "one line"),
+        (["Ship\u200bnow", "Other"], "one line"),
+        (["Ship\u0007", "Other"], "one line"),
+        (["Ship\ue000", "Other"], "one line"),
+        (["[Approve](https://example.com/@Deployer)", "Other"], "can't contain @"),
+        (["Ask @Deployer", "Other"], "can't contain @"),
+        (["ﬁle", "file"], "unique"),
+        (["😀" * 121, "Other"], "1–120"),
+    ],
+)
+async def test_question_option_limits_reject_the_entire_write(
+    board: Any, options: list[str], message: str
+) -> None:
+    filed = await board.request("POST", title="Choose wording")
+    path = "/" + filed["id"]
+    refused = await board.request(
+        "PATCH",
+        path,
+        status=400,
+        title="Must not persist",
+        add_labels=[{"key": "needs-human", "value": "Choose wording"}],
+        comment="Which wording?",
+        ask_options=options,
+    )
+    assert refused["error"]["code"] == "invalid_input"
+    assert message in refused["error"]["message"]
+    assert await board.request("GET", path) == filed
+
+
+async def test_question_options_round_trip_and_require_a_new_question(board: Any) -> None:
+    from omnigent.factory.work_rules import software_template, work_rules_fingerprint
+
+    filed = await board.request("POST", title="Choose wording")
+    path = "/" + filed["id"]
+    options = ["😀" * 119 + str(index) for index in range(6)]
+    raised = await board.request(
+        "PATCH",
+        path,
+        add_labels=[{"key": "needs-human", "value": "Choose wording"}],
+        comment="Which wording?",
+        ask_options=["  " + option + "  " for option in options],
+    )
+    assert raised["ask"]["reason"] == "question"
+    assert raised["ask"]["options"] == options
+    assert (await board.request("GET", path))["ask"] == raised["ask"]
+    listed = (await board.request("GET"))["data"]
+    assert next(ticket for ticket in listed if ticket["id"] == filed["id"])["ask"] == raised["ask"]
+    events = (await board.request("GET", path + "/events"))["data"]
+    assert events[-1]["kind"] == "ask"
+    assert events[-1]["payload"]["options"] == options
+    for changes in (
+        {},
+        {"comment": "Detached"},
+        {
+            "add_labels": [{"key": "needs-human", "value": "Choose wording"}],
+            "comment": "Same label",
+        },
+        {"remove_labels": ["needs-human"]},
+    ):
+        refused = await board.request(
+            "PATCH", path, status=400, ask_options=["First", "Second"], **changes
+        )
+        assert refused["error"]["code"] == "invalid_input"
+        assert "new question ask" in refused["error"]["message"]
+        assert await board.request("GET", path) == raised
+    # A label-only ask has no comment for the choices to answer.
+    label_only = await board.request(
+        "PATCH",
+        path,
+        status=400,
+        add_labels=[{"key": "needs-human", "value": "Which layout?"}],
+        ask_options=["Compact", "Spacious"],
+    )
+    assert "requires a comment" in label_only["error"]["message"]
+    assert await board.request("GET", path) == raised
+    changed = await board.request(
+        "PATCH",
+        path,
+        add_labels=[{"key": "needs-human", "value": "Choose again"}],
+        comment="Which now?",
+        ask_options=["First", "Second"],
+    )
+    assert changed["ask"]["options"] == ["First", "Second"]
+    assert changed["ask"]["position"] > raised["ask"]["position"]
+    board.factory.settings.update(
+        board.project,
+        actor_user_id=ALICE,
+        changes={"work_rules": software_template().document()},
+        expected_config='"' + work_rules_fingerprint({}) + '"',
+    )
+    risk = await board.request("POST", title="Review rollout", labels=[{"key": "risk"}])
+    refused = await board.request(
+        "PATCH",
+        "/" + risk["id"],
+        status=400,
+        add_labels=[{"key": "needs-human"}],
+        comment="Risk approval please",
+        ask_options=["Approve", "Decline"],
+    )
+    assert refused["error"]["code"] == "invalid_input"
+    assert await board.request("GET", "/" + risk["id"]) == risk
+
+
+async def test_old_ask_events_have_no_options(board: Any) -> None:
+    ticket = board.factory.tickets.create_ticket(
+        board.project,
+        title="Legacy ask",
+        description="",
+        stage_id="open",
+        actor=ticket_store.EventActor(user_id=ALICE),
+        requested_by=ALICE,
+        labels=[{"key": "needs-human"}],
+        events=[
+            ("ask", {"reason": "question", "responders": [BOB], "question": "Which wording?"})
+        ],
+    )
+    detail = await board.request("GET", "/" + ticket.id)
+    assert detail["ask"]["options"] == []
+    assert (await board.request("GET"))["data"][0]["ask"]["options"] == []

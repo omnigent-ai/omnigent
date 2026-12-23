@@ -24,7 +24,9 @@ const fixture = vi.hoisted(() => ({
   session: { hostResumable: true, sandboxStatus: null as SandboxStatus | null },
 }));
 
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: () => ({ session: { id: "session", ...fixture.session } }),
 }));
 vi.mock("@/hooks/useWorkspaceChangedFiles", () => ({

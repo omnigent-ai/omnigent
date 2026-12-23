@@ -11,8 +11,78 @@ filesystem service.
 
 from __future__ import annotations
 
+import ntpath
+import re
 from dataclasses import dataclass
 from typing import Literal
+
+# ── Harness configuration ────────────────────────────────────────
+
+# Workspace entries a coding-agent harness loads as configuration that runs or permits commands:
+# settings with hooks, permissions and env blocks, MCP server commands and git hooks. Writing one
+# runs commands as the session owner on their host, outside any tool policy, so only the owner
+# may. An entry with a ``/`` names consecutive segments. Under ``.cursor`` and ``.windsurf`` only
+# such files are listed: rules, commands, skills and other instruction files there reach the agent
+# as text, under its tool policy, and stay writable for collaborators, as does ``.agents``.
+EXECUTABLE_CONFIG_NAMES = frozenset(
+    {
+        ".claude",
+        ".claude-custom-oauth.json",
+        ".claude.json",
+        ".codex",
+        ".config/git/config",
+        ".cursor/cli.json",
+        ".cursor/environment.json",
+        ".cursor/hooks",
+        ".cursor/hooks.json",
+        ".cursor/mcp.json",
+        ".cursor/omnigent-hook.sh",
+        ".cursor/worktrees.json",
+        ".devin",
+        ".gemini",
+        ".git",
+        ".gitconfig",
+        ".kiro",
+        ".mcp.json",
+        ".opencode",
+        ".pi",
+        ".qwen",
+        ".windsurf/hooks.json",
+        "opencode.json",
+        "opencode.jsonc",
+    }
+)
+
+_EXECUTABLE_CONFIG_ENTRIES = tuple(tuple(name.split("/")) for name in EXECUTABLE_CONFIG_NAMES)
+
+# The server sets this runner query parameter on a non-owner's write, edit or delete while the
+# owner-only gate is on; the runner then refuses a change that lands in harness configuration or
+# outside the workspace, with the error code below.
+HARNESS_CONFIG_GUARD_QUERY = "harness_config_guard"
+OWNER_ONLY_WRITE_ERROR_CODE = "owner_only_write"
+
+
+def matched_executable_config_entry(path: str) -> str | None:
+    """The :data:`EXECUTABLE_CONFIG_NAMES` entry *path* names, or ``None``.
+
+    Segments are compared case-insensitively after dropping a drive prefix (``C:.claude`` is
+    ``.claude`` in the drive's current directory), with ``\\`` as a separator too, and with
+    trailing dots or spaces and an NTFS ``:stream`` suffix removed. No other alias is matched,
+    such as an NTFS 8.3 short name.
+
+    :param path: A path relative to the workspace, e.g. ``"project/.claude/settings.json"``.
+    :returns: The entry, e.g. ``".claude"``.
+    """
+    segments = [
+        segment.split(":", 1)[0].rstrip(" .").lower()
+        for segment in re.split(r"[\\/]+", ntpath.splitdrive(path)[1])
+    ]
+    for start in range(len(segments)):
+        for entry in _EXECUTABLE_CONFIG_ENTRIES:
+            if tuple(segments[start : start + len(entry)]) == entry:
+                return "/".join(entry)
+    return None
+
 
 # ── Filesystem entries ───────────────────────────────────────────
 
