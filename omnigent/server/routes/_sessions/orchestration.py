@@ -3396,7 +3396,7 @@ async def _resolve_elicitation(
     conversation: Conversation | None = None,
     runner_forwarded: bool = False,
     agents_by_id: Mapping[str, Agent] | None = None,
-) -> None:
+) -> Literal["stale"] | None:
     """
     Resolve one outstanding elicitation from an approval payload.
 
@@ -3469,7 +3469,7 @@ async def _resolve_elicitation(
         if question_claim is not None:
             await release_question_claim(session_id, elicitation_id, question_claim)
             raise OmnigentError("The parent answer claim was rejected.", code=ErrorCode.CONFLICT)
-        return
+        return None
     registration_tasks: tuple[asyncio.Task[None], ...] = ()
     verdict_delivered_to_hook = False
     question_resolution_complete = False
@@ -3525,7 +3525,7 @@ async def _resolve_elicitation(
             session_id, elicitation_id, data, conversation_store, pending_event=question_event
         ):
             question_resolution_complete = True
-            return
+            return None
         # Claude's hook IDs are unique per prompt. A late duplicate must not
         # replace the verdict a severed poll will recover on its next retry.
         if isinstance(elicitation_id, str) and _PER_PROMPT_ELICITATION_ID_RE.fullmatch(
@@ -3539,7 +3539,7 @@ async def _resolve_elicitation(
                         "This prompt expired when the runner stopped.", code=ErrorCode.CONFLICT
                     )
                 question_resolution_complete = True
-                return
+                return None
         harness_future = _harness_elicitation_registry.get(elicitation_id)
         harness_parked = _harness_parked_elicitations.get(elicitation_id)
         if harness_future is not None and not harness_future.done():
@@ -3645,7 +3645,9 @@ async def _resolve_elicitation(
                     session_id,
                     elicitation_id,
                 )
-                return
+                if pending_child_question(session_id, elicitation_id) is not None:
+                    return "stale"
+                return None
             question_resolution_complete = True
             if (
                 written_tombstone is not None

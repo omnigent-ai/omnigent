@@ -549,7 +549,7 @@ tools:
                     answer_gate.set()
                     result = await asyncio.wait_for(answering, 5)
             if replace_question:
-                assert result == {"status": "answered"}
+                assert result == {"error": "stale"}
                 assert retry_hook is not None and not retry_hook.done()
                 for session_id in (family.child_id, family.parent_id):
                     pending = pending_elicitations.lookup(

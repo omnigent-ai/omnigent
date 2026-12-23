@@ -889,7 +889,7 @@ async def answer_child_question(
                     await _publish_assignment(child_id, elicitation_id, handoff)
                 return {"error": "delivery_failed"}
 
-        await _resolve_elicitation(
+        resolution = await _resolve_elicitation(
             child_id,
             verdict,
             runner_router,
@@ -900,6 +900,8 @@ async def answer_child_question(
             runner_forwarded=runner_forwarded,
             agents_by_id=agents_by_id,
         )
+        if resolution == "stale":
+            return {"error": "stale"}
         return {"status": "answered"}
     except BaseException as error:
         if _handoffs.get((child_id, elicitation_id)) is handoff and handoff.state in (
