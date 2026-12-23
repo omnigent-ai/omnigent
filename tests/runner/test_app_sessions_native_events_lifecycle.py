@@ -3914,10 +3914,13 @@ async def test_antigravity_idle_and_terminal_turn_control_history(
     outcome: str,
     expected_status: int,
 ) -> None:
-    """Only an RPC-confirmed cancellation of a running terminal turn leaves a marker."""
+    """Only an RPC-confirmed cancellation of a running terminal turn leaves a marker.
+
+    Every confirmed stop still settles the session's status to idle.
+    """
     from omnigent.harnesses.antigravity_native import bridge as agy_bridge
     from omnigent.runner import app as runner_app
-    from omnigent.runner.app import _session_histories_ref
+    from omnigent.runner.app import _session_event_queues_ref, _session_histories_ref
     from tests._helpers.native_bridge import isolate_native_bridge_roots
     from tests._helpers.polling import poll_until_async
     from tests.runner.conftest import _sse
@@ -3962,8 +3965,18 @@ async def test_antigravity_idle_and_terminal_turn_control_history(
             turn = app.state.active_turns.get(conv_id)
             if turn is not None:
                 await asyncio.wait_for(turn, timeout=5)
+        queue = _session_event_queues_ref.setdefault(conv_id, asyncio.Queue())
+        _drain_session_event_queue(queue)
         response = await client.post(f"/v1/sessions/{conv_id}/events", json={"type": control})
         assert response.status_code == expected_status, response.text
+        # A confirmed idle Stop with no runner turn clears a stale ``running`` on the
+        # status stream the server persists; an unconfirmed one leaves it running.
+        statuses = [
+            event.get("status")
+            for event in _drain_session_event_queue(queue)
+            if event.get("type") == "session.status"
+        ]
+        assert statuses == ([] if outcome == "still-running" else ["idle"]), statuses
         if outcome == "stopped":
             await poll_until_async(
                 lambda: any("[System: interrupted]" in str(item) for item in server.posted_items),

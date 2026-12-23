@@ -3752,14 +3752,20 @@ async def test_cancelled_approval_step_waits_for_pending_confirmation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("follow_up", [False, True], ids=["alone", "follow-up-during-read"])
 @pytest.mark.parametrize("cancelled_tool", [True, False])
 async def test_idle_after_cancelled_tool_or_confirmed_stop_without_planner(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     patched_discovery: None,
     cancelled_tool: bool,
+    follow_up: bool,
 ) -> None:
-    """A stopped turn with no terminal planner closes with a cancelled outcome."""
+    """A stopped turn with no terminal planner closes with a cancelled outcome.
+
+    A follow-up input that arrives while the backstop reads the interrupt markers
+    owns the open turn, so the backstop must not close it or report it idle.
+    """
     bridge_dir = _bridge_dir(tmp_path)
     input_at = "2026-06-01T12:00:01Z"
     if not cancelled_tool:
@@ -3784,6 +3790,23 @@ async def test_idle_after_cancelled_tool_or_confirmed_stop_without_planner(
     )
     user_input = _load("user_input")
     user_input["metadata"]["createdAt"] = input_at
+    follow_up_input = copy.deepcopy(user_input)
+    follow_up_input["metadata"]["createdAt"] = "2026-06-01T12:00:09Z"
+    follow_up_input["metadata"]["executionId"] = "6a0c3f1e-9d2b-4e7a-8c5f-1b3d5e7f9a2c"
+    read_started = threading.Event()
+    follow_up_seen = threading.Event()
+    read_confirmed = reader.read_confirmed_agy_interrupt
+
+    def _read_confirmed_while_input_arrives(path: Path) -> object:
+        # The backstop's awaited marker read is where the stream can deliver more input.
+        if follow_up and opened.is_set() and not read_started.is_set():
+            read_started.set()
+            assert follow_up_seen.wait(5)
+        return read_confirmed(path)
+
+    monkeypatch.setattr(
+        reader, "read_confirmed_agy_interrupt", _read_confirmed_while_input_arrives
+    )
     sink = _PostSink()
     opened = asyncio.Event()
     ended = asyncio.Event()
@@ -3796,6 +3819,11 @@ async def test_idle_after_cancelled_tool_or_confirmed_stop_without_planner(
             step["error"] = None
             yield _frame([step])
         opened.set()
+        if follow_up:
+            assert await asyncio.to_thread(read_started.wait, 5)
+            yield _frame([follow_up_input])
+            # The reader asks for the next frame only once the follow-up is processed.
+            follow_up_seen.set()
         await ended.wait()
 
     async def watch(**kwargs: Any) -> None:
@@ -3812,6 +3840,15 @@ async def test_idle_after_cancelled_tool_or_confirmed_stop_without_planner(
         monkeypatch=monkeypatch,
         iterations=1,
     )
+    if follow_up:
+        # The follow-up's turn stays open: no idle edge, no cancelled outcome.
+        assert "idle" not in sink.statuses(), sink.posts
+        assert not any(
+            data.get("turn_outcome") == "cancelled"
+            for kind, data in sink.posts
+            if kind == "external_session_status"
+        )
+        return
     assert sink.statuses() == (["running", "idle"] if cancelled_tool else ["idle"])
     status_events = [data for kind, data in sink.posts if kind == "external_session_status"]
     assert status_events[-1]["turn_outcome"] == "cancelled"
@@ -5989,6 +6026,75 @@ async def test_watch_for_rotation_signals_quiescence_only_after_consecutive_idle
         )
 
     assert calls == [1], "expected exactly one quiescence signal, after two idle ticks"
+
+
+@pytest.mark.asyncio
+async def test_backstop_retries_a_close_deferred_by_a_pending_stop_until_it_resolves(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """A close deferred past the idle threshold by a pending stop still happens once.
+
+    The stop's confirmation is still pending when the real detector reaches its
+    idle threshold, so the backstop defers. Once the pending marker clears, a later
+    idle tick must close the turn exactly once instead of leaving it running.
+    """
+    bridge_dir = _bridge_dir(tmp_path)
+    input_at = "2026-06-01T12:00:01Z"
+    armed = threading.Event()
+    pending_cleared = threading.Event()
+    ticks = {"n": 0}
+
+    def _summaries(_port: int) -> dict[str, object]:
+        # Running until the turn is open with its stop pending, then idle.
+        if armed.is_set():
+            ticks["n"] += 1
+            if ticks["n"] == 2 + reader._QUIESCENT_TICKS_TO_CLOSE:
+                # The stop resolves only after the idle threshold has passed.
+                bridge.clear_pending_agy_interrupt(bridge_dir)
+                pending_cleared.set()
+        return {
+            "trajectorySummaries": {
+                _CASCADE_ID: {
+                    "status": f"CASCADE_RUN_STATUS_{'IDLE' if armed.is_set() else 'RUNNING'}",
+                    "lastUserInputTime": input_at,
+                    "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
+                }
+            }
+        }
+
+    monkeypatch.setattr(reader, "get_all_cascade_trajectories", _summaries)
+    user_input = _load("user_input")
+    user_input["metadata"]["createdAt"] = input_at
+    sink = _PostSink()
+
+    async def stream(_port: int, _cascade: str) -> AsyncIterator[dict[str, object]]:
+        yield _frame([user_input])
+        expires = (datetime.now(UTC) + timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+        assert bridge.record_pending_agy_interrupt(
+            bridge_dir,
+            cascade_id=_CASCADE_ID,
+            last_user_input_time=input_at,
+            interrupted_at="2026-06-01T12:00:04Z",
+            expires_at=expires,
+        )
+        armed.set()
+        await poll_until_async(lambda: "idle" in sink.statuses(), timeout_s=5)
+        # Further idle ticks must not post a second close.
+        start = ticks["n"]
+        await poll_until_async(lambda: ticks["n"] >= start + 3, timeout_s=5)
+
+    await _run_stream(
+        bridge_dir=bridge_dir,
+        sink=sink,
+        stream=stream,
+        poll_steps=_StepScript([[]]),
+        monkeypatch=monkeypatch,
+        iterations=1,
+    )
+    assert pending_cleared.is_set()
+    assert sink.statuses().count("idle") == 1, sink.posts
 
 
 # ---------------------------------------------------------------------------

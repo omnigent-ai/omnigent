@@ -1172,7 +1172,7 @@ async def _watch_for_rotation(
     interval_s: float,
     skip_cascade_ids: frozenset[str],
     on_rotation: Callable[[str], None],
-    on_quiescent: Callable[[], Awaitable[None]] | None = None,
+    on_quiescent: Callable[..., Awaitable[bool | None]] | None = None,
 ) -> None:
     """
     Poll ``GetAllCascadeTrajectories`` for a ``/clear`` rotation, then signal once.
@@ -1214,10 +1214,13 @@ async def _watch_for_rotation(
         consecutive ticks. Unlike ``on_rotation`` this does NOT end the detector:
         a session can go idle and busy again many times over its life. It exists
         so a turn the step-based close missed cannot strand the session forever —
-        the cost of a miss becomes one interval, not a permanent hang.
+        the cost of a miss becomes one interval, not a permanent hang. When it
+        returns ``True`` (it deferred the close), it is awaited again with
+        ``retry=True`` on each later idle tick until it stops deferring.
     :returns: None.
     """
     idle_ticks = 0
+    retry_quiescent = False
     while True:
         await _sleep(interval_s)
         try:
@@ -1252,9 +1255,12 @@ async def _watch_for_rotation(
             if _cascade_is_idle(summaries, bound_cascade_id):
                 idle_ticks += 1
                 if idle_ticks == _QUIESCENT_TICKS_TO_CLOSE:
-                    await on_quiescent()
+                    retry_quiescent = await on_quiescent() is True
+                elif idle_ticks > _QUIESCENT_TICKS_TO_CLOSE and retry_quiescent:
+                    retry_quiescent = await on_quiescent(retry=True) is True
             else:
                 idle_ticks = 0
+                retry_quiescent = False
         new_cascade_id = _detect_rotated_cascade(summaries, bound_cascade_id)
         if new_cascade_id is None or new_cascade_id in skip_cascade_ids:
             continue
@@ -1446,31 +1452,57 @@ async def supervise_reader(
             if body_holder:
                 body_holder[0].cancel()
 
-    async def _close_turn_if_stranded() -> None:
+    # The open turn a backstop pass deferred closing, so a retry closes only that turn.
+    deferred_turn: list[tuple[str, str | None]] = []
+
+    def _open_turn() -> tuple[str, str | None] | None:
+        if not state.turn_active:
+            return None
+        return (state.active_turn_cascade_id or cascade_id, state.active_turn_input_at)
+
+    async def _close_turn_if_stranded(*, retry: bool = False) -> bool:
         # Turn-close BACKSTOP. The step-based close (``_is_turn_close_step``) is the
         # fast path; this fires only when agy itself has reported the cascade idle
         # and Omnigent still believes a turn is open — i.e. the close was missed.
         # Reconciliation rather than edge detection, so a missed/unknown/reordered
         # step costs one detector interval instead of stranding the session.
-        if not state.turn_active or state.interrupt_resolution_in_progress:
-            return
-        completion_cascade_id = state.active_turn_cascade_id or cascade_id
-        user_input_at = state.active_turn_input_at
+        # Returns True when it deferred, so the detector asks again next idle tick.
+        deferred = deferred_turn.pop() if deferred_turn else None
+        turn = _open_turn()
+        if turn is None or (retry and turn != deferred):
+            # A newer turn has not itself been idle for the close threshold.
+            return False
+        if state.interrupt_resolution_in_progress:
+            deferred_turn.append(turn)
+            return True
+        completion_cascade_id, user_input_at = turn
         pending = await asyncio.to_thread(read_pending_agy_interrupt, bridge_dir)
-        if pending is not None and pending[:2] == (completion_cascade_id, user_input_at):
+        if pending is not None and pending[:2] == turn:
             expires = _parse_activity_timestamp(pending[3])
             if expires is not None and datetime.now(UTC) < expires:
-                return
+                if _open_turn() != turn:
+                    return False
+                deferred_turn.append(turn)
+                return True
         confirmed = await asyncio.to_thread(read_confirmed_agy_interrupt, bridge_dir)
+        # The body runs during those reads: it may have opened a newer turn.
+        if _open_turn() != turn:
+            return False
+        if state.interrupt_resolution_in_progress:
+            deferred_turn.append(turn)
+            return True
         cancelled = state.cancelled_tool_for_turn or (
             not state.planner_seen_for_turn
             and confirmed is not None
             and confirmed[:2] == (completion_cascade_id, user_input_at)
         )
+        # Finish the old turn's cleanup before awaiting the post: the body may open
+        # a newer turn meanwhile, and its state must survive.
         state.turn_active = False
-        # The reader body may open a newer turn while the idle event is posted.
         state.active_turn_cascade_id = None
         state.active_turn_input_at = None
+        state.planner_seen_for_turn = False
+        state.cancelled_tool_for_turn = False
         _logger.info(
             "agy reader closing a turn agy reports finished but Omnigent still had "
             "open (step-based close was missed): session=%s cascade=%s",
@@ -1480,8 +1512,7 @@ async def supervise_reader(
         # Idle alone does not establish whether the terminal planner failed, so the
         # backstop records no completion; the idle marker still says whether it was cancelled.
         await _post_event(client, session_id, _status_event(_STATUS_IDLE, cancelled=cancelled))
-        state.planner_seen_for_turn = False
-        state.cancelled_tool_for_turn = False
+        return False
 
     def _body_should_stop() -> bool:
         # The reader body stops either on the caller's stop OR once a rotation was

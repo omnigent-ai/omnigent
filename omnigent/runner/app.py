@@ -5768,6 +5768,26 @@ def create_runner_app(
         if known:
             _publish_turn_status(conv_id, "idle")
 
+    def _settle_confirmed_antigravity_stop(
+        conv_id: str, response: Response, *, had_live_turn: bool, epoch: int
+    ) -> None:
+        """Reconcile an agy-confirmed idle Stop that found no runner turn.
+
+        A cancelled terminal turn (204) gets its interruption marker; a turn that
+        had already finished (200) gets none. Either way a stale ``running`` clears,
+        unless a newer turn or buffered message now owns the session.
+        """
+        if (
+            response.status_code not in (200, 204)
+            or had_live_turn
+            or _has_live_turn(conv_id)
+            or _turn_bind_epoch.get(conv_id, 0) != epoch
+        ):
+            return
+        if response.status_code == 204:
+            _append_cancellation_items(conv_id)
+        _settle_stop_without_turn(conv_id)
+
     async def _settle_codex_native_stop(conv_id: str) -> None:
         """
         Publish ``idle`` once a Stop has ended a Codex-native turn that Codex itself never ran.
@@ -10084,14 +10104,13 @@ def create_runner_app(
                     _harness, conversation_id
                 )
             if _interrupt_resp is not None:
-                if (
-                    _harness == "antigravity-native"
-                    and _interrupt_resp.status_code == 204
-                    and not _had_live_turn
-                    and not _has_live_turn(conversation_id)
-                    and _turn_bind_epoch.get(conversation_id, 0) == _interrupt_epoch
-                ):
-                    _append_cancellation_items(conversation_id)
+                if _harness == "antigravity-native":
+                    _settle_confirmed_antigravity_stop(
+                        conversation_id,
+                        _interrupt_resp,
+                        had_live_turn=_had_live_turn,
+                        epoch=_interrupt_epoch,
+                    )
                 return _interrupt_resp
             if _harness == "antigravity-native" and (
                 not _had_live_turn or _turn_bind_epoch.get(conversation_id, 0) != _interrupt_epoch
@@ -10355,14 +10374,13 @@ def create_runner_app(
                         await _cancel_inprocess_turn(conversation_id)
                     else:
                         _interrupted_sessions.discard(conversation_id)
-                elif (
-                    _harness == "antigravity-native"
-                    and _stop_resp.status_code == 204
-                    and not _had_live_turn
-                    and not _has_live_turn(conversation_id)
-                    and _turn_bind_epoch.get(conversation_id, 0) == _interrupt_epoch
-                ):
-                    _append_cancellation_items(conversation_id)
+                elif _harness == "antigravity-native":
+                    _settle_confirmed_antigravity_stop(
+                        conversation_id,
+                        _stop_resp,
+                        had_live_turn=_had_live_turn,
+                        epoch=_interrupt_epoch,
+                    )
                 return _stop_resp
             if _harness == "antigravity-native" and (
                 not _had_live_turn or _turn_bind_epoch.get(conversation_id, 0) != _interrupt_epoch
