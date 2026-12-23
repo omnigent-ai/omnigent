@@ -1410,6 +1410,9 @@ describe("the Factory Team", () => {
       let saved = false;
       let loadFailed = false;
       let reloadFailed = false;
+      let permissionRejected = false;
+      const permissionError =
+        "This role's permission mode isn't available for the new agent; the owner must choose a mode first.";
       const savedValues = {
         ...expected,
         host_id: "source-host",
@@ -1527,6 +1530,10 @@ describe("the Factory Team", () => {
               expected: stale ? expected : current,
             });
             if (stale) return [409, { current }];
+            if (!permissionRejected) {
+              permissionRejected = true;
+              return [422, { detail: permissionError }];
+            }
             saved = true;
             return [200, savedValues];
           }
@@ -1617,6 +1624,17 @@ describe("the Factory Team", () => {
       fireEvent.change(within(dialog).getByRole("combobox", { name: "Role placement" }), {
         target: { value: "1" },
       });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save placement and agent" }));
+      expect(await within(dialog).findByText(permissionError)).toBeInTheDocument();
+      expect(within(dialog).getByRole("combobox", { name: "Role placement" })).toBeEnabled();
+      expect(within(dialog).getByRole("combobox", { name: "Role agent" })).toBeEnabled();
+      expect(
+        within(dialog).getByRole("button", { name: "Save placement and agent" }),
+      ).toBeEnabled();
+      expect(within(dialog).queryByRole("button", { name: "Reload role placement" })).toBeNull();
+      expect(
+        within(dialog).queryByText(/Reload the current values before saving again/),
+      ).toBeNull();
       fireEvent.click(within(dialog).getByRole("button", { name: "Save placement and agent" }));
       expect(
         await within(dialog).findByText(/new placement and agent apply at the next start/),

@@ -419,7 +419,7 @@ class PlacementChoices:
                         role_create_permission_args(harness, mode)
                     except OmnigentError as exc:
                         raise HTTPException(
-                            status_code=409,
+                            status_code=422,
                             detail=(
                                 "This role's permission mode isn't available for the new "
                                 "agent; the owner must choose a mode first."

@@ -502,7 +502,7 @@ async def test_lead_starts_repaired_role_as_owner(
     )
     assert not frames
     if permission_mode == "read-only":
-        assert repair.status_code == 409, repair.text
+        assert repair.status_code == 422, repair.text
         assert "the owner must choose a mode first" in repair.json()["detail"]
         assert identities.get_identity(project_id, identity_id) == before
         return
