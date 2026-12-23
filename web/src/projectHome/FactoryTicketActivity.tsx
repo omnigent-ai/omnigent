@@ -28,6 +28,7 @@ import { useSearchParams } from "@/lib/routing";
 import { nearestScrollParent, scrollToCenterWithin } from "@/lib/scrollParent";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryAvatar } from "./FactoryAvatar";
+import { ActivityMediaOpensViewer } from "./FactoryTicketMedia";
 import { FoldedTicketMarkdown } from "./FactoryTicketMarkdown";
 import {
   useLoadedTicketPullRequests,
@@ -553,21 +554,23 @@ function ActivityEntry({
             )}
           </span>
         </div>
-        {children}
-        {event.kind === "output" && (
-          <FactoryTicketOutputLink payload={event.payload} projectId={projectId} />
-        )}
-        {body !== null && (
-          <FoldedTicketMarkdown
-            sessionId={fileSessionId}
-            projectId={projectId}
-            linkedPullRequests={linkedPullRequests}
-            personMentions={personMentions}
-            roleMentions={body.includes("@") ? roleMentions : undefined}
-          >
-            {body}
-          </FoldedTicketMarkdown>
-        )}
+        <ActivityMediaOpensViewer.Provider value={true}>
+          {children}
+          {event.kind === "output" && (
+            <FactoryTicketOutputLink payload={event.payload} projectId={projectId} />
+          )}
+          {body !== null && (
+            <FoldedTicketMarkdown
+              sessionId={fileSessionId}
+              projectId={projectId}
+              linkedPullRequests={linkedPullRequests}
+              personMentions={personMentions}
+              roleMentions={body.includes("@") ? roleMentions : undefined}
+            >
+              {body}
+            </FoldedTicketMarkdown>
+          )}
+        </ActivityMediaOpensViewer.Provider>
       </div>
     </li>
   );

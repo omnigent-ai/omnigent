@@ -178,6 +178,7 @@ import {
 } from "./recentPullRequestRow";
 import { useRecentPullRequestFacts } from "./useRecentPullRequestFacts";
 import { shellLabelList } from "./useTabsShellClose";
+import { commentSelectionLines } from "@/shell/commentSelectionHandoff";
 import { FileTypeIcon } from "@/shell/FileTypeIcon";
 import { WorkspaceHistoryChevrons } from "./WorkspaceHistoryChevrons";
 import { LOCAL_CHANGES_LABEL, type PlaceIcon, placeTitle, truncateMiddle } from "./placeTitle";
@@ -795,24 +796,17 @@ function WorkspaceTabsPanelImpl({
     };
   };
 
-  /** A recent place as the new-tab page lists it: the open tab's own title, or the place's. */
+  /** A recent (closed) place as the new-tab page lists it, titled from the place. */
   const recentOf = (recent: RecentPlace): NewTabRecent => {
-    const openTab = recent.openTabId === undefined ? undefined : store.findTab(recent.openTabId);
-    const title = openTab
-      ? titleOf(openTab)
-      : (() => {
-          const placed = placeTitle(recent.place, {
-            otherFilePaths: filePaths,
-            agentName:
-              recent.place.kind === "agent"
-                ? agentLabels[subagentTabId(recent.place.id)]
-                : undefined,
-            chatTitle: recent.place.kind === "chat" ? "Side chat" : undefined,
-            spaceName: spaceTabs.nameOf(recent.place),
-            connecting: false,
-          });
-          return { ...placed, icon: PLACE_ICONS[placed.icon] };
-        })();
+    const placed = placeTitle(recent.place, {
+      otherFilePaths: filePaths,
+      agentName:
+        recent.place.kind === "agent" ? agentLabels[subagentTabId(recent.place.id)] : undefined,
+      chatTitle: recent.place.kind === "chat" ? "Side chat" : undefined,
+      spaceName: spaceTabs.nameOf(recent.place),
+      connecting: false,
+    });
+    const title = { ...placed, icon: PLACE_ICONS[placed.icon] };
     const path =
       recent.place.kind === "files" && recent.place.path !== undefined
         ? recent.place.path
@@ -1551,6 +1545,19 @@ function WorkspaceTabsPanelImpl({
                 void openWorkspaceLink(conversationId, link, openOptions).then(reportRefusal);
                 onReveal?.();
               }}
+              onCommentOnFile={
+                isEditorLevel(permissionLevel)
+                  ? (request) => {
+                      void openWorkspaceLink(
+                        conversationId,
+                        { place: { kind: "files", path: request.path } },
+                        { opener: "user" },
+                        { commentSelection: request, position: commentSelectionLines(request) },
+                      ).then(reportRefusal);
+                      onReveal?.();
+                    }
+                  : undefined
+              }
               files={{
                 sort: filesPanelSort,
                 onSortChange,
@@ -1559,6 +1566,7 @@ function WorkspaceTabsPanelImpl({
                 permissionLevel,
               }}
               position={session.fileRequest(tab.id)?.position}
+              commentSelection={session.fileRequest(tab.id)?.commentSelection}
               landing={store.landing(tab.id)}
               registerLeaveGuard={leaveGuardRegistrar(tab.id)}
             />

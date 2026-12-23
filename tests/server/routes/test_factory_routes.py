@@ -25,6 +25,7 @@ from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory import project_settings
 from omnigent.factory import runtime as runtime_module
+from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_CEILING
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -148,12 +149,14 @@ async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None
 async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     server: Any, db_uri: str
 ) -> None:
-    client, _, app = await server("factory")
+    client, _, _ = await server("factory")
     project = await _project(client, db_uri)
     _share(db_uri, project, LEVEL_MANAGE)
     root = f"/v1/projects/{project}"
     settings = root + "/factory/settings"
     opened = await _view(client, project)
+    assert opened["approval_delegation"]
+    assert opened["approval_label_filters"]
     rules = opened["work_rules"]
     assert not rules["kinds"] and not rules["approvals"]
     rules = opened["software_template"]
@@ -302,14 +305,25 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
 
     # A named Editor signs via the action, never through a Manager label or an agent.
     rules = opened["work_rules"]
+    filters = [{"key": "draft", "exclude": True}]
+    rules["approvals"][0]["when"][0]["labels"] = filters
     rules["approvals"][0]["approvers"] = {"members": [BOB]}
     assert (await save(AS_BOB)).status_code == 403
-    assert not (await _view(client, project))["approval_delegation"]
-    assert (await save()).status_code == 409
-    app.state.factory_approval_writers_ready = lambda: True
-    assert (await _view(client, project))["approval_delegation"]
+    rules["approvals"][0]["when"][0]["labels"] = [{"key": "waiting"}]
+    invalid = await save()
+    assert invalid.status_code == 422, invalid.text
+    rules["approvals"][0]["when"][0]["labels"] = filters
     configured = await save()
     assert configured.status_code == 200, configured.text
+    opened = configured.json()
+    rules = opened["work_rules"]
+    del rules["approvals"][0]["when"][0]["labels"]
+    assert (await save()).status_code == 409
+    rules["approvals"][0]["when"][0]["labels"] = []
+    cleared = await save()
+    assert cleared.status_code == 200, cleared.text
+    opened = cleared.json()
+    assert "labels" not in opened["work_rules"]["approvals"][0]["when"][0]
     state = (await client.get(url, headers=AS_BOB)).json()
     delegated = {"key": "risk-ok", "snapshot": state["snapshot"]}
     assert (
@@ -318,10 +332,6 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     recorded = await client.post(url, json=delegated, headers=AS_BOB)
     assert recorded.status_code == 200, recorded.text
     assert recorded.json()["approvals"][0]["approved_by"] == BOB
-    app.state.factory_approval_writers_ready = lambda: False
-    assert (await client.get(url, headers=AS_BOB)).status_code == 409
-    assert (await client.post(url, json=delegated, headers=AS_BOB)).status_code == 409
-    app.state.factory_approval_writers_ready = lambda: True
     assert (await view())["approvals"][0]["recorded"]
 
     # Simulate a pre-delegation writer removing the share without rotating the revision.
@@ -1000,7 +1010,7 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
     assert unlinked.status_code == 200 and unlinked.json()["home_space_id"] is None
     limited = await client.patch(url, json={"max_concurrent_helpers": 4}, headers=AS_ALICE)
     assert limited.status_code == 200 and limited.json()["max_concurrent_helpers"] == 4
-    for refused_limit in (0, 21):
+    for refused_limit in (0, MAX_CONCURRENT_HELPERS_CEILING + 1):
         out_of_range = await client.patch(
             url, json={"max_concurrent_helpers": refused_limit}, headers=AS_ALICE
         )

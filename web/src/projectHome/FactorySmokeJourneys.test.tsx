@@ -29,6 +29,7 @@ import {
   type TicketEdit,
   type TicketEvent,
   type TicketPullRequestRead,
+  type TicketSignOffs,
 } from "@/lib/factoryApi";
 import { setOmnigentHostConfig } from "@/lib/host";
 import { resolveIdentity } from "@/lib/identity";
@@ -180,6 +181,7 @@ function serve({
     claimedChannel: false,
     repairFails,
     ticket: newTicket(),
+    signOffs: null as TicketSignOffs | null,
     stages: structuredClone(STAGES),
     roles: structuredClone(ROLES),
     events: [comment(0, "Initial report")],
@@ -374,13 +376,31 @@ function serve({
       }
       return json(state.ticket);
     }
-    if (path === `${TICKET}/sign-offs` && method === "GET")
-      return json({
-        snapshot: "a".repeat(64),
+    if (path === `${TICKET}/sign-offs` && method === "POST" && state.signOffs) {
+      state.ticket.ask = null;
+      state.ticket.last_position += 1;
+      state.signOffs = {
+        ...state.signOffs,
+        snapshot: "b".repeat(64),
         last_position: state.ticket.last_position,
         pending: [],
-        stored_commits: [],
-      });
+        approvals: state.signOffs.approvals?.map((row) => ({
+          ...row,
+          recorded: true,
+          action: null,
+        })),
+      };
+      return json(state.signOffs);
+    }
+    if (path === `${TICKET}/sign-offs` && method === "GET")
+      return json(
+        state.signOffs ?? {
+          snapshot: "a".repeat(64),
+          last_position: state.ticket.last_position,
+          pending: [],
+          stored_commits: [],
+        },
+      );
     if (path === `${TICKET}/events`) {
       const params = requestUrl.searchParams;
       state.eventQueries.push(new URLSearchParams(params));
@@ -2484,6 +2504,13 @@ it("folds a long ask on its card, then jumps to and expands the whole comment", 
   const card = await screen.findByRole("region", { name: "Question for you" });
   await screen.findByText("Noted");
   expect(card).not.toHaveTextContent("Reply by Friday.");
+  const composer = screen.getByRole("textbox", { name: "Comment" });
+  fireEvent.change(composer, { target: { value: "Keep this draft" } });
+  const reply = within(card).getByRole("button", { name: "Reply" });
+  expect(reply).toHaveClass("bg-primary-cta");
+  fireEvent.click(reply);
+  expect(composer).toHaveFocus();
+  expect(composer).toHaveValue("Keep this draft");
   const fold = within(card).getByRole("button", { name: "Show more" });
   expect(fold).toHaveAttribute("aria-expanded", "false");
   expect(document.getElementById(fold.getAttribute("aria-controls")!)).toHaveTextContent(
@@ -2517,6 +2544,50 @@ it("folds a long ask on its card, then jumps to and expands the whole comment", 
   fireEvent.click(within(card).getByRole("button", { name: "Show less" }));
   expect(fold).toHaveAttribute("aria-expanded", "false");
   expect(card).not.toHaveTextContent("Reply by Friday.");
+});
+
+it("combines a sign-off ask and pending approval into one card and submits the approval", async () => {
+  const server = serve();
+  server.ticket.ask = {
+    reason: "risk-ok",
+    question: "Please review the release risk.",
+    responders: [OWNER],
+    raised_by_session_id: "conv_lead",
+  };
+  const approval = {
+    key: "risk-ok",
+    name: "Risk approval",
+    scope: "ticket" as const,
+    required: true,
+    applies: true,
+    recorded: false,
+    eligible: true,
+    action: "approve" as const,
+    unavailable_reason: null,
+  };
+  server.signOffs = {
+    snapshot: "a".repeat(64),
+    last_position: server.ticket.last_position,
+    pending: [approval],
+    approvals: [approval],
+    stored_commits: [],
+  };
+  await resolveIdentity();
+  mount(<TicketView />);
+  const card = await screen.findByRole("region", { name: "Your sign-off is needed" });
+  const approve = await within(card).findByRole("button", { name: "Approve Risk approval" });
+  expect(screen.getAllByRole("region", { name: /sign-off.*needed/ })).toHaveLength(1);
+  expect(within(card).getAllByText("Your sign-off is needed")).toHaveLength(1);
+  expect(card).toHaveTextContent("Please review the release risk.");
+  expect(within(card).queryByRole("button", { name: "Reply" })).toBeNull();
+  fireEvent.click(approve);
+  expect(await screen.findByRole("region", { name: "Approvals" })).toHaveTextContent("Approved");
+  await waitFor(() =>
+    expect(screen.queryByRole("region", { name: "Your sign-off is needed" })).toBeNull(),
+  );
+  expect(
+    server.calls.filter((call) => call.method === "POST" && call.path.endsWith("/sign-offs")),
+  ).toEqual([expect.objectContaining({ body: { key: "risk-ok", snapshot: "a".repeat(64) } })]);
 });
 
 it("keeps a recorded wait visible beside the ticket's open question", async () => {
@@ -2599,7 +2670,7 @@ it.each(["", "login"])(
     fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
     await screen.findByRole("link", { name: /Fix the login redirect/ });
     const header = within(screen.getByRole("banner", { name: "Project header" }));
-    expect(await header.findByRole("button", { name: /^Spend:/ })).toBeVisible();
+    expect(await header.findByRole("button", { name: /^Total spend:/ })).toBeVisible();
     expect(header.getByRole("button", { name: "New ticket" })).toBeVisible();
     expect(header.getByRole("button", { name: "Connections" })).toBeVisible();
     expect(header.queryByRole("searchbox")).toBeNull();
@@ -2980,27 +3051,28 @@ it("parses Slack links and completes the channel lifecycle", async () => {
   await resolveIdentity();
   const { client } = mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
   const slack = await openSlackConnections();
-  const channel = within(slack).getByRole("textbox", { name: "Channel link or ID" });
-  const workspace = within(slack).getByRole("textbox", { name: "Workspace ID (optional)" });
-  fireEvent.change(channel, { target: { value: "C0123ABCD" } });
-  expect(channel).toHaveValue("C0123ABCD");
-  fireEvent.change(workspace, { target: { value: "T0789IJKL" } });
-  fireEvent.change(channel, {
+  await within(slack).findByText("No Slack channels linked.");
+  const channel = () => within(slack).getByRole("textbox", { name: "Channel link or ID" });
+  const workspace = () => within(slack).getByRole("textbox", { name: "Workspace ID (optional)" });
+  fireEvent.change(channel(), { target: { value: "C0123ABCD" } });
+  expect(channel()).toHaveValue("C0123ABCD");
+  fireEvent.change(workspace(), { target: { value: "T0789IJKL" } });
+  fireEvent.change(channel(), {
     target: { value: "https://app.slack.com/client/T0123ABCD/C0123ABCD" },
   });
-  expect(channel).toHaveValue("C0123ABCD");
-  expect(workspace).toHaveValue("T0123ABCD");
-  fireEvent.change(channel, { target: { value: "G0456EFGH" } });
-  expect(workspace).toHaveValue("");
-  fireEvent.change(channel, {
+  expect(channel()).toHaveValue("C0123ABCD");
+  expect(workspace()).toHaveValue("T0123ABCD");
+  fireEvent.change(channel(), { target: { value: "G0456EFGH" } });
+  expect(workspace()).toHaveValue("");
+  fireEvent.change(channel(), {
     target: { value: "https://app.slack.com/client/T0123ABCD/C0123ABCD" },
   });
   // A new Copy-link URL must not inherit the previous link's workspace.
-  fireEvent.change(channel, {
+  fireEvent.change(channel(), {
     target: { value: "https://example.enterprise.slack.com/archives/G0456EFGH?from=channel" },
   });
-  expect(channel).toHaveValue("G0456EFGH");
-  expect(workspace).toHaveValue("");
+  expect(channel()).toHaveValue("G0456EFGH");
+  expect(workspace()).toHaveValue("");
   fireEvent.change(within(slack).getByRole("textbox", { name: "Channel name (optional)" }), {
     target: { value: "project-updates" },
   });
@@ -3019,30 +3091,30 @@ it("parses Slack links and completes the channel lifecycle", async () => {
   expect(server.links[0].desired_state).toBe("active");
   expect(within(slack).queryByRole("button", { name: /Repair/ })).not.toBeInTheDocument();
   expect(within(slack).queryByText("Needs repair")).not.toBeInTheDocument();
-  await waitFor(() => expect(channel).toHaveValue(""));
+  expect(within(slack).queryByRole("button", { name: "Link channel" })).toBeNull();
   fireEvent.click(within(slack).getByRole("button", { name: "Unlink #project-updates" }));
   await within(slack).findByText("No Slack channels linked.");
   expect(server.links).toEqual([]);
   expect(server.requests.some((request) => request.endsWith("/repair"))).toBe(false);
-  fireEvent.change(channel, {
+  fireEvent.change(channel(), {
     target: { value: "https://app.slack.com/client/T0123ABCD/C0123ABCD" },
   });
   fireEvent.click(within(slack).getByRole("button", { name: "Link channel" }));
   expect(await within(slack).findByText("C0123ABCD")).toBeVisible();
   expect(server.links[0]).toMatchObject({ channel_id: "C0123ABCD", team_id: "T0123ABCD" });
-  await waitFor(() => expect(channel).toHaveValue(""));
+  expect(within(slack).queryByRole("button", { name: "Link channel" })).toBeNull();
   fireEvent.click(within(slack).getByRole("button", { name: "Unlink C0123ABCD" }));
   await within(slack).findByText("No Slack channels linked.");
-  fireEvent.change(channel, {
+  fireEvent.change(channel(), {
     target: { value: "https://app.slack.com/client/T0123ABCD/C0123ABCD" },
   });
-  fireEvent.change(workspace, { target: { value: "T0789IJKL" } });
-  fireEvent.change(channel, {
+  fireEvent.change(workspace(), { target: { value: "T0789IJKL" } });
+  fireEvent.change(channel(), {
     target: { value: "https://example.slack.com/archives/C0789IJKL" },
   });
-  expect(channel).toHaveValue("C0789IJKL");
-  expect(workspace).toHaveValue("T0789IJKL");
-  fireEvent.change(channel, { target: { value: "G0987MNOP" } });
+  expect(channel()).toHaveValue("C0789IJKL");
+  expect(workspace()).toHaveValue("T0789IJKL");
+  fireEvent.change(channel(), { target: { value: "G0987MNOP" } });
   fireEvent.click(within(slack).getByRole("button", { name: "Link channel" }));
   expect(await within(slack).findByText("G0987MNOP")).toBeVisible();
   expect(server.links[0]).toMatchObject({ channel_id: "G0987MNOP", team_id: "T0789IJKL" });
@@ -3055,15 +3127,16 @@ it("parses Slack links and completes the channel lifecycle", async () => {
   server.refuseLinks = false;
   fireEvent.click(within(slack).getByRole("button", { name: "Try again" }));
   await waitFor(() => expect(within(slack).queryByRole("alert")).toBeNull());
+  fireEvent.click(within(slack).getByRole("button", { name: "Unlink G0987MNOP" }));
+  await within(slack).findByText("No Slack channels linked.");
   server.claimedChannel = true;
-  fireEvent.change(channel, { target: { value: "C0CLAIMED" } });
+  fireEvent.change(channel(), { target: { value: "C0CLAIMED" } });
   fireEvent.click(within(slack).getByRole("button", { name: "Link channel" }));
   expect(await within(slack).findByRole("alert")).toHaveTextContent(
     "Channel belongs to another project",
   );
-  expect(channel).toHaveValue("C0CLAIMED");
-  expect(within(slack).getByText("G0987MNOP")).toBeVisible();
-  expect(server.links).toHaveLength(1);
+  expect(channel()).toHaveValue("C0CLAIMED");
+  expect(server.links).toHaveLength(0);
 });
 
 // Opt-in failures must stay visible without starting Slack reads, then recover on explicit retry.
