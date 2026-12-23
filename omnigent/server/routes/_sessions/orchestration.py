@@ -282,6 +282,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _intentional_stop_sessions,
     _interrupt_fence_runners,
     _interrupt_fenced_sessions,
+    _lift_interrupt_fence,
     _llm_response_denied_turns,
     _logger,
     _managed_launch_tasks,
@@ -12431,19 +12432,23 @@ async def _relay_runner_stream_once(
                     # Stopped turn: drop its trailing response.* output (no
                     # forward, no persist) but keep the buffered text — the pre-stop
                     # narration the user watched persists at the terminal flush.
-                    fenced_runner = _interrupt_fence_runners.get(session_id)
-                    if session_id in _interrupt_fenced_sessions and (
-                        fenced_runner is None or runner_id is None or fenced_runner == runner_id
-                    ):
+                    if session_id in _interrupt_fenced_sessions:
+                        fenced_runner = _interrupt_fence_runners.get(session_id)
                         if evt_type == "session.status" and event.get("status") == "running":
-                            _interrupt_fenced_sessions.discard(session_id)
+                            _lift_interrupt_fence(session_id)
                         elif evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                             # Terminal proves the stopped turn is over (completed =
                             # the stop lost the race); process it normally.
-                            _interrupt_fenced_sessions.discard(session_id)
+                            _lift_interrupt_fence(session_id)
                         elif (
                             evt_type.startswith("response.")
                             and evt_type not in _FENCE_EXEMPT_EVENT_TYPES
+                            # A confirmed role Stop drops only its validated runner's output.
+                            and (
+                                fenced_runner is None
+                                or runner_id is None
+                                or fenced_runner == runner_id
+                            )
                         ):
                             continue
 
