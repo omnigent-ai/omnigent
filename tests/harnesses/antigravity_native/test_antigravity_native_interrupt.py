@@ -573,6 +573,83 @@ def test_idle_agy_with_unreadable_trajectories_is_not_confirmed(
     assert reads
 
 
+@pytest.mark.parametrize(
+    "summaries",
+    [
+        pytest.param({}, id="empty"),
+        pytest.param(
+            {_NEXT_CASCADE_ID: _summary("IDLE", "2026-06-01T11:00:00Z")}, id="missing-root"
+        ),
+        pytest.param(
+            {_CONVERSATION_ID: {"lastUserInputTime": "2026-06-01T11:00:00Z"}},
+            id="missing-status",
+        ),
+        pytest.param(
+            {
+                _CONVERSATION_ID: {
+                    **_summary("IDLE", "2026-06-01T11:00:00Z"),
+                    "status": "CASCADE_RUN_STATUS_UNKNOWN",
+                }
+            },
+            id="unrecognized-status",
+        ),
+        pytest.param(
+            {
+                _CONVERSATION_ID: {
+                    **_summary("RUNNING", "2026-06-01T11:00:00Z"),
+                    "trajectoryType": "CORTEX_TRAJECTORY_TYPE_UNKNOWN",
+                }
+            },
+            id="running-with-unrecognized-type",
+        ),
+    ],
+)
+def test_idle_agy_without_explicit_session_idle_is_not_confirmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, summaries: dict[str, object]
+) -> None:
+    """A readable response with no running root still needs this session's explicit IDLE."""
+    _bridge(tmp_path)
+    requests = _install_transport(monkeypatch, [{"trajectorySummaries": summaries}])
+
+    stopped = interrupt_module.stop_running_agy_turn(
+        tmp_path,
+        deadline=time.monotonic() + 0.3,
+        wait_for_running=False,
+        idle_stop_confirmed=True,
+    )
+
+    assert stopped is None
+    reads = [r for r in requests if r.url.path.endswith("/GetAllCascadeTrajectories")]
+    assert len(reads) > 1, "an incomplete read is retried within the deadline"
+    assert not [r for r in requests if r.url.path.endswith("/CancelCascadeInvocation")]
+
+
+def test_idle_agy_confirms_once_a_retried_read_shows_the_session_idle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An incomplete read is retried, and a later explicit IDLE confirms the stop."""
+    _bridge(tmp_path)
+    requests = _install_transport(
+        monkeypatch,
+        [
+            {"trajectorySummaries": {}},
+            {"trajectorySummaries": {_CONVERSATION_ID: _summary("IDLE", "2026-06-01T11:00:00Z")}},
+        ],
+    )
+
+    stopped = interrupt_module.stop_running_agy_turn(
+        tmp_path,
+        deadline=time.monotonic() + 4.5,
+        wait_for_running=False,
+        idle_stop_confirmed=True,
+    )
+
+    assert stopped == ""
+    reads = [r for r in requests if r.url.path.endswith("/GetAllCascadeTrajectories")]
+    assert len(reads) == 2
+    assert not [r for r in requests if r.url.path.endswith("/CancelCascadeInvocation")]
+
+
 def test_running_agy_is_cancelled_then_confirmed_idle_without_waiting_for_a_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

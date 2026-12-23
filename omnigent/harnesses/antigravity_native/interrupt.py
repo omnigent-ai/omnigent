@@ -19,6 +19,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     record_pending_agy_interrupt,
 )
 from omnigent.harnesses.antigravity_native.reader import (
+    _cascade_is_idle,
     _parse_activity_timestamp,
     _running_root_cascade_id,
     _typed_root_cascade,
@@ -55,8 +56,9 @@ def stop_running_agy_turn(
     two concurrent callers from overwriting the reader's pending marker.
 
     :param idle_stop_confirmed: Caller knows no submitted turn is pending. One
-        successful read showing no RUNNING cascade then confirms the stop without
-        a cancel.
+        successful read showing no RUNNING root cascade, and this session's own
+        cascade explicitly IDLE, then confirms the stop without a cancel. A read
+        missing that IDLE entry is retried until the deadline.
     """
     if time.monotonic() >= deadline:
         return None
@@ -147,6 +149,11 @@ def _stop_with_lock(
                 and not cancel_sent
                 and _running_root_cascade_id(summaries) is None
             ):
+                if not _cascade_is_idle(summaries, conversation_id):
+                    # No running root is not evidence of idle: an empty or partial
+                    # response, or a malformed entry, may hide this session's turn.
+                    time.sleep(min(_STOP_POLL_INTERVAL_S, max(0.0, deadline - time.monotonic())))
+                    continue
                 # An input that registered during the RPC may still run, so idle is not a stop.
                 if should_cancel is not None and not should_cancel():
                     return None
