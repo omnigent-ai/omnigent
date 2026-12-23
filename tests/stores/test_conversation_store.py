@@ -1113,9 +1113,13 @@ def test_latest_message_items_query_omits_search_text(
             )
         ],
     )
-    result = conversation_store.list_latest_message_items_for_conversations(
-        [conv.id], per_conversation_limit=1
-    )
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        result = conversation_store.list_latest_message_items_for_conversations(
+            [conv.id], per_conversation_limit=1
+        )
+    item_reads = [statement for statement in statements if "conversation_items" in statement]
+    assert len(item_reads) == 1
+    assert "search_text" not in item_reads[0]
     item = result[conv.id][0]
     assert isinstance(item.data, MessageData)
     assert item.data.content[0]["text"] == "visible reply"
@@ -1224,47 +1228,58 @@ def _window_ranked_latest_messages(
     return expected
 
 
-def _latest_message_reads(statements: list[str]) -> list[str]:
-    """Classify each latest-message read as ``union:<branches>`` or ``cutoff``."""
-    reads = []
-    for statement in statements:
-        if "conversation_items" not in statement:
-            continue
-        if "cutoffs" in statement:
-            reads.append("cutoff")
-        else:
-            reads.append(f"union:{len(re.findall(r'\bLIMIT\b', statement, flags=re.IGNORECASE))}")
-    return reads
+def _latest_message_reads(statements: list[str]) -> list[int]:
+    """Branch count (one ``LIMIT`` each) of every latest-message statement."""
+    return [
+        len(re.findall(r"\bLIMIT\b", statement, flags=re.IGNORECASE))
+        for statement in statements
+        if "conversation_items" in statement
+    ]
+
+
+@contextmanager
+def _recorded_item_reads(engine: Any) -> Iterator[list[tuple[str, Any]]]:
+    """Record every executed statement that reads ``conversation_items``, with its parameters."""
+    executed: list[tuple[str, Any]] = []
+
+    def _record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
+        if "FROM conversation_items" in statement:
+            executed.append((statement, parameters))
+
+    event.listen(engine, "before_cursor_execute", _record)
+    try:
+        yield executed
+    finally:
+        event.remove(engine, "before_cursor_execute", _record)
+
+
+def _rows_returned(engine: Any, executed: list[tuple[str, Any]]) -> list[int]:
+    """Rows each recorded statement returns, by running it again on the database."""
+    with engine.connect() as connection:
+        return [
+            len(connection.exec_driver_sql(statement, parameters).all())
+            for statement, parameters in executed
+        ]
 
 
 @pytest.mark.parametrize(
-    ("conversation_count", "limit", "cutoff_cap", "expected_reads"),
+    ("conversation_count", "limit", "expected_reads"),
     [
-        (6, 3, None, ["union:6"]),
-        (57, 3, None, ["cutoff"]),
-        (57, 1, None, ["cutoff"]),
-        (57, 3, 10, ["cutoff"] * 6),
+        (6, 3, [6]),
+        (120, 3, [50, 50, 20]),
+        (57, 1, [50, 7]),
     ],
-    ids=["union", "cutoff", "cutoff_limit_1", "cutoff_chunked"],
+    ids=["one_statement", "three_chunks", "limit_1"],
 )
 def test_list_latest_message_items_matches_window_ranking(
     conversation_store: SqlAlchemyConversationStore,
-    monkeypatch: pytest.MonkeyPatch,
     conversation_count: int,
     limit: int,
-    cutoff_cap: int | None,
-    expected_reads: list[str],
+    expected_reads: list[int],
 ) -> None:
-    """Both statement shapes return exactly what a ``row_number()`` ranking of
-    all messages returns: message counts around the limit, interleaved
-    non-message items, duplicate ids, and (chunked) ids spread over several
-    statements whose rows are still decoded in one batch."""
-    from omnigent.stores.conversation_store import sqlalchemy_store
-
-    if cutoff_cap is not None:
-        monkeypatch.setattr(
-            sqlalchemy_store, "_LATEST_MESSAGE_CUTOFF_CONVERSATIONS_PER_STATEMENT", cutoff_cap
-        )
+    """Chunked reads return exactly what a ``row_number()`` ranking of all
+    messages returns: message counts around the limit, interleaved non-message
+    items, duplicate ids, and ids spread over several statements."""
     message_counts = [0, 1, limit - 1, limit, limit + 1, 3 * limit]
     conversation_ids: list[str] = []
     for index in range(conversation_count):
@@ -1278,69 +1293,69 @@ def test_list_latest_message_items_matches_window_ranking(
             conversation_store.append(conversation.id, items)
         conversation_ids.append(conversation.id)
     requested = [*conversation_ids, conversation_ids[0], conversation_ids[-1]]
-    decode_batches: list[int] = []
-    decode = conversation_store._decode_item_data_batch
-
-    def _counting_decode(stored: list[str]) -> list[str]:
-        decode_batches.append(len(stored))
-        return decode(stored)
-
-    monkeypatch.setattr(conversation_store, "_decode_item_data_batch", _counting_decode)
 
     with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
         result = conversation_store.list_latest_message_items_for_conversations(requested, limit)
 
     assert _latest_message_reads(statements) == expected_reads
+    assert not any("row_number" in statement.lower() for statement in statements)
     expected = _window_ranked_latest_messages(conversation_store, conversation_ids, limit)
     assert list(result) == conversation_ids
     assert {cid: [item.id for item in items] for cid, items in result.items()} == expected
-    assert decode_batches == [sum(len(ids) for ids in expected.values())]
     for items in result.values():
         assert all(item.type == "message" for item in items)
 
 
-@pytest.mark.parametrize(
-    ("conversation_count", "per_conversation_limit", "expected_reads"),
-    [
-        (50, 4, ["union:50"]),
-        (51, 4, ["cutoff"]),
-        (20, 500, ["union:20"]),
-        (21, 500, ["cutoff"] * 2),
-        (103, 200, ["cutoff"] * 3),
-        (1, 20_000, ["union:1"]),
-        (3, 20_000, ["cutoff"] * 3),
-    ],
-)
-def test_list_latest_message_items_picks_statement_shape_and_caps_rows(
+def test_list_latest_message_items_keeps_each_statement_within_10000_rows(
     conversation_store: SqlAlchemyConversationStore,
-    conversation_count: int,
-    per_conversation_limit: int,
-    expected_reads: list[str],
 ) -> None:
-    """Ids that fit one ``UNION ALL`` statement (at most 50 branches, and at
-    most 10,000 rows) get one ``LIMIT`` per conversation in it; more ids use the
-    fixed-size cutoff statement, chunked so each returns at most 10,000 rows
-    (500 ids for small limits, down to one for a huge limit). Neither ranks
-    every message with ``row_number()``."""
-    conversation_ids = [uuid.uuid4().hex for _ in range(conversation_count)]
-    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+    """At the largest accepted limit, each conversation gets its own statement,
+    so no statement returns more than 10,000 rows, and every conversation still
+    gets its newest messages."""
+    engine = conversation_store._conv_engine
+    big = conversation_store.create_conversation(title="big")
+    conversation_store.append(big.id, [_message(f"big {index}") for index in range(10_001)])
+    small = conversation_store.create_conversation(title="small")
+    conversation_store.append(small.id, [_message("small 0")])
+
+    with _recorded_item_reads(engine) as executed:
         result = conversation_store.list_latest_message_items_for_conversations(
-            conversation_ids, per_conversation_limit=per_conversation_limit
+            [big.id, small.id], per_conversation_limit=10_000
         )
 
-    assert result == {cid: [] for cid in conversation_ids}
-    assert _latest_message_reads(statements) == expected_reads
-    assert not any("row_number" in statement.lower() for statement in statements)
+    assert _rows_returned(engine, executed) == [10_000, 1]
+    texts = {
+        conversation_id: [
+            item.data.content[0]["text"] for item in items if isinstance(item.data, MessageData)
+        ]
+        for conversation_id, items in result.items()
+    }
+    assert texts == {
+        big.id: [f"big {index}" for index in range(10_000, 0, -1)],
+        small.id: ["small 0"],
+    }
 
 
-@pytest.mark.parametrize("extra_conversations", [0, 60], ids=["union", "cutoff"])
+@pytest.mark.parametrize("per_conversation_limit", [0, 10_001])
+def test_list_latest_message_items_rejects_limits_outside_1_to_10000(
+    conversation_store: SqlAlchemyConversationStore, per_conversation_limit: int
+) -> None:
+    """A limit no bounded statement can serve is refused, not silently truncated."""
+    conversation = conversation_store.create_conversation(title="any")
+    with pytest.raises(ValueError, match="per_conversation_limit"):
+        conversation_store.list_latest_message_items_for_conversations(
+            [conversation.id], per_conversation_limit=per_conversation_limit
+        )
+
+
+@pytest.mark.parametrize("extra_conversations", [0, 60], ids=["one_statement", "chunked"])
 def test_list_latest_message_items_reads_only_the_current_workspace(
     conversation_store: SqlAlchemyConversationStore, extra_conversations: int
 ) -> None:
     """The same conversation id in two workspaces returns only the messages of
-    the workspace the caller is scoped to, on both statement shapes. The other
-    workspace holds more and newer-positioned messages than the limit, so a
-    cutoff computed across workspaces would hide this workspace's messages."""
+    the workspace the caller is scoped to, in one statement or chunked. The
+    other workspace holds more and newer-positioned messages than the limit, so
+    a read across workspaces would return its messages instead."""
     from omnigent.db.db_models import workspace_scope
 
     conversation = conversation_store.create_conversation(title="home")
@@ -1369,18 +1384,18 @@ def test_list_latest_message_items_reads_only_the_current_workspace(
         assert _texts() == []
 
 
-@pytest.mark.parametrize("extra_conversations", [0, 60], ids=["union", "cutoff"])
-def test_list_latest_message_items_never_exceeds_the_limit_on_duplicate_positions(
+@pytest.mark.parametrize("extra_conversations", [0, 60], ids=["one_statement", "chunked"])
+def test_list_latest_message_items_reads_at_most_the_limit_on_duplicate_positions(
     conversation_store: SqlAlchemyConversationStore, extra_conversations: int
 ) -> None:
-    """Positions are unique per conversation only because the allocator never
-    reuses one; the cutoff range would return every row tied with the cutoff if
-    that ever broke. Seed a tie at the cutoff (the second newest message, for a
-    limit of 2) directly and expect at most the limit."""
+    """No constraint keeps positions unique per conversation, so seed several
+    rows tied at the second-newest position directly: SQL still returns at most
+    the limit, not every tied row."""
     from sqlalchemy import select
 
     from omnigent.db.db_models import SqlConversationItem
 
+    engine = conversation_store._conv_engine
     conversation = conversation_store.create_conversation(title="tied")
     conversation_store.append(conversation.id, [_message(f"m {index}") for index in range(3)])
     with conversation_store._conv_session("seed_duplicate_position") as session:
@@ -1391,91 +1406,66 @@ def test_list_latest_message_items_never_exceeds_the_limit_on_duplicate_position
             .offset(1)
             .limit(1)
         ).scalar_one()
-        session.add(
-            SqlConversationItem(
-                workspace_id=tied.workspace_id,
-                conversation_id=tied.conversation_id,
-                id=uuid.uuid4().hex,
-                response_id=tied.response_id,
-                created_at=tied.created_at,
-                status=tied.status,
-                position=tied.position,
-                type=tied.type,
-                data=tied.data,
-                search_text=tied.search_text,
-                created_by=tied.created_by,
+        for _ in range(5):
+            session.add(
+                SqlConversationItem(
+                    workspace_id=tied.workspace_id,
+                    conversation_id=tied.conversation_id,
+                    id=uuid.uuid4().hex,
+                    response_id=tied.response_id,
+                    created_at=tied.created_at,
+                    status=tied.status,
+                    position=tied.position,
+                    type=tied.type,
+                    data=tied.data,
+                    search_text=tied.search_text,
+                    created_by=tied.created_by,
+                )
             )
-        )
     requested = [conversation.id, *(uuid.uuid4().hex for _ in range(extra_conversations))]
 
-    result = conversation_store.list_latest_message_items_for_conversations(requested, 2)
+    with _recorded_item_reads(engine) as executed:
+        result = conversation_store.list_latest_message_items_for_conversations(requested, 2)
 
+    assert sum(_rows_returned(engine, executed)) == 2
     assert len(result[conversation.id]) == 2
 
 
-@pytest.mark.parametrize(
-    ("conversation_count", "expected_item_reads"),
-    [
-        (
-            3,
-            [
-                "SEARCH conversation_items USING INDEX ix_conversation_items_conv_type_position "
-                "(workspace_id=? AND conversation_id=? AND type=?)"
-            ]
-            * 3,
-        ),
-        (
-            51,
-            [
-                "SEARCH newer_item USING COVERING INDEX ix_conversation_items_conv_type_position "
-                "(workspace_id=? AND conversation_id=? AND type=?)",
-                "SEARCH conversation_items USING INDEX ix_conversation_items_conv_type_position "
-                "(workspace_id=? AND conversation_id=? AND type=? AND position>?)",
-            ],
-        ),
-    ],
-    ids=["union", "cutoff"],
-)
 def test_latest_message_items_read_only_the_newest_index_entries(
     conversation_store: SqlAlchemyConversationStore,
-    conversation_count: int,
-    expected_item_reads: list[str],
 ) -> None:
-    """Every read of ``conversation_items`` must seek
-    ``ix_conversation_items_conv_type_position`` on ``(workspace_id,
-    conversation_id, type)`` with no sort step, so the read stops after the
-    newest rows: a ``LIMIT`` walking the index (``UNION ALL``), or an
-    ``OFFSET`` seek for the cutoff followed by the range ``position >= cutoff``."""
+    """Every branch seeks ``ix_conversation_items_conv_type_position`` on
+    ``(workspace_id, conversation_id, type)`` with no sort step, so its
+    ``LIMIT`` stops the read after the newest rows."""
     engine = conversation_store._conv_engine
     if engine.dialect.name != "sqlite":
         pytest.skip("asserts the SQLite query plan")
     conversation_ids = []
-    for _ in range(conversation_count):
+    for _ in range(3):
         conversation = conversation_store.create_conversation(title="chatty")
         conversation_store.append(
             conversation.id, [_message(f"m {index}") for index in range(3)] + [_reasoning()]
         )
         conversation_ids.append(conversation.id)
-    executed: list[tuple[str, Any]] = []
 
-    def _record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
-        if "FROM conversation_items" in statement or "JOIN conversation_items" in statement:
-            executed.append((statement, parameters))
-
-    event.listen(engine, "before_cursor_execute", _record)
-    try:
+    with _recorded_item_reads(engine) as executed:
         conversation_store.list_latest_message_items_for_conversations(conversation_ids, 2)
-    finally:
-        event.remove(engine, "before_cursor_execute", _record)
+
     [(statement, parameters)] = executed
     with engine.connect() as connection:
         plan = [
             row[-1]
             for row in connection.exec_driver_sql(f"EXPLAIN QUERY PLAN {statement}", parameters)
         ]
-
-    item_reads = [step for step in plan if "conversation_items" in step or "newer_item" in step]
-    assert item_reads == expected_item_reads, plan
+    item_reads = [step for step in plan if "conversation_items" in step]
+    assert (
+        item_reads
+        == [
+            "SEARCH conversation_items USING INDEX ix_conversation_items_conv_type_position "
+            "(workspace_id=? AND conversation_id=? AND type=?)"
+        ]
+        * 3
+    ), plan
     assert not any("TEMP B-TREE" in step for step in plan), plan
 
 
