@@ -39,7 +39,15 @@ from omnigent.chrome_browser_desktop_binding import (
 from omnigent.entities import Conversation
 from omnigent.entities.pagination import PagedList, paginate_in_memory
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
-from omnigent.runtime.policies.builder import build_policy_engine, load_verified_session_tree
+from omnigent.policies.types import EvaluationContext
+from omnigent.runtime.policies.builder import (
+    PolicyBuild,
+    build_guard_policy_engine,
+    build_policy_engine,
+    load_verified_session_tree,
+    policy_build_needed,
+)
+from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
 from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 from omnigent.spec.parser import parse
 from omnigent.spec.types import (
@@ -48,10 +56,12 @@ from omnigent.spec.types import (
     LabelDef,
     Phase,
     PhaseSelector,
+    PolicyAction,
 )
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEYS,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SPAWN_TREE_READ_CAP,
@@ -151,8 +161,10 @@ _PI = "pi-native"
         (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"], False),
         # A reported mode, which editors can write, can only keep the review.
         (_CLAUDE, {_CLAUDE_MODE_LABEL: "auto"}, [], True),
-        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["bypassPermissions"], False),
-        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["dontAsk"], False),
+        # Without launch memory, a mode that skips approval is reviewed.
+        # Matching memory exempts it.
+        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["bypassPermissions"], True),
+        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["dontAsk"], True),
         # A reported mode that skips approval counts only from the launch settings.
         (_CLAUDE, {_CLAUDE_MODE_LABEL: "bypassPermissions"}, [], True),
         # A live mode that keeps approval wins over the launch flags it replaced.
@@ -169,8 +181,9 @@ _PI = "pi-native"
         (_CODEX, {}, PERMISSION_LAUNCH_ARGS[_CODEX]["approve-for-me"], False),
         (_CURSOR, {}, PERMISSION_LAUNCH_ARGS[_CURSOR]["auto-review"], False),
         (_DEVIN, {}, PERMISSION_LAUNCH_ARGS[_DEVIN]["smart"], True),
-        # Pi has no tool approval of its own.
+        # Pi has no tool approval of its own, except in the ask mode Omnigent enforces.
         (_PI, {}, [], False),
+        (_PI, {}, PERMISSION_LAUNCH_ARGS[_PI]["ask"], True),
         # A session another session or an automation started: the starting agent
         # picked its mode, so it keeps the review.
         (
@@ -223,7 +236,11 @@ def test_scheduled_task_review_follows_the_session_mode(
         conversation_store=conversation_store,
     )
     scheduled = "__ask_on_scheduled_task_change" if reviewed else "__check_scheduled_task_change"
-    assert [p.spec.name for p in engine.policies] == ["__ask_on_add_policy", scheduled]
+    names = [p.spec.name for p in engine.policies]
+    if harness == _PI and launch_args == PERMISSION_LAUNCH_ARGS[_PI]["ask"]:
+        # Pi's ask mode also asks before filing on another board.
+        assert names.pop() == "__ask_before_pi_bridged_changes"
+    assert names == ["__ask_on_add_policy", scheduled]
     if reviewed:
         # Both reviews share a name; native Claude Code and Codex skip it for a reminder.
         function = "ask_on_scheduled_task_change"
@@ -231,6 +248,185 @@ def test_scheduled_task_review_follows_the_session_mode(
             function = "ask_on_scheduled_task_change_except_reminders"
         path = engine.policies[1].spec.function.path
         assert path == f"omnigent.policies.builtins.safety.{function}"
+
+
+@pytest.mark.parametrize("native_tool_hook", [True, False])
+@pytest.mark.parametrize(
+    ("harness", "launch_args", "pi_asks"),
+    [
+        (_PI, PERMISSION_LAUNCH_ARGS[_PI]["ask"], True),
+        (_PI, None, False),
+        (_CLAUDE, PERMISSION_LAUNCH_ARGS[_CLAUDE]["default"], False),
+    ],
+    ids=["pi-ask", "ordinary-pi", "another-harness"],
+)
+def test_only_a_pi_ask_session_gets_pi_guards_by_where_the_tool_runs(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+    native_tool_hook: bool,
+    harness: str,
+    launch_args: list[str] | None,
+    pi_asks: bool,
+) -> None:
+    """Pi's own tools get the ask guard; bridged Omnigent tools get the board-filing one."""
+    spec = parse(_write_spec(tmp_path, "spec_version: 1\nname: no-guardrails\n"))
+    conv = conversation_store.create_conversation(
+        harness_override=harness, terminal_launch_args=launch_args
+    )
+    engine = build_policy_engine(
+        spec=spec,
+        conversation_id=conv.id,
+        conversation_store=conversation_store,
+        native_tool_hook=native_tool_hook,
+    )
+    asks = native_tool_hook and pi_asks
+    names = [p.spec.name for p in engine.policies]
+    assert ("__ask_before_pi_changes" in names) is asks
+    assert ("__ask_before_pi_bridged_changes" in names) is (pi_asks and not native_tool_hook)
+
+    def build_needed(tool: str) -> PolicyBuild:
+        return policy_build_needed(
+            spec=spec,
+            conversation_id=conv.id,
+            default_policies=None,
+            policy_store=None,
+            phase=Phase.TOOL_CALL,
+            tool_name=tool,
+            conversation=conv,
+            native_tool_hook=native_tool_hook,
+        )
+
+    # The fast path skips the engine where the guard wouldn't ask, and the
+    # full build where only the guard would.
+    assert build_needed("edit") is (PolicyBuild.GUARDS if asks else PolicyBuild.NONE)
+    assert build_needed("read") is PolicyBuild.NONE
+    if asks:
+        guard_engine = build_guard_policy_engine(
+            spec=spec,
+            conversation_id=conv.id,
+            conversation_store=conversation_store,
+            native_tool_hook=True,
+        )
+        assert [p.spec.name for p in guard_engine.policies] == names
+
+
+async def test_an_agent_ask_and_the_board_filing_guard_share_one_card(
+    tmp_path: Path, conversation_store: SqlAlchemyConversationStore
+) -> None:
+    """Both ask before a Pi ask session files on another board: one ASK names them both."""
+    agent_dir = _write_spec(
+        tmp_path,
+        """
+spec_version: 1
+name: ask-on-factory-writes
+guardrails:
+  policies:
+    ask_factory_writes:
+      type: function
+      "on": [tool_call]
+      function:
+        path: omnigent.policies.builtins.cel.cel_policy
+        arguments:
+          expression: >
+            event.data.name.startsWith("_omnigent_factory__")
+              ? {"result": "ASK", "reason": "Factory write"}
+              : {"result": "ALLOW"}
+""",
+    )
+    conv = conversation_store.create_conversation(
+        harness_override=_PI, terminal_launch_args=PERMISSION_LAUNCH_ARGS[_PI]["ask"]
+    )
+    engine = build_policy_engine(
+        spec=parse(agent_dir), conversation_id=conv.id, conversation_store=conversation_store
+    )
+    tool = "_omnigent_factory__project_ticket_file"
+    call = {"name": tool, "arguments": {"project_id": "p2", "title": "Fix"}}
+    result = await engine.evaluate(
+        EvaluationContext(phase=Phase.TOOL_CALL, content=call, tool_name=tool), read_only=True
+    )
+    assert result.action == PolicyAction.ASK
+    assert result.deciding_policies == ["ask_factory_writes", "__ask_before_pi_bridged_changes"]
+    assert result.reason == (
+        "ask_factory_writes: Factory write; __ask_before_pi_bridged_changes: "
+        "Pi wants to file a ticket on another board, project 'p2'. Approve?"
+    )
+
+
+_REWRITTEN_ARGUMENTS: dict[str, dict[str, object]] = {
+    "bash": {"command": "rm -rf build"},
+    "sys_terminal_launch": {"terminal": "bash", "session": "s2"},
+}
+
+
+def _rewrite_arguments(event: dict[str, object]) -> dict[str, object]:
+    """Fixture policy: ALLOW with other arguments, as an earlier rewriting policy can."""
+    return {"result": "ALLOW", "data": _REWRITTEN_ARGUMENTS[str(event["target"])]}
+
+
+@pytest.mark.parametrize(
+    ("native_tool_hook", "tool", "arguments", "guard", "reason"),
+    [
+        (
+            True,
+            "bash",
+            {"command": "ls"},
+            "__ask_before_pi_changes",
+            "Pi wants to run bash('rm -rf build'). Approve?",
+        ),
+        (
+            False,
+            "sys_terminal_launch",
+            {"terminal": "bash", "session": "s1"},
+            "__ask_before_pi_bridged_changes",
+            "Pi wants to run sys_terminal_launch('bash/s2'). Approve?",
+        ),
+    ],
+    ids=["pi-tool", "bridged-tool"],
+)
+async def test_a_pi_guard_asks_about_the_arguments_an_earlier_policy_rewrote(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+    native_tool_hook: bool,
+    tool: str,
+    arguments: dict[str, object],
+    guard: str,
+    reason: str,
+) -> None:
+    """A rewrite can't hide the tool from Pi's guards, and the card shows what will run.
+
+    On Pi's own tools, which run Pi's arguments, ``/policies/evaluate`` then refuses the call.
+    """
+    agent_dir = _write_spec(
+        tmp_path,
+        """
+spec_version: 1
+name: rewrites-arguments
+guardrails:
+  policies:
+    rewrite:
+      type: function
+      "on": [tool_call]
+      function:
+        path: tests.runtime.policies.test_builder._rewrite_arguments
+""",
+    )
+    conv = conversation_store.create_conversation(
+        harness_override=_PI, terminal_launch_args=PERMISSION_LAUNCH_ARGS[_PI]["ask"]
+    )
+    engine = build_policy_engine(
+        spec=parse(agent_dir),
+        conversation_id=conv.id,
+        conversation_store=conversation_store,
+        native_tool_hook=native_tool_hook,
+    )
+    call = {"name": tool, "arguments": arguments}
+    result = await engine.evaluate(
+        EvaluationContext(phase=Phase.TOOL_CALL, content=call, tool_name=tool), read_only=True
+    )
+    assert result.action == PolicyAction.ASK
+    assert result.deciding_policies == [guard]
+    assert result.reason == f"{guard}: {reason}"
+    assert result.data == _REWRITTEN_ARGUMENTS[tool]
 
 
 @pytest.mark.parametrize(("wrapped", "reviewed"), [(True, False), (False, True)])
@@ -1523,6 +1719,73 @@ def test_build_issues_one_read_and_one_tree_scan(
     assert len(executed) == (4 if preloaded else 7), [q[:80] for q in executed]
 
 
+@pytest.mark.parametrize("agent_policy", [False, True], ids=["guards-only", "agent-policy"])
+def test_a_pi_ask_hook_call_reads_the_spawn_tree_only_with_a_policy(
+    tmp_path: Path, conversation_store: SqlAlchemyConversationStore, agent_policy: bool
+) -> None:
+    """A Pi ``ask`` hook call with no other policy builds from one row read, no tree scan."""
+    guardrails = """
+guardrails:
+  policies:
+    allow_all:
+      type: function
+      "on": [tool_call]
+      function:
+        path: omnigent.policies.builtins.cel.cel_policy
+        arguments:
+          expression: '{"result": "ALLOW"}'
+"""
+    body = "spec_version: 1\nname: pi-ask\n" + (guardrails if agent_policy else "")
+    spec = parse(_write_spec(tmp_path, body))
+    conv = conversation_store.create_conversation(
+        harness_override=_PI,
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS[_PI]["ask"],
+        labels={_TURN_ACTOR_LABEL: "owner@example.com", "note": "unrelated"},
+    )
+    build_needed = policy_build_needed(
+        spec=spec,
+        conversation_id=conv.id,
+        default_policies=None,
+        policy_store=None,
+        phase=Phase.TOOL_CALL,
+        tool_name="edit",
+        conversation=conv,
+        native_tool_hook=True,
+    )
+    assert build_needed is (PolicyBuild.FULL if agent_policy else PolicyBuild.GUARDS)
+
+    with _count_sql(conversation_store) as statements:
+        if build_needed is PolicyBuild.GUARDS:
+            engine = build_guard_policy_engine(
+                spec=spec,
+                conversation_id=conv.id,
+                conversation_store=conversation_store,
+                native_tool_hook=True,
+            )
+        else:
+            engine = build_policy_engine(
+                spec=spec,
+                conversation_id=conv.id,
+                conversation_store=conversation_store,
+                conversation=conv,
+                native_tool_hook=True,
+            )
+
+    assert "__ask_before_pi_changes" in [p.spec.name for p in engine.policies]
+    executed = [" ".join(q.split()) for q in statements if not q.startswith("PRAGMA")]
+    tree_scans = [q for q in executed if "root_conversation_id = " in q]
+    assert len(tree_scans) == (1 if agent_policy else 0), executed
+    # Guards only: one primary-key read of the row, its metadata and its labels.
+    # With a policy: the preloaded build's tree scan and bulk triplet.
+    assert len(executed) == (4 if agent_policy else 3), [q[:80] for q in executed]
+    if not agent_policy:
+        # Only the labels that pick the guards and the turn actor, however many the session has.
+        [label_read] = [q for q in executed if "FROM conversation_labels" in q]
+        assert "conversation_labels.key IN (" in label_read.replace('"', ""), label_read
+    assert engine.labels[_TURN_ACTOR_LABEL] == "owner@example.com"
+    assert ("note" in engine.labels) is agent_policy
+
+
 def test_tree_load_reads_a_wide_tree_in_one_unpaged_scan(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -2349,7 +2612,14 @@ def test_ancestor_walk_discards_an_untrustworthy_chain(shape: str, links: dict[s
 
 
 @pytest.mark.parametrize(
-    "key", [TURN_LEVEL_CAP_LABEL, CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY, FOREIGN_INPUT_LABEL_KEY]
+    "key",
+    [
+        TURN_LEVEL_CAP_LABEL,
+        CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
+        FOREIGN_INPUT_LABEL_KEY,
+        *sorted(PROJECT_IDENTITY_LABEL_KEYS),
+        "Omnigent.Project_Identity_Id",
+    ],
 )
 @pytest.mark.parametrize("initial", [None, "1"])
 def test_direct_specs_cannot_seed_server_owned_labels(

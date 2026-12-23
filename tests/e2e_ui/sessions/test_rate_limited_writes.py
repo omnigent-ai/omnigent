@@ -340,7 +340,7 @@ def test_rate_limited_approval_goes_through_on_its_own(
 def test_rate_limited_project_delete_goes_through_on_its_own(
     page: Page, seeded_session: tuple[str, str]
 ) -> None:
-    """Deleting a project whose ticket-cleanup preview is refused twice: the project is deleted."""
+    """Deleting an ordinary project retries a rate-limited DELETE without another click."""
     base_url, session_id = seeded_session
     project = f"Project {uuid4().hex[:6]}"
     page.goto(f"{base_url}/c/{session_id}")
@@ -357,9 +357,7 @@ def test_rate_limited_project_delete_goes_through_on_its_own(
         return [p["name"] for p in listed.get("data", listed if isinstance(listed, list) else [])]
 
     assert project in server_projects(), "the project was created on the server"
-    refused, delivered = _throttle(
-        page, "**/v1/projects/*/tickets:delete-all*", "POST", refusals=2
-    )
+    refused, delivered = _throttle(page, "**/v1/projects/*", "DELETE", refusals=2)
 
     header.click(button="right")
     page.get_by_test_id("delete-project").click()
@@ -371,9 +369,9 @@ def test_rate_limited_project_delete_goes_through_on_its_own(
     if not _wait_for(page, lambda: header.count() == 0, timeout_s=15):
         failures.append("the project's folder left the sidebar")
     if len(refused) != 2:
-        failures.append(f"the limiter refused two cleanup previews: saw {len(refused)}")
+        failures.append(f"the limiter refused two project deletes: saw {len(refused)}")
     if not delivered:
-        failures.append("the cleanup preview reached the server after the refusals")
+        failures.append("the delete reached the server after the refusals")
     if page.get_by_text(re.compile(r"Couldn.t delete", re.IGNORECASE)).count():
         failures.append("a delete failure message showed")
     assert not failures, "rate-limited project delete:\n" + "\n".join(failures)

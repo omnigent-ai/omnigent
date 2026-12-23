@@ -1,16 +1,25 @@
 import { useState } from "react";
+import { ArrowRightIcon, ArrowUpIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useInertRef } from "@/hooks/useInertRef";
 import { cn } from "@/lib/utils";
-import { HOME_IDEA_SECTIONS } from "./homeIdeas";
+import { HOME_IDEA_SECTIONS, type HomeIdea } from "./homeIdeas";
 import { HomeAvatarMarquee } from "./HomeAvatarMarquee";
+
+export interface FactoryHomeIdeasProps {
+  onChooseIdea: (idea: HomeIdea) => void;
+  /** The title of the card the composer is set up from, if any. */
+  chosenTitle?: string | null;
+  /** While a project is created, the cards can't be chosen. */
+  disabled?: boolean;
+}
 
 export default function FactoryHomeIdeas({
   onChooseIdea,
-}: {
-  onChooseIdea: (prompt: string) => void;
-}) {
+  chosenTitle = null,
+  disabled = false,
+}: FactoryHomeIdeasProps) {
   const [activeSection, setActiveSection] = useState(HOME_IDEA_SECTIONS[0].id);
 
   return (
@@ -24,8 +33,8 @@ export default function FactoryHomeIdeas({
             Build your Agent Factory
           </h2>
           <p className="text-ui">
-            Bring specialized agents together to tackle projects and automate everyday work. Pick a
-            project idea from the choices below.
+            Bring specialized agents together to tackle projects and automate everyday work. Pick an
+            idea to start a project. Its Lead plans the work with you first.
           </p>
         </div>
         <HomeAvatarMarquee />
@@ -47,6 +56,8 @@ export default function FactoryHomeIdeas({
               section={section}
               active={section.id === activeSection}
               onChooseIdea={onChooseIdea}
+              chosenTitle={chosenTitle}
+              disabled={disabled}
             />
           ))}
         </div>
@@ -59,10 +70,11 @@ function FactoryIdeaPanel({
   section,
   active,
   onChooseIdea,
-}: {
+  chosenTitle,
+  disabled,
+}: Required<FactoryHomeIdeasProps> & {
   section: (typeof HOME_IDEA_SECTIONS)[number];
   active: boolean;
-  onChooseIdea: (prompt: string) => void;
 }) {
   return (
     <TabsContent
@@ -83,33 +95,47 @@ function FactoryIdeaPanel({
         >
           {[...section.cards]
             .sort((left, right) => Number(!!right.emphasized) - Number(!!left.emphasized))
-            .map((idea) => (
-              <button
-                key={idea.title}
-                type="button"
-                tabIndex={active ? 0 : -1}
-                className={cn(
-                  "home-idea-card",
-                  idea.emphasized && "home-idea-card-featured",
-                  idea.placement,
-                )}
-                onClick={() =>
-                  onChooseIdea(
-                    idea.prompt + " Help me scope the work and make a plan before making changes.",
-                  )
-                }
-              >
-                <span className="flex gap-2" aria-hidden="true">
-                  {idea.icons.map((Icon, index) => (
-                    <Icon key={Icon.displayName ?? index} size={22} strokeWidth={1.6} />
-                  ))}
-                </span>
-                <span className="home-idea-card-copy">
-                  <span className="home-idea-card-title text-ui font-medium">{idea.title}</span>
-                  <span className="home-idea-card-description text-sm">{idea.description}</span>
-                </span>
-              </button>
-            ))}
+            .map((idea) => {
+              const chosen = idea.title === chosenTitle;
+              return (
+                <button
+                  key={idea.title}
+                  type="button"
+                  tabIndex={active ? 0 : -1}
+                  className={cn(
+                    "home-idea-card",
+                    idea.emphasized && "home-idea-card-featured",
+                    idea.placement,
+                  )}
+                  data-chosen={chosen || undefined}
+                  disabled={disabled}
+                  onClick={() => onChooseIdea(idea)}
+                >
+                  <span className="flex gap-2" aria-hidden="true">
+                    {idea.icons.map((Icon, index) => (
+                      <Icon key={Icon.displayName ?? index} size={22} strokeWidth={1.6} />
+                    ))}
+                  </span>
+                  <span className="home-idea-card-copy">
+                    <span className="home-idea-card-title text-ui font-medium">{idea.title}</span>
+                    <span className="home-idea-card-description text-sm">{idea.description}</span>
+                    <span className="home-idea-card-cta text-sm" aria-hidden={!chosen || undefined}>
+                      {chosen ? (
+                        <>
+                          <ArrowUpIcon className="size-3.5" aria-hidden="true" />
+                          In the composer
+                        </>
+                      ) : (
+                        <>
+                          Start project
+                          <ArrowRightIcon className="size-3.5" aria-hidden="true" />
+                        </>
+                      )}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
         </div>
       </div>
     </TabsContent>

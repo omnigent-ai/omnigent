@@ -450,7 +450,7 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             else:
                 conversations.touch_runner_liveness([RUNNER], int(time.time()))
             elsewhere.state.host_sharded = False
-            with recorded_statements(db_uri) as single_server_statements:
+            with recorded_statements(db_uri, own_work_only=True) as single_server_statements:
                 assert (
                     await deliver_turn(
                         elsewhere,
@@ -469,7 +469,7 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             elsewhere.state.host_sharded = True
             elsewhere.state.feature_flags = FeatureFlags()
             pending_before_off = conversations.list_pending_inputs(session.id)
-            with recorded_statements(db_uri) as off_statements:
+            with recorded_statements(db_uri, own_work_only=True) as off_statements:
                 assert (
                     await deliver_turn(
                         elsewhere, inputs, session, "Remote", user_id=None, stable_id="9" * 32
