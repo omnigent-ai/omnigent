@@ -4,6 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from omnigent.entities import FunctionCallOutputData, MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import HostHelloFrame, decode_host_frame, encode_host_frame
 from omnigent.inner.native_attachments import (
@@ -13,7 +14,53 @@ from omnigent.inner.native_attachments import (
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame, decode_frame, encode_frame
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.server.host_registry import HostRegistry
-from omnigent.server.routes._sessions.helpers import require_filesystem_attachment_runtime
+from omnigent.server.routes._sessions.helpers import (
+    _filesystem_attachment_in_history,
+    require_filesystem_attachment_runtime,
+)
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+
+def test_attachment_scan_skips_tool_payloads_but_honors_tool_cutoffs(db_uri: str) -> None:
+    class RecordingStore(SqlAlchemyConversationStore):
+        decoded = 0
+
+        def _decode_item_data_batch(self, stored: list[str]) -> list[str]:
+            self.decoded += len(stored)
+            return super()._decode_item_data_batch(stored)
+
+    store = RecordingStore(db_uri)
+    files = SqlAlchemyFileStore(db_uri)
+    session_id = store.create_conversation().id
+
+    def attachment(filename: str) -> NewConversationItem:
+        stored = files.create(filename, bytes=4, session_id=session_id)
+        return NewConversationItem(
+            type="message",
+            response_id=filename,
+            data=MessageData(role="user", content=[{"type": "input_file", "file_id": stored.id}]),
+        )
+
+    tool = NewConversationItem(
+        type="function_call_output",
+        response_id="tool",
+        data=FunctionCallOutputData(call_id="lookup", output="result"),
+    )
+    _, cutoff, _ = store.append(session_id, [attachment("old.zip"), tool, attachment("new.zip")])
+
+    assert _filesystem_attachment_in_history(session_id, store, files) == "new.zip"
+    assert store.decoded == 2
+    assert (
+        _filesystem_attachment_in_history(
+            session_id, store, files, up_to_response_id=cutoff.response_id
+        )
+        == "old.zip"
+    )
+    assert (
+        _filesystem_attachment_in_history(session_id, store, files, before_item_id=cutoff.id)
+        == "old.zip"
+    )
 
 
 @pytest.mark.asyncio

@@ -22,7 +22,7 @@ export interface SettingsSearchTarget {
   label: string;
   /** Matched after the label: the row's description, or the row's label for a part. */
   description: string;
-  /** Matched last: a row's keywords, choices and section name; a part has none of its own. */
+  /** Matched last: a row's keywords, choices, page and section name; a part has none of its own. */
   keywords: readonly string[];
   /** Shown under the label. */
   place: string;
@@ -48,13 +48,24 @@ export function settingsSearchTargets(
     const sectionLabel = sectionLabels.get(entry.section);
     if (sectionLabel === undefined) return [];
     const keywords = entry.keywords ?? [];
+    // A row on one of the section's pages is placed on it, unless its own name says the page.
+    const place =
+      entry.page && !entry.label.includes(entry.page)
+        ? `${entry.page} · ${sectionLabel}`
+        : sectionLabel;
     const row: SettingsSearchTarget = {
       key: entry.id,
       entry,
       label: entry.label,
       description: entry.description,
-      keywords: [...keywords, ...(entry.choices ?? []), sectionLabel],
-      place: sectionLabel,
+      // Found by the place it shows: its section, and the page it's on.
+      keywords: [
+        ...keywords,
+        ...(entry.choices ?? []),
+        ...(entry.page ? [entry.page] : []),
+        sectionLabel,
+      ],
+      place,
     };
     const parts = Object.entries(entry.parts ?? {}).map(([part, name]): SettingsSearchTarget => {
       // A part reached through another control is placed under that control, by its catalog name.
@@ -69,9 +80,7 @@ export function settingsSearchTargets(
         label: name,
         description: entry.label,
         keywords: [...(entry.partChoices?.[part] ?? [])],
-        place: opener
-          ? `${opener} · ${entry.label} · ${sectionLabel}`
-          : `${entry.label} · ${sectionLabel}`,
+        place: opener ? `${opener} · ${entry.label} · ${place}` : `${entry.label} · ${place}`,
       };
     });
     return [row, ...parts];

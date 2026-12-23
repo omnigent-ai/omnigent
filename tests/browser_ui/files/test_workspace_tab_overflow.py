@@ -147,10 +147,19 @@ def test_workspace_tab_overflow(page: Page, seeded_session: BrowserSession, widt
     expect(toolbar.locator('[data-workspace-tab="changes"]')).to_have_attribute(
         "data-state", "active"
     )
-    for path in paths[1:]:
-        # The picker can reveal a tab without requiring it to be initially visible.
+    # Reveal and close files from the start, middle, and end of the overflowed strip.
+    for path in (paths[1], paths[len(paths) // 2], paths[-1]):
         toolbar.get_by_role("button", name="Select panel").click()
         page.get_by_role("menuitem", name=path, exact=True).click()
-        viewport.get_by_role("button", name=f"Close {path.split('/')[-1]}", exact=True).click()
+        name = path.split("/")[-1]
+        viewport.get_by_role("button", name=f"Close {name}", exact=True).click()
+        expect(viewport.get_by_role("button", name=name, exact=True)).to_have_count(0)
+    # Keep the first file while closing the rest through the picker's bulk action.
+    toolbar.get_by_role("button", name="Select panel").click()
+    page.get_by_role("menuitem", name=paths[0], exact=True).click()
+    toolbar.get_by_role("button", name="Select panel").click()
+    page.get_by_role("menuitem", name="Close other tabs", exact=True).click()
+    expect(viewport.locator('[role="button"][aria-current]')).to_have_count(1)
     first_close = f"Close {paths[0].split('/')[-1]}"
     expect(viewport.get_by_role("button", name=first_close, exact=True)).to_be_in_viewport()
+    assert viewport.evaluate("el => el.scrollWidth <= el.clientWidth")

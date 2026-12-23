@@ -8,8 +8,10 @@ vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
 
 import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import type { Conversation } from "@/hooks/useConversations";
+import { writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
 import type * as IdentityModule from "@/lib/identity";
 import { ARIA_MOD_KEY } from "@/components/KeyboardShortcut";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { useSessionNumberHotkeys } from "@/hooks/useSessionNumberHotkeys";
 import type * as SessionNumberHotkeysModule from "@/hooks/useSessionNumberHotkeys";
 
@@ -61,7 +63,12 @@ const { projectsMock, conversationsRef, projectSessionsMock, bulkArchiveMock, bu
   vi.hoisted(() => ({
     projectsMock: [] as string[],
     conversationsRef: {
-      current: [] as { id: string; labels?: Record<string, string>; archived?: boolean }[],
+      current: [] as {
+        id: string;
+        project_id?: string | null;
+        labels?: Record<string, string>;
+        archived?: boolean;
+      }[],
     },
     projectSessionsMock: { current: {} as Record<string, unknown[]> },
     bulkArchiveMock: { mutate: vi.fn() },
@@ -85,7 +92,7 @@ vi.mock("@/hooks/useConversations", async () => {
         ? []
         : (override ??
           conversationsRef.current.filter(
-            (c) => (c.labels?.omni_project ?? null) === project && c.archived !== true,
+            (c) => (c.project_id ?? null) === `p_${project}` && c.archived !== true,
           ));
       return {
         data: enabled
@@ -153,11 +160,17 @@ describe("Sidebar shift-click selection", () => {
   it.each([false, true])(
     "excludes collapsed siblings from shortcuts and bulk ranges (project=%s)",
     async (project) => {
-      const labels: Record<string, string> = project ? { omni_project: "Alpha" } : {};
+      const project_id = project ? "p_Alpha" : null;
+      const labels: Record<string, string> = {};
       const family = { id: "a", representative_id: "a", pinned: false };
       mockConversations(
         ["a", "b", "c", "x"].map((id, index) =>
-          conv(id, { labels, updated_at: 100 - index, ...(id === "x" ? {} : { family }) }),
+          conv(id, {
+            labels,
+            project_id,
+            updated_at: 100 - index,
+            ...(id === "x" ? {} : { family }),
+          }),
         ),
       );
       if (project) {
@@ -196,7 +209,7 @@ describe("Sidebar shift-click selection", () => {
 
       fireEvent.click(screen.getByRole("button", { name: "Expand session family" }));
       expect(screen.getByRole("link", { name: "b" })).toBeVisible();
-      expect(vi.mocked(useSessionNumberHotkeys).mock.lastCall?.[0]).toEqual(["a", "c", "b", "x"]);
+      expect(vi.mocked(useSessionNumberHotkeys).mock.lastCall?.[0]).toEqual(["a", "b", "c", "x"]);
     },
   );
 
@@ -227,8 +240,8 @@ describe("Sidebar shift-click selection", () => {
     // Set up project "Alpha" with 2 sessions, plus 3 unfiled chat sessions
     projectsMock.push("Alpha");
     const sessions = [
-      conv("p1", { labels: { omni_project: "Alpha" } }),
-      conv("p2", { labels: { omni_project: "Alpha" } }),
+      conv("p1", { project_id: "p_Alpha", labels: {} }),
+      conv("p2", { project_id: "p_Alpha", labels: {} }),
       conv("c1"),
       conv("c2"),
       conv("c3"),
@@ -262,9 +275,9 @@ describe("Sidebar shift-click selection", () => {
     // Project "Alpha" has 3 sessions; the flat list has 2 unfiled chats.
     projectsMock.push("Alpha");
     const sessions = [
-      conv("p1", { labels: { omni_project: "Alpha" } }),
-      conv("p2", { labels: { omni_project: "Alpha" } }),
-      conv("p3", { labels: { omni_project: "Alpha" } }),
+      conv("p1", { project_id: "p_Alpha", labels: {} }),
+      conv("p2", { project_id: "p_Alpha", labels: {} }),
+      conv("p3", { project_id: "p_Alpha", labels: {} }),
       conv("c1"),
       conv("c2"),
     ];
@@ -303,14 +316,14 @@ describe("Sidebar shift-click selection", () => {
     projectsMock.push("Alpha");
     // Global window: only p1, p2 (p3 is beyond it).
     mockConversations([
-      conv("p1", { labels: { omni_project: "Alpha" } }),
-      conv("p2", { labels: { omni_project: "Alpha" } }),
+      conv("p1", { project_id: "p_Alpha", labels: {} }),
+      conv("p2", { project_id: "p_Alpha", labels: {} }),
     ]);
     // The folder's OWN query returns p1, p2, p3 — p3 is out-of-window.
     projectSessionsMock.current["Alpha"] = [
-      conv("p1", { labels: { omni_project: "Alpha" } }),
-      conv("p2", { labels: { omni_project: "Alpha" } }),
-      conv("p3", { labels: { omni_project: "Alpha" } }),
+      conv("p1", { project_id: "p_Alpha", labels: {} }),
+      conv("p2", { project_id: "p_Alpha", labels: {} }),
+      conv("p3", { project_id: "p_Alpha", labels: {} }),
     ];
     localStorage.setItem("omnigent:expanded-project-sections", JSON.stringify(["Alpha"]));
     renderSidebar();
@@ -350,9 +363,9 @@ describe("Sidebar shift-click selection", () => {
       projectsMock.push("Alpha", "Beta");
       mockConversations([
         ...Array.from({ length: 7 }, (_, i) =>
-          conv(`a${i}`, { labels: { omni_project: "Alpha" }, updated_at: 100 - i }),
+          conv(`a${i}`, { project_id: "p_Alpha", labels: {}, updated_at: 100 - i }),
         ),
-        conv("b0", { labels: { omni_project: "Beta" }, updated_at: 1 }),
+        conv("b0", { project_id: "p_Beta", labels: {}, updated_at: 1 }),
       ]);
       localStorage.setItem(
         EXPANDED_PROJECT_SECTIONS_STORAGE_KEY,
@@ -384,11 +397,11 @@ describe("Sidebar shift-click selection", () => {
     projectsMock.push("Alpha", "Beta", "Gamma");
     const family = { id: "fb", representative_id: "b1", pinned: false };
     mockConversations([
-      conv("a0", { labels: { omni_project: "Alpha" }, updated_at: 5 }),
-      conv("b0", { labels: { omni_project: "Beta" }, updated_at: 4 }),
-      conv("b1", { labels: { omni_project: "Beta" }, updated_at: 3, family }),
-      conv("b2", { labels: { omni_project: "Beta" }, updated_at: 2, family }),
-      conv("g0", { labels: { omni_project: "Gamma" }, updated_at: 1 }),
+      conv("a0", { project_id: "p_Alpha", labels: {}, updated_at: 5 }),
+      conv("b0", { project_id: "p_Beta", labels: {}, updated_at: 4 }),
+      conv("b1", { project_id: "p_Beta", labels: {}, updated_at: 3, family }),
+      conv("b2", { project_id: "p_Beta", labels: {}, updated_at: 2, family }),
+      conv("g0", { project_id: "p_Gamma", labels: {}, updated_at: 1 }),
     ]);
     localStorage.setItem(
       EXPANDED_PROJECT_SECTIONS_STORAGE_KEY,
@@ -426,7 +439,7 @@ describe("Sidebar shift-click selection", () => {
   it("keeps a selected folder session in bulk actions once it moves behind Show more", async () => {
     projectsMock.push("Alpha");
     const filed = (id: string, updatedAt: number) =>
-      conv(id, { labels: { omni_project: "Alpha" }, updated_at: updatedAt });
+      conv(id, { project_id: "p_Alpha", labels: {}, updated_at: updatedAt });
     const rows = Array.from({ length: 6 }, (_, i) => filed(`a${i}`, 100 - i));
     // The global window holds only a0; a4 comes from the folder's own query.
     mockConversations([rows[0]!, conv("c1")]);
@@ -455,10 +468,29 @@ describe("Sidebar shift-click selection", () => {
     expect([...bulkArchiveMock.mutate.mock.calls[0][0].ids].sort()).toEqual(["a0", "a4"]);
   });
 
+  it.each([false, true])(
+    "gates mixed-role bulk filing on Factory availability=%s",
+    (factoryAvailable) => {
+      mockConversations([
+        conv("role", { labels: { "omnigent.project_identity_id": "reviewer-role" } }),
+        conv("ordinary"),
+      ]);
+      renderSidebar({ info: { ...FALLBACK_SERVER_INFO, factory_available: factoryAvailable } });
+      fireEvent.click(screen.getByTestId("toggle-selection-mode"));
+      fireEvent.click(screen.getByRole("link", { name: "role" }));
+      fireEvent.click(screen.getByRole("link", { name: "ordinary" }));
+      const moveButton = screen.getByTestId("bulk-move-to-project");
+      if (factoryAvailable) expect(moveButton).toBeDisabled();
+      else expect(moveButton).not.toBeDisabled();
+      fireEvent.click(screen.getByRole("link", { name: "role" }));
+      expect(screen.getByTestId("bulk-move-to-project")).not.toBeDisabled();
+    },
+  );
+
   it("keeps a folder's listed rows when older sessions are bulk-moved into it", async () => {
     projectsMock.push("Alpha");
     const alpha = Array.from({ length: 6 }, (_, i) =>
-      conv(`a${i}`, { labels: { omni_project: "Alpha" }, updated_at: 100 - i }),
+      conv(`a${i}`, { project_id: "p_Alpha", labels: {}, updated_at: 100 - i }),
     );
     const older = [conv("old1", { updated_at: 2 }), conv("old2", { updated_at: 1 })];
     mockConversations([...alpha, ...older]);
@@ -483,7 +515,7 @@ describe("Sidebar shift-click selection", () => {
     );
     mockConversations([
       ...alpha,
-      ...older.map((c) => ({ ...c, labels: { omni_project: "Alpha" } })),
+      ...older.map((c) => ({ ...c, project_id: "p_Alpha", labels: {} })),
     ]);
     fireEvent.pointerDown(screen.getByTestId("bulk-move-to-project"), {
       button: 0,
@@ -513,16 +545,9 @@ describe("Sidebar shift-click selection", () => {
     const mine = conv("mine", { owner: "viewer" });
     const theirs = conv("theirs", { owner: "someone_else" });
     mockConversations([mine, theirs]);
+    // This journey tests ownership-aware selection in a saved both-owner view.
+    writeSidebarOwnerFilter("all");
     renderSidebar();
-
-    // Mixed ownership only shows on "All sessions"; the default "My sessions"
-    // filter hides the shared row, so switch to All before selecting.
-    fireEvent.pointerDown(screen.getByTestId("session-filter"), {
-      button: 0,
-      ctrlKey: false,
-      pointerType: "mouse",
-    });
-    fireEvent.click(screen.getByTestId("session-filter-all"));
 
     fireEvent.click(screen.getByRole("button", { name: /select/i }));
 

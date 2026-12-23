@@ -1904,20 +1904,24 @@ async def test_codex_model_catalog_writeback_uses_session_provider(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("empty,discovery_fails", [(False, False), (True, False), (False, True)])
 async def test_claude_native_model_options_use_session_launch_catalog(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     empty: bool,
+    discovery_fails: bool,
 ) -> None:
     """The session listing is the launch catalog from one cached Claude config.
 
     The harness probe's rows are served with the harness's own default
     marked, both reads agree (the second is the session cache), and the
-    launch-time config resolution is shared — the spec resolves once.
+    healthy launch config is shared; failed discovery retries until it recovers.
     """
     from omnigent.harnesses.claude_native.main import ClaudeModelProbe, ClaudeNativeUcodeConfig
+    from tests._helpers.providers import isolate_provider_resolution
     from tests.runner.conftest import REAL_CLAUDE_LAUNCH_CATALOG
 
+    isolate_provider_resolution(monkeypatch, tmp_path / "config")
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.main.claude_launch_catalog", REAL_CLAUDE_LAUNCH_CATALOG
     )
@@ -1936,7 +1940,7 @@ async def test_claude_native_model_options_use_session_launch_catalog(
 
     def _resolve(*, spec: AgentSpec | None) -> ClaudeNativeUcodeConfig:
         resolved_specs.append(spec)
-        return config
+        return replace(config, catalog_stale=discovery_fails and len(resolved_specs) <= 2)
 
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.main.resolve_native_claude_config", _resolve
@@ -1980,6 +1984,7 @@ async def test_claude_native_model_options_use_session_launch_catalog(
         recorder = kwargs.get("record_launch_config")
         assert callable(resolver)
         assert callable(recorder)
+        await resolver()
         recorder(session_id, await resolver())
         return SessionResourceView(
             id="terminal_claude_main",
@@ -2023,9 +2028,8 @@ async def test_claude_native_model_options_use_session_launch_catalog(
     assert first.status_code == 200
     assert first.json() == expected
     assert second.json() == expected
-    # Auto-create and both UI reads shared one launch-time live query, and
-    # the store's fingerprint cache kept the probe to a single boot.
-    assert resolved_specs == [claude_spec]
+    # Neither resolution nor launch recording may memoize failed discovery.
+    assert resolved_specs == [claude_spec] * (3 if discovery_fails else 1)
     assert probe_calls == [1]
 
 
@@ -4274,6 +4278,87 @@ def test_interrupted_sessions_isolated_per_app_instance() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("reader_before", "reader_statuses", "runner_idle"),
+    [
+        ([], [], True),
+        ([], ["running"], False),
+        ([], ["running", "idle"], True),
+        # The web turn steers into a turn agy's reader already had open.
+        (["running"], [], False),
+    ],
+    ids=["agy-never-ran", "reader-closes-it", "reader-already-closed", "steered-into-open-turn"],
+)
+@pytest.mark.asyncio
+async def test_antigravity_native_turn_end_publishes_idle_only_when_agy_reader_has_no_turn(
+    reader_before: list[str], reader_statuses: list[str], runner_idle: bool
+) -> None:
+    """
+    A web turn agy never ran, such as ``/clear``, still ends with the session idle.
+
+    agy's reader closes a turn it saw start, so the runner leaves that idle to it.
+    """
+    from omnigent.runner.app import _session_event_queues_ref
+    from tests.runner.conftest import _BlockingHarnessClient, _sse
+
+    conv_id = "7d3f1a9c2b4e4f6a8c0e2d4b6f8a1c3e"
+    harness = _BlockingHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_agy"}}),
+            _sse({"type": "response.completed", "response": {"id": "resp_agy"}}),
+        ],
+        asyncio.Event(),
+    )
+    spec = _harness_spec("antigravity-native")
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions",
+            json={"session_id": conv_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert created.status_code == 201, created.text
+        for status in reader_before:
+            relayed = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={"type": "external_session_status", "data": {"status": status}},
+            )
+            assert relayed.status_code < 300, relayed.text
+        sent = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "/clear"}],
+            },
+        )
+        assert sent.status_code == 202, sent.text
+        await asyncio.wait_for(harness.post_seen.wait(), timeout=5)
+        turn = app.state.active_turns[conv_id]
+        queue = _session_event_queues_ref.get(conv_id)
+        _drain_session_event_queue(queue)
+        for status in reader_statuses:
+            relayed = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={"type": "external_session_status", "data": {"status": status}},
+            )
+            assert relayed.status_code < 300, relayed.text
+        harness._gate.set()
+        await asyncio.wait_for(turn, timeout=5)
+        events = _drain_session_event_queue(queue)
+
+    statuses = [e.get("status") for e in events if e.get("type") == "session.status"]
+    assert ("idle" in statuses) is runner_idle, events
+
+
 @pytest.mark.asyncio
 async def test_events_stop_session_on_native_kills_tmux_and_publishes_idle(
     monkeypatch: pytest.MonkeyPatch,
@@ -4720,19 +4805,27 @@ async def test_terminal_exit_release_preserves_a_replacement(
     from omnigent.runner import app as runner_app
     from omnigent.runner.app import _session_event_queues_ref
     from omnigent.runner.native import orchestration
+    from tests._helpers.polling import poll_until_async
     from tests.runner.helpers import make_test_terminal_instance
 
     monkeypatch.setattr(runner_app, "_TERMINAL_EXIT_RELEASE_GRACE_S", 0.0)
+    monkeypatch.setattr(runner_app, "_launch_native_terminal", AsyncMock(return_value=True))
     teardown = AsyncMock()
     monkeypatch.setattr(orchestration, "teardown_codex_native_app_server", teardown)
     session_id = uuid.uuid4().hex
     terminals = TerminalRegistry()
-    manager = _FakeProcessManager(_ScriptedHarnessClient([]))
-    manager._sessions.add(session_id)
-    app = create_runner_app(
-        process_manager=manager, terminal_registry=terminals, server_client=NullServerClient()
+    app, manager = await _build_app_for_spec(
+        _harness_spec("claude-native"), terminal_registry=terminals
     )
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": session_id, "agent_id": uuid.uuid4().hex}
+        )
+        assert created.status_code == 201, created.text
     resources = app.state.session_resource_registry
+    resources.note_external_session_status(session_id, "idle")
+    app.state.native_pane_status[session_id] = "idle"
+    assert app.state.request_session_compaction(session_id)["status"] == "queued"
     publish_exit = resources._terminal_exit_publisher
     assert publish_exit is not None
     publish_exit(
@@ -4766,10 +4859,17 @@ async def test_terminal_exit_release_preserves_a_replacement(
         assert manager.released == ([] if keep_harness else [session_id])
         assert manager.has_session(session_id) == keep_harness
         if replacement is None:
+            await poll_until_async(lambda: teardown.await_count == 1, timeout_s=2)
             teardown.assert_awaited_once_with(session_id)
+            assert session_id not in app.state.session_compact_pending
+            assert not app.state.has_active_work()
         else:
             teardown.assert_not_awaited()
+            assert session_id in app.state.session_compact_pending
     finally:
+        # A replacement keeps the request pending; withdraw it so the test's
+        # settle loop ends with the app.
+        app.state.session_compact_pending.discard(session_id)
         _session_event_queues_ref.pop(session_id, None)
 
 
