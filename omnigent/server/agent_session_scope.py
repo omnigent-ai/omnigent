@@ -255,7 +255,7 @@ class AgentSessionScope:
         project_ids: set[str],
         *,
         fresh: bool = False,
-        allow_missing: bool = False,
+        allow_missing: set[str] | None = None,
     ) -> set[str]:
         """Classify project IDs once per request without granting project access."""
         if self._projects is None:
@@ -280,7 +280,12 @@ class AgentSessionScope:
         return {
             project_id
             for project_id in project_ids
-            if cache[project_id] is True or (allow_missing and cache[project_id] is None)
+            if cache[project_id] is True
+            or (
+                allow_missing is not None
+                and project_id in allow_missing
+                and cache[project_id] is None
+            )
         }
 
     def ordinary_scope(
@@ -293,9 +298,11 @@ class AgentSessionScope:
         """Whether all verified origins and destinations are unfiled or ordinary."""
         if source.unresolved or not source.sessions:
             return False
-        ids = {project for _, project in source.sessions if project is not None}
-        ids.update(project for project in destinations if project is not None)
-        return ids <= self._ordinary_projects(connection, ids, allow_missing=allow_missing)
+        origin_projects = {project for _, project in source.sessions if project is not None}
+        ids = origin_projects | {project for project in destinations if project is not None}
+        return ids <= self._ordinary_projects(
+            connection, ids, allow_missing=ids - origin_projects if allow_missing else None
+        )
 
     def ordinary_fork(
         self, connection: HTTPConnection, target: Any, cache: dict[str, Any] | None = None

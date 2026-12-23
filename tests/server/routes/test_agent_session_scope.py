@@ -30,6 +30,7 @@ from omnigent.server.routes import _agent_origin
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY, PINNED_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.server.helpers import create_test_agent
 from tests.server.integration.test_sessions_attribution import _bind_runner
@@ -158,7 +159,7 @@ async def test_ordinary_worker_can_find_and_message_its_creator_across_projects(
         for operation in ("organize", "fork", "delete")
         for mode in ("off", "ordinary", "factory_target")
     ]
-    + [("fork", "missing_target"), ("fork", "missing_off")],
+    + [("fork", "missing_target"), ("fork", "missing_off"), ("fork", "missing_origin")],
 )
 async def test_ordinary_route_actions_match_factory_off(
     multi_user_app: FastAPI,
@@ -172,16 +173,20 @@ async def test_ordinary_route_actions_match_factory_off(
     store = SqlAlchemyConversationStore(db_uri)
     source = store.get_conversation(alice["agent"][ORCHESTRATION_SOURCE_HEADER])
     target = store.get_conversation(alice["other_session"])
-    strict = mode == "factory_target"
+    strict = mode in {"factory_target", "missing_origin"}
     missing = mode in {"missing_target", "missing_off"}
-    if strict:
+    if mode == "factory_target":
         SqlAlchemyFactorySettingsStore(db_uri).update(
             target.project_id, actor_user_id=ALICE, changes={"enabled": True}
         )
+    elif mode == "missing_origin":
+        assert SqlAlchemyProjectStore(db_uri).delete(source.project_id, user_id=ALICE)
     elif missing:
         store.set_conversation_project(target.id, "e" * 32)
     _set_factory(multi_user_app, mode not in {"off", "missing_off"})
     headers = alice["agent"]
+    if mode == "missing_origin":
+        assert (await client.get(f"/v1/sessions/{target.id}", headers=headers)).status_code == 404
     if operation == "organize":
         assert (target.id in _listed(await client.get(_LIST, headers=headers))) == (not strict)
         for body in (
