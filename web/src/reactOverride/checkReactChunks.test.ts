@@ -177,28 +177,37 @@ describe("React bundle check", { timeout: 30_000 }, () => {
       { cwd: fixture, env, encoding: "utf8", stdio: "pipe" },
     );
 
-    const html = readFileSync(path.join(fixture, "dist/index.html"), "utf8");
+    const dist = path.join(fixture, "dist");
+    const html = readFileSync(path.join(dist, "index.html"), "utf8");
     const doc = new DOMParser().parseFromString(html, "text/html");
     const app = doc.querySelector<HTMLLinkElement>('#omnigent-app-entry[rel="modulepreload"]');
     const react19Meta = doc.querySelector<HTMLMetaElement>('meta[name="omnigent-react19-entry"]');
-    const inline = doc.querySelector<HTMLScriptElement>("script[data-omnigent-loader]");
     expect(app?.getAttribute("href")).toMatch(/^\.\/assets\/.*\.js$/);
     expect(react19Meta?.content).toMatch(/^\.\/assets\/.*\.js$/);
-    expect(inline).not.toBeNull();
-    expect(doc.querySelector('script[type="module"][src]')).toBeNull();
-    if (!app || !inline) throw new Error("Missing generated loader elements");
-    const sourceText = inline.textContent ?? "";
+    // The only script is the external loader, so a CSP that blocks inline scripts still starts the app.
+    const scriptTags = [...doc.querySelectorAll("script")].map((script) => script.outerHTML);
+    expect(scriptTags).toEqual([
+      expect.stringMatching(
+        /^<script type="module" crossorigin="" src="\.\/assets\/react-loader-[0-9a-f]{8}\.js"><\/script>$/,
+      ),
+    ]);
+    if (!app) throw new Error("Missing generated loader elements");
+    const loaderSrc = doc.querySelector("script")?.getAttribute("src") ?? "";
+    const sourceText = readFileSync(path.join(dist, loaderSrc), "utf8");
     expect(sourceText).toContain("url => import(url)");
     const runGeneratedLoader = async (
       target: Document,
       importModule: (url: string) => Promise<{ default?: unknown }>,
     ) => {
+      const appended: string[] = [];
       const append = target.head.append.bind(target.head);
       const appendSpy = vi.spyOn(target.head, "append").mockImplementation((...nodes) => {
         append(...nodes);
         for (const node of nodes) {
-          if (node instanceof HTMLScriptElement)
+          if (node instanceof HTMLScriptElement) {
+            appended.push(node.src);
             queueMicrotask(() => node.dispatchEvent(new Event("load")));
+          }
         }
       });
       try {
@@ -212,33 +221,52 @@ describe("React bundle check", { timeout: 30_000 }, () => {
       } finally {
         appendSpy.mockRestore();
       }
+      return appended;
+    };
+    // Selected 19 imports the <meta> entry, then the app. Each import resolves like import() in
+    // the loader file, against the loader's own URL, so a URL not resolved against the base fails.
+    const run19 = async (served: string, baseHref?: string) => {
+      const target = new DOMParser().parseFromString(served, "text/html");
+      if (baseHref) {
+        const base = target.createElement("base");
+        base.href = baseHref;
+        target.head.prepend(base);
+      }
+      const loaderUrl = target.querySelector("script")?.src ?? "";
+      const meta = target.querySelector<HTMLMetaElement>('meta[name="omnigent-react19-entry"]');
+      const react19Url = new URL(meta?.content ?? "", target.baseURI).href;
+      const imported: string[] = [];
+      window.__OMNIGENT_REACT_VERSION = 19;
+      const appended = await runGeneratedLoader(target, async (url) => {
+        imported.push(new URL(url, loaderUrl).href);
+        return imported.at(-1) === react19Url ? { default: Promise.resolve() } : {};
+      });
+      const appUrl = target.querySelector<HTMLLinkElement>("#omnigent-app-entry")?.href;
+      return { imported, appended, loaderUrl, expected: [react19Url, appUrl] };
     };
 
     try {
       delete window.__OMNIGENT_REACT_VERSION;
       const importModule = vi.fn(async (_url: string) => ({}));
-      await runGeneratedLoader(doc, importModule);
-      const scripts = doc.querySelectorAll<HTMLScriptElement>('script[type="module"][src]');
-      expect(scripts).toHaveLength(1);
-      expect(scripts[0]?.src).toBe(app.href);
+      // React 18 appends exactly one app module script, so the load event waits for the app.
+      expect(await runGeneratedLoader(doc, importModule)).toEqual([app.href]);
       expect(importModule).toHaveBeenCalledExactlyOnceWith(app.href);
 
-      // Selected 19 loads the entry named by the <meta>, resolved against the base, before the app.
-      const doc19 = new DOMParser().parseFromString(html, "text/html");
-      const base = doc19.createElement("base");
-      base.href = "https://example.test/prefix/";
-      doc19.head.prepend(base);
-      const app19 = doc19.querySelector<HTMLLinkElement>("#omnigent-app-entry");
-      const meta19 = doc19.querySelector<HTMLMetaElement>('meta[name="omnigent-react19-entry"]');
-      if (!app19 || !meta19) throw new Error("Missing generated loader elements");
-      const react19Url = new URL(meta19.content, base.href).href;
-      const import19 = vi.fn(async (url: string) =>
-        url === react19Url ? { default: Promise.resolve() } : {},
+      const prefixed = await run19(html, "https://example.test/prefix/");
+      expect(prefixed.imported).toEqual(prefixed.expected);
+      expect(prefixed.appended).toEqual([prefixed.expected[1]]);
+      expect(prefixed.imported).toEqual([
+        expect.stringMatching(/^https:\/\/example\.test\/prefix\/assets\/react19-.*\.js$/),
+        expect.stringMatching(/^https:\/\/example\.test\/prefix\/assets\/index-.*\.js$/),
+      ]);
+
+      // The server's base-path rewrite (`="./` to `="<base>/`, <base> dropped) reaches the loader too.
+      const rewritten = await run19(html.replaceAll('="./', '="/proxy/6767/'));
+      expect(new URL(rewritten.loaderUrl).pathname).toMatch(
+        /^\/proxy\/6767\/assets\/react-loader-/,
       );
-      window.__OMNIGENT_REACT_VERSION = 19;
-      await runGeneratedLoader(doc19, import19);
-      expect(import19.mock.calls.map(([url]) => url)).toEqual([react19Url, app19.href]);
-      expect(react19Url).toMatch(/^https:\/\/example\.test\/prefix\/assets\/.*\.js$/);
+      expect(rewritten.imported).toEqual(rewritten.expected);
+      expect(new URL(rewritten.imported[0] ?? "").pathname).toMatch(/^\/proxy\/6767\/assets\//);
     } finally {
       delete window.__OMNIGENT_REACT_VERSION;
     }

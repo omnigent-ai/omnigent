@@ -25,7 +25,7 @@ Each decision is final unless a later PR revises this doc.
 | D11 | **Pin 19 exactly** (`19.3.1`). | Matches the managed host's aliases: one React 19 across OSS tests and the host runtime. |
 | D12 | Removing 18 is a separate, later PR. PR 8 names the target removal version in a deprecation note. | Repo deprecation rule. |
 | D13 | Step 0 prototype first, in a throwaway worktree. PRs 6–8 start only after its acceptance criteria pass. | PRs 6–7 rested on mechanics that had not been demonstrated. Passed 2026-12-15. |
-| D14 | **Hold the app back in `index.html`, not in a lazily loaded `main`.** `main.tsx` stays the Vite entry. React 19 is its own build input (`react19Entry.ts`). A post-build `transformIndexHtml` step replaces the entry `<script>` with a small inline loader. On 18 it imports the entry at once; on 19 it imports the React 19 entry first. | An async entry (`await setup(); await import("./main")`) re-split the app: +44 startup JS files, and +328 ms p50 to transcript visible at 50 ms latency (F9). The HTML hold keeps today's 365 startup files and shows no measurable change. |
+| D14 | **Hold the app back in `index.html`, not in a lazily loaded `main`.** `main.tsx` stays the Vite entry. React 19 is its own build input (`react19Entry.ts`). A post-build `transformIndexHtml` step replaces the entry `<script>` with a small loader in its own hashed file, so the app needs no inline script. On 18 it imports the entry at once; on 19 it imports the React 19 entry first. | An async entry (`await setup(); await import("./main")`) re-split the app: +44 startup JS files, and +328 ms p50 to transcript visible at 50 ms latency (F9). The HTML hold keeps today's 365 startup files and shows no measurable change; the loader file adds one. |
 | D15 | **The React 19 entry exports its setup promise; no top-level `await`.** Build with `preserveEntrySignatures: "allow-extension"`. | A second entry with top-level `await` re-splits the app to 408 startup files (F9). |
 | D16 | **Two 19-internal proxies are accepted.** `react19-internal.cjs` / `react19-dom-internal.cjs` read only the 19 global and have no 18 fallback. A `resolveId` hook uses them only for importers inside the `react-19`/`react-dom-19` packages, and the build check enforces that. | In dev, Vite's optimizer evaluates the regular `react` shim as soon as the 19 loader is imported, which pins 18 too early. The proxies run only after the loader has committed and checked React 19. |
 | D17 | **`react-is` is not shimmed.** Every production use is version-safe or unreachable (F6). | The markers it checks are the same in 18 and 19, rc-util returns early on 19 elements, and the one `isFragment` path needs `<Bar>` children this app never passes. |
@@ -192,7 +192,7 @@ React swapped at the pnpm level. 8 workers, `CI=true`, Node 22.
 |---|---|
 | Whole alias/shim layer or React 19 entry missing, or a new entry that skips the loader | Installed React = 18 |
 | HTML rewrite didn't run | The ordinary entry `<script>` stays and runs → 18. The rewrite removes it only in the same step that adds the loader |
-| The inline loader is blocked (e.g. a CSP without inline scripts) | No app at all. Not a new requirement: `index.html` and the base-path injection already depend on inline scripts (Q7) |
+| The loader file fails to load | No app at all, as when the entry script fails today. A CSP without inline scripts doesn't block it (Q7) |
 | Missing `<meta>` URL, or the React 19 entry has no promise export | Not committed → the app starts on 18 |
 | Importing the app entry fails after 19 was committed | Marker + reload (as below) |
 | Some `react*` specifier not shimmed (partial alias layer, e.g. a new subpath) | Build fails (PR 7 build check). Not a runtime fallback: an unshimmed `react-dom/client` loads React 18's wrapper, which `require`s the shimmed `react-dom`, gets DOM 19 and has no `createRoot` (as in F2) |
@@ -336,11 +336,11 @@ All of PRs 1–4 must stay green on 18 (CI). Their Test Plans include a local fu
   - A `resolveId` plugin (`enforce: "pre"`), also added to `optimizeDeps.rolldownOptions.plugins`. For importers inside the realpath of `react-19`/`react-dom-19`, it maps `react` → `react19-internal.cjs` and `react-dom` → `react19-dom-internal.cjs` (D16).
   - `optimizeDeps.include`: `react-19-loader`, `react`, `react/jsx-runtime`, `react/jsx-dev-runtime`, `react-dom`, `react-dom/client`.
   - `build.rollupOptions.input`: `{ index: "index.html", react19: "src/reactOverride/react19Entry.ts" }`, with `preserveEntrySignatures: "allow-extension"`.
-- `transformIndexHtml` (`order: "post"`, build and dev) replaces exactly one canonical Vite entry `<script>` and fails closed on other markup or repeated entry URLs. It serializes the testable `inlineLoader.ts` and `reloadOnReact18.ts` functions into the HTML so the tested logic is the shipped logic. The replacement contains:
+- `transformIndexHtml` (`order: "post"`, build and dev) replaces exactly one canonical Vite entry `<script>` and fails closed on other markup or repeated entry URLs. It serializes the testable `inlineLoader.ts` and `reloadOnReact18.ts` functions into a content-hashed `assets/react-loader-<hash>.js`, so the tested logic is the shipped logic. The replacement contains:
   - `<link id="omnigent-app-entry" rel="modulepreload" crossorigin href="<entry>">`;
   - `<meta name="omnigent-react19-entry" content="<react19 entry>">`. It's a non-fetching carrier, and `_rewrite_web_ui_index` rewrites its `="./` URL for base paths like any other asset URL;
-  - an inline module loader:
-    - read both URLs from those elements, never from string literals;
+  - `<script type="module" crossorigin src="./assets/react-loader-<hash>.js">`. Its URL is built like the entry's, so the server rewrite and the `<base>` fallback treat it the same. Dev keeps it inline (no CSP there). The loader does this:
+    - read both URLs from those elements, never from string literals. Resolve the `<meta>` URL against `document.baseURI`, not the loader's own URL;
     - if `window.__OMNIGENT_REACT_VERSION === 19`: import the 19 entry, check that its default export is a promise, and await it;
     - on error: if 19 is committed (`__OMNIGENT_REACT_OVERRIDE.version` starts with `19.`), reload on 18 and don't start the app; otherwise warn and continue on 18;
     - append a module script for the app entry and await both its load and `import(entry)`, so the document's load event waits for its graph. Both use the same URL and module map, so the app evaluates once; if either fails after commit, reload on 18.
@@ -369,6 +369,7 @@ All of PRs 1–4 must stay green on 18 (CI). Their Test Plans include a local fu
   - a unit test of the inline loader (missing meta, missing export, app-entry failure before and after commit);
   - shims with `window` undefined;
   - the build check runs on every `vite build`, with a fixture test per rule.
+  - a real build runs the emitted loader file on 18 and on 19 under a `<base>` prefix, and an E2E test starts the served app under `script-src 'self'`.
 
 ### PR 8: toggle (default 18)
 
@@ -433,5 +434,5 @@ PR 1, PR 2, PR 3 (any order); PR 5 dropped
 - Q4: Whether the four timing failures in PR 1 hide a product behaviour change.
 - Q5: Whether the server default in PR 8 lands in PR 8 or PR 9.
 - Q6: The removal version for D12.
-- Q7 (code checked): the SPA server and iOS/Android shells do not set a script CSP or nonce; the server's auth `frame-ancestors` policy and extension-asset sandbox apply to other routes. Electron's local auxiliary pages have their own CSPs, not the served SPA. A deployment proxy may still impose a restrictive CSP; if so, both the loader and the existing inline `index.html` script need an allowed nonce or external files.
+- Q7 (code checked): the SPA server and iOS/Android shells do not set a script CSP or nonce; the server's auth `frame-ancestors` policy and extension-asset sandbox apply to other routes. Electron's local auxiliary pages have their own CSPs, not the served SPA. A deployment proxy may still impose a restrictive CSP. The loader is an external file, so `script-src 'self'` still starts the app (PR 7 E2E). Only the cosmetic `quiet-boot` script and the base-path injection stay inline; under such a CSP the base path needs a nonce or hash.
 - Q8: Safari/iOS 15 and live dev-server HMR transport, not tested in step 0. Check them in PR 7's manual verification.

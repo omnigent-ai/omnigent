@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -175,23 +176,34 @@ export function replaceAppEntryScript(
 }
 
 function holdAppInHtml(command: "build" | "serve"): Plugin {
+  const loaderSource = `(${runInlineLoader.toString()})(url => import(url), ${reloadOnReact18.toString()}, ${command === "serve"});\n`;
+  let loaderFileName = "";
   return {
     name: "hold-app-in-html",
+    configResolved(config) {
+      const hash = createHash("sha256").update(loaderSource).digest("hex").slice(0, 8);
+      loaderFileName = path.posix.join(config.build.assetsDir, `react-loader-${hash}.js`);
+    },
+    // A file, not an inline script, so a CSP that blocks inline scripts still starts the app.
+    generateBundle() {
+      this.emitFile({ type: "asset", fileName: loaderFileName, source: loaderSource });
+    },
     transformIndexHtml: {
       order: "post",
       handler(html, ctx) {
         let appUrl = "/src/main.tsx",
-          react19Url = "/src/reactOverride/react19Entry.ts";
+          react19Url = "/src/reactOverride/react19Entry.ts",
+          // shortcut: dev keeps the loader inline since dev servers set no CSP; serve the file if one does.
+          loader = `<script type="module" data-omnigent-loader>\n${loaderSource}</script>`;
         if (command === "build") {
           const { app, react19 } = findEntryChunks(ctx.bundle);
           appUrl = `./${app.fileName}`;
           react19Url = `./${react19.fileName}`;
+          loader = `<script type="module" crossorigin src="./${loaderFileName}"></script>`;
         }
         const replacement = `<link id="omnigent-app-entry" rel="modulepreload" crossorigin href="${appUrl}">
 <meta name="omnigent-react19-entry" content="${react19Url}">
-<script type="module" data-omnigent-loader>
-(${runInlineLoader.toString()})(url => import(url), ${reloadOnReact18.toString()}, ${command === "serve"});
-</script>`;
+${loader}`;
         return replaceAppEntryScript(html, appUrl, command, replacement);
       },
     },

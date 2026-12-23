@@ -1,6 +1,6 @@
 /// <reference lib="dom" />
-// Serialized into index.html with toString(), so it can't import anything: its list of
-// override globals copies setup's overrideNames (a test keeps them equal).
+// Serialized with toString() into the built loader file (inline in dev), so it can't import
+// anything: its list of override globals copies setup's overrideNames (a test keeps them equal).
 export async function runInlineLoader(
   importModule: (url: string) => Promise<{ default?: unknown }>,
   reloadOnReact18: () => void,
@@ -28,6 +28,7 @@ export async function runInlineLoader(
         'meta[name="omnigent-react19-entry"]',
       );
       if (!react19?.content) throw new Error("Missing React 19 entry");
+      // An external module resolves relative URLs against itself, so use the document's base.
       const loader = await importModule(new URL(react19.content, document.baseURI).href);
       if (!loader.default || typeof (loader.default as PromiseLike<unknown>).then !== "function")
         throw new Error("Invalid React 19 entry");

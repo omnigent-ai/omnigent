@@ -88,10 +88,11 @@ def test_rewrite_web_ui_index_absolute_when_no_base() -> None:
         '<!doctype html><head><base href="/" /><link rel="icon" href="./favicon.svg" />'
         '<link id="omnigent-app-entry" rel="modulepreload" href="./assets/index-AbCd1234.js" />'
         '<meta name="omnigent-react19-entry" content="./assets/react19.js" />'
-        '<script type="module" src="./assets/index-AbCd1234.js"></script></head>'
+        '<script type="module" crossorigin src="./assets/react-loader-AbCd1234.js"></script>'
+        "</head>"
     )
     out = app_module._rewrite_web_ui_index(html, "")
-    assert 'src="/assets/index-AbCd1234.js"' in out
+    assert 'src="/assets/react-loader-AbCd1234.js"' in out
     assert 'href="/favicon.svg"' in out
     assert 'href="/assets/index-AbCd1234.js"' in out
     assert 'content="/assets/react19.js"' in out
@@ -111,16 +112,17 @@ def test_rewrite_web_ui_index_prefixes_and_injects_with_base() -> None:
         '<link rel="icon" href="./favicon.svg" />'
         '<link id="omnigent-app-entry" rel="modulepreload" href="./assets/index-AbCd1234.js" />'
         '<meta name="omnigent-react19-entry" content="./assets/react19.js" />'
-        '<script type="module" src="./assets/index-AbCd1234.js"></script></head>'
+        '<script type="module" crossorigin src="./assets/react-loader-AbCd1234.js"></script>'
+        "</head>"
     )
     out = app_module._rewrite_web_ui_index(html, "/proxy/6767")
-    assert 'src="/proxy/6767/assets/index-AbCd1234.js"' in out
+    assert 'src="/proxy/6767/assets/react-loader-AbCd1234.js"' in out
     assert 'href="/proxy/6767/favicon.svg"' in out
     assert 'href="/proxy/6767/assets/index-AbCd1234.js"' in out
     assert 'content="/proxy/6767/assets/react19.js"' in out
     assert 'window.__OMNIGENT_BASE_PATH__ = "/proxy/6767"' in out
-    # The injected global must precede the entry module script so it runs first.
-    assert out.index("__OMNIGENT_BASE_PATH__") < out.index("assets/index-AbCd1234.js")
+    # The injected global must precede the loader module script so it runs first.
+    assert out.index("__OMNIGENT_BASE_PATH__") < out.index("assets/react-loader-AbCd1234.js")
     # The root-absolute <base> is dropped so fragment refs resolve under the prefix.
     assert "<base" not in out
 
