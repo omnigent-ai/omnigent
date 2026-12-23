@@ -21,23 +21,13 @@ export type ConversationsInfiniteData = InfiniteData<ConversationsPage, string |
 export const sessionReadPatches = new WeakMap<object, Partial<Conversation> | undefined>();
 
 /**
- * The reserved `conversation_labels` key that stores a session's project
- * membership. Namespaced (`omni_*`) so it never collides with the user-facing
- * "project" term or other reserved keys. Defined in this leaf cache module so
- * membership checks can read it without importing back from the hooks layer
- * (which would create a value import cycle); `useConversations` re-exports it
- * for the existing consumers.
- */
-export const PROJECT_LABEL_KEY = "omni_project";
-
-/**
  * The reserved `conversation_labels` key that records whether a session is
  * pinned in the sidebar. The value is the epoch-ms timestamp of when it was
  * pinned (any non-empty value means pinned); the label is absent when unpinned
  * (the server deletes it on an empty-string PATCH). Storing the pin time lets
  * the Pinned section order by pin recency, stable when a new message bumps a
  * session's `updated_at`. Mirrors the server's `PINNED_LABEL_KEY`. Kept beside
- * `PROJECT_LABEL_KEY` in this leaf module so the sidebar can derive pin state
+ * the other session labels in this leaf module so the sidebar can derive pin state
  * without a hooks-layer import cycle.
  */
 export const PINNED_LABEL_KEY = "omnigent.pinned";
@@ -60,12 +50,14 @@ export interface ConversationListFilters {
   searchQuery: string;
   includeArchived: boolean;
   /**
-   * Project (``omni_project`` label) the list is scoped to. Present only on
+   * Project name the server list is scoped to. Present only on
    * the project-filtered variant (the Archived settings view's picker); the
    * default sidebar / search queries omit it entirely. ``undefined`` means
    * "all projects".
    */
   project?: string;
+  /** Resolved row id for exact local project membership checks. */
+  projectId?: string;
   /**
    * Ownership/archive scope for the sidebar tabs. ``"mine"`` holds only owned
    * sessions; ``"shared"`` holds accessible-but-not-owned; ``"archived"`` holds
@@ -113,9 +105,8 @@ export function nullsToUndefined(wire: SessionListWireItem): SessionListWireItem
  *
  * Lets the merge skip rewriting rows that are already up to date, so a
  * snapshot frame (which restates the whole watch-set, mostly unchanged)
- * doesn't churn the cache and re-render the sidebar. `labels` and
- * `pull_request` are compared structurally because every parsed frame yields
- * a fresh object reference.
+ * doesn't churn the cache and re-render the sidebar. Compare nested fields
+ * structurally because every parsed frame yields a fresh object reference.
  *
  * @param conv - The cached conversation row.
  * @param wire - The incoming wire item overlaying it.
@@ -129,7 +120,12 @@ function changedWireFields(conv: Conversation, wire: SessionListWireItem): Set<s
   const row = conv as unknown as Record<string, unknown>;
   for (const [key, value] of Object.entries(wire)) {
     const current = row[key];
-    if (key === "labels" || key === "pull_request" || key === "family") {
+    if (
+      key === "labels" ||
+      key === "pull_request" ||
+      key === "additional_pull_request_numbers" ||
+      key === "family"
+    ) {
       if (JSON.stringify(current) !== JSON.stringify(value)) changed.add(key);
     } else if (current !== value) {
       changed.add(key);
@@ -155,7 +151,10 @@ function changedWireFields(conv: Conversation, wire: SessionListWireItem): Set<s
  * @returns Parsed list filters.
  * @throws Error if the key is not a conversations list key.
  */
-export function filtersFromConversationQueryKey(key: readonly unknown[]): ConversationListFilters {
+export function filtersFromConversationQueryKey(
+  key: readonly unknown[],
+  projects?: readonly { id: string; name: string }[],
+): ConversationListFilters {
   if (key.length < 3 || key.length > 6 || key[0] !== "conversations") {
     throw new Error("Invalid conversations query key");
   }
@@ -185,6 +184,7 @@ export function filtersFromConversationQueryKey(key: readonly unknown[]): Conver
     includeArchived,
     // Treat null (visibility-scoped key) the same as undefined (no project filter).
     project: project ?? undefined,
+    projectId: projects?.find((candidate) => candidate.name === project)?.id,
     visibility: visibility as ConversationListFilters["visibility"],
     ...(key[5] === "created_at" ? { sortBy: "created_at" as const } : {}),
   };
@@ -194,13 +194,7 @@ export function filtersFromConversationQueryKey(key: readonly unknown[]): Conver
  * Check membership rules the client can decide exactly from a patched row.
  *
  * - Archived rows never belong in default (non-includeArchived) queries.
- * - Project-filtered variants (the Archived picker's `["conversations","",true,
- *   name]` key) hold only rows whose `omni_project` label matches; a row
- *   relabeled out of that project — via a push-delta — is no longer a member.
- *   A falsy project (`undefined` or `""`) is the "all projects" list and
- *   applies no project constraint — consistent with the request (which omits
- *   `project=` for a falsy value) and the query key (which drops it). This list
- *   never requests the server's "unfiled" (`project=`) slice.
+ * - Project-filtered variants compare the resolved project id.
  *
  * @param conv - Cached row after applying the incoming wire item.
  * @param filters - Canonical filters for the query being patched.
@@ -219,7 +213,7 @@ function violatesKnownMembership(conv: Conversation, filters: ConversationListFi
     if (conv.archived === true) return true;
   }
   if (!filters.includeArchived && conv.archived === true) return true;
-  if (filters.project && conv.labels?.[PROJECT_LABEL_KEY] !== filters.project) return true;
+  if (filters.projectId && conv.project_id !== filters.projectId) return true;
   return false;
 }
 
@@ -235,7 +229,7 @@ export const SIDE_CHAT_LABEL_KEY = "omnigent.side_chat";
  *
  * - `archived`: the archive flag (and its `omnigent.archived_at` label).
  * - `title`: search lists match on it.
- * - `project`: `project_id` or the legacy `omni_project` label.
+ * - `project`: `project_id`.
  * - `hidden`: the side-chat label, which removes a row from every list.
  *
  * Any other change (status, error labels, an `updated_at` bump) is patched in
@@ -254,7 +248,6 @@ export const ALL_MEMBERSHIP_FIELDS: ReadonlySet<MembershipField> = new Set<Membe
 ]);
 
 const MEMBERSHIP_LABELS: readonly (readonly [string, MembershipField])[] = [
-  [PROJECT_LABEL_KEY, "project"],
   [ARCHIVED_AT_LABEL_KEY, "archived"],
   [SIDE_CHAT_LABEL_KEY, "hidden"],
 ];
@@ -371,7 +364,12 @@ export function mergeItemsIntoPages(
       const nextConv = { ...conv, ...wire };
       const fields = changedMembershipFields(conv, nextConv, changed);
       if (fields.size > 0) changes.set(conv.id, { row: nextConv, fields });
-      if (violatesKnownMembership(nextConv, filters)) {
+      // A loaded project row identifies its scope even before the project list loads.
+      const membershipFilters =
+        filters.project && !filters.projectId
+          ? { ...filters, projectId: conv.project_id ?? undefined }
+          : filters;
+      if (violatesKnownMembership(nextConv, membershipFilters)) {
         rowChanged = true;
         needsRefetch = true;
         continue;
@@ -470,7 +468,7 @@ export function insertCreatedRowIntoCaches(queryClient: QueryClient, row: Conver
     const { data: next } = insertNewRowsIntoPages(
       data,
       candidates,
-      filtersFromConversationQueryKey(key),
+      filtersFromConversationQueryKey(key, queryClient.getQueryData(["projects"])),
     );
     if (next !== data) queryClient.setQueryData(key, next);
   }
@@ -494,7 +492,8 @@ export function insertNewRowsIntoPages(
 ): { data: ConversationsInfiniteData | undefined; inserted: Conversation[] } {
   // Archived caches hold only archived rows; new sessions are never archived.
   if (!data || candidates.size === 0 || filters.searchQuery) return { data, inserted: [] };
-  if (filters.visibility === "archived") return { data, inserted: [] };
+  if (filters.visibility === "archived" || (filters.project && !filters.projectId))
+    return { data, inserted: [] };
   const present = new Set<string>();
   for (const page of data.pages) for (const c of page.data) present.add(c.id);
   const rows: Conversation[] = [];
@@ -644,7 +643,7 @@ export function overlayTitleIntoCaches(
     const { data: next } = mergeItemsIntoPages(
       data,
       itemsById,
-      filtersFromConversationQueryKey(key),
+      filtersFromConversationQueryKey(key, queryClient.getQueryData(["projects"])),
     );
     if (next !== data) queryClient.setQueryData(key, next);
   }
@@ -691,7 +690,7 @@ export function overlayArchivedIntoCaches(
     const { data: next } = mergeItemsIntoPages(
       data,
       itemsById,
-      filtersFromConversationQueryKey(key),
+      filtersFromConversationQueryKey(key, queryClient.getQueryData(["projects"])),
     );
     if (next !== data) queryClient.setQueryData(key, next);
   }

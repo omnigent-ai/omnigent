@@ -9,6 +9,9 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
+from omnigent.chrome_browser_desktop_binding import (
+    CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY as CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
+)
 from omnigent.entities import (
     Agent,
     Conversation,
@@ -41,6 +44,10 @@ class DailyCostDelta:
     delta_usd: float
 
 
+class StartupAttemptSuperseded(Exception):
+    """The failed launch no longer owns the session's startup."""
+
+
 class ConcurrentLabelInsert(Exception):
     """A concurrent writer created the label after the input transaction read its absence."""
 
@@ -54,13 +61,32 @@ class LabelChange:
 
 
 @dataclass(frozen=True)
+class ConversationPlacement:
+    """Where a session sits, without its metadata or session state.
+
+    :param id: The session's canonical id, e.g. ``"conv_abc123"``.
+    :param root_conversation_id: Its top-level session; its own id for a root.
+    :param parent_conversation_id: The session that spawned it, or ``None``.
+    :param archived: Whether it is archived.
+    :param side_chat: Whether it is a side chat, which the sidebar lists under its source.
+    """
+
+    id: str
+    root_conversation_id: str
+    parent_conversation_id: str | None
+    archived: bool
+    side_chat: bool = False
+
+
+@dataclass(frozen=True)
 class DeliveryClaim:
-    """Complete a pinned receipt atomically with its destination input."""
+    """Validate a pinned receipt and optionally complete it with its destination input."""
 
     conversation_id: str
     label_key: str
     expected: str
     completed: str
+    complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -74,8 +100,21 @@ class BoundedSessionOwner:
 # Pending inputs share the item store, but are not harness transcript history yet.
 PENDING_INPUT_RESPONSE_ID = "pending_input"
 STARTUP_LABEL = "omnigent.startup"
+# The move claim a startup was withdrawn or failed under. A move settles while
+# it still holds the session, so a message held for it can be saved after; this
+# tells that message the startup is settled, while a later move's claim, held
+# before that move marks its own startup pending, isn't taken for it.
+STARTUP_SETTLED_BY_LABEL = "omnigent.startup.settled_by"
 # A withdrawn launch no longer accepts queued inputs.
 STARTUP_WITHDRAWN = "withdrawn"
+STARTUP_FAILURE_LABEL_PREFIX = "omnigent.startup.failure."
+# Failure detail uses four bounded chunks and the claim that settled them.
+STARTUP_FAILURE_LABEL_KEYS = tuple(f"{STARTUP_FAILURE_LABEL_PREFIX}{index}" for index in range(4))
+STARTUP_FAILURE_SETTLED_BY_LABEL = f"{STARTUP_FAILURE_LABEL_PREFIX}settled_by"
+STARTUP_FAILURE_DETAIL_LABEL_KEYS = (
+    *STARTUP_FAILURE_LABEL_KEYS,
+    STARTUP_FAILURE_SETTLED_BY_LABEL,
+)
 MAX_PENDING_INPUTS = 100
 # Most sub-agents of one spawn tree read in a single bounded read; a bigger
 # tree is read in pages or not at all, depending on the reader.
@@ -141,17 +180,13 @@ FORK_CARRY_HISTORY_LABEL_KEY = "omnigent.fork.carry_history"
 # normal approval/sandbox stance.
 CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY = "omnigent.codex_native.bypass_sandbox"
 
+# Retired project label: web clients and 0.27–0.28 runners still send "". In 0.29.0, remove
+# the web and runner sends, the store's family clears and the server delete together.
+RETIRED_PROJECT_LABEL_KEY = "omni_project"
+
 # Codex collaboration mode of a codex-native session (``"plan"`` / ``"default"``),
 # persisted by the in-session Plan toggle or seeded by the New Session screen.
 CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY = "omnigent.codex_native.collaboration_mode"
-
-# Reserved label key that stores a session's sidebar "project" membership
-# (implicit collections — a project exists while ≥1 session carries this key).
-# Namespaced so it never collides with the user-facing "project" term or other
-# reserved keys, and is filtered out of generic label surfaces. Canonical home
-# is the store layer; the SQLAlchemy store and the server route both import it,
-# and the web client mirrors the literal as ``PROJECT_LABEL_KEY``.
-PROJECT_LABEL_KEY = "omni_project"
 
 
 class DailyCostState(TypedDict):
@@ -200,6 +235,12 @@ SIDE_CHAT_LABEL_KEY = "omnigent.side_chat"
 
 # Server-owned routing ancestry; it does not require a workspace or own a runner.
 SIDE_CHAT_SOURCE_LABEL_KEY = "omnigent.side_chat.source_id"
+
+# The parent response a side chat was forked from: the fork's ``up_to_response_id``
+# when it has one, else the last response in the parent's transcript at fork time.
+# Lets the parent's transcript show a link under that response. Absent on side chats
+# created before it existed and on parents without a response yet.
+SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY = "omnigent.side_chat.source_response_id"
 
 # Items a generic side chat copies from its parent get ids starting with the side
 # chat's own first 12 id characters, so any device can hide exactly that history.
@@ -318,6 +359,15 @@ def stuck_tool_call_labels_are_valid(conversation: Conversation) -> bool:
     return conversation.live_status == "running" and not conversation.archived
 
 
+def failed_unbound_startup(conversation: Conversation) -> bool:
+    """A failed initial launch that never attached a host, excluding failed moves."""
+    return (
+        conversation.host_id is None
+        and conversation.labels.get(STARTUP_LABEL) == "failed"
+        and STARTUP_SETTLED_BY_LABEL not in conversation.labels
+    )
+
+
 # Compare-and-swap rounds swap_label tries before giving up on a contended label.
 _LABEL_SWAP_ATTEMPTS = 5
 
@@ -415,10 +465,12 @@ _INSTANCE_SCOPED_LABEL_KEYS = frozenset(
         "omnigent.codex_native.bridge_id",
         "omnigent.last_context_tokens",
         "omnigent.last_context_window",
-        "omnigent.startup",
+        STARTUP_LABEL,
+        STARTUP_SETTLED_BY_LABEL,
         CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     }
 )
+_INSTANCE_SCOPED_LABEL_PREFIXES = (STARTUP_FAILURE_LABEL_PREFIX,)
 
 # Source identity belongs only to the original imported session, and a fork is
 # born unarchived so it must not inherit its parent's archive time. The sandbox
@@ -440,6 +492,8 @@ _SANDBOX_REPO_LABEL_KEY = "omnigent.sandbox.repo"
 # ``REQUESTED_HOST_ID_LABEL_KEY`` (cross-checked by a store test).
 _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY = "omnigent.sandbox.requested_host_id"
 _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
+    # The launch choice belongs to the source session, not its fork.
+    "omnigent.claude_native.launch_permission_mode",
     # Pending inputs do not move to forks, so their outstanding caps cannot move either,
     # and neither does the closure of the source's queue during a continuation.
     "omnigent.factory_forwarded_caps",
@@ -450,6 +504,8 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
     ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
+    # A fork is a new session; its owner binds it to a device separately.
+    CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
     # A fork of an automation's copy isn't what the automation runs from.
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
     # Nor is a fork of a session a run launched; the automation doesn't share it.
@@ -463,6 +519,7 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     STUCK_NOTIFIED_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
     _SANDBOX_REPO_LABEL_KEY,
     _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY,
     # The human who started the source's current turn; a fork's own turns stamp their actor.
@@ -691,7 +748,32 @@ def _is_addable_usage_increment(value: Any) -> bool:
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
+    # Ints are always finite; math.isfinite raises OverflowError on a huge int.
+    if isinstance(value, int):
+        return value >= 0
     return math.isfinite(value) and value >= 0
+
+
+def _add_usage_increment(bucket: dict[str, Any], key: str, value: Any) -> None:
+    """
+    Add one usage increment to *bucket*, keeping the previous total when unsafe.
+
+    A non-addable increment is dropped, and so is one whose sum would be
+    non-finite (e.g. two near-max costs overflowing to ``inf``). The stored
+    total is then unchanged, so no single event can lower or poison it.
+
+    :param bucket: Flat ``session_usage`` dict or one ``by_model`` bucket (mutated in place).
+    :param key: Usage key being incremented, e.g. ``"total_cost_usd"``.
+    :param value: The increment from the delta.
+    """
+    if not _is_addable_usage_increment(value):
+        _logger.warning("dropped invalid session usage increment for %s", key)
+        return
+    total = bucket.get(key, 0) + value
+    if not _is_addable_usage_increment(total):
+        _logger.warning("dropped session usage increment for %s: total is not finite", key)
+        return
+    bucket[key] = total
 
 
 def apply_session_usage_delta(current: dict[str, Any], delta: dict[str, Any]) -> None:
@@ -704,9 +786,10 @@ def apply_session_usage_delta(current: dict[str, Any], delta: dict[str, Any]) ->
     keep the merge logic in one place.
 
     Negative and non-finite increments are dropped (see
-    :func:`_is_addable_usage_increment`): they can only come from a forged
-    runner usage frame and would corrupt the cumulative totals the relay
-    cost-budget gate enforces on.
+    :func:`_is_addable_usage_increment`), and so is any increment whose sum
+    would be non-finite (see :func:`_add_usage_increment`). Totals therefore
+    never decrease and never become ``NaN`` or ``inf``, which keeps the relay
+    cost-budget gate reading a usable total.
 
     :param current: Existing ``session_usage`` dict (mutated in place).
     :param delta: Increments to apply (same layout as ``session_usage``).
@@ -717,11 +800,9 @@ def apply_session_usage_delta(current: dict[str, Any], delta: dict[str, Any]) ->
             for model_id, model_delta in value.items():
                 bucket = by_model.setdefault(model_id, {})
                 for sub_key, sub_value in model_delta.items():
-                    if not _is_addable_usage_increment(sub_value):
-                        continue
-                    bucket[sub_key] = bucket.get(sub_key, 0) + sub_value
-        elif _is_addable_usage_increment(value):
-            current[key] = current.get(key, 0) + value
+                    _add_usage_increment(bucket, sub_key, sub_value)
+        else:
+            _add_usage_increment(current, key, value)
 
 
 @dataclass(frozen=True)
@@ -837,8 +918,9 @@ class ConversationStore(ABC):
     def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:
         """Atomically settle the startup label against current pending rows.
 
-        With *cancel*, delete unsent inputs and retain cancellation for submitted
-        inputs. Serialize with input claims, appends, and other settlement calls.
+        Cancelling a failed launch preserves its failure and marks unsent inputs
+        failed. Other cancellations delete unsent inputs and cancel submitted ones.
+        Serialize with input claims, appends, and other settlement calls.
         Return the submitted input IDs that remain after settlement.
         """
         raise NotImplementedError
@@ -1082,6 +1164,29 @@ class ConversationStore(ABC):
             ``None``.
         """
         ...
+
+    def get_conversation_placement(self, conversation_id: str) -> ConversationPlacement | None:
+        """Return where the session sits, or ``None`` if it does not exist.
+
+        Stores that can should read only these fields; this default reads the
+        whole conversation.
+
+        :param conversation_id: Unique conversation identifier, e.g. ``"conv_abc123"``.
+        """
+        conversation = self.get_conversation(conversation_id, label_keys=())
+        if conversation is None:
+            return None
+        return ConversationPlacement(
+            id=conversation.id,
+            root_conversation_id=conversation.root_conversation_id,
+            parent_conversation_id=conversation.parent_conversation_id,
+            archived=conversation.archived,
+            side_chat=conversation.side_chat_parent_id is not None,
+        )
+
+    def get_parent_launch_context(self, parent: Conversation) -> tuple[Conversation, Agent | None]:
+        """Refresh the authorized parent's inference snapshot with its agent when available."""
+        return parent, None
 
     @abstractmethod
     def find_conversation_by_external_session_id(
@@ -1391,6 +1496,13 @@ class ConversationStore(ABC):
         """
         ...
 
+    def factory_delivery_saved(
+        self, conversation_id: str, item_id: str, *, candidate: NewConversationItem | None = None
+    ) -> bool:
+        """Server-only receipt evidence for a Factory input that no longer has an item."""
+        del conversation_id, item_id, candidate
+        return False
+
     def transcript_boundary_after_item(self, conversation_id: str, item_id: str) -> int | None:
         """The exclusive transcript position after an observed item, or None if absent."""
         del conversation_id, item_id
@@ -1472,6 +1584,7 @@ class ConversationStore(ABC):
         *,
         delivery_claim: DeliveryClaim | None = None,
         label_change: LabelChange | None = None,
+        startup_failure_claim: str | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation. Assigns a globally unique
@@ -1495,8 +1608,11 @@ class ConversationStore(ABC):
             e.g. ``"conv_abc123"``.
         :param items: List of :class:`NewConversationItem` objects
             to persist.
-        :param delivery_claim: When provided, conditionally complete this receipt in
-            the same transaction as the input save. A lost claim raises CONFLICT
+        :param startup_failure_claim: Append a failure note only if this launch
+            is still failed under the conversation lock. An empty string identifies
+            a claimless launch. Return no items if recovery has superseded it.
+        :param delivery_claim: Validate this receipt in the input save transaction,
+            completing it only when complete is True. A lost claim raises CONFLICT
             without saving anything. None preserves the ordinary append behavior.
         :returns: The persisted :class:`ConversationItem` list
             with store-assigned IDs and timestamps.
@@ -1626,16 +1742,9 @@ class ConversationStore(ABC):
             conversations are excluded. When ``True``, archived and
             non-archived conversations are both returned (the caller
             groups them). Powers the sidebar's "Show archived" toggle.
-        :param project: Filter by project NAME, dual-reading the
-            first-class projects entity and the legacy ``omni_project``
-            label (the sidebar's per-project folder fetch). A non-empty
-            string returns sessions that EITHER have a first-class
-            membership (``metadata.project_id`` → ``owned_by``'s project of
-            this name) OR carry the ``omni_project`` label with this value.
-            ``""`` returns sessions with NEITHER (unfiled). ``None`` disables
-            the filter. The name→id resolution is owner-scoped (projects are
-            owner-private), so pass ``owned_by`` alongside a specific name.
-            See ``designs/PROJECTS_PRD.md``.
+        :param project: Filter by the owner's project name through ``project_id``.
+            ``""`` returns sessions with no project id (unfiled); ``None``
+            disables the filter. Pass ``owned_by`` for owner-scoped resolution.
         :param pinned: When ``True``, only return sessions ``pinned_owner`` has
             pinned (their per-user ``omnigent.pinned.<user>`` label — the
             sidebar's Pinned section). ``False`` (default) disables the filter.
@@ -1900,6 +2009,8 @@ class ConversationStore(ABC):
         conversation_id: str,
         updates: dict[str, str],
         updated_at: int | None = None,
+        *,
+        require_conversation: bool = False,
     ) -> None:
         """
         Upsert guardrails labels on a conversation.
@@ -1916,8 +2027,13 @@ class ConversationStore(ABC):
         Callers that need "insert only if missing" semantics
         (initial-value seeding — POLICIES.md §10) should check
         ``conversation.labels`` first and filter the updates
-        to keys not already present; this method always
-        overwrites.
+        to keys not already present.
+
+        With pending startup, an explicit empty STARTUP_SETTLED_BY_LABEL
+        clears the previous claim. Omitting it preserves the current owner.
+        A superseded launch raises StartupAttemptSuperseded when writing
+        failed state. Deferred details are ignored unless the same attempt
+        is still failed.
 
         :param conversation_id: The conversation to update,
             e.g. ``"conv_abc123"``. If the conversation does
@@ -1936,6 +2052,41 @@ class ConversationStore(ABC):
             audit trails aligned with the enforcement site
             rather than wall-clock drift between evaluate()
             and the actual DB write.
+        :param require_conversation: Raise :class:`ConversationNotFoundError`, writing
+            nothing, when the conversation is gone, as of the write itself, so a write
+            racing a delete leaves no label behind.
+        """
+        ...
+
+    def settle_launch_failure(self, conversation_id: str, labels: dict[str, str]) -> bool:
+        """Atomically record a launch failure and fail its in-progress inputs.
+
+        Raise StartupAttemptSuperseded if the launch lost ownership. Return
+        whether any input changed, so only its owner reports undelivered input.
+        """
+        raise NotImplementedError
+
+    def restore_startup_failure(
+        self, conversation_id: str, labels: dict[str, str], *, expected_runner_id: str
+    ) -> bool:
+        """Restore saved startup labels only while the move still holds its claim.
+
+        Replace the startup state, settlement identity and failure details together.
+        Return false without writing if another runner has taken the session.
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    def set_labels_if_match(
+        self,
+        conversation_id: str,
+        expected: dict[str, str | None],
+        updates: dict[str, str],
+    ) -> bool:
+        """Atomically upsert labels only while selected current values match.
+
+        A ``None`` expected value means the label must be absent. Returns
+        ``False`` without writing when any expected value changed.
         """
         ...
 
@@ -1949,13 +2100,11 @@ class ConversationStore(ABC):
         Delete a single label key from a conversation.
 
         No-op if the label does not exist. Counterpart to
-        :meth:`set_labels` for clearing one key — e.g. removing a
-        session from its sidebar project (deleting the
-        ``omni_project`` label).
+        :meth:`set_labels` for clearing one key.
 
         :param conversation_id: The conversation to update,
             e.g. ``"conv_abc123"``.
-        :param key: The label key to remove, e.g. ``"omni_project"``.
+        :param key: The label key to remove, e.g. ``"category"``.
         """
         ...
 
@@ -2066,36 +2215,6 @@ class ConversationStore(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def list_projects(
-        self,
-        accessible_by: str | None = None,
-        owned_by: str | None = None,
-    ) -> list[str]:
-        """
-        Return all distinct sidebar "project" names, ordered ascending.
-
-        Projects are implicit: a project exists while at least one
-        *non-archived* conversation carries a
-        ``conversation_labels`` row with ``key="omni_project"``
-        naming it. Archived sessions keep their project label, but a
-        project whose every member is archived drops out of this list
-        (so "Delete project" — which archives all members — removes the
-        folder, while unarchiving a member restores it).
-
-        :param accessible_by: When set, restrict to projects on
-            sessions the user has a permission row for (mirrors the
-            ``list_conversations`` ACL filter). ``None`` returns
-            projects across all sessions.
-        :param owned_by: When set, restrict to projects that contain at
-            least one session the user owns (an ``owner``-level grant).
-            Projects are a "My sessions"-only surface, so this keeps a
-            project owned by someone else — but with a session shared to
-            the user — from appearing as one of the user's own folders.
-        :returns: List of project names ordered alphabetically.
-        """
-        ...
-
-    @abstractmethod
     def set_session_state(
         self,
         conversation_id: str,
@@ -2196,8 +2315,7 @@ class ConversationStore(ABC):
         File a conversation into a first-class project (or unfile it).
 
         Sets ``omnigent_conversation_metadata.project_id``; ``None`` unfiles
-        the session. The first-class counterpart to moving a session between
-        ``omni_project`` labels (see ``designs/PROJECTS_PRD.md``).
+        the session.
 
         :param conversation_id: The conversation to update, e.g. ``"conv_abc"``.
         :param project_id: The project id to file under, or ``None`` to unfile.
@@ -3207,6 +3325,7 @@ class ConversationStore(ABC):
         created_by: str | None = None,
         conversation_id: str | None = None,
         side_chat_parent_id: str | None = None,
+        forked_by_owner: bool | None = None,
     ) -> Conversation:
         """
         Deep-copy a conversation and its items into a new conversation.
@@ -3349,6 +3468,13 @@ class ConversationStore(ABC):
             metadata. Its copied items get ids starting with the fork's first
             ``SIDE_CHAT_COPY_ID_PREFIX_LEN`` id characters, so the side chat can
             hide them.
+        :param forked_by_owner: Whether the forking user owns the source's tree,
+            decided by the caller while Mac Chrome provenance is tracked. ``False``
+            gives the fork the foreign-input mark, since its history is another
+            person's input; ``True`` marks it only when the source's root is
+            marked. Either way the fork is tracked when the source's root is.
+            ``None`` (tracking off) reads nothing beyond the source's own labels,
+            so only a fork of a root keeps its tracked stamp.
         :returns: The newly created :class:`Conversation`.
         :raises LookupError: If no conversation with
             *source_conversation_id* exists.

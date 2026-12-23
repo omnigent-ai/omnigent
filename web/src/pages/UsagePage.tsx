@@ -1,3 +1,4 @@
+import { useDocumentTitle } from "@/lib/documentTitle";
 import { useMemo, useState } from "react";
 import { AlertTriangleIcon, CalendarIcon, Loader2Icon, TriangleAlertIcon } from "lucide-react";
 import { useOmnigentAnalytics } from "@/lib/analytics";
@@ -51,6 +52,7 @@ function rangeToWindow(
 }
 
 export function UsagePage() {
+  useDocumentTitle("Usage");
   const { trackClick } = useOmnigentAnalytics();
   const [rangeKey, setRangeKey] = useState<RangeKey>("30d");
   const [customStart, setCustomStart] = useState(() => daysAgoIso(30));

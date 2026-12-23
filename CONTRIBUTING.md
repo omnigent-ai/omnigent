@@ -117,7 +117,7 @@ Install local prerequisites first:
 - `bubblewrap` (`bwrap`), **Linux only**, used to OS-sandbox those native
   Claude/Codex/Pi terminals (`apt install bubblewrap` on Debian/Ubuntu). macOS
   uses the built-in `seatbelt` sandbox and needs nothing extra.
-- Node.js 22 LTS or newer with `pnpm` (install via `corepack enable` or
+- Node.js 22.15 or newer with `pnpm` (install via `corepack enable` or
   `npm install -g pnpm`) when working on `web/`.
 - A Rust toolchain for the recommended `omnidev` local development supervisor.
 
