@@ -476,11 +476,12 @@ function OwnerSettings({
       ? !permission.available_permission_modes.includes(displayedMode)
       : resolved && Boolean(harness) && !modes.some((option) => option.value === displayedMode));
   const defaultAgent = agentFor(projectConfig?.agent_id || "");
+  const projectHarness = canonicalNativeHarness(
+    projectConfig?.harness || harnessOf(projectConfig?.agent_id || "") || "",
+  );
+  const inheritsModel = canonicalNativeHarness(harness) === projectHarness;
   const defaultHarness = canonicalNativeHarness(
-    (inheritsAgent ? permission?.effective_harness : undefined) ||
-      projectConfig?.harness ||
-      harnessOf(projectConfig?.agent_id || "") ||
-      "",
+    (inheritsAgent ? permission?.effective_harness : undefined) || projectHarness,
   );
   const agentInheritLabel = projectDefaultLabel(
     defaultAgent?.display_name ||
@@ -537,17 +538,17 @@ function OwnerSettings({
             agent: agentInheritLabel,
             // The project's model and effort only apply to a role on the project's harness.
             model: projectDefaultLabel(
-              inheritsAgent ? (projectConfig?.model ?? undefined) : undefined,
+              inheritsModel ? (projectConfig?.model ?? undefined) : undefined,
             ),
             effort: projectDefaultLabel(
-              inheritsAgent && typeof projectConfig?.effort === "string"
+              inheritsModel && typeof projectConfig?.effort === "string"
                 ? projectConfig.effort
                 : undefined,
             ),
             permissionMode: defaultLabel,
           }}
           canEdit={canEdit}
-          inheritedModel={inheritsAgent ? (projectConfig?.model ?? null) : undefined}
+          inheritedModel={inheritsModel ? (projectConfig?.model ?? null) : undefined}
           hostId={
             typeof overrides.host_id === "string" ? overrides.host_id : projectConfig?.host_id
           }

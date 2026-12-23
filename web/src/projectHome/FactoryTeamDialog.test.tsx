@@ -559,9 +559,13 @@ describe("a role's session settings", () => {
     { owned: true, explicit: false, sameHarness: true },
     { owned: false, explicit: true, sameHarness: true },
     { owned: true, explicit: true, sameHarness: false },
+    { owned: true, explicit: true, sameHarness: true, ownAgent: true },
+    { owned: true, explicit: true, sameHarness: true, explicitHarness: true },
   ])(
     "resolves inherited effort against the project model: %j",
-    async ({ owned, explicit, sameHarness }) => {
+    async ({ owned, explicit, sameHarness, ownAgent = false, explicitHarness = false }) => {
+      const incompatibleEffort = ownAgent || explicitHarness;
+      const harnessOverride = !sameHarness || explicitHarness ? { harness: "codex-native" } : {};
       const recorded = serve({
         owned,
         level: MANAGER,
@@ -572,11 +576,12 @@ describe("a role's session settings", () => {
         identities: [
           {
             ...DESIGNER,
+            agent_id: ownAgent ? "ag_codex" : null,
             effective_harness: "codex-native",
             session_overrides: {
-              ...(!sameHarness && { harness: "codex-native" }),
-              ...(explicit && { model: "gpt-5.1" }),
-              effort: explicit ? "high" : "low",
+              ...harnessOverride,
+              ...(explicit && { model: incompatibleEffort ? "gpt-5" : "gpt-5.1" }),
+              effort: explicit && !incompatibleEffort ? "high" : "low",
             },
           },
         ],
@@ -613,7 +618,9 @@ describe("a role's session settings", () => {
       }
       if (owned && sameHarness) {
         expect(await optionsOf(dialog, "Effort")).toEqual(["Project default", "High"]);
-        expect(await enabledSelect(dialog, "Effort")).toHaveTextContent("High");
+        expect(await enabledSelect(dialog, "Effort")).toHaveTextContent(
+          incompatibleEffort ? "Project default" : "High",
+        );
       } else {
         expect(within(dialog).getByRole("textbox", { name: "Effort" })).toHaveValue("high");
         expect(within(dialog).queryByRole("combobox", { name: "Effort" })).toBeNull();
@@ -621,7 +628,7 @@ describe("a role's session settings", () => {
       fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
       await waitFor(() => expect(writes(recorded)).toHaveLength(1));
       expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
-        session_overrides: { ...(!sameHarness && { harness: "codex-native" }), effort: "high" },
+        session_overrides: { ...harnessOverride, ...(!incompatibleEffort && { effort: "high" }) },
       });
     },
   );
@@ -729,7 +736,11 @@ describe("a role's session settings", () => {
         expect(dialog).not.toHaveTextContent("ag_codex");
       }
       expect(await optionsOf(dialog, "Model")).toContain("gpt-5.1");
-      expect(within(dialog).getByRole("textbox", { name: "Effort" })).toHaveValue("");
+      if (owned) {
+        expect(await enabledSelect(dialog, "Effort")).toHaveTextContent("Project default");
+      } else {
+        expect(within(dialog).getByRole("textbox", { name: "Effort" })).toHaveValue("");
+      }
       pick(dialog, "Designer");
       await within(dialog).findByTestId("factory-identity-model");
       pick(dialog, "Lead");
@@ -4198,14 +4209,17 @@ describe("the Team's layout", () => {
   it.each([
     { overrides: {}, shown: "Project default (sonnet)" },
     { overrides: { harness: "codex-native" }, shown: "Project default" },
+    { agentId: "ag_claude", overrides: {}, shown: "Project default (sonnet)" },
+    { overrides: { harness: "native-claude" }, shown: "Project default (sonnet)" },
+    { projectHarness: null, overrides: {}, shown: "Project default (sonnet)" },
   ])(
     "names the project's model only for a role on the project's harness: %j",
-    async ({ overrides, shown }) => {
+    async ({ overrides, shown, agentId = null, projectHarness = "claude-native" }) => {
       serve({
         owned: true,
         level: MANAGER,
-        projectConfig: { harness: "claude-native", model: "sonnet" },
-        identities: [{ ...DESIGNER, agent_id: null, session_overrides: overrides }],
+        projectConfig: { agent_id: "ag_claude", harness: projectHarness, model: "sonnet" },
+        identities: [{ ...DESIGNER, agent_id: agentId, session_overrides: overrides }],
       });
       renderHome();
       const dialog = await openTeam();
