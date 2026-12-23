@@ -120,6 +120,7 @@ async def test_restore_active_descendants_and_idle_ancestor(recovery_tree: Any) 
         "archived",
         "stopped",
         "fenced",
+        "fenced_on_its_runner",
         "hosted",
         "side_chat",
         "live_runner",
@@ -130,6 +131,7 @@ async def test_do_not_restore_excluded_children(
 ) -> None:
     from omnigent.server.routes._sessions.common import (
         _intentional_stop_sessions,
+        _interrupt_fence_runners,
         _interrupt_fenced_sessions,
     )
 
@@ -145,6 +147,9 @@ async def test_do_not_restore_excluded_children(
         _intentional_stop_sessions[row.id] = "old"
     elif exclusion == "fenced":
         _interrupt_fenced_sessions.add(row.id)
+    elif exclusion == "fenced_on_its_runner":
+        _interrupt_fenced_sessions.add(row.id)
+        _interrupt_fence_runners[row.id] = "old"
     elif exclusion == "hosted":
         store.set_host_id(row.id, "a" * 32, workspace="/tmp")
     elif exclusion == "side_chat":
@@ -163,15 +168,28 @@ async def test_do_not_restore_excluded_children(
     finally:
         _intentional_stop_sessions.pop(row.id, None)
         _interrupt_fenced_sessions.discard(row.id)
+        _interrupt_fence_runners.pop(row.id, None)
 
 
 @pytest.mark.asyncio
-async def test_child_stop_for_an_older_runner_does_not_block_recovery(recovery_tree: Any) -> None:
-    from omnigent.server.routes._sessions.common import _intentional_stop_sessions
+@pytest.mark.parametrize("marker", ["child_stop", "parent_stop_fence"])
+async def test_child_stop_for_an_older_runner_does_not_block_recovery(
+    recovery_tree: Any, marker: str
+) -> None:
+    from omnigent.server.routes._sessions.common import (
+        _intentional_stop_sessions,
+        _interrupt_fence_runners,
+        _interrupt_fenced_sessions,
+    )
 
     store, parent, child, relay, _, initializer = recovery_tree
     row = child()
-    _intentional_stop_sessions[row.id] = "previously-stopped"
+    if marker == "child_stop":
+        _intentional_stop_sessions[row.id] = "previously-stopped"
+    else:
+        # A confirmed Stop fenced the parent's old runner; it now resumes on "new".
+        _interrupt_fenced_sessions.add(parent.id)
+        _interrupt_fence_runners[parent.id] = "previously-stopped"
     try:
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(lambda _: httpx.Response(201)),
@@ -182,6 +200,8 @@ async def test_child_stop_for_an_older_runner_does_not_block_recovery(recovery_t
         relay.assert_called_once()
     finally:
         _intentional_stop_sessions.pop(row.id, None)
+        _interrupt_fenced_sessions.discard(parent.id)
+        _interrupt_fence_runners.pop(parent.id, None)
 
 
 @pytest.mark.asyncio
