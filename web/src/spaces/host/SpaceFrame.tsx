@@ -583,6 +583,8 @@ export function SpaceFrame({
   );
 
   // Read through refs so a re-render (for example a theme toggle) does not tear down the port.
+  // `ticketsProject` is set only on a Factory project's Home tab, the one place that routes a
+  // space's actions to the project's router session (the server checks the link).
   const latestRef = useRef({
     app,
     content,
@@ -592,6 +594,7 @@ export function SpaceFrame({
     ticketsProject,
     ticketsViewerId,
     ticketsActive,
+    homeProjectId: ticketsProject?.id,
     hostedComposer,
   });
   latestRef.current = {
@@ -603,6 +606,7 @@ export function SpaceFrame({
     ticketsProject,
     ticketsViewerId,
     ticketsActive,
+    homeProjectId: ticketsProject?.id,
     hostedComposer,
   };
   const onStoppedRef = useRef(onStopped);
@@ -768,6 +772,7 @@ export function SpaceFrame({
           goTo,
           latestRef.current.sessionId,
           whileShown.signal,
+          latestRef.current.homeProjectId,
         );
       } finally {
         signal.removeEventListener("abort", stop);

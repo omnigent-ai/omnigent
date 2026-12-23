@@ -18,11 +18,14 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
+from omnigent.mcp_selection import FACTORY_MCP_SERVICE
+from omnigent.policies.builtins.safety import PI_NATIVE_ASK_ONLY_PATH_TOOLS
 from omnigent.runner import mcp_execution_registry as mcp_execution_registry_mod
 from omnigent.runner import pending_approvals, proxy_mcp_manager
 from omnigent.runner.mcp_execution_registry import (
@@ -146,6 +149,52 @@ def _virtual_clock(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, float], l
 
 def _rate_limited() -> httpx.Response:
     return httpx.Response(429, headers={"Retry-After": "2"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool",
+    [
+        "sys_scheduled_task_create",
+        "sys_scheduled_task_update",
+        "sys_scheduled_task_delete",
+        "sys_os_read",
+    ],
+)
+@pytest.mark.parametrize("factory_role_automation", [False, True])
+async def test_automation_mcp_calls_name_their_source(tool, factory_role_automation):
+    from omnigent.runner.identity import GUARDED_TASK_CHANGE_HEADER, ORCHESTRATION_SOURCE_HEADER
+
+    requests = []
+
+    def reply(request):
+        requests.append(request)
+        if tool == "sys_os_read" and ORCHESTRATION_SOURCE_HEADER in request.headers:
+            return httpx.Response(403, json={"detail": "Unverified source"})
+        return _json_resp(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "content": [{"type": "text", "text": "accepted"}],
+                },
+            }
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(reply), base_url="https://example.com"
+    ) as client:
+        manager = ProxyMcpManager(
+            "source", client, factory_role_automation=factory_role_automation
+        )
+        assert await manager.call_tool(None, tool, {}) == "accepted"
+    guarded = tool in {"sys_scheduled_task_create", "sys_scheduled_task_update"}
+    assert requests[0].headers.get(ORCHESTRATION_SOURCE_HEADER) == (
+        "source"
+        if guarded or (factory_role_automation and tool == "sys_scheduled_task_delete")
+        else None
+    )
+    assert requests[0].headers.get(GUARDED_TASK_CHANGE_HEADER) == ("1" if guarded else None)
 
 
 @pytest.mark.asyncio
@@ -1188,3 +1237,105 @@ async def test_reattach_uses_new_connection_without_disrupting_shared_requests()
             handler.cancel()
         await asyncio.gather(*handlers, return_exceptions=True)
         pending_approvals.reset_for_tests()
+
+
+_PI_ASK_SESSION_PATH = "/v1/sessions/conv_test/mcp/pi-ask"
+_PI_ASK_FACTORY_PATH = "/v1/factory/mcp/pi-ask"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("server", ["older", "current"])
+@pytest.mark.parametrize(
+    ("tool", "path"),
+    [
+        (
+            tool,
+            _PI_ASK_FACTORY_PATH if tool.startswith(FACTORY_MCP_SERVICE) else _PI_ASK_SESSION_PATH,
+        )
+        for tool in sorted(PI_NATIVE_ASK_ONLY_PATH_TOOLS)
+    ],
+)
+async def test_a_pi_ask_relay_call_runs_only_where_the_server_asks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, tool: str, path: str
+) -> None:
+    """Pi's ask-mode calls take the runner relay to the server's ask-only path.
+
+    An older server answers that path with 404, so the call is refused unrun. A current
+    one asks once, and the approved retry, on the same path, runs it.
+    """
+    from omnigent.harnesses.claude_native.bridge import _TOOL_RELAY_FILE, start_tool_relay
+    from omnigent.harnesses.pi_native import bridge as pi_native_bridge
+
+    monkeypatch.setattr(pi_native_bridge, "_BRIDGE_ROOT", tmp_path / "pi-native")
+    bridge_dir = pi_native_bridge.prepare_bridge_dir("conv_test")
+    elicitation_id = "elicit_pi_ask"
+    asked = _json_resp(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "resultType": "input_required",
+                "inputRequests": {
+                    elicitation_id: {
+                        "method": "elicitation/create",
+                        "params": {"message": "Approve?", "requestedSchema": {"type": "object"}},
+                    }
+                },
+                "requestState": "state",
+            },
+        }
+    )
+    ran = _json_resp(
+        {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "ran"}]}}
+    )
+    older = [httpx.Response(404, json={"detail": "Not Found"})]
+    transport = _StubTransport(older if server == "older" else [asked, ran])
+    manager = _make_manager(transport)
+    spec = AgentSpec(
+        spec_version=1,
+        name="pi",
+        mcp_servers=[MCPServerConfig(name=FACTORY_MCP_SERVICE, transport="registry")],
+    )
+
+    async def execute(name: str, arguments: dict[str, Any]) -> str:
+        return await manager.call_tool(spec, name, arguments)
+
+    pending_approvals.reset_for_tests()
+    relay = start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=[{"name": tool}],
+        tool_executor=execute,
+        loop=asyncio.get_running_loop(),
+        ask_only_calls=True,
+    )
+    try:
+        info = json.loads((bridge_dir / _TOOL_RELAY_FILE).read_text(encoding="utf-8"))
+        async with httpx.AsyncClient(
+            base_url=info["url"],
+            headers={"Authorization": f"Bearer {info['token']}"},
+            trust_env=False,
+        ) as client:
+            call = asyncio.create_task(
+                client.post("/tool/pi-ask", json={"name": tool, "arguments": {}})
+            )
+            if server == "current":
+                while elicitation_id not in pending_approvals._pending:
+                    await asyncio.sleep(0.001)
+                assert pending_approvals.resolve(elicitation_id, approved=True)
+            result = (await asyncio.wait_for(call, timeout=10)).json()
+    finally:
+        relay.close()
+        pending_approvals.reset_for_tests()
+
+    assert [httpx.URL(call.url).path for call in transport.calls] == [path] * (
+        1 if server == "older" else 2
+    )
+    if server == "older":
+        assert result["isError"] is True
+        assert "can't ask before it in Pi's ask mode" in result["content"][0]["text"]
+    else:
+        assert "isError" not in result
+        assert json.loads(result["content"][0]["text"]) == {"result": "ran"}
+        assert transport.calls[1].body["params"]["inputResponses"] == {
+            elicitation_id: {"action": "accept"}
+        }

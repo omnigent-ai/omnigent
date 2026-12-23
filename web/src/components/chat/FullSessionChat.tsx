@@ -13,6 +13,7 @@ export function FullSessionChat({
   evenComposerPadding = false,
   transcriptTopInset,
   composerOnly = false,
+  emptyStatus,
   onSent,
   onSubmission,
 }: {
@@ -23,6 +24,8 @@ export function FullSessionChat({
   transcriptTopInset?: string;
   /** Only the session's composer, without its transcript. */
   composerOnly?: boolean;
+  /** Shown with a spinner in place of "No messages yet", for a send on its way. */
+  emptyStatus?: string;
   /** Called after the composer sends or queues a message. */
   onSent?: () => void;
   /** Told the stable id of each message the composer sends now. */
@@ -45,6 +48,7 @@ export function FullSessionChat({
           evenComposerPadding={evenComposerPadding}
           transcriptTopInset={transcriptTopInset}
           composerOnly={composerOnly}
+          emptyStatus={emptyStatus}
           onSent={onSent}
           onSubmission={onSubmission}
           readOnly={!canEdit || session === null || readOnlyReason !== null}

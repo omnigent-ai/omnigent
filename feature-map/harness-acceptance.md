@@ -30,6 +30,7 @@ record omissions rather than treating unselected checks as passed.
 | `mcp` | P1 | A configured, supported Omnigent MCP connection can call a harmless tool and show its result. |
 | `user-resources` | P1 | Supported user skills, extensions, prompts and packages remain available after launch/resume; relative paths, disabled resources and owner context controls retain their meaning. In sandboxed Claude SDK, inline skill commands run under the same filesystem and network restrictions as Bash. |
 | `interactive-input` | P1 | Supported questions and editor dialogs preserve literal/empty answers, settle cancellation, and allow a later turn to complete. |
+| `parent-questions` | P1 | With the live default-off `child_questions_to_parent` flag, Claude SDK, Claude native and Codex native deliver `child_question` to the direct parent. `sys_session_answer_question` answers within 60 seconds or passes up; expiry and interrupted delivery preserve human fallback. |
 
 ## How to get to it (user POV)
 
@@ -129,6 +130,7 @@ no harness-specific tests exist. No passing per-harness results are implied.
 | `mcp` | `omnigent_mcp` | Read-only relay tool for supported natives; Settings inventory alone is not a tool-execution check. |
 | `user-resources` | — | Use the Pi resource recipes below and the native skill/plugin recipes. The real Claude CLI skill, hook, MCP and Bash containment cases are in `tests/inner/test_claude_worker_containment.py` (opt-in); file linking alone does not prove runtime discovery or marketplace compatibility. |
 | `interactive-input` | — | `tests/e2e/test_pi_extension_ui_round_trip.py` drives SDK/native Pi through the approval API. The [native dialog recipe](./native-harnesses.md#driving-it-with-the-repro-environment) separately covers browser answers. No shared cross-harness dialog probe. |
+| `parent-questions` | — | No shared bench probe. SDK question-hook, native child-hook and runner inbox tests cover handoff and human fallback; native-parent relay admission still needs dedicated coverage. |
 
 Start the tool/history/effort continuity work by extending compatible scenarios,
 not by copying their server/runner setup:
