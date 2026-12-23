@@ -16,6 +16,7 @@ import { useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { isProjectTextFile } from "@/lib/attachments";
 import { withBasePath } from "@/lib/basePath";
+import { withProjectSliceKey } from "@/lib/projectUrl";
 import { isDatabricksWorkspace, isHostRoutingEnabled, resolveMediaUrl } from "@/lib/host";
 import { authenticatedFetch } from "@/lib/identity";
 import { mimeEssence } from "@/lib/imageSource";
@@ -334,7 +335,7 @@ export async function downloadApiFile(
     // stripping proxy (`/proxy/<port>/`) sends it to the origin root and misses
     // the app. The fetch branch below keeps `url` raw: authenticatedFetch
     // prefixes internally, so passing it prefixed would double the base path.
-    clickDownloadLink(withBasePath(url), filename);
+    clickDownloadLink(withProjectSliceKey(withBasePath(url)), filename);
     return;
   }
   const res = await authenticatedFetch(url);

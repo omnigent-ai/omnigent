@@ -30,6 +30,7 @@ import {
   type WorkspaceFileDownloadProgress,
 } from "@/hooks/useFileContent";
 import { formatBytes } from "./fileStatusUtils";
+import { applyThreeMfColors } from "./threeMfColors";
 import {
   type ModelFormat,
   type ModelViewerTheme,
@@ -47,6 +48,70 @@ interface ParsedModel {
 }
 
 const GENERIC_MODEL_ERROR = "Unable to render 3D model.";
+
+// Resolves after the next painted frame, so the loading status is on screen before
+// a synchronous parse blocks the page. Hidden tabs run no frames: parse at once.
+function afterNextPaint(): Promise<void> {
+  if (document.visibilityState === "hidden") return Promise.resolve();
+  return new Promise((resolve) => {
+    requestAnimationFrame(() => {
+      setTimeout(resolve, 0);
+    });
+  });
+}
+
+// What the loading status shows: download progress while a model past the read
+// cap streams in, then "Preparing model…" through the parse and scene build.
+type LoadState =
+  ({ phase: "downloading" } & WorkspaceFileDownloadProgress) | { phase: "processing" };
+
+function initialLoadState(data: FileContentResponse): LoadState {
+  return data.truncated
+    ? { phase: "downloading", receivedBytes: 0, totalBytes: null }
+    : { phase: "processing" };
+}
+
+function loadLabel(state: LoadState): string {
+  return state.phase === "downloading" ? "Downloading model…" : "Preparing model…";
+}
+
+function downloadDetail({ receivedBytes, totalBytes }: WorkspaceFileDownloadProgress) {
+  if (totalBytes !== null && receivedBytes <= totalBytes) {
+    const percent = Math.floor((receivedBytes / totalBytes) * 100);
+    return {
+      percent,
+      detail: `${percent}% · ${formatBytes(receivedBytes)} of ${formatBytes(totalBytes)}`,
+    };
+  }
+  return {
+    percent: null,
+    detail: receivedBytes > 0 ? `${formatBytes(receivedBytes)} received` : null,
+  };
+}
+
+// Shown over the empty canvas host from mount until the first frame renders or
+// the load fails; downloading, parsing and building a large model can take seconds.
+// Only the phase label is the live region, so download progress isn't announced per step.
+function ModelLoadingOverlay({ state }: { state: LoadState }) {
+  const { percent, detail } =
+    state.phase === "downloading" ? downloadDetail(state) : { percent: null, detail: null };
+  return (
+    <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-background/80 p-8 text-center text-muted-foreground text-ui">
+      <Spinner className="size-5" aria-hidden="true" />
+      <span role="status" aria-live="polite">
+        {loadLabel(state)}
+      </span>
+      {percent !== null && (
+        <Progress
+          value={percent}
+          className="w-48 max-w-full"
+          aria-label="Model download progress"
+        />
+      )}
+      {detail && <p className="tabular-nums">{detail}</p>}
+    </div>
+  );
+}
 const MODEL_SIZE_ERROR = "Model exceeds the 256 MiB preview limit — download it to view.";
 const EXTERNAL_GLTF_ERROR =
   "This glTF references external files, which preview does not support yet — download it to view.";
@@ -125,65 +190,6 @@ function assertSelfContainedGltf(buffer: ArrayBuffer, isGlb: boolean): void {
   if (externalBuffer || externalImage) throw new ExternalGltfResourceError();
 }
 
-// What the loading overlay shows until the first render or an error.
-type LoadState =
-  ({ phase: "downloading" } & WorkspaceFileDownloadProgress) | { phase: "processing" };
-
-function initialLoadState(data: FileContentResponse): LoadState {
-  return data.truncated
-    ? { phase: "downloading", receivedBytes: 0, totalBytes: null }
-    : { phase: "processing" };
-}
-
-function loadLabel(state: LoadState): string {
-  return state.phase === "downloading" ? "Downloading model…" : "Preparing model…";
-}
-
-function downloadDetail({ receivedBytes, totalBytes }: WorkspaceFileDownloadProgress) {
-  if (totalBytes !== null && receivedBytes <= totalBytes) {
-    const percent = Math.floor((receivedBytes / totalBytes) * 100);
-    return {
-      percent,
-      detail: `${percent}% · ${formatBytes(receivedBytes)} of ${formatBytes(totalBytes)}`,
-    };
-  }
-  return {
-    percent: null,
-    detail: receivedBytes > 0 ? `${formatBytes(receivedBytes)} received` : null,
-  };
-}
-
-// Resolves after the next paint, so a status change shows before a long synchronous parse.
-function afterNextPaint(): Promise<void> {
-  // A hidden tab never paints; waiting would only defer the parse until the user returns.
-  if (document.visibilityState === "hidden") return Promise.resolve();
-  return new Promise((resolve) => {
-    requestAnimationFrame(() => setTimeout(resolve, 0));
-  });
-}
-
-function ModelLoadingOverlay({ state }: { state: LoadState }) {
-  const { percent, detail } =
-    state.phase === "downloading" ? downloadDetail(state) : { percent: null, detail: null };
-  return (
-    <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-background/80 p-8 text-center text-muted-foreground text-ui">
-      <Spinner className="size-5" aria-hidden="true" />
-      {/* Announced through the viewer's live region; this copy is visual only. */}
-      <p aria-hidden="true">{loadLabel(state)}</p>
-      {percent !== null && (
-        // The shared Progress wrapper drives only the bar, so the ARIA value is set here.
-        <Progress
-          value={percent}
-          aria-valuenow={percent}
-          className="w-48 max-w-full"
-          aria-label="Model download progress"
-        />
-      )}
-      {detail && <p className="tabular-nums">{detail}</p>}
-    </div>
-  );
-}
-
 function modelErrorMessage(error: unknown): string {
   if (error instanceof Error && error.name === "WorkspaceFilePreviewTooLargeError") {
     return MODEL_SIZE_ERROR;
@@ -225,7 +231,7 @@ export async function parseModel(
     return { object: new THREE.Mesh(geometry, material), stlMaterial: material };
   }
   if (format === "3mf") {
-    return { object: new ThreeMFLoader().parse(buffer), stlMaterial: null };
+    return { object: new ThreeMFLoader().parse(applyThreeMfColors(buffer)), stlMaterial: null };
   }
   if (format === "gltf") {
     const isGlb = isGlbBuffer(buffer);
@@ -410,14 +416,8 @@ export function ModelViewer({
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  // Set from mount and from each new load until its first frame is drawn.
   const [loadState, setLoadState] = useState<LoadState | null>(() => initialLoadState(data));
-  // Screen readers skip text a live region already holds when it mounts. A mount from a
-  // click flushes effects in the same task, so the label waits for the next task.
-  const [liveRegionReady, setLiveRegionReady] = useState(false);
-  useEffect(() => {
-    const timer = setTimeout(() => setLiveRegionReady(true), 0);
-    return () => clearTimeout(timer);
-  }, []);
 
   // Theme comes from the app's shared next-themes source (same hook Monaco and
   // the terminal use). `mode` is a stable "light"|"dark" string, so the theme
@@ -449,8 +449,8 @@ export function ModelViewer({
     // extension still selects the right loader here.
     const format = getModelFormat(path, data.content_type);
     if (!format) {
-      setLoadState(null);
       setErrorMessage(GENERIC_MODEL_ERROR);
+      setLoadState(null);
       return;
     }
 
@@ -482,10 +482,7 @@ export function ModelViewer({
       // cleanup return also calls teardownScene, which is idempotent.
       teardownScene(res);
       if (resRef.current === res) resRef.current = null;
-      if (!disposed) {
-        setLoadState(null);
-        setErrorMessage(message);
-      }
+      if (!disposed) setErrorMessage(message);
     };
 
     let shownProgress: number | string | null = null;
@@ -508,7 +505,7 @@ export function ModelViewer({
             })
           : await fileContentToBlob(data).arrayBuffer();
         if (disposed) return;
-        // Commit and paint "Preparing model…" before the parse blocks the main thread.
+        // Commit "Preparing model…" so the frame awaited below paints it, not the download.
         flushSync(() => setLoadState({ phase: "processing" }));
         await afterNextPaint();
         if (disposed) return;
@@ -564,6 +561,8 @@ export function ModelViewer({
           renderer.render(res.scene, camera);
         };
         render();
+        // A stale load (unmounted or switched away) must not clear the next one's status.
+        if (!disposed) setLoadState(null);
 
         const onResize = () => {
           const r = container.getBoundingClientRect();
@@ -574,7 +573,6 @@ export function ModelViewer({
         };
         res.resizeObserver = new ResizeObserver(onResize);
         res.resizeObserver.observe(container);
-        setLoadState(null);
       } catch (error) {
         fail(modelErrorMessage(error));
       }
@@ -602,10 +600,7 @@ export function ModelViewer({
         aria-label={`3D preview of ${filename}`}
         className="absolute inset-0 cursor-grab active:cursor-grabbing"
       />
-      <p role="status" className="sr-only">
-        {liveRegionReady && loadState ? loadLabel(loadState) : ""}
-      </p>
-      {loadState && <ModelLoadingOverlay state={loadState} />}
+      {loadState && !errorMessage && <ModelLoadingOverlay state={loadState} />}
       {errorMessage && (
         <div className="absolute inset-0 flex items-center justify-center bg-background/80 p-8 text-center text-muted-foreground text-ui">
           {errorMessage}

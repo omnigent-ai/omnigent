@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import type { Conversation, ProjectSummary } from "@/hooks/useConversations";
-import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
 import {
   CARD_HEIGHT,
   CARD_WIDTH,
@@ -93,26 +92,26 @@ describe("samePositions", () => {
 describe("canvases", () => {
   const projects: ProjectSummary[] = [
     { id: "proj_a", name: "Alpha" },
-    { id: null, name: "Legacy" },
+    { id: "Legacy", name: "Legacy" },
   ];
   const inProject = session("in_project", 4, { project_id: "proj_a" });
-  const labelled = session("labelled", 3, { labels: { [PROJECT_LABEL_KEY]: "Legacy" } });
+  const labelled = session("labelled", 3, { project_id: "Legacy", labels: {} });
   const orphan = session("orphan", 2, { project_id: "proj_gone" });
   const loose = session("loose", 1);
   const all = [inProject, labelled, orphan, loose];
 
-  it("keys a project canvas by id, or by name for a label-only folder", () => {
+  it("keys each project canvas by row id", () => {
     expect(projectCanvasId(projects[0])).toBe("proj_a");
-    expect(projectCanvasId(projects[1])).toBe("name:Legacy");
+    expect(projectCanvasId(projects[1])).toBe("Legacy");
   });
 
-  it("files sessions by first-class id or legacy label and the rest on Main", () => {
+  it("files sessions by project id and the rest on Main", () => {
     expect(canvasIdFor(inProject, projects, null)).toBe("proj_a");
-    expect(canvasIdFor(labelled, projects, null)).toBe("name:Legacy");
+    expect(canvasIdFor(labelled, projects, null)).toBe("Legacy");
     expect(canvasIdFor(orphan, projects, null)).toBe(MAIN_CANVAS_ID);
     expect(sessionsOnCanvas(all, MAIN_CANVAS_ID, projects, null)).toEqual([orphan, loose]);
     expect(sessionsOnCanvas(all, "proj_a", projects, null)).toEqual([inProject]);
-    expect(sessionsOnCanvas(all, "name:Legacy", projects, null)).toEqual([labelled]);
+    expect(sessionsOnCanvas(all, "Legacy", projects, null)).toEqual([labelled]);
   });
 
   it("keeps a shared session the viewer does not own on Main, like the sidebar", () => {

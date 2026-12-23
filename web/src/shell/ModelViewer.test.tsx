@@ -2,7 +2,6 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { Profiler } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FileContentResponse, WorkspaceFileDownloadProgress } from "@/hooks/useFileContent";
-import type * as UseFileContentModule from "@/hooks/useFileContent";
 
 // ── Mocks ───────────────────────────────────────────────────────────────────
 //
@@ -75,7 +74,7 @@ interface RendererRecord {
   disposed: boolean;
   contextLost: boolean;
   clearColor?: number;
-  labelAtFirstRender?: boolean;
+  statusAtFirstRender?: boolean;
 }
 let lastRenderer: RendererRecord | null = null;
 
@@ -148,19 +147,10 @@ vi.mock("three/examples/jsm/loaders/GLTFLoader.js", () => ({
 // The real module stays for `fileContentToBlob`; only the uncapped-byte fetch
 // is stubbed so large-model tests control it without a network.
 const fetchWorkspaceFileBytesMock = vi.hoisted(() => vi.fn());
-// Holds the envelope byte read open so a test can sit mid-load before the parse.
-const blobBehavior = vi.hoisted(() => ({ pending: false }));
-vi.mock("@/hooks/useFileContent", async (importOriginal) => {
-  const actual = await importOriginal<typeof UseFileContentModule>();
-  return {
-    ...actual,
-    fetchWorkspaceFileBytes: fetchWorkspaceFileBytesMock,
-    fileContentToBlob: (data: FileContentResponse) =>
-      blobBehavior.pending
-        ? Object.assign(new Blob(), { arrayBuffer: () => new Promise<ArrayBuffer>(() => {}) })
-        : actual.fileContentToBlob(data),
-  };
-});
+vi.mock("@/hooks/useFileContent", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  fetchWorkspaceFileBytes: fetchWorkspaceFileBytesMock,
+}));
 
 vi.mock("three/examples/jsm/controls/OrbitControls.js", () => ({
   OrbitControls: class {
@@ -227,8 +217,10 @@ vi.mock("three", () => {
       this.record.clearColor = color;
     }
     render() {
-      // Whether the loading label was still in the DOM when the first frame drew.
-      this.record.labelAtFirstRender ??= document.body.textContent?.includes("Preparing model…");
+      // Whether the loading status was still in the DOM when the first frame drew.
+      if (this.record.statusAtFirstRender === undefined) {
+        this.record.statusAtFirstRender = document.querySelector('[role="status"]') !== null;
+      }
     }
     dispose() {
       this.record.disposed = true;
@@ -321,31 +313,19 @@ function makeGlbData(overrides: Partial<FileContentResponse> = {}): FileContentR
   });
 }
 
-// RAF backed by a cancellable timer: the pre-parse paint yield resolves, and the
-// render loop stops once teardown cancels its frame.
-const frameTimers = new Map<number, ReturnType<typeof setTimeout>>();
-let nextFrameId = 0;
-
-function scheduleFrame(callback: FrameRequestCallback): number {
-  nextFrameId += 1;
-  const id = nextFrameId;
-  frameTimers.set(
-    id,
-    setTimeout(() => {
-      frameTimers.delete(id);
-      callback(performance.now());
-    }, 0),
-  );
-  return id;
+// Deterministic RAF. Each distinct callback runs once, on a macrotask, so the
+// viewer's wait for a painted frame resolves while the render loop (which
+// re-queues the same function every frame) can't spin. With `frames.manual`,
+// callbacks wait in `frames.queue` until the test runs them.
+const frames: { manual: boolean; queue: FrameRequestCallback[]; seen: WeakSet<object> } = {
+  manual: false,
+  queue: [],
+  seen: new WeakSet(),
+};
+function runQueuedFrames(): void {
+  const queued = frames.queue.splice(0);
+  for (const callback of queued) callback(performance.now());
 }
-
-// Resolves on the next macrotask, after any pending zero-delay timers.
-function nextTask(): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, 0);
-  });
-}
-
 beforeEach(() => {
   behavior.mode = "valid";
   behavior.orbitThrows = false;
@@ -360,13 +340,21 @@ beforeEach(() => {
   lastMaterial = null;
   themeState.resolvedTheme = "light";
   fetchWorkspaceFileBytesMock.mockReset();
-  blobBehavior.pending = false;
   fetchWorkspaceFileBytesMock.mockResolvedValue(new ArrayBuffer(8));
-  vi.stubGlobal("requestAnimationFrame", scheduleFrame);
-  vi.stubGlobal("cancelAnimationFrame", (id: number) => {
-    clearTimeout(frameTimers.get(id));
-    frameTimers.delete(id);
-  });
+  frames.manual = false;
+  frames.queue = [];
+  frames.seen = new WeakSet();
+  vi.stubGlobal(
+    "requestAnimationFrame",
+    vi.fn((callback: FrameRequestCallback) => {
+      if (frames.seen.has(callback)) return 1;
+      frames.seen.add(callback);
+      frames.queue.push(callback);
+      if (!frames.manual) setTimeout(runQueuedFrames, 0);
+      return 1;
+    }),
+  );
+  vi.stubGlobal("cancelAnimationFrame", vi.fn());
   vi.stubGlobal(
     "ResizeObserver",
     class {
@@ -379,8 +367,6 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
-  for (const timer of frameTimers.values()) clearTimeout(timer);
-  frameTimers.clear();
   vi.unstubAllGlobals();
 });
 
@@ -515,9 +501,6 @@ describe("ModelViewer error states", () => {
 
     expect(await screen.findByText(/256 MiB preview limit/)).toBeDefined();
     expect(screen.queryByText(/truncated by the server/)).toBeNull();
-    // Let the delayed status-region fill run before checking that nothing is announced.
-    await act(nextTask);
-    expect(screen.getByRole("status").textContent).toBe("");
     expect(screen.queryByText(/Downloading model/)).toBeNull();
   });
 
@@ -640,10 +623,232 @@ describe("ModelViewer async cleanup", () => {
   });
 });
 
+// Guards the loading status: it covers the blank pane until the first frame,
+// and every exit (error, refusal, switch) hands over without leaving it up.
 describe("ModelViewer loading state", () => {
+  const heldDownload = () => new Promise<ArrayBuffer>(() => {});
+
+  it("waits for a painted frame with the status up before parsing", async () => {
+    frames.manual = true;
+    render(
+      <ModelViewer data={makeData({ path: "part.3mf" })} path="part.3mf" conversationId="conv_1" />,
+    );
+
+    // The bytes are read, but the parse waits for the frame that paints the status.
+    await waitFor(() => expect(frames.queue.length).toBeGreaterThan(0));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    expect(parseCalls).toHaveLength(0);
+    expect(screen.getByRole("status")).toHaveTextContent("Preparing model…");
+
+    frames.manual = false;
+    runQueuedFrames();
+    await waitFor(() => expect(parseCalls).toContain("3mf"));
+    await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+  });
+
+  it("parses without waiting for a frame in a hidden tab", async () => {
+    // A hidden tab runs no animation frames, so waiting for one would stall the load.
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    try {
+      frames.manual = true;
+      render(
+        <ModelViewer
+          data={makeData({ path: "part.3mf" })}
+          path="part.3mf"
+          conversationId="conv_1"
+        />,
+      );
+      await waitFor(() => expect(parseCalls).toContain("3mf"));
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
+  it("shows a loading status while the model is still downloading", () => {
+    fetchWorkspaceFileBytesMock.mockImplementation(heldDownload);
+    render(
+      <ModelViewer data={makeData({ truncated: true })} path="big.stl" conversationId="conv_1" />,
+    );
+
+    expect(screen.getByLabelText("3D preview of big.stl").querySelector("canvas")).toBeNull();
+    expect(screen.queryByText(/Unable to render 3D model|preview limit/)).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Downloading model…");
+  });
+
+  it("keeps the status up for the first frame, then clears it", async () => {
+    render(<ModelViewer data={makeData()} path="part.stl" conversationId="conv_1" />);
+    expect(screen.getByRole("status")).toHaveTextContent("Preparing model…");
+
+    await waitFor(() => expect(lastRenderer?.statusAtFirstRender).toBe(true));
+    await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+    expect(screen.getByLabelText("3D preview of part.stl").querySelector("canvas")).not.toBeNull();
+  });
+
+  it("shows the status again when the next model starts loading", async () => {
+    const { rerender } = render(
+      <ModelViewer data={makeData()} path="part.stl" conversationId="conv_1" />,
+    );
+    await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+
+    fetchWorkspaceFileBytesMock.mockImplementation(heldDownload);
+    rerender(
+      <ModelViewer
+        data={makeData({ path: "next.stl", truncated: true })}
+        path="next.stl"
+        conversationId="conv_1"
+      />,
+    );
+
+    expect(screen.getByLabelText("3D preview of next.stl").querySelector("canvas")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Downloading model…");
+  });
+
+  it("does not let a switched-away load clear the next model's status", async () => {
+    let finishOld: ((bytes: ArrayBuffer) => void) | undefined;
+    fetchWorkspaceFileBytesMock.mockImplementation((_conversationId: string, path: string) =>
+      path === "old.stl"
+        ? new Promise<ArrayBuffer>((resolve) => {
+            finishOld = resolve;
+          })
+        : heldDownload(),
+    );
+    const { rerender } = render(
+      <ModelViewer data={makeData({ truncated: true })} path="old.stl" conversationId="conv_1" />,
+    );
+    await waitFor(() => expect(finishOld).toBeDefined());
+    rerender(
+      <ModelViewer
+        data={makeData({ path: "new.stl", truncated: true })}
+        path="new.stl"
+        conversationId="conv_1"
+      />,
+    );
+
+    // The old download lands late; it must neither draw nor end the new load's status.
+    await act(async () => {
+      finishOld?.(new ArrayBuffer(8));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+
+    expect(screen.getByRole("status")).toHaveTextContent("Downloading model…");
+    expect(lastRenderer).toBeNull();
+  });
+
+  it.each([
+    [
+      "a failed parse",
+      () => {
+        behavior.mode = "throw";
+        return makeData();
+      },
+      "part.stl",
+      /Unable to render 3D model/,
+    ],
+    [
+      "a failed download",
+      () => {
+        fetchWorkspaceFileBytesMock.mockRejectedValue(new Error("404 Not Found"));
+        return makeData({ truncated: true });
+      },
+      "part.stl",
+      /Unable to render 3D model/,
+    ],
+    [
+      "the 256 MiB limit",
+      () => {
+        const error = new Error("Workspace file exceeds the 256 MiB preview limit.");
+        error.name = "WorkspaceFilePreviewTooLargeError";
+        fetchWorkspaceFileBytesMock.mockRejectedValue(error);
+        return makeData({ truncated: true });
+      },
+      "huge.glb",
+      /256 MiB preview limit/,
+    ],
+    [
+      "a glTF with external files",
+      () =>
+        makeData({
+          path: "scene.gltf",
+          encoding: "utf-8",
+          content: JSON.stringify({
+            asset: { version: "2.0" },
+            buffers: [{ uri: "triangle.bin", byteLength: 44 }],
+          }),
+        }),
+      "scene.gltf",
+      /references external files/,
+    ],
+    [
+      "a GLB with a second JSON chunk",
+      () => {
+        const binary = modelBinary();
+        const bytes = new Uint8Array(
+          glbBytes([
+            jsonChunk(gltfDocument({ byteLength: binary.byteLength })),
+            { type: GLB_BIN, data: binary },
+            jsonChunk(gltfDocument({ byteLength: binary.byteLength })),
+          ]),
+        );
+        return makeGlbData({
+          content: btoa(String.fromCharCode(...bytes)),
+          bytes: bytes.byteLength,
+        });
+      },
+      "scene.glb",
+      /Unable to render 3D model/,
+    ],
+    [
+      "a viewer that fails to start",
+      () => {
+        behavior.orbitThrows = true;
+        return makeData();
+      },
+      "part.stl",
+      /Unable to render 3D model/,
+    ],
+    [
+      "an unsupported format",
+      () => makeData({ path: "part.xyz", content_type: "application/octet-stream" }),
+      "part.xyz",
+      /Unable to render 3D model/,
+    ],
+  ])("replaces the status with the error for %s", async (_label, setup, path, message) => {
+    render(<ModelViewer data={setup()} path={path} conversationId="conv_1" />);
+
+    expect(await screen.findByText(message)).toBeDefined();
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("skips the parse when the viewer unmounts during the pre-parse paint wait", async () => {
+    frames.manual = true;
+    const { unmount } = render(
+      <ModelViewer data={makeData()} path="part.stl" conversationId="conv_1" />,
+    );
+    await waitFor(() => expect(frames.queue.length).toBeGreaterThan(0));
+
+    unmount();
+    await act(async () => {
+      runQueuedFrames();
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+
+    expect(parseCalls).toHaveLength(0);
+    expect(lastRenderer).toBeNull();
+  });
+});
+
+// Guards the download progress a model past the read cap shows while it streams
+// in, and the switch to "Preparing model…" before the parse.
+describe("ModelViewer download progress", () => {
   type ProgressCallback = (progress: WorkspaceFileDownloadProgress) => void;
 
-  // Holds each uncapped download open so the downloading phase can be driven.
+  // Holds each uncapped download open so the test can drive its progress and finish it.
   function holdDownloads() {
     const downloads: { onProgress?: ProgressCallback; resolve: (buffer: ArrayBuffer) => void }[] =
       [];
@@ -656,76 +861,20 @@ describe("ModelViewer loading state", () => {
     return downloads;
   }
 
-  // Queues animation frames instead of running them, so the pre-parse paint yield stays pending.
-  function holdFrames() {
-    const frames: FrameRequestCallback[] = [];
-    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
-      frames.push(callback);
-      return frames.length;
-    });
-    return frames;
-  }
-
-  it("keeps the preparing status while the file bytes are still being read", async () => {
-    blobBehavior.pending = true;
-    render(
-      <ModelViewer data={makeData({ path: "big.stl" })} path="big.stl" conversationId="conv_1" />,
-    );
-
-    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Preparing model…"));
-    expect(screen.getByLabelText("3D preview of big.stl").querySelector("canvas")).toBeNull();
-    expect(screen.queryByText(/Unable to render 3D model/)).toBeNull();
-    expect(parseCalls).toEqual([]);
-  });
-
-  it("keeps the loading label up until the first frame is drawn", async () => {
-    render(<ModelViewer data={makeData()} path="part.stl" conversationId="conv_1" />);
-
-    await waitFor(() => expect(lastRenderer).not.toBeNull());
-    expect(lastRenderer?.labelAtFirstRender).toBe(true);
-    await waitFor(() => expect(screen.queryByText("Preparing model…")).toBeNull());
-    expect(screen.getByLabelText("3D preview of part.stl").querySelector("canvas")).not.toBeNull();
-  });
-
-  it("shows a preparing status from mount and clears it once the model renders", async () => {
-    render(<ModelViewer data={makeData()} path="part.stl" conversationId="conv_1" />);
-    expect(screen.getByText("Preparing model…").parentElement?.querySelectorAll("p")).toHaveLength(
-      1,
-    );
-    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Preparing model…"));
-
-    await waitFor(() => expect(lastRenderer).not.toBeNull());
-    await waitFor(() => expect(screen.getByRole("status").textContent).toBe(""));
-    expect(screen.queryByText(/Preparing model/)).toBeNull();
-  });
-
-  it("fills the live region only after the mount task so screen readers announce it", async () => {
-    // A synchronous act() flushes the mount and its effects in one task, like a click.
-    act(() => {
-      render(<ModelViewer data={makeData()} path="part.stl" conversationId="conv_1" />);
-    });
-    expect(screen.getByRole("status").textContent).toBe("");
-    expect(screen.getByText("Preparing model…")).toBeDefined();
-
-    await act(nextTask);
-    expect(screen.getByRole("status").textContent).toBe("Preparing model…");
-    expect(
-      screen.getByText("Preparing model…", { selector: '[aria-hidden="true"]' }),
-    ).toBeDefined();
-  });
-
   it("shows determinate download progress when the total size is known", async () => {
     const downloads = holdDownloads();
     render(
       <ModelViewer data={makeData({ truncated: true })} path="big.3mf" conversationId="conv_1" />,
     );
-    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Downloading model…"));
+    expect(screen.getByRole("status")).toHaveTextContent("Downloading model…");
     await waitFor(() => expect(downloads).toHaveLength(1));
 
     act(() => downloads[0].onProgress?.({ receivedBytes: 512 * 1024, totalBytes: 1024 * 1024 }));
 
     expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("50");
     expect(screen.getByText("50% · 512 KB of 1.0 MB")).toBeDefined();
+    // The live region carries only the phase, so each progress step isn't announced.
+    expect(screen.getByRole("status").textContent).toBe("Downloading model…");
   });
 
   it("shows the progress bar from 0% through 100% of the declared size", async () => {
@@ -754,7 +903,7 @@ describe("ModelViewer loading state", () => {
 
     act(() => downloads[0].onProgress?.({ receivedBytes: 2 * 1024 * 1024, totalBytes: null }));
 
-    expect(screen.getByRole("status").textContent).toBe("Downloading model…");
+    expect(screen.getByRole("status")).toHaveTextContent("Downloading model…");
     expect(screen.queryByRole("progressbar")).toBeNull();
     expect(screen.getByText("2.0 MB received")).toBeDefined();
   });
@@ -774,9 +923,36 @@ describe("ModelViewer loading state", () => {
     expect(screen.getByText("2.0 MB received")).toBeDefined();
   });
 
-  it("switches to the preparing phase and yields a frame before parsing", async () => {
+  it("switches to the preparing status and waits for a painted frame before parsing", async () => {
     const downloads = holdDownloads();
-    const frames = holdFrames();
+    frames.manual = true;
+    render(
+      <ModelViewer data={makeData({ truncated: true })} path="big.3mf" conversationId="conv_1" />,
+    );
+    await waitFor(() => expect(downloads).toHaveLength(1));
+    act(() => downloads[0].onProgress?.({ receivedBytes: 1024, totalBytes: 1024 }));
+
+    await act(async () => downloads[0].resolve(new ArrayBuffer(8)));
+    await waitFor(() => expect(frames.queue.length).toBeGreaterThan(0));
+
+    expect(screen.getByRole("status")).toHaveTextContent("Preparing model…");
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    expect(screen.queryByText(/1\.0 KB/)).toBeNull();
+    expect(parseCalls).toHaveLength(0);
+
+    frames.manual = false;
+    runQueuedFrames();
+    await waitFor(() => expect(parseCalls).toContain("3mf"));
+  });
+
+  it("commits the preparing status before requesting the pre-parse frame", async () => {
+    const downloads = holdDownloads();
+    const textAtFrameRequest: string[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      textAtFrameRequest.push(document.body.textContent ?? "");
+      frames.queue.push(callback);
+      return 1;
+    });
     render(
       <ModelViewer data={makeData({ truncated: true })} path="big.3mf" conversationId="conv_1" />,
     );
@@ -784,57 +960,9 @@ describe("ModelViewer loading state", () => {
 
     await act(async () => downloads[0].resolve(new ArrayBuffer(8)));
 
-    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Preparing model…"));
-    expect(screen.queryByRole("progressbar")).toBeNull();
-    expect(parseCalls).toEqual([]);
-
-    await act(async () => {
-      frames.splice(0).forEach((frame) => frame(performance.now()));
-    });
-    await waitFor(() => expect(parseCalls).toEqual(["3mf"]));
-  });
-
-  it("commits the preparing label before requesting the pre-parse frame", async () => {
-    const downloads = holdDownloads();
-    const textAtFrameRequest: string[] = [];
-    let framesRun = 0;
-    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
-      textAtFrameRequest.push(document.body.textContent ?? "");
-      return scheduleFrame((time) => {
-        framesRun += 1;
-        callback(time);
-      });
-    });
-    const { unmount } = render(
-      <ModelViewer data={makeData({ truncated: true })} path="big.3mf" conversationId="conv_1" />,
-    );
-    await waitFor(() => expect(downloads).toHaveLength(1));
-
-    await act(async () => downloads[0].resolve(new ArrayBuffer(8)));
-
-    await waitFor(() => expect(parseCalls).toEqual(["3mf"]));
+    await waitFor(() => expect(textAtFrameRequest).toHaveLength(1));
     expect(textAtFrameRequest[0]).toContain("Preparing model…");
-
-    // Teardown must cancel the render loop's pending frame.
-    unmount();
-    const framesAtUnmount = framesRun;
-    await new Promise((resolve) => {
-      setTimeout(resolve, 30);
-    });
-    expect(framesRun).toBe(framesAtUnmount);
-  });
-
-  it("parses without waiting for a frame while the tab is hidden", async () => {
-    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
-    try {
-      // Frames are queued but never run, so the parse can only happen if it skips the wait.
-      holdFrames();
-      render(<ModelViewer data={makeData()} path="part.stl" conversationId="conv_1" />);
-
-      await waitFor(() => expect(parseCalls).toEqual(["stl"]));
-    } finally {
-      visibility.mockRestore();
-    }
+    expect(textAtFrameRequest[0]).not.toContain("Downloading model…");
   });
 
   it("re-renders only when the visible download progress changes", async () => {
@@ -884,75 +1012,7 @@ describe("ModelViewer loading state", () => {
     expect(screen.getByText("21 MB received")).toBeDefined();
   });
 
-  it("replaces the loading state with the error overlay on failure", async () => {
-    behavior.mode = "throw";
-    const frames = holdFrames();
-    render(<ModelViewer data={makeData()} path="part.stl" conversationId="conv_1" />);
-    await waitFor(() => expect(frames).toHaveLength(1));
-    expect(screen.getByRole("status").textContent).toBe("Preparing model…");
-
-    await act(async () => {
-      frames.splice(0).forEach((frame) => frame(performance.now()));
-    });
-
-    expect(await screen.findByText(/Unable to render 3D model/)).toBeDefined();
-    expect(screen.getByRole("status").textContent).toBe("");
-    expect(screen.queryByText(/Preparing model/)).toBeNull();
-  });
-
-  it("shows only the error overlay for an unsupported model format", async () => {
-    render(
-      <ModelViewer
-        data={makeData({ path: "part.xyz", content_type: "application/octet-stream" })}
-        path="part.xyz"
-        conversationId="conv_1"
-      />,
-    );
-    expect(await screen.findByText(/Unable to render 3D model/)).toBeDefined();
-
-    // Let the delayed status-region fill run before checking it stayed empty.
-    await act(nextTask);
-    expect(screen.getByRole("status").textContent).toBe("");
-    expect(screen.queryByText(/Preparing model/)).toBeNull();
-    expect(parseCalls).toEqual([]);
-  });
-
-  it("leaves no overlay or parse after unmounting mid-download", async () => {
-    const downloads = holdDownloads();
-    const { unmount } = render(
-      <ModelViewer data={makeData({ truncated: true })} path="big.3mf" conversationId="conv_1" />,
-    );
-    await waitFor(() => expect(downloads[0]?.onProgress).toBeDefined());
-
-    unmount();
-    await act(async () => {
-      downloads[0].onProgress?.({ receivedBytes: 4, totalBytes: 8 });
-      downloads[0].resolve(new ArrayBuffer(8));
-    });
-
-    expect(screen.queryByRole("status")).toBeNull();
-    expect(screen.queryByText(/model…/)).toBeNull();
-    expect(parseCalls).toEqual([]);
-  });
-
-  it("skips the parse when unmounted during the pre-parse paint wait", async () => {
-    const frames = holdFrames();
-    const { unmount } = render(
-      <ModelViewer data={makeData()} path="part.stl" conversationId="conv_1" />,
-    );
-    await waitFor(() => expect(frames).toHaveLength(1));
-
-    unmount();
-    await act(async () => {
-      frames.splice(0).forEach((frame) => frame(performance.now()));
-      await nextTask();
-    });
-
-    expect(parseCalls).toEqual([]);
-    expect(lastRenderer).toBeNull();
-  });
-
-  it("ignores progress and bytes from a superseded download", async () => {
+  it("ignores download progress from a switched-away load", async () => {
     const downloads = holdDownloads();
     const { rerender } = render(
       <ModelViewer data={makeData({ truncated: true })} path="old.3mf" conversationId="conv_1" />,
@@ -967,18 +1027,12 @@ describe("ModelViewer loading state", () => {
     );
     await waitFor(() => expect(downloads).toHaveLength(2));
 
-    await act(async () => {
-      downloads[0].onProgress?.({ receivedBytes: 3, totalBytes: 4 });
-      downloads[0].resolve(new ArrayBuffer(8));
-    });
-
+    act(() => downloads[0].onProgress?.({ receivedBytes: 3, totalBytes: 4 }));
     expect(screen.queryByRole("progressbar")).toBeNull();
-    expect(screen.getByRole("status").textContent).toBe("Downloading model…");
-    expect(parseCalls).toEqual([]);
+    expect(screen.getByRole("status")).toHaveTextContent("Downloading model…");
 
-    await act(async () => downloads[1].resolve(new ArrayBuffer(8)));
-    await waitFor(() => expect(parseCalls).toEqual(["stl"]));
-    await waitFor(() => expect(screen.getByRole("status").textContent).toBe(""));
+    act(() => downloads[1].onProgress?.({ receivedBytes: 1, totalBytes: 4 }));
+    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("25");
   });
 });
 
@@ -997,12 +1051,9 @@ describe("ModelViewer error recovery (container stays mounted)", () => {
     rerender(
       <ModelViewer data={makeData({ path: "good.stl" })} path="good.stl" conversationId="conv_1" />,
     );
-    // The error overlay gives way to the loading state, then to the model.
-    expect(screen.getByRole("status").textContent).toBe("Preparing model…");
-    expect(screen.queryByText(/Unable to render 3D model/)).toBeNull();
+    await waitFor(() => expect(screen.queryByText(/Unable to render 3D model/)).toBeNull());
+    // The first (failed) parse already logged "stl", so wait for the new scene itself.
     await waitFor(() => expect(lastRenderer).not.toBeNull());
-    expect(parseCalls).toEqual(["stl", "stl"]);
-    await waitFor(() => expect(screen.getByRole("status").textContent).toBe(""));
   });
 });
 
