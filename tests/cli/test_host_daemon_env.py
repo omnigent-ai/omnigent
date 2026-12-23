@@ -502,15 +502,34 @@ _IDLE_TIMEOUT_KNOBS: Final = {
     "OMNIGENT_RUNNER_HUMAN_WAIT_HOLD_S": "0",
 }
 
+_TURN_AND_SHUTDOWN_TIMEOUT_KNOBS: Final = {
+    "HARNESS_TURN_TIMEOUT_S": "1800",
+    "HARNESS_TURN_ABSOLUTE_TIMEOUT_S": "60",
+    "HARNESS_ACP_PROMPT_TIMEOUT_S": "900",
+    "OMNIGENT_HARNESS_SHUTDOWN_TIMEOUT_S": "15",
+    "OMNIGENT_HARNESS_HARD_EXIT_TIMEOUT_S": "20",
+    "OMNIGENT_SUBAGENT_LAUNCH_TIMEOUT_S": "120",
+    "OMNIGENT_GH_TIMEOUT_SECONDS": "30",
+    "OMNIGENT_GIT_STATUS_TIMEOUT_SECONDS": "10",
+}
 
+_RUNNER_TIMEOUT_KNOB_SETS: Final = pytest.mark.parametrize(
+    "knobs",
+    [_IDLE_TIMEOUT_KNOBS, _TURN_AND_SHUTDOWN_TIMEOUT_KNOBS],
+    ids=["idle", "turn-and-shutdown"],
+)
+
+
+@_RUNNER_TIMEOUT_KNOB_SETS
 @pytest.mark.parametrize("server_url", [None, _REMOTE_SERVER_URL])
-def test_host_daemon_env_preserves_idle_timeout_knobs(
+def test_host_daemon_env_preserves_runner_timeout_knobs(
     monkeypatch: pytest.MonkeyPatch,
     server_url: str | None,
+    knobs: dict[str, str],
 ) -> None:
-    """The runner-tuning idle windows survive the CLI→daemon strip in both modes."""
+    """The runner-tuning timeouts survive the CLI→daemon strip in both modes."""
     # Given
-    for name, value in _IDLE_TIMEOUT_KNOBS.items():
+    for name, value in knobs.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("OMNIGENT_LOG_LEVEL", "INFO")
 
@@ -519,13 +538,19 @@ def test_host_daemon_env_preserves_idle_timeout_knobs(
 
     # Then: the knobs travel with the other non-secret OMNIGENT_ tuning vars.
     assert env.get("OMNIGENT_LOG_LEVEL") == "INFO"
-    assert {name: env.get(name) for name in _IDLE_TIMEOUT_KNOBS} == _IDLE_TIMEOUT_KNOBS
+    assert {name: env.get(name) for name in knobs} == knobs
 
 
-def test_runner_env_preserves_idle_timeout_knobs() -> None:
-    """The idle windows set on the host reach the runner that reads them."""
-    # Given
-    base_env = {"PATH": "/usr/bin", "OMNIGENT_LOG_LEVEL": "INFO", **_IDLE_TIMEOUT_KNOBS}
+@_RUNNER_TIMEOUT_KNOB_SETS
+def test_runner_env_preserves_runner_timeout_knobs(knobs: dict[str, str]) -> None:
+    """The timeouts set on the host reach the runner that reads them, and only those."""
+    # Given: a look-alike harness var that the exact-name allowlist must not admit.
+    base_env = {
+        "PATH": "/usr/bin",
+        "OMNIGENT_LOG_LEVEL": "INFO",
+        "HARNESS_EXAMPLE_TOKEN": "not-for-the-runner",
+        **knobs,
+    }
 
     # When
     env = _build_runner_env(
@@ -539,7 +564,8 @@ def test_runner_env_preserves_idle_timeout_knobs() -> None:
 
     # Then
     assert env.get("OMNIGENT_LOG_LEVEL") == "INFO"
-    assert {name: env.get(name) for name in _IDLE_TIMEOUT_KNOBS} == _IDLE_TIMEOUT_KNOBS
+    assert {name: env.get(name) for name in knobs} == knobs
+    assert "HARNESS_EXAMPLE_TOKEN" not in env
 
 
 def test_runner_env_preserves_policy_unavailable_action() -> None:
