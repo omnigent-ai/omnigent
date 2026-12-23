@@ -111,11 +111,8 @@ def _write_config(path: Path, cfg: dict[str, object]) -> None:
     """Atomically replace the config at *path* (the file a symlink points to)."""
     path = Path(os.path.realpath(path))
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Write a sibling temp file and rename it over the target (rename is atomic on
-    # the same filesystem), so a crash mid-write can't truncate the config. The
-    # rename adopts mkstemp's 0600 mode intentionally — config.yaml holds only host
-    # identity, and 0600 is the right posture for a per-user file; do not "restore"
-    # a wider umask mode here.
+    # Rename a sibling temp file over the target so a crash can't truncate the
+    # config. Keep mkstemp's 0600 mode for this per-user identity file; don't widen it.
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w") as f:

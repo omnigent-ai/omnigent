@@ -587,18 +587,26 @@ def test_new_host_rejects_name_held_by_tombstone(host_store: HostStore, db_uri: 
     assert host_store.get_host(old_id, include_deleted=True).deleted_at is not None
 
 
-@pytest.mark.parametrize("connect_path", ["known-host", "rotated-host-id", "new-host"])
+@pytest.mark.parametrize(
+    "connect_path", ["known-host", "reowned-host", "rotated-host-id", "new-host"]
+)
 def test_refreshed_name_renames_the_host_on_each_connect_path(
     host_store: HostStore, connect_path: str
 ) -> None:
     host_id = uuid.uuid4().hex
     if connect_path == "known-host":
         host_store.upsert_on_connect(host_id, "ip-10-90-45-193", "alice@example.test")
+    elif connect_path == "reowned-host":
+        host_store.upsert_on_connect(host_id, "ip-10-90-45-193", "local")
     elif connect_path == "rotated-host-id":
         host_store.upsert_on_connect(uuid.uuid4().hex, "ip-10-90-45-193", "alice@example.test")
 
     host = host_store.upsert_on_connect(
-        host_id, "ip-10-90-45-193", "alice@example.test", refreshed_name="ip-10-90-37-46"
+        host_id,
+        "ip-10-90-45-193",
+        "alice@example.test",
+        allow_host_id_reown=connect_path == "reowned-host",
+        refreshed_name="ip-10-90-37-46",
     )
 
     assert (host.host_id, host.name, host.status) == (host_id, "ip-10-90-37-46", "online")

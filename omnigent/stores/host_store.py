@@ -478,7 +478,7 @@ class HostStore:
         :param refreshed_name: The host's current hostname when *name* was
             generated from an earlier one, e.g. ``"ip-10-90-37-46"``. The host
             is renamed to it unless another host of the user holds it. Ignored
-            for managed and re-owned hosts.
+            for managed hosts.
         :returns: The upserted :class:`Host`.
         """
         now = now_epoch()
