@@ -3111,6 +3111,8 @@ def register_events_routes(
                 and stop_conv is not None
                 and stop_conv.runner_id not in (None, conv.runner_id)
             ):
+                # The replacement runner's turn isn't the one stopped: lift the fence for it.
+                _interrupt_fenced_sessions.discard(session_id)
                 raise OmnigentError(
                     "The session's runner changed while stopping; no replacement was created.",
                     code=ErrorCode.CONFLICT,

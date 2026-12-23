@@ -7,7 +7,7 @@ import json
 import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Collection, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, aclosing, contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
@@ -1393,6 +1393,9 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                 decode_body,
                 decode_frame,
             )
+            from omnigent.runtime import session_stream
+            from omnigent.server.routes._sessions.common import _interrupt_fenced_sessions
+            from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
 
             registry = app.state.tunnel_registry
             original_runner = registry.get(session.runner_id)
@@ -1409,6 +1412,7 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                 store.clear_runner_id(target, expected_binding=session)
                 assert store.set_runner_id(target, replacement_id)
                 assert store.get_conversation(target).runner_id == replacement_id
+                assert target not in _interrupt_fenced_sessions
                 if state.endswith("-offline"):
                     registry.deregister(session.runner_id, retire=False)
 
@@ -1426,6 +1430,8 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                 assert json.loads(decode_body(frame.body, frame.encoding)) == {
                     "type": "stop_session"
                 }
+                assert session_id in _interrupt_fenced_sessions
+                assert store.get_conversation(session_id).runner_id == replacement_id
                 registry.route_response_frame(
                     connection.runner_id, ResponseHeadFrame(id=frame.id, status=204, headers=[])
                 )
@@ -1442,11 +1448,33 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
             )
             assert stopped.status_code == 409, stopped.text
             assert stopped.json()["error"]["code"] == ErrorCode.CONFLICT
+            assert session_id not in _interrupt_fenced_sessions
             assert replacement_runner.outbound_queue.empty()
             assert sent_to == ([] if state.endswith("-offline") else [session.runner_id])
             assert all(frame.runner_id != replacement_id for frame in stops), stops
             assert store.get_conversation(session_id).runner_id == replacement_id
             assert identities.get_identity(project_id, identity_id).active_session_id == session_id
+            if state == "placed-lead-rebound":
+                output = {"type": "response.output_text.delta", "delta": "Replacement output"}
+                transport = httpx.MockTransport(
+                    lambda request: httpx.Response(
+                        200, text=f"data: {json.dumps(output)}\n\ndata: [DONE]\n\n"
+                    )
+                )
+                async with (
+                    httpx.AsyncClient(
+                        transport=transport, base_url="https://runner.example.test"
+                    ) as runner_client,
+                    aclosing(session_stream.subscribe(session_id, ready_event={})) as live,
+                ):
+                    await anext(live)
+                    try:
+                        await _relay_runner_stream_once(
+                            session_id, runner_client, store, runner_id=replacement_id
+                        )
+                    finally:
+                        session_stream.close(session_id)
+                    assert [event async for event in live] == [output]
         if state == "placed-lead-other-replica":
             from omnigent.entities import NewConversationItem
             from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
