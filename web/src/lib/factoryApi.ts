@@ -711,25 +711,26 @@ function normalizeFactoryResponse<T>(value: T): T {
       }),
     };
   }
-  if ("pending" in value && "snapshot" in value) {
-    const signOffs = value as T & TicketSignOffs;
-    return {
-      ...signOffs,
-      approvals: (signOffs.approvals ?? []).map((row) => ({
-        ...normalizeApproval(row),
-        stages: row.stages ?? [],
-      })),
-      pending: signOffs.pending.map((row) => ({
-        ...normalizeApproval(row),
-        // Deprecated pending-only responses are read-only; remove in 0.30.0.
-        eligible: signOffs.approvals ? row.eligible : false,
-        action: signOffs.approvals ? row.action : null,
-        stages: (row as { stages?: string[] }).stages ?? [],
-      })),
-      stored_commits: (signOffs.stored_commits ?? []).map(normalizeApproval),
-    };
-  }
   return value;
+}
+
+/** Normalizes a sign-offs response; an older server may return pending rows without approvals. */
+function normalizeTicketSignOffs(signOffs: TicketSignOffs): TicketSignOffs {
+  return {
+    ...signOffs,
+    approvals: (signOffs.approvals ?? []).map((row) => ({
+      ...normalizeApproval(row),
+      stages: row.stages ?? [],
+    })),
+    pending: signOffs.pending.map((row) => ({
+      ...normalizeApproval(row),
+      // Deprecated pending-only responses are read-only; remove in 0.30.0.
+      eligible: signOffs.approvals ? row.eligible : false,
+      action: signOffs.approvals ? row.action : null,
+      stages: (row as { stages?: string[] }).stages ?? [],
+    })),
+    stored_commits: (signOffs.stored_commits ?? []).map(normalizeApproval),
+  };
 }
 
 async function request<T>(
@@ -1257,7 +1258,9 @@ export function getTicketSignOffs(
   ticketId: string,
   signal?: AbortSignal,
 ): Promise<TicketSignOffs> {
-  return request(ticketPath(projectId, ticketId, "/sign-offs"), { signal });
+  return request<TicketSignOffs>(ticketPath(projectId, ticketId, "/sign-offs"), { signal }).then(
+    normalizeTicketSignOffs,
+  );
 }
 
 /** An explicit human decision against a requirement snapshot; never retried automatically. */
@@ -1268,13 +1271,13 @@ export function approveTicketSignOff(
 ): Promise<TicketSignOffs> {
   // Deprecated key-only requests support older servers; remove in 0.30.0.
   const { id, ...decision } = submission;
-  return send(
+  return send<TicketSignOffs>(
     ticketPath(projectId, ticketId, "/sign-offs"),
     "POST",
     { ...decision, key: id },
     false,
     { retryRateLimited: false },
-  );
+  ).then(normalizeTicketSignOffs);
 }
 
 /** One page of the ticket's linked pull requests, newest first; a link can recur later. */

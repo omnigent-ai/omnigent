@@ -911,7 +911,7 @@ def _settle(
                 settings=settings,
             )
         )
-        if current and current.reason in SIGN_OFFS and current.reason not in label_values(after):
+        if current.reason in SIGN_OFFS and current.reason not in label_values(after):
             owed.add(current.reason)
         if owed:
             return _Settled(after, previous=current, acted=True)

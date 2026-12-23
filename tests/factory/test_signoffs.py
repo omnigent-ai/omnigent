@@ -472,7 +472,7 @@ def test_person_can_add_a_bare_ask(board: tuple[FactoryRuntime, str]) -> None:
     ticket = tickets.create_ticket(factory, owner, title="Confirm wording")["id"]
     raised = tickets.update_ticket(factory, owner, ticket, add_labels=[{"key": "needs-human"}])
     assert raised["ask"]["question"] is None
-    assert set(raised["ask"]["responders"]) == {EDITOR, MANAGER}
+    assert raised["ask"]["responders"] == []
 
 
 @pytest.mark.parametrize("write", ["create", "update"])
@@ -790,7 +790,7 @@ def test_approval_rules_replace_implicit_requirements() -> None:
     for asker, question, responders in (
         (MANAGER, f"@{EDITOR} can you check this?", (EDITOR,)),
         (OWNER, f"@{EDITOR} can you check this?", (EDITOR,)),
-        (OWNER, "Who can check this?", (MANAGER, EDITOR)),
+        (OWNER, "Who can check this?", ()),
     ):
         human = route_ask(
             asked,

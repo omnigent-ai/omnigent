@@ -180,7 +180,7 @@ def route_ask(
         elif requested_by in members and requested_by != asker:
             routed = [requested_by]
         else:
-            routed = [owner] if owner != asker else others
+            routed = [owner]
     responders = [user for user in dict.fromkeys(routed) if user is not None and user != asker]
     return Ask(reason, tuple(responders[:ASK_RESPONDERS_MAX]), text, asker=asker)
 
