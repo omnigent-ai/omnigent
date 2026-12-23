@@ -454,13 +454,33 @@ async def test_retry_does_not_reconnect_after_close() -> None:
         async def _close_during_backoff(_seconds: float) -> None:
             await conn.close()
 
-        with patch.object(conn, "_reconnect", new_callable=AsyncMock) as mock_reconnect:
-            with patch("omnigent.tools.mcp._sleep", side_effect=_close_during_backoff):
-                with pytest.raises(RuntimeError, match="connection was closed"):
-                    await conn.call_tool("test_tool", {"query": "hi"})
+        with patch("omnigent.tools.mcp._sleep", side_effect=_close_during_backoff):
+            with pytest.raises(RuntimeError, match="connection was closed"):
+                await conn.call_tool("test_tool", {"query": "hi"})
 
-        mock_reconnect.assert_not_awaited()
+        assert mock_session.initialize.await_count == 1
+        assert conn._lifecycle_task is None
 
+
+
+@pytest.mark.asyncio()
+async def test_reconnect_does_not_reopen_when_closed_during_teardown() -> None:
+    """
+    A close that lands while a reconnect tears down the old session stays final.
+    """
+    with _mock_mcp_transport() as mock_session:
+        conn = McpServerConnection(config=_make_http_config())
+        await conn.connect()
+
+        reconnected, _ = await asyncio.wait_for(
+            asyncio.gather(conn._reconnect(), conn.close(), return_exceptions=True),
+            timeout=5,
+        )
+
+        assert isinstance(reconnected, RuntimeError)
+        assert "connection was closed" in str(reconnected)
+        assert mock_session.initialize.await_count == 1
+        assert conn._lifecycle_task is None
 
 # ── McpServerConnection.close ────────────────────────────
 

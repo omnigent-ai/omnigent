@@ -818,8 +818,13 @@ class McpServerConnection:
         Same task-identity rule as :meth:`connect` applies: the
         new lifecycle task owns the new transport + session
         end to end.
+
+        :raises RuntimeError: If the connection was closed, including
+            by a :meth:`close` that ran during the teardown.
         """
         await self._teardown()
+        if self._closed:
+            raise RuntimeError(f"MCP server {self.config.name!r} connection was closed")
         loop = asyncio.get_running_loop()
         self._ready_future = loop.create_future()
         self._close_event = asyncio.Event()
@@ -834,8 +839,6 @@ class McpServerConnection:
         :raises RuntimeError: If the connection was closed.
         """
         async with self._restore_lock:
-            if self._closed:
-                raise RuntimeError(f"MCP server {self.config.name!r} connection was closed")
             if self._session is None or self._session is failed:
                 await self._reconnect()
 
