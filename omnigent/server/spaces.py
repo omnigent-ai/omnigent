@@ -2090,6 +2090,7 @@ def create_spaces_router(
                 home_router=home_router,
                 is_home_delivery=is_home_delivery,
                 home_reads=home_reads,
+                home_space_restricted=getattr(request.state, "home_space_restricted", False),
             )
             if not getattr(request.state, "write_fenced", False):
                 # Admitted with the feature off: no deadline or fence.
