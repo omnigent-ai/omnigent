@@ -4603,17 +4603,18 @@ async def test_wake_rendezvous_reports_sandbox_host_that_cannot_register(
     tracker.begin("conv-wake")
     state = tracker.get("conv-wake")
     assert state is not None
-    with pytest.raises(OmnigentError, match="still provisioning"):
-        await _await_settled_managed_launch(state)
-
     conv = SimpleNamespace(inference_snapshot=None, labels={}, host_id=first.host_id)
+    conversations = SimpleNamespace(get_conversation=lambda _sid: conv)
+    with pytest.raises(OmnigentError, match="still provisioning"):
+        await _await_settled_managed_launch(state, conv, conversations)
+
     wake = asyncio.create_task(
         orchestration._run_managed_wake(
             session_id="conv-wake",
             conv=conv,
             sandbox_config=config,
             tracker=tracker,
-            conversation_store=SimpleNamespace(get_conversation=lambda _sid: conv),
+            conversation_store=conversations,
             host_store=host_store,
             host_registry=None,
             tunnel_registry=None,
@@ -4624,7 +4625,7 @@ async def test_wake_rendezvous_reports_sandbox_host_that_cannot_register(
             lambda: fake.resumed if resume_preserves_host else len(fake.host_starts) == 2
         )
         with pytest.raises(OmnigentError) as error:
-            await _await_settled_managed_launch(state)
+            await _await_settled_managed_launch(state, conv, conversations)
     finally:
         wake.cancel()
         with pytest.raises(asyncio.CancelledError):
