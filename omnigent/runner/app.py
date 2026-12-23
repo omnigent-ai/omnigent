@@ -5640,10 +5640,6 @@ def create_runner_app(
                 taken.stored.pop(identity, None)
 
     def _release_taken_turn(conv_id: str) -> None:
-        if (handoff := _turn_handoff_state.get(conv_id)) is not None and handoff[
-            0
-        ] == _turn_bind_epoch.get(conv_id):
-            _turn_handoff_state.pop(conv_id, None)
         taken = _turn_pending_ids.get(conv_id)
         if taken is not None:
             taken.clear()
@@ -5714,6 +5710,10 @@ def create_runner_app(
         _live_response_id.pop(conv_id, None)
         _live_mcp_turns.pop(conv_id, None)
         _turn_occurrences.pop(conv_id, None)
+        if (handoff := _turn_handoff_state.get(conv_id)) is not None and handoff[
+            0
+        ] == _turn_bind_epoch.get(conv_id):
+            _turn_handoff_state.pop(conv_id, None)
         if process_manager is not None:
             process_manager.clear_in_flight(conv_id)
 
@@ -8658,8 +8658,10 @@ def create_runner_app(
                     json=event_body,
                     timeout=None,
                 ) as harness_resp:
-                    # Headers can precede execution of an admitted turn. Keep its
-                    # handoff fence until the turn slot is released.
+                    if (handoff := _turn_handoff_state.get(conv_id)) is not None and handoff[
+                        0
+                    ] == stream_turn_epoch:
+                        _turn_handoff_state.pop(conv_id, None)
                     if harness_resp.status_code != 200:
                         if not _owns_live_turn():
                             return
