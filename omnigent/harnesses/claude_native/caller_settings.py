@@ -545,7 +545,10 @@ def _merge_caller_settings(
     :returns: The merged settings.
     :raises ValueError: Caller hooks cannot merge or disable required bridge hooks.
     """
-    from omnigent.harnesses.claude_native.bridge import _status_line_command
+    from omnigent.harnesses.claude_native.bridge import (
+        _claude_config_edit_guard_enabled,
+        _status_line_command,
+    )
     from omnigent.harnesses.claude_native.settings_validation import (
         CallerSettingsError,
         CallerSettingsErrorReason,
@@ -612,6 +615,8 @@ def _merge_caller_settings(
             merged["statusLine"] = {
                 **caller_status,
                 "type": "command",
-                "command": _status_line_command(bridge_dir, command),
+                "command": _status_line_command(
+                    bridge_dir, command, _claude_config_edit_guard_enabled()
+                ),
             }
     return merged

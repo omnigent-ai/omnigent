@@ -1,5 +1,5 @@
 // How a Factory ticket's activity entries read: what each one changed, its text and tag,
-// and which runs of agent notes fold together.
+// and which repeated entries fold together.
 
 import type { TicketEvent, TicketLabel } from "@/lib/factoryApi";
 import { ASSIGNEE_LABEL, NEEDS_HUMAN_LABEL, labelText } from "./factoryTicketLabels";
@@ -17,30 +17,83 @@ export function isAgentNote(event: TicketEvent): boolean {
   );
 }
 
-/** The entries in order, with each run of consecutive agent notes collected into one array. */
-export function groupAgentNotes(
+function isDescriptionEdit(event: TicketEvent): boolean {
+  const { changes, stage } = event.payload;
+  return (
+    event.kind === "updated" &&
+    !stage &&
+    typeof changes === "object" &&
+    changes !== null &&
+    Object.keys(changes).length === 1 &&
+    "description" in changes
+  );
+}
+
+/** Description edits fold at their newest entry; adjacent agent notes share a fold. */
+export function groupTicketEvents(
   events: readonly TicketEvent[],
   breakBeforePosition: number | null = null,
 ): (TicketEvent | TicketEvent[])[] {
-  const entries: (TicketEvent | TicketEvent[])[] = [];
+  const entries: (TicketEvent | TicketEvent[] | null)[] = [];
+  const editsByActor = new Map<string, { events: TicketEvent[]; index: number }>();
+  let unread = false;
   for (const event of events) {
-    const last = entries.at(-1);
-    if (!isAgentNote(event)) entries.push(event);
-    else if (Array.isArray(last) && event.position !== breakBeforePosition) last.push(event);
-    else entries.push([event]);
+    const crossesUnread =
+      !unread && breakBeforePosition !== null && event.position >= breakBeforePosition;
+    if (crossesUnread) {
+      editsByActor.clear();
+      unread = true;
+    }
+    if (isDescriptionEdit(event)) {
+      const actor = JSON.stringify([event.user_id, event.session_id, event.system]);
+      const fold = editsByActor.get(actor);
+      if (fold) {
+        // Leave an empty slot instead of shifting every intervening entry.
+        entries[fold.index] = null;
+        fold.events.push(event);
+        fold.index = entries.length;
+        entries.push(fold.events);
+      } else {
+        editsByActor.set(actor, { events: [event], index: entries.length });
+        entries.push(event);
+      }
+    } else {
+      const last = entries.at(-1);
+      if (isAgentNote(event)) {
+        if (Array.isArray(last) && isAgentNote(last[0]) && !crossesUnread) last.push(event);
+        else entries.push([event]);
+      } else entries.push(event);
+    }
   }
-  return entries;
+  // Removing moved edits can leave neighboring note runs.
+  const grouped: (TicketEvent | TicketEvent[])[] = [];
+  for (const entry of entries) {
+    if (entry === null) continue;
+    const last = grouped.at(-1);
+    if (
+      Array.isArray(entry) &&
+      isAgentNote(entry[0]) &&
+      Array.isArray(last) &&
+      isAgentNote(last[0]) &&
+      (breakBeforePosition === null ||
+        entry[0].position < breakBeforePosition ||
+        last[0].position >= breakBeforePosition)
+    ) {
+      for (const note of entry) last.push(note);
+    } else grouped.push(entry);
+  }
+  return grouped;
 }
 
 /**
- * Each fold's key, by the ids of its notes. A run that grows at either end, from a page or
- * a live update, keeps the key one of its notes had in *previous*, so it stays one element.
+ * Each row's key by entry id, including lone entries that can later join a fold.
+ * Growing groups keep an existing entry's key so their rows stay mounted.
  */
-export function agentNoteFoldKeys(
+export function ticketEventFoldKeys(
   groups: readonly (TicketEvent | TicketEvent[])[],
   previous: ReadonlyMap<string, string>,
 ): Map<string, string> {
-  const folds = groups.filter((group): group is TicketEvent[] => Array.isArray(group));
+  const folds = groups.map((group) => (Array.isArray(group) ? group : [group]));
   const keys = new Map<string, string>();
   const claimed = new Set<string>();
   const selected = new Map<TicketEvent[], string>();
@@ -215,6 +268,8 @@ function joined(phrases: readonly string[]): string {
 export function eventSummary(event: TicketEvent, labelsBefore?: readonly TicketLabel[]): string {
   const { payload } = event;
   switch (event.kind) {
+    case "ticket_approval":
+      return `${payload.approved ? "approved" : "withdrew approval for"} “${payload.name}”`;
     case "created":
       return "filed the ticket";
     case "comment":

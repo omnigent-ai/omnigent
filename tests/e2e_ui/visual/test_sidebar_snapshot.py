@@ -89,6 +89,7 @@ def _row(
     *,
     updated_at: int,
     labels: dict[str, str] | None = None,
+    project_id: str | None = None,
     status: str = "idle",
     pending: int = 0,
 ) -> dict:
@@ -101,6 +102,7 @@ def _row(
         "created_at": updated_at,
         "updated_at": updated_at,
         "labels": labels or {},
+        "project_id": project_id,
         "permission_level": None,
         "status": status,
         "pending_elicitations_count": pending,
@@ -165,7 +167,7 @@ _PROJECT_SESSIONS_BODY = {
             "conv_proj_1",
             "Spike on multi-model routing for the planner",
             updated_at=_NOW_S - 4 * _HOUR,
-            labels={"omni_project": _PROJECT_OPEN},
+            project_id="p_open",
         ),
     ],
     "first_id": "conv_proj_1",
@@ -192,11 +194,8 @@ _PINNED_SESSIONS_BODY = {
 }
 
 # Two project folders: one expanded (seeded below), one left collapsed/empty.
-# GET /v1/sessions/projects returns the dual-read union as {id, name} objects
-# (id=None for a label-only project); "Moonshot" holds a label-filed session,
-# "Fixit" is an empty first-class project.
 _PROJECTS_BODY = [
-    {"id": None, "name": _PROJECT_OPEN},
+    {"id": "p_open", "name": _PROJECT_OPEN},
     {"id": "p_fixit", "name": _PROJECT_EMPTY},
 ]
 

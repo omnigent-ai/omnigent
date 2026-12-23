@@ -53,6 +53,9 @@ from omnigent.runner.transports.ws_tunnel.registry import (
     RunnerSession,
     TunnelEnd,
     TunnelRegistry,
+    caller_workspace_id,
+    runner_workspace_scope_enforced,
+    warn_workspace_mismatch,
 )
 from omnigent.server import managed_host_keepalive, session_live_state, shutdown_state
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
@@ -319,8 +322,9 @@ def create_runner_tunnel_router(
             session = registry.get(runner_id)
             if session is None:
                 continue
-            # Scope listing to the caller's own runners.
-            if user_id is not None and session.owner is not None and session.owner != user_id:
+            # Scope listing to the caller's own runners, in the caller's workspace.
+            owner = registry.visible_owner(session, user_id)
+            if user_id is not None and owner is not None and owner != user_id:
                 continue
             data.append(
                 {
@@ -346,20 +350,16 @@ def create_runner_tunnel_router(
         user_id = _get_user_id_from_request(request)
         session = registry.get(runner_id)
         online = session is not None
-        # Hide runners owned by other users.
-        if (
-            session is not None
-            and user_id is not None
-            and session.owner is not None
-            and session.owner != user_id
-        ):
+        # Hide runners owned by other users, or registered in another workspace.
+        owner = registry.visible_owner(session, user_id) if session is not None else None
+        if session is not None and user_id is not None and owner is not None and owner != user_id:
             online = False
         add_audit_attrs(runner_id=runner_id, runner_online=online)
         result: dict[str, str | bool] = {"runner_id": runner_id, "online": online}
         if not online and runner_exit_reports is not None:
             # Host-daemon report that the runner process died (exit code
-            # + log tail). Owner-scoped inside get_visible, so other
-            # users' runners reveal nothing (same W6-2 posture as above).
+            # + log tail). Owner- and workspace-scoped inside get_visible, so
+            # other users' runners reveal nothing (same W6-2 posture as above).
             error = runner_exit_reports.get_visible(runner_id, user_id)
             if error is not None:
                 result["error"] = error
@@ -609,7 +609,29 @@ def create_runner_tunnel_router(
             # Durable before the tunnel takes work, so another replica cannot settle
             # this runner's running sessions as orphaned once it is accepted here.
             await session_live_state.stamp_runner_liveness(runner_id)
-            session = registry.register(runner_id, ws, frame, owner=tunnel_owner)
+            # Record the workspace so owner checks compare it too, and refuse to replace a
+            # live runner registered in another workspace.
+            workspace_id = caller_workspace_id()
+            existing = registry.get(runner_id)
+            if (
+                existing is not None
+                and existing.workspace_id is not None
+                and workspace_id is not None
+                and existing.workspace_id != workspace_id
+            ):
+                if runner_workspace_scope_enforced():
+                    await ws.close(code=4004, reason="runner binding was replaced")
+                    return
+                warn_workspace_mismatch(
+                    "Runner %s registered in workspace %s is being replaced from workspace %s; "
+                    "OMNIGENT_RUNNER_WORKSPACE_SCOPE is not enforced",
+                    runner_id,
+                    existing.workspace_id,
+                    workspace_id,
+                )
+            session = registry.register(
+                runner_id, ws, frame, owner=tunnel_owner, workspace_id=workspace_id
+            )
             session.diagnostics.settings.update(
                 tunnel_side="server",
                 app_ping_interval_s=PING_INTERVAL_S,

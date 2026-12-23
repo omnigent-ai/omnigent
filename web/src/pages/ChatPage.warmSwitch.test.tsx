@@ -33,7 +33,7 @@ import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/ses
 import { Sidebar } from "@/shell/Sidebar";
 import { conversation } from "@/test/sidebarMockHelpers";
 import { sessionRowsPage } from "@/lib/sidebarData";
-import type { UserMessageBlock } from "@/lib/blocks";
+import type { ElicitationBlock, UserMessageBlock } from "@/lib/blocks";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import * as capabilities from "@/lib/capabilities";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
@@ -740,6 +740,70 @@ describe("ChatPage warm switch", () => {
     },
   );
 
+  it.each([
+    ["takes input", {}, true],
+    ["is a Claude Code sub-agent", { "omnigent.wrapper": "claude-code-native-ui-subagent" }, false],
+  ])(
+    "offers no answer to a returning sub-agent's approval until its session loads, then answers if it %s",
+    async (_case, labels, answersOnceLoaded) => {
+      // WHY: a sub-agent has no sidebar row, so until its snapshot loads nothing says it takes input.
+      let qc!: QueryClient;
+      renderHeaderPage(true, [], true, undefined, (client) => {
+        qc = client;
+        client.removeQueries({ queryKey: ["session", "conv_b"], exact: true });
+      });
+      const pending: ElicitationBlock = {
+        type: "elicitation",
+        ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "r_b", itemId: null },
+        elicitationId: "elic_b",
+        targetSessionId: null,
+        message: "Allow shell command?",
+        phase: "tool_call",
+        policyName: "ask-before-shell",
+        contentPreview: "{}",
+        requestedSchema: {},
+        url: null,
+        status: "pending",
+        response: null,
+      };
+      const entry = conversationRegistry.peek("conv_b")!;
+      act(() => entry.setState({ blocks: [...entry.getState().blocks, pending] }));
+      await screen.findByText("alpha transcript");
+
+      fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+      fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+      expect(await screen.findByText("Allow shell command?")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Approve/ })).toBeNull();
+
+      act(() =>
+        qc.setQueryData(["session", "conv_b"], {
+          id: "conv_b",
+          agentId: "agent_conv_b",
+          agentName: "Example agent",
+          permissionLevel: 4,
+          status: "idle",
+          title: "Beta session",
+          createdAt: 0,
+          labels,
+          items: [],
+          pendingElicitations: [],
+          parentSessionId: "conv_parent",
+          subAgentName: "Worker B",
+        }),
+      );
+      if (answersOnceLoaded) {
+        expect(await screen.findByRole("button", { name: /Approve/ })).toBeInTheDocument();
+      } else {
+        expect(
+          await screen.findByText(
+            "This session is read only, so this request can't be answered here.",
+          ),
+        ).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: /Approve/ })).toBeNull();
+      }
+    },
+  );
+
   it("keeps the tentative parent width until an uncached root resolves", async () => {
     vi.stubGlobal("innerWidth", 1800);
     writeSessionWorkspaceState("conv_a", { open: true, widthPx: 320 });
@@ -1316,6 +1380,48 @@ describe("ChatPage warm switch", () => {
     expect(screen.getByRole("textbox")).toHaveValue("alpha draft");
     expect(getSessionDraft("conv_a")?.text).toBe("alpha draft");
     expect(getSessionDraft("conv_b")?.text).toBe("beta draft");
+  });
+
+  it("sends to the Main session mid-turn with Always steer off, and queues for another", async () => {
+    resetStreamSlotManager();
+    vi.spyOn(alwaysSteer, "readAlwaysSteer").mockReturnValue(false);
+    const send = vi.fn().mockResolvedValue(undefined);
+    const enqueue = vi.fn();
+    useChatStore.setState({ send, enqueueMessage: enqueue });
+    const fetchStub = vi.fn((url: string) => {
+      if (String(url).includes("/v1/main-session"))
+        return Promise.resolve(Response.json({ session_id: "conv_a" }));
+      if (String(url).includes("/v1/sessions?"))
+        return Promise.resolve(new Response(JSON.stringify(sessionRowsPage([]))));
+      return new Promise<Response>(() => {});
+    });
+    vi.stubGlobal("fetch", fetchStub);
+    renderWarmComposer({ info: { features: { main_session: true } } });
+    await screen.findByText("alpha transcript");
+    await waitFor(() =>
+      expect(fetchStub.mock.calls.some(([url]) => String(url).includes("/v1/main-session"))).toBe(
+        true,
+      ),
+    );
+    await act(async () => {});
+
+    // Main, mid-turn: the message goes in now.
+    act(() => useChatStore.setState({ sessionStatus: "running" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "to main" } });
+    await act(async () => fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" }));
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.lastCall?.[3]).toMatchObject({ pinnedConversationId: "conv_a" });
+    expect(enqueue).not.toHaveBeenCalled();
+
+    // Another session, mid-turn: it waits in the queue as this device prefers.
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    await screen.findByText("beta transcript");
+    act(() => useChatStore.setState({ sessionStatus: "running" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "to beta" } });
+    fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+    expect(enqueue).toHaveBeenCalledOnce();
+    expect(enqueue.mock.lastCall?.[3]).toBe("conv_b");
+    expect(send).toHaveBeenCalledOnce();
   });
 
   it("clears command and attachment errors without remounting the transcript", async () => {

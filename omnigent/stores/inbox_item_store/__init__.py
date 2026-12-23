@@ -152,6 +152,24 @@ class InboxItemStore(ABC):
         :returns: The page and the cursor for the next page, or ``None`` at the end.
         """
 
+    def list_for_user_with_unread_count(
+        self,
+        user_id: str,
+        *,
+        statuses: frozenset[str] | None = None,
+        created_after: int | None = None,
+        after: tuple[int, str] | None = None,
+        limit: int = 50,
+    ) -> tuple[list[InboxItem], tuple[int, str] | None, int | None]:
+        """Like :meth:`list_for_user`, with the owner's unread total if the reads prove it.
+
+        Return ``None`` for the total when a separate :meth:`count_unread` is needed.
+        """
+        items, cursor = self.list_for_user(
+            user_id, statuses=statuses, created_after=created_after, after=after, limit=limit
+        )
+        return items, cursor, None
+
     @abstractmethod
     def count_unread(self, user_id: str, *, limit: int) -> int:
         """Return how many of the owner's items are unread, counting at most *limit*.

@@ -12,6 +12,7 @@ from fastapi import (
     Request,
     Response,
 )
+from pydantic import TypeAdapter
 
 from omnigent.db.utils import shared_read_scope
 from omnigent.entities import Conversation, ConversationItem
@@ -76,7 +77,11 @@ from omnigent.server.schemas import (
     SideChatSummary,
 )
 from omnigent.stores import AgentStore, ConversationStore
-from omnigent.stores.conversation_store import SPAWN_TREE_READ_CAP, runner_seen_is_fresh
+from omnigent.stores.conversation_store import (
+    SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
+    SPAWN_TREE_READ_CAP,
+    runner_seen_is_fresh,
+)
 from omnigent.stores.permission_store import PermissionStore
 
 # ``?descendants=true`` depth: the default matches the CLI tree and the web
@@ -88,6 +93,7 @@ _MAX_DESCENDANT_DEPTH = 10
 _SPAWN_TREE_READ_CAP = SPAWN_TREE_READ_CAP
 # The item types ``GET /sessions/{id}/items`` can filter by.
 _ITEM_TYPE_PATTERN = f"^({'|'.join(ITEM_TYPE_TO_DATA_CLS)})$"
+_ITEM_PAGE_ADAPTER = TypeAdapter(PaginatedList)
 
 
 def _is_settle_candidate(conv: Conversation) -> bool:
@@ -229,13 +235,20 @@ def register_items_routes(
         user_id = _get_user_id(request, auth_provider)
 
         def _read_page() -> tuple[Conversation, PagedList[ConversationItem]]:
-            # One worker hop and one pool checkout: the access check, the
-            # session row and the page.
+            # Keep the access check and page on one checkout. Sender context
+            # uses project and harness metadata, not the session's labels.
             with shared_read_scope():
                 access = require_access_and_level_sync(
-                    user_id, session_id, LEVEL_READ, permission_store, conversation_store
+                    user_id,
+                    session_id,
+                    LEVEL_READ,
+                    permission_store,
+                    conversation_store,
+                    label_keys=(),
                 )
-                conv = access.conversation or conversation_store.get_conversation(session_id)
+                conv = access.conversation or conversation_store.get_conversation(
+                    session_id, label_keys=()
+                )
                 if conv is None:
                     raise _session_not_found()
                 return conv, conversation_store.list_items(
@@ -265,16 +278,16 @@ def register_items_routes(
                     rendered = runner_message_content(content, item.get("created_by"), harness)
                     if rendered != content:
                         item["agent_content"] = rendered
-        # Serialize in pydantic's core: returned as a model, a response_model=None
-        # route runs FastAPI's jsonable_encoder, a Python walk of every node on the
-        # event loop. by_alias matches jsonable_encoder's field names.
+        payload = PaginatedList(
+            data=data,
+            first_id=page.first_id,
+            last_id=page.last_id,
+            has_more=page.has_more,
+        )
+        # Keep Pydantic's UTF-8 bytes: model_dump_json would decode the entire page
+        # to a string only for Starlette to encode it again on the event loop.
         return Response(
-            content=PaginatedList(
-                data=data,
-                first_id=page.first_id,
-                last_id=page.last_id,
-                has_more=page.has_more,
-            ).model_dump_json(by_alias=True),
+            content=_ITEM_PAGE_ADAPTER.dump_json(payload, by_alias=True),
             media_type="application/json",
         )
 
@@ -634,6 +647,9 @@ def register_items_routes(
                     id=side_id,
                     created_at=rows[side_id].created_at,
                     title=rows[side_id].title,
+                    source_response_id=(rows[side_id].labels or {}).get(
+                        SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY
+                    ),
                 )
                 for side_id in ids
                 if side_id in rows
