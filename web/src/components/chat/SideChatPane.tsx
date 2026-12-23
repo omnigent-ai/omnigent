@@ -378,7 +378,10 @@ export function SideChatPane({
   gridComposer?: GridComposerSlots;
   /** Only the composer, for a popover that replies to the session without its transcript. */
   composerOnly?: boolean;
-  /** Shown with a spinner in place of the empty transcript's title, for a send on its way. */
+  /**
+   * Shown with a spinner in place of the empty transcript's title, and of "Loading session…"
+   * while its history loads, for a send on its way.
+   */
   emptyStatus?: string;
   /** Called after the composer sends or queues a message. */
   onSent?: () => void;
@@ -660,8 +663,9 @@ export function SideChatPane({
     !loadFailed &&
     !showsWorking &&
     !showsBackgroundTasks;
-  const showsList =
-    !loadFailed && !(fullSession && loadingConversation && bubbles.length === 0) && !isEmpty;
+  // A full session's history still loading; a send on its way shows its status for that wait.
+  const loadingEmpty = fullSession && loadingConversation && bubbles.length === 0;
+  const showsList = !loadFailed && !loadingEmpty && !isEmpty;
   // A reply's markdown can grow after the render that changed it (streaming
   // updates commit in a transition), so follow the list's size too.
   useEffect(() => {
@@ -792,13 +796,13 @@ export function SideChatPane({
                 Retry
               </Button>
             </div>
-          ) : fullSession && loadingConversation && bubbles.length === 0 ? (
+          ) : loadingEmpty && !emptyStatus ? (
             <p role="status" className="m-auto text-sm text-muted-foreground">
               Loading session…
             </p>
           ) : isEmpty && launch !== null ? (
             <RunnerStartingIndicator variant="hero" status={launch} />
-          ) : isEmpty ? (
+          ) : isEmpty || loadingEmpty ? (
             <div
               role={emptyStatus ? "status" : undefined}
               className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center"

@@ -31,6 +31,7 @@ from omnigent.entities import Agent, Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryAccess, FactoryAuthority, FactoryCaller, factory_for
 from omnigent.factory.agent_rules import require_agent_keeps_approval, usable_by_identities
+from omnigent.factory.agent_selection import resolve_fallback_agent
 from omnigent.factory.identities import router_identity
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
@@ -50,12 +51,12 @@ from omnigent.factory.role_agents import (
 )
 from omnigent.factory.runtime import FactoryRuntime, IdentityStart
 from omnigent.factory.session_overlay import (
+    SANDBOX_HOST_CHOICE,
     identity_start_key,
     uses_sandbox_placement,
     with_project_defaults,
 )
-from omnigent.harness_availability import harness_launch_availability
-from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
+from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
 from omnigent.planes.api import (
     RoleSessionAuthority,
     RoleSessionReply,
@@ -314,6 +315,7 @@ def default_project_agent(
     factory: FactoryRuntime,
     host_id: str | None,
     *,
+    project: Project,
     configured_harnesses: Mapping[str, object] | None,
     by_name: dict[str, Agent | None] | None = None,
 ) -> tuple[Agent | None, list[str]]:
@@ -326,25 +328,24 @@ def default_project_agent(
             cache[name] = factory.agent_store.get_by_name(name) if factory.agent_store else None
         return cache[name]
 
-    unavailable = []
-    for native in NATIVE_CODING_AGENTS:
-        if native.agent_name in suppressed:
-            continue
-        available, _ = harness_launch_availability(
-            native.harness, configured_harnesses if host_id else None
+    if host_id == SANDBOX_HOST_CHOICE and request is not None:
+        # A sibling gets a fresh sandbox; the live router reports the image's harnesses.
+        # During the first Lead start there is no sandbox report yet.
+        hosts = getattr(request.app.state, "host_store", None)
+        router = factory.live_router_session(project) if hosts is not None else None
+        host = hosts.get_host(router.host_id) if hosts and router and router.host_id else None
+        configured_harnesses = (
+            host.configured_harnesses if host and host.sandbox_provider else None
         )
-        if available is False:
-            unavailable.append(native)
-            continue
-        agent = lookup(native.agent_name)
-        if agent is not None and agent.operator_authored:
-            return agent, []
-    blocked_harnesses = []
-    for native in unavailable:
-        agent = lookup(native.agent_name)
-        if agent is not None and agent.operator_authored:
-            blocked_harnesses.append(native.display_name)
-    return None, blocked_harnesses
+    curation = getattr(request.app.state, "picker_curation", None) if request else None
+    return resolve_fallback_agent(
+        default_agent_name=curation.default_agent_name if curation else None,
+        lookup=lookup,
+        usable=lambda agent: usable_by_identities(agent, project),
+        configured_harnesses=configured_harnesses if host_id else None,
+        agent_cache=factory.agent_cache,
+        suppressed_agent_names=suppressed,
+    )
 
 
 async def start_identity_session(
@@ -734,7 +735,7 @@ async def _start_identity_session(
         native default), a connected host that resolves no usable native default
         returns ``None``, and the role keeps its copy; otherwise that refuses too."""
         saved_host = identity.session_overrides.get("host_id") or project.config.get("host_id")
-        sandbox = saved_host == "__sandbox__" or uses_sandbox_placement(
+        sandbox = saved_host == SANDBOX_HOST_CHOICE or uses_sandbox_placement(
             identity.session_overrides, project.config
         )
         hosts = request.app.state.host_store
@@ -761,7 +762,11 @@ async def _start_identity_session(
         memo_key = (saved_host, repr(sorted(harnesses.items())) if harnesses else "")
         if memo_key not in native_defaults:
             native_defaults[memo_key] = default_project_agent(
-                request, factory, saved_host, configured_harnesses=harnesses
+                request,
+                factory,
+                SANDBOX_HOST_CHOICE if sandbox else saved_host,
+                project=project,
+                configured_harnesses=harnesses,
             )
         agent, blocked_harnesses = native_defaults[memo_key]
         if agent is None:
@@ -848,12 +853,14 @@ async def _start_identity_session(
                 )
             )
             if effective is not None and effective is not loaded_copy:
-                # Run the host's default by reference until the start claims the role's copy.
+                # Only native wrappers have recognizable automatic copy IDs. A custom
+                # deployment default stays inherited so it can follow the next host.
                 fields["agent_id"] = effective.id
                 agent = effective
-                claim = _CopyClaim(
-                    effective, native_copy_id(project.id, identity.id, effective.name)
-                )
+                if native_coding_agent_for_agent_name(effective.name) is not None:
+                    claim = _CopyClaim(
+                        effective, native_copy_id(project.id, identity.id, effective.name)
+                    )
         if not (fields.get("agent_id") or project.config.get("agent_id")):
             # A chosen agent that is gone or unusable, with no project default to fall back on.
             raise OmnigentError(
@@ -1118,12 +1125,18 @@ async def _start_identity_session(
         started = await _adopt_role_session(
             factory, role_sessions, project.id, snapshot.id, expected, started
         )
-    return {
+    result = {
         "object": "project.identity.session",
         "identity_id": api_identity_id(snapshot.id),
         "session_id": started.session_id,
         "created": not started.joined,
     }
+    if snapshot.active_session_id and snapshot.active_session_id != started.session_id:
+        result["previous_session_id"] = snapshot.active_session_id
+        result["session_notice"] = (
+            "Started a new session because the previous session is no longer resumable."
+        )
+    return result
 
 
 def create_identity_session_router(access: FactoryAccess) -> APIRouter:
@@ -1214,16 +1227,44 @@ def create_identity_session_router(access: FactoryAccess) -> APIRouter:
                             request.app.state.factory_owner_scope, caller.project.user_id
                         )
                     )
-                stopped = await request.app.state.session_archive(
+
+                async def require_same_session() -> None:
+                    if not caller.is_owner:
+                        level = await asyncio.to_thread(
+                            factory.project_level, caller.project, caller.user_id
+                        )
+                        if level is None or level < LEVEL_MANAGE:
+                            raise OmnigentError(
+                                "Only the project owner or a Manager can stop the Lead in person",
+                                code=ErrorCode.FORBIDDEN,
+                            )
+                    current = await asyncio.to_thread(
+                        conversations.get_conversation,
+                        session.id,
+                        label_keys=(PROJECT_IDENTITY_LABEL_KEY,),
+                    )
+                    if current is None or (
+                        current.project_id != caller.project.id
+                        or current.labels.get(PROJECT_IDENTITY_LABEL_KEY) != identity.id
+                        or current.host_id != session.host_id
+                        or current.runner_id != session.runner_id
+                    ):
+                        raise OmnigentError(
+                            "The role session changed; retry", code=ErrorCode.CONFLICT
+                        )
+
+                stop = getattr(request.app.state, "role_session_stop", None)
+                if stop is None:
+                    raise OmnigentError(
+                        "Session stopping is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
+                    )
+                await stop(
                     request,
-                    caller.project.user_id,
                     session.id,
-                    expected_runner=session,
-                    expected_identity=(caller.project.id, identity.id),
-                    stopped_by=caller.user_id if not caller.is_owner else None,
+                    caller.project.user_id,
+                    before_stop=require_same_session,
                 )
-            if not stopped:
-                raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
+                stopped = True
         return {
             "object": "project.identity.session",
             "session_id": session.id if session else None,

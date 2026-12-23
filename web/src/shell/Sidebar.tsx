@@ -599,6 +599,7 @@ const EnclosingProjectFolderContext = createContext<{
   id: string | null;
   name: string;
   factory: boolean;
+  shared: boolean;
   rolesBySessionId: ReadonlyMap<string, ProjectIdentity>;
 } | null>(null);
 // Row-invariant values resolved once at the list owner and shared, so a row
@@ -2514,6 +2515,7 @@ function ProjectFolder({
     query.fetchNextPage,
     expanded ? conversations.findIndex((c) => c.id === activeConversationId) : -1,
     isListed,
+    query.data?.pages.length,
   );
   const visibleCount = display.rows.length;
   // The project-scoped composer lists a ghost row at the top of the folder, as a
@@ -2546,11 +2548,13 @@ function ProjectFolder({
   const growFrom = useRef<{ height: number; count: number } | null>(null);
   useLayoutEffect(() => {
     const from = growFrom.current;
-    growFrom.current = null;
     if (from && listRef.current && listRef.current.childElementCount > from.count) {
+      growFrom.current = null;
       slideOpenAppendedRows(listRef.current, from.height, from.count);
+    } else if (!display.isLoadingMore) {
+      growFrom.current = null;
     }
-  }, [visibleCount]);
+  }, [visibleCount, display.isLoadingMore]);
   const showMore = () => {
     growFrom.current = {
       height: listRef.current?.offsetHeight ?? 0,
@@ -2678,6 +2682,7 @@ function ProjectFolder({
       id: projectId,
       name,
       factory: factoryFolder,
+      shared: !!shared,
       rolesBySessionId: new Map(
         canShowRoles
           ? (roster?.data ?? []).flatMap((role) =>
@@ -2688,7 +2693,7 @@ function ProjectFolder({
           : [],
       ),
     }),
-    [projectId, name, roster, canShowRoles, factoryFolder],
+    [projectId, name, roster, canShowRoles, factoryFolder, shared],
   );
   const sessionError = shared ? sharedRows.isError : query.isError;
   const sessionFetching = shared ? sharedRows.isFetching : query.isFetching;
@@ -2737,7 +2742,7 @@ function ProjectFolder({
   } else if (display.hasMore) {
     footer = (
       <ProjectShowMoreRow
-        loading={!shared && query.isFetchingNextPage}
+        loading={display.isLoadingMore || (!shared && query.isFetchingNextPage)}
         marker={hiddenMarker}
         onShowMore={showMore}
         alignTitleWithFamilies={collapsedFamilies !== EVERY_SESSION_FAMILY_COLLAPSED}
@@ -7939,16 +7944,16 @@ function ConversationRowImpl({
   const trailingLayout =
     TRAILING_SLOT_LAYOUT[trailingSlotKind(sessionState, hasSessionIndicator, showUpdated)];
   const showHarness = show.includes("harness");
+  const enclosingFolder = useContext(EnclosingProjectFolderContext);
   const resolvedFactoryRole = useFactorySessionRole({
     sidebar: true,
-    cacheOnly: isFactorySessionSummary(conversation),
+    cacheOnly: isFactorySessionSummary(conversation) || enclosingFolder?.shared === true,
     sessionId: conversation.id,
     projectId: !isOwner || isFeatureEnabled(serverInfo, "factory") ? conversation.project_id : null,
     labels: conversation.labels,
   });
   // A row in its own project's folder already sits under that name; pins, other
   // groupings and runs placed in the automation folder don't.
-  const enclosingFolder = useContext(EnclosingProjectFolderContext);
   const factoryRole =
     resolvedFactoryRole ??
     (conversation.project_id === enclosingFolder?.id

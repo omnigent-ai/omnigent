@@ -32266,7 +32266,7 @@
         ]
       },
       "post": {
-        "description": "Create a private space from `{\"name\", \"description\"?, \"as_template\"?}`; answers the\nspace with 201.\n\nA `description` is the build the viewer means to start: the space is an unbuilt\ndraft, listed as one until a session builds it (see `draft` on the space). With\n`as_template` true, the space is a template from the start, and stays one.",
+        "description": "Create a private space from `{\"name\", \"description\"?, \"as_template\"?}`; answers the\nspace with 201.\n\nA `description` is the build the viewer means to start: the space is an unbuilt\ndraft, listed as one until a session builds it (see `draft` on the space). With\n`as_template` true, the space is a template from the start, and stays one.\nEvery non-template create by a shared project's Lead is marked as a Home candidate.",
         "operationId": "create_space_v1_spaces_post",
         "requestBody": {
           "content": {

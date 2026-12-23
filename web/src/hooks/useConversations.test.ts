@@ -5411,6 +5411,29 @@ describe("useDeleteProject", () => {
     });
   }
 
+  it("skips ticket deletion for an empty Factory project", async () => {
+    const clear = vi.spyOn(projectsApi, "clearProjectTickets");
+    onTestFinished(() => clear.mockRestore());
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ data: [], has_more: false }))
+      .mockResolvedValueOnce(mockResponse({ remaining: false }))
+      .mockResolvedValueOnce(mockResponse({ id: "p_1", deleted: true }));
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    queryClient.setQueryData(
+      ["projects"],
+      [{ id: "p_1", factory_enabled: true, project_sessions_cleanup: true }],
+    );
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useDeleteProject(), { wrapper });
+    await act(async () => {
+      expect(
+        await result.current.mutateAsync({ id: "p_1", name: "Board", deleteTickets: true }),
+      ).toMatchObject({ status: "deleted" });
+    });
+    expect(clear).not.toHaveBeenCalled();
+  });
+
   it.each([
     [false, true, undefined, 0],
     [true, undefined, undefined, 0],
@@ -5434,6 +5457,7 @@ describe("useDeleteProject", () => {
           has_more: false,
         }),
       );
+      fetchMock.mockResolvedValueOnce(mockResponse({ id: "p_1", config: { factory: {} } }));
       fetchMock.mockResolvedValueOnce(mockResponse({ deleted: 0, removed_rows: 0, remaining: 0 }));
       const serverCleanup = factoryEnabled && capability === true;
       const fallback =

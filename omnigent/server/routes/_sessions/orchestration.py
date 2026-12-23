@@ -280,6 +280,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _deferred_elicitation_clear_tasks,
     _intentional_runner_stop_locks,
     _intentional_stop_sessions,
+    _interrupt_fence_runners,
     _interrupt_fenced_sessions,
     _llm_response_denied_turns,
     _logger,
@@ -12447,7 +12448,10 @@ async def _relay_runner_stream_once(
                     # Stopped turn: drop its trailing response.* output (no
                     # forward, no persist) but keep the buffered text — the pre-stop
                     # narration the user watched persists at the terminal flush.
-                    if session_id in _interrupt_fenced_sessions:
+                    fenced_runner = _interrupt_fence_runners.get(session_id)
+                    if session_id in _interrupt_fenced_sessions and (
+                        fenced_runner is None or runner_id is None or fenced_runner == runner_id
+                    ):
                         if evt_type == "session.status" and event.get("status") == "running":
                             _interrupt_fenced_sessions.discard(session_id)
                         elif evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:

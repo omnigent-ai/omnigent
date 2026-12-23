@@ -19,17 +19,37 @@ def upgrade() -> None:
     """Add the bounded, workspace-scoped cleanup intent table."""
     op.create_table(
         "project_session_cleanup_intents",
-        sa.Column("workspace_id", sa.BigInteger(), server_default="0", nullable=False),
+        sa.Column("workspace_id", sa.BigInteger(), nullable=False),
         sa.Column("project_id", Uuid16(), nullable=False),
         sa.Column("host_id", Uuid16(), nullable=False),
         sa.Column("session_id", Uuid16(), nullable=False),
-        sa.Column("owner_user_id", sa.String(128), nullable=True),
-        sa.Column("created_at", sa.BigInteger(), nullable=False),
-        sa.Column("available_at", sa.BigInteger(), server_default="0", nullable=False),
-        sa.Column("lease_token", sa.String(32), nullable=True),
+        sa.Column(
+            "owner_user_id",
+            sa.String(128),
+            nullable=True,
+            comment="NULL when the project has no account owner.",
+        ),
+        sa.Column(
+            "created_at",
+            sa.BigInteger(),
+            nullable=False,
+            comment="Unix epoch seconds when cleanup was requested.",
+        ),
+        sa.Column(
+            "available_at",
+            sa.BigInteger(),
+            nullable=False,
+            comment="Unix epoch seconds when the intent may next be claimed.",
+        ),
+        sa.Column(
+            "lease_token",
+            sa.String(32),
+            nullable=True,
+            comment="NULL when no worker holds the intent lease.",
+        ),
         *sqlite_value_checks(
             "project_session_cleanup_intents",
-            text_chars={"owner_user_id": 128},
+            text_chars={"owner_user_id": 128, "lease_token": 32},
             uuids=("project_id", "host_id", "session_id"),
             integers=("workspace_id", "created_at", "available_at"),
         ),

@@ -61,6 +61,7 @@ from omnigent.spec.types import (
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEYS,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SPAWN_TREE_READ_CAP,
@@ -2611,7 +2612,14 @@ def test_ancestor_walk_discards_an_untrustworthy_chain(shape: str, links: dict[s
 
 
 @pytest.mark.parametrize(
-    "key", [TURN_LEVEL_CAP_LABEL, CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY, FOREIGN_INPUT_LABEL_KEY]
+    "key",
+    [
+        TURN_LEVEL_CAP_LABEL,
+        CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
+        FOREIGN_INPUT_LABEL_KEY,
+        *sorted(PROJECT_IDENTITY_LABEL_KEYS),
+        "Omnigent.Project_Identity_Id",
+    ],
 )
 @pytest.mark.parametrize("initial", [None, "1"])
 def test_direct_specs_cannot_seed_server_owned_labels(

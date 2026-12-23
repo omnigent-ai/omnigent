@@ -3388,7 +3388,7 @@ export function useDeleteProject() {
       let ticketsCleared = false;
       const cleanupBudget: ProjectSessionCleanupBudget = { requests: 0 };
       if (factoryCleanup && (await cleanupProjectSessions(id, cleanupBudget))) {
-        if (deleteTickets && preview?.remaining !== "unknown") {
+        if (deleteTickets && preview.remaining !== "unknown" && preview.remaining > 0) {
           await clearProjectTickets(id, onTicketProgress);
           ticketsCleared = true;
         }
@@ -3450,7 +3450,12 @@ export function useDeleteProject() {
           total: ids.length,
         });
       }
-      if (deleteTickets && !ticketsCleared && preview.remaining !== "unknown") {
+      if (
+        deleteTickets &&
+        !ticketsCleared &&
+        preview.remaining !== "unknown" &&
+        preview.remaining > 0
+      ) {
         await clearProjectTickets(id, onTicketProgress);
       }
       await apiDeleteProject(id);

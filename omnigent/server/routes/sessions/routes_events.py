@@ -211,6 +211,7 @@ from omnigent.server.routes._sessions.common import (
     _STOP_SESSION_TYPE,
     _SUBAGENT_STATUS_TYPE,
     _intentional_stop_sessions,
+    _interrupt_fence_runners,
     _interrupt_fenced_sessions,
     _logger,
     _next_status_intake,
@@ -1824,6 +1825,7 @@ def register_events_routes(
         acting_user_id: str | None = None,
         require_confirmed_stop: bool = False,
         interrupt_target: Conversation | None = None,
+        before_stop: Callable[[], Awaitable[None]] | None = None,
     ) -> dict[str, bool | str]:
         """
         Submit a session event (input message, tool output,
@@ -2874,6 +2876,13 @@ def register_events_routes(
             await _require_access(
                 user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
             )
+            if before_stop is not None:
+                await before_stop()
+            if require_confirmed_stop:
+                # Refuse a misrouted role Stop before cancelling inputs, even with no runner bound.
+                await _raise_if_runner_on_another_replica(
+                    conv, request.app.state, conversation_store
+                )
         codex_child = conv.kind == "sub_agent" and _is_codex_native_subagent(conv)
         runner_client = None
         resolved_early = False
@@ -2963,6 +2972,7 @@ def register_events_routes(
                 )
             else:
                 # Fence the cancelled turn (see _interrupt_fenced_sessions).
+                _interrupt_fence_runners.pop(session_id, None)
                 _interrupt_fenced_sessions.add(session_id)
                 # Read before the forward so a message sent after Stop stays live;
                 # marked only if the interrupt lands, else the turn may still run them.
@@ -3055,6 +3065,16 @@ def register_events_routes(
             control_runner = await _get_runner_client(
                 session_id, runner_router, conversation=conv, for_control=True
             )
+            if require_confirmed_stop and control_runner is None:
+                current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                if current is not None and (current.host_id, current.runner_id) != (
+                    conv.host_id,
+                    conv.runner_id,
+                ):
+                    raise OmnigentError(
+                        "The session's runner changed while stopping; no replacement was created.",
+                        code=ErrorCode.CONFLICT,
+                    )
             # Shared-session control follows the runner's tunnel. Its host can
             # reconnect elsewhere; only the owner needs host-directed termination.
             if control_runner is None or await _owns_host_runner(conv, conversation_store):
@@ -3062,6 +3082,10 @@ def register_events_routes(
                     conv, request.app.state, conversation_store
                 )
             # Fence the cancelled turn, same as interrupt.
+            if require_confirmed_stop and conv.runner_id:
+                _interrupt_fence_runners[session_id] = conv.runner_id
+            else:
+                _interrupt_fence_runners.pop(session_id, None)
             _interrupt_fenced_sessions.add(session_id)
             # Harness-agnostic forward: the runner kills the external
             # process for harnesses that have one (claude-native
@@ -3072,7 +3096,12 @@ def register_events_routes(
             # it, letting the web UI show the stop didn't land instead
             # of closing the dialog as if it succeeded.
             try:
-                stop_delivered = await _stop_session_via_runner(session_id, runner_router)
+                if require_confirmed_stop:
+                    stop_delivered = await _stop_session_via_runner(
+                        session_id, runner_router, conversation=conv
+                    )
+                else:
+                    stop_delivered = await _stop_session_via_runner(session_id, runner_router)
             except Exception:
                 # Stop didn't land: the turn keeps running, so lift the
                 # fence or its remaining output is dropped forever.
@@ -3088,6 +3117,8 @@ def register_events_routes(
                 and stop_conv is not None
                 and stop_conv.runner_id not in (None, conv.runner_id)
             ):
+                # The replacement runner's turn isn't the one stopped: lift the fence for it.
+                _interrupt_fenced_sessions.discard(session_id)
                 raise OmnigentError(
                     "The session's runner changed while stopping; no replacement was created.",
                     code=ErrorCode.CONFLICT,
@@ -5313,13 +5344,20 @@ def register_events_routes(
 
     if register_role_session_stop is not None:
 
-        async def stop_role_session(request: Request, session_id: str, user_id: str) -> None:
+        async def stop_role_session(
+            request: Request,
+            session_id: str,
+            user_id: str,
+            *,
+            before_stop: Callable[[], Awaitable[None]] | None = None,
+        ) -> None:
             await _post_event_impl(
                 request,
                 session_id,
                 SessionEventInput(type=_STOP_SESSION_TYPE, data={}),
                 acting_user_id=user_id,
                 require_confirmed_stop=True,
+                before_stop=before_stop,
             )
 
         register_role_session_stop(stop_role_session)

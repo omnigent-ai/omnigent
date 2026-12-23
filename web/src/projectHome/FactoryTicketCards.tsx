@@ -296,6 +296,9 @@ export function TicketCard({
         <span id={metadataId("number")} className="contents">
           <FactoryTicketNumberLabel number={ticket.number} />
         </span>
+        <span id={metadataId("activity")} className="ml-auto inline-flex">
+          {!needsYou && <TicketCardActivity status={ticket.card_status} />}
+        </span>
       </span>
       <span className="flex items-start gap-2">
         <span
@@ -309,9 +312,6 @@ export function TicketCard({
         </span>
         <span id={metadataId("cancelled")} className="sr-only">
           {cancelled && "Cancelled"}
-        </span>
-        <span id={metadataId("activity")} className="contents">
-          {!needsYou && <TicketCardActivity status={ticket.card_status} />}
         </span>
       </span>
       <span id={metadataId("ask")} className="contents">

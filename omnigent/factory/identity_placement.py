@@ -114,7 +114,11 @@ class PlacementChoices:
             self.project_agent, _ = default_project_agent(
                 request,
                 factory,
-                host_id,
+                SANDBOX_HOST_CHOICE
+                if uses_sandbox_placement(identity.session_overrides, project.config)
+                or identity.session_overrides.get("host_id") == SANDBOX_HOST_CHOICE
+                else host_id,
+                project=project,
                 configured_harnesses=(
                     host.configured_harnesses if host is not None and self._owned(host) else None
                 ),

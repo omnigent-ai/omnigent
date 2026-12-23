@@ -144,7 +144,7 @@ Home shows a recovery notice with **Choose another space** and **Remove Home spa
 Removal asks for confirmation first and doesn’t delete the Space. Cancel leaves Home as is;
 the prompt closes if the Home space changes meanwhile. Removal checks that Home is
 still the one shown; if it changed, it stays linked and the current Home appears instead.
-Actions the linked Space requests from Home go to the project's router session (the Lead unless the owner chose another role) when the project has no other editors and that session is the viewer's own and not shared. Delivery registers that session as the viewer's space session, replacing its earlier registration, so later actions from the Space's other surfaces also go to it, including after the Home link is removed or Factory is turned off.
+Actions the linked Space requests from Home go to the project's router session (the Lead unless the owner chose another role), including when the project has Editor or Manager shares, when that session is the viewer's own and has no direct editor grants. Delivery registers that session as the viewer's space session, replacing its earlier registration. Later actions from the Space's other surfaces use that registration while the session remains eligible; removing the Home link or turning Factory off does not itself remove the registration.
 **Reply** on a selection in the Home Space stays on Home: the Space's session composer opens by the
 selection with the quote in its draft, and sending, Escape, a click elsewhere or its close button
 closes it. That draft is the one the session's chat panel on the board keeps, not the session
@@ -163,9 +163,9 @@ read of a project, the viewer is asked: Allow is remembered in this browser for 
 versions of a space the viewer owns and for the current version of anyone else's (Space details lists **Ask again** to forget it), Don't allow lasts for the
 page load, and Not now (closing the prompt) refuses that call and asks again on the next one. While the Home tab is hidden, the Space's ticket calls fail as unavailable and read nothing.
 
-When Spaces are on and the project has no other editors (no Edit or Manage grant to
-another user), the Lead offers a "<project name> overview" Space for the Home tab. It builds the
-Space when none is linked, declares `tickets.read` only if the page needs ticket data, publishes
+When Spaces are on, including when the project has Editor or Manager shares,
+the Lead offers a "<project name> overview" Space for the Home tab. It builds the
+Space when none is linked, declares `tickets.read` only on an unshared project if the page needs ticket data, publishes
 it, and links it itself with `home_space_set`, then tells the owner in one sentence that the
 overview is on the Home tab. The tool is the Lead's own session only (whichever role routes
 events), for the project's owner: the Space must be the owner's, published and not a template,
@@ -193,7 +193,7 @@ it until its watchers or project change. Factory turned off for the deployment o
 subscription at its heartbeat, or when a pending hint is dispatched, with the same code. A failed
 ownership check closes with 1011, and the reconnect re-reads settings when it reopens. The
 subscription itself runs no periodic settings poll. Other viewers never opt in. Ticket writes
-don't push a project-level frame yet. A shared project gets no Home space guidance from the Lead.
+don't push a project-level frame yet. Shared projects receive the same Home guidance. Current, uncapped roles can read and maintain only the linked Home through the shared-project exception; owner-wide Space listing and non-Home reads, records, publishing and deletion remain owner-private. Before linking, only the current Lead can create a new Home candidate, show it beside its own session, upload revisions and publish it once. The server records the candidate's project and creating session; publication closes this build exception until the Lead links the Space as Home. Other roles cannot create or build unlinked candidates. Revisions that roles write through the shared-project exception cannot declare `sessions.read` or `tickets.read`.
 
 The Lead builds a Home page unique to the project's mandate, not another Board view. It writes the page's own Space records and keeps both the page and its data current as the project progresses. When there is no data yet, the page uses the space skill's illustrated empty-state pattern to explain Home and what will appear. The SDK exposes `client.ui.visible` and `client.ui.onVisibilityChange` so pages can respond when shown or hidden; older hosts may not provide them. Tests: `tests/factory/test_role_guidance.py`, `tests/spaces/test_space_skill.py`, and `web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts`.
 

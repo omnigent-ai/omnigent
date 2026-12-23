@@ -1043,24 +1043,34 @@ class SqlProjectSessionCleanupIntent(OmnigentBase):
         BigInteger,
         primary_key=True,
         nullable=False,
-        server_default="0",
         default=current_workspace_id,
     )
     project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
     host_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
     session_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
-    owner_user_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    owner_user_id: Mapped[str | None] = mapped_column(
+        String(128), nullable=True, comment="NULL when the project has no account owner."
+    )
+    created_at: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        comment="Unix epoch seconds when cleanup was requested.",
+    )
     available_at: Mapped[int] = mapped_column(
         BigInteger,
         nullable=False,
         default=0,
-        server_default="0",
+        comment="Unix epoch seconds when the intent may next be claimed.",
     )
-    lease_token: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    lease_token: Mapped[str | None] = mapped_column(
+        String(32), nullable=True, comment="NULL when no worker holds the intent lease."
+    )
 
     __table_args__ = (
-        *sqlite_value_checks("project_session_cleanup_intents", text_chars={"owner_user_id": 128}),
+        *sqlite_value_checks(
+            "project_session_cleanup_intents",
+            text_chars={"owner_user_id": 128, "lease_token": 32},
+        ),
         *sqlite_value_checks(
             "project_session_cleanup_intents",
             uuids=("project_id", "host_id", "session_id"),
