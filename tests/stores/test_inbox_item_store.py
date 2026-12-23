@@ -365,9 +365,8 @@ def test_mark_read_batch_changes_only_the_owners_unread_items(
     bobs = store.create(_new(dedupe_key="v1:bob", user_id="bob"))
 
     assert store.mark_read_batch("alice", limit=10) == MarkReadBatch([first.id], None, None)
-    # Only the unread item moves; a read, resolved, or other-owner item stays.
+    # Only the unread item moves; a resolved or other-owner item stays.
     assert _status(store, first.id) == "read"
-    assert _status(store, already_read.id) == "read"
     assert _status(store, dismissed.id) == "dismissed"
     assert _status(store, bobs.id, "bob") == "unread"
 
@@ -390,28 +389,19 @@ def test_dismiss_batch_closes_every_open_item_with_not_now(
 
     # Dismiss mode runs exactly one bounded page read and one batch UPDATE on
     # the table, however many feedback values the page carries.
-    from sqlalchemy import event
+    from tests._helpers.statements import recorded_statements
 
-    statements: list[str] = []
-
-    def record(conn, cursor, statement, parameters, context, executemany):
-        # Recorded in full, lowercased: bound-parameter rendering differs per
-        # dialect (positional "?" vs "%(name)s"), and truncating at the first
-        # parenthesis would cut the batch UPDATE's CASE off on psycopg.
-        normalized = " ".join(statement.split()).lower()
-        if normalized.startswith(("select inbox_items.", "update inbox_items")):
-            statements.append(normalized)
-
-    event.listen(store._engine, "before_cursor_execute", record)
-    try:
+    with recorded_statements(engines=[store._engine]) as captured:
         batch = store.mark_read_batch("alice", limit=10, dismiss=True, now=200)
-    finally:
-        event.remove(store._engine, "before_cursor_execute", record)
     marked, next_cursor = batch.ids, batch.next_cursor
 
-    # Exactly one page SELECT and one batch UPDATE.
-    page_reads = [s for s in statements if s.startswith("select inbox_items.id")]
-    batch_updates = [s for s in statements if s.startswith("update inbox_items") and "case" in s]
+    # Exactly one page SELECT and one batch UPDATE. Matched in full, lowercased:
+    # bound-parameter rendering differs per dialect (positional "?" vs
+    # "%(name)s"), and truncating at the first parenthesis would cut the batch
+    # UPDATE's CASE off on psycopg.
+    normalized = [" ".join(statement.split()).lower() for statement in captured]
+    page_reads = [s for s in normalized if s.startswith("select inbox_items.id")]
+    batch_updates = [s for s in normalized if s.startswith("update inbox_items") and "case" in s]
     assert len(page_reads) == 1, page_reads
     assert len(batch_updates) == 1, batch_updates
     assert "status=" in batch_updates[0] and "resolution=" in batch_updates[0]
@@ -461,7 +451,8 @@ def test_dismiss_batch_agent_filter_cursor_and_limit(
     read_open = store.create(_new(dedupe_key="v1:read-open", agent_id=agent))
     store.update(read_open.id, "alice", status="read", now=100)
     closed = store.create(_new(dedupe_key="v1:closed", agent_id=agent))
-    store.update(closed.id, "alice", status="dismissed", resolution="not_now", now=101)
+    # A resolution the batch would never write, so overwriting it would fail.
+    store.update(closed.id, "alice", status="dismissed", resolution="useful", now=101)
 
     # One closable row per batch; the cursor walks over the other agent's
     # item and the already-closed item without touching either. The
@@ -488,10 +479,10 @@ def test_dismiss_batch_agent_filter_cursor_and_limit(
     read_open_back = store.get(read_open.id, "alice")
     assert read_open_back is not None
     assert (read_open_back.status, read_open_back.resolution) == ("dismissed", "not_now")
-    # The already-closed item keeps its earlier resolution...
+    # The already-closed item keeps its earlier, distinct resolution...
     closed_back = store.get(closed.id, "alice")
     assert closed_back is not None
-    assert (closed_back.status, closed_back.resolution) == ("dismissed", "not_now")
+    assert (closed_back.status, closed_back.resolution) == ("dismissed", "useful")
     # ...and the other agent's open item is untouched.
     assert _status(store, other_agent_item.id) == "unread"
 
@@ -524,12 +515,9 @@ def test_dismiss_batch_newer_than_bounds_and_first_cursor(
         newer_than=(items[1].created_at, items[1].id),
     )
     assert sorted(bounded.ids) == sorted([items[2].id, items[3].id])
-    # Items at or below the bound are untouched.
+    # Items at or below the bound are untouched, the bound row included.
     assert _status(store, items[0].id) == "unread"
     assert _status(store, items[1].id) == "unread"
-    # The bound row itself is excluded.
-    got = store.get(items[1].id, "alice")
-    assert got is not None and got.status == "unread"
 
     # A continuation page carries both bounds: only the rows strictly older
     # than `after` and strictly newer than `newer_than` are covered, and a
@@ -734,7 +722,4 @@ def test_mysql_sparse_agent_batch_reads_one_bounded_page(
         assert batch.next_cursor is not None
     # One bounded read over the immutable owner/creation index: a sparse page
     # costs more batches, never a longer scan.
-    assert len(plans) == 1, plans
-    for plan in plans:
-        examined = [int(n) for n in re.findall(r"actual time=[\d.]+\.\.[\d.]+ rows=(\d+)", plan)]
-        assert max(examined) <= 200, plan
+    _assert_one_bounded_read(plans)

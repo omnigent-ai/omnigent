@@ -47,7 +47,7 @@ import { describeRunFailure } from "@/lib/scheduleText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useEffect, useId, useState, type ReactNode } from "react";
-import { useQueries, useQueryClient, type InfiniteData } from "@tanstack/react-query";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangleIcon,
   ArrowRightIcon,
@@ -111,7 +111,6 @@ import {
   PROACTIVE_AGENT_DISPLAY_NAME,
   PROACTIVE_INBOX_QUERY_ROOT,
   suggestionKindLabel,
-  type SuggestionPage,
   suggestionLinkTarget,
   suggestionPreview,
   unreadCountText,
@@ -370,33 +369,32 @@ export function InboxPage() {
     (proactiveInbox.canDismissAll
       ? visibleSuggestions.length
       : unreadSuggestions.length + unloadedUnreadSuggestions);
+  // The agent whose suggestions this tab lists (null on All); the bulk run's
+  // scope and its saved continuation are both keyed by it.
+  const scopeAgentId = advisorOnly && advisorSettings ? advisorSettings.agent_id : null;
   // Tabs stay switchable while a click is still marking, but Awaiting response
-  // lists only approvals, so it never offers the action.
-  const showMarkAllRead = filter !== "awaiting" && (markAllReadCount > 0 || markingAll);
-  /** Refetch before reporting remaining partial work in the current scope. */
+  // lists only approvals, so it never offers the action. A saved continuation
+  // keeps the button up even when nothing in scope is counted: clicking
+  // resumes the walk. The Advisor tab names no scope until its settings load.
+  const resumingMarkAll =
+    showSuggestions &&
+    !(advisorOnly && advisorSettings === undefined) &&
+    proactiveInbox.hasMarkAllContinuation(scopeAgentId);
+  const showMarkAllRead =
+    filter !== "awaiting" && (markAllReadCount > 0 || markingAll || resumingMarkAll);
+  /** Refetch, then report that the walk stopped partway: its remaining rows
+      may hold open items or only closed history — the walk stopped either
+      way. */
   const reportStoppedPartway = async () => {
     await queryClient.refetchQueries({
       queryKey: [PROACTIVE_INBOX_QUERY_ROOT],
       type: "active",
     });
-    const pages = queryClient
-      .getQueriesData<InfiniteData<SuggestionPage>>({
-        queryKey: [PROACTIVE_INBOX_QUERY_ROOT],
-      })
-      .flatMap(([, data]) => data?.pages ?? []);
-    const openInScope = pages.some((page) =>
-      page.data.some(
-        (item) =>
-          OPEN_SUGGESTION_STATUSES.includes(item.status) && (!advisorOnly || isAdvisorItem(item)),
-      ),
-    );
-    if (openInScope || (pages.at(-1)?.nextCursor !== null && !advisorOnly)) {
-      showToast(MARK_ALL_STOPPED_PARTWAY);
-    }
+    showToast(MARK_ALL_STOPPED_PARTWAY);
   };
 
   const markSuggestionsRead = async () => {
-    const advisorAgentId = advisorOnly && advisorSettings ? advisorSettings.agent_id : null;
+    const advisorAgentId = scopeAgentId;
     // The server closes or reads the items in bounded batches, and each write
     // only touches items still open, so a response recorded meanwhile — in
     // this tab or another — keeps its resolution.

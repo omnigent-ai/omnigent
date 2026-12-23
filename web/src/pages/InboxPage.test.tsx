@@ -287,6 +287,7 @@ function proactiveInboxStub(overrides: Record<string, unknown> = {}) {
     fetchNextPage: vi.fn(),
     refetch: vi.fn(),
     update: vi.fn().mockResolvedValue(true),
+    hasMarkAllContinuation: vi.fn().mockReturnValue(false),
     ...overrides,
   } as unknown as ReturnType<typeof proactiveInboxHook.useProactiveInbox>;
 }
@@ -2121,6 +2122,69 @@ describe("InboxPage mark all as read", () => {
     await waitFor(() => expect(fake.state.get("sug_21")).toMatchObject({ status: "dismissed" }));
     expect(fake.state.get("sug_22")).toMatchObject({ status: "dismissed" });
     await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+  });
+
+  it("keeps the resume action when a partial Advisor dismissal leaves only unloaded work", async () => {
+    // WHY: a capped Advisor walk can stop where the tab lists nothing — the
+    // next open Advisor item sits behind thousands of other agents' rows.
+    // The stopped-partway toast must still appear, Mark all as read must
+    // stay up (the saved continuation resumes it), and only a completed
+    // click takes the button away.
+    const toasts = toastRecorder();
+    useRealProactiveInbox();
+    const otherRows = Array.from({ length: 2_000 }, (_, index) =>
+      suggestionItem({
+        id: `sug_other_${index + 1}`,
+        agentId: "agent_other",
+        createdAt: 9_999 - index,
+      }),
+    );
+    const fake = renderWithSuggestions(
+      [
+        suggestionItem({ id: "sug_advisor_loaded", createdAt: 10_000 }),
+        ...otherRows,
+        suggestionItem({ id: "sug_advisor_deep", createdAt: 7_999 }),
+      ],
+      { inbox_dismiss_all: true },
+      { pageSize: 50, markReadLimit: 50 },
+    );
+    selectTab("Omni Advisor");
+    await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(1));
+
+    // The capped click closes the loaded Advisor item, runs out of budget
+    // far above the deep one, and still reports the stop once with the
+    // button up.
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    await waitFor(() => expect(toasts).toHaveLength(1), { timeout: 4000 });
+    expect(fake.state.get("sug_advisor_loaded")).toMatchObject({
+      status: "dismissed",
+      resolution: "not_now",
+    });
+    expect(fake.state.get("sug_advisor_deep")).toMatchObject({ status: "unread" });
+    expect(screen.getByRole("button", { name: "Mark all as read" })).toBeInTheDocument();
+
+    // Later clicks resume the saved walk until it reports done; the deep
+    // Advisor item is dismissed and the other agents' rows are untouched.
+    // The second click spends its whole budget on other agents' rows.
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    await waitFor(() => expect(toasts).toHaveLength(2), { timeout: 4000 });
+    expect(fake.state.get("sug_advisor_deep")).toMatchObject({ status: "unread" });
+    expect(screen.getByRole("button", { name: "Mark all as read" })).toBeInTheDocument();
+
+    // The third click reaches the deep item and finishes the pass.
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    await waitFor(
+      () => expect(fake.state.get("sug_advisor_deep")).toMatchObject({ status: "dismissed" }),
+      { timeout: 4000 },
+    );
+    expect(
+      [...fake.state.values()].filter(
+        (record) => record.agentId === "agent_other" && record.status !== "unread",
+      ),
+    ).toHaveLength(0);
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull(),
+    );
   });
 
   it("reports a failed dismiss batch in one toast", async () => {

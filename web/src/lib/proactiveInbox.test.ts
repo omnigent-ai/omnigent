@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { authenticatedFetch } from "./identity";
 import {
   listSuggestions,
+  applySuggestionUpdate,
   reconcileMarkAllRead,
   reconcileSuggestion,
   statusAfterUpdate,
@@ -117,6 +118,18 @@ describe("API calls", () => {
     const [url, init] = mockFetch.mock.calls[0];
     expect(url).toBe("/v1/inbox/items/sug_1");
     expect(init).toMatchObject({ method: "PATCH", body: JSON.stringify(body) });
+  });
+});
+
+describe("applySuggestionUpdate", () => {
+  it("leaves a capped count as the server sent it", () => {
+    // An optimistic read must not turn the server's inexact "100+" into a
+    // smaller exact number.
+    const capped = [page([item({ id: "a" })], { unreadCount: 100, unreadCountCapped: true })];
+    expect(applySuggestionUpdate(capped, "a", { status: "read" })[0]).toMatchObject({
+      unreadCount: 100,
+      unreadCountCapped: true,
+    });
   });
 });
 

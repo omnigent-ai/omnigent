@@ -147,18 +147,9 @@ class UpdateInboxItemRequest(BaseModel):
 class MarkAllReadRequest(BaseModel):
     """Body for ``POST /v1/inbox/items/mark-read``.
 
-    ``agent_id`` limits the mark to one posting agent's items, as the web
-    Inbox does on that agent's tab. Each call marks one bounded batch; pass the
-    reply's ``next_cursor`` as ``after`` until it is ``null``.
-
-    ``dismiss`` closes the batch's open (unread or read) items with the
-    ``not_now`` resolution instead of marking them read. The write re-checks
-    each item's status, so an item resolved concurrently keeps its resolution,
-    action index, and status. ``newer_than`` bounds the walk below: only rows
-    strictly newer than that key are covered, for a pass that is catching up
-    its newer range after the older range is done. The reply's
-    ``first_cursor`` names the newest row the walk scanned when ``after`` is
-    null — the caller bounds its newer-items walk with it.
+    One bounded batch of the owner's items; ``agent_id`` scopes it to one
+    posting agent, ``dismiss`` closes open items with ``not_now`` instead of
+    marking them read, and ``after``/``newer_than`` bound the walk's range.
     """
 
     model_config = ConfigDict(extra="forbid")

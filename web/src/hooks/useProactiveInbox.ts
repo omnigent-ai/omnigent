@@ -362,13 +362,8 @@ export function useProactiveInbox(
       };
       const request: Promise<MarkAllReadOutcome> = scope.chain
         .then(async () => {
-          // A run reports done only when a walk that started in this click
-          // (cursor null at its start) reaches its end — a fresh mark-read
-          // pass, a fresh dismiss main walk, or a dismiss catch-up that
-          // closed nothing. A walk resumed from an earlier click that
-          // reaches its end never reports done: it starts a fresh walk
-          // within the same click's budget, and the run reports partial if
-          // the budget runs out first.
+          // Resume capped walks; require a fresh pass or an empty catch-up
+          // that started in this click before reporting completion.
           const readCursorKey = `read:${agentId ?? "all"}`;
           const dismissCursorKey = `dismiss:${agentId ?? "all"}`;
           let runDismiss = dismiss && !scope.dismissUnsupported;
@@ -389,6 +384,9 @@ export function useProactiveInbox(
           }
           walkStartedFresh = cursor === null;
 
+          // Continuation state outlives the run; tell the listeners so the
+          // page can keep a resume action visible while it is saved.
+          const continuationChanged = () => scope.listeners.forEach((listener) => listener());
           let segmentClosed = 0;
           for (let batch = 0; batch < MARK_ALL_READ_BATCHES; batch += 1) {
             let reply: MarkReadBatchResult;
@@ -409,6 +407,7 @@ export function useProactiveInbox(
                 // saved.
                 scope.dismissUnsupported = true;
                 scope.markAllPasses.delete(dismissCursorKey);
+                continuationChanged();
                 runDismiss = false;
                 cursor =
                   agentId !== null ? (scope.markAllCursors.get(readCursorKey) ?? null) : null;
@@ -433,8 +432,10 @@ export function useProactiveInbox(
             // Persist per mode and scope.
             if (runDismiss) {
               scope.markAllPasses.set(dismissCursorKey, { cursor, bound, nextTop, phase });
+              continuationChanged();
             } else if (agentId !== null && cursor !== null) {
               scope.markAllCursors.set(readCursorKey, cursor);
+              continuationChanged();
             }
             if (cursor !== null) continue;
 
@@ -446,6 +447,7 @@ export function useProactiveInbox(
                 // unread row is read. The All tab keeps no cursor; the
                 // agent-scoped one is cleared so the next click starts fresh.
                 scope.markAllCursors.delete(readCursorKey);
+                continuationChanged();
                 return "done";
               }
               cursor = null;
@@ -457,6 +459,7 @@ export function useProactiveInbox(
                 // A fresh main walk reached the oldest; items posted during
                 // it are picked up by the next click's pass.
                 scope.markAllPasses.delete(dismissCursorKey);
+                continuationChanged();
                 return "done";
               }
               // A resumed main walk catches the items posted since the pass
@@ -467,12 +470,14 @@ export function useProactiveInbox(
               walkStartedFresh = true;
               segmentClosed = 0;
               scope.markAllPasses.set(dismissCursorKey, { cursor, bound, nextTop, phase });
+              continuationChanged();
               continue;
             }
             if (segmentClosed === 0 && walkStartedFresh) {
               // A catch-up that started in this click found nothing new: the
               // pass is complete.
               scope.markAllPasses.delete(dismissCursorKey);
+              continuationChanged();
               return "done";
             }
             // The catch-up was resumed, or closed something, so items may
@@ -483,13 +488,16 @@ export function useProactiveInbox(
             walkStartedFresh = true;
             segmentClosed = 0;
             scope.markAllPasses.set(dismissCursorKey, { cursor, bound, nextTop, phase });
+            continuationChanged();
           }
           // Budget out mid-walk: the persisted state resumes exactly here on
           // the next click.
           if (runDismiss) {
             scope.markAllPasses.set(dismissCursorKey, { cursor, bound, nextTop, phase });
+            continuationChanged();
           } else if (agentId !== null && cursor !== null) {
             scope.markAllCursors.set(readCursorKey, cursor);
+            continuationChanged();
           }
           return "partial";
         })
@@ -536,6 +544,19 @@ export function useProactiveInbox(
      * mark-read, and the header count and button follow mark-read semantics.
      */
     canDismissAll: enabled && info.inbox_dismiss_all === true && !state.dismissUnsupported,
+    /**
+     * Whether {@link markAllRead} left a saved continuation for the given
+     * scope (an agent id, or null for every agent), in the mode the next
+     * click would run. Clicking resumes it.
+     */
+    hasMarkAllContinuation: (continuationAgentId: string | null): boolean => {
+      if (!enabled) return false;
+      const continuationScope = continuationAgentId ?? "all";
+      const dismissNext = info.inbox_dismiss_all === true && !state.dismissUnsupported;
+      return dismissNext
+        ? state.markAllPasses.has(`dismiss:${continuationScope}`)
+        : state.markAllCursors.has(`read:${continuationScope}`);
+    },
     markAllRead,
   };
 }

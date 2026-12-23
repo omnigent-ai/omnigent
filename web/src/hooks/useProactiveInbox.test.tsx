@@ -937,11 +937,12 @@ it("restores the state the server confirmed, not the one before it, when a later
   await act(async () => read.resolve(saved({ ...item, status: "read" })));
   await waitFor(() => expect(showToast).toHaveBeenCalledOnce());
 
-  // The read reached the server; only the dismissal is undone.
+  // The read reached the server; only the dismissal is undone, leaving no
+  // resolution behind.
   await waitFor(() =>
-    expect(result.current.items.map((entry) => [entry.id, entry.status])).toEqual([
-      ["sug", "read"],
-    ]),
+    expect(result.current.items.map((entry) => [entry.id, entry.status, entry.resolution])).toEqual(
+      [["sug", "read", "none"]],
+    ),
   );
   expect(result.current.unreadCount).toBe(0);
 });

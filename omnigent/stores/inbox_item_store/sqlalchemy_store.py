@@ -402,9 +402,9 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         cursor-bounded page over ``ix_inbox_items_user_created`` (immutable
         ordering keys, so no status flip can be missed), filtering open
         statuses and the agent within the page and advancing the cursor over
-        every scanned row, closed ones included. Both lock the rows they
-        scanned; the write re-checks each item's status, so an item resolved
-        meanwhile keeps its resolution, action index, and feedback.
+        every scanned row, closed ones included. Two safeguards: the write's
+        open-status condition preserves an item resolved meanwhile, and the
+        row lock protects the feedback read into the dismissal envelope.
         """
 
         def write(session: Session) -> MarkReadBatch:
