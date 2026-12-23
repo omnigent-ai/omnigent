@@ -1,4 +1,4 @@
-"""Restrict agent session operations to their projects while Factory is enabled.
+"""Keep Factory agents in their projects while ordinary sessions coordinate.
 
 Named calls act as their verified source session. Token-only calls are runner
 infrastructure: a runner may operate on its caller-owned, bound sessions without
@@ -29,11 +29,12 @@ from omnigent.server.routes._agent_origin import (
     runner_hosts_session,
 )
 from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
-from omnigent.stores import ConversationStore, PermissionStore
+from omnigent.stores import ConversationStore, PermissionStore, ProjectStore
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
 )
+from omnigent.stores.project_store import factory_config_enabled
 from omnigent.util.uuid import normalize_uuid
 
 _MAX_LINEAGE = 32
@@ -43,7 +44,7 @@ SESSION_SCOPE_LABEL_KEYS = (
     SIDE_CHAT_SOURCE_LABEL_KEY,
     _TURN_LEVEL_CAP_LABEL,
 )
-SessionOperation = Literal["read", "change", "own"]
+SessionOperation = Literal["read", "peer_message", "change", "own"]
 # Where a request keeps its resolved agent origins.
 _SOURCE_SCOPE_KEY = "omnigent.agent_scope_source"
 _EVENT_ANCESTRY_KEY = "omnigent.agent_event_ancestry"
@@ -73,10 +74,12 @@ class AgentSessionScope:
         *,
         permission_store: PermissionStore | None,
         auth_provider: AuthProvider | None,
+        project_store: ProjectStore | None = None,
     ) -> None:
         self._conversations = conversations
         self._permission_store = permission_store
         self._auth_provider = auth_provider
+        self._projects = project_store
 
     def _owner(self, connection: HTTPConnection) -> str | None:
         if "agent_scope_owner" in connection.scope:
@@ -225,6 +228,38 @@ class AgentSessionScope:
             for session_id, own_project in source.sessions
         )
 
+    def _ordinary_peers(
+        self,
+        connection: HTTPConnection,
+        source: AgentSource,
+        targets: Sequence[Any],
+        cache: dict[str, Any],
+    ) -> set[str]:
+        """Allow peer reads and messages only when every filing is known to be ordinary."""
+        if not targets or not source.sessions or source.unresolved or self._projects is None:
+            return set()
+        origins = {project for _, project in source.sessions if project is not None}
+        filings: dict[str, str | None] = {}
+        for target in targets:
+            lineage = self._lineage(target, cache)
+            if lineage is None:
+                continue
+            project = next((item.project_id for item in lineage if item.project_id), None)
+            if project is None or origins != {project}:
+                filings[target.id] = project
+        if not filings:
+            return set()
+
+        # Read the whole page together. Missing and other owners' projects stay scoped.
+        ids = origins | {project for project in filings.values() if project is not None}
+        projects = self._projects.get_many(sorted(ids), user_id=self._owner(connection))
+        ordinary = {
+            project.id for project in projects if not factory_config_enabled(project.config)
+        }
+        if not origins <= ordinary:
+            return set()
+        return {key for key, project in filings.items() if project is None or project in ordinary}
+
     def require(
         self,
         connection: HTTPConnection,
@@ -246,7 +281,10 @@ class AgentSessionScope:
             return
         if target is None:
             raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
-        if self.hidden(target, source, cache):
+        peer = operation in {"read", "peer_message"} and target.id in self._ordinary_peers(
+            connection, source, [target], cache
+        )
+        if not peer and self.hidden(target, source, cache):
             raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
         if self._permission_store is not None and not check_session_access(
             self._owner(connection),
@@ -259,7 +297,7 @@ class AgentSessionScope:
             ancestry=ancestry,
         ):
             raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
-        if operation == "read":
+        if operation == "read" or peer:
             return
         lineage = self._lineage(target, cache)
         project = next((item.project_id for item in lineage or [] if item.project_id), None)
@@ -381,11 +419,14 @@ class AgentSessionScope:
         source = self.source(connection, cache)
         if source is None:
             return set()
-        return {
-            conv.id
+        hidden = [
+            conv
             for conv in conversations
             if not self._own_target(connection, conv, cache) and self.hidden(conv, source, cache)
-        }
+        ]
+        return {conv.id for conv in hidden} - self._ordinary_peers(
+            connection, source, hidden, cache
+        )
 
     def project_for_create(
         self,
@@ -432,13 +473,12 @@ class AgentSessionScope:
         checked: set[tuple[str, SessionOperation]] = set()
         for event in events:
             event_type = event.type
-            operation: SessionOperation = (
-                "own"
-                if event_type in _RUNNER_SESSION_EVENT_TYPES
-                or event_type == "external_btw_dismiss"
-                else "change"
-            )
-            checks = [(session_id, operation)]
+            operation: SessionOperation = "change"
+            if event_type in _RUNNER_SESSION_EVENT_TYPES or event_type == "external_btw_dismiss":
+                operation = "own"
+            elif event_type == "session_message":
+                operation = "peer_message"
+            checks: list[tuple[str, SessionOperation]] = [(session_id, operation)]
             # A superseded report only redirects readers; it never changes its target.
             if event_type == "external_session_superseded":
                 target = event.data.get("target_conversation_id")
