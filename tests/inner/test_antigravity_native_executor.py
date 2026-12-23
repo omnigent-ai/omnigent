@@ -2670,8 +2670,19 @@ def test_stop_settles_a_turn_parked_on_a_permission_prompt(
 
     _seed_state(tmp_path)
     agy_status.entries = [_summary("RUNNING")]
-    reads_started: list[int] = []
-    agy_status.before_read = reads_started.append
+    # Count reads as the executor requests them, on the event loop. A read handed to
+    # a worker thread just before the turn settles may only start after it; counting
+    # started reads would mistake that straggler for polling that kept going.
+    reads_requested: list[str] = []
+    read_within = executor_mod._read_within
+
+    async def _counting_read_within(
+        read_until: float, read: Callable[..., object], *args: object, **kwargs: object
+    ) -> object:
+        reads_requested.append(getattr(read, "__name__", repr(read)))
+        return await read_within(read_until, read, *args, **kwargs)
+
+    monkeypatch.setattr(executor_mod, "_read_within", _counting_read_within)
     monkeypatch.setattr(executor_mod, "stop_running_agy_turn", lambda *_args, **_kwargs: None)
     executor = _executor(tmp_path)
     adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk")
@@ -2689,9 +2700,9 @@ def test_stop_settles_a_turn_parked_on_a_permission_prompt(
         response = await asyncio.wait_for(adapter._handle_interrupt_event(), timeout=5)
         with pytest.raises(RuntimeError, match="did not confirm"):
             await asyncio.wait_for(request, timeout=5)
-        reads_at_settle = len(reads_started)
+        reads_at_settle = len(reads_requested)
         await asyncio.sleep(0.05)
-        return response.status_code, ctx, reads_at_settle, len(reads_started)
+        return response.status_code, ctx, reads_at_settle, len(reads_requested)
 
     status_code, ctx, reads_at_settle, reads_later = asyncio.run(drive())
     assert status_code == 503
