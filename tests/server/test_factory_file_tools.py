@@ -11,6 +11,7 @@ import pytest
 from omnigent.factory import files
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.tools import FILE_VIEW_MAX_CHARS
+from omnigent.runtime.content_resolver import MAX_TEXT_UPLOAD_BYTES
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
@@ -37,6 +38,32 @@ def _fenced(output: str) -> str:
     match = _FENCE.search(output)
     assert match is not None, output
     return match.group(1)
+
+
+async def test_artifact_save_advertises_no_large_length_and_rejects_oversized_content(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = _agent_in(db_uri, project_id)
+    listed = await _rpc(client, agent, "tools/list")
+    [schema] = [
+        tool["inputSchema"]
+        for tool in listed.json()["result"]["tools"]
+        if tool["name"] == "artifact_save"
+    ]
+    assert "maxLength" not in schema["properties"]["content"]
+
+    failed, refused = await _call(
+        client,
+        agent,
+        "artifact_save",
+        filename="large.txt",
+        content="a" * (MAX_TEXT_UPLOAD_BYTES + 1),
+    )
+    assert failed and "10 MB limit" in refused, refused
 
 
 async def test_file_tools_have_native_names_and_take_their_levels(
