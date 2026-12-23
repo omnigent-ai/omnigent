@@ -2708,7 +2708,9 @@ async def test_lead_lifecycle_actor_grid(
 ) -> None:
     # This real-store security grid guards authority, revocation and provenance across both planes.
     from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.host.frames import HostStopRunnerFrame, decode_host_frame
     from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+    from tests.server.helpers import install_recording_runner
 
     owner_scope_entries: list[str | None] = []
 
@@ -2798,6 +2800,7 @@ async def test_lead_lifecycle_actor_grid(
         else:
             assert not store.get_conversation(session_id).archived
         return
+    previous_session_id = None
     for phase in ("start", "restart"):
         response = await client.post(
             url, headers=headers, **({"json": {}} if actor == "manager-empty-object" else {})
@@ -2807,7 +2810,18 @@ async def test_lead_lifecycle_actor_grid(
             continue
         if actor == "manager-owner-scope":
             assert owner_scope_entries and set(owner_scope_entries) == {ALICE}
-        session_id = response.json()["session_id"]
+        start_reply = response.json()
+        assert start_reply["created"] is True
+        if previous_session_id is None:
+            assert "previous_session_id" not in start_reply
+            assert "session_notice" not in start_reply
+        else:
+            assert store.get_conversation(previous_session_id).archived
+            assert start_reply["previous_session_id"] == previous_session_id
+            assert start_reply["session_notice"] == (
+                "Started a new session because the previous session is no longer resumable."
+            )
+        session_id = start_reply["session_id"]
         session = store.get_conversation(session_id)
         assert store.get_session_owner(session_id, owner_only=True) == ALICE
         assert (session.host_id, session.agent_id, session.workspace) == (
@@ -2820,18 +2834,57 @@ async def test_lead_lifecycle_actor_grid(
         assert session.labels.get(FACTORY_STARTED_BY_LABEL_KEY) == (BOB if manager else None)
         assert session.labels.get("omnigent.browser_agent_tools") == (None if manager else "on")
         resumed = await client.post(url, headers=headers)
-        assert resumed.json() == {**response.json(), "created": False}
+        assert resumed.status_code == 200, resumed.text
+        expected_resume = {
+            key: value
+            for key, value in start_reply.items()
+            if key not in {"previous_session_id", "session_notice"}
+        }
+        assert resumed.json() == {**expected_resume, "created": False}
         if phase == "start":
             store.update_conversation(session_id, archived=True)
+            previous_session_id = session_id
     if not allowed:
         seeded = await _start(client, project_id, "orchestrator")
         assert seeded.status_code == 200, seeded.text
         session_id = seeded.json()["session_id"]
-    stopped = await client.post(url + "/stop", headers=headers)
+    # Registry-only runners do not answer HTTP, so supply both Stop acknowledgements.
+    stop_target = store.get_conversation(session_id)
+    host_stops: list[str] = []
+    send_host = app.state.host_registry.send_text
+
+    def answer_host_stop(connection: Any, payload: str) -> None:
+        frame = decode_host_frame(payload)
+        if isinstance(frame, HostStopRunnerFrame):
+            host_stops.append(frame.runner_id)
+            app.state.tunnel_registry.deregister(frame.runner_id, retire=False)
+            connection.pending_stops[frame.request_id].set_result({"status": "stopped"})
+        else:
+            send_host(connection, payload)
+
+    async def answer_runner_stop(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.url.path == f"/v1/sessions/{session_id}/events"
+        assert json.loads(request.content) == {"type": "stop_session"}
+        return httpx.Response(204)
+
+    monkeypatch.setattr(app.state.host_registry, "send_text", answer_host_stop)
+    with monkeypatch.context() as stopping:
+        recording = install_recording_runner(stopping, answer_runner_stop)
+        async with recording.client:
+            stopped = await asyncio.wait_for(
+                client.post(url + "/stop", headers=headers), timeout=budget(10)
+            )
+        assert recording.requests == (
+            [("POST", f"/v1/sessions/{session_id}/events")] if allowed else []
+        )
     assert stopped.status_code == expected, stopped.text
+    assert host_stops == ([stop_target.runner_id] if allowed and stop_target.runner_id else [])
     session = store.get_conversation(session_id)
-    assert session.archived is allowed
-    assert session.labels.get(FACTORY_STOPPED_BY_LABEL_KEY) == (BOB if manager else None)
+    assert not session.archived
+    assert session.labels.get(FACTORY_STOPPED_BY_LABEL_KEY) == (
+        BOB if manager else ALICE if allowed else None
+    )
     if allowed:
         roster_response = (
             await client.get(f"/v1/projects/{project_id}/identities", headers=headers)
@@ -2840,7 +2893,7 @@ async def test_lead_lifecycle_actor_grid(
         roster = roster_response["data"]
         lead = next(item for item in roster if item["is_lead"])
         assert lead["active_session_id"] is None
-        assert lead.get("session_stopped_by") == (BOB if manager else None)
+        assert lead.get("session_stopped_by") == (BOB if manager else ALICE)
     if manager:
         owner_roster = (
             await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
@@ -2885,6 +2938,112 @@ async def test_lead_lifecycle_actor_grid(
         SqlProjectShareProvider(db_uri).revoke(project, BOB, actor=ALICE)
         assert (await client.post(url, headers=AS_BOB)).status_code == 404
         assert (await client.post(url + "/stop", headers=AS_BOB)).status_code == 404
+
+
+@pytest.mark.parametrize("form", ["inprocess", "http"])
+async def test_lead_stop_start_resumes_context_repro(
+    client_for: Any, db_uri: str, form: str
+) -> None:
+    """Repro: Stop followed by Start must preserve the Lead's conversation."""
+    client = client_for("factory")
+    _use_role_form(client, form)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    url = f"/v1/projects/{project_id}/identities/orchestrator/session"
+    started = await client.post(url, headers=HEADERS)
+    assert started.status_code == 200, started.text
+    assert started.json()["created"] is True
+    session_id = started.json()["session_id"]
+    store = client._transport.app.state.factory.conversation_store
+    from omnigent.entities import NewConversationItem
+
+    [message] = store.append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_context",
+                data=MessageData(
+                    role="assistant",
+                    content=[{"type": "output_text", "text": "Keep this conversation"}],
+                    agent="assistant",
+                ),
+            )
+        ],
+    )
+
+    stopped = await client.post(url + "/stop", headers=HEADERS)
+    assert stopped.status_code == 200, stopped.text
+    assert stopped.json()["stopped"] is True
+    resumed = await client.post(url, headers=HEADERS)
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["session_id"] == session_id
+    assert resumed.json()["created"] is False
+    session = store.get_conversation(session_id)
+    assert session is not None and not session.archived
+    assert store.get_item(session_id, message.id) == message
+    assert FACTORY_STOPPED_BY_LABEL_KEY not in session.labels
+    roster = await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
+    lead = next(item for item in roster.json()["data"] if item["is_lead"])
+    assert lead["active_session_id"] == session_id
+
+
+@pytest.mark.parametrize("form", ["inprocess", "http"])
+@pytest.mark.parametrize("previous", ["none", "archived", "closed", "deleted"])
+async def test_lead_fresh_start_is_explicit(
+    client_for: Any, db_uri: str, form: str, previous: str
+) -> None:
+    client = client_for("factory")
+    _use_role_form(client, form)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    store = client._transport.app.state.factory.conversation_store
+    old_id = None
+    if previous != "none":
+        initial = await _start(client, project_id, "orchestrator")
+        assert initial.status_code == 200, initial.text
+        old_id = initial.json()["session_id"]
+        if previous == "archived":
+            store.update_conversation(old_id, archived=True)
+        elif previous == "closed":
+            store.set_labels(old_id, {"omnigent.closed": "true"})
+        else:
+            assert await store.delete_conversation(old_id)
+    started = await _start(client, project_id, "orchestrator")
+    assert started.status_code == 200, started.text
+    result = started.json()
+    assert result["created"] is True and result["session_id"] != old_id
+    if previous in {"archived", "closed"}:
+        assert result["previous_session_id"] == old_id
+        assert "no longer resumable" in result["session_notice"]
+        assert store.get_conversation(old_id) is not None
+    elif previous == "none":
+        assert "previous_session_id" not in result
+
+
+async def test_failed_lead_stop_preserves_session(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = client_for("factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    initial = await _start(client, project_id, "orchestrator")
+    assert initial.status_code == 200, initial.text
+    session_id = initial.json()["session_id"]
+
+    async def fail_stop(*args: Any, **kwargs: Any) -> None:
+        await kwargs["before_stop"]()
+        raise OmnigentError("Runner did not stop", code=ErrorCode.RUNNER_UNAVAILABLE)
+
+    monkeypatch.setattr(client._transport.app.state, "role_session_stop", fail_stop)
+    stopped = await client.post(
+        f"/v1/projects/{project_id}/identities/orchestrator/session/stop", headers=HEADERS
+    )
+    assert stopped.status_code == 503, stopped.text
+    store = client._transport.app.state.factory.conversation_store
+    session = store.get_conversation(session_id)
+    assert session is not None and not session.archived
+    assert FACTORY_STOPPED_BY_LABEL_KEY not in session.labels
+    resumed = await _start(client, project_id, "orchestrator")
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["session_id"] == session_id
 
 
 @pytest.mark.parametrize("form", ["inprocess", "http"])
@@ -2969,7 +3128,7 @@ async def test_owner_and_manager_lead_start_and_stop_races(
             == newer
         )
     if race == "other-stop":
-        assert FACTORY_STOPPED_BY_LABEL_KEY not in store.get_conversation(original).labels
+        assert store.get_conversation(original).labels[FACTORY_STOPPED_BY_LABEL_KEY] == BOB
     source = store.get_conversation(original)
     forked = await client.post(f"/v1/sessions/{source.id}/fork", json={}, headers=HEADERS)
     assert forked.status_code == 201, forked.text
@@ -7194,11 +7353,14 @@ async def test_restart_stopped_role_sandbox(
         return session
 
     async def stop() -> None:
-        stopped = await client.post(
-            f"/v1/projects/{project_id}/identities/orchestrator/session/stop", headers=HEADERS
+        # Sandbox handoff follows an explicit archive, rather than pausing the Lead.
+        identity = factory.identities.get_identity(project_id, "orchestrator")
+        session_id = identity.active_session_id
+        archived = await client.patch(
+            f"/v1/sessions/{session_id}", json={"archived": True}, headers=HEADERS
         )
-        assert stopped.json()["stopped"]
-        store.set_labels(stopped.json()["session_id"], {ARCHIVED_AT_LABEL_KEY: archive_time})
+        assert archived.status_code == 200, archived.text
+        store.set_labels(session_id, {ARCHIVED_AT_LABEL_KEY: archive_time})
 
     old = await start()
     archive_time = "1"

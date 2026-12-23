@@ -1823,6 +1823,7 @@ def register_events_routes(
         acting_user_id: str | None = None,
         require_confirmed_stop: bool = False,
         interrupt_target: Conversation | None = None,
+        before_stop: Callable[[], Awaitable[None]] | None = None,
     ) -> dict[str, bool | str]:
         """
         Submit a session event (input message, tool output,
@@ -2873,6 +2874,8 @@ def register_events_routes(
             await _require_access(
                 user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
             )
+            if before_stop is not None:
+                await before_stop()
         codex_child = conv.kind == "sub_agent" and _is_codex_native_subagent(conv)
         runner_client = None
         resolved_early = False
@@ -5294,13 +5297,20 @@ def register_events_routes(
 
     if register_role_session_stop is not None:
 
-        async def stop_role_session(request: Request, session_id: str, user_id: str) -> None:
+        async def stop_role_session(
+            request: Request,
+            session_id: str,
+            user_id: str,
+            *,
+            before_stop: Callable[[], Awaitable[None]] | None = None,
+        ) -> None:
             await _post_event_impl(
                 request,
                 session_id,
                 SessionEventInput(type=_STOP_SESSION_TYPE, data={}),
                 acting_user_id=user_id,
                 require_confirmed_stop=True,
+                before_stop=before_stop,
             )
 
         register_role_session_stop(stop_role_session)

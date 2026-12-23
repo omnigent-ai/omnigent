@@ -1,4 +1,5 @@
 // Guards Factory Team editing, permissions and role-session navigation.
+import { toast } from "sonner";
 import type * as SidebarData from "@/hooks/useSidebarData";
 import type * as NewChatModule from "@/shell/NewChatDialog";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -2174,6 +2175,39 @@ describe("the Factory Team", () => {
     expect(sliceKeys[1]).toBe("host-key");
   });
 
+  it.each([false, true])("explains a fresh Lead session with previous=%s", async (previous) => {
+    const notice = "Started a new session because the previous session is no longer resumable.";
+    const info = vi.spyOn(toast, "info").mockReturnValue("fresh-session");
+    try {
+      serve({
+        owned: true,
+        override: (method, path) => {
+          if (method === "POST" && path === `${PROJECT}/identities/orchestrator/session`) {
+            return [
+              200,
+              {
+                identity_id: "orchestrator",
+                session_id: NEW_SESSION,
+                created: true,
+                ...(previous && { previous_session_id: LIVE_SESSION, session_notice: notice }),
+              },
+            ];
+          }
+          return undefined;
+        },
+      });
+      await startIdentitySession(PROJECT_ID, "orchestrator");
+      expect(info).toHaveBeenCalledWith(
+        previous ? notice : "Started a new session.",
+        previous
+          ? { action: { label: "Open previous session", onClick: expect.any(Function) } }
+          : {},
+      );
+    } finally {
+      info.mockRestore();
+    }
+  });
+
   it.each(["owner-host", null])(
     "lets a Manager start and stop the Lead and shows who did each (%s)",
     async (sliceKey) => {
@@ -2187,7 +2221,10 @@ describe("the Factory Team", () => {
         override: (method, path, _body, headers) => {
           if (method === "POST" && path === `${PROJECT}/identities/orchestrator/session`) {
             running = true;
-            return [200, { identity_id: "orchestrator", session_id: LIVE_SESSION, created: true }];
+            return [
+              200,
+              { identity_id: "orchestrator", session_id: LIVE_SESSION, created: !stopped },
+            ];
           }
           if (method === "POST" && path === `${PROJECT}/identities/orchestrator/session/stop`) {
             if (stopRequests++ === 0) {
@@ -2244,7 +2281,12 @@ describe("the Factory Team", () => {
       expect(await within(runningDialog).findByText("Started by Riley Stone")).toBeVisible();
       fireEvent.click(within(runningDialog).getByRole("button", { name: "Stop session" }));
       expect(await within(runningDialog).findByText("Stopped by Riley Stone")).toBeVisible();
-      expect(within(runningDialog).getByRole("button", { name: "Start session" })).toBeVisible();
+      const resume = within(runningDialog).getByRole("button", { name: "Start session" });
+      expect(resume).toBeVisible();
+      fireEvent.click(resume);
+      await waitFor(() =>
+        expect(screen.getByTestId("location")).toHaveTextContent(`/c/${LIVE_SESSION}`),
+      );
       expect(writes(recorded)).toEqual([
         { method: "POST", path: `${PROJECT}/identities/orchestrator/session`, body: undefined },
         {
@@ -2257,6 +2299,7 @@ describe("the Factory Team", () => {
           path: `${PROJECT}/identities/orchestrator/session/stop`,
           body: undefined,
         },
+        { method: "POST", path: `${PROJECT}/identities/orchestrator/session`, body: undefined },
       ]);
     },
   );

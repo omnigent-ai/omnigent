@@ -1,5 +1,6 @@
 // Typed client for Factory board routes. Callers must pass the server feature and project gates.
 
+import { toast } from "sonner";
 import { type AuthenticatedRequestInit, authenticatedFetch } from "./identity";
 import { managerSetupFetch } from "./managerRouting";
 import { getApiBasePath } from "./basePath";
@@ -1386,6 +1387,8 @@ export interface IdentitySessionStart {
   identity_id: string;
   session_id: string;
   created: boolean;
+  previous_session_id?: string;
+  session_notice?: string;
 }
 
 /** The Lead's id in the API. */
@@ -1627,20 +1630,36 @@ export function deleteIdentity(
  * The route takes no body: the identity is in the path, and the server applies
  * only the identity's own settings.
  */
-export function startIdentitySession(
+export async function startIdentitySession(
   projectId: string,
   identityId: string,
 ): Promise<IdentitySessionStart> {
   // Before a routing refusal, Start only makes idempotent repairs to stale sessions and
   // role agents. A resend repeats them harmlessly, just like a second click.
-  return request(identityPath(projectId, identityId, "/session"), { method: "POST" }, true);
+  const started = await request<IdentitySessionStart>(
+    identityPath(projectId, identityId, "/session"),
+    { method: "POST" },
+    true,
+  );
+  const previousSessionId = started.previous_session_id;
+  if (started.session_notice || started.created) {
+    toast.info(started.session_notice ?? "Started a new session.", {
+      ...(previousSessionId && {
+        action: {
+          label: "Open previous session",
+          onClick: () => window.location.assign(`/c/${encodeURIComponent(previousSessionId)}`),
+        },
+      }),
+    });
+  }
+  return started;
 }
 
 export function stopIdentitySession(
   projectId: string,
   identityId: string,
 ): Promise<{ session_id: string | null; stopped: boolean }> {
-  // Archive routing refusals precede writes, so the bounded setup replay is safe here too.
+  // Stop routing refusals precede writes, so the bounded setup replay is safe here too.
   return request(identityPath(projectId, identityId, "/session/stop"), { method: "POST" }, true);
 }
 

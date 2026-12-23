@@ -66,6 +66,7 @@ from omnigent.planes.http_client import HttpRoleSessions, _record_kept_role_sess
 from omnigent.runtime import pending_elicitations
 from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import (
+    FACTORY_STOPPED_BY_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
@@ -1117,12 +1118,33 @@ async def _start_identity_session(
         started = await _adopt_role_session(
             factory, role_sessions, project.id, snapshot.id, expected, started
         )
-    return {
+    if factory._sessions is not None:
+        stopped_labels = await asyncio.to_thread(
+            factory._sessions.get_labels,
+            started.session_id,
+            (FACTORY_STOPPED_BY_LABEL_KEY,),
+        )
+        stopped_by = stopped_labels.get(FACTORY_STOPPED_BY_LABEL_KEY)
+        if stopped_by is not None:
+            await asyncio.to_thread(
+                factory._sessions.replace_label_if,
+                started.session_id,
+                FACTORY_STOPPED_BY_LABEL_KEY,
+                expected=stopped_by,
+                value=None,
+            )
+    result = {
         "object": "project.identity.session",
         "identity_id": api_identity_id(snapshot.id),
         "session_id": started.session_id,
         "created": not started.joined,
     }
+    if snapshot.active_session_id and snapshot.active_session_id != started.session_id:
+        result["previous_session_id"] = snapshot.active_session_id
+        result["session_notice"] = (
+            "Started a new session because the previous session is no longer resumable."
+        )
+    return result
 
 
 def create_identity_session_router(access: FactoryAccess) -> APIRouter:
@@ -1213,14 +1235,51 @@ def create_identity_session_router(access: FactoryAccess) -> APIRouter:
                             request.app.state.factory_owner_scope, caller.project.user_id
                         )
                     )
-                stopped = await request.app.state.session_archive(
+
+                async def require_same_session() -> None:
+                    if not caller.is_owner:
+                        level = await asyncio.to_thread(
+                            factory.project_level, caller.project, caller.user_id
+                        )
+                        if level is None or level < LEVEL_MANAGE:
+                            raise OmnigentError(
+                                "Only the project owner or a Manager can stop the Lead in person",
+                                code=ErrorCode.FORBIDDEN,
+                            )
+                    current = await asyncio.to_thread(
+                        conversations.get_conversation,
+                        session.id,
+                        label_keys=(PROJECT_IDENTITY_LABEL_KEY,),
+                    )
+                    if current is None or (
+                        current.project_id != caller.project.id
+                        or current.labels.get(PROJECT_IDENTITY_LABEL_KEY) != identity.id
+                        or current.host_id != session.host_id
+                        or current.runner_id != session.runner_id
+                    ):
+                        raise OmnigentError(
+                            "The role session changed; retry", code=ErrorCode.CONFLICT
+                        )
+
+                stop = getattr(request.app.state, "role_session_stop", None)
+                if stop is None:
+                    raise OmnigentError(
+                        "Session stopping is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
+                    )
+                await stop(
                     request,
-                    caller.project.user_id,
                     session.id,
-                    expected_runner=session,
-                    expected_identity=(caller.project.id, identity.id),
-                    stopped_by=caller.user_id if not caller.is_owner else None,
+                    caller.project.user_id,
+                    before_stop=require_same_session,
                 )
+                stopped_by = caller.user_id or caller.project.user_id
+                if stopped_by:
+                    await asyncio.to_thread(
+                        conversations.set_labels,
+                        session.id,
+                        {FACTORY_STOPPED_BY_LABEL_KEY: stopped_by},
+                    )
+                stopped = True
             if not stopped:
                 raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
         return {
