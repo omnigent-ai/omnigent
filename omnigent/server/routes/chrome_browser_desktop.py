@@ -130,6 +130,8 @@ def create_chrome_browser_desktop_router(
                 conversation_store.set_labels,
                 session_id,
                 {CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY: new_desktop_binding(body.device_id)},
+                # A session deleted since its owner was checked answers 404, not an orphan.
+                require_conversation=True,
             )
         return body
 

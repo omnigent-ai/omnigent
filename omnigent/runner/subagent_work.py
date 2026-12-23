@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import enum
 import functools
+import json
 import logging
 import math
 import os
@@ -20,6 +22,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 import httpx
+from cachetools import LRUCache
 from fastapi.responses import JSONResponse
 
 from omnigent._wrapper_labels import ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE, WRAPPER_LABEL_KEY
@@ -30,7 +33,47 @@ from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
 from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
 from omnigent.runner.policy_proxy import _ASK_GATE_DELIVERY_TIMEOUT
+from omnigent.server.schemas import ChildQuestionWake
 from omnigent.util.json_types import JsonObject as _JsonObject
+
+_question_deliveries: LRUCache[tuple[str, str], bool] = LRUCache(maxsize=4096)
+
+
+def enqueue_child_question(parent_id: str, payload: _JsonObject) -> str | None:
+    """Queue a bounded, nonterminal question once per delivery generation."""
+    inbox = _session_inboxes_ref.get(parent_id)
+    generation = payload.get("generation")
+    deadline = payload.get("parent_deadline")
+    if (
+        inbox is None
+        or not isinstance(generation, str)
+        or not generation
+        or not isinstance(deadline, (int, float))
+        or not math.isfinite(deadline)
+        or deadline <= time.time()
+        or not all(
+            isinstance(payload.get(key), str) and payload[key]
+            for key in ("conversation_id", "elicitation_id")
+        )
+        or not isinstance(payload.get("questions"), list)
+        or not payload["questions"]
+        or len(json.dumps(payload).encode("utf-8")) > 20000
+    ):
+        return None
+    key = (parent_id, generation)
+    if key in _question_deliveries:
+        return "duplicate"
+    bounded_put(
+        inbox,
+        dict(payload),
+        cap=INBOX_CAP,
+        what="child question inbox",
+        session_id=parent_id,
+        on_evict=release_evicted_subagent_completion,
+    )
+    _question_deliveries[key] = True
+    return "queued"
+
 
 if TYPE_CHECKING:
     from omnigent.runner.native.interrupt import MarkSubagentTerminalAndWake
@@ -92,6 +135,35 @@ _SUBAGENT_DELIVERY_SUPERSEDED_DISPATCH = "superseded_dispatch"
 # ``sys_read_inbox`` drain writes once it has consumed that turn's result.
 SUBAGENT_DISPATCH_ID_LABEL_KEY = "omnigent.subagent.dispatch_id"
 SUBAGENT_DELIVERED_ID_LABEL_KEY = "omnigent.subagent.delivered_id"
+
+# ``data.origin`` of a deferred wake that names its
+# actor. The server records such a wake as a notice, without running it, once that actor
+# can no longer edit the session, and answers with ``DEFERRED_WAKE_NOT_RUN_KEY`` set.
+DEFERRED_WAKE_ORIGIN = "deferred_wake"
+DEFERRED_WAKE_NOT_RUN_KEY = "actor_without_edit"
+
+
+class WakeOutcome(enum.Enum):
+    """How the server answered a wake POST."""
+
+    DELIVERED = "delivered"
+    # Recorded as a notice and not run: the actor it names can no longer edit the session.
+    NOT_RUN = "not_run"
+    FAILED = "failed"
+    INELIGIBLE = "ineligible"
+
+
+class _WakeIneligible(Exception):
+    """The question stopped being eligible before a wake could be sent."""
+
+
+def wake_response_not_run(resp: httpx.Response) -> bool:
+    """Whether the server recorded a deferred wake as a notice instead of running it."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return False
+    return isinstance(body, dict) and body.get(DEFERRED_WAKE_NOT_RUN_KEY) is True
 
 
 # Bounded retry budget for the sub-agent wake POST. The wake is the sole
@@ -1373,6 +1445,29 @@ async def _deliver_subagent_wake_post(
     stable_id: str | None = None,
 ) -> bool:
     """
+    POST a sub-agent wake notice; see :func:`_post_subagent_wake`.
+
+    :returns: ``True`` unless every attempt failed; a wake recorded as not run
+        counts as delivered, so it is never resent.
+    """
+    outcome = await _post_subagent_wake(
+        server_client, parent_id, notice, created_by=created_by, stable_id=stable_id
+    )
+    return outcome is not WakeOutcome.FAILED
+
+
+async def _post_subagent_wake(
+    server_client: httpx.AsyncClient,
+    parent_id: str,
+    notice: str,
+    *,
+    created_by: str | None = None,
+    stable_id: str | None = None,
+    deadline: float | None = None,
+    eligible: Callable[[], bool] | None = None,
+    question_wake: ChildQuestionWake | None = None,
+) -> WakeOutcome:
+    """
     POST a sub-agent wake notice with a bounded retry on transient failure.
 
     httpx does not raise on a non-2xx response, so a real 503
@@ -1392,95 +1487,148 @@ async def _deliver_subagent_wake_post(
         turn, if known.
     :param stable_id: The trigger's identity, reused across redelivery calls. If omitted,
         one identity is allocated for this call's retry loop.
-    :returns: ``True`` if a 2xx was confirmed, ``False`` if every attempt
-        failed (transport error, timeout, or non-2xx response).
+    :param deadline: A question's absolute expiry, bounding all sends and waits.
+    :param eligible: Rechecked immediately before every HTTP attempt, including 429 resends.
+    :returns: ``DELIVERED`` if a 2xx was confirmed, ``NOT_RUN`` if the server
+        recorded the wake as a notice because its actor lost edit access, and
+        ``FAILED`` if every attempt failed (transport error, timeout, or non-2xx
+        response), or ``INELIGIBLE`` once a question expires or is disabled.
     """
     from omnigent.util.http_retry import wait_out_rate_limits
 
     stable_id = stable_id or uuid.uuid4().hex
     attribution_created_by = created_by
-    for attempt in range(1, _WAKE_POST_MAX_ATTEMPTS + 1):
-        try:
-            # A 429 comes before the server parks the POST at an ASK gate, so
-            # re-sending the same stable_id can't raise a second approval card.
-            resp = await wait_out_rate_limits(
-                functools.partial(
-                    server_client.post,
-                    f"/v1/sessions/{parent_id}/events",
-                    json={
-                        "type": "message",
-                        "data": {
-                            "role": "user",
-                            "stable_id": stable_id,
-                            "content": [{"type": "input_text", "text": notice}],
+    timeout = asyncio.timeout(max(0.0, deadline - time.time()) if deadline is not None else None)
+    try:
+        async with timeout:
+            for attempt in range(1, _WAKE_POST_MAX_ATTEMPTS + 1):
+                try:
+                    # A 429 comes before the server parks the POST at an ASK gate, so
+                    # re-sending the same stable_id can't raise a second approval card.
+                    send = functools.partial(
+                        server_client.post,
+                        f"/v1/sessions/{parent_id}/events",
+                        json={
+                            "type": "message",
+                            **(
+                                {"question_wake": question_wake.model_dump()}
+                                if question_wake
+                                else {}
+                            ),
+                            "data": {
+                                "role": "user",
+                                "stable_id": stable_id,
+                                "content": [{"type": "input_text", "text": notice}],
+                                **(
+                                    {"origin": DEFERRED_WAKE_ORIGIN}
+                                    if attribution_created_by is not None
+                                    else {}
+                                ),
+                            },
+                            **(
+                                {"created_by": attribution_created_by}
+                                if attribution_created_by is not None
+                                else {}
+                            ),
                         },
-                        **(
-                            {"created_by": attribution_created_by}
-                            if attribution_created_by is not None
-                            else {}
-                        ),
-                    },
-                    # The server gates this injected wake at the parent's REQUEST
-                    # phase, which can PARK on a human ASK (e.g. session_cost_budget)
-                    # for up to the deciding policy's ``ask_timeout`` (default one
-                    # day). A 30s read budget severed that park after 30s → the
-                    # TimeoutError below retried → each retry re-posted the notice
-                    # and parked ANOTHER gate → duplicate approval cards, and the
-                    # gate never cleanly blocked. Hold the read budget at one day so
-                    # this POST waits for the real verdict (one held connection, one
-                    # card); fast connect so an unreachable parent runner still
-                    # fails out into the bounded retry below.
-                    timeout=_ASK_GATE_DELIVERY_TIMEOUT,
-                ),
-                budget_s=_WAKE_POST_RATE_LIMIT_BUDGET_S,
-            )
-            if resp.status_code == 429:
-                # Still rate limited after the whole wait: the bounded retries
-                # below are for 5xx and transport failures, not to stack on it.
-                _logger.debug(
-                    "Sub-agent wake POST for parent=%s still rate limited after %.0fs",
-                    parent_id,
-                    _WAKE_POST_RATE_LIMIT_BUDGET_S,
-                    extra={"session_id": runner_primary_session_id()},
-                )
-                return False
-            # Treat a non-2xx RESPONSE (e.g. a genuine 503 JSONResponse) as a
-            # failure — httpx does not raise on status by itself.
-            resp.raise_for_status()
-            return True
-        except (TimeoutError, httpx.HTTPError) as exc:
-            if (
-                attribution_created_by is not None
-                and isinstance(exc, httpx.HTTPStatusError)
-                and exc.response.status_code == 403
-            ):
-                _logger.debug(
-                    "Sub-agent wake POST attribution rejected for parent=%s; "
-                    "retrying without actor",
-                    parent_id,
-                    extra={"session_id": runner_primary_session_id()},
-                )
-                attribution_created_by = None
-                continue
-            last_attempt = attempt >= _WAKE_POST_MAX_ATTEMPTS
-            retryable = isinstance(exc, asyncio.TimeoutError) or _wake_post_is_retryable(exc)
-            _logger.debug(
-                "Sub-agent wake POST attempt %d/%d for parent=%s failed (retryable=%s): %r",
-                attempt,
-                _WAKE_POST_MAX_ATTEMPTS,
-                parent_id,
-                retryable,
-                exc,
-                extra={"session_id": runner_primary_session_id()},
-            )
-            if last_attempt or not retryable:
-                return False
-            delay_s = min(
-                _WAKE_POST_RETRY_BASE_DELAY_S * (2 ** (attempt - 1)),
-                _WAKE_POST_RETRY_MAX_DELAY_S,
-            )
-            await _wake_retry_sleep(delay_s)
-    return False
+                        # The server gates this injected wake at the parent's REQUEST
+                        # phase, which can PARK on a human ASK (e.g. session_cost_budget)
+                        # for up to the deciding policy's ``ask_timeout`` (default one
+                        # day). A 30s read budget severed that park after 30s → the
+                        # TimeoutError below retried → each retry re-posted the notice
+                        # and parked ANOTHER gate → duplicate approval cards, and the
+                        # gate never cleanly blocked. Hold the read budget at one day so
+                        # this POST waits for the real verdict (one held connection, one
+                        # card); fast connect so an unreachable parent runner still
+                        # fails out into the bounded retry below.
+                        timeout=_ASK_GATE_DELIVERY_TIMEOUT,
+                    )
+
+                    async def send_if_eligible(
+                        send: Callable[[], Awaitable[httpx.Response]] = send,
+                    ) -> httpx.Response:
+                        if (eligible is not None and not eligible()) or (
+                            deadline is not None and time.time() >= deadline
+                        ):
+                            raise _WakeIneligible
+                        return await send()
+
+                    rate_limit_budget = _WAKE_POST_RATE_LIMIT_BUDGET_S
+                    if deadline is not None:
+                        rate_limit_budget = min(
+                            rate_limit_budget, max(0.0, deadline - time.time())
+                        )
+                    resp = await wait_out_rate_limits(send_if_eligible, budget_s=rate_limit_budget)
+                    if resp.status_code == 429:
+                        # Still rate limited after the whole wait: the bounded retries
+                        # below are for 5xx and transport failures, not to stack on it.
+                        _logger.debug(
+                            "Sub-agent wake POST for parent=%s still rate limited after %.0fs",
+                            parent_id,
+                            _WAKE_POST_RATE_LIMIT_BUDGET_S,
+                            extra={"session_id": runner_primary_session_id()},
+                        )
+                        return WakeOutcome.FAILED
+                    # Treat a non-2xx RESPONSE (e.g. a genuine 503 JSONResponse) as a
+                    # failure — httpx does not raise on status by itself.
+                    resp.raise_for_status()
+                    if attribution_created_by is not None and wake_response_not_run(resp):
+                        return WakeOutcome.NOT_RUN
+                    return WakeOutcome.DELIVERED
+                except (TimeoutError, httpx.HTTPError) as exc:
+                    if (
+                        question_wake is not None
+                        and isinstance(exc, httpx.HTTPStatusError)
+                        and exc.response.status_code == 409
+                    ):
+                        try:
+                            error = exc.response.json().get("error")
+                        except (ValueError, AttributeError):
+                            error = None
+                        if isinstance(error, dict) and error.get("question_wake_not_run") is True:
+                            return WakeOutcome.INELIGIBLE
+                    if (
+                        attribution_created_by is not None
+                        and isinstance(exc, httpx.HTTPStatusError)
+                        and exc.response.status_code == 403
+                    ):
+                        _logger.debug(
+                            "Sub-agent wake POST attribution rejected for parent=%s; "
+                            "retrying without actor",
+                            parent_id,
+                            extra={"session_id": runner_primary_session_id()},
+                        )
+                        attribution_created_by = None
+                        continue
+                    last_attempt = attempt >= _WAKE_POST_MAX_ATTEMPTS
+                    retryable = isinstance(exc, asyncio.TimeoutError) or _wake_post_is_retryable(
+                        exc
+                    )
+                    _logger.debug(
+                        "Sub-agent wake POST attempt %d/%d for parent=%s "
+                        "failed (retryable=%s): %r",
+                        attempt,
+                        _WAKE_POST_MAX_ATTEMPTS,
+                        parent_id,
+                        retryable,
+                        exc,
+                        extra={"session_id": runner_primary_session_id()},
+                    )
+                    if last_attempt or not retryable:
+                        return WakeOutcome.FAILED
+                    delay_s = min(
+                        _WAKE_POST_RETRY_BASE_DELAY_S * (2 ** (attempt - 1)),
+                        _WAKE_POST_RETRY_MAX_DELAY_S,
+                    )
+                    await _wake_retry_sleep(delay_s)
+            return WakeOutcome.FAILED
+
+    except _WakeIneligible:
+        return WakeOutcome.INELIGIBLE
+    except TimeoutError:
+        if timeout.expired():
+            return WakeOutcome.INELIGIBLE
+        raise
 
 
 def _subagent_delivery_not_confirmed_response(
