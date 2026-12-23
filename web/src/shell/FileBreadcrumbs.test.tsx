@@ -103,13 +103,13 @@ describe("FileBreadcrumbs", () => {
     expect(tree).toHaveAttribute("data-reveal", reveal);
   });
 
-  it("starts a workspace file's path with a / that shows every file, where the viewer can", () => {
+  it("starts a workspace file's path with a root that shows every file, where the viewer can", () => {
     const onShowAllFiles = vi.fn();
     const { breadcrumbs } = renderBreadcrumbs("src/viewer.ts", { onShowAllFiles });
     fireEvent.click(within(breadcrumbs).getByRole("button", { name: "Show all files" }));
     expect(onShowAllFiles).toHaveBeenCalledOnce();
     cleanup();
-    // A file outside the workspace has no / for the workspace's files.
+    // A file outside the workspace has no root for the workspace's files.
     renderBreadcrumbs("/tmp/notes.md", { onShowAllFiles });
     expect(screen.queryByRole("button", { name: "Show all files" })).toBeNull();
     cleanup();
