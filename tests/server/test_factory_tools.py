@@ -1393,7 +1393,7 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
 
 @pytest.mark.parametrize("asker_level", [LEVEL_EDIT, LEVEL_MANAGE], ids=["editor", "manager"])
 async def test_restart_preserves_work_and_owner_before_archiving(
-    restart_case, db_uri: str, asker_level: int
+    restart_case, db_uri: str, asker_level: int, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Editor and Manager asks keep the Lead's owner authority through real Stop/fork."""
     from omnigent.factory.identity_sessions import _identity_lifecycle_lock
@@ -1422,6 +1422,8 @@ async def test_restart_preserves_work_and_owner_before_archiving(
             await resume.wait()
 
         case.on_stop = stop
+        caplog.set_level("INFO")
+        caplog.clear()
         replacing = asyncio.create_task(case.replace())
         await poll_until_async(
             lambda: stopped.is_set() or replacing.done(), timeout_s=5, interval_s=0.01
@@ -1475,6 +1477,15 @@ async def test_restart_preserves_work_and_owner_before_archiving(
         )
         paths = [path for path, _ in case.wire]
         assert paths.index(f"/v1/sessions/{old.id}/events") < paths.index("/v1/sessions")
+        # The restart reports its successor once; the Start that waited for it resumes it.
+        assert sorted(
+            (record.event_name, getattr(record, "session_id", None))
+            for record in caplog.records
+            if getattr(record, "event_name", "").startswith("factory_role_session_")
+        ) == [
+            ("factory_role_session_resumed", successor.id),
+            ("factory_role_session_started", successor.id),
+        ]
         failed, error = await case.replace()
         assert (
             failed and "current session ID" in error and case.ids() - case.before == {successor.id}
@@ -1928,7 +1939,9 @@ async def test_restart_reports_failure_without_partial_successor(
 
 
 @pytest.mark.parametrize("binding", ["bound", "unbound"])
-async def test_cancelled_restart_finishes_once(restart_case, db_uri: str, binding: str) -> None:
+async def test_cancelled_restart_finishes_once(
+    restart_case, db_uri: str, binding: str, caplog: pytest.LogCaptureFixture
+) -> None:
     """A cancelled caller cannot abandon replacement or make a stale retry replace it again."""
     import threading
 
@@ -1940,6 +1953,8 @@ async def test_cancelled_restart_finishes_once(restart_case, db_uri: str, bindin
 
     async with restart_case() as case:
         before = routes_core._unattended_work.copy()
+        caplog.set_level("INFO")
+        caplog.clear()
         fake = None
         if binding == "unbound":
             fake = _configure_managed_project(case, db_uri)
@@ -1984,6 +1999,12 @@ async def test_cancelled_restart_finishes_once(restart_case, db_uri: str, bindin
             case.project, case.role
         ).active_session_id
         assert case.ids() - case.before == {active} and active != case.source
+        # The restart outlives its cancelled caller and reports its replacement once.
+        assert [
+            (record.event_name, record.session_id)
+            for record in caplog.records
+            if getattr(record, "event_name", "").startswith("factory_role_session_")
+        ] == [("factory_role_session_started", active)]
         if fake is not None:
             launch = case.app.state.managed_launches.get(active)
             if launch is not None:

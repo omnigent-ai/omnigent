@@ -695,6 +695,16 @@ async def _replace_identity_session(
         )
 
     async def replace_current() -> tuple[str, bool]:
+        # The restart outlives a cancelled caller, so it reports its own outcome.
+        attempt["deferred"] = True
+        with _identity_session_attempt(
+            factory, caller, identity_id, trigger=attempt["_trigger"], session_id=session.id
+        ) as restart:
+            replacement_id, old_archived = await restart_work(restart)
+            restart["session_id"] = replacement_id
+        return replacement_id, old_archived
+
+    async def restart_work(restart: dict[str, Any]) -> tuple[str, bool]:
         authority = RoleSessionAuthority.capture()
         scope = await asyncio.to_thread(request.app.state.factory_owner_scope, project.user_id)
         with ExitStack() as stack:
@@ -739,7 +749,7 @@ async def _replace_identity_session(
             factory,
             replace(caller, project=current_project),
             identity_id,
-            attempt=attempt,
+            attempt=restart,
         )
         return started["session_id"], old_archived
 
@@ -1149,6 +1159,7 @@ async def _start_identity_session(
     expected, create_request = await asyncio.to_thread(
         factory.identities.prepare_session_start, project.id, identity_id, prepare
     )
+    candidate: str | None = None
     if isinstance(create_request, RoleSessionReply):
         await require_starter_access()
         started = await _ready_role_session(factory, project.id, snapshot.id, create_request)
@@ -1180,6 +1191,8 @@ async def _start_identity_session(
             authority.generation if authority else None,
             create_request.start_key,
         )
+        # A retry joining an earlier attempt's late start shares that start's one report.
+        joining = factory.role_start_report(key)
         pending = asyncio.create_task(role_sessions.create(create_request))
 
         async def finish_pending() -> None:
@@ -1210,16 +1223,19 @@ async def _start_identity_session(
                             raise
             if remote:
                 ready = ready.model_copy(update={"joined": True})
+            candidate = ready.session_id
             ready = await _adopt_role_session(
                 factory, role_sessions, project.id, snapshot.id, expected, ready
             )
-            if factory.claim_role_start_report(key, ready.session_id):
+            if factory.claim_role_start_report(factory.role_start_report(key)):
                 factory.record_identity_session_started(
                     project_id=project.id,
                     user_id=None if caller.source_session_id else caller.user_id,
                     identity_id=snapshot.id,
                     session_id=ready.session_id,
-                    created=ready.session_id != snapshot.active_session_id,
+                    # Losing the bind returns another attempt's session, which this one joined.
+                    created=ready.session_id == candidate
+                    and ready.session_id != snapshot.active_session_id,
                     trigger=trigger,
                 )
 
@@ -1247,14 +1263,16 @@ async def _start_identity_session(
                 "The role session is still starting; retry the request",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             ) from exc
-        attempt["session_id"] = started.session_id
+        attempt["session_id"] = candidate = started.session_id
         started = await _adopt_role_session(
             factory, role_sessions, project.id, snapshot.id, expected, started
         )
-        if not factory.claim_role_start_report(key, started.session_id):
+        if not factory.claim_role_start_report(joining):
             attempt["deferred"] = True
-    # A resume returns the session that was bound before; a split plane's join can be new.
-    attempt["_resumed"] = started.session_id == snapshot.active_session_id
+    # A resume returns the bound session or another attempt's; a split plane's join can be new.
+    attempt["_resumed"] = started.session_id == snapshot.active_session_id or (
+        candidate is not None and started.session_id != candidate
+    )
     result = {
         "object": "project.identity.session",
         "identity_id": api_identity_id(snapshot.id),

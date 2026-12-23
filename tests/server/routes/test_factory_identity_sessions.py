@@ -1764,13 +1764,17 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                     assert candidate.archived is (form == "inprocess")
                 else:
                     assert len(rows) == 1 and bound == rows[0].id and not rows[0].archived
+                events = [
+                    (record.event_name, getattr(record, "session_id", None))
+                    for record in caplog.records
+                    if getattr(record, "event_name", "").startswith("factory_role_session_")
+                ]
                 if state.startswith("deadline-retry"):
                     # The first Start, its retry and the late finisher report one start.
-                    assert [
-                        (record.event_name, record.session_id)
-                        for record in caplog.records
-                        if getattr(record, "event_name", "").startswith("factory_role_session_")
-                    ] == [("factory_role_session_started", bound)]
+                    assert events == [("factory_role_session_started", bound)]
+                if state == "deadline-lost":
+                    # The late start lost the bind, so it joined the winner's session.
+                    assert events == [("factory_role_session_resumed", winner.id)]
                 assert len(worktrees) == 1
             finally:
                 release.set()
@@ -3044,31 +3048,63 @@ async def test_factory_stop_telemetry(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    from unittest.mock import Mock, call
+
     client = client_for("factory")
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    factory = client._transport.app.state.factory
+    queue_usage = Mock()
+    monkeypatch.setattr(factory, "queue_usage", queue_usage)
+    caplog.set_level("INFO")
+
+    def role_events() -> list[Any]:
+        return [
+            record
+            for record in caplog.records
+            if getattr(record, "event_name", "").startswith("factory_role_session_")
+        ]
+
+    def stop() -> Any:
+        return client.post(
+            f"/v1/projects/{project_id}/identities/orchestrator/session/stop", headers=HEADERS
+        )
+
+    # Start, Stop, then Start again: the restart reuses the session and counts as a resume.
     response = await _start(client, project_id, "orchestrator")
     assert response.status_code == 200, response.text
     session_id = response.json()["session_id"]
+    stopped = await stop()
+    assert stopped.status_code == 200, stopped.text
+    restarted = await _start(client, project_id, "orchestrator")
+    assert restarted.status_code == 200, restarted.text
+    assert restarted.json()["session_id"] == session_id
+    assert [(record.event_name, record.session_id) for record in role_events()] == [
+        ("factory_role_session_started", session_id),
+        ("factory_role_session_stopped", session_id),
+        ("factory_role_session_resumed", session_id),
+    ]
+    assert queue_usage.call_args_list == 2 * [
+        call(
+            "session.started",
+            project_id=project_id,
+            user_id=ALICE,
+            session_id=session_id,
+            subject_id=LEAD_IDENTITY_UUID,
+        )
+    ]
     private_prompt = "Private stop ticket text"
 
     async def fail_stop(*args: Any, **kwargs: Any) -> None:
         await kwargs["before_stop"]()
         raise OmnigentError(private_prompt, code=ErrorCode.RUNNER_UNAVAILABLE)
 
-    caplog.set_level("INFO")
     for succeeds in (True, False):
         if not succeeds:
             monkeypatch.setattr(client._transport.app.state, "role_session_stop", fail_stop)
         caplog.clear()
-        stopped = await client.post(
-            f"/v1/projects/{project_id}/identities/orchestrator/session/stop", headers=HEADERS
-        )
+        stopped = await stop()
         assert stopped.status_code == (200 if succeeds else 503), stopped.text
-        [record] = [
-            record
-            for record in caplog.records
-            if getattr(record, "event_name", "").startswith("factory_role_session_")
-        ]
+        [record] = role_events()
         assert record.event_name == "factory_role_session_stopped"
         assert record.levelname == ("INFO" if succeeds else "WARNING")
         assert record.session_id == session_id
