@@ -1,9 +1,20 @@
 import { useQuery } from "@tanstack/react-query";
-import type { IdentityPage } from "@/lib/factoryApi";
+import type { FactorySettings, IdentityPage } from "@/lib/factoryApi";
 import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import { reviewerAssignmentSupported } from "./FactoryTeamDialog";
 
 export const REVIEWER_SETUP_ATTENTION = "Reviewer not set";
+
+/**
+ * The review stage's name: `null` when the project has none, `undefined` when an older
+ * server omits it.
+ */
+export function resolveReviewStageName(
+  settings: Pick<FactorySettings, "review_stage" | "stages">,
+): string | null | undefined {
+  if (settings.review_stage === undefined) return undefined;
+  return settings.stages.stages.find((stage) => stage.id === settings.review_stage)?.name ?? null;
+}
 
 function configuredReviewerIds(page: IdentityPage): string[] {
   if (page.reviewer_identity_ids !== undefined) return page.reviewer_identity_ids;
