@@ -78,10 +78,12 @@ class ImportCliTestCase(unittest.TestCase):
         self.enterContext(mock.patch("httpx.post", side_effect=_post))
 
     def env(self) -> dict[str, str | None]:
-        """A throwaway HOME, with the harness home overrides an ambient shell may set unset."""
+        """A throwaway HOME, with the harness home and server-token overrides an ambient
+        shell may set unset."""
         return {
             "HOME": str(self.home),
             "OMNIGENT_CONFIG_HOME": str(self.home / ".omnigent"),
+            "OMNIGENT_REMOTE_AUTH_TOKEN": None,
             **dict.fromkeys(_HARNESS_HOME_VARS),
         }
 
@@ -339,7 +341,10 @@ class ImportCliStaleHostHintTest(ImportCliTestCase):
                 self.replies[_IDS[2]] = _response(401, {"detail": "Authentication required"})
                 raised = self._raised(*args)
                 assert suppresses_recovery_hint(raised)
-                assert "Check which profile or workspace minted it" in str(raised)
+                message = str(raised)
+                assert "DATABRICKS_CONFIG_PROFILE" in message, message
+                assert f"login {_BASE}`" in message, message
+                assert "OMNIGENT_REMOTE_AUTH_TOKEN" not in message, message
 
     def test_rejected_credential_hint_omits_url_userinfo(self) -> None:
         from omnigent.cli import _rejected_import_credential_hint
