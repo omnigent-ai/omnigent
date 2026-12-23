@@ -182,7 +182,7 @@ def test_sign_offs_count_approvals_and_withdrawals_without_names(
             factory,
             owner,
             filed["id"],
-            key=view["approvals"][0]["key"],
+            id=view["approvals"][0]["id"],
             snapshot=view["snapshot"],
             withdraw=withdraw,
         )

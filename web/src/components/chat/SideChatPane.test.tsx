@@ -4267,7 +4267,9 @@ describe("side-chat Factory question tray", () => {
     expect(composerCard()).toHaveClass("ring-brand-accent");
     expect(input()).toHaveValue("The billing service");
     expect(suggestionNote()).toBeVisible();
-    expect(composerCard()).toHaveClass(COMPOSER_SUGGESTION_TEXT_CLASS);
+    expect(composerCard()).toHaveClass("[&_.composer-input-text]:text-foreground");
+    expect(input()).toBeEnabled();
+    expect(input()).not.toHaveAttribute("readonly");
 
     fireEvent.click(screen.getByTestId("side-chat-send"));
     await waitFor(() => expect(entry.getState().pendingUserMessages).toHaveLength(1));
