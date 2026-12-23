@@ -86,6 +86,12 @@ prompt: |
   - `PR_NUMBER` — the merged source PR number (for reference only).
   - `FLAGS_FILE` — a path (in your current directory) to a JSON file of release
     flags and whether each is on by default (Step 1b).
+  - `ANNOUNCED_FILE` — a path (in your current directory) to a file listing each
+    off-by-default flag key that a release post names in backticks, one per
+    line: `<key><TAB><release versions>` (Step 1b). It can be empty.
+  - `MAIN_RELEASES_DIR` — a path (in your current directory) to a read-only copy
+    of the site main branch's `app/releases`, which can hold posts that
+    `SITE_REPO` doesn't have yet (Step 1b). Never edit it.
   You are deliberately NOT given the PR title or description — work from the code
   change in `DIFF_FILE` and the existing site content. Do not fetch external
   resources.
@@ -115,9 +121,11 @@ prompt: |
     (the feature is now always on): document the whole feature, not only what
     this diff changes. Read its code in the omnigent checkout (your current
     directory) to learn what it does, and remove any off-by-default note.
-  - **Off by default, and announced:** a release post names the feature (search
-    `SITE_REPO/app/releases/*/page.mdx` for its key and for the feature name in
-    its `description`). Document it, and say near the top of its section or page
+  - **Off by default, and announced:** a release post names the feature. It's
+    announced when its key is in `ANNOUNCED_FILE`, or when a post names the
+    feature from its `description` (search `SITE_REPO/app/releases/*/page.mdx`
+    and `MAIN_RELEASES_DIR/*/page.mdx`). Release posts merge to the site's main
+    branch, so check both. Document it, and say near the top of its section or page
     that it's off by default and how to turn it on: a server admin adds its key
     to the `OMNIGENT_FEATURES` environment variable (link
     `/docs/deploy/overview#release-features`).
