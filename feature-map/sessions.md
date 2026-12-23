@@ -320,15 +320,14 @@ the header menu), and each place is a separate entry point.
   (`web/src/shell/NewProjectButton.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
   **Config → Agent teams → Routing** has the single **Reviewer** section above,
-  with no separate setup card. Only when an enabled, required, undelegated technical
-  review (`approved`) rule exists and no reviewer is set does the owner see a dot on
+  with no separate setup card. Only when the project has a review stage (the settings'
+  non-empty `review_stage`) and no reviewer is set does the owner see a dot on
   the rail's **Team** tab (on phones, on the header's ⋯ menu and its **Team** item).
   Attention uses the short label **Reviewer not set**, so the tab reads
   **Team: Reviewer not set**.
-  A Review stage alone does not trigger it. Rules with named people or human access
-  roles as approvers do not trigger it either; absent or empty approvers leave the
-  rule undelegated. The notice uses work rules from the existing settings observers,
-  with no additional settings observer or polling.
+  Approval rules don't affect it. With no review stage, or on an older server that
+  doesn't report one, there's no notice. It reads `review_stage` from the existing
+  settings observers, with no additional settings observer or polling.
   The Team tool starts with **No reviewer: you review changes yourself.** Its
   **Choose reviewer** button opens **Config → Agent teams → Routing** and focuses
   the picker in that **Reviewer** section (or Routing in the legacy Team dialog).
