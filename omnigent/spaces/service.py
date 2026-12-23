@@ -2898,7 +2898,11 @@ class SpaceService:
         home_id, checked_project_id = home if home is not None else (None, None)
         # A session the Home check just validated needs no second check for the registration.
         result = self._registered_space_session(
-            space, permissions, validated=home_id, checked_project_id=checked_project_id
+            space,
+            permissions,
+            validated=home_id,
+            checked_project_id=checked_project_id,
+            home_checked=project_id is not None,
         )
         if project_id is not None:
             result["home_session_id"] = home_id
@@ -2911,6 +2915,7 @@ class SpaceService:
         *,
         validated: str | None = None,
         checked_project_id: str | None = None,
+        home_checked: bool = False,
     ) -> dict:
         record = self._viewer_record(space)
         if record is None:
@@ -2920,7 +2925,11 @@ class SpaceService:
             isinstance(session_id, str)
             and session_id != validated
             and not self._takes_space_actions(
-                space, permissions, session_id, checked_project_id=checked_project_id
+                space,
+                permissions,
+                session_id,
+                checked_project_id=checked_project_id,
+                home_checked=home_checked,
             )
         ):
             # A deleted or archived session, or one since shared with edit access, no longer
@@ -2969,10 +2978,12 @@ class SpaceService:
         session_id: str,
         *,
         checked_project_id: str | None = None,
+        home_checked: bool = False,
     ) -> bool:
         # Resolve from the session for clients that send only session_id. Never persist
         # an authorization: Home, router binding, caps and grants are checked on each request.
-        if checked_project_id is not None:
+        # A Home check this request already made and refused isn't repeated.
+        if checked_project_id is not None or home_checked:
             return self._takes_actions(session_id, checked_project_id=checked_project_id)
         home = self._home_session(space, permissions, None, session_id=session_id)
         if home is not None:
