@@ -23,23 +23,18 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 
 from omnigent.harnesses.claude_native.bridge import (
     ClaudeTranscriptItem,
-    RewindConfirmation,
     _transcript_items_from_entry,
-    prompt_matches_quote,
 )
 
 # Records read before the cursor to find the prompt that precedes a new one.
-# A longer turn is not compared, so a rewind inside it waits for the dialog signal.
+# A longer turn is not compared, so a rewind inside it is not found.
 _LOOKBACK_BYTES = 4 * 1024 * 1024
 # Unforwarded records read looking for prompts.
 _TAIL_SCAN_BYTES = 8 * 1024 * 1024
-# Slack on the dialog's own rounding of "32s ago" plus the lag before it is read.
-_AGE_SLACK_SECONDS = 10.0
 
 
 @dataclass(frozen=True)
@@ -391,108 +386,11 @@ def examined_end(path: Path, *, cursor: int, end: int) -> int:
     return min(boundary, end)
 
 
-def first_continuation_offset(
-    path: Path, *, cursor: int, end: int, parent_uuid: str | None, agent_name: str
-) -> int | None:
-    """
-    Find the first prompt in ``[cursor, end)`` that continues from *parent_uuid*.
-
-    :param path: Claude transcript path.
-    :param cursor: Byte offset up to which records are already forwarded.
-    :param end: Snapshot end.
-    :param parent_uuid: The record the rewound conversation continues from, or
-        ``None`` for one that opens the conversation.
-    :param agent_name: Agent name the parser stamps on items.
-    :returns: Byte offset of that prompt, or ``None`` when it has not been written.
-    """
-    try:
-        for record in _read_records(path, cursor, min(end, cursor + _TAIL_SCAN_BYTES)):
-            if (
-                human_prompt_item(record.entry, offset=record.offset, agent_name=agent_name)
-                and _parent_uuid(record.entry) == parent_uuid
-            ):
-                return record.offset
-    except OSError:
-        return None
-    return None
-
-
 def _next_line_start(path: Path, offset: int) -> int:
     with path.open("rb") as handle:
         handle.seek(offset)
         handle.readline()
         return handle.tell()
-
-
-def find_confirmed_rewind(
-    path: Path,
-    confirmation: RewindConfirmation,
-    *,
-    observed_at: float,
-    end: int,
-    agent_name: str,
-) -> RewindPoint | None:
-    """
-    Find the rewind a confirmation dialog on the pane asked for.
-
-    The dialog quotes the prompt it rewinds to and how long ago it was sent.
-    Of the prompts on the live conversation, the one whose text and age agree
-    is the one rewound away. Several that agree are left alone rather than
-    guessed at; the next prompt then shows the rewind exactly.
-
-    :param path: Claude transcript path.
-    :param confirmation: The dialog the pane showed.
-    :param observed_at: Unix time the dialog was read.
-    :param end: Snapshot end; records from here on are not looked at.
-    :param agent_name: Agent name the parser stamps on items.
-    :returns: The point before that prompt, or ``None`` when no single prompt matches.
-    """
-    parents: dict[str, str | None] = {}
-    prompts: list[tuple[str, int, float | None, str, AbandonedPrompt]] = []
-    leaf: str | None = None
-    for record in _read_records(path, 0, end):
-        uuid = _chained_uuid(record.entry)
-        if uuid is None:
-            continue
-        parents[uuid] = _parent_uuid(record.entry)
-        leaf = uuid
-        item = human_prompt_item(record.entry, offset=record.offset, agent_name=agent_name)
-        if item is None:
-            continue
-        _, items = _transcript_items_from_entry(
-            record.entry,
-            line_number=0,
-            record_offset=record.offset,
-            agent_name=agent_name,
-            current_response_id=None,
-        )
-        abandoned = _abandoned_prompt(record, items)
-        if abandoned is not None:
-            prompts.append(
-                (uuid, record.offset, _record_time(record.entry), _prompt_text(item), abandoned)
-            )
-    live: set[str] = set()
-    cursor = leaf
-    while cursor is not None and cursor not in live:
-        live.add(cursor)
-        cursor = parents.get(cursor)
-    matches = [
-        (uuid, offset, abandoned)
-        for uuid, offset, sent_at, text, abandoned in prompts
-        if uuid in live
-        and prompt_matches_quote(text, confirmation.prompt)
-        and _age_agrees(confirmation, sent_at, observed_at)
-    ]
-    if len(matches) != 1:
-        return None
-    uuid, offset, abandoned = matches[0]
-    parent = parents.get(uuid)
-    if parent is None:
-        return RewindPoint(None, None, abandoned)
-    point = _point_before(path, parent, end=offset, agent_name=agent_name)
-    if point is None:
-        return None
-    return RewindPoint(point.kept_response_id, point.parent_uuid, abandoned)
 
 
 def _prompt_text(item: ClaudeTranscriptItem) -> str:
@@ -503,24 +401,3 @@ def _prompt_text(item: ClaudeTranscriptItem) -> str:
         for part in parts
         if isinstance(part, dict) and isinstance(part.get("text"), str)
     )
-
-
-def _record_time(entry: dict[str, object]) -> float | None:
-    stamp = entry.get("timestamp")
-    if not isinstance(stamp, str):
-        return None
-    try:
-        return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return None
-
-
-def _age_agrees(
-    confirmation: RewindConfirmation, sent_at: float | None, observed_at: float
-) -> bool:
-    if confirmation.age_seconds is None or sent_at is None:
-        return True
-    shown = confirmation.age_seconds
-    unit = confirmation.age_unit_seconds
-    age = observed_at - sent_at
-    return shown - _AGE_SLACK_SECONDS <= age < shown + unit + _AGE_SLACK_SECONDS

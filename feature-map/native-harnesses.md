@@ -250,19 +250,20 @@ implements them separately, so a fix for one harness does not reach the others.
 - `claude-terminal-rewind`: Claude Code's own `/rewind` run in the terminal
   (Restore conversation) opens a fork of the session up to the last kept
   reply, moves the terminal to it, and sends chat viewers there with a notice on
-  the old session, which keeps the full conversation. The move follows the
-  confirmation dialog on the pane (read every couple of seconds with the other
-  pane signals) when the restored prompt appears in the input box, and
-  otherwise happens when the next prompt continues from an earlier record;
-  nothing is written to the transcript before that. A rewind to before the first
-  prompt continues in an empty fork of the same session, shared as it is. Rewinding only the code, summarizing,
-  or two identical prompts that fit the dialog are left for the next prompt.
-  Needs the server feature `terminal_rewind_continuation`; off, or on an older
-  server, a rewind is left as it was. To drive it: in the session's Terminal run
-  `/rewind`, pick a message, choose Restore conversation, and confirm. Check that
-  the chat moves to a new session holding history up to that point, that the old
-  session shows a notice linking to it, and, when the dialog was missed, that the
-  same happens once the next prompt is sent.
+  the old session, which keeps the full conversation. Claude writes nothing to
+  its transcript when it rewinds, and the pane's dialog and restored draft are
+  not trusted (a cancelled dialog looks the same), so the chat follows one
+  prompt later: when the next prompt continues from an earlier record. A rewind
+  to before the first prompt continues in an empty fork of the same session,
+  shared as it is. Rewinding only the code or summarizing is not a rewind. Needs
+  the server feature `terminal_rewind_continuation`; off, or on an older server,
+  a rewind is left as it was. If the terminal transfer's result is lost, the
+  session stops forwarding (a runner restart forwards again) until a new rewind
+  or a manual fix. To drive it: in the session's Terminal run `/rewind`, pick a
+  message, choose Restore conversation and confirm, then send the next prompt.
+  Check that the chat moves to a new session holding history up to that point and
+  the new prompt, and that the old session shows a notice linking to it. Cancelling
+  the dialog instead must leave the chat where it is.
 - `idle-reap`: a finished native pane left alone past the idle window closes
   with its forwarder, helper server and tool relay; the next message brings it
   back with the conversation. Kimi is exempt; live work and open prompts stay.

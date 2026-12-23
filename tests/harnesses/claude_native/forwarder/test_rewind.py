@@ -14,8 +14,6 @@ import pytest
 import omnigent.harnesses.claude_native.forwarder as forwarder
 from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_ID_LABEL_KEY,
-    PaneSignals,
-    RewindConfirmation,
     prepare_bridge_dir,
     read_active_session_id,
 )
@@ -94,12 +92,6 @@ class _Server:
         self.refuse_transfer = refuse_transfer
         # The transfer happens but its response never arrives.
         self.lose_transfer_response = lose_transfer_response
-        # Which session owns the live terminal, as the runner would say.
-        self.terminal_owner = "conv_old"
-        # Whether the transfer is refused or lost *before* it happens, not after.
-        self.lose_transfer_before_commit = False
-        # While set, the runner cannot say who owns the terminal.
-        self.terminal_unreadable = False
         # The transfer answers 429 this many times before it is acted on.
         self.transfer_rate_limits = 0
         # Paged answers for "the items just before the rewound prompt", by the ``after`` asked
@@ -160,19 +152,12 @@ class _Server:
         ):
             self.release_failures -= 1
             raise httpx.ConnectError("connection dropped", request=request)
-        if request.method == "GET" and "/resources/terminals/" in path:
-            if self.terminal_unreadable:
-                return httpx.Response(503, json={})
-            owner = path.split("/")[3]
-            return httpx.Response(200 if owner == self.terminal_owner else 404, json={})
         if request.method == "POST" and path.endswith("/transfer"):
             if self.transfer_rate_limits:
                 self.transfer_rate_limits -= 1
                 return httpx.Response(429, headers={"Retry-After": "0"}, json={})
             if self.refuse_transfer:
                 return httpx.Response(409, json={})
-            if not self.lose_transfer_before_commit:
-                self.terminal_owner = "conv_fork"
             if self.lose_transfer_response:
                 raise httpx.ReadTimeout("response lost", request=request)
             return httpx.Response(200, json={})
@@ -212,22 +197,18 @@ async def _rotate(server: _Server, bridge_dir: Path, state, dedupe) -> str | Non
 
 
 @pytest.mark.asyncio
-async def test_confirmed_rewind_forks_just_before_the_prompt_and_moves_the_terminal(
+async def test_rewinding_prompt_forks_just_before_it_and_moves_the_terminal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
-    The dialog's confirmation forks the session before the quoted prompt.
+    The prompt that continues from an earlier record forks the session before it.
 
     The fork keeps the source's title and its first turn, gets the live
     terminal's bridge id before the runner is bound so no second Claude
     launches, takes over the terminal, and the old session is told where it went.
     """
-    bridge_dir, transcript, _, state = _setup(tmp_path, monkeypatch, [])
+    bridge_dir, transcript, cursor, state = _setup(tmp_path, monkeypatch, [_REWORDED])
     dedupe = forwarder._ForwardDedupeState()
-    dedupe.rewind_confirmed = (
-        RewindConfirmation(prompt="second question", age_seconds=20),
-        time.time(),
-    )
     server = _Server()
 
     rotated = await _rotate(server, bridge_dir, state, dedupe)
@@ -265,13 +246,13 @@ async def test_confirmed_rewind_forks_just_before_the_prompt_and_moves_the_termi
     assert read_active_session_id(bridge_dir) == "conv_fork"
     saved = forwarder._read_forward_state(bridge_dir)
     assert saved is not None
-    assert saved.byte_offset == transcript.stat().st_size
+    assert saved.byte_offset == cursor
     assert saved.rewound_parent_uuid == "t1"
     assert saved.rewound_resume_offset == saved.byte_offset
 
 
 @pytest.mark.asyncio
-async def test_prompt_after_a_rewind_forks_once_even_when_the_dialog_was_missed(
+async def test_prompt_after_a_rewind_forks_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A prompt continuing from turn 1 is the exact signal; the cursor resumes at that prompt."""
@@ -308,12 +289,14 @@ async def test_rewind_before_the_first_prompt_is_an_empty_continuation_of_the_so
     access, instead of the source's sharing; the continuation fork copies no items and
     is shared as the source is.
     """
-    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [])
+    fresh_start = {
+        "type": "user",
+        "uuid": "p9",
+        "parentUuid": None,
+        "message": {"role": "user", "content": "a fresh start"},
+    }
+    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [fresh_start])
     dedupe = forwarder._ForwardDedupeState()
-    dedupe.rewind_confirmed = (
-        RewindConfirmation(prompt="first question", age_seconds=300, age_unit_seconds=1),
-        time.time(),
-    )
     server = _Server()
 
     rotated = await _rotate(server, bridge_dir, state, dedupe)
@@ -385,55 +368,33 @@ async def test_no_rewind_without_a_cursor_or_a_new_prompt(
     assert server.calls == []
 
 
-def _dialog(prompt: str = "second question") -> PaneSignals:
-    return PaneSignals(rewind_confirmation=RewindConfirmation(prompt=prompt, age_seconds=20))
+@pytest.mark.asyncio
+async def test_cancelled_dialog_and_a_matching_draft_do_not_fork(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Only the transcript says a rewind happened; what is typed in the pane never does.
 
-
-def test_restored_prompt_in_the_input_box_confirms_the_rewind() -> None:
-    """The dialog closing with its prompt back in the input box means it was restored."""
+    Opening the dialog, cancelling it and typing a draft that starts like the quoted
+    prompt changes nothing Claude remembers. The poll reads no pane text for this, and
+    when that draft is sent it continues the last record, an ordinary prompt: nothing
+    is forked, moved or re-cursored.
+    """
+    cancelled_then_typed = {
+        "type": "user",
+        "uuid": "p3",
+        "parentUuid": "t2",
+        "message": {"role": "user", "content": "second question, but worded differently"},
+    }
+    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [cancelled_then_typed])
+    server = _Server()
     dedupe = forwarder._ForwardDedupeState()
 
-    forwarder._track_rewind_confirmation(_dialog(), dedupe)
-    assert dedupe.rewind_pending is not None
-    assert dedupe.rewind_confirmed is None
+    assert await _rotate(server, bridge_dir, state, dedupe) is None
 
-    forwarder._track_rewind_confirmation(PaneSignals(composer_draft="second question"), dedupe)
-    assert dedupe.rewind_pending is None
-    assert dedupe.rewind_confirmed is not None
-    assert dedupe.rewind_confirmed[0].prompt == "second question"
-
-
-def test_dialog_closed_with_an_empty_input_box_is_given_up_on() -> None:
-    """``Never mind`` and Escape leave the input box empty, so nothing is confirmed."""
-    dedupe = forwarder._ForwardDedupeState()
-    forwarder._track_rewind_confirmation(_dialog(), dedupe)
-
-    for _ in range(forwarder._REWIND_RESTORE_POLLS):
-        forwarder._track_rewind_confirmation(PaneSignals(composer_draft=""), dedupe)
-
-    assert dedupe.rewind_pending is None
-    assert dedupe.rewind_confirmed is None
-
-
-def test_first_empty_input_frame_does_not_end_the_wait() -> None:
-    """Claude can draw an empty input box before the restored prompt appears."""
-    dedupe = forwarder._ForwardDedupeState()
-    forwarder._track_rewind_confirmation(_dialog(), dedupe)
-
-    forwarder._track_rewind_confirmation(PaneSignals(composer_draft=""), dedupe)
-    forwarder._track_rewind_confirmation(PaneSignals(composer_draft="second question"), dedupe)
-
-    assert dedupe.rewind_confirmed is not None
-
-
-def test_a_dialog_for_another_prompt_replaces_the_pending_one() -> None:
-    """Moving the selection re-quotes; the age is dated from the newest dialog."""
-    dedupe = forwarder._ForwardDedupeState()
-    forwarder._track_rewind_confirmation(_dialog("first question"), dedupe)
-    forwarder._track_rewind_confirmation(_dialog("second question"), dedupe)
-
-    assert dedupe.rewind_pending is not None
-    assert dedupe.rewind_pending[0].prompt == "second question"
+    assert server.calls == []
+    assert read_active_session_id(bridge_dir) != "conv_fork"
+    assert dedupe.rewind_halted is None
 
 
 @pytest.mark.asyncio
@@ -441,12 +402,8 @@ async def test_cut_is_the_response_the_server_stored_before_the_rewound_prompt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The fork keeps through the id the server holds, not the one the transcript implies."""
-    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [])
+    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [_REWORDED])
     dedupe = forwarder._ForwardDedupeState()
-    dedupe.rewind_confirmed = (
-        RewindConfirmation(prompt="second question", age_seconds=20),
-        time.time(),
-    )
     server = _Server(items_before=[{"id": "item_a", "response_id": "resp_stored_by_server"}])
 
     assert await _rotate(server, bridge_dir, state, dedupe) == "conv_fork"
@@ -490,11 +447,9 @@ async def test_cut_inside_history_a_cold_resume_rebuilt_is_found_from_the_items(
         byte_offset=end,
         cursor_fingerprint=forwarder._jsonl_cursor_fingerprint(transcript, end),
     )
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(_REWORDED) + "\n")
     dedupe = forwarder._ForwardDedupeState()
-    dedupe.rewind_confirmed = (
-        RewindConfirmation(prompt="second question", age_seconds=20),
-        time.time(),
-    )
     server = _Server(
         items=[
             {"id": "item_first", "response_id": "resp_first"},
@@ -515,29 +470,15 @@ async def test_prompt_written_after_the_snapshot_is_not_skipped_by_the_new_sessi
     """
     The new session's cursor is the snapshot the rewind was decided on.
 
-    The restored prompt is submitted right after the dialog is confirmed. The
-    cursor must stay before it, however far the file has grown since.
+    The cursor must stay at the prompt the rewind was decided on, however far the
+    file has grown since.
     """
-    bridge_dir, transcript, cursor, state = _setup(tmp_path, monkeypatch, [])
+    bridge_dir, transcript, cursor, state = _setup(tmp_path, monkeypatch, [_REWORDED])
     dedupe = forwarder._ForwardDedupeState()
-    dedupe.rewind_confirmed = (
-        RewindConfirmation(prompt="second question", age_seconds=20),
-        time.time(),
-    )
     plan = await _plan(state, dedupe)
     assert plan is not None
     with transcript.open("a", encoding="utf-8") as handle:
-        handle.write(
-            json.dumps(
-                {
-                    "type": "user",
-                    "uuid": "p3",
-                    "parentUuid": "t1",
-                    "message": {"role": "user", "content": "second question, reworded"},
-                }
-            )
-            + "\n"
-        )
+        handle.write(json.dumps({**_REWORDED, "uuid": "p4", "parentUuid": "p3"}) + "\n")
     server = _Server()
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(server), base_url="http://ap"
@@ -554,31 +495,6 @@ async def test_prompt_written_after_the_snapshot_is_not_skipped_by_the_new_sessi
     saved = forwarder._read_forward_state(bridge_dir)
     assert saved is not None
     assert saved.byte_offset == cursor < transcript.stat().st_size
-
-
-@pytest.mark.asyncio
-async def test_confirmed_rewind_resumes_at_a_prompt_already_written(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """When the restored prompt is already in the snapshot, the new session starts at it."""
-    new_prompt = {
-        "type": "user",
-        "uuid": "p3",
-        "parentUuid": "t1",
-        "message": {"role": "user", "content": "second question, reworded"},
-    }
-    _, _, cursor, state = _setup(tmp_path, monkeypatch, [new_prompt])
-    dedupe = forwarder._ForwardDedupeState()
-    dedupe.rewind_confirmed = (
-        RewindConfirmation(prompt="second question", age_seconds=20),
-        time.time(),
-    )
-
-    plan = await _plan(state, dedupe)
-
-    assert plan is not None
-    assert plan.resume_offset == cursor
-    assert plan.from_dialog
 
 
 @pytest.mark.asyncio
@@ -713,102 +629,12 @@ async def test_items_are_forwarded_only_up_to_the_snapshot(
     assert result.byte_offset == snapshot_end
 
 
-async def _reconcile(server: _Server, bridge_dir: Path, dedupe) -> str | None:
-    """Do what the next poll does about a rewind whose transfer result was lost."""
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(server), base_url="http://ap"
-    ) as client:
-        return await forwarder._reconcile_rewind_transfer(
-            client=client,
-            bridge_dir=bridge_dir,
-            dedupe=dedupe,
-            agent_name=_AGENT,
-        )
-
-
 _REWORDED = {
     "type": "user",
     "uuid": "p3",
     "parentUuid": "t1",
     "message": {"role": "user", "content": "second question, reworded"},
 }
-
-
-@pytest.mark.asyncio
-async def test_committed_transfer_with_a_lost_response_is_finished_on_the_next_poll(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """
-    The move commits but its response never arrives: the next poll finishes the rewind.
-
-    The fork is kept, not deleted, since it owns the live terminal. Asking which session
-    owns the terminal then completes the bridge, the cursor and the old session's notice
-    exactly as an answered transfer would have.
-    """
-    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [_REWORDED])
-    dedupe = forwarder._ForwardDedupeState()
-    server = _Server(lose_transfer_response=True)
-
-    assert await _rotate(server, bridge_dir, state, dedupe) is None
-
-    assert dedupe.rewind_transfer_pending is not None
-    assert not any(method == "DELETE" for method, _ in server.paths())
-    assert read_active_session_id(bridge_dir) != "conv_fork"
-
-    assert await _reconcile(server, bridge_dir, dedupe) == "conv_fork"
-
-    assert dedupe.rewind_transfer_pending is None
-    assert read_active_session_id(bridge_dir) == "conv_fork"
-    assert not any(method == "DELETE" for method, _ in server.paths())
-    patched_old = [
-        body
-        for method, path, body in server.calls
-        if method == "PATCH" and path == "/v1/sessions/conv_old"
-    ]
-    assert patched_old
-    assert patched_old[-1]["labels"] == {BRIDGE_ID_LABEL_KEY: "conv_old-cleared"}
-    assert any(
-        path == "/v1/sessions/conv_old/events" and body["type"] == "external_session_superseded"
-        for _, path, body in server.calls
-    )
-
-
-@pytest.mark.asyncio
-async def test_transfer_that_never_happened_removes_the_unplaced_fork(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A lost response with the old session still holding the terminal means nothing moved."""
-    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [_REWORDED])
-    dedupe = forwarder._ForwardDedupeState()
-    server = _Server(lose_transfer_response=True)
-    server.lose_transfer_before_commit = True
-
-    assert await _rotate(server, bridge_dir, state, dedupe) is None
-    assert await _reconcile(server, bridge_dir, dedupe) is None
-
-    assert dedupe.rewind_transfer_pending is None
-    assert ("DELETE", "/v1/sessions/conv_fork") in server.paths()
-    assert read_active_session_id(bridge_dir) != "conv_fork"
-
-
-@pytest.mark.asyncio
-async def test_undecided_transfer_is_asked_again_then_given_up_on(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """With neither session reporting the terminal, the fork is kept and asking is bounded."""
-    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [_REWORDED])
-    dedupe = forwarder._ForwardDedupeState()
-    server = _Server(lose_transfer_response=True)
-    server.lose_transfer_before_commit = True
-    server.terminal_owner = "nobody"
-
-    assert await _rotate(server, bridge_dir, state, dedupe) is None
-    for _ in range(forwarder._REWIND_RECONCILE_POLLS):
-        assert dedupe.rewind_transfer_pending is not None
-        assert await _reconcile(server, bridge_dir, dedupe) is None
-
-    assert dedupe.rewind_transfer_pending is None
-    assert not any(method == "DELETE" for method, _ in server.paths())
 
 
 def test_hooks_cutoff_is_taken_before_the_transcript_snapshot(
@@ -950,52 +776,43 @@ async def _run_poll_loop(
 
 
 @pytest.mark.asyncio
-async def test_poll_loop_forwards_nothing_while_the_terminal_owner_is_unknown(
+async def test_poll_loop_stays_halted_after_a_transfer_with_an_unknown_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
-    An unanswered transfer pauses forwarding; the continuation is posted once, to the fork.
+    An unanswered transfer halts forwarding for good; nothing goes to either session.
 
-    The transfer commits but its response is lost, and the runner cannot yet say who owns
-    the terminal. The branch's prompt and reply are already written, so forwarding on as
-    if nothing had been found would post them to the source and then, once the fork is
-    known to own the terminal, again to the fork.
+    The transfer commits but its response is lost. The branch's prompt and reply are
+    already written, so forwarding on would post them to the source while the fork owns
+    the terminal. The session stays halted however long it runs, makes no second fork,
+    and leaves the cursor and the bridge as they were.
     """
     bridge_dir, transcript, cursor, state = _setup(tmp_path, monkeypatch, _CONTINUATION)
     server = _Server(lose_transfer_response=True)
-    server.terminal_unreadable = True
+    started = time.monotonic()
 
-    def undecided_for_a_while() -> bool:
-        return (
-            sum(1 for m, p, _ in server.calls if m == "GET" and "/resources/terminals/" in p) >= 6
-        )
-
-    await _run_poll_loop(
-        server, bridge_dir, transcript, state, monkeypatch, until=undecided_for_a_while
-    )
-
-    assert ("POST", "/v1/sessions/conv_old/events") not in server.paths() or not any(
-        text in _posted_texts(server, "conv_old")
-        for text in ("second question, reworded", "a different answer")
-    )
-    assert read_active_session_id(bridge_dir) != "conv_fork"
-    assert forwarder._read_forward_state(bridge_dir).byte_offset == cursor
-
-    server.terminal_unreadable = False
     await _run_poll_loop(
         server,
         bridge_dir,
         transcript,
-        forwarder._read_forward_state(bridge_dir),
+        state,
         monkeypatch,
-        until=lambda: "a different answer" in _posted_texts(server, "conv_fork"),
+        until=lambda: (
+            time.monotonic() - started > 1.5
+            and any(p.endswith("/transfer") for _, p in server.paths())
+        ),
     )
 
-    assert read_active_session_id(bridge_dir) == "conv_fork"
-    assert _posted_texts(server, "conv_fork").count("second question, reworded") == 1
-    assert _posted_texts(server, "conv_fork").count("a different answer") == 1
-    assert "second question, reworded" not in _posted_texts(server, "conv_old")
-    assert "a different answer" not in _posted_texts(server, "conv_old")
+    assert not any(
+        text in _posted_texts(server, "conv_old")
+        for text in ("second question, reworded", "a different answer")
+    )
+    assert _posted_texts(server, "conv_fork") == []
+    assert sum(1 for m, p in server.paths() if m == "POST" and p.endswith("/fork")) == 1
+    assert sum(1 for m, p in server.paths() if m == "POST" and p.endswith("/transfer")) == 1
+    assert not any(method == "DELETE" for method, _ in server.paths())
+    assert read_active_session_id(bridge_dir) != "conv_fork"
+    assert forwarder._read_forward_state(bridge_dir).byte_offset == cursor
 
 
 @pytest.mark.asyncio
@@ -1033,39 +850,23 @@ async def test_a_transport_failure_after_the_transfer_still_finishes_the_rewind(
 
 
 @pytest.mark.asyncio
-async def test_finalization_that_fails_after_the_transfer_is_retried_not_dropped(
+async def test_finalization_that_fails_after_the_transfer_halts_and_keeps_the_fork(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A cursor write that fails once leaves the committed rewind pending, then completes it."""
+    """The terminal moved but the cursor could not be written: halt, never delete the fork."""
     bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [_REWORDED])
     dedupe = forwarder._ForwardDedupeState()
     server = _Server()
-    real_write = forwarder._write_forward_state_async
-    failures = [OSError("disk full")]
 
-    async def flaky(bridge: Path, forward_state: Any) -> None:
-        if failures:
-            raise failures.pop()
-        await real_write(bridge, forward_state)
+    async def failing(_bridge: Path, _forward_state: Any) -> None:
+        raise OSError("disk full")
 
-    monkeypatch.setattr(forwarder, "_write_forward_state_async", flaky)
+    monkeypatch.setattr(forwarder, "_write_forward_state_async", failing)
 
     assert await _rotate(server, bridge_dir, state, dedupe) is None
-    pending = dedupe.rewind_transfer_pending
-    assert pending is not None and pending.committed and pending.bridged
-    assert not pending.cursor_written
+
+    assert dedupe.rewind_halted is not None
     assert not any(method == "DELETE" for method, _ in server.paths())
-
-    assert await _reconcile(server, bridge_dir, dedupe) == "conv_fork"
-
-    assert dedupe.rewind_transfer_pending is None
-    assert forwarder._read_forward_state(bridge_dir).rewound_resume_offset is not None
-    assert any(
-        path == "/v1/sessions/conv_old/events"
-        and body.get("type") == "external_session_superseded"
-        for _, path, body in server.calls
-        if isinstance(body, dict)
-    )
 
 
 def test_a_backlog_past_what_rewind_looked_at_is_not_forwarded(
@@ -1230,10 +1031,6 @@ async def test_a_page_of_markers_after_the_last_reply_is_not_an_empty_history(
     ]
     bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [_REWORDED])
     dedupe = forwarder._ForwardDedupeState()
-    dedupe.rewind_confirmed = (
-        RewindConfirmation(prompt="second question", age_seconds=20),
-        time.time(),
-    )
     server = _Server()
     server.items_before_pages = {
         "*": {"data": markers, "has_more": True, "last_id": "mark_99"},
@@ -1260,10 +1057,6 @@ async def test_cut_is_unknown_when_the_markers_outlast_the_read_budget(
     markers = [{"id": f"mark_{n}", "type": "journal_marker", "response_id": ""} for n in range(5)]
     bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [_REWORDED])
     dedupe = forwarder._ForwardDedupeState()
-    dedupe.rewind_confirmed = (
-        RewindConfirmation(prompt="second question", age_seconds=20),
-        time.time(),
-    )
     server = _Server()
     server.items_before_pages = {"*": {"data": markers, "has_more": True, "last_id": "mark_4"}}
 
@@ -1299,11 +1092,9 @@ async def test_second_rewind_into_history_a_continuation_copied_is_placed_by_its
         byte_offset=end,
         cursor_fingerprint=forwarder._jsonl_cursor_fingerprint(transcript, end),
     )
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(_REWORDED) + "\n")
     dedupe = forwarder._ForwardDedupeState()
-    dedupe.rewind_confirmed = (
-        RewindConfirmation(prompt="second question", age_seconds=20),
-        time.time(),
-    )
 
     def user(item_id: str, response_id: str, text: str) -> dict[str, Any]:
         return {

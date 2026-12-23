@@ -37,14 +37,12 @@ from omnigent.harnesses.claude_native.bridge import (
     HookReadResult,
     PaneSignals,
     ResumeCostBaseline,
-    RewindConfirmation,
     TranscriptReadResult,
     _display_text,
     _transcript_items_from_entry,
     _transcript_timestamp,
     compute_transcript_cumulative_cost,
     inject_interrupt,
-    prompt_matches_quote,
     read_active_session_id,
     read_bridge_id,
     read_claude_context_state,
@@ -80,8 +78,6 @@ from omnigent.harnesses.claude_native.rewind import (
     RewindPoint,
     examined_end,
     find_branched_prompt,
-    find_confirmed_rewind,
-    first_continuation_offset,
 )
 from omnigent.harnesses.claude_native.status import sync_raw_status_context
 from omnigent.inner.hook_scripts.subagent_router import AGENT_TOOL_NAMES
@@ -204,12 +200,10 @@ _OBSERVER_HOOK_STDERR_READ_BYTES = 64 * 1024
 # every pane-derived signal; they change on a human action or a retry backoff,
 # so 2s of lag is imperceptible and keeps the subprocess rate low.
 _PANE_POLL_INTERVAL_S = 2.0
-# Pane polls after a /rewind dialog closes in which the restored prompt may still appear.
-_REWIND_RESTORE_POLLS = 3
 # Pages of 1000 session items read to place a /rewind that landed in rebuilt history.
 _REWIND_ITEM_PAGES = 20
 # Polls spent asking who owns the terminal after a lost transfer response.
-_REWIND_RECONCILE_POLLS = 60
+_REWIND_RETRY_POLLS = 60
 # Claude Code names a retried request's status only from attempt 3 (or its last),
 # after its own credential refreshes, so a 401/403 there outlived a refresh.
 _REJECTED_API_RETRY_STATUSES = frozenset({401, 403})
@@ -1142,17 +1136,14 @@ class _ForwardDedupeState:
     # partial answer.
     btw_pending_key: str | None = None
     posted_btw_keys: dict[str, None] = field(default_factory=dict)
-    # ``/rewind`` confirmation last read off the pane and when. It stays pending
-    # until the dialog closes with that prompt restored to the input box, which
-    # moves it to ``rewind_confirmed``; the poll loop then consumes it.
-    rewind_pending: tuple[RewindConfirmation, float] | None = None
-    rewind_pending_polls: int = 0
-    rewind_confirmed: tuple[RewindConfirmation, float] | None = None
     # The rewind last acted on, so one whose move failed is not found again by the
     # prompt that continues it.
     rewind_mark: RewindMark | None = None
-    # A rewind whose terminal transfer got no definitive answer, reconciled by the next polls.
-    rewind_transfer_pending: _PendingRewindTransfer | None = None
+    # Why forwarding is halted after a rewind that may have moved the terminal, or whose
+    # finishing failed. Nothing is forwarded for the session while this is set, so the
+    # continuation is never posted to the session it branched away from. In memory only: a
+    # runner restart forwards again.
+    rewind_halted: str | None = None
     # A rewind refused with a rate limit before anything moved, tried again by later polls.
     rewind_retry: _RewindRetry | None = None
     # The old session of a finished rewind that still has to be released, retried per poll.
@@ -1913,14 +1904,9 @@ async def forward_claude_transcript_to_session(
                             await _retry_old_session_release(client, dedupe)
                         rotation: str | None = None
                         rewind_plan: _RewindPlan | None = None
-                        if dedupe.rewind_transfer_pending is not None:
-                            # No new rewind is acted on until the lost transfer is settled.
-                            rotation = await _reconcile_rewind_transfer(
-                                client=client,
-                                bridge_dir=bridge_dir,
-                                dedupe=dedupe,
-                                agent_name=agent_name,
-                            )
+                        if dedupe.rewind_halted is not None:
+                            # Nothing is acted on or forwarded until the halt is cleared.
+                            pass
                         elif dedupe.rewind_retry is not None:
                             # A rate limit stopped this rewind before anything moved.
                             rewind_plan = dedupe.rewind_retry.plan
@@ -1988,13 +1974,9 @@ async def forward_claude_transcript_to_session(
                             cost_cache = {}
                             await asyncio.sleep(poll_interval_s)
                             continue
-                        if (
-                            dedupe.rewind_transfer_pending is not None
-                            or dedupe.rewind_retry is not None
-                        ):
-                            # Who owns the terminal, or whether the move is finished, is not
-                            # known yet. Anything forwarded now could be posted to the session
-                            # the rewind branched away from, so wait with the cursor where it is.
+                        if dedupe.rewind_halted is not None or dedupe.rewind_retry is not None:
+                            # The move is unfinished or unconfirmed, so anything forwarded now
+                            # could be posted to the session the rewind branched away from.
                             await asyncio.sleep(poll_interval_s)
                             continue
                         # Read deltas first for the lowest-latency preview. The
@@ -4677,36 +4659,6 @@ async def _discard_unplaced_fork(client: httpx.AsyncClient, session_id: str) -> 
 
 
 @dataclass
-class _PendingRewindTransfer:
-    """
-    A rewind carried out as far as its fork, with the rest still to settle.
-
-    While this exists the poll forwards nothing session-scoped, so the continuation's
-    records are not posted to the session the rewind branched away from before it is
-    known which session owns the terminal.
-
-    :param new_session_id: The fork, e.g. ``"conv_fork"``.
-    :param old_session_id: The session the rewind started from, e.g. ``"conv_old"``.
-    :param plan: The rewind being carried out.
-    :param committed: Whether the fork is known to own the terminal. From then on the
-        steps below are only ever retried, never undone.
-    :param bridged: The bridge names the fork as the active session.
-    :param cursor_written: The transcript cursor starts the fork past the rewind.
-    :param noticed: The old session was told where it went.
-    :param polls: Polls spent on this; ownership is given up on past a bound.
-    """
-
-    new_session_id: str
-    old_session_id: str
-    plan: _RewindPlan
-    committed: bool = False
-    bridged: bool = False
-    cursor_written: bool = False
-    noticed: bool = False
-    polls: int = 0
-
-
-@dataclass
 class _RewindRetry:
     """A rewind a rate limit stopped before the fork moved anything, and its tries so far."""
 
@@ -4733,14 +4685,11 @@ class _RewindPlan:
     :param resume_offset: Where the new session's transcript cursor starts: the
         prompt that continues the rewind when it is already written, otherwise
         the snapshot end. Records before it still belong to the old session.
-    :param from_dialog: Whether the pane dialog, rather than a branched prompt,
-        found it, so that signal is spent once the plan is carried out.
     """
 
     transcript_path: Path
     point: RewindPoint
     resume_offset: int
-    from_dialog: bool
 
 
 async def _plan_session_rewind(
@@ -4754,13 +4703,11 @@ async def _plan_session_rewind(
     Decide from one transcript snapshot whether Claude's own ``/rewind`` rewound it.
 
     Claude rewinds in memory, so neither hooks nor the transcript say so until
-    the next prompt. The confirmation dialog on the pane names the prompt
-    rewound away and is acted on at once; a prompt that continues from an older
-    record is the exact signal and covers a dialog the pane poll missed. Both
-    read only up to *snapshot_end*, which the caller also forwards up to.
+    the next prompt: one that continues from an older record is the exact
+    signal. It reads only up to *snapshot_end*, which the caller also forwards up to.
 
     :param state: Current transcript cursor.
-    :param dedupe: Per-session pane observations and the last rewind acted on.
+    :param dedupe: Per-session state holding the last rewind acted on.
     :param agent_name: Agent/model name the transcript parser stamps on items.
     :param snapshot_end: Byte offset after the last complete record this poll uses.
     :returns: The plan, or ``None`` when nothing rewound.
@@ -4771,27 +4718,6 @@ async def _plan_session_rewind(
     mark = dedupe.rewind_mark
     if mark is None and state.rewound_resume_offset is not None:
         mark = RewindMark(state.rewound_parent_uuid, state.rewound_resume_offset)
-    if (confirmed := dedupe.rewind_confirmed) is not None:
-        point = await asyncio.to_thread(
-            find_confirmed_rewind,
-            path,
-            confirmed[0],
-            observed_at=confirmed[1],
-            end=snapshot_end,
-            agent_name=agent_name,
-        )
-        if point is not None:
-            continuation = await asyncio.to_thread(
-                first_continuation_offset,
-                path,
-                cursor=state.byte_offset,
-                end=snapshot_end,
-                parent_uuid=point.parent_uuid,
-                agent_name=agent_name,
-            )
-            return _RewindPlan(path, point, continuation or snapshot_end, from_dialog=True)
-        # Nothing to act on: the next prompt shows the rewind exactly.
-        dedupe.rewind_confirmed = None
     branched = await asyncio.to_thread(
         find_branched_prompt,
         path,
@@ -4802,7 +4728,7 @@ async def _plan_session_rewind(
     )
     if branched is None:
         return None
-    return _RewindPlan(path, branched.point, branched.offset, from_dialog=False)
+    return _RewindPlan(path, branched.point, branched.offset)
 
 
 async def _rewind_cutoff_response_id(
@@ -4987,8 +4913,6 @@ async def _rotate_session_for_rewind(
     # Consume this rewind EXACTLY ONCE, as _maybe_rotate_session_on_fork does:
     # a failed rotation must not be found again by the next poll.
     dedupe.rewind_mark = RewindMark(point.parent_uuid, plan.resume_offset)
-    if plan.from_dialog:
-        dedupe.rewind_confirmed = None
     if not await _server_forks_continuations(client):
         # Off, or an older server: the rewind is left as it always was, with the chat
         # on the old session.
@@ -5011,7 +4935,7 @@ async def _rotate_session_for_rewind(
         raise
     except httpx.HTTPStatusError as exc:
         retry = dedupe.rewind_retry or _RewindRetry(plan)
-        if exc.response.status_code == 429 and retry.tries < _REWIND_RECONCILE_POLLS:
+        if exc.response.status_code == 429 and retry.tries < _REWIND_RETRY_POLLS:
             # Refused before anything moved: keep the plan, and the poll waits and asks again.
             retry.tries += 1
             dedupe.rewind_retry = retry
@@ -5030,15 +4954,19 @@ async def _rotate_session_for_rewind(
             extra={"session_id": session_id},
         )
     except _AmbiguousTerminalTransfer as exc:
-        _logger.warning(
-            "Claude /rewind terminal transfer has an unknown result; reconciling on the "
-            "next polls. old_session=%s new_session=%s",
-            session_id,
-            exc.new_session_id,
-            extra={"session_id": session_id},
+        # The terminal may have moved to the fork. Nothing here can tell which session owns
+        # it, so the fork is kept and the session stops forwarding rather than posting the
+        # continuation to the wrong one. A restart forwards again.
+        dedupe.rewind_halted = (
+            f"the terminal transfer to {exc.new_session_id} has an unknown result"
         )
-        dedupe.rewind_transfer_pending = _PendingRewindTransfer(
-            exc.new_session_id, session_id, plan
+        _logger.error(
+            "Claude /rewind halted forwarding: %s. Fork %s was kept and may own the "
+            "terminal; check it, or rewind again. old_session=%s",
+            dedupe.rewind_halted,
+            exc.new_session_id,
+            session_id,
+            extra={"session_id": session_id},
         )
     except Exception:
         _logger.exception(
@@ -5050,11 +4978,15 @@ async def _rotate_session_for_rewind(
     if new_session_id is None:
         return None
     dedupe.rewind_retry = None
-    # The fork owns the terminal: from here on only retry, never undo.
-    pending = _PendingRewindTransfer(new_session_id, session_id, plan, committed=True)
-    dedupe.rewind_transfer_pending = pending
+    # The fork owns the terminal, so nothing from here is undone.
     if await _finalize_rewind(
-        client, bridge_dir=bridge_dir, pending=pending, dedupe=dedupe, agent_name=agent_name
+        client,
+        bridge_dir=bridge_dir,
+        old_session_id=session_id,
+        new_session_id=new_session_id,
+        plan=plan,
+        dedupe=dedupe,
+        agent_name=agent_name,
     ):
         return new_session_id
     return None
@@ -5064,75 +4996,67 @@ async def _finalize_rewind(
     client: httpx.AsyncClient,
     *,
     bridge_dir: Path,
-    pending: _PendingRewindTransfer,
+    old_session_id: str,
+    new_session_id: str,
+    plan: _RewindPlan,
     dedupe: _ForwardDedupeState,
     agent_name: str,
 ) -> bool:
     """
-    Finish a rewind whose fork owns the terminal, resuming from the last step that held.
-
-    Each step is recorded on *pending* as it completes, so a failure leaves the rest to
-    the next poll rather than a half-moved session. The old session's release goes last
-    and is retried on its own (see :func:`_retry_old_session_release`).
+    Finish a rewind whose fork owns the terminal: bridge, cursor, notice, release.
 
     :param client: Omnigent HTTP client.
     :param bridge_dir: Native Claude bridge directory.
-    :param pending: The committed rewind and the steps already done.
-    :param dedupe: Per-session state; takes the release to retry, and drops *pending* once done.
+    :param old_session_id: The session the rewind started from, e.g. ``"conv_old"``.
+    :param new_session_id: The fork, e.g. ``"conv_fork"``.
+    :param plan: The rewind carried out.
+    :param dedupe: Per-session state; takes the release to retry, or the halt.
     :param agent_name: Agent/model name for the old session's notice.
-    :returns: ``True`` when the bridge, the cursor and the notice are all done.
+    :returns: ``True`` when the bridge and the cursor name the fork. On ``False`` the
+        session is halted, since the terminal moved but the bridge may not say so.
     """
     try:
-        if not pending.bridged:
-            write_active_session_id(bridge_dir, pending.new_session_id)
-            pending.bridged = True
-        if not pending.cursor_written:
-            plan = pending.plan
-            await _write_forward_state_async(
-                bridge_dir,
-                TranscriptForwardState(
-                    transcript_path=plan.transcript_path,
-                    line_cursor=0,
-                    byte_offset=plan.resume_offset,
-                    cursor_fingerprint=_jsonl_cursor_fingerprint(
-                        plan.transcript_path, plan.resume_offset
-                    ),
-                    rewound_parent_uuid=plan.point.parent_uuid,
-                    rewound_resume_offset=plan.resume_offset,
+        write_active_session_id(bridge_dir, new_session_id)
+        await _write_forward_state_async(
+            bridge_dir,
+            TranscriptForwardState(
+                transcript_path=plan.transcript_path,
+                line_cursor=0,
+                byte_offset=plan.resume_offset,
+                cursor_fingerprint=_jsonl_cursor_fingerprint(
+                    plan.transcript_path, plan.resume_offset
                 ),
-            )
-            pending.cursor_written = True
-        if not pending.noticed:
-            # Best effort by design: it logs and swallows its own failures.
-            await _post_clear_supersession(
-                client,
-                old_session_id=pending.old_session_id,
-                new_session_id=pending.new_session_id,
-                agent_name=agent_name,
-                outcome=REWIND_OUTCOME,
-                link_text=REWIND_LINK_TEXT,
-                reason="rewind",
-            )
-            pending.noticed = True
+                rewound_parent_uuid=plan.point.parent_uuid,
+                rewound_resume_offset=plan.resume_offset,
+            ),
+        )
     except asyncio.CancelledError:
         raise
     except Exception:
+        dedupe.rewind_halted = (
+            f"the terminal moved to {new_session_id} but the bridge was not updated"
+        )
         _logger.exception(
-            "Finishing a /rewind failed; retrying next poll. old_session=%s new_session=%s",
-            pending.old_session_id,
-            pending.new_session_id,
-            extra={"session_id": pending.old_session_id},
+            "Claude /rewind halted forwarding: %s. old_session=%s",
+            dedupe.rewind_halted,
+            old_session_id,
+            extra={"session_id": old_session_id},
         )
         return False
-    dedupe.rewind_transfer_pending = None
-    release = _PendingRelease(pending.old_session_id, pending.new_session_id)
-    if not await _release_old_session(
+    # Best effort by design: it logs and swallows its own failures.
+    await _post_clear_supersession(
         client,
-        old_session_id=release.old_session_id,
-        new_session_id=release.new_session_id,
-        rekey_old=True,
+        old_session_id=old_session_id,
+        new_session_id=new_session_id,
+        agent_name=agent_name,
+        outcome=REWIND_OUTCOME,
+        link_text=REWIND_LINK_TEXT,
+        reason="rewind",
+    )
+    if not await _release_old_session(
+        client, old_session_id=old_session_id, new_session_id=new_session_id, rekey_old=True
     ):
-        dedupe.old_session_release = release
+        dedupe.old_session_release = _PendingRelease(old_session_id, new_session_id)
     return True
 
 
@@ -5150,111 +5074,8 @@ async def _retry_old_session_release(
         new_session_id=release.new_session_id,
         rekey_old=True,
     )
-    if done or release.attempts >= _REWIND_RECONCILE_POLLS:
+    if done or release.attempts >= _REWIND_RETRY_POLLS:
         dedupe.old_session_release = None
-
-
-async def _terminal_owned_by(client: httpx.AsyncClient, session_id: str) -> bool | None:
-    """Whether *session_id* has the live Claude terminal; ``None`` when that cannot be told."""
-    terminal_id = terminal_resource_id("claude", "main")
-    try:
-        resp = await wait_out_rate_limits(
-            lambda: client.get(
-                f"/v1/sessions/{url_component(session_id)}/resources/terminals/"
-                f"{url_component(terminal_id)}"
-            )
-        )
-    except httpx.HTTPError:
-        return None
-    if resp.status_code == 200:
-        return True
-    if resp.status_code == 404:
-        return False
-    return None
-
-
-async def _reconcile_rewind_transfer(
-    *,
-    client: httpx.AsyncClient,
-    bridge_dir: Path,
-    dedupe: _ForwardDedupeState,
-    agent_name: str,
-) -> str | None:
-    """
-    Settle a rewind that is not finished, on the existing poll.
-
-    While ownership is unknown the session that owns the terminal decides it. If the
-    fork has it, the move committed and the rewind is finished as an answered transfer
-    would have been. If the old session still has it and the fork does not, nothing
-    moved and the unplaced fork is removed. Anything else is asked again next poll, up
-    to a bound, after which the fork is left alone. Once committed, only the remaining
-    steps are retried.
-
-    :param client: Omnigent HTTP client.
-    :param bridge_dir: Native Claude bridge directory.
-    :param dedupe: Per-session state holding the pending rewind.
-    :param agent_name: Agent/model name for the old session's notice.
-    :returns: The fork's id once the rewind is finished, otherwise ``None``.
-    """
-    pending = dedupe.rewind_transfer_pending
-    if pending is None:
-        return None
-    if not pending.committed:
-        pending.polls += 1
-        fork_owns = await _terminal_owned_by(client, pending.new_session_id)
-        if fork_owns:
-            pending.committed = True
-        elif fork_owns is False and await _terminal_owned_by(client, pending.old_session_id):
-            dedupe.rewind_transfer_pending = None
-            await _discard_unplaced_fork(client, pending.new_session_id)
-            return None
-        else:
-            if pending.polls >= _REWIND_RECONCILE_POLLS:
-                _logger.warning(
-                    "Giving up reconciling a /rewind transfer; old_session=%s new_session=%s",
-                    pending.old_session_id,
-                    pending.new_session_id,
-                    extra={"session_id": pending.old_session_id},
-                )
-                dedupe.rewind_transfer_pending = None
-            return None
-    if await _finalize_rewind(
-        client, bridge_dir=bridge_dir, pending=pending, dedupe=dedupe, agent_name=agent_name
-    ):
-        return pending.new_session_id
-    return None
-
-
-def _track_rewind_confirmation(signals: PaneSignals, dedupe: _ForwardDedupeState) -> None:
-    """
-    Follow a ``/rewind`` confirmation dialog until its prompt is restored.
-
-    The dialog closing says nothing by itself: ``Never mind`` and Escape close
-    it too. Restoring the conversation leaves the prompt in the input box, so
-    that is what marks the rewind as confirmed. Claude can draw one empty input
-    box first, so a few polls are allowed before giving up.
-
-    :param signals: The pane signals read this poll.
-    :param dedupe: Per-session pane observations; mutated in place.
-    """
-    shown = signals.rewind_confirmation
-    pending = dedupe.rewind_pending
-    if shown is not None:
-        # The dialog's age text is drawn once, so the first sighting dates it.
-        if pending is None or pending[0] != shown:
-            dedupe.rewind_pending = (shown, time.time())
-        dedupe.rewind_pending_polls = 0
-        return
-    if pending is None:
-        return
-    draft = signals.composer_draft
-    if draft and prompt_matches_quote(draft, pending[0].prompt):
-        dedupe.rewind_confirmed = pending
-        dedupe.rewind_pending = None
-        return
-    dedupe.rewind_pending_polls += 1
-    if dedupe.rewind_pending_polls >= _REWIND_RESTORE_POLLS:
-        dedupe.rewind_pending = None
 
 
 def _stop_failure_detail(
@@ -8057,7 +7878,6 @@ async def _forward_pane_signals(
     await _relay_btw_overlay(
         client, session_id=session_id, overlay=signals.btw_overlay, dedupe=dedupe
     )
-    _track_rewind_confirmation(signals, dedupe)
     if observed_hooks is not None:
         await _stop_rejected_api_retry(
             client,
