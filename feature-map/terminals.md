@@ -135,6 +135,10 @@ with their own terminal retain the switcher.
   In the Electron desktop app, Cmd/Ctrl+W also closes the selected visible
   workspace tab, using the same terminal confirmation. A read-only viewer's
   terminal stays open. Cmd/Ctrl+Shift+W closes the window.
+  Below edit access, and in a read-only sub-agent session even for its owner,
+  the workspace rail closes no shell: a shell's tab has no close button,
+  Cmd/Ctrl+W leaves it open, and Close other tabs or Close all tabs leave
+  shells open.
 - Closing a shell, from any of these places, first asks its runner what it runs. A shell
   idle at its prompt closes without asking; a busy one asks and names its job, such as "vim is
   running in zsh". When the runner can't answer within half a second, the server is too old to
