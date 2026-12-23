@@ -1254,7 +1254,7 @@ describe("WorkspacePanel open-file tabs", () => {
 
     // No open files → no per-tab close buttons. A failure means the strip
     // rendered for an empty list.
-    expect(screen.queryByRole("button", { name: /^Close / })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Close (?!right panel$)/ })).toBeNull();
   });
 
   it("marks the active file tab and leaves the Files tab inactive", () => {
@@ -2273,6 +2273,20 @@ describe("WorkspacePanel maximize", () => {
     expect(onToggleMaximized).toHaveBeenCalledTimes(1);
   });
 
+  it("ends the header with a Close right panel X after Full screen, only when it can hide", () => {
+    const { rerender } = renderWorkspace();
+
+    const fullScreen = screen.getByRole("button", { name: "Full screen" });
+    const close = screen.getByRole("button", { name: "Close right panel" });
+    expect(close.querySelector(".lucide-x")).not.toBeNull();
+    // The X's tooltip wrapper sits in the header's control group, which ends Full screen, X.
+    const controls = within(close.parentElement!.parentElement!).getAllByRole("button");
+    expect(controls.slice(-2)).toEqual([fullScreen, close]);
+
+    rerender({ withHide: false });
+    expect(screen.queryByRole("button", { name: "Close right panel" })).toBeNull();
+  });
+
   it("swaps to the exit-full-screen affordance and covers the content region when maximized", () => {
     renderWorkspace({ maximized: true });
 
@@ -3257,6 +3271,47 @@ describe("WorkspacePanel sub-agent tabs", () => {
         sessionHarness: before.sessionHarness,
         boundAgentId: before.boundAgentId,
         send: before.send,
+      });
+    }
+  });
+
+  it("still fills a pending native side chat when the rail remounts during the fork", async () => {
+    const before = useChatStore.getState();
+    const send = vi.fn(() => Promise.resolve());
+    useChatStore.setState({
+      sessionHarness: "codex-native",
+      boundAgentId: "agent_x",
+      send,
+      sideChatComposers: { "pending:one": { text: "", files: [], starting: true } },
+      awaitingSideChatDrafts: [],
+    });
+    try {
+      writeSessionWorkspaceState("conv_ws", {
+        openSideChats: ["pending:one"],
+        selectedSideChatId: "pending:one",
+      });
+      const first = renderWorkspace({ rightRailTab: "sidechat" });
+      fireEvent.click(screen.getByRole("button", { name: "Start side chat" }));
+      await waitFor(() => expect(send).toHaveBeenCalled());
+      first.view.unmount();
+      renderWorkspace({ rightRailTab: "sidechat" });
+
+      act(() => {
+        useChatStore.setState({ sideChatToOpen: { childId: "conv_fork", parentId: "conv_ws" } });
+      });
+
+      const rail = screen.getByRole("complementary", { name: "Workspace" });
+      expect(within(rail).queryByRole("tab", { name: "Side chat 2" })).not.toBeInTheDocument();
+      expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("conv_fork");
+      // Its composer goes with it, so no tab is left showing Working.
+      expect(useChatStore.getState().sideChatComposers["pending:one"]).toBeUndefined();
+    } finally {
+      useChatStore.setState({
+        sessionHarness: before.sessionHarness,
+        boundAgentId: before.boundAgentId,
+        send: before.send,
+        sideChatComposers: {},
+        awaitingSideChatDrafts: [],
       });
     }
   });
