@@ -1280,6 +1280,8 @@ async def test_a_late_start_is_adopted_once_an_unavailable_plane_answers(
             "deadline-cancel",
             "deadline-lost",
             "deadline-retry",
+            "deadline-retry-joins-first",
+            "deadline-retry-joins-last",
             "deadline-expired",
             "deadline-limit",
             "deadline-shutdown",
@@ -1296,6 +1298,8 @@ async def test_a_late_start_is_adopted_once_an_unavailable_plane_answers(
         ]
         for form in ("inprocess", "http")
         if (state, form) != ("deadline-cancel", "http")
+        # Only a split plane's caller gives up and retries while the plane still answers.
+        and not (state.startswith("deadline-retry-joins") and form == "inprocess")
     ]
     + [
         (state, form)
@@ -1606,6 +1610,7 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
         from tests.server.routes.test_factory_identity_routes import _alice_host
 
         monkeypatch.setattr(identity_sessions, "_ROLE_START_WAIT", 0.2, raising=False)
+        caplog.set_level("INFO")
         if state == "deadline-expired":
             monkeypatch.setattr(runtime, "_ROLE_FINISH_TTL", 0.05)
         if state == "deadline-limit":
@@ -1683,6 +1688,34 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                 if form == "http":
                     # Initial starts use the short HTTP budget; recovery gets the default one.
                     monkeypatch.setattr(HttpRoleSessions, "_timeout", recovery_budget)
+                if state.startswith("deadline-retry-joins"):
+                    # A retry that joins the late start adopts it before or after the finisher.
+                    monkeypatch.setattr(identity_sessions, "_ROLE_START_WAIT", 10)
+                    adopt = identity_sessions._adopt_role_session
+                    finisher_turn, retry_turn = asyncio.Event(), asyncio.Event()
+
+                    async def adopt_in_turn(*args: Any, **kwargs: Any) -> Any:
+                        late = asyncio.current_task() in set(
+                            app.state.factory._role_finishers.values()
+                        )
+                        await (finisher_turn if late else retry_turn).wait()
+                        return await adopt(*args, **kwargs)
+
+                    monkeypatch.setattr(identity_sessions, "_adopt_role_session", adopt_in_turn)
+                    joining = asyncio.create_task(_start(first, project_id, identity_id))
+                    release.set()
+                    if state.endswith("-first"):
+                        retry_turn.set()
+                        joined = await joining
+                    else:
+                        finisher_turn.set()
+                        await asyncio.wait_for(
+                            asyncio.gather(*app.state.factory._role_finishers.values()), 10
+                        )
+                        retry_turn.set()
+                        joined = await joining
+                    finisher_turn.set()
+                    assert joined.status_code == 200, joined.text
                 if state == "deadline-expired":
                     await poll_until_async(lambda: "finisher expired" in caplog.text, timeout_s=5)
                 if state == "deadline-limit":
@@ -1731,6 +1764,13 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                     assert candidate.archived is (form == "inprocess")
                 else:
                     assert len(rows) == 1 and bound == rows[0].id and not rows[0].archived
+                if state.startswith("deadline-retry"):
+                    # The first Start, its retry and the late finisher report one start.
+                    assert [
+                        (record.event_name, record.session_id)
+                        for record in caplog.records
+                        if getattr(record, "event_name", "").startswith("factory_role_session_")
+                    ] == [("factory_role_session_started", bound)]
                 assert len(worktrees) == 1
             finally:
                 release.set()

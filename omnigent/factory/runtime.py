@@ -27,7 +27,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from itertools import batched
-from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeGuard, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeGuard, TypeVar
 
 from omnigent.db.account_authority import (
     account_authority_scope,
@@ -599,6 +599,10 @@ class FactoryRuntime:
         self._session_event_sender: SessionEventSender | None = None
         self._role_finishers: dict[tuple[Any, ...], asyncio.Task[None]] = {}
         self._role_finishers_closed = False
+        # Start keys whose outcome was reported while their finisher ran, and recently
+        # reported role sessions, so a retry joining a late start is counted once.
+        self._role_finish_reported: set[tuple[Any, ...]] = set()
+        self._role_started_sessions: OrderedDict[str, None] = OrderedDict()
         self._unregister_delete = (
             conversation_store.on_delete(self._sessions_deleted)
             if register_session_delete_hook
@@ -635,25 +639,46 @@ class FactoryRuntime:
             subject_id=identity_key(identity_id) or identity_id,
         )
 
+    def claim_role_start_report(self, key: tuple[Any, ...], session_id: str | None) -> bool:
+        """Let one caller report a start's outcome; a success passes its session id.
+
+        A late failure loses to a success reported for its key while its finisher ran.
+        """
+        with self._lock:
+            if key in self._role_finishers:
+                if key in self._role_finish_reported:
+                    return False
+                self._role_finish_reported.add(key)
+            if session_id is not None:
+                if session_id in self._role_started_sessions:
+                    return False
+                self._role_started_sessions[session_id] = None
+                if len(self._role_started_sessions) > _ROLE_FINISH_LIMIT:
+                    self._role_started_sessions.popitem(last=False)
+            return True
+
     def finish_role_start(
         self,
         key: tuple[Any, ...],
         finish: Callable[[], Awaitable[None]],
         *,
         trigger: str = "automatic",
-    ) -> bool:
-        """Own one late adoption per scoped start key for at most the join window."""
+    ) -> Literal["finishing", "owned", "unavailable"]:
+        """Own one late adoption per scoped start key for at most the join window.
+
+        ``owned`` means an earlier attempt's finisher already owns the key and reports it.
+        """
         with self._lock:
             if key in self._role_finishers:
-                return False
+                return "owned"
             if not self._role_finishers_closed and len(self._role_finishers) < _ROLE_FINISH_LIMIT:
                 self._role_finishers[key] = asyncio.create_task(
                     self._finish_role_start(key, finish, trigger=trigger)
                 )
-                return True
+                return "finishing"
         _record_kept_role_session()
         _logger.warning("Role-start finisher unavailable for %s", key[-1])
-        return False
+        return "unavailable"
 
     async def _finish_role_start(
         self,
@@ -676,7 +701,9 @@ class FactoryRuntime:
                     identity_id=key[2],
                     trigger=trigger,
                     error=exc,
-                ),
+                )
+                if self.claim_role_start_report(key, None)
+                else None,
             )
         except Exception as exc:
             _logger.warning(
@@ -689,11 +716,14 @@ class FactoryRuntime:
                     identity_id=key[2],
                     trigger=trigger,
                     error=exc,
-                ),
+                )
+                if self.claim_role_start_report(key, None)
+                else None,
             )
         finally:
             with self._lock:
                 self._role_finishers.pop(key, None)
+                self._role_finish_reported.discard(key)
 
     async def stop_role_starts(self) -> None:
         """Cancel and join late adoptions before closing the session receiver."""

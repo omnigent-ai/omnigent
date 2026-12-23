@@ -357,12 +357,13 @@ def _identity_session_attempt(
     stop: bool = False,
     session_id: str | None = None,
 ) -> Iterator[dict[str, Any]]:
-    # "_trigger" lets a late finisher report the attempt's own trigger; it never reaches the reply.
+    # "_trigger" and "_resumed" are for telemetry only; they never reach the reply.
     result: dict[str, Any] = {"session_id": session_id, "_trigger": trigger}
     try:
         yield result
     except Exception as exc:
         result.pop("_trigger", None)
+        result.pop("_resumed", None)
         if result.pop("deferred", False):
             raise
         _logger.warning(
@@ -379,6 +380,7 @@ def _identity_session_attempt(
         )
         raise
     result.pop("_trigger", None)
+    resumed = result.pop("_resumed", False)
     if stop:
         _logger.info(
             "Factory role session stopped",
@@ -388,17 +390,17 @@ def _identity_session_attempt(
                 identity_id=identity_id,
                 session_id=result.get("session_id"),
                 trigger=trigger,
-                outcome="succeeded",
+                outcome="succeeded" if result.get("session_id") else "no_session",
             ),
         )
-    else:
+    elif not result.pop("deferred", False):
         factory.record_identity_session_started(
             project_id=caller.project.id,
             # Like ticket usage: the person who acted, never an agent turn's audit asker.
             user_id=None if caller.source_session_id else caller.user_id,
             identity_id=identity_id,
             session_id=result["session_id"],
-            created=result.get("created", True),
+            created=not resumed,
             trigger=trigger,
         )
 
@@ -1169,6 +1171,15 @@ async def _start_identity_session(
             create_request = LocalManagedRoleSessionRequest(
                 **dict(create_request), expected_session_id=expected
             )
+        authority = create_request.authority
+        key = (
+            create_request.workspace_id,
+            create_request.project_id,
+            create_request.identity_id,
+            create_request.user_id,
+            authority.generation if authority else None,
+            create_request.start_key,
+        )
         pending = asyncio.create_task(role_sessions.create(create_request))
 
         async def finish_pending() -> None:
@@ -1197,20 +1208,20 @@ async def _start_identity_session(
                     except OmnigentError as retry:
                         if retry.code != ErrorCode.RUNNER_UNAVAILABLE:
                             raise
-            created = not ready.joined
             if remote:
                 ready = ready.model_copy(update={"joined": True})
             ready = await _adopt_role_session(
                 factory, role_sessions, project.id, snapshot.id, expected, ready
             )
-            factory.record_identity_session_started(
-                project_id=project.id,
-                user_id=None if caller.source_session_id else caller.user_id,
-                identity_id=snapshot.id,
-                session_id=ready.session_id,
-                created=created,
-                trigger=trigger,
-            )
+            if factory.claim_role_start_report(key, ready.session_id):
+                factory.record_identity_session_started(
+                    project_id=project.id,
+                    user_id=None if caller.source_session_id else caller.user_id,
+                    identity_id=snapshot.id,
+                    session_id=ready.session_id,
+                    created=ready.session_id != snapshot.active_session_id,
+                    trigger=trigger,
+                )
 
         try:
             async with asyncio.timeout(
@@ -1224,19 +1235,12 @@ async def _start_identity_session(
                 raise
             if isinstance(exc, OmnigentError) and exc.code != ErrorCode.RUNNER_UNAVAILABLE:
                 raise
-            authority = create_request.authority
-            key = (
-                create_request.workspace_id,
-                create_request.project_id,
-                create_request.identity_id,
-                create_request.user_id,
-                authority.generation if authority else None,
-                create_request.start_key,
-            )
-            if factory.finish_role_start(key, finish_pending, trigger=trigger):
-                attempt["deferred"] = True
-            else:
+            late = factory.finish_role_start(key, finish_pending, trigger=trigger)
+            if late != "finishing":
                 pending.cancel()
+            if late != "unavailable":
+                # This attempt's or an earlier attempt's finisher reports the outcome.
+                attempt["deferred"] = True
             if isinstance(exc, asyncio.CancelledError):
                 raise
             raise OmnigentError(
@@ -1247,6 +1251,10 @@ async def _start_identity_session(
         started = await _adopt_role_session(
             factory, role_sessions, project.id, snapshot.id, expected, started
         )
+        if not factory.claim_role_start_report(key, started.session_id):
+            attempt["deferred"] = True
+    # A resume returns the session that was bound before; a split plane's join can be new.
+    attempt["_resumed"] = started.session_id == snapshot.active_session_id
     result = {
         "object": "project.identity.session",
         "identity_id": api_identity_id(snapshot.id),
