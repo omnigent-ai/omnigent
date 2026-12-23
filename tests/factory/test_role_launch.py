@@ -131,6 +131,7 @@ def test_custom_codex_profiles_are_not_assumed_safe() -> None:
         ("codex-native", "read-only", "approve-for-me", "read-only"),
         ("codex-native", "approve-for-me", "ask-for-approval", "ask-for-approval"),
         ("codex-native", "approve-for-me", "read-only", "read-only"),
+        ("codex-native", "approve-for-me", "unknown", "approve-for-me"),
     ],
 )
 @pytest.mark.parametrize("identity_role", [True, False])

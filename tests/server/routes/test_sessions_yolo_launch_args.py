@@ -547,6 +547,15 @@ def test_sub_agent_inherits_a_genie_parents_permission_mode(
             _CODEX_APPROVE_ARGS,
             id="codex-launch-args-before-report",
         ),
+        # Codex reports ``unknown`` for a policy no preset matches, which its args can't express.
+        pytest.param(
+            "codex-native",
+            {"omnigent.codex_native.approval_mode": "unknown"},
+            _CODEX_APPROVE_ARGS,
+            "codex-native",
+            None,
+            id="codex-unknown-report-over-auto-args",
+        ),
         # The reported preset stays put when Codex switches to settings matching none.
         pytest.param(
             "codex-native",

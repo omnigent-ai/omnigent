@@ -522,6 +522,14 @@ _CODEX_FULL_ACCESS = (_CODEX_ARGS["full-access"], {})
         ),
         pytest.param("codex-native", {}, None, True, None, id="mode-unknown"),
         pytest.param(
+            "codex-native",
+            {_CODEX_APPROVAL_MODE: "unknown"},
+            _CODEX_ARGS["approve-for-me"],
+            True,
+            None,
+            id="reported-unknown-over-auto-args",
+        ),
+        pytest.param(
             "genie",
             {},
             ["--genie-permission-mode", "approve-for-me"],

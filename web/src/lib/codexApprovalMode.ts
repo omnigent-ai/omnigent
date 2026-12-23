@@ -55,11 +55,13 @@ export function codexApprovalModeLabel(mode: string | null | undefined): string 
  * or a `/permissions` change observed in the TUI). It does NOT reconstruct
  * from launch args — the runtime stance no longer rides them — so a session
  * that hasn't switched yet resolves to null and the picker shows an unset
- * state rather than a guessed default.
+ * state rather than a guessed default. So does "unknown", which Codex reports
+ * for settings that match no preset.
  */
 export function codexApprovalModeFromSession(
   session: { labels?: Record<string, string | null> | null } | null | undefined,
 ): string | null {
   const labelled = session?.labels?.[CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY];
+  if (labelled === "unknown") return null;
   return typeof labelled === "string" && labelled ? labelled : null;
 }
