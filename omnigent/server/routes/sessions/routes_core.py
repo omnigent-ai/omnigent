@@ -14,6 +14,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from itertools import batched
 from typing import TYPE_CHECKING, Annotated, Any
+from urllib.parse import urlencode
 
 import httpx
 from fastapi import (
@@ -3483,57 +3484,78 @@ def register_core_routes(
     @router.get("/sessions/projects")
     async def list_session_projects(
         request: Request,
+        response: Response,
+        limit: int | None = Query(default=None, ge=1, le=200),
+        after: str | None = None,
     ) -> list[SessionProjectSummary]:
-        """
-        Return the caller's project summaries in their preferred display order.
+        """List owned project summaries, including empty folders.
 
-        Only first-class projects owned by the caller appear, including empty
-        projects. Shared projects do not appear as the caller's own folders.
-
-        :returns: Project summaries in custom order, or alphabetical order by default.
+        The legacy unpaged request returns preferred display order. Requests
+        specifying a limit or cursor and requests by ordinary project agents
+        under Factory scope read a single page in creation order. A next Link
+        header gives the continuation even if this page has no visible projects.
+        Factory-scoped agents receive only the projects in their verified scope.
         """
         user_id = _require_user(request, auth_provider)
+        page_size = limit or 50
 
-        def _list_projects() -> list[SessionProjectSummary]:
+        def _list_projects() -> tuple[list[SessionProjectSummary], str | None]:
+            if project_store is None:
+                return [], None
             scope = request.app.state.agent_session_scope
             source = scope.source(request) if agent_scope_enabled(request) else None
+            ordinary_agent = source is not None and scope.ordinary_scope(request, source)
+            paged = ordinary_agent or (source is None and (limit is not None or after is not None))
+            next_after = None
+            if paged:
+                try:
+                    projects, has_more = project_store.list_page(
+                        user_id=user_id, limit=page_size, after_id=after
+                    )
+                except ValueError as exc:
+                    raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+                if projects and has_more:
+                    next_after = projects[-1].id
+            elif source is None:
+                projects = project_store.list(user_id=user_id)
+            else:
+                projects = project_store.get_many(
+                    [project_id for _, project_id in source.sessions if project_id],
+                    user_id=user_id,
+                )
+
             summaries: list[SessionProjectSummary] = []
-            if project_store is not None:
-                if source is None:
-                    projects = project_store.list(user_id=user_id)
-                elif scope.ordinary_scope(request, source):
-                    projects = [
-                        project
-                        for project in project_store.list(user_id=user_id)
-                        if not factory_config_enabled(project.config)
-                    ]
-                else:
-                    projects = project_store.get_many(
-                        [project_id for _, project_id in source.sessions if project_id],
-                        user_id=user_id,
+            for project in projects:
+                factory_enabled = factory_config_enabled(project.config)
+                if ordinary_agent and factory_enabled:
+                    continue
+                icon = project.config.get("icon")
+                summaries.append(
+                    SessionProjectSummary(
+                        id=project.id,
+                        name=project.name,
+                        icon=icon if isinstance(icon, str) else None,
+                        muted=project.config.get("muted") is True,
+                        factory_enabled=factory_enabled,
                     )
-                for proj in projects:
-                    icon = proj.config.get("icon")
-                    summaries.append(
-                        SessionProjectSummary(
-                            id=proj.id,
-                            name=proj.name,
-                            icon=icon if isinstance(icon, str) else None,
-                            muted=proj.config.get("muted") is True,
-                            factory_enabled=factory_config_enabled(proj.config),
-                        )
-                    )
+                )
+            if paged:
+                return summaries, next_after
+
             from omnigent.stores.project_store import apply_project_order
 
-            order = project_store.get_order(user_id=user_id) if project_store is not None else None
             return apply_project_order(
                 summaries,
-                order,
-                project_id=lambda p: p.id,
-                project_name=lambda p: p.name,
-            )
+                project_store.get_order(user_id=user_id),
+                project_id=lambda project: project.id,
+                project_name=lambda project: project.name,
+            ), None
 
-        return await asyncio.to_thread(_list_projects)
+        items, next_after = await asyncio.to_thread(_list_projects)
+        if next_after is not None:
+            query = urlencode({"limit": page_size, "after": next_after})
+            response.headers["Link"] = f'<?{query}>; rel="next"'
+        return items
 
     # ── PUT /sessions/{session_id}/read-state ─────────────────────
     #
