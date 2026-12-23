@@ -6,7 +6,12 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PullRequest, PullRequestInfo, PullRequestMergeMethod } from "@/hooks/usePullRequests";
-import { mergeButtonState, PullRequestMerge, type MergeAccounts } from "./PullRequestMerge";
+import {
+  BYPASS_RULES_LABEL,
+  mergeButtonState,
+  PullRequestMerge,
+  type MergeAccounts,
+} from "./PullRequestMerge";
 
 const PR_URL = "https://github.com/acme/app/pull/7";
 const MERGE_PATH = "/v1/sessions/conv_1/resources/github/merge";
@@ -42,8 +47,18 @@ function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status });
 }
 
-function mergeOptions(methods: PullRequestMergeMethod[], fallback: PullRequestMergeMethod | null) {
-  return () => json({ object: "session.github.merge_options", methods, default: fallback });
+function mergeOptions(
+  methods: PullRequestMergeMethod[],
+  fallback: PullRequestMergeMethod | null,
+  canBypass = false,
+) {
+  return () =>
+    json({
+      object: "session.github.merge_options",
+      methods,
+      default: fallback,
+      can_bypass: canBypass,
+    });
 }
 
 const allMethods = mergeOptions(["merge", "squash", "rebase"], "squash");
@@ -117,6 +132,16 @@ describe("mergeButtonState", () => {
     expect("hint" in state ? state.hint : undefined).toBe(hint);
   });
 
+  it.each([
+    ["BLOCKED", HEAD],
+    ["BEHIND", HEAD],
+    ["DIRTY", undefined],
+    ["DRAFT", undefined],
+  ])("%s → bypass head %s", (status, bypassHeadSha) => {
+    const state = mergeButtonState(pullRequest({ merge_state_status: status }));
+    expect(state.kind === "blocked" && state.bypassHeadSha).toBe(bypassHeadSha);
+  });
+
   it("waits for a head commit before allowing a merge", () => {
     expect(mergeButtonState(pullRequest({ head_sha: undefined })).kind).toBe("checking");
   });
@@ -145,6 +170,76 @@ it("disables the button unless the PR is clean", async () => {
 
   expect(await screen.findByRole("button", { name: "Squash and merge" })).toBeDisabled();
   expect(screen.getByText("Required checks or reviews haven’t passed.")).toBeInTheDocument();
+  // An account that can't bypass branch rules isn't offered to.
+  expect(screen.queryByRole("checkbox", { name: BYPASS_RULES_LABEL })).toBeNull();
+});
+
+describe("for an account that can bypass branch rules", () => {
+  const bypassOptions = mergeOptions(["merge", "squash", "rebase"], "squash", true);
+
+  it("merges a blocked PR once the bypass box is checked", async () => {
+    const { posts } = stubFetch(bypassOptions);
+    renderMerge(pullRequest({ merge_state_status: "BLOCKED" }));
+
+    const bypass = await screen.findByRole("checkbox", { name: BYPASS_RULES_LABEL });
+    const button = screen.getByRole("button", { name: "Squash and merge" });
+    expect(button).toBeDisabled();
+    fireEvent.click(bypass);
+    expect(button).toBeEnabled();
+
+    await openDialog();
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByRole("note")).toHaveTextContent("bypassing the branch’s rules");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Bypass rules and merge" }));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toMatchObject({
+      path: MERGE_PATH,
+      body: { pr_url: PR_URL, merge_method: "squash", expected_head: HEAD, bypass_rules: true },
+    });
+  });
+
+  it("bypasses as the account the dialog merges as", async () => {
+    const { posts } = stubFetch(bypassOptions);
+    renderMerge(pullRequest({ merge_state_status: "BEHIND" }), false, {
+      accounts: [
+        { login: "work", active: true, state: "success", host: "github.com" },
+        { login: "personal", active: false, state: "success", host: "github.com" },
+      ],
+      selected_account: "work",
+    });
+
+    fireEvent.click(await screen.findByRole("checkbox", { name: BYPASS_RULES_LABEL }));
+    await openDialog();
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: "Bypass rules and merge" }),
+    );
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toMatchObject({
+      path: MERGE_AS_PATH,
+      body: { account: "work", bypass_rules: true },
+    });
+  });
+
+  it.each(["DIRTY", "DRAFT"])("offers no bypass for a %s PR", async (status) => {
+    stubFetch(bypassOptions);
+    renderMerge(pullRequest({ merge_state_status: status }));
+
+    expect(await screen.findByRole("button", { name: "Squash and merge" })).toBeDisabled();
+    expect(screen.queryByRole("checkbox", { name: BYPASS_RULES_LABEL })).toBeNull();
+  });
+
+  it("merges a clean PR normally", async () => {
+    const { posts } = stubFetch(bypassOptions);
+    renderMerge(pullRequest());
+
+    await openDialog();
+    expect(screen.queryByRole("checkbox", { name: BYPASS_RULES_LABEL })).toBeNull();
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: "Squash and merge" }),
+    );
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].body).not.toHaveProperty("bypass_rules");
+  });
 });
 
 describe("with auto-merge enabled", () => {
