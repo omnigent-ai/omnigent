@@ -3033,7 +3033,6 @@ function ComposerImpl(
     composerSessionId,
     mcpPanelRequested && (liveMcpHarness || agentHasRunnerMcp),
   );
-  // Only claude-sdk's CLI reports the connections it holds in `servers`.
   // A failed refetch keeps the last data; showing it would present old state as live.
   const liveMcpAnswer =
     liveMcpHarness && !liveMcpQuery.isError && liveMcpQuery.data?.live ? liveMcpQuery.data : null;
