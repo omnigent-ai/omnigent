@@ -744,6 +744,8 @@ async def test_relay_turn_completion_carries_timing_and_tool_count(
                     "item": {"type": "function_call", "call_id": "c1", "status": "completed"},
                 },
             ),
+            # A later token leaves the first token's time alone.
+            (1.0, {"type": "response.output_text.delta", "delta": "!", "response_id": "turn"}),
             (
                 1.5,
                 {"type": "response.completed", "response": {"id": "turn", "status": "completed"}},
@@ -839,7 +841,9 @@ async def test_relay_turn_completion_reuses_the_relays_row(
         release = asyncio.Event()
         release.set()
         try:
-            with recorded_statements(engines=[sa.Engine]) as statements:
+            # Only this relay's statements: other tests' threads, and the
+            # records-off relay's leftovers, run on the same Engine class.
+            with recorded_statements(engines=[sa.Engine], own_work_only=True) as statements:
                 await _relay_runner_stream_once(
                     session_id,
                     _ScriptedRunnerClient(release, events),
@@ -1074,6 +1078,8 @@ async def test_relay_turn_timing_spans_every_response_of_the_turn(
             (0.5, _call("c1", "action_required")),
             (1.0, _call("c1", "completed")),
             (2.0, {"type": "response.in_progress", "response": {"id": "r2", "model": "test"}}),
+            # r2's first token is not the turn's first token.
+            (2.25, {"type": "response.output_text.delta", "delta": "on", "response_id": "r2"}),
             (2.5, _call("c2", "in_progress")),
             (2.75, _call("c2", "completed")),
             (2.9, _call("c3", "completed")),

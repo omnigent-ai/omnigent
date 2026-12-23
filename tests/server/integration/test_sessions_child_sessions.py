@@ -39,6 +39,7 @@ from omnigent.host.frames import CAP_CODEX_SIDE_CHAT_RESUME, HostHelloFrame
 from omnigent.native._native_supersession import clear_replacement_create_body
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime import session_stream
+from omnigent.server.request_activity import SESSION_CREATED
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.routes.sessions import routes_events as routes_events_module
 from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
@@ -46,6 +47,10 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
+from tests.server._request_activity_capture import CapturedRecords
+from tests.server._request_activity_capture import (
+    request_activity_records as request_activity_records,
+)
 from tests.server.helpers import build_agent_bundle, create_test_agent, register_test_runner
 from tests.server.integration.test_session_worktree_create import (
     _HOST_ID,
@@ -2159,6 +2164,7 @@ async def test_multipart_create_with_parent_links_child(
     role_parent: bool,
     unsafe_worktree: bool,
     register_worktree_host: RegisterHost,
+    request_activity_records: CapturedRecords,
 ) -> None:
     """
     A multipart create with ``metadata.parent_session_id`` produces a
@@ -2219,6 +2225,17 @@ async def test_multipart_create_with_parent_links_child(
     # Parent linkage + agent binding traversed metadata → store → row.
     assert snap.json()["parent_session_id"] == parent["id"]
     assert snap.json()["agent_id"] == body["agent_id"]
+    (record,) = [
+        r for r in request_activity_records.named(SESSION_CREATED) if r["session.id"] == child_id
+    ]
+    assert (
+        record["omnigent.session.agent_source"],
+        record["omnigent.session.is_sub_agent"],
+        record["omnigent.session.parent_id"],
+    ) == ("bundled", True, parent["id"])
+    # The child runs on its parent's host, which this create does not resolve,
+    # so its record leaves the host type out, as a json child create does.
+    assert "omnigent.host.type" not in record
     if role_parent:
         assert snap.json()["labels"][ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
         assert (
