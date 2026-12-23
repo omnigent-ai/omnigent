@@ -8000,7 +8000,15 @@ describe("Factory project tools", () => {
       owned: true,
       level: LEVEL_EDIT,
       betaAvailable: true,
-      extraSettings: () => ({ review_stage: "open" }),
+      extraSettings: () => ({
+        review_stage: "agent-review",
+        stages: {
+          stages: [
+            { id: "open", name: "Open", is_complete: false },
+            { id: "agent-review", name: "Agent review", is_complete: false },
+          ],
+        },
+      }),
       override: reviewers.override,
     });
     renderHome(true);
@@ -8012,8 +8020,11 @@ describe("Factory project tools", () => {
     fireEvent.click(team);
     const panel = await screen.findByRole("tabpanel", { name: "Team" });
     const setup = await within(panel).findByRole("region", { name: "Needs attention" });
-    expect(setup).toHaveTextContent("No reviewer: you review changes yourself.");
-    fireEvent.click(within(setup).getByRole("button", { name: "Choose reviewer" }));
+    expect(setup).toHaveTextContent(
+      "No reviewer — Set up a reviewer for tickets in the Agent review stage",
+    );
+    expect(within(panel).queryByRole("button", { name: "Choose reviewer" })).toBeNull();
+    fireEvent.click(within(setup).getByRole("button", { name: "Set up a reviewer" }));
     // Agent teams opens on Routing, at the reviewer picker.
     const dialog = await screen.findByTestId("factory-team-editor");
     await waitFor(() =>
@@ -8024,6 +8035,9 @@ describe("Factory project tools", () => {
       within(dialog).getByRole("combobox", { name: "Add reviewer" }),
     );
     expect(within(dialog).queryByRole("region", { name: "Reviewer setup" })).toBeNull();
+    expect(
+      within(dialog).getByText("The reviewer gets each ticket when it moves to Agent review."),
+    ).toBeInTheDocument();
     await chooseReviewer(dialog, reviewers.written);
     expect(await within(rail).findByRole("tab", { name: "Team" })).toBeInTheDocument();
     expect(within(rail).queryByTestId("attention-dot")).toBeNull();
@@ -8033,6 +8047,13 @@ describe("Factory project tools", () => {
 
   it.each([
     { viewer: "the owner, with no reviewer", owned: true, stage: "open", ids: [], marked: true },
+    {
+      viewer: "the owner, with an unresolved stage",
+      owned: true,
+      stage: "missing",
+      ids: [],
+      marked: true,
+    },
     {
       viewer: "the owner, with a reviewer",
       owned: true,
@@ -8098,6 +8119,11 @@ describe("Factory project tools", () => {
     expect(within(rail).getByRole("tab", { name })).toBeInTheDocument();
     expect(within(rail).queryAllByTestId("attention-dot")).toHaveLength(marked ? 1 : 0);
     expect(within(panel).queryByRole("region", { name: "Needs attention" }) !== null).toBe(marked);
+    if (stage === "missing") {
+      expect(within(panel).getByRole("region", { name: "Needs attention" })).toHaveTextContent(
+        "No reviewer — Set up a reviewer for tickets in the review stage",
+      );
+    }
   });
 
   it("opens Team from a phone header button until a reviewer is chosen, keeping the menu unmarked", async () => {
@@ -8134,7 +8160,7 @@ describe("Factory project tools", () => {
     const panel = await screen.findByRole("tabpanel", { name: "Team" });
     expect(screen.getByTestId("location")).toHaveTextContent("tool=team");
     expect(within(panel).getByRole("heading", { name: "Team" })).toHaveFocus();
-    fireEvent.click(await within(panel).findByRole("button", { name: "Choose reviewer" }));
+    fireEvent.click(await within(panel).findByRole("button", { name: "Set up a reviewer" }));
     await chooseReviewer(await screen.findByTestId("factory-team-editor"), reviewers.written);
     await waitFor(() =>
       expect(screen.queryByRole("button", { name: "Team: Reviewer not set" })).toBeNull(),
@@ -13064,6 +13090,12 @@ it("shows card status waits and session activity only with beta enabled", async 
   // Session activity is the corner mark, named in its accessible label and native card title.
   expect(activity("Running")).toHaveAttribute("data-activity", "running");
   expect(activity("Running")).toHaveAccessibleName(/^Builder · working, Last update /);
+  const runningHeader = card("Running")
+    .getByTestId("factory-card-activity")
+    .closest('[data-slot="ticket-card-header"]')!;
+  expect(runningHeader).toContainElement(activity("Running"));
+  expect(runningHeader.nextElementSibling).toHaveTextContent("Running");
+  expect(runningHeader.nextElementSibling).not.toContainElement(activity("Running"));
   expect(activity("Old update")).toHaveAttribute("data-activity", "stalled");
   expect(activity("Old update")).toHaveAccessibleName(
     /^Builder · possibly stalled, No recorded session update for \d+ min$/,
@@ -13072,7 +13104,9 @@ it("shows card status waits and session activity only with beta enabled", async 
   expect(activity("Idle")).toBeNull();
   expect(activity("Older server")).toBeNull();
   expect(board.queryByText(/Linked session running|Possibly stalled/)).toBeNull();
-  expect(card("Hidden").getByText("500+ agents")).toBeVisible();
+  expect(card("Hidden").getByTestId("factory-session-placeholder")).toBeVisible();
+  expect(card("Hidden").getByTestId("factory-card-agents-more")).toHaveTextContent("99+");
+  expect(card("Hidden").getByText(/500\+ agents\./)).toHaveClass("sr-only");
   expect(card("Hidden").queryByText("Builder")).toBeNull();
   // Only the corner mark reads a working session; the agents' text keeps the rest.
   expect(card("Running").queryByText(/Builder: running/)).toBeNull();

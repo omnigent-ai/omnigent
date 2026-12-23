@@ -1434,14 +1434,25 @@ class FactoryRuntime:
         label_keys: tuple[str, ...] = LIVE_IDENTITY_LABEL_KEYS,
     ) -> Conversation | None:
         """Read a live role binding without repairing labels or archiving stalled starts."""
+        session = self._active_identity_session(identity, conversation, label_keys)
+        return (
+            session
+            if session and _live_for(project.id, identity.id, session, now_epoch())
+            else None
+        )
+
+    def _active_identity_session(
+        self,
+        identity: ProjectIdentity,
+        conversation: Conversation | None,
+        label_keys: tuple[str, ...] = LIVE_IDENTITY_LABEL_KEYS,
+    ) -> Conversation | None:
         if identity.active_session_id is None or self._sessions is None:
             return None
         session = conversation or self._sessions.get_conversation(
             identity.active_session_id, label_keys=label_keys
         )
-        if session is None or session.id != identity.active_session_id:
-            return None
-        return session if _live_for(project.id, identity.id, session, now_epoch()) else None
+        return session if session and session.id == identity.active_session_id else None
 
     def live_identity_session(
         self,
@@ -1459,12 +1470,8 @@ class FactoryRuntime:
         """
         if read_only:
             return self.read_live_identity_session(project, identity, conversation=conversation)
-        if identity.active_session_id is None or self._sessions is None:
-            return None
-        session = conversation or self._sessions.get_conversation(
-            identity.active_session_id, label_keys=LIVE_IDENTITY_LABEL_KEYS
-        )
-        if session is None or session.id != identity.active_session_id:
+        session = self._active_identity_session(identity, conversation)
+        if session is None or self._sessions is None:
             return None
         pending = session.labels.get(PROJECT_IDENTITY_PENDING_LABEL_KEY)
         if _session_ended(project.id, identity.id, session):

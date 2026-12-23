@@ -3589,14 +3589,18 @@ function ConversationList({
     // by the `omnigent.pinned` label value (pin time, or a dragged position;
     // newest pin at the bottom), NOT by `updated_at`, so a
     // pinned session holds its slot when a new message bumps its `updated_at`.
+    // A family's members still follow the selected ordering.
     // Pins are ownership-agnostic, so the Pinned section always shows every
     // non-archived pin regardless of the My/Shared/All/Archived filter — it's
     // scoped to notArchived (not tabScoped), so an owned pin stays visible on
     // the Shared tab, a shared pin stays visible on My sessions, and the pins
     // don't vanish on the Archived tab either. (An archived session is never
     // pinned into the live sections — hence notArchived, not allWithPinned.)
+    const pinnedRows = notArchived.filter((c) => isSessionPinned(c, pinnedSet));
     const pinned = orderSessionFamilies(
-      orderByPinnedTimestamp(notArchived.filter((c) => isSessionPinned(c, pinnedSet))),
+      orderByPinnedTimestamp(pinnedRows),
+      undefined,
+      sortConversations(pinnedRows, activeOverride, frozenKeys, sortBy, customOrder),
     );
     const pinnedIdSet = new Set(pinned.map((c) => c.id));
 

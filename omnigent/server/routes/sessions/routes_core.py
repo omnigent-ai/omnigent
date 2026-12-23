@@ -82,7 +82,11 @@ from omnigent.inner._subprocess_lifecycle import (
     to_thread_joined,
 )
 from omnigent.models.model_override import validate_model_override
-from omnigent.native._native_supersession import supersession_notice_text
+from omnigent.native._native_supersession import (
+    REWIND_LINK_TEXT,
+    REWIND_OUTCOME,
+    supersession_notice_text,
+)
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.onboarding.sandboxes.registry import SandboxRegistryError
@@ -345,7 +349,10 @@ from omnigent.server.session_orchestration import (
     require_orchestration_source,
 )
 from omnigent.server.session_provenance import with_execution_source
-from omnigent.server.session_sharing import drop_disallowed_continuation_grants
+from omnigent.server.session_sharing import (
+    CONTINUATION_MAX_GRANTS,
+    drop_disallowed_continuation_grants,
+)
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -353,6 +360,7 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY as _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
 )
 from omnigent.stores.conversation_store import (
+    FORK_CONTINUATION_MAX_ITEMS,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
@@ -1024,6 +1032,16 @@ class _UnreturnedCreate:
         self.remove_worktree = remove_worktree
 
 
+# Most files a continuation fork copies, refused beyond that rather than copied in part.
+FORK_CONTINUATION_MAX_FILES = 1000
+
+
+def _grant_continuation(permission_store: Any, session_id: str, grants: dict[str, int]) -> None:
+    """Give *session_id* each of *grants* (grantee to level), in one worker call."""
+    for user_id, level in grants.items():
+        permission_store.grant(user_id, session_id, level)
+
+
 def register_core_routes(
     router: APIRouter,
     *,
@@ -1181,6 +1199,38 @@ def register_core_routes(
         )
         for user_id, level in grants.items():
             await asyncio.to_thread(permission_store.grant, user_id, target_id, level)
+
+    async def _read_continuation_grants(
+        source_id: str, workspace: str | None, state: Any
+    ) -> dict[str, int]:
+        """Read the grants a continuation fork copies: at most one bounded page, refusing more.
+
+        A grant the sharing policy no longer allows for the source's working directory is
+        left off, as for the composer's continuations; an unknown working directory counts
+        as disallowing, so the policy fails closed rather than open.
+
+        :param workspace: The source session's working directory, or ``None`` when unknown.
+        :param state: ``app.state``, whose sharing policy each copied grant must pass.
+        :raises OmnigentError: 400 when the source has more than
+            :data:`CONTINUATION_MAX_GRANTS` grants; none is dropped to fit.
+        """
+        assert permission_store is not None
+        page, _ = await asyncio.to_thread(
+            permission_store.list_for_session, source_id, limit=CONTINUATION_MAX_GRANTS + 1
+        )
+        if len(page) > CONTINUATION_MAX_GRANTS:
+            raise OmnigentError(
+                f"This session has more than {CONTINUATION_MAX_GRANTS} grants, too many to copy "
+                "onto a continuation.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        return await asyncio.to_thread(
+            drop_disallowed_continuation_grants,
+            state,
+            {grant.user_id: grant.level for grant in page},
+            load_workspace=lambda: workspace,
+            allow_unknown_workspace=False,
+        )
 
     async def _release_unreturned_runner_session(session_id: str, routing: Conversation) -> None:
         """Best-effort: drop a deleted fork's session from the runner it was sent to.
@@ -6499,9 +6549,21 @@ def register_core_routes(
             place of ``body.title``, which a caller writes and is size-limited;
             ``""`` leaves the fork untitled.
         """
+        if body.continuation and not request.app.state.feature_flags.enabled(
+            Feature.TERMINAL_REWIND_CONTINUATION
+        ):
+            # The one gate in front of the continuation's grant and history work.
+            raise OmnigentError(
+                "Continuation forks are not enabled on this server", code=ErrorCode.INVALID_INPUT
+            )
         user_id = acting_user_id or _get_user_id(request, auth_provider)
+        # A continuation is shared as the source is, so only the source's owner may ask.
         access = await _require_access_and_level(
-            user_id, source_id, LEVEL_READ, permission_store, conversation_store
+            user_id,
+            source_id,
+            LEVEL_OWNER if body.continuation else LEVEL_READ,
+            permission_store,
+            conversation_store,
         )
         source = access.conversation
         if source is None:
@@ -6520,6 +6582,18 @@ def register_core_routes(
         ):
             raise OmnigentError(
                 "Only the session's owner can start a side chat", code=ErrorCode.FORBIDDEN
+            )
+        if body.continuation and body.side_chat:
+            raise OmnigentError(
+                "A continuation fork cannot be a side chat", code=ErrorCode.INVALID_INPUT
+            )
+        if body.empty:
+            copy_history = False
+        continuation_grants: dict[str, int] | None = None
+        if body.continuation and permission_store is not None:
+            # Read, bounded and checked before the fork exists, so a refusal leaves nothing.
+            continuation_grants = await _read_continuation_grants(
+                source_id, source.workspace, request.app.state
             )
         if source.agent_id is None:
             raise OmnigentError(
@@ -7140,13 +7214,22 @@ def register_core_routes(
                 files_page = await asyncio.to_thread(
                     file_store.list,
                     source_id,
-                    limit=1000,
+                    limit=min(1000, FORK_CONTINUATION_MAX_FILES + 1)
+                    if body.continuation
+                    else 1000,
                     after=files_after,
                     order="asc",
                 )
                 for stored_file in files_page.data:
                     fork_source_files.append(stored_file)
                     fork_file_id_map[stored_file.id] = generate_file_id()
+                if body.continuation and len(fork_source_files) > FORK_CONTINUATION_MAX_FILES:
+                    # Refused before the fork exists, like the item and grant budgets.
+                    raise OmnigentError(
+                        f"This session has more than {FORK_CONTINUATION_MAX_FILES} files, "
+                        "too many to copy onto a continuation.",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
                 if not files_page.has_more or not files_page.data:
                     break
                 files_after = files_page.last_id
@@ -7209,6 +7292,10 @@ def register_core_routes(
                 auth_provider=auth_provider,
                 permission_store=permission_store,
             )
+        # Passed only for a continuation, so a store that predates it is not asked.
+        copy_cap: dict[str, Any] = (
+            {"max_copied_items": FORK_CONTINUATION_MAX_ITEMS} if body.continuation else {}
+        )
         try:
             new_conv = await asyncio.to_thread(
                 conversation_store.fork_conversation,
@@ -7251,6 +7338,7 @@ def register_core_routes(
                 created_by=user_id,
                 side_chat_parent_id=source.id if body.side_chat else None,
                 forked_by_owner=forked_by_owner,
+                **copy_cap,
             )
         except LookupError as exc:
             await drop_unused_copy()
@@ -7328,6 +7416,12 @@ def register_core_routes(
         if permission_store is not None and user_id is not None and not continue_source:
             await asyncio.to_thread(permission_store.ensure_user, user_id)
             await asyncio.to_thread(permission_store.grant, user_id, new_conv.id, LEVEL_OWNER)
+        if continuation_grants is not None:
+            # The fork has no grants but the caller's until here, so nobody else can
+            # open it before it is shared as the source is.
+            await asyncio.to_thread(
+                _grant_continuation, permission_store, new_conv.id, continuation_grants
+            )
         # Provision in the background with the caller's credentials.
         try:
             if body.host_type == "managed":
@@ -7355,7 +7449,12 @@ def register_core_routes(
         # Default-public grant only after the managed launch was accepted (see
         # the create paths). A side chat is a private scratch fork of the
         # caller's own view; a continuation takes its source's sharing instead.
-        if user_id is not None and not body.side_chat and not continue_source:
+        if (
+            user_id is not None
+            and not body.side_chat
+            and not continue_source
+            and not body.continuation
+        ):
             await _grant_default_public(
                 request.app.state,
                 permission_store,
@@ -8295,9 +8394,7 @@ def register_core_routes(
             command="/rewind",
             title=conv.title or "",
             notice=lambda new_id: supersession_notice_text(
-                new_id,
-                outcome="This conversation was rewound with `/rewind`.",
-                link_text="the rewound chat",
+                new_id, outcome=REWIND_OUTCOME, link_text=REWIND_LINK_TEXT
             ),
             reason="rewind",
             copied_files=copied_files,

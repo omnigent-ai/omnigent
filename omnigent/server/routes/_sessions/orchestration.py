@@ -15751,6 +15751,11 @@ async def _create_session_from_existing_agent(
             _parent_for_routing,
             selected_harness,
             own_spec,
+            parent_agent=(
+                agent
+                if _parent_for_routing is not None and _parent_for_routing.agent_id == agent.id
+                else None
+            ),
         )
         inherited_mode = _claude_native_owner_mode_from_args(validated_launch_args)
         inherited_launch_choice = bool(
@@ -16751,7 +16756,7 @@ def _create_session_from_bundle(
             ) from exc
         if terminal_launch_args is None:
             terminal_launch_args = _inherited_parent_permission_launch_args(
-                parent, _spec_harness(spec), spec
+                parent, _spec_harness(spec), spec, parent_agent=parent_agent
             )
         if _spec_harness(spec) == "genie":
             from omnigent.native.permission_modes import genie_agent_created_launch_args

@@ -296,6 +296,9 @@ export function TicketCard({
         <span id={metadataId("number")} className="contents">
           <FactoryTicketNumberLabel number={ticket.number} />
         </span>
+        <span id={metadataId("activity")} className="ml-auto inline-flex">
+          {!needsYou && <TicketCardActivity status={ticket.card_status} />}
+        </span>
       </span>
       <span className="flex items-start gap-2">
         <span
@@ -309,9 +312,6 @@ export function TicketCard({
         </span>
         <span id={metadataId("cancelled")} className="sr-only">
           {cancelled && "Cancelled"}
-        </span>
-        <span id={metadataId("activity")} className="contents">
-          {!needsYou && <TicketCardActivity status={ticket.card_status} />}
         </span>
       </span>
       <span id={metadataId("ask")} className="contents">
@@ -338,8 +338,9 @@ export function TicketCard({
         status={ticket.card_status}
         descriptionId={metadataId("stall")}
       />
-      <span className="flex min-w-0 items-center justify-between gap-2 text-xs text-muted-foreground">
-        <span className="flex min-w-0 items-center gap-2">
+      {/* On a narrow card, the agents and working line wrap below the time and owner. */}
+      <span className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs text-muted-foreground">
+        <span className="flex shrink-0 items-center gap-2">
           <span id={metadataId("updated")} className="shrink-0 whitespace-nowrap">
             <SessionUpdatedLabel updatedAt={ticket.updated_at} />
           </span>
@@ -349,7 +350,7 @@ export function TicketCard({
             </span>
           )}
         </span>
-        <span className="flex shrink-0 items-center gap-2">
+        <span className="ml-auto flex min-w-0 items-center justify-end gap-2">
           <span id={metadataId("agents")} className="contents">
             <TicketCardAgents status={ticket.card_status} activityMark={!needsYou} />
           </span>

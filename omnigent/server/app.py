@@ -518,6 +518,9 @@ class ServerInfoResponse(BaseModel):
     # POST /v1/sessions/{id}/rewind and GET .../items?type=; absent on older servers,
     # which clients treat as unsupported.
     session_rewind: bool = False
+    # POST /v1/sessions/{id}/fork accepts ``continuation``; absent or false means a runner
+    # must not send it, so a terminal rewind leaves the chat where it is.
+    session_fork_continuation: bool = False
     # GET/DELETE /v1/sessions/{id}/pull-requests and SessionListItem.pull_request;
     # absent on older servers, which clients treat as unsupported.
     session_pull_requests: bool = False
@@ -5614,6 +5617,9 @@ def create_app(
                 "session_claude_sdk_clear": True,
                 "codex_nonblocking_decline": True,
                 "session_rewind": True,
+                "session_fork_continuation": app.state.feature_flags.enabled(
+                    Feature.TERMINAL_REWIND_CONTINUATION
+                ),
                 "chrome_browser_profile_setup": frontend_features[Feature.CHROME_BROWSER.value],
                 "session_pull_requests": session_pull_requests.open_store(conversation_store)
                 is not None,
