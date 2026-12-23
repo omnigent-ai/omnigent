@@ -2770,13 +2770,17 @@ async def test_executor_adapter_builds_config_from_request() -> None:
             assert config is not None
             captured["model"] = config.model
             captured["extra"] = dict(config.extra)
+            captured["factory_role_automation"] = config.factory_role_automation
             yield TurnComplete(response="ok")
 
     adapter = ExecutorAdapter(executor_factory=lambda: _CaptureExecutor())
     import asyncio
 
     ctx = TurnContext(
-        response_id="resp_reason", event_queue=asyncio.Queue(), cancelled=asyncio.Event()
+        response_id="resp_reason",
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+        factory_role_automation=True,
     )
     request = CreateResponseRequest(
         model="my_coding_agent",  # agent routing name, not an LLM
@@ -2785,7 +2789,9 @@ async def test_executor_adapter_builds_config_from_request() -> None:
         max_output_tokens=65536,
     )
     await adapter.run_turn(request, ctx)
+    # The role signal stays out of extra, which providers splat into the request body.
     assert captured["extra"] == {"reasoning_effort": "medium", "max_tokens": 65536}
+    assert captured["factory_role_automation"] is True
     assert captured["model"] is None
 
 
