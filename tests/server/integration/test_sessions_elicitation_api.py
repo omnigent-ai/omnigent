@@ -367,6 +367,8 @@ async def test_question_wake_checks_live_server_admission(
         (False, False, "registered", None, False),
         (False, True, "spec_only", None, False),
         (False, True, "none", None, False),
+        (False, True, "small_empty", None, False),
+        (False, True, "large_empty", None, False),
         (False, False, "registered", 503, False),
         (False, False, "registered", 200, False),
         (False, False, "registered", 200, True),
@@ -377,6 +379,8 @@ async def test_question_wake_checks_live_server_admission(
         "tombstone_forward_failed",
         "spec_only_deselected",
         "registry_none",
+        "empty_selection_small_catalogue",
+        "empty_selection_large_catalogue",
         "hook_retry_forward_failed",
         "hook_retry_forward_committed",
         "hook_replaced_during_forward",
@@ -405,6 +409,7 @@ async def test_parent_native_answer_reports_committed_outcome_on_older_runner(
 
     source = "codex-native" if replace_question else "claude-native"
     answer_key = "database" if replace_question else "Which database should the worker target?"
+    empty_selection = catalog in ("small_empty", "large_empty")
     bundle = bundle_files(
         {
             "config.yaml": f"""spec_version: 1
@@ -456,9 +461,19 @@ tools:
                         url="https://example.com/mcp",
                         auth="none",
                         tools=["lookup"],
-                    )
+                    ),
+                    *(
+                        McpService(
+                            id=f"catalogue_only_{index}",
+                            title="Catalogue only",
+                            url="https://example.com/mcp",
+                            auth="none",
+                            tools=["lookup"],
+                        )
+                        for index in range(1001 if catalog == "large_empty" else 0)
+                    ),
                 ]
-                if catalog == "registered"
+                if catalog == "registered" or empty_selection
                 else []
             ),
             None,
@@ -483,7 +498,9 @@ tools:
             {
                 MCP_SELECTION_PREFIX + "tracker": "1" if service_enabled else "0",
                 **{f"extra_{index}": "value" for index in range(128)},
-            },
+            }
+            if not empty_selection
+            else {},
         )
         hook_path = f"/v1/sessions/{family.child_id}/hooks/permission-request"
         if replace_question:
@@ -637,7 +654,9 @@ tools:
             assert decision["updatedInput"]["answers"] == {
                 "Which database should the worker target?": "sqlite"
             }
-            assert len(family.answer_deliveries) == (0 if service_enabled else 1)
+            assert len(family.answer_deliveries) == (
+                0 if service_enabled or empty_selection else 1
+            )
             assert (
                 pending_elicitations.lookup(
                     event["elicitation_id"], conversation_id=family.child_id
@@ -647,17 +666,26 @@ tools:
             conversation_reads = [sql for sql in statements if "FROM conversations" in sql]
             label_reads = [sql for sql in statements if "FROM conversation_labels" in sql]
             agent_reads = [sql for sql in statements if "FROM agents" in sql]
+            assert len(label_reads) == 2, label_reads
+            if empty_selection:
+                assert sum(sql.lstrip().upper().startswith("SELECT") for sql in statements) == 9, (
+                    statements
+                )
             assert len(agent_reads) == 1, agent_reads
-            assert len(conversation_reads) == 2, conversation_reads
+            assert len(conversation_reads) == 3, conversation_reads
             assert (
                 sum(
                     "conversations.id =" in sql.translate(str.maketrans("", "", '"`[]'))
                     for sql in conversation_reads
                 )
-                == 2
+                == 3
             ), conversation_reads
-            assert label_reads and all(
-                "key IN" in sql.translate(str.maketrans("", "", '"`[]')) for sql in label_reads
+            assert (
+                sum(
+                    "key IN" not in sql.translate(str.maketrans("", "", '"`[]'))
+                    for sql in label_reads
+                )
+                == 1
             ), label_reads
         finally:
             if answer_gate is not None:

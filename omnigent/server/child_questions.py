@@ -14,7 +14,7 @@ import math
 import secrets
 import time
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from weakref import WeakSet
 
@@ -809,6 +809,7 @@ async def answer_child_question(
     *,
     family: tuple[Conversation, Conversation] | None = None,
     agents_by_id: Mapping[str, Agent] | None = None,
+    agent_store: AgentStore | None = None,
 ) -> dict[str, Any]:
     """Authorize a direct parent's answer or pass-up, then use the shared resolver."""
     child_id = arguments.get("conversation_id")
@@ -861,7 +862,32 @@ async def answer_child_question(
         or validate_content_against_schema(content, handoff.schema) is None
     ):
         return {"error": "invalid_content"}
-    if _handoffs.get((child_id, elicitation_id)) is not handoff:
+    if action == "answer" and runner_router is not None and child.runner_id:
+        from omnigent.host.frames import CAP_MCP_REGISTRY
+        from omnigent.mcp_selection import MCP_SELECTION_PREFIX
+
+        if not runner_router.runner_has_capability(child.runner_id, CAP_MCP_REGISTRY):
+            child_agent_id = child.agent_id
+
+            def runtime_selection_labels() -> tuple[dict[str, str], Mapping[str, Agent] | None]:
+                saved_child = store.get_conversation(child_id)
+                labels = {
+                    key: value
+                    for key, value in (
+                        saved_child.labels.items() if saved_child is not None else ()
+                    )
+                    if key.startswith(MCP_SELECTION_PREFIX)
+                }
+                agents = agents_by_id
+                if agents is None and agent_store is not None and child_agent_id:
+                    agents = agent_store.get_many([child_agent_id])
+                return labels, agents
+
+            labels, agents_by_id = await asyncio.to_thread(runtime_selection_labels)
+            child = replace(child, labels={**child.labels, **labels})
+    if _handoffs.get((child_id, elicitation_id)) is not handoff or not _matches_question(
+        child_id, elicitation_id, handoff
+    ):
         return {"error": "stale"}
     failure = _transition(handoff, "answering" if action == "answer" else "passed_up")
     if failure is None and action == "pass_up":

@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from fastapi import (
     APIRouter,
@@ -57,9 +56,6 @@ from omnigent.server.schemas import (
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.permission_store import PermissionStore
-
-if TYPE_CHECKING:
-    from omnigent.entities import Agent
 
 # Level needed to view or answer an elicitation. Elicitations carry
 # collaborative prompts (``AskUserQuestion``, plan review, MCP forms) as
@@ -227,55 +223,13 @@ def register_elicitations_routes(
             family = (child, parent)
         if not child_questions_enabled():
             return await disable_child_question(body)
-        agents_by_id: dict[str, Agent] | None = None
-        if child is not None and runner_router is not None and child.runner_id:
-            from omnigent.host.frames import CAP_MCP_REGISTRY
-            from omnigent.mcp_selection import MCP_SELECTION_PREFIX
-
-            authorized_child = child
-            child_runner_id = child.runner_id
-
-            def runtime_selection_labels() -> tuple[dict[str, str], dict[str, Agent] | None]:
-                if runner_router.runner_has_capability(child_runner_id, CAP_MCP_REGISTRY):
-                    return {}, None
-                from omnigent.runtime import get_agent_cache
-                from omnigent.server.runtime_compatibility import registry_services
-
-                registry = getattr(request.app.state, "mcp_registry", None)
-                services = set(registry.services) if registry is not None else set()
-                agents = (
-                    agent_store.get_many([authorized_child.agent_id])
-                    if authorized_child.agent_id
-                    else {}
-                )
-                agent = (
-                    agents.get(authorized_child.agent_id) if authorized_child.agent_id else None
-                )
-                if agent is not None:
-                    spec = get_agent_cache().load_spec(
-                        agent.id, agent.bundle_location, expand_env=agent.operator_authored
-                    )
-                    services.update(registry_services(spec))
-                keys = tuple(MCP_SELECTION_PREFIX + service for service in sorted(services))
-                labels = conversation_store.get_labels(authorized_child.id, keys) if keys else {}
-                return labels, agents
-
-            selection_labels, agents_by_id = await asyncio.to_thread(runtime_selection_labels)
-            child = replace(
-                authorized_child,
-                labels={
-                    **authorized_child.labels,
-                    **selection_labels,
-                },
-            )
-            family = (child, parent)
         return await answer_child_question(
             caller,
             body,
             conversation_store,
             runner_router,
             family=family,
-            agents_by_id=agents_by_id,
+            agent_store=agent_store,
         )
 
     @router.get(
