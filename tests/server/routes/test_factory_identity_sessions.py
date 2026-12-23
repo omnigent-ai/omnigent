@@ -6462,6 +6462,7 @@ async def test_first_run_role_start_resolves_an_agent_after_a_host_connects(
         ("override", False),
         ("managed-override", True),
         ("managed-project", True),
+        ("managed-sibling", True),
         ("project", True),
         ("local-project", True),
         ("unregistered", False),
@@ -6472,6 +6473,7 @@ async def test_first_run_role_start_resolves_an_agent_after_a_host_connects(
         "none-fit",
         "managed-override",
         "managed-project",
+        "managed-sibling",
         "project",
         "local-project",
         "unregistered",
@@ -6490,8 +6492,9 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
         AGENT_SPECS, codex_agent_id, (CODEX_NATIVE_AGENT_NAME, "harness: codex-native")
     )
     local = placement_source == "local-project"
-    managed = placement_source == "managed-project"
-    inherited = placement_source in {"project", "local-project", "managed-project"}
+    sibling = placement_source == "managed-sibling"
+    managed = placement_source == "managed-project" or sibling
+    inherited = managed or placement_source in {"project", "local-project"}
     project_owner = None if local else ALICE
     host_owner = RESERVED_USER_LOCAL if local else ALICE
     client = client_for("factory", authenticated=not local)
@@ -6501,6 +6504,9 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
         from omnigent.server.managed_hosts import parse_sandbox_config
         from omnigent.server.routes.sessions import routes_core
 
+        app.state.picker_curation = replace(
+            app.state.picker_curation, default_agent_name=CODEX_NATIVE_AGENT_NAME
+        )
         app.state.sandbox_config = parse_sandbox_config(
             {
                 "server_url": "https://sandbox.example.test",
@@ -6521,7 +6527,23 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
         configured_harnesses={"claude-native": "binary-missing", "codex-native": codex_available},
     )
     project_config = {"workspace": "/work/p"}
-    if placement_source == "managed-override":
+    if sibling:
+        project_config.update(host_type="managed", host_id="__sandbox__")
+        app.state.host_store.bind_sandbox(host_id, provider="modal", sandbox_id="lead")
+        app.state.host_store.update_harness_readiness(
+            host_id, {"claude-native": True, "codex-native": True}
+        )
+        conversations = app.state.factory.conversation_store
+        lead = conversations.create_conversation(
+            project_id=project_id,
+            agent_id=NATIVE_AGENT_ID,
+            labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+        )
+        conversations.set_host_id(lead.id, host_id, workspace="/work/p")
+        assert app.state.factory.identities.set_active_session(
+            project_id, LEAD_IDENTITY_UUID, lead.id
+        )
+    elif placement_source == "managed-override":
         project_config.update(host_type="managed", host_id="__sandbox__")
     elif inherited:
         project_config["host_id"] = host_id
@@ -6555,9 +6577,11 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
 
         monkeypatch.setattr(agent_store, "get_by_name", unavailable_default)
 
-    harness = "claude-native" if managed else "codex-native"
-    mode = "plan" if managed else "read-only"
-    incompatible_mode = "read-only" if managed else "plan"
+    uses_claude = managed and not sibling
+    agent_name = CLAUDE_NATIVE_AGENT_NAME if uses_claude else CODEX_NATIVE_AGENT_NAME
+    harness = "claude-native" if uses_claude else "codex-native"
+    mode = "plan" if uses_claude else "read-only"
+    incompatible_mode = "read-only" if uses_claude else "plan"
     if local or managed:
         url = f"/v1/projects/{project_id}/identities/{identity_id}"
         settings = (await client.get(url, headers=HEADERS)).json()
@@ -6583,7 +6607,6 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
         )
         assert placement.status_code == 200, placement.text
         if codex_available:
-            agent_name = CLAUDE_NATIVE_AGENT_NAME if managed else CODEX_NATIVE_AGENT_NAME
             assert placement.json()["agent_name"] == f"{agent_name} (server default)"
         else:
             assert "agent" in placement.json()["unavailable"]
@@ -6613,9 +6636,8 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
         )
         assert session is not None
         assert (session.host_id, session.agent_id) == (
-            (None, _native_copy_id(project_id, identity_id, CLAUDE_NATIVE_AGENT_NAME))
-            if managed
-            else (host_id, _native_copy_id(project_id, identity_id, CODEX_NATIVE_AGENT_NAME))
+            None if managed else host_id,
+            _native_copy_id(project_id, identity_id, agent_name),
         )
         expected_mode = mode if local or managed else "approve-for-me"
         assert session.terminal_launch_args == PERMISSION_LAUNCH_ARGS[harness][expected_mode]
@@ -7730,6 +7752,34 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     unfiled = await move(off, plain, "")
     assert unfiled.status_code == 200, unfiled.text
     assert {m.project_id for m in conversations.get_session_family(plain)} == {None}
+
+
+@pytest.mark.parametrize("prefer_codex", [False, True], ids=["native-order", "prefer-codex"])
+async def test_new_role_honors_host_compatible_deployment_default(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, prefer_codex: bool
+) -> None:
+    monkeypatch.setitem(
+        AGENT_SPECS, uuid.uuid4().hex, (CODEX_NATIVE_AGENT_NAME, "harness: codex-native")
+    )
+    client = client_for("factory")
+    app = client._transport.app
+    app.state.picker_curation = replace(
+        app.state.picker_curation,
+        default_agent_name=CODEX_NATIVE_AGENT_NAME if prefer_codex else None,
+    )
+    project, identity = await _project_without_agents(client, db_uri)
+    host_id = _online_host(app, monkeypatch)
+    app.state.host_store.update_harness_readiness(
+        host_id, {"codex-native": True, "claude-native": True}
+    )
+    SqlAlchemyProjectStore(db_uri).update(
+        project, user_id=ALICE, config={"host_id": host_id, "workspace": "/work/p"}
+    )
+    reply = await _start(client, project, identity)
+    assert reply.status_code == 200, reply.text
+    session = app.state.factory.conversation_store.get_conversation(reply.json()["session_id"])
+    expected = CODEX_NATIVE_AGENT_NAME if prefer_codex else CLAUDE_NATIVE_AGENT_NAME
+    assert app.state.factory.agent_store.get_for_factory(session.agent_id).name == expected
 
 
 async def test_roles_without_a_project_default_run_their_own_copies_of_the_host_default(
