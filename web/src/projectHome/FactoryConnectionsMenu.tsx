@@ -19,7 +19,7 @@ import {
 import { useAutomationsEnabled } from "@/hooks/useConversations";
 import { useScheduledTasks } from "@/hooks/useScheduledTasks";
 import { automationPagePath } from "@/lib/automationFromSession";
-import { isFeatureEnabled } from "@/lib/capabilities";
+import { factoryConnectionProviders, isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Link, useRebasePath } from "@/lib/routing";
 import { getShareableSessionLink } from "@/lib/shareLink";
@@ -334,6 +334,7 @@ function SourceConnections({
   const info = useServerInfo();
   const tasks = useScheduledTasks();
   const setupReasonId = useId();
+  const offeredProviders = factoryConnectionProviders(info);
   const connections = info === "loading" ? [] : (info.enabled_connections ?? []);
   return (
     <>
@@ -369,6 +370,8 @@ function SourceConnections({
             task.sessionMode === "continue" &&
             triggerPromptSource(task.prompt) === provider,
         );
+        const canCreate = offeredProviders.includes(provider);
+        if (!canCreate && rows.length === 0) return null;
         const accountPath =
           provider === "github"
             ? connections.includes("github")
@@ -415,15 +418,17 @@ function SourceConnections({
               <p className="text-muted-foreground">No automations configured.</p>
             )}
             <div className="flex flex-wrap items-center gap-3">
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={!initialStage}
-                aria-describedby={initialStage ? undefined : setupReasonId}
-                onClick={() => onSetup(provider)}
-              >
-                Set up automation
-              </Button>
+              {canCreate && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={!initialStage}
+                  aria-describedby={initialStage ? undefined : setupReasonId}
+                  onClick={() => onSetup(provider)}
+                >
+                  Set up automation
+                </Button>
+              )}
               {accountPath && (
                 <Link to={accountPath} className="underline">
                   Account settings

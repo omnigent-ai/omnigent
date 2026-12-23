@@ -515,6 +515,44 @@ def _build_branding_app(
 
 
 @pytest.mark.asyncio
+async def test_info_resolves_factory_connection_providers_per_request(
+    db_uri: str, runtime_init: None, tmp_path: Path
+) -> None:
+    default_providers = ["slack", "jira", "linear", "github", "pagerduty"]
+    visible = {"first": ["slack", "jira"], "second": ["github"]}
+
+    def providers(request: Request) -> list[str]:
+        return visible.get(request.headers.get("x-example-workspace", ""), default_providers)
+
+    default_app = _build_branding_app(db_uri, tmp_path, "connection-defaults")
+    app = _build_branding_app(
+        db_uri, tmp_path, "connection-policy", factory_connection_providers=providers
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=default_app), base_url="http://test"
+    ) as client:
+        response = await client.get("/v1/info")
+        assert response.status_code == 200
+        assert response.json()["factory_connection_providers"] == default_providers
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get("/v1/info")
+        assert response.status_code == 200
+        assert response.json()["factory_connection_providers"] == default_providers
+        for workspace, expected in [("first", ["slack", "jira"]), ("second", ["github"])]:
+            response = await client.get("/v1/info", headers={"x-example-workspace": workspace})
+            assert response.status_code == 200
+            assert response.json()["factory_connection_providers"] == expected
+        visible["first"] = []
+        response = await client.get("/v1/info", headers={"x-example-workspace": "first"})
+        assert response.json()["factory_connection_providers"] == []
+        visible["first"] = ["linear"]
+        response = await client.get("/v1/info", headers={"x-example-workspace": "first"})
+        assert response.json()["factory_connection_providers"] == ["linear"]
+
+
+@pytest.mark.asyncio
 async def test_info_harness_install_gate_overrides_feature_snapshot(
     db_uri: str,
     runtime_init: None,
