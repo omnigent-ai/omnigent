@@ -247,7 +247,7 @@ export function FactoryTeamPanel({
   projectId: string;
   /** Owner-only notice when the project has a review stage and no reviewer. */
   reviewerSetupNeeded: boolean;
-  reviewStageName?: string;
+  reviewStageName?: string | null;
   /** Whether the person just opened the panel, so its heading takes focus. */
   focusOnOpen: boolean;
   onClose: () => void;

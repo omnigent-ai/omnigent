@@ -153,7 +153,7 @@ export function FactoryTeamDialog({
   onClose,
 }: {
   projectId: string;
-  reviewStageName?: string;
+  reviewStageName?: string | null;
   projectName: string;
   access: TeamAccess;
   /** The member the dialog opens on, or `TEAM_ROUTING`; the Lead unless one was chosen. */
@@ -207,7 +207,7 @@ export function FactoryTeamEditor({
   onSelectionChange,
 }: {
   projectId: string;
-  reviewStageName?: string;
+  reviewStageName?: string | null;
   access: TeamAccess;
   /** Keeps the page shell mounted without running its editor or reads while it is hidden. */
   active?: boolean;
@@ -568,10 +568,12 @@ function useIdentityWriteState(projectId: string, identityId: string) {
   };
 }
 
-function ReviewerDescription({ reviewStageName }: { reviewStageName?: string }) {
+function ReviewerDescription({ reviewStageName }: { reviewStageName?: string | null }) {
   return (
     <p className="text-muted-foreground">
-      The reviewer gets each ticket when it moves to {reviewStageName || "the review stage"}.
+      {reviewStageName === null
+        ? "This project has no review stage, so the reviewer doesn't get tickets yet."
+        : `The reviewer gets each ticket when it moves to ${reviewStageName ?? "the review stage"}.`}
     </p>
   );
 }
@@ -1558,7 +1560,7 @@ function RoutingChoices({
   reviewerIdentityIds,
 }: {
   projectId: string;
-  reviewStageName?: string;
+  reviewStageName?: string | null;
   identities: ProjectIdentity[];
   access: TeamAccess;
   reviewerSupported: boolean;
@@ -1646,7 +1648,7 @@ function ReviewerChoices({
   owner,
 }: {
   projectId: string;
-  reviewStageName?: string;
+  reviewStageName?: string | null;
   identities: ProjectIdentity[];
   identityIds: string[];
   canManage: boolean;

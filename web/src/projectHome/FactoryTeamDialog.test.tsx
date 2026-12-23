@@ -2520,14 +2520,18 @@ function OwnershipProbe() {
 
 describe("Factory routing and opt-in", () => {
   /** Opens Config → Agent teams → Routing and returns its single Reviewer section. */
-  async function openReviewerSection(stageName = "the review stage") {
+  async function openReviewerSection(stageName: string | null = "the review stage") {
     const editor = await openTeam();
     pick(editor, "Routing");
     const sections = within(editor).getAllByRole("group", { name: "Reviewer" });
     expect(sections).toHaveLength(1);
     expect(within(editor).queryByRole("region", { name: "Reviewer setup" })).toBeNull();
     expect(
-      within(sections[0]).getByText(`The reviewer gets each ticket when it moves to ${stageName}.`),
+      within(sections[0]).getByText(
+        stageName === null
+          ? "This project has no review stage, so the reviewer doesn't get tickets yet."
+          : `The reviewer gets each ticket when it moves to ${stageName}.`,
+      ),
     ).toBeInTheDocument();
     return sections[0];
   }
@@ -2578,7 +2582,7 @@ describe("Factory routing and opt-in", () => {
     },
   );
 
-  it.each([null, "open", "missing"])(
+  it.each([undefined, null, "open", "missing"])(
     "explains owner review with no approvals (review stage: %s)",
     async (reviewStage) => {
       serve({
@@ -2590,7 +2594,7 @@ describe("Factory routing and opt-in", () => {
       });
       renderHome();
       const section = await openReviewerSection(
-        reviewStage === "open" ? "Open" : "the review stage",
+        reviewStage === undefined ? "the review stage" : reviewStage === "open" ? "Open" : null,
       );
       expect(
         within(section).getByText("No reviewer: you review changes yourself."),
