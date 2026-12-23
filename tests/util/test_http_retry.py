@@ -214,6 +214,176 @@ async def test_wait_out_rate_limits_waits_a_long_hint_in_full(
     assert response.status_code == 200
 
 
+@pytest.fixture
+def virtual_time(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Replace the retry clock and sleep with a fake clock; return the recorded waits."""
+    monkeypatch.setattr(http_retry.random, "random", lambda: 0.0)
+    now = [0.0]
+    sleeps: list[float] = []
+
+    async def _sleep(delay: float) -> None:
+        sleeps.append(delay)
+        now[0] += delay
+
+    monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+    monkeypatch.setattr(http_retry, "_sleep", _sleep)
+    return sleeps
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [429, 502, 503, 504])
+async def test_wait_out_unavailable_server_sends_again_after_a_transient_status(
+    virtual_time: list[float], status: int
+) -> None:
+    """A rate limit or a gateway error is waited out, with doubling backoff."""
+    pending = iter([status, status, status, 200])
+
+    async def _send() -> httpx.Response:
+        return httpx.Response(next(pending))
+
+    response = await http_retry.wait_out_unavailable_server(_send, budget_s=300.0)
+
+    assert response.status_code == 200
+    assert virtual_time == [0.5, 1.0, 2.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 422, 500, 501])
+async def test_wait_out_unavailable_server_returns_other_statuses_at_once(
+    virtual_time: list[float], status: int
+) -> None:
+    """A 4xx or an application 5xx would not change on a second send."""
+    sends = 0
+
+    async def _send() -> httpx.Response:
+        nonlocal sends
+        sends += 1
+        return httpx.Response(status)
+
+    response = await http_retry.wait_out_unavailable_server(_send, budget_s=300.0)
+
+    assert response.status_code == status and sends == 1 and not virtual_time
+
+
+@pytest.mark.asyncio
+async def test_wait_out_unavailable_server_gives_the_last_response_after_the_budget(
+    virtual_time: list[float],
+) -> None:
+    """A server that stays down is waited on for the budget and no longer."""
+
+    async def _send() -> httpx.Response:
+        return httpx.Response(502)
+
+    response = await http_retry.wait_out_unavailable_server(_send, budget_s=100.0)
+
+    assert response.status_code == 502
+    assert sum(virtual_time) == pytest.approx(100.0)
+    assert max(virtual_time) <= 15.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        httpx.ConnectError("refused"),
+        httpx.ConnectTimeout("connect timed out"),
+        httpx.RemoteProtocolError("server disconnected"),
+        httpx.ReadError("connection reset"),
+    ],
+    ids=lambda failure: type(failure).__name__,
+)
+async def test_wait_out_unavailable_server_sends_again_after_a_dropped_connection(
+    virtual_time: list[float], failure: httpx.TransportError
+) -> None:
+    """A refused or reset connection is waited out, and the next send's answer is returned."""
+    failures = [failure]
+
+    async def _send() -> httpx.Response:
+        if failures:
+            raise failures.pop()
+        return httpx.Response(200)
+
+    response = await http_retry.wait_out_unavailable_server(_send, budget_s=300.0)
+
+    assert response.status_code == 200 and len(virtual_time) == 1
+
+
+@pytest.mark.asyncio
+async def test_wait_out_unavailable_server_raises_a_persistent_transport_error(
+    virtual_time: list[float],
+) -> None:
+    """Once the budget is spent the last transport failure reaches the caller."""
+
+    async def _send() -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    with pytest.raises(httpx.ConnectError):
+        await http_retry.wait_out_unavailable_server(_send, budget_s=60.0)
+
+    assert sum(virtual_time) == pytest.approx(60.0)
+
+
+@pytest.mark.asyncio
+async def test_wait_out_unavailable_server_does_not_repeat_a_read_timeout(
+    virtual_time: list[float],
+) -> None:
+    """A read timeout means the server may have taken the request, so it is raised."""
+
+    async def _send() -> httpx.Response:
+        raise httpx.ReadTimeout("no response")
+
+    with pytest.raises(httpx.ReadTimeout):
+        await http_retry.wait_out_unavailable_server(_send, budget_s=60.0)
+
+    assert not virtual_time
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["504", "reset"])
+async def test_wait_out_unavailable_server_does_not_repeat_a_slow_failure(
+    monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    """A gateway cutting a request the server held was not a restart; it is not re-sent."""
+    now = [0.0]
+    monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+    sends = 0
+
+    async def _send() -> httpx.Response:
+        nonlocal sends
+        sends += 1
+        now[0] += http_retry.QUICK_FAILURE_S + 1
+        if outcome == "reset":
+            raise httpx.ReadError("connection reset")
+        return httpx.Response(504)
+
+    if outcome == "reset":
+        with pytest.raises(httpx.ReadError):
+            await http_retry.wait_out_unavailable_server(_send, budget_s=300.0)
+    else:
+        assert (
+            await http_retry.wait_out_unavailable_server(_send, budget_s=300.0)
+        ).status_code == 504
+    assert sends == 1
+
+
+@pytest.mark.asyncio
+async def test_wait_out_rate_limits_leaves_gateway_errors_and_resets_alone(
+    virtual_time: list[float],
+) -> None:
+    """The 429-only helper keeps its contract: a 502 is returned and a reset raised."""
+
+    async def _bad_gateway() -> httpx.Response:
+        return httpx.Response(502)
+
+    async def _refused() -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    assert (await http_retry.wait_out_rate_limits(_bad_gateway)).status_code == 502
+    with pytest.raises(httpx.ConnectError):
+        await http_retry.wait_out_rate_limits(_refused)
+    assert not virtual_time
+
+
 def test_rate_limit_gate_backs_off_across_requests_until_a_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -30,6 +30,7 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.policies.types import UNGATED_VERDICT_WAIT_S
 from omnigent.runner import policy_proxy
 from omnigent.runner.policy_proxy import (
     _evaluate_policy_via_omnigent,
@@ -88,7 +89,7 @@ async def _run(server_client: Any, phase: str) -> dict[str, Any]:
     return harness.posted[0]
 
 
-async def test_tool_call_error_fails_closed() -> None:
+async def test_tool_call_error_fails_closed(waits: list[float]) -> None:
     """A round-trip error on the TOOL_CALL phase yields a DENY verdict."""
     verdict = await _run(_RaisingServerClient(), "PHASE_TOOL_CALL")
     assert verdict["action"] == "POLICY_ACTION_DENY", verdict
@@ -195,11 +196,117 @@ async def test_a_limit_that_outlasts_the_budget_falls_back_as_a_rate_limit(
     if expected_action == "POLICY_ACTION_DENY":
         assert "rate limited" in verdict["reason"], verdict
     # The last send goes out as the budget ends, so the waits add up to at most the budget.
-    assert server.posts > 2 and sum(waits) <= policy_proxy._RATE_LIMIT_BUDGET_S + 1e-6, waits
+    budget_s = policy_proxy._retry_budget_s(phase) if expected_action.endswith("DENY") else 60.0
+    assert server.posts > 2 and sum(waits) <= budget_s + 1e-6, waits
     assert any(
         getattr(record, "policy_fallback_reason", None) == "rate_limited"
         for record in caplog.records
     ), [record.getMessage() for record in caplog.records]
+
+
+# ── Server restarts ──────────────────────────────────────────────────────
+
+
+def _unavailable(status: int = 502) -> httpx.Response:
+    return httpx.Response(status, text="Bad Gateway")
+
+
+_ALLOWED = httpx.Response(200, json={"result": "POLICY_ACTION_ALLOW", "reason": None})
+
+
+@pytest.mark.parametrize("status", [502, 503, 504])
+async def test_a_tool_call_waits_out_a_restarting_server(waits: list[float], status: int) -> None:
+    """A gateway answering 502/503/504 during a redeploy is not a verdict: the check is sent
+    again and the server's answer applies once it is back."""
+    server = _ScriptedServerClient(*[_unavailable(status)] * 5, _ALLOWED)
+    verdict = await _run(server, "PHASE_TOOL_CALL")
+    assert verdict["action"] == "POLICY_ACTION_ALLOW", verdict
+    assert server.posts == 6 and len(waits) == 5, waits
+
+
+async def test_a_tool_call_waits_out_a_refused_connection(waits: list[float]) -> None:
+    """A refused connection sent nothing, so the check is sent again after it."""
+
+    class _RefusedThenAllowed:
+        posts = 0
+
+        async def post(self, _url: str, *, json: dict[str, Any], timeout: Any) -> httpx.Response:
+            self.posts += 1
+            if self.posts < 3:
+                raise httpx.ConnectError("connection refused")
+            return _ALLOWED
+
+    server = _RefusedThenAllowed()
+    verdict = await _run(server, "PHASE_TOOL_CALL")
+    assert verdict["action"] == "POLICY_ACTION_ALLOW", verdict
+    assert server.posts == 3 and len(waits) == 2, waits
+
+
+async def test_a_server_that_stays_down_fails_closed_after_the_budget(
+    waits: list[float],
+) -> None:
+    """A restart that outlasts the budget still denies the tool call, after a bounded wait."""
+    server = _ScriptedServerClient(_unavailable())
+    verdict = await _run(server, "PHASE_TOOL_CALL")
+    assert verdict["action"] == "POLICY_ACTION_DENY", verdict
+    assert "failing closed" in verdict["reason"], verdict
+    assert 240.0 <= sum(waits) <= policy_proxy._retry_budget_s("PHASE_TOOL_CALL") + 1e-6, waits
+    assert server.posts > 10, "backoff keeps sending until the budget ends"
+
+
+async def test_a_denial_is_never_sent_again(waits: list[float]) -> None:
+    """A policy's own DENY is a verdict, not an outage."""
+    denied = httpx.Response(200, json={"result": "POLICY_ACTION_DENY", "reason": "no"})
+    server = _ScriptedServerClient(denied)
+    verdict = await _run(server, "PHASE_TOOL_CALL")
+    assert verdict["action"] == "POLICY_ACTION_DENY" and verdict["reason"] == "no"
+    assert server.posts == 1 and not waits
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 500])
+async def test_other_errors_are_final_and_fail_closed(waits: list[float], status: int) -> None:
+    """A 4xx (or a 500) will not change on a second send, so the call is denied at once."""
+    server = _ScriptedServerClient(httpx.Response(status, json={}))
+    verdict = await _run(server, "PHASE_TOOL_CALL")
+    assert verdict["action"] == "POLICY_ACTION_DENY", verdict
+    assert server.posts == 1 and not waits
+
+
+async def test_a_slow_gateway_cut_is_not_sent_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 504 after the request was held is a gateway cutting a parked approval, which the
+    server may still hold: sending it again would open a second approval."""
+    now = [1000.0]
+    monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+
+    class _SlowCut:
+        posts = 0
+
+        async def post(self, _url: str, *, json: dict[str, Any], timeout: Any) -> httpx.Response:
+            self.posts += 1
+            now[0] += 30.0
+            return _unavailable(504)
+
+    server = _SlowCut()
+    verdict = await _run(server, "PHASE_TOOL_CALL")
+    assert verdict["action"] == "POLICY_ACTION_DENY", verdict
+    assert server.posts == 1
+
+
+@pytest.mark.parametrize("phase", ["PHASE_LLM_REQUEST", "PHASE_LLM_RESPONSE"])
+async def test_fail_open_phases_do_not_hold_the_turn_for_an_outage(
+    waits: list[float], phase: str
+) -> None:
+    """An advisory phase keeps failing open at once on a 502 rather than waiting."""
+    server = _ScriptedServerClient(_unavailable())
+    verdict = await _run(server, phase)
+    assert verdict["action"] == "POLICY_ACTION_ALLOW", verdict
+    assert server.posts == 1 and not waits
+
+
+def test_the_retry_budget_leaves_the_harness_wait_unspent() -> None:
+    """Phases the harness awaits only 120 s must give up sooner than that."""
+    assert policy_proxy._retry_budget_s("PHASE_TOOL_RESULT") < UNGATED_VERDICT_WAIT_S
+    assert policy_proxy._retry_budget_s("PHASE_TOOL_CALL") > UNGATED_VERDICT_WAIT_S
 
 
 # ── ExecutorAdapter._stable_policy_evaluator fail-closed ──────────────────

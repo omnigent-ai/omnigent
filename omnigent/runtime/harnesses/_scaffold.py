@@ -61,7 +61,12 @@ from omnigent.inner.executor import (
     NativeTurnAcceptance,
 )
 from omnigent.native import _native_forwarder_health as native_forwarder_health
-from omnigent.policies.types import FAIL_CLOSED_PHASES, fails_closed
+from omnigent.policies.types import (
+    FAIL_CLOSED_PHASES,
+    HUMAN_GATED_PHASES,
+    UNGATED_VERDICT_WAIT_S,
+    fails_closed,
+)
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.server.schemas import (
     CompletedEvent,
@@ -127,11 +132,10 @@ _SHUTDOWN_GRACE_S = 4.5
 # (DENY), advisory LLM/TOOL_RESULT phases fail OPEN (ALLOW).
 _POLICY_EVAL_TIMEOUT_S = 86400.0
 
-# Only these phases can park server-side on a human ASK (see the
-# ``policies/evaluate`` route). The others answer in seconds, so a verdict
-# lost in delivery must not stall the turn for the full human-wait budget.
-_HUMAN_GATED_POLICY_PHASES = frozenset({"PHASE_TOOL_CALL", "PHASE_LLM_REQUEST", "PHASE_REQUEST"})
-_UNGATED_POLICY_EVAL_TIMEOUT_S = 120.0
+# Phases that can park on a human ASK wait the full budget above; the others
+# answer in seconds, so a verdict lost in delivery must not stall the turn.
+_HUMAN_GATED_POLICY_PHASES = HUMAN_GATED_PHASES
+_UNGATED_POLICY_EVAL_TIMEOUT_S = UNGATED_VERDICT_WAIT_S
 
 # Stable, client-visible error code for a turn-context desync (the inner SDK
 # generation outlived its turn — an orphaned tool/policy callback, or a turn

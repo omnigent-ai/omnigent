@@ -79,6 +79,15 @@ _log = logging.getLogger(__name__)
 # can't drift if the set of fail-closed phases changes.
 FAIL_CLOSED_PHASES: tuple[str, ...] = ("PHASE_TOOL_CALL", "PHASE_REQUEST")
 
+# Only these phases can park server-side on a human ASK (see the ``policies/evaluate``
+# route). The others answer in seconds, so a verdict lost in delivery must not stall the
+# turn for the full human-wait budget. The harness waits ``UNGATED_VERDICT_WAIT_S`` for
+# them; the runner's retries of a failed check must end before that.
+HUMAN_GATED_PHASES: frozenset[str] = frozenset(
+    {"PHASE_TOOL_CALL", "PHASE_LLM_REQUEST", "PHASE_REQUEST"}
+)
+UNGATED_VERDICT_WAIT_S = 120.0
+
 
 def fails_closed(
     phase: str, data: Mapping[str, object], fail_closed_phases: tuple[str, ...]

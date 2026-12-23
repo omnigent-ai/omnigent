@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import random
 import time
@@ -13,6 +14,7 @@ from email.utils import parsedate_to_datetime
 
 import httpx
 
+_logger = logging.getLogger(__name__)
 _clock = time.monotonic
 _sleep = asyncio.sleep
 
@@ -25,6 +27,8 @@ def clearly_unaccepted(error: httpx.HTTPError) -> bool:
 #: Statuses a gateway or a busy server answers without doing the work: safe to re-send
 #: a read or an idempotent write (transient-error retry policy, section 1).
 TRANSIENT_STATUSES = frozenset({502, 503, 504})
+#: Failures of an established connection, such as a server that restarted under it.
+_TORN_CONNECTION_ERRORS = (httpx.ReadError, httpx.RemoteProtocolError, httpx.WriteError)
 #: Methods that have the same effect sent twice as once.
 IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
 
@@ -212,20 +216,113 @@ async def wait_out_rate_limits(
     :param max_s: Largest backoff step in seconds, e.g. ``60.0``.
     :returns: The first response that isn't a 429, or the last 429.
     """
+    return await _send_waiting(send, budget_s=budget_s, base_s=base_s, max_s=max_s)
+
+
+#: A 5xx or a reset that arrives only after the request was held this long is not an
+#: unavailable server: a gateway cut a request the server may have taken, so it isn't re-sent.
+QUICK_FAILURE_S = 10.0
+
+
+async def wait_out_unavailable_server(
+    send: Callable[[], Awaitable[httpx.Response]],
+    *,
+    budget_s: float,
+    base_s: float = 1.0,
+    max_s: float = 15.0,
+) -> httpx.Response:
+    """Send a request, and again while the server is rate limiting or briefly unavailable.
+
+    Like :func:`wait_out_rate_limits`, and one *budget_s* covers both. It also sends again
+    after the failures a restarting server or the proxy in front of it answers with:
+
+    * a 502, 503 or 504 that comes back within :data:`QUICK_FAILURE_S`;
+    * a refused or timed-out connect, which sent nothing;
+    * a reset or torn connection within :data:`QUICK_FAILURE_S`.
+
+    Anything slower is returned or raised as it is, because the server may have taken the
+    request: a read timeout, or a gateway cutting a request the server held on purpose.
+    Other 4xx and 5xx responses are final, so a denial or a bad request is never repeated.
+    The caller must only use this for a request the server can take twice, such as a check
+    that has no effect of its own.
+
+    :param send: Builds and sends one attempt, e.g. ``lambda: client.post(path, json=body)``.
+    :param budget_s: Seconds to keep trying, counted from the first send, e.g. ``300.0``.
+    :param base_s: First backoff step in seconds, e.g. ``1.0``.
+    :param max_s: Largest backoff step in seconds, e.g. ``15.0``.
+    :returns: The first response that isn't worth sending again, or the last one.
+    :raises httpx.TransportError: The last transport failure, once the budget is spent or
+        when it is not one a new send could cure.
+    """
+    return await _send_waiting(
+        send, budget_s=budget_s, base_s=base_s, max_s=max_s, quick_failure_s=QUICK_FAILURE_S
+    )
+
+
+async def _send_waiting(
+    send: Callable[[], Awaitable[httpx.Response]],
+    *,
+    budget_s: float,
+    base_s: float,
+    max_s: float,
+    quick_failure_s: float | None = None,
+) -> httpx.Response:
+    """Send until a response is final; *quick_failure_s* ``None`` waits out only 429s."""
     deadline = _clock() + budget_s
     backoff = base_s
     last_send = False
-    while (response := await send()).status_code == 429 and not last_send:
+    while True:
+        started = _clock()
+        response: httpx.Response | None = None
+        try:
+            response = await send()
+        except httpx.TransportError as error:
+            if (
+                last_send
+                or quick_failure_s is None
+                or not _worth_sending_again(error, _clock() - started, quick_failure_s)
+            ):
+                raise
+            reason = type(error).__name__
+        else:
+            elapsed = _clock() - started
+            if last_send or not _worth_sending_again(response, elapsed, quick_failure_s):
+                return response
+            reason = str(response.status_code)
         remaining = deadline - _clock()
-        if (_retry_after_seconds(response) or 0.0) > remaining:
-            break
+        if response is not None and (_retry_after_seconds(response) or 0.0) > remaining:
+            return response
         wait = retry_wait_seconds(response, backoff=backoff, max_hint=remaining)
         if wait >= remaining:
             wait, last_send = remaining, True
         backoff = min(backoff * 2, max_s)
-        await response.aclose()
+        if response is not None:
+            await response.aclose()
+        _logger.info("Server answered %s; sending the request again in %.1f s", reason, wait)
         await _sleep(wait)
-    return response
+
+
+def _worth_sending_again(
+    outcome: httpx.Response | httpx.TransportError, elapsed: float, quick_failure_s: float | None
+) -> bool:
+    """Whether a new send could succeed where this one failed.
+
+    :param outcome: The response, or the transport failure.
+    :param elapsed: Seconds the attempt took.
+    :param quick_failure_s: ``None`` for a 429 only; else also the unavailable-server
+        failures, when they came back within that many seconds.
+    """
+    if isinstance(outcome, httpx.Response):
+        if outcome.status_code == 429:
+            return True
+        return (
+            quick_failure_s is not None
+            and outcome.status_code in TRANSIENT_STATUSES
+            and elapsed < quick_failure_s
+        )
+    if clearly_unaccepted(outcome):
+        return True
+    return isinstance(outcome, _TORN_CONNECTION_ERRORS) and elapsed < (quick_failure_s or 0.0)
 
 
 class RateLimitGate:

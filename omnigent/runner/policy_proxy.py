@@ -14,8 +14,8 @@ from typing import Any
 import httpcore
 import httpx
 
-from omnigent.policies.types import FAIL_CLOSED_PHASES, fails_closed
-from omnigent.util.http_retry import wait_out_rate_limits
+from omnigent.policies.types import FAIL_CLOSED_PHASES, HUMAN_GATED_PHASES, fails_closed
+from omnigent.util.http_retry import wait_out_rate_limits, wait_out_unavailable_server
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger("omnigent.runner.app")
@@ -24,6 +24,19 @@ _logger = logging.getLogger("omnigent.runner.app")
 # limit allows, for up to this long before the phase's default verdict applies. That is well
 # under the harness's shortest wait for a verdict (120 s, for the phases no person gates).
 _RATE_LIMIT_BUDGET_S = 60.0
+# A check whose failure would block work (``fails_closed``) is also sent again while the
+# server restarts: a 502/503/504 or refused connection means it did not evaluate the request.
+# Phases that wait on a person are awaited by the harness for a day, so there is room to
+# outlast a redeploy: five minutes covers the 1 to 3 minutes of 502s one takes, with margin,
+# and a server that stays down longer still fails closed. Fail-open phases keep the short
+# budget, so an outage never holds their turn.
+_UNAVAILABLE_RETRY_BUDGET_S = 300.0
+
+
+def _retry_budget_s(phase: str) -> float:
+    """Seconds a fail-closed check for *phase* is sent again while the server is unavailable."""
+    return _UNAVAILABLE_RETRY_BUDGET_S if phase in HUMAN_GATED_PHASES else _RATE_LIMIT_BUDGET_S
+
 
 # Read budget for runner→server POSTs that can PARK behind a human-approval
 # ASK gate: policy evaluation (``_evaluate_policy_via_omnigent``) and sub-agent
@@ -91,9 +104,13 @@ async def _evaluate_policy_via_omnigent(
       side effect.
 
     A 429 is not such a failure: the server did not evaluate the request, so
-    the check is sent again once the limit allows. The phase default applies
-    only when the limit outlasts :data:`_RATE_LIMIT_BUDGET_S`, and is logged as
-    a rate-limit fallback rather than an evaluation failure.
+    the check is sent again once the limit allows. A fail-closed phase also
+    waits out a quick 502/503/504 or refused connection while the server
+    restarts (see :func:`~omnigent.util.http_retry.wait_out_unavailable_server`),
+    for up to :func:`_retry_budget_s`. The phase default applies only when
+    that outlasts the budget; a 429 is then logged as a rate-limit fallback
+    rather than an evaluation failure. A 4xx other than 429, a 500 and any
+    ``200`` verdict, including a DENY, are final and never sent again.
 
     :param server_client: HTTP client pointed at the Omnigent server.
     :param harness_client: HTTP client pointed at the harness subprocess.
@@ -146,8 +163,12 @@ async def _evaluate_policy_via_omnigent(
             timeout=_ASK_GATE_DELIVERY_TIMEOUT,
         )
 
+    retry_budget_s = _retry_budget_s(phase) if _fail_closed else _RATE_LIMIT_BUDGET_S
     try:
-        ap_resp = await wait_out_rate_limits(_send, budget_s=_RATE_LIMIT_BUDGET_S)
+        if _fail_closed:
+            ap_resp = await wait_out_unavailable_server(_send, budget_s=retry_budget_s)
+        else:
+            ap_resp = await wait_out_rate_limits(_send, budget_s=retry_budget_s)
         if ap_resp.status_code == 429:
             # Still rate limited when the budget ran out: the server never evaluated
             # the request, so report a rate limit rather than an evaluation failure.
@@ -159,7 +180,7 @@ async def _evaluate_policy_via_omnigent(
                 "AP policy evaluate for %s still rate limited within its %.0fs budget; "
                 "defaulting to %s",
                 evaluation_id,
-                _RATE_LIMIT_BUDGET_S,
+                retry_budget_s,
                 _default_action,
                 extra={"session_id": conversation_id, "policy_fallback_reason": "rate_limited"},
             )
