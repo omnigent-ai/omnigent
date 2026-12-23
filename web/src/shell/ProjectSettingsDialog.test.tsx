@@ -2105,14 +2105,14 @@ describe("ProjectSettingsDialog MCP services", () => {
 
   async function saved(): Promise<ProjectConfig> {
     fireEvent.click(screen.getByTestId("project-settings-save"));
-    await waitFor(() => expect(updateMock).toHaveBeenCalledOnce());
-    return updateMock.mock.calls[0][1];
+    await waitFor(() => expect(projectPatch).toHaveBeenCalledOnce());
+    return projectPatch.mock.calls[0][1];
   }
 
   it("is hidden when the server offers no MCP registry, keeping a saved default", async () => {
     serverInfoMock.value = { ...serverInfoMock.value, enabled_connections: [] };
     const config = { use_worktree: true, mcp_registry_services: ["tracker"] };
-    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config });
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
     // A last start's selection fills the hidden field, but mustn't replace the saved one.
     writeProjectLaunchDefaults("p_1", { mcpRegistryServices: [] }, config);
     renderDialog();
@@ -2129,7 +2129,7 @@ describe("ProjectSettingsDialog MCP services", () => {
 
   it("retries a failed catalog read without saving the settings", async () => {
     vi.mocked(registryRequest).mockRejectedValueOnce(new Error("Registry unavailable"));
-    getProjectMock.mockResolvedValue({
+    projectGet.mockResolvedValue({
       id: "p_1",
       name: "Work",
       config: { mcp_registry_services: ["tracker"] },
@@ -2137,11 +2137,11 @@ describe("ProjectSettingsDialog MCP services", () => {
     renderDialog();
     fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
     expect(await screen.findByRole("switch", { name: "Tracker" })).toBeChecked();
-    expect(updateMock).not.toHaveBeenCalled();
+    expect(projectPatch).not.toHaveBeenCalled();
   });
 
   it("saves the chosen services for new chats", async () => {
-    getProjectMock.mockResolvedValue({
+    projectGet.mockResolvedValue({
       id: "p_1",
       name: "Work",
       config: { mcp_registry_services: ["tracker"] },
@@ -2154,7 +2154,7 @@ describe("ProjectSettingsDialog MCP services", () => {
   });
 
   it("stores an empty default and removes it with No default", async () => {
-    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
     renderDialog();
     await waitFor(() => expect(screen.getByTestId("project-settings-mcp-mode")).toBeEnabled());
     expect(screen.getByTestId("project-settings-mcp-mode")).toHaveTextContent("No default");
@@ -2164,8 +2164,8 @@ describe("ProjectSettingsDialog MCP services", () => {
     expect((await saved()).mcp_registry_services).toEqual([]);
 
     cleanup();
-    updateMock.mockClear();
-    getProjectMock.mockResolvedValue({
+    projectPatch.mockClear();
+    projectGet.mockResolvedValue({
       id: "p_1",
       name: "Work",
       config: { mcp_registry_services: ["tracker"] },
