@@ -48,6 +48,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import build_agent_bundle, create_test_agent, register_test_runner
 from tests.server.integration.test_session_worktree_create import (
     _HOST_ID,
@@ -3212,26 +3213,34 @@ async def test_codex_subagent_restart_moves_child_to_parent_runner(
     helper_id = await register_thread("thread-helper", "Helper")
     side_chat_id = await register_thread("thread-side", "Side chat")
     store.replace_runner_id(parent["id"], "runner_b")
-    replaced: list[str] = []
-    original_replace = SqlAlchemyConversationStore.replace_runner_id
 
-    def record_replace(
-        self: SqlAlchemyConversationStore, conversation_id: str, runner_id: str, **kwargs: Any
-    ) -> Conversation:
-        replaced.append(conversation_id)
-        return original_replace(self, conversation_id, runner_id, **kwargs)
+    def binding_writes(statements: list[str]) -> list[str]:
+        return [
+            statement
+            for statement in statements
+            if "UPDATE omnigent_conversation_metadata SET runner_id" in statement
+        ]
 
-    monkeypatch.setattr(SqlAlchemyConversationStore, "replace_runner_id", record_replace)
-
-    assert await register_thread("thread-helper", "Helper") == helper_id
-    assert await register_thread("thread-side", "Side chat") == side_chat_id
+    with recorded_statements(db_uri) as moving_statements:
+        assert await register_thread("thread-helper", "Helper") == helper_id
+        assert await register_thread("thread-side", "Side chat") == side_chat_id
+    assert len(binding_writes(moving_statements)) == 1
     assert store.get_conversation(helper_id).runner_id == "runner_b"
+    started = await client.post(
+        f"/v1/sessions/{parent['id']}/events",
+        json={"type": "external_codex_subagent_start", "data": {"thread_id": "thread-side"}},
+    )
+    assert started.status_code == 202, started.text
+    assert started.json()["child_session_id"] == side_chat_id
     assert store.get_conversation(side_chat_id).runner_id == "runner_a"
-    assert replaced == [helper_id]
 
-    replaced.clear()
+    with recorded_statements(db_uri) as current_statements:
+        assert await register_thread("thread-helper", "Helper") == helper_id
+    assert binding_writes(current_statements) == []
+
+    assert store.clear_runner_id(helper_id)
     assert await register_thread("thread-helper", "Helper") == helper_id
-    assert replaced == []
+    assert store.get_conversation(helper_id).runner_id == "runner_b"
 
 
 async def test_factory_subagent_reports_from_new_runner_after_parent_restart(
