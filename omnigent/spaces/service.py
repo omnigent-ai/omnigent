@@ -904,6 +904,7 @@ class SpaceService:
         | None = None,
         is_home_delivery: Callable[[str, str], bool] | None = None,
         home_reads: HomeSpaceReads | None = None,
+        home_space_restricted: bool = False,
     ) -> None:
         """
         :param store: Where spaces are kept.
@@ -931,6 +932,8 @@ class SpaceService:
             Any exception, including the eligibility check, counts as no route.
         :param is_home_delivery: Whether delivery to this session targets its project's current
             Home. Other deliveries keep the ordinary registered-session checks.
+        :param home_space_restricted: Admitted through the shared-project Home exception;
+            revisions cannot request access to the viewer's sessions or tickets.
         """
         self.store = store
         self.access = access
@@ -958,6 +961,7 @@ class SpaceService:
         self._home_router = home_router
         self._home_reads = home_reads if home_reads is not None else HomeSpaceReads()
         self._is_home_delivery = is_home_delivery
+        self._home_space_restricted = home_space_restricted
         self._salts: dict[str, str] = {}
 
     # -- resolving spaces and permissions ------------------------------------
@@ -2438,6 +2442,16 @@ class SpaceService:
 
     # -- revisions and publication ------------------------------------------------
 
+    def _check_home_capabilities(self, capabilities: Sequence[str]) -> None:
+        if self._home_space_restricted and {"sessions.read", "tickets.read"}.intersection(
+            capabilities
+        ):
+            raise InvalidInput(
+                "A Home space that project roles build or maintain in a shared project can't "
+                "read sessions or tickets; the project owner can add those capabilities by "
+                "editing it directly"
+            )
+
     def create_revision(self, app_id: str, body: dict) -> dict:
         """Upload a revision: a full one, or one derived from ``base_revision_id``.
 
@@ -2474,6 +2488,7 @@ class SpaceService:
         html, capabilities, collections, guide, constraints, actions, automation = _frontend_input(
             body
         )
+        self._check_home_capabilities(capabilities)
         revision_id = uuid.uuid4().hex
         value: dict[str, Any] = {
             "id": revision_id,
@@ -2574,6 +2589,7 @@ class SpaceService:
         self, space: Space, permissions: Any, body: dict, outcome: WriteOutcome | None = None
     ) -> dict:
         revision = self._frontend(space, body.get("revision_id"))
+        self._check_home_capabilities(revision["capabilities"])
         expected = body.get("if_version")
         if expected is not None and (not isinstance(expected, str) or len(expected) > 2048):
             raise InvalidInput("Invalid publication version")
