@@ -121,7 +121,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "workspace_api_server_access": False,
         "main_session": False,
         "floating_composer": False,
-        "factory_home_ideas": False,
+        "factory_home_ideas": True,
         "chrome_browser": False,
         "chrome_browser_agent_tools": False,
         "shared_session_updates_socket": False,

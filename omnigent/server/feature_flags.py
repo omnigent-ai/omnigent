@@ -693,6 +693,7 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Show Agent Factory starter cards on the New session homepage",
         owner="web",
         review_by_release="0.29.0",
+        default_enabled=True,
     ),
     FeatureDefinition(
         feature=Feature.FLOATING_COMPOSER,

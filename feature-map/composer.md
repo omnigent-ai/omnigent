@@ -778,7 +778,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 
 - Open the full-page New session with no project: the brand logo sits above a
   time-of-day greeting. With Factory on for you and `factory_home_ideas` on
-  (off by default), choose an idea card under **Build your Agent Factory**: it
+  (on by default), choose an idea card under **Build your Agent Factory**: it
   replaces the draft and focuses the composer without sending
   (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`). The composer is then in
   project mode: Send reads **Create project**, and a bar above the prompt names
