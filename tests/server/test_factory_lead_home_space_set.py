@@ -35,7 +35,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.space_store import NotFound
 from omnigent.stores.space_store.local import LocalSpaceFiles, LocalSpaceStore
-from tests._helpers.home_space import share_project
+from tests._helpers.home_space import files_by_content, share_project
 from tests._helpers.space_seed import published_space
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.server.routes.test_factory_identity_sessions import (
@@ -241,6 +241,27 @@ async def test_project_roles_build_and_maintain_home_with_editor_and_manager_sha
         "/v1/spaces", headers=lead, json={"name": "Template", "as_template": True}
     )
     assert response.status_code == 403, response.text
+    capability_refusal = (
+        "A Home space that project roles build or maintain in a shared project can't read "
+        "sessions or tickets; the project owner can add those capabilities by editing it directly"
+    )
+    unchanged = files_by_content(tmp_path / "spaces")
+    for capability in ("sessions.read", "tickets.read"):
+        response = await client.post(
+            f"/v1/spaces/{space['id']}/revisions",
+            headers=lead,
+            json={
+                "html": "<main>Project Home</main>",
+                "sdk_version": 1,
+                "capabilities": [capability],
+            },
+        )
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "INVALID_ARGUMENT"
+        assert response.json()["error"]["message"] == capability_refusal
+        assert files_by_content(tmp_path / "spaces") == unchanged
+    described = await space_tool(lead, "sys_space_describe", space_id=space["id"])
+    assert described["published_revision"] is None
     revision = await space_tool(
         lead,
         "sys_space_revision_create",
@@ -287,6 +308,52 @@ async def test_project_roles_build_and_maintain_home_with_editor_and_manager_sha
     )
     assert routed.status_code == 200, routed.text
     assert routed.json()["home_session_id"] == _session_of(lead)[0]
+
+    owner_revision = await client.post(
+        f"/v1/spaces/{space['id']}/revisions",
+        headers=HEADERS,
+        json={
+            "base_revision_id": revision["id"],
+            "capabilities": ["data.read", "data.write", "sessions.read", "tickets.read"],
+        },
+    )
+    assert owner_revision.status_code == 201, owner_revision.text
+    unchanged = files_by_content(tmp_path / "spaces")
+    for suffix, body in (
+        ("revisions", {"base_revision_id": owner_revision.json()["id"]}),
+        (
+            "publish",
+            {"revision_id": owner_revision.json()["id"], "if_version": publication["version"]},
+        ),
+    ):
+        response = await client.post(
+            f"/v1/spaces/{space['id']}/{suffix}", headers=other, json=body
+        )
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "INVALID_ARGUMENT"
+        assert response.json()["error"]["message"] == capability_refusal
+        assert files_by_content(tmp_path / "spaces") == unchanged
+    content = await client.get(f"/v1/spaces/{space['id']}/content", headers=HEADERS)
+    assert content.status_code == 200, content.text
+    assert content.json()["html"] == "<main>Project Home</main>"
+    changed = await space_tool(
+        other,
+        "sys_space_revision_create",
+        space_id=space["id"],
+        base_revision_id=revision["id"],
+        html="<main>Maintained Project Home</main>",
+    )
+    publication = await space_tool(
+        other,
+        "sys_space_publish",
+        space_id=space["id"],
+        revision_id=changed["id"],
+        if_version=publication["version"],
+    )
+    assert publication["published_revision"] == changed["id"]
+    content = await client.get(f"/v1/spaces/{space['id']}/content", headers=HEADERS)
+    assert content.status_code == 200, content.text
+    assert content.json()["html"] == "<main>Maintained Project Home</main>"
 
     private = await client.post("/v1/spaces", headers=HEADERS, json={"name": "Private notes"})
     assert private.status_code == 201, private.text

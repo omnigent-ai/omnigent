@@ -587,7 +587,9 @@ def home_space_section(home_space_id: str | None, *, shared: bool | None = None)
     shared_build = (
         "On a shared project, listing is owner-private: create a new Home candidate with "
         "`sys_space_create` in this session, keep its id, then call `sys_space_describe` on "
-        "that candidate. Don't reuse or swap in other Spaces found with `sys_space_list`."
+        "that candidate. Don't reuse or swap in other Spaces found with `sys_space_list`. "
+        "Revisions you build or maintain in a shared project cannot declare `sessions.read` "
+        "or `tickets.read`; only the owner can add those capabilities by editing directly."
     )
     private_build = (
         "On an unshared project, look for a Space you made earlier for this project with "
@@ -634,8 +636,8 @@ def home_space_section(home_space_id: str | None, *, shared: bool | None = None)
         "number a hill-climb improves, a timeline of milestones or runs, or a work-log or "
         "workflow tree.\n"
         "- Keep the page's data in its own Space records (collections), which you write. "
-        "Declare `tickets.read` only if the page genuinely needs ticket data, and don't copy "
-        "ticket data into records.\n"
+        "Declare `tickets.read` only if the page genuinely needs ticket data and the project "
+        "isn't shared, and don't copy ticket data into records.\n"
         "- Write and keep the page's data up to date yourself. Record a new point or event "
         "whenever the project makes progress, such as a run's result, a milestone or finished "
         "work, without waiting for the owner to ask.\n"
