@@ -7082,7 +7082,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                             SqlConversationMetadata.id.in_(batch),
                         )
                     )
-                    usage_by_id.update((str(row.id), row.session_usage) for row in usage_rows)
+                    for row in usage_rows:
+                        usage_by_id[str(row.id)] = row.session_usage
         # One bulk read after the walk, so these rows are no older than the
         # listing they replace. A row recreated under another root since the
         # walk is no longer this tree's member: leave it out, so the engine
