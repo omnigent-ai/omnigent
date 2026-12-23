@@ -2,6 +2,7 @@ import {
   createContext,
   useContext,
   useEffect,
+  useLayoutEffect,
   useId,
   useRef,
   useMemo,
@@ -33,7 +34,7 @@ import { FactoryAvatar } from "./FactoryAvatar";
 import { CARD_TOOLTIP_GUARDS, TicketLabelChips } from "./FactoryTicketLabelControls";
 import { FactoryTicketNumberLabel } from "./FactoryTicketNumber";
 import { NEEDS_HUMAN_LABEL, personName } from "./factoryTicketLabels";
-import { fitTicketLabels } from "./factoryTicketLabelFit";
+import { fitTicketLabels, TICKET_LABEL_MAX_WIDTH_RATIO } from "./factoryTicketLabelFit";
 import { projectTicketPanelSearch } from "./projectHomeNavigation";
 
 export interface TicketCardsProps {
@@ -456,7 +457,11 @@ function TicketCardChips({
       )}
       {labelCount > 0 && (
         <span id={`${descriptionId}-labels`} className="sr-only">
-          {labelCount} {labelCount === 1 ? "label" : "labels"}
+          {labelCount} {labelCount === 1 ? "label" : "labels"}:{" "}
+          {labels
+            .filter((label) => label.key !== "kind")
+            .map(ticketCardLabelText)
+            .join(", ")}
         </span>
       )}
       {labels.length > 0 && <TicketCardFittedLabels labels={labels} />}
@@ -464,22 +469,22 @@ function TicketCardChips({
   );
 }
 
-function TicketCardLabelText({ label }: { label: TicketLabel }) {
-  return (
-    <>
-      {label.value ? `${label.key}: ${label.value}` : label.key}
-      {label.retired && " (retired)"}
-    </>
-  );
+function ticketCardLabelText(label: TicketLabel) {
+  return `${label.value ? `${label.key}: ${label.value}` : label.key}${label.retired ? " (retired)" : ""}`;
 }
 
-const LABEL_CHIP_CLASS = "h-6 min-w-0 max-w-full shrink-0 text-xs";
+const LABEL_CHIP_CLASS = "h-6 min-w-0 shrink-0 text-xs";
 const LABEL_OVERFLOW_CLASS =
   "inline-flex h-6 max-w-full shrink-0 items-center overflow-hidden whitespace-nowrap rounded-full border px-2 py-0.5 text-xs";
 
 function TicketCardLabelChip({ label }: { label: TicketLabel }) {
   return (
-    <Badge variant="secondary" className={LABEL_CHIP_CLASS}>
+    <Badge
+      variant="secondary"
+      className={LABEL_CHIP_CLASS}
+      style={{ maxWidth: `${TICKET_LABEL_MAX_WIDTH_RATIO * 100}%` }}
+      title={ticketCardLabelText(label)}
+    >
       <span className="truncate">
         {label.key === "kind" ? (
           <>
@@ -487,7 +492,7 @@ function TicketCardLabelChip({ label }: { label: TicketLabel }) {
             {label.retired && " (retired)"}
           </>
         ) : (
-          <TicketCardLabelText label={label} />
+          ticketCardLabelText(label)
         )}
       </span>
     </Badge>
@@ -498,12 +503,13 @@ function TicketCardFittedLabels({ labels }: { labels: TicketLabel[] }) {
   const rowRef = useRef<HTMLSpanElement>(null);
   const measureRef = useRef<HTMLSpanElement>(null);
   const [fit, setFit] = useState<{ labels: TicketLabel[]; count: number } | null>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const row = rowRef.current;
     const measure = measureRef.current;
     if (!row || !measure) return;
     const chips = [...measure.querySelectorAll<HTMLElement>("[data-label-measure]")];
     const overflows = [...measure.querySelectorAll<HTMLElement>("[data-overflow-measure]")];
+    let previousCount: number | undefined;
     function update() {
       const count = fitTicketLabels(
         chips.map((chip) => chip.firstElementChild!.getBoundingClientRect().width),
@@ -511,9 +517,9 @@ function TicketCardFittedLabels({ labels }: { labels: TicketLabel[] }) {
         parseFloat(getComputedStyle(row!).columnGap) || 0,
         overflows.map((chip) => chip.getBoundingClientRect().width),
       );
-      setFit((previous) =>
-        previous?.labels === labels && previous.count === count ? previous : { labels, count },
-      );
+      if (previousCount === count) return;
+      previousCount = count;
+      setFit({ labels, count });
     }
     update();
     const observer = new ResizeObserver(update);
@@ -632,7 +638,7 @@ function TicketCardLabels({ labels }: { labels: TicketLabel[] }) {
         <ul className="space-y-1">
           {labels.map((label) => (
             <li key={label.key} className="whitespace-pre-wrap wrap-anywhere">
-              <TicketCardLabelText label={label} />
+              {ticketCardLabelText(label)}
             </li>
           ))}
         </ul>

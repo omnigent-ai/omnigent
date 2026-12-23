@@ -1,3 +1,5 @@
+export const TICKET_LABEL_MAX_WIDTH_RATIO = 0.6;
+
 /** Largest label prefix that fits in two rows, reserving room for its hidden count. */
 export function fitTicketLabels(
   widths: readonly number[],
@@ -7,7 +9,9 @@ export function fitTicketLabels(
 ): number {
   if (availableWidth <= 0) return widths.length;
   for (let visible = widths.length; visible >= 0; visible--) {
-    const items = widths.slice(0, visible);
+    const items = widths
+      .slice(0, visible)
+      .map((width) => Math.min(width, availableWidth * TICKET_LABEL_MAX_WIDTH_RATIO));
     if (visible < widths.length) items.push(overflowWidths[widths.length - visible - 1]);
     let rows = 1;
     let used = 0;

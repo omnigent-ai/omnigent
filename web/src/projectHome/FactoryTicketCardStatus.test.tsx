@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, useLocation } from "react-router-dom";
+import { Profiler } from "react";
 import type { Ticket, TicketCardStatus } from "@/lib/factoryApi";
 import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
 import { CardStatusProvider, TicketCardStatusLine } from "./FactoryTicketCardStatus";
@@ -107,6 +108,7 @@ function renderCard(
     cancelled = false,
     client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
     linkProps,
+    onRender,
   }: {
     canEdit?: boolean;
     enabled?: boolean;
@@ -114,9 +116,10 @@ function renderCard(
     cancelled?: boolean;
     client?: QueryClient;
     linkProps?: ComponentProps<typeof TicketCard>["linkProps"];
+    onRender?: ComponentProps<typeof Profiler>["onRender"];
   } = {},
 ) {
-  return render(
+  const card = (
     <QueryClientProvider client={client}>
       <MemoryRouter>
         <CardStatusProvider projectId="project" enabled={enabled} visible canEdit={canEdit}>
@@ -135,7 +138,16 @@ function renderCard(
         </CardStatusProvider>
         <CardLocation />
       </MemoryRouter>
-    </QueryClientProvider>,
+    </QueryClientProvider>
+  );
+  return render(
+    onRender ? (
+      <Profiler id="card" onRender={onRender}>
+        {card}
+      </Profiler>
+    ) : (
+      card
+    ),
   );
 }
 
@@ -150,7 +162,7 @@ afterEach(() => {
 
 /** Only the chip geometry varies; the shared primitive drives observer notifications. */
 function installLabelWidths() {
-  const resize = installResizableWidth(100);
+  const resize = installResizableWidth(90);
   const rect = HTMLElement.prototype.getBoundingClientRect;
   const base = vi.mocked(rect).getMockImplementation()!;
   vi.mocked(rect).mockImplementation(function (this: HTMLElement) {
@@ -208,7 +220,31 @@ describe("label fitting", () => {
       expected: 1,
     },
     {
-      name: "long chip clamps to row",
+      name: "four labels with an over-wide assignee use both rows",
+      widths: [40, 500, 95, 100],
+      width: 210,
+      gap: 6,
+      overflow: [60, 60, 60, 60],
+      expected: 4,
+    },
+    {
+      name: "capped labels reserve overflow on the second row",
+      widths: [40, 500, 95, 100, 90],
+      width: 210,
+      gap: 6,
+      overflow: [60, 60, 60, 60, 60],
+      expected: 3,
+    },
+    {
+      name: "fractional widths keep overflow out of a third row",
+      widths: [61.5, 500, 100.8, 102.9],
+      width: 209.6,
+      gap: 6,
+      overflow: [60, 60, 60, 60],
+      expected: 3,
+    },
+    {
+      name: "long chip clamps below row width",
       widths: [500],
       width: 50,
       gap: 6,
@@ -367,18 +403,30 @@ describe("ticket card metadata", () => {
 
   it("shows text chips in order, recomputes overflow on resize and disconnects on unmount", () => {
     const resize = installLabelWidths();
-    const view = renderCard({
-      ...cardWith(null),
-      labels: [
-        { key: "assignee", value: "Builder", retired: true },
-        { key: "kind", value: "bug" },
-        { key: "approved", value: "checked" },
-        { key: "context", value: "" },
-      ],
-    });
+    const observe = vi.spyOn(ResizeObserver.prototype, "observe");
+    const onRender = vi.fn();
+    const view = renderCard(
+      {
+        ...cardWith(null),
+        labels: [
+          { key: "assignee", value: "Builder", retired: true },
+          { key: "kind", value: "bug" },
+          { key: "approved", value: "checked" },
+          { key: "context", value: "" },
+        ],
+      },
+      { onRender },
+    );
     const rows = document.querySelector<HTMLElement>('[data-slot="ticket-card-label-rows"]')!;
+    const labelObserver = observe.mock.contexts[
+      observe.mock.calls.findIndex(([target]) => target === rows)
+    ] as ResizeObserver;
+    const disconnect = vi.spyOn(labelObserver, "disconnect");
     expect(rows).toHaveClass("flex-wrap", "overflow-hidden", "max-h-[3.375rem]");
     expect(rows).toHaveTextContent("bug+3 labels");
+    const commits = onRender.mock.calls.length;
+    resize(90);
+    expect(onRender).toHaveBeenCalledTimes(commits);
     fireEvent.focus(screen.getByRole("button", { name: "+3 labels" }));
     expect(within(screen.getByRole("dialog")).getAllByRole("listitem")).toHaveLength(3);
     expect(within(screen.getByRole("dialog")).queryByText("kind: bug")).toBeNull();
@@ -391,10 +439,21 @@ describe("ticket card metadata", () => {
       "approved: checked",
       "context",
     ]);
+    for (const chip of rows.children) {
+      expect(chip).toHaveStyle({ maxWidth: "60%" });
+      expect(chip.firstElementChild).toHaveClass("truncate");
+    }
+    expect(rows.children[1]).toHaveAttribute("title", "assignee: Builder (retired)");
+    expect(
+      screen.getByRole("link", { name: "Inbox filter by project" }),
+    ).toHaveAccessibleDescription(
+      /3 labels: assignee: Builder \(retired\), approved: checked, context/,
+    );
     expect(rows.querySelector("svg")).toBeNull();
-    resize(100);
+    resize(90);
     expect(screen.getByRole("button", { name: "+3 labels" })).toBeVisible();
     view.unmount();
+    expect(disconnect).toHaveBeenCalledTimes(1);
     resize(500);
     expect(screen.queryByRole("button", { name: /labels/ })).toBeNull();
   });
@@ -471,7 +530,8 @@ describe("ticket card metadata", () => {
       expect(presses).not.toHaveBeenCalled();
       const card = screen.getByRole("link", { name: "Inbox filter by project" });
       expect(card).toHaveAccessibleDescription(/4 labels/);
-      expect(card).not.toHaveAccessibleDescription(/\+4|assignee:|retired/);
+      expect(card).toHaveAccessibleDescription(/assignee: Builder \(retired\)/);
+      expect(card).not.toHaveAccessibleDescription(/\+4/);
       if (input === "hover") {
         await user.unhover(trigger);
         await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
