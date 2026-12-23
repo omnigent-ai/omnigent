@@ -13092,6 +13092,99 @@ def host_stop_session(
         click.echo(f"Stopped session {session_id}.")
 
 
+@host.command("attach")
+@click.argument("session_id")
+@click.option(
+    "--workspace",
+    required=True,
+    help="Directory to run the session in. With --host, an absolute path on that host.",
+)
+@click.option(
+    "--host",
+    "host_id",
+    default=None,
+    metavar="HOST_ID",
+    help="Host to run the session on. Defaults to this machine's host.",
+)
+@click.option("--server", default=None, help="Server that owns the session.")
+@click.pass_context
+def host_attach(
+    ctx: click.Context,
+    session_id: str,
+    workspace: str,
+    host_id: str | None,
+    server: str | None,
+) -> None:
+    """
+    Run a session that has no host on a host.
+
+    The command line for "Resume on a machine" in the web UI: it binds an
+    imported or otherwise unbound session to an online host and starts its
+    runner there. Prints the runner id.
+
+    \b
+    Examples:
+      omnigent host attach conv_abc123 --workspace ~/proj
+      omnigent host attach conv_abc123 --workspace /srv/proj --host host_def456
+
+    \f
+    :param ctx: Click context carrying group-level options.
+    :param session_id: Session to run, e.g. ``"conv_abc123"``.
+    :param workspace: Directory the runner starts in, e.g. ``"/Users/me/proj"``.
+    :param host_id: Host to run on, e.g. ``"host_def456"``. ``None`` uses this
+        machine's host.
+    :param server: Omnigent server URL that owns the session. ``None`` falls
+        back to config/local discovery.
+    """
+    import asyncio
+
+    import httpx
+
+    from omnigent.chat import _remote_headers
+    from omnigent.host.daemon_launch import launch_or_reuse_daemon_runner, open_daemon_client
+    from omnigent.host.identity import load_host_identity_if_present
+    from omnigent.util.server_url import display_server_url
+
+    if host_id is None:
+        identity = load_host_identity_if_present(_effective_global_config_path())
+        if identity is None:
+            raise click.ClickException(
+                "This machine is not a host. Pass --host HOST_ID, or run "
+                f"`{cli_invocation()} host` here first."
+            )
+        target_host = identity.host_id
+        workspace = str(Path(workspace).expanduser().resolve())
+    elif workspace.startswith("/"):
+        target_host = host_id
+    else:
+        raise click.UsageError("--workspace must be an absolute path on the --host host.")
+
+    if server is None:
+        server = _host_group_option(ctx, "server")
+    base_url = _resolve_host_server(server) or local_server_url_if_healthy()
+    if base_url is None:
+        raise click.ClickException(
+            "No server was supplied and no local Omnigent server is reachable."
+        )
+    base_url = base_url.rstrip("/")
+
+    async def _attach() -> str:
+        async with open_daemon_client(
+            base_url, _remote_headers(server_url=base_url, host_id=target_host), target_host
+        ) as client:
+            return await launch_or_reuse_daemon_runner(
+                client, host_id=target_host, session_id=session_id, workspace=workspace
+            )
+
+    try:
+        runner_id = asyncio.run(_attach())
+    except httpx.TransportError as exc:
+        raise click.ClickException(
+            f"Couldn't reach a server at {display_server_url(base_url)}: {exc}"
+        ) from exc
+    click.echo(f"Runner {runner_id} is running session {session_id}.")
+
+
 @host.command("reset-id")
 @click.option("--yes", is_flag=True, help="Skip the confirmation prompt.")
 def host_reset_id(yes: bool) -> None:
