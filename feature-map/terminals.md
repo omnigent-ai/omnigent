@@ -116,7 +116,12 @@ with their own terminal retain the switcher.
 **User shells:**
 
 - Open a new shell from the workspace rail on desktop, or from the header menu
-  on a phone.
+  on a phone. The Shells panel and the phone's Shells drawer offer **New shell**
+  only to the session owner, and not in a read-only sub-agent session (a Claude
+  Code sub-agent, or a closed sub-agent other than a Codex side chat); its shells
+  stay read-only there. The workspace rail's **+** menu offers a shell to editors
+  as well, but leaves it out below edit access and in a read-only sub-agent
+  session, where **Browser** stays.
 - In a sandboxed Claude SDK session, use that shell or an agent-launched
   terminal to run the Claude CLI; model access is available without entering a
   credential in the shell.
