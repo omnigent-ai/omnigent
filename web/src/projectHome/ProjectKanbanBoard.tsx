@@ -25,6 +25,7 @@ import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import {
   CheckIcon,
   CircleAlertIcon,
+  CornerDownRightIcon,
   FolderGit2Icon,
   GitBranchIcon,
   LaptopIcon,
@@ -51,6 +52,7 @@ import {
   useMoveToProject,
   useProjectSessions,
   useProjects,
+  useProjectNameResolution,
   type Conversation,
 } from "@/hooks/useConversations";
 import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
@@ -68,6 +70,7 @@ import { useViewerId } from "@/hooks/useViewerId";
 import { isSingleUserMode } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { fetchPreviousAssistantMessage, leadingSentences } from "@/lib/lastAssistantText";
+import { useProjectKanbanNestedCardsPreference } from "@/lib/projectKanbanPreferences";
 import { Link } from "@/lib/routing";
 import { hasSessionDraft, useSessionDraftIds } from "@/lib/sessionDrafts";
 import { isSessionStoppable } from "@/lib/sessionStop";
@@ -196,7 +199,7 @@ export function ProjectKanbanBoard({
   const viewerId = useViewerId();
   const isMobile = useIsMobileViewport();
   const { data: projects } = useProjects();
-  const projectId = projects?.find((project) => project.name === projectName)?.id ?? null;
+  const projectId = useProjectNameResolution(projectName, projects)?.id ?? null;
   const query = useProjectSessions(projectName, true);
   const loaded = useOptionalLoadedConversations();
   // Read marks, drafts and project mutes live outside the query cache; re-render when they change.
@@ -213,7 +216,8 @@ export function ProjectKanbanBoard({
       ),
     [query.data, loaded, projectId, projectName, viewerId],
   );
-  const columns = kanbanColumns(rows, columnOf);
+  const nestedCards = useProjectKanbanNestedCardsPreference();
+  const columns = kanbanColumns(rows, columnOf, { nestedCards });
   const arrivedIds = useArrivedIds(rows, query.isSuccess);
   const { data: hosts } = useHosts({ includeSandbox: true });
   const hostsById = useMemo(
@@ -330,7 +334,7 @@ export function ProjectKanbanBoard({
   );
 }
 
-/** Phones show one lane at a time, picked from underline tabs; opens on the first lane with cards. */
+/** Phones show one lane at a time, picked from highlighted tabs; opens on the first lane with cards. */
 export function KanbanLaneTabs({
   cardCounts,
   renderLane,
@@ -713,6 +717,18 @@ export function KanbanCardBody({
   ];
   if (nestedCount > 0) {
     metaParts.push({ key: "nested", icon: ListChevronsUpDownIcon, value: `${nestedCount} nested` });
+  }
+  if (card.familyHeadLabel !== undefined) {
+    metaParts.push({
+      key: "family-head",
+      icon: CornerDownRightIcon,
+      value: (
+        <span title={`Nested in ${card.familyHeadLabel}`}>
+          <span className="sr-only">Nested in </span>
+          {card.familyHeadLabel}
+        </span>
+      ),
+    });
   }
   const attentionLabel = nestedAttentionLabel(card);
   if (attentionLabel !== null) {

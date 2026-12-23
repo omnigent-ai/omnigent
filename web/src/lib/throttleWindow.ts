@@ -16,6 +16,34 @@ export const RATE_LIMIT_WAIT_JITTER = 0.25;
 /** 429s in a row, with no success between them, before the page counts as rate limited. */
 export const RATE_LIMITED_AFTER_REFUSALS = 3;
 
+/** Longest a rate-limited action waits, from its first refusal, before it gives up. */
+export const RATE_LIMITED_WAIT_MAX_MS = 60_000;
+
+/**
+ * How long before the time budget ends its last try comes, so a timer that fires a
+ * little late still sends it: the callers send nothing once the budget has passed.
+ */
+export const RATE_LIMITED_FINAL_TRY_LEAD_MS = 1_000;
+
+/**
+ * When a rate-limited action makes its last try, once its next wait would end past
+ * the time budget: at the budget's edge, unless the server's hint (or a second
+ * without one) already reaches past it. Refused at the edge, the next call gives up.
+ *
+ * @param since - When the budget started: the action's first refusal.
+ * @param retryAfterMs - The latest refusal's `Retry-After`, or 0 when it gave none.
+ * @param now - Clock, for tests.
+ * @returns The last try's time (epoch ms), or `null` to give up.
+ */
+export function rateLimitedFinalTryAt(
+  since: number,
+  retryAfterMs: number,
+  now: number = Date.now(),
+): number | null {
+  const edge = since + RATE_LIMITED_WAIT_MAX_MS - RATE_LIMITED_FINAL_TRY_LEAD_MS;
+  return now + Math.max(retryAfterMs, RATE_LIMIT_BASE_MS) > edge ? null : edge;
+}
+
 let limitedUntil = 0;
 // How long the latest window was; the backoff decays only after that long quiet.
 let lastWindowMs = 0;
@@ -103,6 +131,31 @@ export function subscribeRateLimitRefusals(listener: () => void): () => void {
   };
 }
 
+const rateLimitRecoveries = new Set<() => Promise<boolean>>();
+
+/**
+ * Let the page's rate-limit recovery retry a read that lives outside the query cache.
+ *
+ * @param retry - Tries the read again; resolves true when it was refused with 429 again.
+ * @returns Unregister, once the read has recovered or left the screen.
+ */
+export function registerRateLimitRecovery(retry: () => Promise<boolean>): () => void {
+  rateLimitRecoveries.add(retry);
+  return () => {
+    rateLimitRecoveries.delete(retry);
+  };
+}
+
+/** Retry the registered reads one at a time; resolves true at the first new 429. */
+export async function runRateLimitRecoveries(): Promise<boolean> {
+  for (const retry of [...rateLimitRecoveries]) {
+    // Sequential by design: stop at the first read the server refuses again.
+    // oxlint-disable-next-line no-await-in-loop
+    if (rateLimitRecoveries.has(retry) && (await retry())) return true;
+  }
+  return false;
+}
+
 /**
  * A request got through: the page no longer counts as rate limited. The backoff
  * starts over only after a full window's length of quiet past the window, since
@@ -171,4 +224,5 @@ export function resetRateLimitWindowForTests(): void {
   refusalsInARow = 0;
   pageRateLimited = false;
   rateLimitListeners.clear();
+  rateLimitRecoveries.clear();
 }

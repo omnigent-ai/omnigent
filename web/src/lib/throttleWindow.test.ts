@@ -12,7 +12,9 @@ import {
   noteRateLimited,
   rateLimitRemainingMs,
   rateLimitWaitMs,
+  registerRateLimitRecovery,
   resetRateLimitWindowForTests,
+  runRateLimitRecoveries,
   subscribePageRateLimit,
 } from "./throttleWindow";
 
@@ -35,6 +37,18 @@ describe("the page's rate-limit window", () => {
 
   it("holds nothing back until a request is rate limited", () => {
     expect(rateLimitWaitMs()).toBe(0);
+  });
+
+  it("draws the first backoff from half to one and a half times its base", () => {
+    const random = vi.mocked(Math.random);
+    random.mockReturnValue(0);
+    noteRateLimited(null);
+    expect(rateLimitRemainingMs()).toBe(RATE_LIMIT_BASE_MS / 2);
+
+    resetRateLimitWindowForTests();
+    random.mockReturnValue(0.999);
+    noteRateLimited(null);
+    expect(rateLimitRemainingMs()).toBeCloseTo(1.5 * RATE_LIMIT_BASE_MS, -1);
   });
 
   it("waits out a Retry-After, capped, and then opens", () => {
@@ -197,6 +211,33 @@ describe("whether the page is rate limited", () => {
     for (let refusal = 0; refusal < RATE_LIMITED_AFTER_REFUSALS; refusal += 1)
       noteRateLimited(null);
     expect(heard).toEqual([]);
+  });
+});
+
+describe("reads recovered after a rate limit", () => {
+  afterEach(() => resetRateLimitWindowForTests());
+
+  it("are retried one at a time until one is refused again, and not once unregistered", async () => {
+    const tried: string[] = [];
+    const recovered = registerRateLimitRecovery(() => {
+      tried.push("recovered");
+      return Promise.resolve(false);
+    });
+    registerRateLimitRecovery(() => {
+      tried.push("refused");
+      return Promise.resolve(true);
+    });
+    registerRateLimitRecovery(() => {
+      tried.push("after the refusal");
+      return Promise.resolve(false);
+    });
+    expect(await runRateLimitRecoveries()).toBe(true);
+    expect(tried).toEqual(["recovered", "refused"]);
+
+    recovered();
+    tried.length = 0;
+    expect(await runRateLimitRecoveries()).toBe(true);
+    expect(tried).toEqual(["refused"]);
   });
 });
 
