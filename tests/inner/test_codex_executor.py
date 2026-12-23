@@ -7914,6 +7914,68 @@ def test_429_codex_did_not_call_a_rate_limit_is_not_waited_out(
     _run(_t())
 
 
+def _failed_turn_events(turn_id: str, message: str, codex_error_info: object) -> list[dict]:
+    event = _app_server_error_event(message, codex_error_info)
+    event["params"]["turnId"] = turn_id
+    return [
+        event,
+        {"method": "turn/completed", "params": {"turn": {"id": turn_id, "status": "failed"}}},
+    ]
+
+
+def test_spend_limit_429_is_a_budget_error_not_a_runtime_error():
+    """A spent API-key budget is reported as one, without waiting or a generic error."""
+
+    async def _t():
+        session, turn_starts = _session_with_scripted_turns(
+            [
+                _failed_turn_events(
+                    "turn-1",
+                    "API key spend limit reached",
+                    {"apiKeySpendLimitExceeded": {"httpStatusCode": 429}},
+                )
+            ],
+            provider="openai",
+        )
+
+        events = await _run_turn_with_events(session, [])
+
+        assert not any(isinstance(event, TurnRetrying) for event in events), events
+        errors = [event for event in events if isinstance(event, ExecutorError)]
+        assert len(errors) == 1, events
+        assert errors[0].code == "budget_exhausted"
+        assert "API key spend limit reached" in errors[0].message
+        assert len(turn_starts) == 1
+
+    _run(_t())
+
+
+def test_text_only_429_turn_reads_its_own_turn_completed():
+    """A failed turn consumes the ``turn/completed`` Codex sends just after its error.
+
+    Left unread, it lands after the turn ends, and a turn started before it
+    arrives (an immediate resend) would log it as another turn's.
+    """
+
+    async def _t():
+        error, completed = _failed_turn_events(
+            "turn-1", "unexpected status 429 Too Many Requests", "other"
+        )
+        session, _ = _session_with_scripted_turns(
+            [[error], _replied_turn_events("turn-2", "Next answer.")], provider="openai"
+        )
+
+        first = await _run_turn_with_events(session, [completed])
+
+        assert any(isinstance(event, ExecutorError) for event in first), first
+        assert session._events.empty(), "the failed turn left its turn/completed unread"
+        second = await _run_turn_with_events(session, [])
+        assert isinstance(second[-1], TurnComplete)
+        assert second[-1].response == "Next answer."
+
+    _run(_t())
+
+
 @pytest.mark.parametrize("provider", [None, "omnigent_databricks"])
 def test_rate_limit_is_not_retried_for_providers_codex_retries_itself(provider: str | None):
     """Codex applies the retry policy to configured providers, so the turn fails at once."""

@@ -5208,6 +5208,10 @@ class _CodexAppServerSession:
                     )
                     if self._turn_stderr:
                         detail = f"{detail}; stderr: {' | '.join(self._turn_stderr[-5:])}"
+                    if error_kind in _CODEX_SPEND_LIMIT_ERRORS:
+                        # A spent budget isn't cleared by waiting; the UI explains the code.
+                        yield ExecutorError(message=detail, code="budget_exhausted")
+                        return
                     if usage_limited:
                         yield ExecutorError(
                             message=detail,
@@ -5222,10 +5226,13 @@ class _CodexAppServerSession:
                     if rate_limited:
                         # Codex applies the retry policy to custom providers itself,
                         # but built-in providers fail on the first 429.
+                        # Read the failed turn's ``turn/completed`` so the next turn
+                        # doesn't see it as another turn's.
+                        completed = await self._await_failed_turn_completed(active_turn_id)
                         self._resumable_failed_turn = (
                             transient_rate_limit
                             and self._thread_uses_builtin_provider()
-                            and await self._await_failed_turn_completed(active_turn_id)
+                            and completed
                         )
                         yield ExecutorError(
                             message=detail, retryable=True, code=_RATE_LIMIT_ERROR_CODE
