@@ -8417,6 +8417,7 @@ async def test_deleting_an_automation_checks_its_locked_target(
 ):
     project = await _make_project(auth_client, "Agent project")
     other_project = await _make_project(auth_client, "Other project")
+    _turn_factory_on(db_uri, project)
     headers = _agent_headers(db_uri)
     SqlAlchemyConversationStore(db_uri).set_conversation_project(
         headers[ORCHESTRATION_SOURCE_HEADER], project
@@ -8769,6 +8770,7 @@ async def test_manual_agent_runs_preserve_the_authorized_target(
     auth_app, auth_client, db_uri, monkeypatch, phase
 ):
     project = await _make_project(auth_client, "Agent project")
+    _turn_factory_on(db_uri, project)
     headers = _agent_headers(db_uri)
     SqlAlchemyConversationStore(db_uri).set_conversation_project(
         headers[ORCHESTRATION_SOURCE_HEADER], project

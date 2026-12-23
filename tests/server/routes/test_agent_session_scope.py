@@ -537,10 +537,8 @@ def _token_only(headers: dict[str, str]) -> dict[str, str]:
 @pytest.mark.parametrize(
     "caller,expected",
     [
-        ("named", {"Own", "Other", "Empty"}),
-        ("token_only", {"Own", "Other", "Empty"}),
-        ("factory_named", {"Own"}),
-        ("factory_token_only", {"Own", "Other"}),
+        ("named", {"Own"}),
+        ("token_only", {"Own", "Other"}),
         ("unverified", set()),
         ("person", {"Own", "Other", "Empty"}),
         ("factory_off", {"Own", "Other", "Empty"}),
@@ -556,16 +554,12 @@ async def test_session_project_summaries_follow_the_callers_scope(
     expected: set[str],
 ) -> None:
     _set_factory(multi_user_app, caller != "factory_off")
-    alice = await _alice_with_two_projects(
-        multi_user_client,
-        db_uri,
-        factory_source=caller.startswith("factory_") and caller != "factory_off",
-    )
+    alice = await _alice_with_two_projects(multi_user_client, db_uri)
     await _project_id(multi_user_client, "Empty")
     store = SqlAlchemyConversationStore(db_uri)
     store.set_labels(alice["unfiled"], {"omni_project": "Legacy"})
     headers = alice["agent"]
-    if caller in {"token_only", "factory_token_only"}:
+    if caller == "token_only":
         _bind_runner(db_uri, alice["other_session"])
         headers = _token_only(headers)
     elif caller == "unverified":
@@ -588,7 +582,7 @@ async def test_session_project_summaries_follow_the_callers_scope(
     with recorded_statements(db_uri) as statements:
         response = await multi_user_client.get("/v1/sessions/projects", headers=headers)
     project_reads = [statement for statement in statements if "FROM projects" in statement]
-    if caller in {"factory_named", "factory_token_only"}:
+    if caller in {"named", "token_only"}:
         # A scoped caller reads its sessions' projects by id, not the owner's whole list.
         assert project_reads and all(" IN " in statement for statement in project_reads)
     elif caller == "unverified":
@@ -596,44 +590,6 @@ async def test_session_project_summaries_follow_the_callers_scope(
     assert response.status_code == 200, response.text
     assert {project["name"] for project in response.json()} == expected
     assert all(project["id"] is not None for project in response.json())
-
-
-async def test_ordinary_agent_project_summaries_page_past_factory_projects(
-    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
-) -> None:
-    client = multi_user_client
-    alice = await _alice_with_two_projects(client, db_uri)
-    board = await _project_id(client, "Board")
-    SqlAlchemyFactorySettingsStore(db_uri).update(
-        board, actor_user_id=ALICE, changes={"enabled": True}
-    )
-    _set_factory(multi_user_app, True)
-    path = "/v1/sessions/projects"
-
-    # The default page keeps the legacy array shape and excludes the opted-in project.
-    summary = await client.get(path, headers=alice["agent"])
-    assert summary.status_code == 200, summary.text
-    assert {item["name"] for item in summary.json()} == {"Own", "Other"}
-
-    page_sizes = []
-    names = set()
-    query = "?limit=1"
-    for _ in range(3):
-        with recorded_statements(db_uri) as statements:
-            response = await client.get(f"{path}{query}", headers=alice["agent"])
-        assert response.status_code == 200, response.text
-        listing_reads = [sql for sql in statements if "FROM projects" in sql and "ORDER BY" in sql]
-        assert len(listing_reads) == 1 and "LIMIT" in listing_reads[0], listing_reads
-        rows = response.json()
-        page_sizes.append(len(rows))
-        names.update(item["name"] for item in rows)
-        link = response.headers.get("link")
-        if link is None:
-            break
-        query = link.split(">")[0].removeprefix("<")
-    assert link is None
-    assert sorted(page_sizes) == [0, 1, 1]
-    assert names == {"Own", "Other"}
 
 
 async def test_with_factory_on_a_token_for_an_overflowing_runner_reaches_only_unfiled_sessions(
