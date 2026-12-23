@@ -126,8 +126,8 @@ of switching to a bot. Replies to a ticket's Slack thread keep using its reply s
 
 ### Sign-offs
 Read current `work_rules` with `omnigent_factory__project_get`. An empty list requires none.
-If `work_rules_error` is reported, approvals cannot be read: route agents' sign-off asks
-to the project owner. This guidance does not block ticket completion.
+If `work_rules_error` is reported, approvals cannot be read: ask the project owner to approve
+before completing any ticket.
 Ask for every listed approval when any one condition group matches. Within a group,
 match requester, kind, stage and all label checks. Empty stage lists match any stage.
 Match each label key and optional exact value, reversing the match for exclude.
