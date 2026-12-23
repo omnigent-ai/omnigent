@@ -15,12 +15,13 @@ import { flushSync } from "react-dom";
 import { type Query, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon, PinIcon, PinOffIcon, UserPlusIcon, XIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { SessionStateBadge } from "@/components/SessionStateBadge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Spinner } from "@/components/ui/spinner";
 import type { Conversation } from "@/hooks/useConversations";
 import { liveSessionDetail } from "@/hooks/useOpenSessionRow";
-import { getSessionState, rowSessionState } from "@/hooks/useSessionState";
+import { getSessionState, rowSessionState, type SessionState } from "@/hooks/useSessionState";
 import type { ProjectIdentity } from "@/lib/factoryApi";
 import { isLastingRefusal } from "@/lib/queryRetry";
 import { Link } from "@/lib/routing";
@@ -218,21 +219,23 @@ export function useTeamAttention(projectId: string, roles: ProjectIdentity[] | u
 function useTeamSessionStatus(
   sessionId: string | null,
   listed: Conversation | null | undefined,
-): string {
+): { status: string; state: SessionState | null } {
   const { query, denied } = useTicketSessionRow(listed === undefined ? sessionId : null);
-  if (listed === null) return "Unknown";
+  if (listed === null) return { status: "Unknown", state: null };
   let row = listed;
   if (row === undefined) {
-    if (denied || (query.isError && query.dataUpdatedAt === 0)) return "Unknown";
+    if (denied || (query.isError && query.dataUpdatedAt === 0))
+      return { status: "Unknown", state: null };
     row = query.data ?? undefined;
-    if (!row) return "";
+    if (!row) return { status: "", state: null };
   }
   const state = rowSessionState(row);
-  if (state?.kind === "awaiting") return "Needs response";
-  if (state?.kind === "running") return state.background ? "Running in background" : "Running";
-  if (state?.kind === "error") return "Failed";
-  if (state?.kind === "disconnected") return "Disconnected";
-  return row.status === "idle" ? "Idle" : "Unknown";
+  if (state?.kind === "awaiting") return { status: "Needs response", state };
+  if (state?.kind === "running")
+    return { status: state.background ? "Running in background" : "Running", state };
+  if (state?.kind === "error") return { status: "Failed", state };
+  if (state?.kind === "disconnected") return { status: "Disconnected", state };
+  return { status: row.status === "idle" ? "Idle" : "Unknown", state };
 }
 
 export function FactoryTeamPanel({
@@ -400,7 +403,7 @@ function TeamMemberRow({
   onOpenSession: () => void;
 }) {
   const sessionId = identity.active_session_id;
-  const status = useTeamSessionStatus(sessionId, listed);
+  const { status, state } = useTeamSessionStatus(sessionId, listed);
   const statusId = useId();
   const statusClassName = cn(
     "shrink-0",
@@ -426,13 +429,16 @@ function TeamMemberRow({
         type="button"
         className={`${rowClassName} text-left`}
         aria-label={identity.name}
-        aria-describedby={statusId}
+        aria-describedby={hasPinButton ? undefined : statusId}
+        aria-description={hasPinButton ? "No session" : undefined}
         onClick={onOpenInTeam}
       >
         {name}
-        <span id={statusId} className={cn(statusClassName, "text-xs text-muted-foreground")}>
-          No session
-        </span>
+        {!hasPinButton && (
+          <span id={statusId} className={cn(statusClassName, "text-xs text-muted-foreground")}>
+            No session
+          </span>
+        )}
       </button>
     );
   }
@@ -447,12 +453,21 @@ function TeamMemberRow({
       to={`/c/${encodeURIComponent(sessionId)}`}
       className={rowClassName}
       aria-label={identity.name}
-      aria-describedby={statusId}
+      aria-describedby={hasPinButton ? undefined : statusId}
+      aria-description={hasPinButton ? status : undefined}
       title="Open session"
       onClick={openBesideBoard}
     >
       {name}
-      {status === "Needs response" ? (
+      {hasPinButton ? (
+        state ? (
+          <span className={statusClassName}>
+            <SessionStateBadge state={state.kind === "running" ? { kind: "running" } : state} />
+          </span>
+        ) : status === "Unknown" ? (
+          <span className={cn(statusClassName, "text-xs text-muted-foreground")}>{status}</span>
+        ) : null
+      ) : status === "Needs response" ? (
         <Badge
           id={statusId}
           className={cn(
