@@ -3495,15 +3495,18 @@ def register_core_routes(
         user_id = _require_user(request, auth_provider)
 
         def _list_projects() -> list[SessionProjectSummary]:
-            source = (
-                request.app.state.agent_session_scope.source(request)
-                if agent_scope_enabled(request)
-                else None
-            )
+            scope = request.app.state.agent_session_scope
+            source = scope.source(request) if agent_scope_enabled(request) else None
             summaries: list[SessionProjectSummary] = []
             if project_store is not None:
                 if source is None:
                     projects = project_store.list(user_id=user_id)
+                elif scope.ordinary_scope(request, source):
+                    projects = [
+                        project
+                        for project in project_store.list(user_id=user_id)
+                        if not factory_config_enabled(project.config)
+                    ]
                 else:
                     projects = project_store.get_many(
                         [project_id for _, project_id in source.sessions if project_id],

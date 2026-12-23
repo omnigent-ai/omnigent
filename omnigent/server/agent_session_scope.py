@@ -12,6 +12,7 @@ import asyncio
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from itertools import batched
 from typing import Any, Literal
 
 from starlette.requests import HTTPConnection, Request
@@ -35,6 +36,7 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_SOURCE_LABEL_KEY,
 )
 from omnigent.stores.project_store import factory_config_enabled
+from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 from omnigent.util.uuid import normalize_uuid
 
 _MAX_LINEAGE = 32
@@ -231,7 +233,7 @@ class AgentSessionScope:
     def _ordinary_projects(
         self, connection: HTTPConnection, project_ids: set[str], *, fresh: bool = False
     ) -> set[str]:
-        """Read each project once per request, including absent or non-ordinary projects."""
+        """Classify project IDs once per request without granting project access."""
         if self._projects is None:
             return set()
         cache: dict[str, bool] = (
@@ -239,14 +241,27 @@ class AgentSessionScope:
             if connection.scope.get("type") == "http" and not fresh
             else {}
         )
-        missing = project_ids - cache.keys()
-        if missing:
-            projects = self._projects.get_many(sorted(missing), user_id=self._owner(connection))
-            cache.update(dict.fromkeys(missing, False))
+        for chunk in batched(sorted(project_ids - cache.keys()), MAX_LEVELS_BATCH):
+            projects = self._projects.get_for_access(chunk)
             cache.update(
-                (project.id, not factory_config_enabled(project.config)) for project in projects
+                (
+                    project_id,
+                    project_id in projects
+                    and not factory_config_enabled(projects[project_id].config),
+                )
+                for project_id in chunk
             )
         return {project_id for project_id in project_ids if cache[project_id]}
+
+    def ordinary_scope(
+        self, connection: HTTPConnection, source: AgentSource, *destinations: str | None
+    ) -> bool:
+        """Whether all verified origins and destinations are unfiled or ordinary."""
+        if source.unresolved or not source.sessions:
+            return False
+        ids = {project for _, project in source.sessions if project is not None}
+        ids.update(project for project in destinations if project is not None)
+        return ids <= self._ordinary_projects(connection, ids)
 
     def _ordinary_peers(
         self,
@@ -257,7 +272,7 @@ class AgentSessionScope:
         *,
         fresh: bool = False,
     ) -> set[str]:
-        """Allow peer reads and messages only when every filing is known to be ordinary."""
+        """Classify a page of peers without one project read per session."""
         if not targets or not source.sessions or source.unresolved or self._projects is None:
             return set()
         origins = {project for _, project in source.sessions if project is not None}
@@ -272,7 +287,6 @@ class AgentSessionScope:
         if not filings:
             return set()
 
-        # Read the whole page together. Missing and other owners' projects stay scoped.
         ids = origins | {project for project in filings.values() if project is not None}
         ordinary = self._ordinary_projects(connection, ids, fresh=fresh)
         if not origins <= ordinary:
@@ -300,7 +314,7 @@ class AgentSessionScope:
             return
         if target is None:
             raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
-        peer = operation in {"read", "peer_message"} and target.id in self._ordinary_peers(
+        peer = operation != "own" and target.id in self._ordinary_peers(
             connection, source, [target], cache, fresh=fresh_source
         )
         if not peer and self.hidden(target, source, cache):
@@ -362,10 +376,18 @@ class AgentSessionScope:
         rrule: str | None = None,
     ) -> bool:
         """Scoped agents may schedule only a session whose scope can be checked."""
-        restricted = self.source(connection) is not None
+        cache: dict[str, Any] = {}
+        source = self.source(connection, cache)
+        restricted = source is not None
         if session_id is not None:
             self.require(connection, session_id)
-        elif restricted:
+        if source is not None:
+            target = self._get(session_id, cache)
+            lineage = self._lineage(target, cache) if target is not None else None
+            if session_id is None or lineage is not None:
+                filed = next((item.project_id for item in lineage or [] if item.project_id), None)
+                restricted = not self.ordinary_scope(connection, source, project_id, filed)
+        if session_id is None and restricted:
             # Deferred creation has no persisted origin to enforce when the task fires.
             raise OmnigentError(
                 "Project-scoped agents can only manage automations that continue a session",
@@ -458,6 +480,7 @@ class AgentSessionScope:
         if not agent_scope_enabled(connection):
             return project_id
         cache: dict[str, Any] = {}
+        source = self.source(connection, cache)
         if parent_id:
             self.require(connection, parent_id, "change")
             parent = self._get(parent_id, cache)
@@ -467,11 +490,20 @@ class AgentSessionScope:
                     "The parent's project could not be checked", code=ErrorCode.FORBIDDEN
                 )
             selected = next((item.project_id for item in lineage if item.project_id), None)
+            if (
+                explicit_project
+                and source is not None
+                and self.ordinary_scope(connection, source, selected, project_id)
+            ):
+                return project_id
         else:
-            source = self.source(connection, cache)
             if source is None:
                 return project_id
             projects = {project for _, project in source.sessions if project is not None}
+            if (explicit_project or len(projects) != 1) and self.ordinary_scope(
+                connection, source, project_id
+            ):
+                return project_id
             if source.unresolved or len(projects) != 1:
                 raise OmnigentError(
                     "A single verified project is required", code=ErrorCode.FORBIDDEN
@@ -515,17 +547,37 @@ class AgentSessionScope:
         self.require(connection, session_id, "read")
         cache: dict[str, Any] = {}
         target = self._get(session_id, cache)
-        # Native clients confirm the replacement's already-inherited runner.
-        confirms_capped_runner = (
-            set(body) == {"runner_id"}
-            and target is not None
-            and _TURN_LEVEL_CAP_LABEL in target.labels
-            and body["runner_id"] == target.runner_id
-            and self._own_target(connection, target, cache)
-        )
-        if not confirms_capped_runner:
-            raise OmnigentError("Agents cannot move or rebind sessions", code=ErrorCode.FORBIDDEN)
-        connection.scope["agent_runner_confirmation"] = (session_id, target.runner_id)
+        if target is not None and _TURN_LEVEL_CAP_LABEL in target.labels:
+            # A capped replacement can confirm the inherited runner without rebinding it.
+            if (
+                set(body) == {"runner_id"}
+                and body["runner_id"] == target.runner_id
+                and self._own_target(connection, target, cache)
+            ):
+                connection.scope["agent_runner_confirmation"] = (session_id, target.runner_id)
+                return
+        elif target is not None:
+            source = self.source(connection, cache, include_unfiled=True)
+            lineage = self._lineage(target, cache)
+            nest_source_id = body.get("nest_source_id")
+            nest_source = (
+                self._get(nest_source_id, cache) if isinstance(nest_source_id, str) else None
+            )
+            if nest_source_id and nest_source is None:
+                nest_lineage = None
+            else:
+                nest_lineage = self._lineage(nest_source, cache) if nest_source is not None else []
+            if source is not None and lineage is not None and nest_lineage is not None:
+                filed = next((item.project_id for item in lineage if item.project_id), None)
+                nest_project = next(
+                    (item.project_id for item in nest_lineage if item.project_id), None
+                )
+                destination = body.get("project_id")
+                if (destination is None or isinstance(destination, str)) and self.ordinary_scope(
+                    connection, source, filed, nest_project, destination or None
+                ):
+                    return
+        raise OmnigentError("Agents cannot move or rebind sessions", code=ErrorCode.FORBIDDEN)
 
     def dependency(self) -> Callable[[HTTPConnection], Awaitable[None]]:
         async def refuse_other_project_session(connection: HTTPConnection) -> None:

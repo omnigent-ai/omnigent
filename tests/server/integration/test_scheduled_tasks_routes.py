@@ -8456,6 +8456,7 @@ async def test_scoped_agents_cannot_schedule_new_session_automations(
     from unittest.mock import AsyncMock
 
     project_id = await _make_project(auth_client, "Agent project")
+    _turn_factory_on(db_uri, project_id)
     other_project = await _make_project(auth_client, "Other project")
     headers = _agent_headers(db_uri)
     source = headers[ORCHESTRATION_SOURCE_HEADER]
@@ -8499,6 +8500,39 @@ async def test_scoped_agents_cannot_schedule_new_session_automations(
     assert [task["id"] for task in tasks] == [task_id]
 
 
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize("factory", [False, True])
+async def test_ordinary_agents_manage_new_session_automations(
+    auth_app, auth_client, db_uri, factory, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    project_id = await _make_project(auth_client, "Agent project")
+    headers = _agent_headers(db_uri)
+    SqlAlchemyConversationStore(db_uri).set_conversation_project(
+        headers[ORCHESTRATION_SOURCE_HEADER], project_id
+    )
+    trigger = AsyncMock()
+    monkeypatch.setattr(auth_app.state.scheduled_task_scheduler, "run_now", trigger)
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2" if factory else "automations_v2"}
+    )
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(project_id=project_id), headers=headers
+    )
+    assert created.status_code == 200, created.text
+    url = f"/v1/scheduled-tasks/{created.json()['id']}"
+    edited = await auth_client.patch(url, json={"name": "Updated"}, headers=headers)
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["name"] == "Updated"
+    clone = await auth_client.post(f"{url}/clone", headers=headers)
+    assert clone.status_code == 200, clone.text
+    run = await auth_client.post(f"{url}/run", headers=headers)
+    assert run.status_code == 202, run.text
+    deleted = await auth_client.delete(url, headers=headers)
+    assert deleted.status_code == 200, deleted.text
+
+
 def _turn_factory_on(db_uri: str, project_id: str) -> None:
     """Enable Factory on a project, which also inserts its Lead, so the project is active."""
     from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
@@ -8509,12 +8543,14 @@ def _turn_factory_on(db_uri: str, project_id: str) -> None:
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
-async def test_a_manager_agent_creates_a_recurring_automation_in_its_project(
-    auth_app, auth_client, db_uri
+@pytest.mark.parametrize("factory_project", [False, True])
+async def test_owner_agent_creates_a_recurring_automation_in_its_project(
+    auth_app, auth_client, db_uri, factory_project
 ):
-    """A Manager-level agent (its project's owner) may schedule a recurring continuation."""
-    project_id = await _make_project(auth_client, "Manager project")
-    _turn_factory_on(db_uri, project_id)
+    """Factory availability leaves ordinary continuations and the Manager exception intact."""
+    project_id = await _make_project(auth_client, "Agent project")
+    if factory_project:
+        _turn_factory_on(db_uri, project_id)
     headers = _agent_headers(db_uri)
     SqlAlchemyConversationStore(db_uri).set_conversation_project(
         headers[ORCHESTRATION_SOURCE_HEADER], project_id

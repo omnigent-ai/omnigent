@@ -20,7 +20,7 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.planes.routes import iter_effective_routes, original_route
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.agent_session_scope import AgentSessionScope
-from omnigent.server.auth import LEVEL_OWNER
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
 from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
 from omnigent.server.routes import _agent_origin
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
@@ -136,7 +136,7 @@ async def test_ordinary_worker_can_find_and_message_its_creator_across_projects(
     assert len(store.list_pending_inputs(creator)) == 1
     assert (
         await client.patch(path, headers=headers, json={"title": "Changed"})
-    ).status_code == 404
+    ).status_code == 200
 
     SqlAlchemyFactorySettingsStore(db_uri).update(
         store.get_conversation(creator).project_id, actor_user_id=ALICE, changes={"enabled": True}
@@ -537,8 +537,10 @@ def _token_only(headers: dict[str, str]) -> dict[str, str]:
 @pytest.mark.parametrize(
     "caller,expected",
     [
-        ("named", {"Own"}),
-        ("token_only", {"Own", "Other"}),
+        ("named", {"Own", "Other", "Empty"}),
+        ("token_only", {"Own", "Other", "Empty"}),
+        ("factory_named", {"Own"}),
+        ("factory_token_only", {"Own", "Other"}),
         ("unverified", set()),
         ("person", {"Own", "Other", "Empty"}),
         ("factory_off", {"Own", "Other", "Empty"}),
@@ -554,12 +556,16 @@ async def test_session_project_summaries_follow_the_callers_scope(
     expected: set[str],
 ) -> None:
     _set_factory(multi_user_app, caller != "factory_off")
-    alice = await _alice_with_two_projects(multi_user_client, db_uri)
+    alice = await _alice_with_two_projects(
+        multi_user_client,
+        db_uri,
+        factory_source=caller.startswith("factory_") and caller != "factory_off",
+    )
     await _project_id(multi_user_client, "Empty")
     store = SqlAlchemyConversationStore(db_uri)
     store.set_labels(alice["unfiled"], {"omni_project": "Legacy"})
     headers = alice["agent"]
-    if caller == "token_only":
+    if caller in {"token_only", "factory_token_only"}:
         _bind_runner(db_uri, alice["other_session"])
         headers = _token_only(headers)
     elif caller == "unverified":
@@ -582,7 +588,7 @@ async def test_session_project_summaries_follow_the_callers_scope(
     with recorded_statements(db_uri) as statements:
         response = await multi_user_client.get("/v1/sessions/projects", headers=headers)
     project_reads = [statement for statement in statements if "FROM projects" in statement]
-    if caller in {"named", "token_only"}:
+    if caller in {"factory_named", "factory_token_only"}:
         # A scoped caller reads its sessions' projects by id, not the owner's whole list.
         assert project_reads and all(" IN " in statement for statement in project_reads)
     elif caller == "unverified":
@@ -939,3 +945,30 @@ async def test_a_capped_runner_confirmation_never_rebinds_or_restarts_a_relay(
         assert len(owner_queries) == 2
         assert store.get_conversation(source).runner_id == owner_binding
         assert "/v1/sessions" in posts
+
+
+@pytest.mark.parametrize("factory", [False, True])
+async def test_agent_can_read_a_directly_shared_session_in_an_ordinary_project(
+    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str, factory: bool
+) -> None:
+    client = multi_user_client
+    alice = await _alice_with_two_projects(client, db_uri)
+    project = await client.post(
+        "/v1/projects", headers=_as_user(BOB), json={"name": "Bob's project"}
+    )
+    assert project.status_code == 200, project.text
+    bob_agent = (await create_test_agent(client, user=BOB))["id"]
+    target = SqlAlchemyConversationStore(db_uri).create_conversation(
+        agent_id=bob_agent, project_id=project.json()["id"]
+    )
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.grant(BOB, target.id, LEVEL_OWNER)
+    _set_factory(multi_user_app, factory)
+    path = f"/v1/sessions/{target.id}"
+    assert (await client.get(path, headers=alice["agent"])).status_code == 404
+    permissions.grant(ALICE, target.id, LEVEL_READ)
+    assert (await client.get(path, headers=alice["agent"])).status_code == 200
+    assert target.id in _listed(await client.get(_LIST, headers=alice["agent"]))
+    assert (
+        await client.patch(path, headers=alice["agent"], json={"title": "Changed"})
+    ).status_code == 403
