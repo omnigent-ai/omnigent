@@ -33,7 +33,8 @@ import { EmojiPicker } from "@/components/ProjectIconPicker";
 import { useProjects } from "@/hooks/useConversations";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
-import { isNativeCodingAgent } from "@/lib/nativeCodingAgents";
+import { isNativeCodingAgent, nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
+import { useFactoryRoleModes } from "@/lib/agentLabels";
 import { shouldGuardDialogDismiss } from "@/lib/dialogDismissGuard";
 import {
   type FactoryProjectPlacement,
@@ -76,6 +77,7 @@ import {
 import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
 import { AgentHarnessPicker } from "./NewChatDialog";
 import { friendlyDirectoryError, friendlyProjectError } from "./projectCreationErrors";
+import { homeProjectLeadIssue } from "./newSessionHome/homeProjectLead";
 import { joinPath } from "./WorkspacePicker";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 import type { PaletteCommand } from "@/store/paletteCommands";
@@ -291,6 +293,24 @@ export const NewProjectButton = memo(function NewProjectButton({
   const serverInfo = useServerInfo();
   const factoryAvailable = isFeatureEnabled(serverInfo, "factory");
   const factoryEnabled = factoryEnabledChoice ?? factoryAvailable;
+  const choosingFactoryAgent = open && factoryAvailable && factoryEnabled;
+  const availableAgents = useAvailableAgents({
+    enabled: choosingFactoryAgent,
+    pinnedAgentIds: agentId ? [agentId] : [],
+  });
+  const roleModes = useFactoryRoleModes(choosingFactoryAgent && agentId !== null);
+  const selectedAgent = availableAgents.data?.find((agent) => agent.id === agentId);
+  const nativeAgent = nativeCodingAgentForAvailableAgent(selectedAgent);
+  const projectLeadIssue =
+    choosingFactoryAgent && agentId
+      ? homeProjectLeadIssue({
+          harness: nativeAgent?.harness ?? selectedAgent?.harness ?? null,
+          agentName: selectedAgent?.display_name ?? "this agent",
+          permissionMode: undefined,
+          modesSaved: false,
+          roleModes: roleModes ?? {},
+        })
+      : null;
   const repositoryCreation =
     serverInfo !== "loading" && isFeatureEnabled(serverInfo, "project_repository_creation");
   const sandboxProviders =
@@ -462,6 +482,10 @@ export const NewProjectButton = memo(function NewProjectButton({
     if (createFactoryProject.factoryInFlight() || isPending || repositorySubmitting) return;
     if (factoryProject) {
       if (factoryAvailable) await retryFactorySetup(factoryProject);
+      return;
+    }
+    if (projectLeadIssue) {
+      setSubmitError(projectLeadIssue);
       return;
     }
     const trimmed = name.trim();

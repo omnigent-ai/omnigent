@@ -48,6 +48,14 @@ vi.mock("@/hooks/useAvailableAgents", async (importOriginal) => ({
         description: null,
         skills: [],
       },
+      ...["cursor", "devin"].map((name) => ({
+        id: `ag_${name}`,
+        name: `${name}-native-ui`,
+        display_name: name === "cursor" ? "Cursor" : "Devin",
+        harness: `${name}-native`,
+        description: null,
+        skills: [],
+      })),
     ],
     isPending: false,
     isError: false,
@@ -1074,6 +1082,68 @@ describe("New project… in the QuickPick ⌘K palette", () => {
 });
 
 describe("Factory during project creation", () => {
+  it.each([
+    { label: "Cursor", modesSaved: false },
+    { label: "Cursor", modesSaved: true },
+    { label: "Devin", modesSaved: false },
+    { label: "Devin", modesSaved: true },
+  ])(
+    "blocks creating a Factory project whose Lead cannot start on $label (modes saved: $modesSaved)",
+    async ({ label, modesSaved }) => {
+      mocks.serverInfo = {
+        features: { factory: true },
+        factory_project_runtime_validation: true,
+        factory_project_permission_modes: modesSaved,
+      };
+      renderButton();
+      chooseName();
+      const picker = screen.getByTestId("new-project-agent");
+      await userEvent.click(within(picker).getByRole("button"));
+      if (label === "Devin") {
+        const more = screen.getByTestId("new-chat-landing-harness-more");
+        fireEvent.click(more);
+        fireEvent.keyDown(more, { key: "ArrowRight" });
+      }
+      await userEvent.click(
+        await screen.findByTestId(`new-chat-landing-agent-ag_${label.toLowerCase()}`),
+      );
+      const startLead = vi.fn();
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const { pathname } = new URL(String(input), "http://localhost");
+          if (init?.method === "POST" && pathname.endsWith("/identities/orchestrator/session")) {
+            startLead();
+            const createdAgent = mocks.createProject.mock.calls.at(-1)?.[0].config?.agent_id;
+            if (createdAgent !== "ag_codex") {
+              return Response.json(
+                { detail: "This harness has no explicit approval-asking default" },
+                { status: 400 },
+              );
+            }
+            return Response.json({ session_id: "conv_lead", created: true });
+          }
+          return Response.json({ data: [] });
+        }),
+      );
+      fireEvent.click(screen.getByTestId("new-project-confirm"));
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        `A project’s Lead can’t run on ${label} yet. Choose a Claude or Codex agent.`,
+      );
+      expect(mocks.createProject).not.toHaveBeenCalled();
+      expect(mocks.createDirectory).not.toHaveBeenCalled();
+      expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
+      expect(startLead).not.toHaveBeenCalled();
+      expect(mocks.onCreated).not.toHaveBeenCalled();
+
+      await userEvent.click(within(picker).getByRole("button"));
+      await userEvent.click(await screen.findByTestId("new-chat-landing-agent-ag_codex"));
+      fireEvent.click(screen.getByTestId("new-project-confirm"));
+      await waitFor(() => expect(mocks.onCreated).toHaveBeenCalled());
+      expect(startLead).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it.each([true, false])(
     "saves the picked Codex agent only with Factory on (%s)",
     async (factory) => {

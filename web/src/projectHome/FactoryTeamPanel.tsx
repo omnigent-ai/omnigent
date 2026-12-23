@@ -11,10 +11,12 @@ import {
   useSyncExternalStore,
   type MouseEvent,
 } from "react";
+import { flushSync } from "react-dom";
 import { type Query, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronRightIcon, UserPlusIcon, XIcon } from "lucide-react";
+import { ChevronRightIcon, PinIcon, PinOffIcon, UserPlusIcon, XIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Spinner } from "@/components/ui/spinner";
 import type { Conversation } from "@/hooks/useConversations";
 import { liveSessionDetail } from "@/hooks/useOpenSessionRow";
@@ -29,6 +31,9 @@ import { reviewerEmptyStateText, TEAM_ROUTING } from "./FactoryTeamDialog";
 import { teamMembers, useRefusedTeams } from "./useFactorySessionRole";
 import { useFactoryFeature } from "./useFactoryProject";
 import { useTicketSessionRow } from "./FactoryTicketRoles";
+import { useViewerId } from "@/hooks/useViewerId";
+import { useFactoryRolePins } from "@/lib/factoryRolePinPreferences";
+import { cn } from "@/lib/utils";
 
 const ROW_CLASS = "flex items-center gap-2 rounded-md px-2 py-2 text-sm";
 const ROW_ACTION_CLASS =
@@ -249,6 +254,9 @@ export function FactoryTeamPanel({
   /** Opens an active member's session beside the board. */
   onOpenSession: (identity: ProjectIdentity) => void;
 }) {
+  const featureOn = useFactoryFeature();
+  const viewerId = useViewerId();
+  const { isPinned, togglePin } = useFactoryRolePins([projectId], viewerId, featureOn);
   const identities = useQuery({
     ...factoryIdentitiesOptions(projectId),
   });
@@ -261,6 +269,13 @@ export function FactoryTeamPanel({
   const all = identities.data?.data ?? [];
   // Retired roles start no sessions, so they stay in the full editor only.
   const members = teamMembers(all);
+  const pinnedMembers = featureOn ? members.filter((role) => isPinned(projectId, role)) : [];
+  const groups = pinnedMembers.length
+    ? [
+        { name: "Pinned", members: pinnedMembers },
+        { name: "Other roles", members: members.filter((role) => !isPinned(projectId, role)) },
+      ]
+    : [{ name: null, members }];
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <header className="flex min-h-16 shrink-0 items-center gap-2 border-b px-4 py-3">
@@ -308,18 +323,62 @@ export function FactoryTeamPanel({
         )}
         {identities.data !== undefined && (
           <ul aria-label="Team members" className="flex flex-col gap-1">
-            {members.map((identity) => (
-              <li key={identity.id}>
-                <TeamMemberRow
-                  identity={identity}
-                  listed={
-                    identity.active_session_id ? rows.get(identity.active_session_id) : undefined
-                  }
-                  onOpenInTeam={() => onEditTeam(identity.id)}
-                  onOpenSession={() => onOpenSession(identity)}
-                />
-              </li>
-            ))}
+            {groups.flatMap(({ name, members: groupMembers }) => [
+              name && groupMembers.length > 0 ? (
+                <li key={`heading:${name}`} role="presentation">
+                  <h3 className="px-2 pt-2 pb-1 text-xs font-medium text-muted-foreground">
+                    {name}
+                  </h3>
+                </li>
+              ) : null,
+              ...groupMembers.map((identity) => {
+                const pinned = featureOn && isPinned(projectId, identity);
+                return (
+                  <li key={`member:${identity.id}`} className="group/team-member relative">
+                    <TeamMemberRow
+                      identity={identity}
+                      hasPinButton={featureOn}
+                      listed={
+                        identity.active_session_id
+                          ? rows.get(identity.active_session_id)
+                          : undefined
+                      }
+                      onOpenInTeam={() => onEditTeam(identity.id)}
+                      onOpenSession={() => onOpenSession(identity)}
+                    />
+                    {featureOn && (
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            type="button"
+                            size="icon-sm"
+                            variant="ghost"
+                            disabled={viewerId === null}
+                            aria-label={`Pin ${identity.name}`}
+                            aria-pressed={pinned}
+                            className={cn(
+                              "pointer-events-none absolute top-1/2 right-1 -translate-y-1/2 bg-transparent text-muted-foreground opacity-0 transition-opacity hover:bg-transparent aria-expanded:bg-transparent dark:hover:bg-transparent group-hover/team-member:pointer-events-auto group-hover/team-member:opacity-100 group-has-[:focus-visible]/team-member:pointer-events-auto group-has-[:focus-visible]/team-member:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100",
+                              pinned && "text-foreground",
+                            )}
+                            onClick={(event) => {
+                              const button = event.currentTarget;
+                              // Moving a focused row can blur its button.
+                              flushSync(() => togglePin(projectId, identity));
+                              button.focus({ preventScroll: true });
+                            }}
+                          >
+                            {pinned ? <PinOffIcon aria-hidden /> : <PinIcon aria-hidden />}
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent side="bottom">
+                          {pinned ? "Unpin from sidebar" : "Pin to sidebar"}
+                        </TooltipContent>
+                      </Tooltip>
+                    )}
+                  </li>
+                );
+              }),
+            ])}
           </ul>
         )}
       </div>
@@ -329,11 +388,13 @@ export function FactoryTeamPanel({
 
 function TeamMemberRow({
   identity,
+  hasPinButton,
   listed,
   onOpenInTeam,
   onOpenSession,
 }: {
   identity: ProjectIdentity;
+  hasPinButton: boolean;
   listed: Conversation | null | undefined;
   onOpenInTeam: () => void;
   onOpenSession: () => void;
@@ -341,6 +402,17 @@ function TeamMemberRow({
   const sessionId = identity.active_session_id;
   const status = useTeamSessionStatus(sessionId, listed);
   const statusId = useId();
+  const statusClassName = cn(
+    "shrink-0",
+    hasPinButton &&
+      "pointer-fine:group-hover/team-member:opacity-0 pointer-fine:group-has-[:focus-visible]/team-member:opacity-0",
+  );
+  const rowClassName = cn(
+    ROW_CLASS,
+    ROW_ACTION_CLASS,
+    "min-w-0 w-full",
+    hasPinButton && "pointer-coarse:pr-9",
+  );
   const name = (
     <>
       <FactoryAvatar name={identity.name} colorKey={identity.id} />
@@ -352,11 +424,15 @@ function TeamMemberRow({
     return (
       <button
         type="button"
-        className={`${ROW_CLASS} ${ROW_ACTION_CLASS} w-full text-left`}
+        className={`${rowClassName} text-left`}
+        aria-label={identity.name}
+        aria-describedby={statusId}
         onClick={onOpenInTeam}
       >
         {name}
-        <span className="shrink-0 text-xs text-muted-foreground">No session</span>
+        <span id={statusId} className={cn(statusClassName, "text-xs text-muted-foreground")}>
+          No session
+        </span>
       </button>
     );
   }
@@ -369,7 +445,7 @@ function TeamMemberRow({
   return (
     <Link
       to={`/c/${encodeURIComponent(sessionId)}`}
-      className={`${ROW_CLASS} ${ROW_ACTION_CLASS}`}
+      className={rowClassName}
       aria-label={identity.name}
       aria-describedby={statusId}
       title="Open session"
@@ -379,20 +455,26 @@ function TeamMemberRow({
       {status === "Needs response" ? (
         <Badge
           id={statusId}
-          className="shrink-0 border-transparent bg-warning/15 text-[#8f5c0a] dark:text-warning"
+          className={cn(
+            statusClassName,
+            "border-transparent bg-warning/15 text-[#8f5c0a] dark:text-warning",
+          )}
         >
           {status}
         </Badge>
       ) : status === "Failed" ? (
-        <Badge id={statusId} variant="destructive" className="shrink-0">
+        <Badge id={statusId} variant="destructive" className={statusClassName}>
           {status}
         </Badge>
       ) : (
-        <span id={statusId} className="shrink-0 text-xs text-muted-foreground">
+        <span id={statusId} className={cn(statusClassName, "text-xs text-muted-foreground")}>
           {status}
         </span>
       )}
-      <ChevronRightIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+      <ChevronRightIcon
+        aria-hidden
+        className={cn(statusClassName, "size-4 text-muted-foreground")}
+      />
     </Link>
   );
 }

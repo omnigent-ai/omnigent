@@ -7,6 +7,7 @@ import {
 } from "@tanstack/react-query";
 import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState, type MouseEventHandler } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
@@ -18,6 +19,8 @@ import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { sessionRowsPage } from "@/lib/sidebarData";
 import { wireListRow } from "@/test/sessionListWire";
 import { FactoryTeamPanel, useTeamAttention } from "./FactoryTeamPanel";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { getCurrentUserId, resolveIdentity } from "@/lib/identity";
 
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const LIST_KEY = ["project-sessions", "Payments"];
@@ -32,6 +35,19 @@ const REVIEWER: ProjectIdentity = {
   router: false,
   reviewer: true,
   retired: null,
+};
+const LEAD: ProjectIdentity = {
+  ...REVIEWER,
+  id: "orchestrator",
+  name: "Lead",
+  is_lead: true,
+  active_session_id: null,
+};
+const WRITER: ProjectIdentity = {
+  ...REVIEWER,
+  id: "writer",
+  name: "Writer",
+  active_session_id: null,
 };
 
 // Only the browser transports are replaced; the update socket, cache and panel run together.
@@ -67,7 +83,6 @@ let members: ProjectIdentity[];
 let unwatch: (() => void)[];
 let sessionReads: string[];
 let detail: (id: string) => Response;
-const openSession = vi.fn();
 
 beforeEach(async () => {
   vi.stubGlobal("WebSocket", TeamSocket);
@@ -76,6 +91,7 @@ beforeEach(async () => {
   detail = () => new Response("{}", { status: 503 });
   vi.stubGlobal("fetch", async (input: string | Request) => {
     const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
+    if (url.pathname === "/v1/me") return Response.json({ user_id: "viewer@example.test" });
     if (url.pathname === "/v1/info") {
       return new Response(JSON.stringify({ features: { reduced_ui_polling: true } }));
     }
@@ -94,7 +110,6 @@ beforeEach(async () => {
   client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity } },
   });
-  openSession.mockReset();
   setMembers([REVIEWER]);
 });
 
@@ -104,6 +119,7 @@ afterEach(() => {
   sessionUpdatesSocket.stop();
   TeamSocket.instances = [];
   client.clear();
+  localStorage.clear();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -128,38 +144,162 @@ function setSession(fields: Partial<Conversation>, id = "reviewer-1") {
   if (!observed) watch(LIST_KEY);
 }
 
-function renderTeam() {
+function TeamFrame({ onClick }: { onClick?: MouseEventHandler<HTMLDivElement> }) {
+  const [session, setOpenSession] = useState<ProjectIdentity | null>(null);
+  return (
+    <div onClick={onClick}>
+      <FactoryTeamPanel
+        projectId={PROJECT_ID}
+        reviewerSetupNeeded={false}
+        focusOnOpen={false}
+        onClose={() => {}}
+        onEditTeam={() => {}}
+        onOpenSession={setOpenSession}
+      />
+      {session && (
+        <aside aria-label="Role session">
+          <h1>Session chat</h1>
+          <output>{session.active_session_id}</output>
+        </aside>
+      )}
+    </div>
+  );
+}
+
+function renderTeam(factoryOn = false, onClick?: MouseEventHandler<HTMLDivElement>) {
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={["/projects/Payments?tool=team"]}>
-        <SessionUpdatesProvider>
-          <Routes>
-            <Route
-              path="/projects/:name"
-              element={
-                <FactoryTeamPanel
-                  projectId={PROJECT_ID}
-                  reviewerSetupNeeded={false}
-                  focusOnOpen={false}
-                  onClose={() => {}}
-                  onEditTeam={() => {}}
-                  onOpenSession={openSession}
-                />
-              }
-            />
-            <Route path="/c/:sessionId" element={<h1>Session chat</h1>} />
-          </Routes>
-        </SessionUpdatesProvider>
-      </MemoryRouter>
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: factoryOn }}>
+        <TooltipProvider delayDuration={0}>
+          <MemoryRouter initialEntries={["/projects/Payments?tool=team"]}>
+            <SessionUpdatesProvider>
+              <Routes>
+                <Route path="/projects/:name" element={<TeamFrame onClick={onClick} />} />
+                <Route path="/c/:sessionId" element={<h1>Full session chat</h1>} />
+              </Routes>
+            </SessionUpdatesProvider>
+          </MemoryRouter>
+        </TooltipProvider>
+      </CapabilitiesProvider>
     </QueryClientProvider>,
   );
 }
 
 const reviewer = () => screen.getByRole("link", { name: "Reviewer" });
 
+it("shows no pin controls or pin preference reads while Factory is off", async () => {
+  const reads = vi.spyOn(Storage.prototype, "getItem");
+  setMembers([LEAD, REVIEWER]);
+  setSession({ status: "idle" });
+  renderTeam();
+  await act(async () => {
+    await resolveIdentity();
+  });
+  expect(getCurrentUserId()).toBe("viewer@example.test");
+  expect(reviewer()).toBeVisible();
+  expect(reviewer()).not.toHaveClass("pointer-coarse:pr-9");
+  expect(screen.getByText("No session").closest("button")).not.toHaveClass("pointer-coarse:pr-9");
+  expect(screen.queryByRole("button", { name: /pin Reviewer/i })).toBeNull();
+  expect(reads.mock.calls.filter(([key]) => key.startsWith("omnigent:factory-role-pins:"))).toEqual(
+    [],
+  );
+  reads.mockRestore();
+});
+
+it("keeps focus on the same role pin after keyboard moves into and out of Pinned", async () => {
+  setMembers([LEAD, REVIEWER, WRITER]);
+  setSession({ status: "idle" });
+  const synchronousMoves: { pressed: string | null; focused: boolean; pinned: boolean }[] = [];
+  renderTeam(true, (event) => {
+    const button = (event.target as Element).closest('button[aria-label="Pin Reviewer"]');
+    if (!button) return;
+    const rows = [...screen.getByRole("list", { name: "Team members" }).children];
+    const otherHeading = screen.getByRole("heading", { name: "Other roles" }).closest("li")!;
+    // The ancestor handler runs before React finishes the click's event batch.
+    synchronousMoves.push({
+      pressed: button.getAttribute("aria-pressed"),
+      focused: document.activeElement === button,
+      pinned: rows.indexOf(button.closest("li")!) < rows.indexOf(otherHeading),
+    });
+  });
+  const pin = screen.getByRole("button", { name: "Pin Reviewer" });
+  await waitFor(() => expect(pin).toBeEnabled());
+  const leadPin = screen.getByRole("button", { name: "Pin Lead" });
+  const pinnedHeading = screen.getByRole("heading", { name: "Pinned" }).closest("li")!;
+  expect(pinnedHeading.nextElementSibling).toContainElement(leadPin);
+  expect(
+    screen.getByRole("heading", { name: "Other roles" }).closest("li")!.nextElementSibling,
+  ).toContainElement(pin);
+  expect(pin).toHaveAttribute("aria-pressed", "false");
+  for (const button of [pin, leadPin]) {
+    expect(button).not.toHaveClass("bg-background", "hover:bg-muted", "dark:hover:bg-muted/50");
+    expect(button).toHaveClass(
+      "bg-transparent",
+      "hover:bg-transparent",
+      "dark:hover:bg-transparent",
+    );
+    expect(button).toHaveClass("pointer-coarse:opacity-100");
+  }
+  expect(leadPin).toHaveClass("text-foreground");
+  expect(reviewer()).toHaveClass("pointer-coarse:pr-9");
+  expect(screen.getByRole("button", { name: "Lead" })).toHaveClass("pointer-coarse:pr-9");
+  expect(screen.getByRole("button", { name: "Lead" })).toHaveAccessibleDescription("No session");
+  for (const status of [
+    screen.getByText("Idle"),
+    ...screen.getAllByText("No session"),
+    reviewer().lastElementChild,
+  ]) {
+    expect(status).toHaveClass(
+      "pointer-fine:group-hover/team-member:opacity-0",
+      "pointer-fine:group-has-[:focus-visible]/team-member:opacity-0",
+    );
+  }
+  await userEvent.hover(pin);
+  expect(await screen.findByRole("tooltip")).toHaveTextContent("Pin to sidebar");
+  await userEvent.unhover(pin);
+  act(() => reviewer().focus());
+  await userEvent.tab();
+  expect(pin).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  expect(synchronousMoves).toEqual([{ pressed: "true", focused: true, pinned: true }]);
+  expect(screen.queryByRole("complementary", { name: "Role session" })).toBeNull();
+  expect(screen.queryByRole("heading", { name: "Full session chat" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Pin Reviewer" })).toBe(pin);
+  expect(pin).toHaveFocus();
+  expect(pin).toHaveAccessibleName("Pin Reviewer");
+  expect(pin).toHaveAttribute("aria-pressed", "true");
+  expect(pinnedHeading.nextElementSibling!.nextElementSibling).toContainElement(pin);
+  await userEvent.unhover(pin);
+  await userEvent.hover(pin);
+  expect(await screen.findByRole("tooltip")).toHaveTextContent("Unpin from sidebar");
+  await userEvent.keyboard(" ");
+  expect(synchronousMoves).toEqual([
+    { pressed: "true", focused: true, pinned: true },
+    { pressed: "false", focused: true, pinned: false },
+  ]);
+  expect(screen.queryByRole("complementary", { name: "Role session" })).toBeNull();
+  expect(screen.queryByRole("heading", { name: "Full session chat" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Pin Reviewer" })).toBe(pin);
+  expect(pin).toHaveFocus();
+  expect(pin).toHaveAttribute("aria-pressed", "false");
+  expect(
+    screen.getByRole("heading", { name: "Other roles" }).closest("li")!.nextElementSibling,
+  ).toContainElement(pin);
+  await userEvent.click(leadPin);
+  expect(screen.queryByRole("heading", { name: "Pinned" })).toBeNull();
+  expect(reviewer()).toHaveAccessibleDescription("Idle");
+  expect(screen.queryByRole("complementary", { name: "Role session" })).toBeNull();
+  act(() => reviewer().focus());
+  await userEvent.keyboard("{Enter}");
+  expect(screen.getByRole("complementary", { name: "Role session" })).toHaveTextContent(
+    "reviewer-1",
+  );
+  expect(screen.getByRole("list", { name: "Team members" })).toBeVisible();
+});
+
 it("follows a listed role session through its states without any request", () => {
   setSession({ status: "running" });
-  renderTeam();
+  renderTeam(true);
   expect(reviewer()).toHaveAccessibleDescription("Running");
   expect(screen.getByText("Running")).not.toHaveAttribute("data-slot", "badge");
   expect(screen.getByText("Running")).toHaveClass("text-xs", "text-muted-foreground");
@@ -168,6 +308,10 @@ it("follows a listed role session through its states without any request", () =>
   act(() => setSession({ status: "running", pending_elicitations_count: 1 }));
   expect(reviewer()).toHaveAccessibleDescription("Needs response");
   expect(screen.getByText("Needs response")).toHaveAttribute("data-slot", "badge");
+  expect(screen.getByText("Needs response")).toHaveClass(
+    "pointer-fine:group-hover/team-member:opacity-0",
+    "pointer-fine:group-has-[:focus-visible]/team-member:opacity-0",
+  );
   act(() => setSession({ status: "idle", pending_elicitations_count: 0 }));
   expect(reviewer()).toHaveAccessibleDescription("Idle");
   expect(screen.getByText("Idle")).not.toHaveAttribute("data-slot", "badge");
@@ -181,6 +325,10 @@ it("follows a listed role session through its states without any request", () =>
   expect(screen.getByText("Failed")).toHaveAttribute("data-slot", "badge");
   expect(screen.getByText("Failed")).toHaveAttribute("data-variant", "destructive");
   expect(screen.getByText("Failed")).toHaveClass("shrink-0");
+  expect(screen.getByText("Failed")).toHaveClass(
+    "pointer-fine:group-hover/team-member:opacity-0",
+    "pointer-fine:group-has-[:focus-visible]/team-member:opacity-0",
+  );
   act(() => setSession({ status: "idle", labels: { "omnigent.latest_activity_error": "error" } }));
   expect(reviewer()).toHaveAccessibleDescription("Failed");
   expect(screen.getByText("Failed")).toHaveAttribute("data-variant", "destructive");
@@ -299,7 +447,7 @@ it("shows Unknown when the session's own read finds no session", async () => {
   await waitFor(() => expect(reviewer()).toHaveAccessibleDescription("Unknown"));
 });
 
-it("rebinds the status and session link when a role gets a replacement session, with keyboard navigation", async () => {
+it("rebinds the status and session link when a role gets a replacement session", async () => {
   setSession({ status: "running", pending_elicitations_count: 1 });
   detail = (id) => new Response(JSON.stringify({ id, created_at: 1, status: "idle" }));
   renderTeam();
@@ -308,10 +456,4 @@ it("rebinds the status and session link when a role gets a replacement session, 
   await waitFor(() => expect(reviewer()).toHaveAttribute("href", "/c/reviewer-2"));
   await waitFor(() => expect(reviewer()).toHaveAccessibleDescription("Idle"));
   expect(sessionReads).toEqual(["reviewer-2"]);
-  reviewer().focus();
-  await userEvent.keyboard("{Enter}");
-  expect(openSession).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({ id: "reviewer", active_session_id: "reviewer-2" }),
-  );
-  expect(screen.queryByRole("heading", { name: "Session chat" })).toBeNull();
 });

@@ -961,7 +961,7 @@ describe("ProjectSettingsDialog", () => {
   });
 
   it.each([
-    ["claude-native", ["Plan", "Manual", "Accept edits", "Auto"], "Plan", "plan"],
+    ["claude-native", ["Manual", "Plan", "Accept edits", "Auto"], "Plan", "plan"],
     [
       "codex-native",
       ["Read Only", "Ask for approval", "Approve for me"],

@@ -14,6 +14,7 @@ import { type AutoLoadBudget, useLoadMoreWhenVisible } from "@/components/Infini
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
+import { useNow } from "@/hooks/useNow";
 import {
   factoryKeys,
   markTicketSeen,
@@ -24,8 +25,8 @@ import {
 } from "@/lib/factoryApi";
 import type { LanePage } from "./FactoryTicketBoard";
 import { useSearchParams } from "@/lib/routing";
+import { relativeTime } from "@/lib/relativeTime";
 import { nearestScrollParent, scrollToCenterWithin } from "@/lib/scrollParent";
-import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { ActivityMediaOpensViewer } from "./FactoryTicketMedia";
 import { FoldedTicketMarkdown } from "./FactoryTicketMarkdown";
@@ -478,6 +479,20 @@ export function FactoryTicketActivity({
   );
 }
 
+function ActivityTimestamp({ updatedAt, since }: { updatedAt: number; since?: number }) {
+  const now = useNow().getTime();
+  const updatedLabel = relativeTime(updatedAt * 1000, now);
+  const sinceLabel = since === undefined ? undefined : relativeTime(since * 1000, now);
+  return (
+    <span className="shrink-0 whitespace-nowrap text-right text-xs">
+      {updatedLabel}
+      {sinceLabel !== undefined && sinceLabel !== updatedLabel && (
+        <span className="ml-1 text-muted-foreground">since {sinceLabel}</span>
+      )}
+    </span>
+  );
+}
+
 function ActivityEntry({
   projectId,
   event,
@@ -555,14 +570,7 @@ function ActivityEntry({
               </>
             )}
           </span>
-          <span className="shrink-0 whitespace-nowrap text-right text-xs">
-            <SessionUpdatedLabel updatedAt={updatedAt ?? event.created_at} />
-            {since !== undefined && (
-              <span className="ml-1 text-muted-foreground">
-                since <SessionUpdatedLabel updatedAt={since} />
-              </span>
-            )}
-          </span>
+          <ActivityTimestamp updatedAt={updatedAt ?? event.created_at} since={since} />
         </div>
         <ActivityMediaOpensViewer.Provider value={true}>
           {children}
