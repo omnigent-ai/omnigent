@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hashlib
 import json
 import logging
@@ -11,7 +12,16 @@ import secrets
 import shlex
 import threading
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast, get_args
 
@@ -221,7 +231,9 @@ class LocalImportRequest(BaseModel):
     asks the chosen host to read + normalize its own transcripts over the
     tunnel — the transcripts live on the caller's machine, not the server. A
     supplied ``session_id`` loads that exact session without enumerating local
-    history.
+    history. ``force`` replaces an earlier import of that exact session with
+    the host's current transcript, unless the caller doesn't own it or it was
+    resumed in Omnigent.
     """
 
     host_id: str
@@ -230,6 +242,7 @@ class LocalImportRequest(BaseModel):
     source: ImportSource | Literal["all"]
     limit: int = Field(default=10, ge=1, le=1000)
     session_id: str | None = Field(default=None, min_length=1, max_length=128)
+    force: bool = False
 
     @field_validator("session_id")
     @classmethod
@@ -247,6 +260,8 @@ class LocalImportRequest(BaseModel):
         """An id is only meaningful within one harness namespace."""
         if self.session_id is not None and self.source == "all":
             raise ValueError("an exact session import requires a specific harness")
+        if self.force and self.session_id is None:
+            raise ValueError("replacing an import requires an exact session_id")
         return self
 
 
@@ -1154,6 +1169,7 @@ def create_imports_router(
         archived: bool = False,
         replace_conversation_id: str | None = None,
         request_headers: Mapping[str, str] | None = None,
+        replace_guard: Callable[[], Awaitable[str | None]] | None = None,
     ) -> tuple[str, str | None]:
         """Create the conversation, append items, stamp import labels, grant owner.
 
@@ -1170,7 +1186,9 @@ def create_imports_router(
         import request's; the desktop app's browser-tool header labels the
         session as on a create. Caller authorizes any
         ``replace_conversation_id``; replacement waits until validation
-        succeeds. Returns ``(conversation id, title)``.
+        succeeds, then ``replace_guard`` may refuse it with a reason. Resume
+        does not take the import lock, so one landing between the guard and
+        the delete is not caught. Returns ``(conversation id, title)``.
         """
         native_agent = native_coding_agent_for_harness(f"{source}-native")
         if native_agent is None:
@@ -1228,6 +1246,12 @@ def create_imports_router(
         resolved_host_id = resolved_create.body.host_id
         title = (native_title or "").strip() or title_from_items(items)
         conversation_id = _import_conversation_id(source, external_session_id)
+        if replace_conversation_id is not None and replace_guard is not None:
+            refusal = await replace_guard()
+            if refusal is not None:
+                raise LocalImportError(
+                    refusal, import_code=ImportErrorCode.INVALID_REQUEST, code=ErrorCode.FORBIDDEN
+                )
         # Set once the row exists, so a rollback knows what to delete.
         created: list[str] = []
 
@@ -1458,6 +1482,38 @@ def create_imports_router(
             return LOCAL_IMPORT_CONCURRENCY
         return min(max(value, 1), _LOCAL_IMPORT_MAX_CONCURRENCY)
 
+    async def _replacement_refusal(
+        conversation_id: str, source: ImportSource, user_id: str | None
+    ) -> str | None:
+        """Return why a forced import must not replace ``conversation_id``, or ``None``."""
+        try:
+            await require_access(
+                user_id, conversation_id, LEVEL_OWNER, permission_store, conversation_store
+            )
+        except OmnigentError:
+            return "Only the owner of the imported session can replace it."
+        existing = await asyncio.to_thread(conversation_store.get_conversation, conversation_id)
+        if existing is None:
+            return None
+        if existing.labels.get(IMPORT_SOURCE_LABEL_KEY) != source:
+            return "Only a session imported from this harness can be replaced."
+        if existing.runner_id is not None or await _has_items_added_after_import(existing.id):
+            return "This session was resumed in Omnigent, so it can't be replaced."
+        return None
+
+    async def _has_items_added_after_import(conversation_id: str) -> bool:
+        # One append stamps every imported item with the same second; a later
+        # stamp means the session was used in Omnigent.
+        first, last = await asyncio.gather(
+            asyncio.to_thread(conversation_store.list_items, conversation_id, limit=1),
+            asyncio.to_thread(
+                conversation_store.list_items, conversation_id, limit=1, order="desc"
+            ),
+        )
+        return (
+            bool(first.data and last.data) and last.data[0].created_at != first.data[0].created_at
+        )
+
     async def _import_local_core(
         body: LocalImportRequest,
         user_id: str | None,
@@ -1477,7 +1533,7 @@ def create_imports_router(
         Keeps reading the host's stream while earlier sessions save, bounded by
         ``concurrency`` saves and their estimated memory (:func:`_admits_save`); refs
         come out as saves finish, so their order may differ from the host's. Yields one
-        ref per newly imported session, and an :class:`ImportProgress` after each
+        ref per newly imported or replaced session, and an :class:`ImportProgress` after each
         processed session and each host heartbeat. Tracks the running tally in
         ``counts`` (``imported`` / ``already_imported`` / ``failed`` / ``skipped``):
         each failed session appends an :class:`ImportFailureRef` (with a reason and
@@ -1487,9 +1543,9 @@ def create_imports_router(
         Persists each session as its frame arrives, so a large batch never buffers.
         Raises if the host read drops mid-stream, after the saves already started have
         finished (retry is idempotent, and re-import of a success comes back as
-        already-imported, never a duplicate). A :class:`LocalImportError` for the
-        host's liveness or the time limit carries a message naming the machine and how
-        far the batch got.
+        already-imported unless ``force`` replaces it, never a duplicate). A
+        :class:`LocalImportError` for the host's liveness or the time limit carries a
+        message naming the machine and how far the batch got.
         """
         assert host_registry is not None  # guaranteed by _resolve_import_target
         # Each session carries its own source (an "all" import mixes harnesses),
@@ -1599,6 +1655,15 @@ def create_imports_router(
                     else ImportErrorCode.SESSION_UNREADABLE,
                 )
                 return None
+            if not raw_items:
+                # The resume check relies on every import writing at least one item.
+                _skip(
+                    external_session_id,
+                    source,
+                    "This session has no messages to import.",
+                    ImportErrorCode.SESSION_EMPTY,
+                )
+                return None
             # The guard above rejected None and anything outside valid_sources
             # (get_args(ImportSource), which excludes "all"), so this is a concrete
             # harness — narrow off the request's ImportSource | "all".
@@ -1611,7 +1676,7 @@ def create_imports_router(
                         conversation_store.find_conversation_by_external_session_id,
                         external_session_id,
                     )
-                    if existing is not None:
+                    if existing is not None and not body.force:
                         counts["already_imported"] += 1
                         confirmed.append(external_session_id)
                         return None
@@ -1645,6 +1710,12 @@ def create_imports_router(
                         host_id=body.host_id,
                         archived=session.get("archived") is True,
                         request_headers=request_headers,
+                        replace_conversation_id=existing.id if existing is not None else None,
+                        replace_guard=(
+                            functools.partial(_replacement_refusal, existing.id, source, user_id)
+                            if existing is not None
+                            else None
+                        ),
                     )
                 except OmnigentError as exc:
                     # A create that lost the dedup race collides on the deterministic
@@ -1924,7 +1995,8 @@ def create_imports_router(
         The transcripts live on the caller's machine, so the read happens on
         the connected host over its tunnel — the server can't see them. The
         host loads an exact id or enumerates recent sessions, then normalizes
-        them; the server imports those not already imported.
+        them; the server imports those not already imported. ``force`` replaces an
+        existing import of the exact id unless it was resumed in Omnigent.
 
         Buffered form: returns the whole batch's tally in one JSON body. For a
         live per-session list use ``POST /v1/imports/local/stream``. Not atomic:

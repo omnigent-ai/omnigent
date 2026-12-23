@@ -24,6 +24,7 @@ vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionsApiModule>()),
   importLocalSessions: vi.fn(),
 }));
+vi.mock("@/store/chatStore", () => ({ reloadConversation: vi.fn() }));
 vi.mock("./HostLabel", () => ({
   HostLabel: ({ host }: { host: { name: string } }) => host.name,
 }));
@@ -364,6 +365,7 @@ describe("ImportSessionsPanel", () => {
     });
 
     expect(screen.queryByTestId("import-limit-select")).toBeNull();
+    expect(screen.getByRole("switch", { name: "Replace existing snapshot" })).not.toBeChecked();
     const idInput = screen.getByTestId("import-session-id");
     expect(screen.getByTestId("import-submit")).toBeDisabled();
     fireEvent.change(idInput, { target: { value: "  session-exact  " } });
@@ -379,6 +381,73 @@ describe("ImportSessionsPanel", () => {
         { onProgress: expect.any(Function) },
       ),
     );
+  });
+
+  it("offers replacing an earlier import only for a session by ID", () => {
+    withOnlineHost();
+
+    renderPanel();
+    expect(screen.queryByTestId("import-replace-toggle")).toBeNull();
+    fireEvent.change(screen.getAllByRole("combobox")[1], { target: { value: "session" } });
+
+    expect(
+      screen.getByRole("switch", { name: "Replace existing snapshot" }),
+    ).toHaveAccessibleDescription(/replace that copy with the latest transcript/);
+  });
+
+  it("turns replacing off after a forced import succeeds, including after a remount", async () => {
+    withOnlineHost();
+    importLocalSessionsMock.mockResolvedValue(result({ imported: 1 }));
+    const replaceToggle = () => screen.getByRole("switch", { name: "Replace existing snapshot" });
+
+    const first = renderPanel();
+    fireEvent.change(screen.getAllByRole("combobox")[1], { target: { value: "session" } });
+    fireEvent.change(screen.getByTestId("import-session-id"), {
+      target: { value: "session-exact" },
+    });
+    fireEvent.click(replaceToggle());
+    expect(replaceToggle()).toBeChecked();
+    fireEvent.click(screen.getByTestId("import-submit"));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("import-result")).toHaveTextContent("Imported 1"),
+    );
+    expect(importLocalSessionsMock).toHaveBeenLastCalledWith(
+      "host_1",
+      "claude",
+      25,
+      expect.any(Function),
+      "session-exact",
+      { onProgress: expect.any(Function), force: true },
+    );
+    expect(replaceToggle()).not.toBeChecked();
+    first.unmount();
+    renderPanel();
+    expect(replaceToggle()).not.toBeChecked();
+  });
+
+  it.each([
+    // A server that ignores `force` reports the session as already imported.
+    { name: "replaced nothing", res: result({ alreadyImported: 1 }) },
+    {
+      name: "stopped early",
+      res: result({ complete: false, error: importError({ code: "stream_interrupted" }) }),
+    },
+  ])("keeps replacing on when a forced import $name", async ({ res }) => {
+    withOnlineHost();
+    importLocalSessionsMock.mockResolvedValue(res);
+    const replaceToggle = () => screen.getByRole("switch", { name: "Replace existing snapshot" });
+
+    renderPanel();
+    fireEvent.change(screen.getAllByRole("combobox")[1], { target: { value: "session" } });
+    fireEvent.change(screen.getByTestId("import-session-id"), {
+      target: { value: "session-exact" },
+    });
+    fireEvent.click(replaceToggle());
+    fireEvent.click(screen.getByTestId("import-submit"));
+
+    await waitFor(() => expect(useSessionImportStore.getState().result).not.toBeNull());
+    expect(replaceToggle()).toBeChecked();
   });
 
   it("keeps imported progress visible when the import stops early", async () => {
@@ -1131,6 +1200,7 @@ it("Retry failed preserves the original request after leaving Settings", async (
   fireEvent.change(screen.getByTestId("import-session-id"), {
     target: { value: "thread-to-retry" },
   });
+  fireEvent.click(screen.getByRole("switch", { name: "Replace existing snapshot" }));
   fireEvent.click(screen.getByTestId("import-submit"));
   expect(importLocalSessionsMock).toHaveBeenLastCalledWith(
     "host_2",
@@ -1138,7 +1208,7 @@ it("Retry failed preserves the original request after leaving Settings", async (
     50,
     expect.any(Function),
     "thread-to-retry",
-    { onProgress: expect.any(Function) },
+    { onProgress: expect.any(Function), force: true },
   );
   first.unmount();
   finish(failed);
@@ -1151,6 +1221,7 @@ it("Retry failed preserves the original request after leaving Settings", async (
   expect(screen.getAllByRole("combobox")[0]).toHaveValue("host_2");
   expect(screen.getAllByRole("combobox")[2]).toHaveValue("codex");
   expect(screen.getByTestId("import-session-id")).toHaveValue("thread-to-retry");
+  expect(screen.getByTestId("import-replace-toggle")).toBeChecked();
   fireEvent.change(screen.getAllByRole("combobox")[0], { target: { value: "host_1" } });
   fireEvent.click(screen.getByTestId("import-retry"));
   await waitFor(() => expect(importLocalSessionsMock).toHaveBeenCalledTimes(2));
@@ -1160,6 +1231,6 @@ it("Retry failed preserves the original request after leaving Settings", async (
     50,
     expect.any(Function),
     "thread-to-retry",
-    { onProgress: expect.any(Function) },
+    { onProgress: expect.any(Function), force: true },
   );
 });

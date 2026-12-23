@@ -745,7 +745,9 @@ the header menu), and each place is a separate entry point.
   machine. Settings shows a spinner and count; the sidebar heading retains
   progress after leaving Settings. Results list every session saved in the run as
   it is saved, failures stay visible with their reasons, and sessions with no
-  history sit in a collapsed skipped notice. Retry re-runs the original selection.
+  history sit in a collapsed skipped notice. Retry re-runs the original selection. A
+  session-ID import can replace an earlier snapshot that was never resumed in
+  Omnigent.
 - `resume-imported`: an imported session can be resumed onto a chosen local host.
   Pi imports retain readable history and compaction checkpoints; continuation
   uses the latest summary, retained context and subsequent turns.
@@ -1265,7 +1267,8 @@ Quoted replies recover as serialized text.
 sessions** on the empty landing. The X beside the landing button dismisses the
 suggestion and keeps it hidden after reload in this browser; Settings → Import
 sessions remains available. Choose a machine, harness, and recent count
-or session ID. If no machine is online, the pickers are replaced by the command
+or session ID. For a session ID, turn on **Replace existing snapshot** to refresh
+an earlier import with the latest transcript. If no machine is online, the pickers are replaced by the command
 to run on the machine you want to import from, `omnigent host --server <url>`
 with this server's address; a deployment can replace it with its own connect
 command. The pickers return once a machine is online. After starting, go Back to
@@ -2463,6 +2466,8 @@ feature overrides cannot enable unavailable ticket routes.
   `tests/e2e_ui/sessions/test_import_oversized_session.py` verifies recent and
   exact-ID imports through a real host when a transcript exceeds the tunnel's
   message cap; the batch summary links to all three sessions in the sidebar.
+  `tests/e2e_ui/sessions/test_import_refresh_drifted_session.py` re-imports a
+  grown session by ID through a real host and replaces the stale snapshot.
   Component coverage checks the full saved-session list for large batches, the
   visible failure list, the collapsed skipped notice, retry after navigation,
   and the "Import again" retry of a whole-import error. `web/src/shell/NewChatDialog.test.tsx`

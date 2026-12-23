@@ -293,6 +293,27 @@ async def test_session_delete_keeps_shared_sandbox_until_last_binding(
     assert conversations.get_conversation(first.id) is None
 
 
+@pytest.mark.asyncio
+async def test_same_host_replacement_accepts_legacy_host_id_spelling(
+    host_store: HostStore, db_uri: str
+) -> None:
+    host_id = uuid.uuid4().hex
+    host_store.upsert_on_connect(host_id=host_id, name="laptop", user_id="alice@example.com")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    original = conversations.create_conversation(host_id=host_id, workspace="/work")
+
+    legacy_host_id = f"host_{host_id}"
+    assert await conversations.delete_conversation(
+        original.id, preserve_host_binding=legacy_host_id
+    )
+    conversations.create_conversation(
+        conversation_id=original.id, host_id=legacy_host_id, workspace="/work"
+    )
+
+    replacement = conversations.get_conversation(original.id)
+    assert replacement is not None and replacement.host_id == host_id
+
+
 @pytest.mark.parametrize("split_database", [False, True])
 @pytest.mark.parametrize("uploaded_agent", [False, True])
 def test_last_session_delete_races_new_binding(

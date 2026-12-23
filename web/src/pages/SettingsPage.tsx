@@ -3644,7 +3644,7 @@ function ImportSection() {
   return (
     <Section
       title="Import sessions"
-      description="Import existing agent sessions from your machine into Omnigent. Sessions that have already been imported will be skipped."
+      description="Import existing agent sessions from your machine into Omnigent. Sessions that have already been imported will be skipped unless you replace one by ID."
     >
       <div className="flex flex-col gap-3">
         <h2 className="text-ui font-medium">Import from a machine</h2>

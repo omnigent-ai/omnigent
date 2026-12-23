@@ -1986,7 +1986,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 if previous is not None:
                     # ponytail: keep the binding so replacement can resume after a crash.
-                    if previous.host_id != host_id:
+                    reused_host = uuid_to_bytes(host_id).hex() if host_id is not None else None
+                    if previous.host_id != reused_host:
                         raise OmnigentError(
                             "Incomplete conversation replacement must reuse its host",
                             code=ErrorCode.CONFLICT,
