@@ -189,6 +189,8 @@ export interface ElicitationRequest {
   elicitationId: string;
   /** False when the agent keeps working while the card waits, e.g. a Codex async question. */
   isBlocking?: false;
+  /** A prompt only the agent's terminal shows: it's answered there, not on this card. */
+  terminalPrompt?: true;
   /**
    * Session that owns the parked elicitation Future. Usually the
    * active session; set to a child session id when the server mirrors

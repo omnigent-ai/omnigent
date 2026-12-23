@@ -45,6 +45,7 @@ interface ElicitationData {
   native_delivery?: NativePermissionDelivery;
   permission_directories?: string[];
   file_edit?: unknown;
+  terminal_prompt?: boolean;
 }
 
 type PageState =
@@ -270,6 +271,7 @@ export function ApprovePage() {
     state.kind === "pending" &&
     (Boolean(state.data.native_delivery) ||
       Boolean(state.data.permission_directories?.length) ||
+      state.data.terminal_prompt === true ||
       fileEdit !== null);
 
   return (
@@ -345,6 +347,7 @@ export function ApprovePage() {
             status="pending"
             response={null}
             nativeDelivery={state.data.native_delivery}
+            terminalPrompt={state.data.terminal_prompt === true}
             permissionDirectories={state.data.permission_directories}
             fileEdit={fileEdit}
             readOnly={sessionCheck === "read-only"}

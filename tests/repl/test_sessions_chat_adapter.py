@@ -286,6 +286,29 @@ def test_elicitation_request_event_preserves_target_session_id() -> None:
     assert out.target_session_id == "conv_child123"
 
 
+def test_elicitation_request_event_keeps_the_terminal_prompt_marker() -> None:
+    """A prompt answered in the agent's terminal stays marked, so the REPL asks no verdict."""
+    from omnigent_client._events import ElicitationRequest
+
+    from omnigent.server.schemas import ElicitationRequestEvent, ElicitationRequestParams
+
+    def translate(**extra: object) -> ElicitationRequest:
+        out = _server_event_to_sdk_event(
+            ElicitationRequestEvent(
+                type="response.elicitation_request",
+                elicitation_id="elicit_terminal_1",
+                params=ElicitationRequestParams(
+                    mode="form", message="Waiting in the terminal", **extra
+                ),
+            )
+        )
+        assert isinstance(out, ElicitationRequest)
+        return out
+
+    assert translate(terminal_prompt=True).terminal_prompt is True
+    assert translate().terminal_prompt is False
+
+
 def test_elicitation_resolve_session_id_routes_mirrored_child_to_child() -> None:
     """Mirrored child prompt resolves against the child, own prompt against the stream.
 

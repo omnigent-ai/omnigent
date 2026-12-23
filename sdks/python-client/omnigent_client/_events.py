@@ -196,6 +196,8 @@ class ElicitationRequest:
         consumer can route the verdict back to the child that parked on
         it. ``None`` means resolve against the session the event arrived
         on.
+    :param terminal_prompt: Whether this is a dialog only the agent's
+        terminal shows. It is answered there; a verdict for it is ignored.
     """
 
     elicitation_id: str
@@ -207,6 +209,7 @@ class ElicitationRequest:
     content_preview: str
     url: str | None = None
     target_session_id: str | None = None
+    terminal_prompt: bool = False
 
 
 @dataclass

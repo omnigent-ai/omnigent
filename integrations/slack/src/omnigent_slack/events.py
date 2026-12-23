@@ -70,6 +70,9 @@ class ElicitationRequest:
     # True when the elicitation asks for typed/structured input we can't collect
     # with Slack buttons (a non-empty requestedSchema that isn't AskUserQuestion).
     needs_typed_input: bool = False
+    # True for a dialog only the agent's terminal shows: it's answered there, so the
+    # bot links to the session and never posts a verdict, not even a timeout decline.
+    terminal_prompt: bool = False
 
     @property
     def is_form(self) -> bool:
@@ -88,6 +91,8 @@ class ElicitationRequest:
         (a non-empty ``requestedSchema`` that isn't an ``AskUserQuestion``) is
         unsupported — that's surfaced with a link to resolve in the web UI.
         """
+        if self.terminal_prompt:
+            return False
         if self.is_form:
             return True
         return not self.needs_typed_input
@@ -219,6 +224,7 @@ def extract_elicitation_request(
         mode=mode if isinstance(mode, str) and mode else "form",
         questions=questions,
         needs_typed_input=needs_typed_input,
+        terminal_prompt=params.get("terminal_prompt") is True,
     )
 
 
