@@ -358,8 +358,6 @@ export function ProjectSettingsDialog({
     if (permissionHarness !== (seeded.harness ?? null)) {
       if (permissionHarness) config.harness = permissionHarness;
       else delete config.harness;
-      // A saved mode belongs to its harness, so a hidden one leaves with the old harness.
-      if (!modeEdited) delete config.permission_mode;
     }
     if (modeEdited) {
       if (permissionMode === NONE) delete config.permission_mode;
@@ -425,7 +423,10 @@ export function ProjectSettingsDialog({
   const selectedAgent = agentList.find((a) => a.id === agentId) ?? null;
   const supportsProjectModes =
     factoryEnabled && info !== "loading" && info.factory_project_permission_modes === true;
-  const modeEdited = supportsProjectModes && permissionMode !== (stored?.permission_mode ?? NONE);
+  // Without a picker the mode changes only by a harness reset, which a round trip keeps.
+  const modeEdited =
+    permissionMode !== (stored?.permission_mode ?? NONE) &&
+    (supportsProjectModes || permissionMode === NONE);
   // Like the composer, fall back to the stored agent when the last start's agent
   // no longer exists, while the field still holds it.
   const launchAgentGone =

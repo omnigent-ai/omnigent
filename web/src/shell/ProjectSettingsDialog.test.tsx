@@ -1204,29 +1204,38 @@ describe("ProjectSettingsDialog", () => {
     await waitFor(() => expect(projectPatch).toHaveBeenCalledWith("p_1", {}));
   });
 
-  it.each([
-    ["Factory is off", false, true],
-    ["server support is absent", true, undefined],
-  ])("drops a hidden mode with its old harness when %s", async (_, factory, capability) => {
-    factoryEnabledMock.value = factory;
-    serverInfoMock.value.factory_project_permission_modes = capability;
-    availableAgentsMock.mockReturnValue({ data: [claudeAgent(), codexAgent()] });
-    const config = { agent_id: "ag_claude", harness: "claude-native", permission_mode: "plan" };
-    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
-    renderDialog();
-    await waitFor(() => expect(screen.getByTestId("project-settings-save")).toBeEnabled());
-    expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
-    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
-    fireEvent.click(screen.getByTestId("new-chat-landing-agent-ag_codex"));
-    expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
-    fireEvent.click(screen.getByTestId("project-settings-save"));
-    await waitFor(() =>
-      expect(projectPatch).toHaveBeenCalledWith("p_1", {
-        agent_id: "ag_codex",
-        harness: "codex-native",
-      }),
-    );
-  });
+  it.each<[string, string[], boolean, boolean | undefined]>([
+    ["Factory is off", ["ag_codex"], false, true],
+    ["server support is absent", ["ag_codex"], true, undefined],
+    // A round trip back to the old harness still drops the mode the first change reset.
+    ["Factory is off", ["ag_codex", "ag_claude"], false, true],
+    ["server support is absent", ["ag_codex", "ag_claude"], true, undefined],
+  ])(
+    "drops a hidden mode with its old harness when %s (picks %j)",
+    async (_, picks, factory, capability) => {
+      factoryEnabledMock.value = factory;
+      serverInfoMock.value.factory_project_permission_modes = capability;
+      availableAgentsMock.mockReturnValue({ data: [claudeAgent(), codexAgent()] });
+      const config = { agent_id: "ag_claude", harness: "claude-native", permission_mode: "plan" };
+      projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
+      renderDialog();
+      await waitFor(() => expect(screen.getByTestId("project-settings-save")).toBeEnabled());
+      expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
+      for (const pick of picks) {
+        fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+        fireEvent.click(screen.getByTestId(`new-chat-landing-agent-${pick}`));
+      }
+      expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      const last = picks[picks.length - 1];
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          agent_id: last,
+          harness: last === "ag_codex" ? "codex-native" : "claude-native",
+        }),
+      );
+    },
+  );
 
   it("stores a picked effort for Claude Code and hides the field for an agent without one", async () => {
     availableAgentsMock.mockReturnValue({ data: [pickerAgent(), claudeAgent()] });
