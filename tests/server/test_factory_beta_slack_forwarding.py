@@ -858,7 +858,7 @@ async def test_registry_slack_watcher_forwards_a_mention_after_link_and_repair(
     spec_error: type[Exception] | None,
     at_capacity: bool,
 ) -> None:
-    from unittest.mock import AsyncMock, Mock
+    from unittest.mock import AsyncMock
 
     from mcp.types import CallToolResult, TextContent
 
@@ -893,12 +893,20 @@ async def test_registry_slack_watcher_forwards_a_mention_after_link_and_repair(
         assert task.mcp_services == expected
         return task.session_id
 
-    cache = app.state.factory.agent_cache
-    load_spec = Mock(wraps=cache.load_spec, side_effect=spec_error)
-    with monkeypatch.context() as patch:
-        patch.setattr(cache, "load_spec", load_spec)
+    if spec_error:
+
+        def unreadable_bundle(*args: Any, **kwargs: Any) -> None:
+            raise spec_error()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(app.state.factory.agent_cache, "load_spec", unreadable_bundle)
+            deferred = await _link(client, project)
+        assert deferred.is_success, deferred.text
+        assert deferred.json()["manager_state"] == "needs_repair"
+        assert not deferred.json().get("manager_task_id")
+        linked = await _repair(client, project, deferred.json())
+    else:
         linked = await _link(client, project)
-    load_spec.assert_called_once()
     assert linked.json()["manager_state"] == "active", linked.text
     first = await watcher_session(linked, "slack")
     stored = trackers if at_capacity else ("gone", *trackers)

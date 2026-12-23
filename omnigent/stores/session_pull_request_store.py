@@ -183,10 +183,12 @@ class SessionSummary:
 
     :ivar primary: The first linked PR, or ``None``.
     :ivar synced: As in :class:`SessionPullRequests`.
+    :ivar additional_numbers: The other linked PR numbers, in display order.
     """
 
     primary: StoredPullRequest | None
     synced: bool
+    additional_numbers: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -578,7 +580,7 @@ class SessionPullRequestStore:
         return result
 
     def summaries(self, conversation_ids: Sequence[str]) -> dict[str, SessionSummary]:
-        """Return each session's first linked PR and whether it is synced, in one query.
+        """Return each session's PR summary in one query.
 
         :param conversation_ids: Sessions to summarize; ones without a metadata row are absent.
         """
@@ -597,6 +599,9 @@ class SessionPullRequestStore:
             summaries[row.id] = SessionSummary(
                 primary=document.prs[0] if document.prs else None,
                 synced=document.synced_at is not None,
+                additional_numbers=(
+                    tuple(pr.number for pr in document.prs[1:]) if len(document.prs) > 1 else ()
+                ),
             )
         return summaries
 
