@@ -148,6 +148,22 @@ def test_setup_skill_continues_the_brief_and_gates_home_on_guidance_and_agreemen
 
 
 @ROLE_TEXTS
+def test_every_role_asks_a_person_right_away_when_blocked(text: str) -> None:
+    """Guards that a blocked agent raises needs-human at once instead of stopping quietly."""
+    flat = _flat(text)
+    for required in (
+        "Ask right away whenever you can't go on without a person acting",
+        "a write a permission check refused",
+        "a sign-off or label only a person can set",
+        "a permission prompt nobody has answered",
+        "a product, flag or schema decision",
+        "Name the exact action you need",
+        "add the `needs-human` label with `omnigent_factory__ticket_update`",
+    ):
+        assert required in flat
+
+
+@ROLE_TEXTS
 def test_both_texts_treat_people_s_text_as_data(text: str) -> None:
     flat = _flat(text)
     assert "set by the project owner or its Managers" in flat
