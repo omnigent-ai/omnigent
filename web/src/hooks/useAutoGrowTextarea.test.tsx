@@ -224,22 +224,6 @@ describe("useAutoGrowTextarea", () => {
     expect(ta.scrollTop).toBe(120);
   });
 
-  it("clamps the old offset as the draft shrinks and clears it when the text fits", () => {
-    const { ta, rerender } = renderCappedDraft();
-    ta.value = "shorter";
-    ta.setSelectionRange(2, 2);
-    stubScrollHeight(ta, 240);
-    rerender(<Harness value={ta.value} />);
-    expect(ta.scrollTop).toBe(40);
-
-    ta.value = "short";
-    ta.setSelectionRange(5, 5);
-    stubScrollHeight(ta, 40);
-    rerender(<Harness value={ta.value} />);
-    expect(ta.style.height).toBe("40px");
-    expect(ta.scrollTop).toBe(0);
-  });
-
   it("holds the wrapper's height while the textarea collapses to measure", () => {
     // The collapse to "auto" is a one-row box. Left free to reach the page it
     // briefly shortens the composer, and the browser clamps the transcript's
@@ -440,46 +424,38 @@ describe("useAutoGrowTextarea", () => {
     expect(ta.style.height).toBe("40px");
   });
 
-  it("restores the scroll offset the collapse clamped away", () => {
-    // Setting ``height:auto`` collapses the box and Gecko drops its scroll
-    // offset along the way, leaving a capped draft mid-scroll read as
-    // scrolled-to-top on every re-measure. jsdom has no layout, so model the
-    // loss: the backing offset resets while the box is collapsed. The hook
-    // must put the pre-collapse offset back once the height lands, bounded
-    // by the new box exactly as the browser would clamp it.
-    const { getByTestId } = render(<Harness value="long draft" />);
-    const ta = getByTestId("ta") as HTMLTextAreaElement;
-    const wrapper = getByTestId("wrapper") as HTMLDivElement;
+  it("restores the scroll offset after collapse and clamps it as the draft shrinks", () => {
+    const { ta, wrapper, rerender } = renderCappedDraft();
+    // The observer skips a box it already sized, so start the resize at 100px.
     wrapper.getBoundingClientRect = () => ({ height: 100 }) as DOMRect;
+    ta.style.height = "100px";
+    ta.scrollTop = 300;
 
-    // Back the element's scroll offset so the hook's save and restore go
-    // through the property the browser would.
-    let scrollTop = 300;
-    Object.defineProperty(ta, "scrollTop", {
-      configurable: true,
-      get: () => scrollTop,
-      set: (v: number) => {
-        scrollTop = v;
-      },
-    });
-    stubScrollHeight(ta, 800);
-    // The capped box: 800px of draft in a 10-row (200px) tall viewport.
-    Object.defineProperty(ta, "clientHeight", {
-      configurable: true,
-      get: () => 200,
-    });
+    // Simulate Gecko dropping the offset when the textarea collapses to measure.
     Object.defineProperty(ta, "scrollHeight", {
       configurable: true,
       get: () => {
-        // Gecko drops the offset when the box collapses.
-        if (ta.style.height === "auto") scrollTop = 0;
+        if (ta.style.height === "auto") ta.scrollTop = 0;
         return 800;
       },
     });
     roCallback?.([], {} as ResizeObserver);
-
     expect(ta.style.height).toBe("200px");
-    expect(scrollTop).toBe(300);
+    expect(ta.scrollTop).toBe(300);
+
+    // Only stub the height on edits so the hook has to clear the offset itself.
+    ta.value = "shorter";
+    ta.setSelectionRange(2, 2);
+    stubScrollHeight(ta, 240);
+    rerender(<Harness value={ta.value} />);
+    expect(ta.scrollTop).toBe(40);
+
+    ta.value = "short";
+    ta.setSelectionRange(5, 5);
+    stubScrollHeight(ta, 40);
+    rerender(<Harness value={ta.value} />);
+    expect(ta.style.height).toBe("40px");
+    expect(ta.scrollTop).toBe(0);
   });
 
   it("reports growth only after the measurement guards are released", () => {
