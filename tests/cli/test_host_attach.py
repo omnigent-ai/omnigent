@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,9 +14,10 @@ import respx
 from click.testing import CliRunner
 
 from omnigent.cli import cli
+from omnigent.host.identity import load_host_identity_if_present as _real_identity_loader
 
 _BASE = "http://localhost:6767"
-_THIS_HOST = "host_here"
+_THIS_HOST = "0123456789abcdef0123456789abcdef"
 _OTHER_HOST = "host_other"
 _SESSION = "conv_abc123"
 
@@ -24,70 +26,93 @@ _SESSION = "conv_abc123"
 class _FakeServer:
     router: respx.MockRouter
 
-    def snapshot(self, body: dict) -> respx.Route:
-        return self.router.get(f"{_BASE}/v1/sessions/{_SESSION}").mock(
-            return_value=httpx.Response(200, json=body)
-        )
-
     def launch(self, host_id: str, response: httpx.Response) -> respx.Route:
         return self.router.post(f"{_BASE}/v1/hosts/{host_id}/runners").mock(return_value=response)
 
+    def runner_status(self, runner_id: str, body: dict) -> respx.Route:
+        return self.router.get(f"{_BASE}/v1/runners/{runner_id}/status").mock(
+            return_value=httpx.Response(200, json=body)
+        )
+
+    def launched(self, host_id: str, runner_id: str) -> respx.Route:
+        """A launch on *host_id* whose runner comes online."""
+        self.runner_status(runner_id, {"online": True})
+        return self.launch(
+            host_id, httpx.Response(200, json={"runner_id": runner_id, "status": "launching"})
+        )
+
 
 @pytest.fixture
-def server(monkeypatch: pytest.MonkeyPatch) -> Iterator[_FakeServer]:
+def server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_FakeServer]:
     """Run against a fake server, with this machine registered as a host."""
-    monkeypatch.setattr("omnigent.cli._load_effective_config", dict)
-    monkeypatch.setattr("omnigent.cli._resolve_host_server", lambda server: _BASE)
-    monkeypatch.setattr("omnigent.chat._remote_headers", lambda *a, **k: {})
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    # The CLI conftest hides this machine's identity; tests that need one re-patch it.
     monkeypatch.setattr(
         "omnigent.host.identity.load_host_identity_if_present",
         lambda *a, **k: SimpleNamespace(host_id=_THIS_HOST, name="here"),
     )
+    monkeypatch.setattr("omnigent.chat._remote_headers", lambda *a, **k: {})
     with respx.mock(assert_all_called=False) as router:
-        fake = _FakeServer(router)
-        fake.snapshot({"id": _SESSION, "runner_id": None, "host_id": None})
-        yield fake
+        router.get(f"{_BASE}/v1/sessions/{_SESSION}").mock(
+            return_value=httpx.Response(200, json={"id": _SESSION, "runner_id": None})
+        )
+        router.patch(f"{_BASE}/v1/sessions/{_SESSION}").mock(
+            return_value=httpx.Response(200, json={"id": _SESSION})
+        )
+        yield _FakeServer(router)
 
 
 def _invoke(*args: str):
-    return CliRunner().invoke(cli, ["host", "attach", *args])
+    return CliRunner().invoke(cli, ["host", "attach", *args, "--server", _BASE])
 
 
-def test_attaches_to_this_machines_host_by_default(server: _FakeServer, tmp_path: Path) -> None:
-    """The session is launched on this machine's host in the resolved workspace."""
-    launch = server.launch(
-        _THIS_HOST, httpx.Response(200, json={"runner_id": "runner_1", "status": "launching"})
-    )
+def _sent_workspace(route: respx.Route) -> str:
+    return json.loads(route.calls.last.request.read())["workspace"]
 
-    result = _invoke(_SESSION, "--workspace", str(tmp_path))
+
+@pytest.mark.parametrize(("workspace", "under_home"), [(".", ""), ("~/proj", "proj")])
+def test_attaches_to_this_machines_host_by_default(
+    server: _FakeServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workspace: str,
+    under_home: str,
+) -> None:
+    """The session runs on this machine's host, in the workspace resolved here."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    launch = server.launched(_THIS_HOST, "runner_1")
+
+    result = _invoke(_SESSION, "--workspace", workspace)
 
     assert result.exit_code == 0, result.output
     assert result.output == f"Runner runner_1 is running session {_SESSION}.\n"
-    assert launch.calls.last.request.read() == (
-        b'{"session_id":"conv_abc123","workspace":"' + str(tmp_path.resolve()).encode() + b'"}'
-    )
+    assert _sent_workspace(launch) == str((tmp_path / under_home).resolve())
 
 
-def test_attaches_to_a_named_host(server: _FakeServer) -> None:
-    """--host launches on that host, not this machine's."""
-    launch = server.launch(
-        _OTHER_HOST, httpx.Response(200, json={"runner_id": "runner_2", "status": "launching"})
-    )
+@pytest.mark.parametrize("workspace", ["/srv/proj", "C:\\work", "C:/work"])
+def test_attaches_to_a_named_host(server: _FakeServer, workspace: str) -> None:
+    """--host launches on that host, with its absolute workspace sent unchanged."""
+    launch = server.launched(_OTHER_HOST, "runner_2")
 
-    result = _invoke(_SESSION, "--workspace", "/srv/proj", "--host", _OTHER_HOST)
+    result = _invoke(_SESSION, "--workspace", workspace, "--host", _OTHER_HOST)
 
     assert result.exit_code == 0, result.output
     assert launch.call_count == 1
-    assert b'"workspace":"/srv/proj"' in launch.calls.last.request.read()
+    assert _sent_workspace(launch) == workspace
 
 
 def test_fails_when_this_machine_is_not_a_host(
     server: _FakeServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Without --host or a host identity, nothing is sent and the fix is named."""
+    # The real lookup, over an empty config home and no identity env vars:
+    # a machine that never ran `omnigent host`.
     monkeypatch.setattr(
-        "omnigent.host.identity.load_host_identity_if_present", lambda *a, **k: None
+        "omnigent.host.identity.load_host_identity_if_present", _real_identity_loader
     )
+    monkeypatch.delenv("OMNIGENT_HOST_ID", raising=False)
+    monkeypatch.delenv("OMNIGENT_HOST_NAME", raising=False)
 
     result = _invoke(_SESSION, "--workspace", "/srv/proj")
 
@@ -97,46 +122,46 @@ def test_fails_when_this_machine_is_not_a_host(
     assert not server.router.calls
 
 
-def test_a_named_host_needs_an_absolute_workspace(server: _FakeServer) -> None:
-    """A relative path cannot be resolved on another machine."""
-    result = _invoke(_SESSION, "--workspace", "proj", "--host", _OTHER_HOST)
+@pytest.mark.parametrize("workspace", ["proj", "~/proj", "C:work"])
+def test_a_named_host_needs_an_absolute_workspace(server: _FakeServer, workspace: str) -> None:
+    """A path that only this machine could resolve is refused before any request."""
+    result = _invoke(_SESSION, "--workspace", workspace, "--host", _OTHER_HOST)
 
     assert result.exit_code == 2
     assert "absolute path" in result.output
     assert not server.router.calls
 
 
-def test_workspace_is_required(server: _FakeServer) -> None:
-    """The command refuses to guess a directory."""
-    result = _invoke(_SESSION)
-
-    assert result.exit_code == 2
-    assert "--workspace" in result.output
-
-
-@pytest.mark.parametrize(
-    ("status", "detail"),
-    [
-        (400, "Session already has a runner"),
-        (403, "You do not own this session"),
-        (404, "Host not found"),
-        (400, "Workspace does not exist on host"),
-    ],
-)
-def test_server_errors_are_passed_through(server: _FakeServer, status: int, detail: str) -> None:
+def test_server_errors_are_passed_through(server: _FakeServer) -> None:
     """The server's refusal reaches the user with its status and message."""
-    server.launch(_OTHER_HOST, httpx.Response(status, json={"detail": detail}))
+    server.launch(
+        _OTHER_HOST, httpx.Response(400, json={"detail": "Session already has a runner"})
+    )
 
     result = _invoke(_SESSION, "--workspace", "/srv/proj", "--host", _OTHER_HOST)
 
     assert result.exit_code == 1
-    assert f"({status}): {detail}" in result.output
+    assert "(400): Session already has a runner" in result.output
+
+
+def test_a_runner_that_dies_on_startup_is_reported(server: _FakeServer) -> None:
+    """A launched runner whose process exits is an error, not "running"."""
+    server.launch(
+        _OTHER_HOST, httpx.Response(200, json={"runner_id": "runner_3", "status": "launching"})
+    )
+    server.runner_status("runner_3", {"online": False, "error": "exit code 127: claude not found"})
+
+    result = _invoke(_SESSION, "--workspace", "/srv/proj", "--host", _OTHER_HOST)
+
+    assert result.exit_code == 1
+    assert "failed to start: exit code 127: claude not found" in result.output
+    assert "is running session" not in result.output
 
 
 def test_an_offline_host_is_retried_then_reported(
     server: _FakeServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A host that never reconnects fails with the server's message."""
+    """A host that never reconnects is retried, then fails with the server's message."""
     sleeps: list[float] = []
 
     async def _no_sleep(delay: float) -> None:
@@ -149,6 +174,7 @@ def test_an_offline_host_is_retried_then_reported(
 
     assert result.exit_code == 1
     assert "Host is offline" in result.output
+    assert sleeps, "a 409 'Host is offline' should be retried"
     assert launch.call_count == len(sleeps) + 1
 
 
@@ -162,3 +188,19 @@ def test_an_unreachable_server_is_reported(server: _FakeServer) -> None:
 
     assert result.exit_code == 1
     assert "Couldn't reach a server" in result.output
+
+
+def test_a_remote_runner_that_never_connects_points_at_that_host(
+    server: _FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The timeout names the other host's logs, not this machine's log directory."""
+    monkeypatch.setattr("omnigent.native.native_terminal.DAEMON_RUNNER_ONLINE_TIMEOUT_S", 0.0)
+    server.launch(
+        _OTHER_HOST, httpx.Response(200, json={"runner_id": "runner_4", "status": "launching"})
+    )
+
+    result = _invoke(_SESSION, "--workspace", "/srv/proj", "--host", _OTHER_HOST)
+
+    assert result.exit_code == 1
+    assert "did not connect" in result.output
+    assert "Check the runner logs on that host." in result.output

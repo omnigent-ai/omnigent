@@ -229,6 +229,7 @@ async def wait_for_runner_online(
     runner_id: str,
     *,
     timeout_s: float,
+    local_logs: bool = True,
 ) -> None:
     """
     Poll until a daemon-spawned runner has connected its tunnel.
@@ -248,6 +249,8 @@ async def wait_for_runner_online(
     :param runner_id: Runner id the host was asked to spawn, e.g.
         ``"runner_abc123"``.
     :param timeout_s: Max seconds to wait, e.g. ``60.0``.
+    :param local_logs: Whether the runner runs on this machine, so the timeout
+        message can point at its log directory. ``False`` for a remote host.
     :returns: None once the runner is online.
     :raises click.ClickException: If the runner process died, or if it
         does not connect in time.
@@ -280,7 +283,10 @@ async def wait_for_runner_online(
     message = f"Runner {runner_id!r} did not connect within {timeout_s:.0f}s."
     if last_error is not None:
         message += f" Last connection error: {last_error!r}."
-    message += f" Check the runner logs under {display_log_path(process_log_dir('runner'))}/."
+    if local_logs:
+        message += f" Check the runner logs under {display_log_path(process_log_dir('runner'))}/."
+    else:
+        message += " Check the runner logs on that host."
     raise click.ClickException(message)
 
 

@@ -13137,12 +13137,21 @@ def host_attach(
         back to config/local discovery.
     """
     import asyncio
+    from pathlib import PurePosixPath, PureWindowsPath
 
     import httpx
 
     from omnigent.chat import _remote_headers
-    from omnigent.host.daemon_launch import launch_or_reuse_daemon_runner, open_daemon_client
+    from omnigent.host.daemon_launch import (
+        launch_or_reuse_daemon_runner,
+        open_daemon_client,
+        wait_for_runner_online,
+    )
     from omnigent.host.identity import load_host_identity_if_present
+    from omnigent.native.native_terminal import (
+        DAEMON_RUNNER_ONLINE_TIMEOUT_S,
+        bind_session_runner,
+    )
     from omnigent.util.server_url import display_server_url
 
     if host_id is None:
@@ -13154,7 +13163,8 @@ def host_attach(
             )
         target_host = identity.host_id
         workspace = str(Path(workspace).expanduser().resolve())
-    elif workspace.startswith("/"):
+    elif PurePosixPath(workspace).is_absolute() or PureWindowsPath(workspace).is_absolute():
+        # The path lives on the other host, so check its syntax without resolving it here.
         target_host = host_id
     else:
         raise click.UsageError("--workspace must be an absolute path on the --host host.")
@@ -13172,9 +13182,21 @@ def host_attach(
         async with open_daemon_client(
             base_url, _remote_headers(server_url=base_url, host_id=target_host), target_host
         ) as client:
-            return await launch_or_reuse_daemon_runner(
+            runner_id = await launch_or_reuse_daemon_runner(
                 client, host_id=target_host, session_id=session_id, workspace=workspace
             )
+            # A runner that dies on startup (missing binary, bad workspace) must not
+            # be reported as running.
+            await wait_for_runner_online(
+                client,
+                runner_id,
+                timeout_s=DAEMON_RUNNER_ONLINE_TIMEOUT_S,
+                local_logs=host_id is None,
+            )
+            # As in chat: the launch's atomic bind skips replace_runner_id, so re-bind to
+            # clear a stopped session's marker. Only valid once the runner is registered.
+            await bind_session_runner(client, session_id, runner_id)
+            return runner_id
 
     try:
         runner_id = asyncio.run(_attach())
