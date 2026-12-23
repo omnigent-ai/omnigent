@@ -15,6 +15,7 @@ import { DUE_STEP_MS, IDLE_AFTER_MS } from "./pacing";
 import {
   COALESCE_MS,
   PullRequestMetadataScheduler,
+  documentActivity,
   type ActivitySource,
   type Target,
 } from "./scheduler";
@@ -1472,6 +1473,11 @@ describe("an hour's GitHub budget", () => {
     return {
       calls: transport.calls.length,
       restReads: revalidations.reduce((sum, { call }) => sum + call.prUrls.length, 0),
+      // Rows sent without an ETag, which GitHub answers with a 200 its limit counts.
+      countedRestReads: revalidations.reduce(
+        (sum, { call }) => sum + call.prUrls.filter((url) => !call.validators[url]?.pull).length,
+        0,
+      ),
       graphqlQueries:
         transport.calls.length -
         revalidations.length +
@@ -1481,11 +1487,127 @@ describe("an hour's GitHub budget", () => {
   }
 
   it("stays within its budget while someone works in the tab", async () => {
-    // Measured: 10 calls, 110 conditional REST reads and 9 GraphQL queries.
-    expect(await anHourOf(0)).toEqual({ calls: 10, restReads: 110, graphqlQueries: 9 });
+    // Measured: 10 calls, 110 conditional REST reads (30 counted 200s) and 9 GraphQL queries.
+    expect(await anHourOf(0)).toEqual({
+      calls: 10,
+      restReads: 110,
+      countedRestReads: 30,
+      graphqlQueries: 9,
+    });
   }, 60_000);
 
   it("watches only pending CI while nobody uses it", async () => {
-    expect(await anHourOf(IDLE_AFTER_MS)).toEqual({ calls: 5, restReads: 30, graphqlQueries: 5 });
+    expect(await anHourOf(IDLE_AFTER_MS)).toEqual({
+      calls: 5,
+      restReads: 30,
+      countedRestReads: 10,
+      graphqlQueries: 5,
+    });
   }, 60_000);
+});
+
+describe("pending CI's backoff", () => {
+  const NEW_HEAD = "b".repeat(40);
+
+  /**
+   * A shown open pull request with CI pending, cold-filled at the start; `ci` answers each
+   * revalidation's CI read by its index. Returns the minutes each revalidation went at.
+   */
+  async function pendingFor(
+    ci: (index: number) => Row | undefined,
+    pull: (url: string, index: number) => Row = () => ({ unchanged: true }),
+  ) {
+    const start = Date.now();
+    const minutes: number[] = [];
+    const transport = new FakeTransport();
+    transport.answer = (call) => {
+      if (!call.revalidate) return transport.coldFill(call, Date.now(), { ci: "pending" });
+      minutes.push(Math.round((Date.now() - start) / 60_000));
+      const answer = ci(minutes.length - 1);
+      return revalidation(
+        call,
+        Date.now(),
+        (url) => pull(url, minutes.length - 1),
+        answer ? () => answer : undefined,
+      );
+    };
+    const { scheduler } = await tab({ transport });
+    scheduler.want(TARGET, VISIBLE);
+    await settle();
+    await advance(30 * 60_000, 1000);
+    return minutes;
+  }
+
+  const stillPending = () => ({ read_at: Date.now(), state: "pending" });
+
+  it("doubles after each read that finds CI still pending", async () => {
+    expect((await pendingFor(stillPending)).slice(0, 3)).toEqual([3, 9, 21]);
+  });
+
+  it.each([
+    ["held back", () => ({ deferred: true })],
+    ["left out", () => undefined],
+  ])("doesn't double after a read whose CI the host %s", async (_name, first) => {
+    const minutes = await pendingFor((index) => (index === 0 ? first() : stillPending()));
+    // The second read still comes 3 minutes after the first.
+    expect(minutes.slice(0, 3)).toEqual([3, 6, 12]);
+  });
+
+  it("starts again at 3 minutes once the head moves", async () => {
+    const minutes = await pendingFor(
+      (index) =>
+        index === 1
+          ? { head_sha: NEW_HEAD, read_at: Date.now(), state: "pending" }
+          : stillPending(),
+      (url, index) =>
+        index === 1
+          ? { etag: 'W/"pushed"', fields: { ...pullFields(url, "Pushed"), head_sha: NEW_HEAD } }
+          : { unchanged: true },
+    );
+    // 3, then 6 later; the push resets it, so the next is 3 later, not 12.
+    expect(minutes.slice(0, 3)).toEqual([3, 9, 12]);
+  });
+});
+
+describe("an idle tab, on the document's own activity", () => {
+  it("hears input only when it ends an idle spell", () => {
+    const activity = documentActivity();
+    const heard = vi.fn();
+    const stop = activity.subscribe(heard);
+    window.dispatchEvent(new Event("pointerdown"));
+    expect(heard).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(IDLE_AFTER_MS);
+    window.dispatchEvent(new Event("pointerdown"));
+    window.dispatchEvent(new Event("keydown"));
+    expect(heard).toHaveBeenCalledTimes(1);
+    stop();
+  });
+
+  it("confirms a row it held while idle as soon as the user is back", async () => {
+    const transport = new FakeTransport();
+    transport.answer = (call) =>
+      call.revalidate
+        ? revalidation(call, Date.now(), () => ({ unchanged: true }))
+        : transport.coldFill(call, Date.now());
+    const client = new PullRequestMetadataClient({ namespace: null, enabled: () => true });
+    const scheduler = new PullRequestMetadataScheduler({
+      client,
+      transport,
+      enabled: () => true,
+      locks: null,
+      pacers: testPacers().pacers,
+    });
+    opened.push(scheduler, client);
+    scheduler.want(TARGET, VISIBLE);
+    await settle();
+    // Nobody uses the tab: settled CI waits, past its 15 minutes.
+    await advance(CONFIRM_MS + 60_000);
+    expect(transport.calls).toHaveLength(1);
+
+    window.dispatchEvent(new Event("pointerdown"));
+    await settle();
+
+    expect(transport.calls.map(({ call }) => call.revalidate)).toEqual([false, true]);
+  });
 });

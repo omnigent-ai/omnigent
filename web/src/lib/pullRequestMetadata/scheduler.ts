@@ -33,7 +33,14 @@ import {
   type ReleaseLock,
   type SchedulerChannel,
 } from "./leadership";
-import { confirmationInterval, DUE_STEP_MS, readsCi, roundDue, type Activity } from "./pacing";
+import {
+  confirmationInterval,
+  DUE_STEP_MS,
+  IDLE_AFTER_MS,
+  readsCi,
+  roundDue,
+  type Activity,
+} from "./pacing";
 import {
   COLD_FILL_CAPABILITY,
   REVALIDATE_CAPABILITY,
@@ -217,15 +224,22 @@ function readerKey(target: Target): string {
   return JSON.stringify([target.sessionId, target.githubHost.toLowerCase()]);
 }
 
-const documentActivity = (): ActivitySource => {
+/**
+ * The document's visibility and the person's last input. Listeners hear the tab shown or
+ * hidden, and input that ends an idle spell, when an idle tab's held reads may go again.
+ */
+export const documentActivity = (): ActivitySource => {
   let lastInput = Date.now();
   const listeners = new Set<() => void>();
-  const onInput = () => {
-    lastInput = Date.now();
-  };
-  const onVisibility = () => {
+  const notify = () => {
     for (const listener of listeners) listener();
   };
+  const onInput = () => {
+    const wasIdle = Date.now() - lastInput >= IDLE_AFTER_MS;
+    lastInput = Date.now();
+    if (wasIdle) notify();
+  };
+  const onVisibility = notify;
   return {
     current: () => ({
       visible: typeof document === "undefined" || document.visibilityState !== "hidden",
@@ -250,16 +264,20 @@ const documentActivity = (): ActivitySource => {
   };
 };
 
-/** Whether CI was pending before a read and still is, on the same head. */
-function stillPending(
+/**
+ * How many reads in a row have found CI pending, after one: one more when this read observed
+ * CI still pending for the pull request's current head, none once the head moved or CI isn't
+ * pending, and unchanged when this read didn't observe CI (held back, failed or not asked).
+ */
+function pendingReadsAfter(
+  count: number,
   before: PullRequestMetadata | undefined,
   after: PullRequestMetadata | undefined,
-): boolean {
-  return (
-    before?.ci?.rollup === "pending" &&
-    after?.ci?.rollup === "pending" &&
-    before.ci.headSha === after.ci.headSha
-  );
+  observedCi: boolean,
+): number {
+  if (before?.headSha !== after?.headSha || after?.ci?.rollup !== "pending") return 0;
+  if (!observedCi) return count;
+  return after.ci.headSha === after.headSha ? count + 1 : 0;
 }
 
 /** Requested reviewers as a set: GitHub may list the same ones in another order. */
@@ -946,7 +964,9 @@ export class PullRequestMetadataScheduler {
           reviewerSet(after?.requestedReviewers) !== reviewerSet(before?.requestedReviewers)
         )
           state.reviewsDue = true;
-        state.pendingReads = stillPending(before, after) ? state.pendingReads + 1 : 0;
+        const observedCi =
+          outcome === "recorded" && sent.get(state.target.url)?.readCi === true && !recorded.ciOwed;
+        state.pendingReads = pendingReadsAfter(state.pendingReads, before, after, observedCi);
       }
       outcomes.push(outcome);
       if (mode === "cold_fill" && outcome === "recorded") {
