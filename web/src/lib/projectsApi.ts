@@ -39,6 +39,8 @@ export interface ProjectConfig {
   harness?: string;
   /** Default for roles without their own agent or harness. */
   permission_mode?: string;
+  /** Default per-turn model routing for Factory role sessions. */
+  cost_control?: "on" | "off";
   /** Chosen emoji icon (a unicode grapheme, e.g. "🔥"). Unset → default folder. */
   icon?: string;
   /**

@@ -109,9 +109,12 @@ vi.mock("@/extensions/ExtensionProvider", () => ({
   ],
 }));
 
-import App from "./App";
+import App, { resetPageNavigationForTesting } from "./App";
+
 import { useOmnigentPageView } from "@/lib/analytics";
 import { resetSpaceNavigationTrackerForTests, spaceOpenIsInApp } from "@/spaces/ui/spaceNavigation";
+
+beforeEach(resetPageNavigationForTesting);
 
 const chunkError = vi.hoisted(
   () => new TypeError("Failed to fetch dynamically imported module: /assets/old.js"),

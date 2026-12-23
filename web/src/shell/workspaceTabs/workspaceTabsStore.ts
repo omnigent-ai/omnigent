@@ -5,7 +5,7 @@
 
 import { randomUUID } from "@/lib/randomUUID";
 import { newPendingSideChatId } from "@/lib/sideChat";
-import type { DefaultWorkspaceTab } from "@/lib/workspaceTabPreferences";
+import { type DefaultWorkspaceTab, defaultWorkspaceTabs } from "@/lib/workspaceTabPreferences";
 
 import { isPinnedTab, withPinnedFirst } from "./pinnedTabs";
 import { createShellWaits } from "./shellWaits";
@@ -1146,6 +1146,11 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     return knownTabs().find((tab) => !tab.binding && placeIdentity(tab.place) === identity);
   }
 
+  /** The settings page `tabId` shows, the one its setting pins and unpins; none for other tabs. */
+  function settingsPageOf(tabId: TabId): DefaultWorkspaceTab | undefined {
+    return defaultWorkspaceTabs.find((page) => settingsPageTab(page)?.id === tabId);
+  }
+
   function addSettingsPageTab(page: DefaultWorkspaceTab, pinned: boolean): WorkspaceTab {
     const tab: WorkspaceTab = {
       id: newTabId(),
@@ -1510,6 +1515,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     closeMany,
     setPinned,
     applyTabSettings,
+    settingsPageOf,
     invalidate,
     noteDirtyChange,
     askToLeave,

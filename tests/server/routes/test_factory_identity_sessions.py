@@ -3230,7 +3230,11 @@ async def test_the_lead_starts_without_a_bypass_mode_or_launch_args_and_override
     assert session.labels[PROJECT_IDENTITY_LABEL_KEY] == LEAD_IDENTITY_UUID
     assert session.labels[AUTO_COMPACT_WINDOW_LABEL_KEY] == "250000"
     assert session.terminal_launch_args == ["--permission-mode", "auto"]
-    assert not [key for key in session.labels if "permission_mode" in key]
+    # Initial provenance records the validated launch, not a live pane observation.
+    from omnigent.factory.role_launch import ROLE_PERMISSION_MODE_LABEL_KEY
+
+    assert session.labels[ROLE_PERMISSION_MODE_LABEL_KEY] == "auto"
+    assert "omnigent.claude_native.permission_mode" not in session.labels
     # Team reports the mode the fresh start launched in, with nothing saved.
     view = await client.get(lead_url, headers=HEADERS)
     assert view.status_code == 200, view.text
@@ -4407,6 +4411,14 @@ async def test_role_launch_permission_mode(
     assert role.status_code == 200, role.text
     assert role.json()["effective_permission_mode"] == expected
     assert session.terminal_launch_args == PERMISSION_LAUNCH_ARGS["claude-native"][expected]
+    from omnigent.factory.role_launch import (
+        ROLE_PERMISSION_CONFIG_LABEL_KEY,
+        ROLE_PERMISSION_MODE_LABEL_KEY,
+    )
+
+    applied = json.loads(session.labels[ROLE_PERMISSION_CONFIG_LABEL_KEY])
+    assert applied["harness"] == "claude-native"
+    assert session.labels[ROLE_PERMISSION_MODE_LABEL_KEY] == expected
 
 
 async def _project_without_agents(
@@ -5528,6 +5540,7 @@ async def test_factory_worker_checks_owner_before_loading_a_different_parent_age
         ("auto", "ask-for-approval"),
         ("approve-for-me", "approve-for-me"),
         ("named-approve-for-me", "approve-for-me"),
+        ("custom-codex-to-claude", "auto"),
         ("plan", "ask-for-approval"),
         ("role-plan", "ask-for-approval"),
         ("owner-off", None),
@@ -5574,7 +5587,7 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
     )
     if scenario == "auto":
         parent_args = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
-    elif scenario in ("approve-for-me", "named-approve-for-me"):
+    elif scenario in ("approve-for-me", "named-approve-for-me", "custom-codex-to-claude"):
         agent_id = (
             NATIVE_PARENT_AGENT_ID
             if scenario == "named-approve-for-me"
@@ -5593,7 +5606,11 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
         SqlAlchemyPermissionStore(db_uri).grant(BOB, parent, LEVEL_EDIT)
     if scenario == "role-plan":
         store.set_labels(parent, {PROJECT_IDENTITY_LABEL_KEY: identity_id})
-    harness = "claude-native" if scenario == "claude-bundle" else "codex-native"
+    harness = (
+        "claude-native"
+        if scenario in ("claude-bundle", "custom-codex-to-claude")
+        else "codex-native"
+    )
     if scenario == "claude-bundle":
         # A stale presentation label cannot veto the verified Claude harness.
         store.set_labels(parent, CODEX_NATIVE_CODING_AGENT.presentation_labels)
@@ -5601,6 +5618,9 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
         store.set_labels(parent, CODEX_NATIVE_CODING_AGENT.presentation_labels)
     elif collaborator:
         store.update_conversation(parent, harness_override="codex-native")
+    if scenario == "custom-codex-to-claude":
+        parent_session = store.get_conversation(parent)
+        assert parent_session is not None and WRAPPER_LABEL_KEY not in parent_session.labels
     bundle = build_agent_bundle("worker", executor={"config": {"harness": harness}})
     metadata = {"parent_session_id": parent}
     with recorded_statements(db_uri) as statements:
@@ -5617,6 +5637,7 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
     )
     if scenario in ("claude-bundle", "approve-for-me"):
         assert _application_statement_count(statements) == 24
+    if scenario in ("claude-bundle", "approve-for-me", "custom-codex-to-claude"):
         assert (
             sum(
                 "FROM omnigent_conversation_metadata LEFT OUTER JOIN agents" in sql
@@ -5715,6 +5736,80 @@ async def test_unfiled_creator_permission_inheritance_reuses_resolved_lineage(
     assert worker.terminal_launch_args == expected_args
     # Ownership and snapshot checks remain; inheritance reuses the scoped lineage.
     assert len(ancestor_reads) == 23, ancestor_reads
+
+
+@pytest.mark.parametrize(
+    "harness,initial,selected,picker",
+    [
+        ("claude-native", "plan", "auto", "permission_mode"),
+        ("codex-native", "read-only", "approve-for-me", "approval_mode"),
+    ],
+)
+async def test_only_owner_picker_permissions_survive_role_reconnect(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+    initial: str,
+    selected: str,
+    picker: str,
+) -> None:
+    from omnigent.factory.role_launch import (
+        ROLE_PERMISSION_MODE_LABEL_KEY,
+        role_permission_args,
+        role_permission_config_labels,
+        role_session_permission_args,
+    )
+    from tests.server.helpers import install_recording_runner
+
+    native = (
+        CLAUDE_NATIVE_CODING_AGENT if harness == "claude-native" else CODEX_NATIVE_CODING_AGENT
+    )
+    monkeypatch.setitem(AGENT_SPECS, NATIVE_AGENT_ID, (native.agent_name, f"harness: {harness}"))
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        session_overrides={"permission_mode": initial},
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation(
+        agent_id=NATIVE_AGENT_ID,
+        project_id=project_id,
+        harness_override=harness,
+        terminal_launch_args=role_permission_args(harness, initial),
+        labels={
+            PROJECT_IDENTITY_LABEL_KEY: identity_id,
+            WRAPPER_LABEL_KEY: native.wrapper_label,
+            **role_permission_config_labels(
+                harness, initial, role_permission_args(harness, initial)
+            ),
+            ROLE_PERMISSION_MODE_LABEL_KEY: initial,
+        },
+    )
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    permissions.grant(BOB, session.id, LEVEL_EDIT)
+    runner = install_recording_runner(monkeypatch)
+    try:
+        url = f"/v1/sessions/{session.id}"
+        refused = await client.patch(url, json={picker: selected}, headers=AS_BOB)
+        assert refused.status_code == 403, refused.text
+        assert (
+            store.get_conversation(session.id).terminal_launch_args == session.terminal_launch_args
+        )
+        response = await client.patch(url, json={picker: selected}, headers=HEADERS)
+        assert response.status_code == 200, response.text
+        resumed = store.get_conversation(session.id)
+        assert resumed is not None
+        assert resumed.terminal_launch_args == role_permission_args(harness, selected)
+        assert role_session_permission_args(
+            harness, resumed.labels, resumed.terminal_launch_args
+        ) == (role_permission_args(harness, selected))
+    finally:
+        await runner.client.aclose()
 
 
 @pytest.mark.parametrize("native", [False, True])

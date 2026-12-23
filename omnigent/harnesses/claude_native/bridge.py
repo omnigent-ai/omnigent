@@ -586,6 +586,8 @@ _ESCAPE_QUITS_DIALOG_HEADLINES = (
     "Settings Error",
     "Accessing workspace",
     "Do you trust the files in this folder",
+    "Trust this folder?",
+    "Trust this repository?",
     "Adding a new directory",
 )
 # Titles of the confirmation dialog Claude Code pops when a switch invalidates

@@ -2,7 +2,7 @@
 // composer prefills (host, workspace, agent, worktree and base branch, and a model
 // and effort for native harnesses), shown with the project's last start applied.
 
-import { useQueryClient } from "@tanstack/react-query";
+import { replaceEqualDeep, useQueryClient } from "@tanstack/react-query";
 import { ChevronDownIcon } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -55,6 +55,7 @@ import {
 } from "@/lib/sandboxRepositories";
 import {
   clearProjectLaunchDefaults,
+  onProjectLaunchDefaultsCleared,
   projectConfigWithLaunch,
   readProjectLaunchDefaults,
 } from "@/lib/projectLaunchPreferences";
@@ -116,18 +117,24 @@ export function ProjectSettingsDialog({
   projectId: string;
   projectName: string;
 }) {
-  const { data: stored, isLoading, isError } = useProjectConfig(open ? projectId : null);
+  const {
+    data: stored,
+    isLoading,
+    isFetching,
+    isError,
+  } = useProjectConfig(open ? projectId : null);
   // A failed read must not turn a config replacement into an accidental reset.
   const loadFailed = isError;
   // The project's last start fills the fields, as it does the composer, until
   // the stored settings are edited after it; saving makes it the stored settings.
-  const launch = useMemo(
-    () =>
-      open && projectId !== null && stored !== undefined
-        ? readProjectLaunchDefaults(projectId, stored)
-        : null,
-    [open, projectId, stored],
-  );
+  const [launchClears, setLaunchClears] = useState(0);
+  useEffect(() => onProjectLaunchDefaultsCleared(() => setLaunchClears((count) => count + 1)), []);
+  const launch = useMemo(() => {
+    void launchClears;
+    return open && projectId !== null && stored !== undefined
+      ? readProjectLaunchDefaults(projectId, stored)
+      : null;
+  }, [open, projectId, stored, launchClears]);
   const queryClient = useQueryClient();
   const updateConfig = useUpdateProjectConfig();
   const hosts = useHosts();
@@ -176,6 +183,8 @@ export function ProjectSettingsDialog({
   } | null>(null);
   const [runtimeIssue, setRuntimeIssue] = useState<FactoryRuntimeConfigIssue | null>(null);
   const [factoryPending, setFactoryPending] = useState(false);
+  // The save's detached config refetch can settle after the Factory request.
+  const inputsDisabled = isFetching || updateConfig.isPending || factoryPending;
   const [placementChanged, setPlacementChanged] = useState(false);
   // A Factory project's repository: the picked one, else a URL typed but not added.
   const [repositories, setRepositories] = useState<LastSandboxRepo[]>([]);
@@ -269,8 +278,12 @@ export function ProjectSettingsDialog({
   }, [open, stored, loadFailed, launch]);
 
   const closeForLead = useStableCallback(() => {
-    // The switch saves separately. Keep any edits made before or during the Lead start.
-    const seeded = projectConfigWithLaunch(stored ?? {}, launch);
+    // Keep edits made while Factory was saving or starting the Lead.
+    // The launch override may have been cleared before the next render.
+    const seeded = projectConfigWithLaunch(
+      stored ?? {},
+      readProjectLaunchDefaults(projectId, stored ?? {}),
+    );
     if (
       !open ||
       placementChanged ||
@@ -287,11 +300,10 @@ export function ProjectSettingsDialog({
     return true;
   });
 
-  const onSubmit = (e: FormEvent) => {
-    e.preventDefault();
+  const saveSettings = async (enablingFactory = false) => {
     // Guard against submitting a blank draft seeded from a failed load, which
     // the server would read as "clear the stored defaults".
-    if (loadFailed) return;
+    if (loadFailed || isLoading) return;
     // A last-start agent that no longer exists saves as the stored agent, even
     // before the fallback effect below has re-rendered the field.
     const savedAgentId = launchAgentGone ? (stored?.agent_id ?? null) : agentId;
@@ -323,10 +335,10 @@ export function ProjectSettingsDialog({
     }
     if (savedAgentId) config.agent_id = savedAgentId;
     else delete config.agent_id;
-    // Store the worktree choice only when it overrides the user-global default;
-    // while it matches, leave the key unset so the project keeps inheriting
-    // (and an all-default dialog still clears to {}).
-    if (useWorktree !== readAlwaysUseWorktree()) config.use_worktree = useWorktree;
+    // Enabling Factory preserves untouched explicit preferences; plain Save
+    // stores only overrides of the user-global default.
+    if (enablingFactory && useWorktree === seeded.use_worktree) config.use_worktree = useWorktree;
+    else if (useWorktree !== readAlwaysUseWorktree()) config.use_worktree = useWorktree;
     else delete config.use_worktree;
     // A base branch only forks a worktree, so it's only meaningful when the
     // worktree default is on — drop it otherwise so it can't linger as a stale,
@@ -373,13 +385,15 @@ export function ProjectSettingsDialog({
 
     const runtimeChanged = factoryRuntimeConfigChanged(stored ?? {}, config);
     const workspaceChangedHosts =
-      factoryEnabled &&
+      (factoryEnabled || enablingFactory) &&
       runtimeChanged &&
       config.workspace !== undefined &&
       workspaceHostId !== config.host_id;
     const runtimeConfig = workspaceChangedHosts ? { ...config, workspace: undefined } : config;
     const issue =
-      factoryEnabled && runtimeChanged ? factoryRuntimeConfigIssue(runtimeConfig) : null;
+      enablingFactory || (factoryEnabled && runtimeChanged)
+        ? factoryRuntimeConfigIssue(runtimeConfig)
+        : null;
     if (workspaceChangedHosts) {
       setWorkspace("");
       setWorkspaceHostId(null);
@@ -387,19 +401,21 @@ export function ProjectSettingsDialog({
     setRuntimeIssue(issue);
     if (issue) return;
 
-    updateConfig.mutate(
-      { id: projectId, name: projectName, config },
-      {
-        onSuccess: (project) => {
-          if (modeEdited)
-            void queryClient.invalidateQueries({ queryKey: factoryKeys.identities(project.id) });
-          // The saved settings replace the last start, even when they match the
-          // settings it was recorded against.
-          if (projectId !== null) clearProjectLaunchDefaults(projectId);
-          onOpenChange(false);
-        },
-      },
-    );
+    const unchanged = enablingFactory && stored && replaceEqualDeep(stored, config) === stored;
+    const project = unchanged
+      ? { id: projectId, config: stored }
+      : await updateConfig.mutateAsync({ id: projectId, name: projectName, config });
+    if (modeEdited)
+      void queryClient.invalidateQueries({ queryKey: factoryKeys.identities(project.id) });
+    // Saved settings replace the last start, even when they match its original settings.
+    if (projectId !== null) clearProjectLaunchDefaults(projectId);
+    if (!enablingFactory) onOpenChange(false);
+    return project.config ?? config;
+  };
+  const onSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    // The mutation displays save errors in the dialog.
+    void saveSettings().catch(() => undefined);
   };
 
   // Offer only online hosts (an offline host can only fail on create), plus the
@@ -556,7 +572,7 @@ export function ProjectSettingsDialog({
                 selectHost(nextHostId);
               }}
               onOpenChange={onDropdownOpenChange}
-              disabled={isLoading}
+              disabled={inputsDisabled}
             >
               <SelectTrigger
                 className="w-full"
@@ -637,7 +653,7 @@ export function ProjectSettingsDialog({
                     type="button"
                     onClick={() => setWorkspaceOpen(true)}
                     aria-expanded={workspaceOpen}
-                    disabled={isLoading}
+                    disabled={inputsDisabled}
                     className="flex h-8 w-full items-center justify-between gap-2 rounded-md border border-input bg-transparent px-3 text-ui outline-none disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <span className={workspace ? "truncate" : "truncate text-muted-foreground"}>
@@ -677,7 +693,7 @@ export function ProjectSettingsDialog({
                     setPlacementChanged(true);
                     setRuntimeIssue(null);
                   }}
-                  disabled={isLoading}
+                  disabled={inputsDisabled}
                 />
               )}
               {runtimeIssue?.field === "workspace" && (
@@ -690,11 +706,11 @@ export function ProjectSettingsDialog({
 
           {repositoryVisible && (
             <Field label="Repository" hint="Cloned into new sandbox sessions">
-              <fieldset disabled={isLoading} className="contents">
+              <fieldset disabled={inputsDisabled} className="contents">
                 {catalogMode ? (
                   <Select
                     value={catalogRepository?.url ?? (repositoryDraft.url || NONE)}
-                    disabled={isLoading}
+                    disabled={inputsDisabled}
                     onValueChange={(value) => {
                       setRepositories(
                         value === NONE
@@ -780,7 +796,7 @@ export function ProjectSettingsDialog({
                     variant="link"
                     size="xs"
                     className="h-auto p-0"
-                    disabled={isLoading}
+                    disabled={inputsDisabled}
                     onClick={() => {
                       setRepositories([{ url: repositoryDraft.url, branch: "" }]);
                       setRepositoryChanged(true);
@@ -803,7 +819,7 @@ export function ProjectSettingsDialog({
                 data-testid="project-settings-worktree"
                 checked={useWorktree}
                 onCheckedChange={setUseWorktree}
-                disabled={isLoading}
+                disabled={inputsDisabled}
               />
             </div>
           </Field>
@@ -821,7 +837,7 @@ export function ProjectSettingsDialog({
                 placeholder="e.g. main"
                 value={baseBranch}
                 onChange={(e) => setBaseBranch(e.target.value)}
-                disabled={isLoading}
+                disabled={inputsDisabled}
               />
             </Field>
           )}
@@ -829,6 +845,7 @@ export function ProjectSettingsDialog({
           <Field label="Agent" hint="Default agent / harness for new sessions">
             <div className="flex flex-col items-end gap-1" data-testid="project-settings-agent">
               <AgentHarnessPicker
+                disabled={inputsDisabled}
                 agentEntries={agentEntries}
                 harnessEntries={harnessEntries}
                 effectiveAgentId={agentId}
@@ -885,6 +902,7 @@ export function ProjectSettingsDialog({
                   variant="ghost"
                   size="sm"
                   className="h-auto p-0 text-muted-foreground text-sm hover:bg-transparent"
+                  disabled={inputsDisabled}
                   onClick={() => {
                     setAgentId(null);
                     setModel(NONE);
@@ -907,7 +925,7 @@ export function ProjectSettingsDialog({
                 value={modeUnavailable ? "" : permissionMode}
                 onValueChange={setPermissionMode}
                 onOpenChange={onDropdownOpenChange}
-                disabled={isLoading}
+                disabled={inputsDisabled}
               >
                 <SelectTrigger
                   className="w-full"
@@ -932,7 +950,12 @@ export function ProjectSettingsDialog({
             roleModes !== undefined &&
             permissionModes.length === 0 &&
             permissionMode !== NONE && (
-              <Button type="button" variant="outline" onClick={() => setPermissionMode(NONE)}>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={inputsDisabled}
+                onClick={() => setPermissionMode(NONE)}
+              >
                 Clear saved permission mode
               </Button>
             )}
@@ -950,7 +973,7 @@ export function ProjectSettingsDialog({
                 value={model}
                 onValueChange={selectModel}
                 onOpenChange={onDropdownOpenChange}
-                disabled={isLoading || modelPickerEmpty}
+                disabled={inputsDisabled || modelPickerEmpty}
               >
                 <SelectTrigger className="w-full" data-testid="project-settings-model">
                   <SelectValue placeholder="No default" />
@@ -983,7 +1006,7 @@ export function ProjectSettingsDialog({
                 value={effortValue}
                 onValueChange={setEffort}
                 onOpenChange={onDropdownOpenChange}
-                disabled={isLoading || effortPickerEmpty}
+                disabled={inputsDisabled || effortPickerEmpty}
               >
                 <SelectTrigger className="w-full" data-testid="project-settings-effort">
                   <SelectValue placeholder="No default" />
@@ -1009,7 +1032,8 @@ export function ProjectSettingsDialog({
               onOpenLead={closeForLead}
               onEnabledChange={reportFactoryEnabled}
               onPendingChange={setFactoryPending}
-              disabled={updateConfig.isPending}
+              prepareEnable={() => saveSettings(true)}
+              disabled={updateConfig.isPending || (!factoryEnabled && (isLoading || loadFailed))}
             />
           )}
 
@@ -1042,7 +1066,7 @@ export function ProjectSettingsDialog({
               type="submit"
               data-testid="project-settings-save"
               loading={updateConfig.isPending}
-              disabled={isLoading || loadFailed || factoryPending}
+              disabled={inputsDisabled || loadFailed}
             >
               Save
             </Button>

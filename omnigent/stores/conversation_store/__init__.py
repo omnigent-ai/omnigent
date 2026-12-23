@@ -242,6 +242,10 @@ SIDE_CHAT_SOURCE_LABEL_KEY = "omnigent.side_chat.source_id"
 # created before it existed and on parents without a response yet.
 SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY = "omnigent.side_chat.source_response_id"
 
+# Most items a continuation fork (a rewind's destination) copies. Reading the history is
+# bounded by this, so a longer one is refused rather than materialized or cut short.
+FORK_CONTINUATION_MAX_ITEMS = 10_000
+
 # Items a generic side chat copies from its parent get ids starting with the side
 # chat's own first 12 id characters, so any device can hide exactly that history.
 # A side chat's own items get random ids, which match by chance once in 16**12.
@@ -2082,11 +2086,16 @@ class ConversationStore(ABC):
         conversation_id: str,
         expected: dict[str, str | None],
         updates: dict[str, str],
+        *,
+        terminal_launch_args: list[str] | None = None,
+        expected_terminal_launch_args: list[str] | None = None,
     ) -> bool:
         """Atomically upsert labels only while selected current values match.
 
         A ``None`` expected value means the label must be absent. Returns
-        ``False`` without writing when any expected value changed.
+        ``False`` when any expected value changed. When launch args are supplied,
+        compare and commit those in the metadata database first. A later label
+        conflict or failure can leave the args committed without updated labels.
         """
         ...
 
@@ -3277,6 +3286,7 @@ class ConversationStore(ABC):
         conversation_id: str | None = None,
         side_chat_parent_id: str | None = None,
         forked_by_owner: bool | None = None,
+        max_copied_items: int | None = None,
     ) -> Conversation:
         """
         Deep-copy a conversation and its items into a new conversation.
@@ -3426,11 +3436,16 @@ class ConversationStore(ABC):
             marked. Either way the fork is tracked when the source's root is.
             ``None`` (tracking off) reads nothing beyond the source's own labels,
             so only a fork of a root keeps its tracked stamp.
+        :param max_copied_items: Most items the fork may copy, e.g. ``20000``.
+            Counted with one read of at most this many rows plus one, before any item
+            is loaded; a longer history raises instead of being copied in part.
+            ``None`` copies all of it.
         :returns: The newly created :class:`Conversation`.
         :raises LookupError: If no conversation with
             *source_conversation_id* exists.
         :raises ValueError: If *up_to_response_id* is set but no item in
-            the source conversation has that ``response_id``, if
+            the source conversation has that ``response_id``, if the history to
+            copy has more than *max_copied_items* items, if
             *before_item_id* names no item in the source conversation, or
             if both are set.
         """
