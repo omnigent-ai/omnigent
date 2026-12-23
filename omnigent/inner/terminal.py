@@ -49,12 +49,15 @@ from ._subprocess_lifecycle import await_cleanup_task
 from .agent_env import strip_desktop_session_env
 from .claude_gateway_shim import gateway_body_transform
 from .claude_model_access import ClaudeModelAccess
-from .datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
+from .credential_proxy import prepare_credential_proxy_runtime
+from .datamodel import EgressRuleEntry, OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
 from .egress import EgressProxyHandle, apply_egress_env, start_egress_proxy
 from .git_ssh import GitSshBroker, apply_git_ssh_env, start_git_ssh_broker
 from .os_env import (
     OSEnvironment,
+    _build_credential_proxy_parent_env,
     _copy_tree,
+    _write_credential_proxy_files,
     build_helper_env,
     create_os_environment,
 )
@@ -68,7 +71,12 @@ from .sandbox import (
     with_additional_write_roots,
     with_denied_unix_sockets,
 )
-from .tcp_egress import TcpEgressBroker, apply_tcp_egress_env, start_tcp_egress_broker
+from .tcp_egress import (
+    TcpEgressBroker,
+    apply_tcp_egress_env,
+    attach_tcp_egress_to_policy,
+    start_tcp_egress_broker,
+)
 from .terminal_clipboard import TerminalClipboardBridge
 from .terminal_lifecycle import (
     TERMINAL_INSTANCE_ID_ENV,
@@ -1252,6 +1260,10 @@ class TerminalInstance:
         the first tmux client attaches to the session.
     :param running: Whether the tmux server is currently expected to
         be alive.
+    :param agent_accessible: Whether the model-facing ``sys_terminal_*``
+        tools may reach this terminal. Only terminals the agent launched or
+        that a client created from the agent spec's declarations are; runner
+        panes such as the REPL are not.
     """
 
     name: str
@@ -1277,11 +1289,12 @@ class TerminalInstance:
     # ``SandboxPolicy.egress_relay_port`` / ``egress_socket_path``
     # fields are populated from the proxy handle before encoding
     # the policy into the launcher script.
-    egress_rules: list[str] | None = None
+    egress_rules: list[EgressRuleEntry] | None = None
     egress_allow_private_destinations: bool = False
     model_access: ClaudeModelAccess | None = field(default=None, repr=False)
     scrollback: int = 10000
     tmux_allow_passthrough: bool = False
+    agent_accessible: bool = False
     tmux_start_on_attach: bool = False
     # Keep the private tmux server alive after the pane's inner process exits
     # (``remain-on-exit`` / ``exit-empty off``). Opt-in per terminal because it
@@ -2252,33 +2265,57 @@ class TerminalInstance:
         """
         assert self.egress_rules or self.model_access is not None
         self._egress_tmpdir = create_private_tmpdir()
+        launch_cwd = Path(self.launch_cwd or os.getcwd())
         if self.model_access is not None:
-            sandbox = self.model_access.protect_sources(
-                sandbox, Path(self.launch_cwd or os.getcwd())
-            )
+            sandbox = self.model_access.protect_sources(sandbox, launch_cwd)
             home = self._egress_tmpdir / "home"
             (home / ".claude").mkdir(parents=True)
             self.model_access.worker_environment(env, home)
+        credential_runtime = None
+        if sandbox.credential_proxy is not None:
+            credential_parent_env = _build_credential_proxy_parent_env(
+                helper_env=env,
+                parent_env=os.environ,
+                spec=sandbox.credential_proxy,
+            )
+            credential_runtime = prepare_credential_proxy_runtime(
+                sandbox.credential_proxy,
+                parent_env=credential_parent_env,
+                sandbox=sandbox,
+                cwd=launch_cwd,
+            )
+            env.update(credential_runtime.helper_env_updates)
+            source_env_names = {
+                entry.source.env
+                for entry in sandbox.credential_proxy.entries
+                if entry.source.kind == "env" and entry.source.env
+            } - credential_runtime.helper_env_updates.keys()
+            for name in source_env_names:
+                env.pop(name, None)
+            _write_credential_proxy_files(
+                env, credential_runtime.sandbox_files, self._egress_tmpdir
+            )
         # Add the scratch tmpdir to write_roots BEFORE encoding the
         # policy into the launcher. Without this, bwrap won't bind
         # the tmpdir into the namespace and the CA bundle /
         # egress socket the launcher needs at activate time would
         # be invisible.
         sandbox = with_additional_write_roots(sandbox, [self._egress_tmpdir])
+        rewrites = credential_runtime.rewrites if credential_runtime is not None else None
+        mtls_identities = (
+            credential_runtime.mtls_identities if credential_runtime is not None else None
+        )
+        require_auth = bool(rewrites or mtls_identities)
         self._egress_handle = start_egress_proxy(
             rules=self.egress_rules or [],
             tmpdir=self._egress_tmpdir,
             allow_private_destinations=self.egress_allow_private_destinations,
-            # Terminal path uses ``require_auth=False``: tmux closes
-            # inherited FDs before exec, so we have no out-of-band
-            # channel for a Proxy-Authorization token. Embedding the
-            # token in HTTP_PROXY (the alternative) would leak it via
-            # ``ps -E`` on every shell child anyway. The relay's
-            # other defenses (random ephemeral port, default-deny on
-            # private destinations, allow-list per :attr:`egress_rules`)
-            # still apply; see the controller's docstring for the
-            # full trade-off discussion.
-            require_auth=False,
+            # Credential rewrites and mTLS identities require proxy auth. Because tmux
+            # closes inherited FDs before exec, the token is placed in the pane spawn
+            # env (visible to same-UID ps -E); credential-free terminals stay tokenless.
+            require_auth=require_auth,
+            credential_rewrites=rewrites,
+            mtls_identities=mtls_identities,
             model_access=self.model_access,
             request_body_transform=gateway_body_transform(self.model_access.base_url)
             if self.model_access is not None
@@ -2288,7 +2325,7 @@ class TerminalInstance:
             env,
             relay_port=self._egress_handle.relay_port,
             ca_bundle_path=self._egress_handle.ca_bundle_path,
-            auth_token=None,
+            auth_token=self._egress_handle.auth_token if require_auth else None,
         )
         return replace(
             sandbox,
@@ -2331,7 +2368,7 @@ class TerminalInstance:
         sandbox = with_additional_write_roots(sandbox, [self._tcp_egress_tmpdir])
         self._tcp_egress_broker = start_tcp_egress_broker(routes, self._tcp_egress_tmpdir)
         apply_tcp_egress_env(env, self._tcp_egress_broker)
-        return replace(sandbox, tcp_egress_socket_path=str(self._tcp_egress_broker.socket_path))
+        return attach_tcp_egress_to_policy(sandbox, self._tcp_egress_broker)
 
     def _stop_tcp_egress(self) -> None:
         if self._tcp_egress_broker is not None:
@@ -3466,7 +3503,7 @@ def create_terminal_instance(
 
         # Resolve sandbox policy for the terminal process.
         sandbox: SandboxPolicy | None = None
-        egress_rules: list[str] | None = None
+        egress_rules: list[EgressRuleEntry] | None = None
         egress_allow_private: bool = False
         if effective_os_env_spec.sandbox is not None:
             sandbox_spec = effective_os_env_spec.sandbox

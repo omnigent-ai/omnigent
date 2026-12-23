@@ -314,6 +314,8 @@ async def session_init_launch_window(
     await with_session_instructions(
         {SESSION_INIT_PAYLOAD_KEY: {}}, conversation, store_slots=store_slots, launch=launch
     )
+    if launch.permission_error is not None:
+        raise launch.permission_error
     return launch
 
 

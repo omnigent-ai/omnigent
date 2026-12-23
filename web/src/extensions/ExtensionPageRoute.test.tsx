@@ -2,10 +2,10 @@ import { render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const catalog = vi.hoisted(() => ({ loading: true }));
+const catalog = vi.hoisted(() => ({ loading: true, extensions: [] as unknown[] }));
 
 vi.mock("./ExtensionProvider", () => ({
-  useExtensions: () => [],
+  useExtensions: () => catalog.extensions,
   useExtensionsLoading: () => catalog.loading,
 }));
 vi.mock("@/pages/NotFoundPage", () => ({
@@ -29,6 +29,7 @@ function renderRoute() {
 
 beforeEach(() => {
   catalog.loading = true;
+  catalog.extensions = [];
 });
 
 describe("ExtensionPageRoute", () => {
@@ -45,5 +46,19 @@ describe("ExtensionPageRoute", () => {
 
     expect(screen.getByText("page not found")).toBeInTheDocument();
     expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("titles the tab with the extension page's title", () => {
+    catalog.loading = false;
+    catalog.extensions = [
+      {
+        id: "acme.review",
+        pages: [{ id: "acme.review.dashboard", title: "Review dashboard", route: "dashboard" }],
+      },
+    ];
+    renderRoute();
+
+    expect(screen.getByText("extension page")).toBeInTheDocument();
+    expect(document.title).toBe("Review dashboard");
   });
 });

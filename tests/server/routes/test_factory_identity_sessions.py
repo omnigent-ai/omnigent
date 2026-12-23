@@ -6,7 +6,8 @@ import asyncio
 import json
 import threading
 import uuid
-from collections.abc import AsyncIterator, Collection
+from collections.abc import AsyncIterator, Callable, Collection, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
@@ -38,6 +39,7 @@ from omnigent.factory.session_overlay import (
     identity_launch_label_updates,
     identity_session_launch_window,
 )
+from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 from omnigent.native.native_coding_agents import (
     CLAUDE_NATIVE_AGENT_NAME,
     CLAUDE_NATIVE_CODING_AGENT,
@@ -95,6 +97,7 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
 from tests._helpers.statements import is_write_statement, recorded_statements
@@ -168,11 +171,14 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
         *,
         conversations: SqlAlchemyConversationStore | None = None,
         permissions: SqlAlchemyPermissionStore | None = None,
+        scheduled_tasks: SqlAlchemyScheduledTaskStore | None = None,
         plane: str = "all",
         authenticated: bool = True,
         auth_provider: UnifiedAuthProvider | None = None,
         account_store: Any = None,
         mount_factory_gateway: bool = False,
+        space_store: Any = None,
+        factory_owner_scope: Callable[[str | None], AbstractContextManager[object]] | None = None,
     ) -> httpx.AsyncClient:
         """A server with *features*. Without *authenticated*, it has no sign-in, like a
         local server for one person."""
@@ -197,6 +203,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
                 (permissions or SqlAlchemyPermissionStore(db_uri)) if authenticated else None
             ),
             project_store=SqlAlchemyProjectStore(db_uri),
+            scheduled_task_store=scheduled_tasks,
             host_store=HostStore(db_uri),
             auth_provider=(auth_provider or UnifiedAuthProvider(source="header"))
             if authenticated
@@ -205,6 +212,8 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
             feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
             plane=plane,
             mount_factory_gateway=mount_factory_gateway,
+            space_store=space_store,
+            factory_owner_scope=factory_owner_scope,
         )
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
         clients.append(client)
@@ -1034,12 +1043,28 @@ def _start(
     )
 
 
-def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
+def _use_role_form(
+    client: httpx.AsyncClient,
+    form: str,
+    *,
+    pending_requests: list[asyncio.Task[httpx.Response]] | None = None,
+) -> None:
     if form == "http":
         app = client._transport.app
         internal = create_session_plane_app(app, auth=SharedTokenAuth("role-test-token"))
+        transport = httpx.ASGITransport(app=internal)
+        client_transport: httpx.AsyncBaseTransport = transport
+        if pending_requests is not None:
+            # A dispatched ASGI request outlives the client timeout; the test joins it.
+            class IndependentRolePlane(httpx.AsyncBaseTransport):
+                async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                    dispatched = asyncio.create_task(transport.handle_async_request(request))
+                    pending_requests.append(dispatched)
+                    return await asyncio.shield(dispatched)
+
+            client_transport = IndependentRolePlane()
         app.state.role_sessions = HttpRoleSessions(
-            token="role-test-token", transport=httpx.ASGITransport(app=internal)
+            token="role-test-token", transport=client_transport
         )
 
 
@@ -1217,7 +1242,10 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     split_plane = state == "placed-lead-no-runner" and form == "http"
     first = client_for("factory")
     second = client_for("factory") if two_processes else first
-    _use_role_form(first, form)
+    plane_requests: list[asyncio.Task[httpx.Response]] = []
+    _use_role_form(
+        first, form, pending_requests=plane_requests if state.startswith("deadline-") else None
+    )
     if second is not first:
         _use_role_form(second, form)
     project_id, identity_id = await _project_with_identity(first, db_uri, factory_on=True)
@@ -1347,6 +1375,7 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
             monkeypatch.setattr(runtime, "_ROLE_FINISH_TTL", 0.05)
         if state == "deadline-limit":
             monkeypatch.setattr(runtime, "_ROLE_FINISH_LIMIT", 0)
+        recovery_budget = HttpRoleSessions._timeout
         if form == "http":
             monkeypatch.setattr(HttpRoleSessions, "_timeout", 0.1)
         app = first._transport.app
@@ -1416,6 +1445,9 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                     else:
                         retried = await retry
                         assert retried.status_code == 503, retried.text
+                if form == "http":
+                    # Initial starts use the short HTTP budget; recovery gets the default one.
+                    monkeypatch.setattr(HttpRoleSessions, "_timeout", recovery_budget)
                 if state == "deadline-expired":
                     await poll_until_async(lambda: "finisher expired" in caplog.text, timeout_s=5)
                 if state == "deadline-limit":
@@ -1470,7 +1502,9 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                 await asyncio.gather(pending, return_exceptions=True)
                 await asyncio.wait_for(
                     asyncio.gather(
-                        *app.state.factory._role_finishers.values(), return_exceptions=True
+                        *app.state.factory._role_finishers.values(),
+                        *plane_requests,
+                        return_exceptions=True,
                     ),
                     10,
                 )
@@ -2666,6 +2700,7 @@ async def test_the_owner_starts_an_identity_session_in_person_and_later_starts_r
         "revoked-stop",
         "manager-default-agent",
         "manager-empty-object",
+        "manager-owner-scope",
     ],
 )
 async def test_lead_lifecycle_actor_grid(
@@ -2675,7 +2710,16 @@ async def test_lead_lifecycle_actor_grid(
     from omnigent.factory.share_provider import SqlProjectShareProvider
     from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 
-    client = client_for("factory")
+    owner_scope_entries: list[str | None] = []
+
+    @contextmanager
+    def owner_scope(owner_id: str | None) -> Iterator[None]:
+        owner_scope_entries.append(owner_id)
+        yield
+
+    client = client_for(
+        "factory", factory_owner_scope=owner_scope if actor == "manager-owner-scope" else None
+    )
     app = client._transport.app
     project_id, other_role = await _project_with_identity(client, db_uri, factory_on=True)
     host_id = _online_host(app, monkeypatch)
@@ -2686,6 +2730,11 @@ async def test_lead_lifecycle_actor_grid(
         config.pop("agent_id")
     projects.update(project_id, config=config, user_id=ALICE)
     _use_role_form(client, form)
+    if actor == "manager-owner-scope":
+        _share(db_uri, project_id, LEVEL_READ)
+        refused = await _start(client, project_id, "orchestrator", AS_BOB)
+        assert refused.status_code == 403, refused.text
+        assert owner_scope_entries == []
     _share(
         db_uri, project_id, {"editor": LEVEL_EDIT, "viewer": LEVEL_READ}.get(actor, LEVEL_MANAGE)
     )
@@ -2702,7 +2751,12 @@ async def test_lead_lifecycle_actor_grid(
         headers = _from_agent(db_uri, BOB)
     headers = {**headers, "X-Omnigent-Browser-Agent-Tools": "on"}
     url = f"/v1/projects/{project_id}/identities/orchestrator/session"
-    manager = actor in {"manager", "manager-default-agent", "manager-empty-object"}
+    manager = actor in {
+        "manager",
+        "manager-default-agent",
+        "manager-empty-object",
+        "manager-owner-scope",
+    }
     allowed = actor == "owner" or manager
     expected = 200 if allowed else 404 if actor == "revoked" else 403
     store = app.state.factory.conversation_store
@@ -2751,6 +2805,8 @@ async def test_lead_lifecycle_actor_grid(
         assert response.status_code == expected, (phase, response.text)
         if not allowed:
             continue
+        if actor == "manager-owner-scope":
+            assert owner_scope_entries and set(owner_scope_entries) == {ALICE}
         session_id = response.json()["session_id"]
         session = store.get_conversation(session_id)
         assert store.get_session_owner(session_id, owner_only=True) == ALICE
@@ -3159,8 +3215,11 @@ async def test_the_lead_starts_without_a_bypass_mode_or_launch_args_and_override
     cleared = await client.patch(lead_url, json={"session_overrides": {}}, headers=HEADERS)
     assert cleared.status_code == 200, cleared.text
     assert (await _start(client, project_id, "orchestrator")).status_code == 400
+    # A stale project mode without a selected harness cannot block Start.
     SqlAlchemyProjectStore(db_uri).update(
-        project_id, user_id=ALICE, config={"agent_id": NATIVE_AGENT_ID}
+        project_id,
+        user_id=ALICE,
+        config={"agent_id": NATIVE_AGENT_ID, "permission_mode": "read-only"},
     )
     started = await _start(client, project_id, str(uuid.UUID(LEAD_IDENTITY_UUID)))
     assert started.status_code == 200, started.text
@@ -3171,7 +3230,11 @@ async def test_the_lead_starts_without_a_bypass_mode_or_launch_args_and_override
     assert session.labels[PROJECT_IDENTITY_LABEL_KEY] == LEAD_IDENTITY_UUID
     assert session.labels[AUTO_COMPACT_WINDOW_LABEL_KEY] == "250000"
     assert session.terminal_launch_args == ["--permission-mode", "auto"]
-    assert not [key for key in session.labels if "permission_mode" in key]
+    # Initial provenance records the validated launch, not a live pane observation.
+    from omnigent.factory.role_launch import ROLE_PERMISSION_MODE_LABEL_KEY
+
+    assert session.labels[ROLE_PERMISSION_MODE_LABEL_KEY] == "auto"
+    assert "omnigent.claude_native.permission_mode" not in session.labels
     # Team reports the mode the fresh start launched in, with nothing saved.
     view = await client.get(lead_url, headers=HEADERS)
     assert view.status_code == 200, view.text
@@ -4283,6 +4346,81 @@ async def test_an_identity_session_takes_no_mode_from_whoever_starts_it(
     assert await start() == (["--permission-mode", "acceptEdits"], "/work/reviewer")
 
 
+@pytest.mark.parametrize(
+    ("agent_id", "overrides", "expected"),
+    [
+        pytest.param(NATIVE_AGENT_ID, {}, "auto", id="own-agent"),
+        pytest.param(None, {"harness": "claude-native"}, "auto", id="same-harness"),
+        pytest.param(None, {}, "plan", id="project"),
+        pytest.param(None, {"permission_mode": "acceptEdits"}, "acceptEdits", id="own-mode"),
+        pytest.param("copy", {}, "plan", id="automatic-copy"),
+    ],
+)
+async def test_role_launch_permission_mode(
+    client_for: Any,
+    db_uri: str,
+    agent_id: str | None,
+    overrides: dict[str, str],
+    expected: str,
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    SqlAlchemyProjectStore(db_uri).update(
+        project_id,
+        user_id=ALICE,
+        config={
+            "agent_id": NATIVE_AGENT_ID,
+            "harness": "claude-native",
+            "permission_mode": "plan",
+        },
+    )
+    if agent_id == "copy":
+        role = await client.post(
+            f"/v1/projects/{project_id}/identities", json={"name": "Designer"}, headers=HEADERS
+        )
+        assert role.status_code == 200, role.text
+        assert role.json()["agent_is_role_copy"] is True
+        identity_id = role.json()["id"]
+    else:
+        SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+            project_id,
+            identity_id,
+            actor_user_id=ALICE,
+            agent_id=agent_id,
+            session_overrides=overrides,
+        )
+    if "permission_mode" in overrides:
+        refused = await client.post(
+            "/v1/sessions",
+            json={
+                "project_id": project_id,
+                "project_identity_id": identity_id,
+                "harness_override": "codex-native",
+            },
+            headers=HEADERS,
+        )
+        assert refused.status_code == 400, refused.text
+        assert refused.json()["error"]["code"] == "invalid_input"
+        assert "acceptEdits" in refused.text
+
+    started = await _start(client, project_id, identity_id)
+    assert started.status_code == 200, started.text
+    session = SqlAlchemyConversationStore(db_uri).get_conversation(started.json()["session_id"])
+    assert session is not None
+    role = await client.get(f"/v1/projects/{project_id}/identities/{identity_id}", headers=HEADERS)
+    assert role.status_code == 200, role.text
+    assert role.json()["effective_permission_mode"] == expected
+    assert session.terminal_launch_args == PERMISSION_LAUNCH_ARGS["claude-native"][expected]
+    from omnigent.factory.role_launch import (
+        ROLE_PERMISSION_CONFIG_LABEL_KEY,
+        ROLE_PERMISSION_MODE_LABEL_KEY,
+    )
+
+    applied = json.loads(session.labels[ROLE_PERMISSION_CONFIG_LABEL_KEY])
+    assert applied["harness"] == "claude-native"
+    assert session.labels[ROLE_PERMISSION_MODE_LABEL_KEY] == expected
+
+
 async def _project_without_agents(
     client: Any, db_uri: str, *, owner: str | None = ALICE
 ) -> tuple[str, str]:
@@ -4936,20 +5074,34 @@ CODEX_NEVER_ASK_EDITS: list[dict[str, Any]] = [
 
 
 # An agent's skip-mode edits are refused outside role sessions too.
-@pytest.mark.parametrize("actor", ["agent", "agent-child", "person", "agent-factory-off"])
-async def test_an_agent_in_factory_never_switches_a_session_to_a_mode_that_skips_approval(
-    client_for: Any, db_uri: str, actor: str
+@pytest.mark.parametrize(
+    ("actor", "operation"),
+    [
+        ("agent", "session-edit"),
+        ("agent-child", "session-edit"),
+        ("agent-child", "automation-create"),
+        ("agent-child", "automation-patch"),
+        ("person", "session-edit"),
+        ("agent-factory-off", "session-edit"),
+    ],
+)
+async def test_an_agent_in_factory_never_sets_a_mode_that_skips_approval(
+    client_for: Any, db_uri: str, actor: str, operation: str
 ) -> None:
-    """An agent filed in a Factory project can't switch any session to skip approval."""
-    client = client_for("factory")
+    """An agent filed in a Factory project can't select a mode that skips approval."""
+    is_automation = operation.startswith("automation-")
+    client = client_for(
+        "factory",
+        scheduled_tasks=SqlAlchemyScheduledTaskStore(db_uri) if is_automation else None,
+    )
     project_id, _ = await _project_with_identity(
         client, db_uri, factory_on=actor != "agent-factory-off"
     )
     target = SqlAlchemyConversationStore(db_uri).create_conversation(
         title="Ordinary",
-        agent_id=IDENTITY_AGENT_ID,
+        agent_id=NATIVE_AGENT_ID if is_automation else IDENTITY_AGENT_ID,
         project_id=project_id,
-        harness_override="codex-native",
+        harness_override="claude-native" if is_automation else "codex-native",
     )
     SqlAlchemyPermissionStore(db_uri).grant(ALICE, target.id, LEVEL_OWNER)
     headers = HEADERS if actor == "person" else _agent_in(db_uri, project_id)
@@ -4961,6 +5113,33 @@ async def test_an_agent_in_factory_never_switches_a_session_to_a_mode_that_skips
         SqlAlchemyConversationStore(db_uri).set_conversation_project(
             headers[ORCHESTRATION_SOURCE_HEADER], None
         )
+    if is_automation:
+        automation = {
+            "name": "Daily check",
+            "prompt": "Check progress",
+            "rrule": "FREQ=DAILY;BYHOUR=9",
+            "agent_id": NATIVE_AGENT_ID,
+            "session_mode": "continue",
+            "session_id": target.id,
+        }
+        skip_mode = {"permission_mode": "bypassPermissions"}
+        if operation == "automation-create":
+            response = await client.post(
+                "/v1/scheduled-tasks", json={**automation, **skip_mode}, headers=headers
+            )
+        else:
+            created = await client.post(
+                "/v1/scheduled-tasks",
+                json={**automation, "permission_mode": "default"},
+                headers=headers,
+            )
+            assert created.status_code == 200, created.text
+            response = await client.patch(
+                f"/v1/scheduled-tasks/{created.json()['id']}", json=skip_mode, headers=headers
+            )
+        assert response.status_code == 400, response.text
+        assert "An agent can't set an automation to a mode that skips approval" in response.text
+        return
     conversations = SqlAlchemyConversationStore(db_uri)
     for edit in [*APPROVAL_SKIPPING_EDITS, *CODEX_NEVER_ASK_EDITS]:
         before = conversations.get_conversation(target.id)
@@ -4981,7 +5160,18 @@ async def test_an_agent_in_factory_never_switches_a_session_to_a_mode_that_skips
                 assert saved.terminal_launch_args == edit.get(
                     "terminal_launch_args", before.terminal_launch_args
                 )
-                assert saved.labels == {**before.labels, **edit.get("labels", {})}
+                # A person's launch-args edit records the mode it chose as the launch memory.
+                launch_key = "omnigent.claude_native.launch_permission_mode"
+                labels = dict(saved.labels)
+                remembered = labels.pop(launch_key, None)
+                expected = {**before.labels, **edit.get("labels", {})}
+                expected.pop(launch_key, None)
+                assert labels == expected
+                # An empty memory records an owner edit that picked no mode.
+                assert (remembered or None) in (
+                    None,
+                    claude_launch_permission_mode(saved.terminal_launch_args),
+                )
     if refused:
         # Launch args are bounded before any check scans them.
         oversized = ["--dangerously-skip-permissions"] * 257
@@ -5350,6 +5540,7 @@ async def test_factory_worker_checks_owner_before_loading_a_different_parent_age
         ("auto", "ask-for-approval"),
         ("approve-for-me", "approve-for-me"),
         ("named-approve-for-me", "approve-for-me"),
+        ("custom-codex-to-claude", "auto"),
         ("plan", "ask-for-approval"),
         ("role-plan", "ask-for-approval"),
         ("owner-off", None),
@@ -5396,7 +5587,7 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
     )
     if scenario == "auto":
         parent_args = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
-    elif scenario in ("approve-for-me", "named-approve-for-me"):
+    elif scenario in ("approve-for-me", "named-approve-for-me", "custom-codex-to-claude"):
         agent_id = (
             NATIVE_PARENT_AGENT_ID
             if scenario == "named-approve-for-me"
@@ -5415,7 +5606,11 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
         SqlAlchemyPermissionStore(db_uri).grant(BOB, parent, LEVEL_EDIT)
     if scenario == "role-plan":
         store.set_labels(parent, {PROJECT_IDENTITY_LABEL_KEY: identity_id})
-    harness = "claude-native" if scenario == "claude-bundle" else "codex-native"
+    harness = (
+        "claude-native"
+        if scenario in ("claude-bundle", "custom-codex-to-claude")
+        else "codex-native"
+    )
     if scenario == "claude-bundle":
         # A stale presentation label cannot veto the verified Claude harness.
         store.set_labels(parent, CODEX_NATIVE_CODING_AGENT.presentation_labels)
@@ -5423,6 +5618,9 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
         store.set_labels(parent, CODEX_NATIVE_CODING_AGENT.presentation_labels)
     elif collaborator:
         store.update_conversation(parent, harness_override="codex-native")
+    if scenario == "custom-codex-to-claude":
+        parent_session = store.get_conversation(parent)
+        assert parent_session is not None and WRAPPER_LABEL_KEY not in parent_session.labels
     bundle = build_agent_bundle("worker", executor={"config": {"harness": harness}})
     metadata = {"parent_session_id": parent}
     with recorded_statements(db_uri) as statements:
@@ -5439,6 +5637,7 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
     )
     if scenario in ("claude-bundle", "approve-for-me"):
         assert _application_statement_count(statements) == 24
+    if scenario in ("claude-bundle", "approve-for-me", "custom-codex-to-claude"):
         assert (
             sum(
                 "FROM omnigent_conversation_metadata LEFT OUTER JOIN agents" in sql
@@ -5537,6 +5736,80 @@ async def test_unfiled_creator_permission_inheritance_reuses_resolved_lineage(
     assert worker.terminal_launch_args == expected_args
     # Ownership and snapshot checks remain; inheritance reuses the scoped lineage.
     assert len(ancestor_reads) == 23, ancestor_reads
+
+
+@pytest.mark.parametrize(
+    "harness,initial,selected,picker",
+    [
+        ("claude-native", "plan", "auto", "permission_mode"),
+        ("codex-native", "read-only", "approve-for-me", "approval_mode"),
+    ],
+)
+async def test_only_owner_picker_permissions_survive_role_reconnect(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+    initial: str,
+    selected: str,
+    picker: str,
+) -> None:
+    from omnigent.factory.role_launch import (
+        ROLE_PERMISSION_MODE_LABEL_KEY,
+        role_permission_args,
+        role_permission_config_labels,
+        role_session_permission_args,
+    )
+    from tests.server.helpers import install_recording_runner
+
+    native = (
+        CLAUDE_NATIVE_CODING_AGENT if harness == "claude-native" else CODEX_NATIVE_CODING_AGENT
+    )
+    monkeypatch.setitem(AGENT_SPECS, NATIVE_AGENT_ID, (native.agent_name, f"harness: {harness}"))
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        session_overrides={"permission_mode": initial},
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation(
+        agent_id=NATIVE_AGENT_ID,
+        project_id=project_id,
+        harness_override=harness,
+        terminal_launch_args=role_permission_args(harness, initial),
+        labels={
+            PROJECT_IDENTITY_LABEL_KEY: identity_id,
+            WRAPPER_LABEL_KEY: native.wrapper_label,
+            **role_permission_config_labels(
+                harness, initial, role_permission_args(harness, initial)
+            ),
+            ROLE_PERMISSION_MODE_LABEL_KEY: initial,
+        },
+    )
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    permissions.grant(BOB, session.id, LEVEL_EDIT)
+    runner = install_recording_runner(monkeypatch)
+    try:
+        url = f"/v1/sessions/{session.id}"
+        refused = await client.patch(url, json={picker: selected}, headers=AS_BOB)
+        assert refused.status_code == 403, refused.text
+        assert (
+            store.get_conversation(session.id).terminal_launch_args == session.terminal_launch_args
+        )
+        response = await client.patch(url, json={picker: selected}, headers=HEADERS)
+        assert response.status_code == 200, response.text
+        resumed = store.get_conversation(session.id)
+        assert resumed is not None
+        assert resumed.terminal_launch_args == role_permission_args(harness, selected)
+        assert role_session_permission_args(
+            harness, resumed.labels, resumed.terminal_launch_args
+        ) == (role_permission_args(harness, selected))
+    finally:
+        await runner.client.aclose()
 
 
 @pytest.mark.parametrize("native", [False, True])
@@ -5650,6 +5923,20 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
         assert fork.status_code == 201, fork.text
         saved = conversations.get_conversation(fork.json()["id"])
         assert saved is not None and saved.terminal_launch_args == ["--permission-mode", "auto"]
+        # An unreadable pane's ``unknown`` keeps the role's validated launch args.
+        role_id = started.json()["id"]
+        conversations.set_labels(role_id, {_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: "unknown"})
+        fork = await client.post(f"{role}/fork", json={}, headers=HEADERS)
+        assert fork.status_code == 201, fork.text
+        saved = conversations.get_conversation(fork.json()["id"])
+        assert saved is not None and saved.terminal_launch_args == ["--permission-mode", "auto"]
+        previous_mode = before.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+        if previous_mode is None:
+            conversations.delete_label(role_id, _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+        else:
+            conversations.set_labels(
+                role_id, {_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: previous_mode}
+            )
     session = SqlAlchemyConversationStore(db_uri).get_conversation(started.json()["id"])
     assert session is not None
     assert session.terminal_launch_args == (["--permission-mode", "auto"] if native else None)
@@ -5812,7 +6099,13 @@ async def test_an_ordinary_session_edit_is_unchanged_and_reads_no_factory_table(
                 assert saved.terminal_launch_args == edit.get(
                     "terminal_launch_args", before.terminal_launch_args
                 )
-                assert saved.labels == {**before.labels, **edit.get("labels", {})}
+                # An owner's launch-args edit also records the remembered launch mode.
+                launch_key = "omnigent.claude_native.launch_permission_mode"
+                assert {k: v for k, v in saved.labels.items() if k != launch_key} == {
+                    k: v
+                    for k, v in {**before.labels, **edit.get("labels", {})}.items()
+                    if k != launch_key
+                }
         archived = await client.patch(url, json={"archived": True}, headers=HEADERS)
         assert archived.status_code == 200, archived.text
     assert not [s for s in statements if "project_identit" in s or "project_ticket" in s]
@@ -6178,6 +6471,7 @@ async def test_first_run_role_start_resolves_an_agent_after_a_host_connects(
         ("override", False),
         ("managed-override", True),
         ("managed-project", True),
+        ("managed-sibling", True),
         ("project", True),
         ("local-project", True),
         ("unregistered", False),
@@ -6188,6 +6482,7 @@ async def test_first_run_role_start_resolves_an_agent_after_a_host_connects(
         "none-fit",
         "managed-override",
         "managed-project",
+        "managed-sibling",
         "project",
         "local-project",
         "unregistered",
@@ -6206,8 +6501,9 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
         AGENT_SPECS, codex_agent_id, (CODEX_NATIVE_AGENT_NAME, "harness: codex-native")
     )
     local = placement_source == "local-project"
-    managed = placement_source == "managed-project"
-    inherited = placement_source in {"project", "local-project", "managed-project"}
+    sibling = placement_source == "managed-sibling"
+    managed = placement_source == "managed-project" or sibling
+    inherited = managed or placement_source in {"project", "local-project"}
     project_owner = None if local else ALICE
     host_owner = RESERVED_USER_LOCAL if local else ALICE
     client = client_for("factory", authenticated=not local)
@@ -6217,6 +6513,9 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
         from omnigent.server.managed_hosts import parse_sandbox_config
         from omnigent.server.routes.sessions import routes_core
 
+        app.state.picker_curation = replace(
+            app.state.picker_curation, default_agent_name=CODEX_NATIVE_AGENT_NAME
+        )
         app.state.sandbox_config = parse_sandbox_config(
             {
                 "server_url": "https://sandbox.example.test",
@@ -6237,7 +6536,23 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
         configured_harnesses={"claude-native": "binary-missing", "codex-native": codex_available},
     )
     project_config = {"workspace": "/work/p"}
-    if placement_source == "managed-override":
+    if sibling:
+        project_config.update(host_type="managed", host_id="__sandbox__")
+        app.state.host_store.bind_sandbox(host_id, provider="modal", sandbox_id="lead")
+        app.state.host_store.update_harness_readiness(
+            host_id, {"claude-native": True, "codex-native": True}
+        )
+        conversations = app.state.factory.conversation_store
+        lead = conversations.create_conversation(
+            project_id=project_id,
+            agent_id=NATIVE_AGENT_ID,
+            labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+        )
+        conversations.set_host_id(lead.id, host_id, workspace="/work/p")
+        assert app.state.factory.identities.set_active_session(
+            project_id, LEAD_IDENTITY_UUID, lead.id
+        )
+    elif placement_source == "managed-override":
         project_config.update(host_type="managed", host_id="__sandbox__")
     elif inherited:
         project_config["host_id"] = host_id
@@ -6261,19 +6576,17 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
     )
     if placement_source in {"unregistered", "non-operator"}:
         agent_store = app.state.factory.agent_store
-        get_by_name = agent_store.get_by_name
+        for name in (CLAUDE_NATIVE_AGENT_NAME, CODEX_NATIVE_AGENT_NAME):
+            agent = agent_store.get_by_name(name)
+            assert agent_store.delete(agent.id)
+            if placement_source == "non-operator":
+                agent_store.create_user_agent(agent.id, name, agent.bundle_location, ALICE)
 
-        def unavailable_default(name: str):
-            agent = get_by_name(name)
-            if name not in {CLAUDE_NATIVE_AGENT_NAME, CODEX_NATIVE_AGENT_NAME} or agent is None:
-                return agent
-            return None if placement_source == "unregistered" else replace(agent, created_by=ALICE)
-
-        monkeypatch.setattr(agent_store, "get_by_name", unavailable_default)
-
-    harness = "claude-native" if managed else "codex-native"
-    mode = "plan" if managed else "read-only"
-    incompatible_mode = "read-only" if managed else "plan"
+    uses_claude = managed and not sibling
+    agent_name = CLAUDE_NATIVE_AGENT_NAME if uses_claude else CODEX_NATIVE_AGENT_NAME
+    harness = "claude-native" if uses_claude else "codex-native"
+    mode = "plan" if uses_claude else "read-only"
+    incompatible_mode = "read-only" if uses_claude else "plan"
     if local or managed:
         url = f"/v1/projects/{project_id}/identities/{identity_id}"
         settings = (await client.get(url, headers=HEADERS)).json()
@@ -6299,7 +6612,6 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
         )
         assert placement.status_code == 200, placement.text
         if codex_available:
-            agent_name = CLAUDE_NATIVE_AGENT_NAME if managed else CODEX_NATIVE_AGENT_NAME
             assert placement.json()["agent_name"] == f"{agent_name} (server default)"
         else:
             assert "agent" in placement.json()["unavailable"]
@@ -6329,9 +6641,8 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
         )
         assert session is not None
         assert (session.host_id, session.agent_id) == (
-            (None, _native_copy_id(project_id, identity_id, CLAUDE_NATIVE_AGENT_NAME))
-            if managed
-            else (host_id, _native_copy_id(project_id, identity_id, CODEX_NATIVE_AGENT_NAME))
+            None if managed else host_id,
+            _native_copy_id(project_id, identity_id, agent_name),
         )
         expected_mode = mode if local or managed else "approve-for-me"
         assert session.terminal_launch_args == PERMISSION_LAUNCH_ARGS[harness][expected_mode]
@@ -6605,16 +6916,29 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
         "sharded-sandbox",
         "sharded-keyed-sandbox",
         "sharded-keyed-sandbox-http",
+        "before-reply",
+        "launch-failed",
+        "move-failed",
+        "lost-bind",
+        "shared-lost-bind",
+        "cancel-bind",
+        "remote",
+        "unbound",
         "connected-host",
     ],
 )
 async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     client_for: Any, monkeypatch: pytest.MonkeyPatch, placement: str
 ) -> None:
+    from unittest.mock import Mock
+
     from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+    from omnigent.entities import NewConversationItem
+    from omnigent.planes.api import RoleSessionReply
     from omnigent.server.managed_hosts import parse_sandbox_config
     from omnigent.server.routes import _host_launch
     from omnigent.server.routes.sessions import routes_core
+    from omnigent.stores.conversation_store import STARTUP_LABEL
 
     client = client_for("factory")
     app = client._transport.app
@@ -6626,14 +6950,31 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
         }
     )
     launches: list[dict[str, Any]] = []
+    store = app.state.factory.conversation_store
+    identities = app.state.factory.identities
+    created = asyncio.Event()
+    observed = asyncio.Event()
+    snapshots = []
+    fail_launch = placement in {"launch-failed", "move-failed"}
 
     async def record_launch(**kwargs: Any) -> None:
         launches.append(kwargs)
+        if placement == "before-reply":
+            await created.wait()
+        if (placement == "before-reply" or fail_launch) and len(launches) == 1:
+            session = store.get_conversation(kwargs["session_id"])
+            identity = identities.get_identity(pid, LEAD_IDENTITY_UUID)
+            snapshots.append((session, identity.active_session_id))
+            observed.set()
+            if fail_launch:
+                kwargs["tracker"].fail(session.id, "provisioning failed")
 
+    launch_task = Mock(wraps=routes_core._start_managed_launch_task)
+    monkeypatch.setattr(routes_core, "_start_managed_launch_task", launch_task)
     monkeypatch.setattr(routes_core, "_run_managed_launch", record_launch)
     repository = {"url": "https://git.example.com/team/app.git", "branch": "main"}
     config: dict[str, Any] = {"agent_id": PROJECT_AGENT_ID, "repository": repository}
-    if placement != "connected-host":
+    if placement not in {"connected-host", "move-failed"}:
         config.update(host_id="__sandbox__", sandbox_provider="daytona")
     else:
         config.update(host_id=_online_host(app, monkeypatch), workspace="/work/app")
@@ -6650,8 +6991,178 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     slice_key = "a" * 32
     if placement.startswith("sharded-keyed-"):
         headers[OMNIGENT_SLICE_KEY_HEADER] = slice_key
+    create = app.state.role_sessions.create
+    bind = Mock(wraps=identities.set_active_session)
+    monkeypatch.setattr(identities, "set_active_session", bind)
+    if placement == "before-reply":
+
+        async def withhold_reply(request):
+            reply = await create(request)
+            created.set()
+            await asyncio.wait_for(observed.wait(), timeout=5)
+            return reply
+
+        monkeypatch.setattr(app.state.role_sessions, "create", withhold_reply)
+    elif fail_launch:
+        app.state.startup_inputs = app.state.session_inputs
+    elif placement == "cancel-bind":
+        from tests.server.routes.test_projects_crud import _collect_discovery_events
+
+        app.state.startup_inputs = app.state.session_inputs
+        paused, release, committed = threading.Event(), threading.Event(), threading.Event()
+        set_labels = store.set_labels
+
+        def pause_startup_write(conversation_id, updates, updated_at=None):
+            if STARTUP_LABEL in updates:
+                paused.set()
+                assert release.wait(budget(10))
+            set_labels(conversation_id, updates, updated_at)
+            if STARTUP_LABEL in updates:
+                committed.set()
+
+        monkeypatch.setattr(store, "set_labels", pause_startup_write)
+        notifications = []
+        monkeypatch.setattr(
+            routes_core.session_triggers,
+            "notify",
+            lambda event_type, session_id, **_: notifications.append((event_type, session_id)),
+        )
+        async with _collect_discovery_events(ALICE) as events:
+            start = asyncio.create_task(_start(client, pid, "orchestrator", headers))
+            try:
+                assert await asyncio.to_thread(paused.wait, budget(10))
+                [candidate] = store.list_conversations().data
+                assert app.state.permission_store.list_for_session(candidate.id)[0]
+                closing = asyncio.create_task(app.state.role_session_create.aclose())
+                # Give an unjoined shutdown time to delete the row before the write starts.
+                await asyncio.wait({closing}, timeout=budget(0.5))
+            finally:
+                release.set()
+            await closing
+            cancelled = await start
+            assert not cancelled.is_success, cancelled.text
+            assert await asyncio.to_thread(committed.wait, budget(10))
+        assert identities.get_identity(pid, LEAD_IDENTITY_UUID).active_session_id is None
+        assert store.get_conversation(candidate.id) is None
+        assert app.state.permission_store.list_for_session(candidate.id)[0] == []
+        assert store.get_labels(candidate.id, (*candidate.labels, STARTUP_LABEL)) == {}
+        assert ("session.created", candidate.id) not in notifications
+        assert {"type": "session_added", "session_id": candidate.id} not in events
+        assert launches == []
+        return
+    elif placement in {"lost-bind", "shared-lost-bind"}:
+        winner = store.create_conversation(
+            project_id=pid,
+            agent_id=PROJECT_AGENT_ID,
+            labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+        )
+
+        session_create = app.state.session_create
+
+        async def win_before_create(*args, **kwargs):
+            if placement == "shared-lost-bind":
+                await poll_until_async(
+                    lambda: any(slot.shared for slot in app.state.role_sessions._starts.values()),
+                    timeout_s=5,
+                )
+            assert identities.set_active_session(pid, LEAD_IDENTITY_UUID, winner.id, expected=None)
+            return await session_create(*args, **kwargs)
+
+        count = 2 if placement == "shared-lost-bind" else 1
+        with monkeypatch.context() as patch:
+            patch.setattr(app.state, "session_create", win_before_create)
+            starts = await asyncio.gather(
+                *(_start(client, pid, "orchestrator", headers) for _ in range(count))
+            )
+        launch_task.assert_not_called()
+        for response in starts:
+            assert response.status_code == 200, response.text
+            assert response.json()["session_id"] == winner.id and not response.json()["created"]
+        assert bind.call_count == 2  # The winner and one unsuccessful claim.
+        loser = store.get_conversation(bind.call_args.args[2])
+        assert PROJECT_IDENTITY_PENDING_LABEL_KEY not in loser.labels
+        if placement == "lost-bind":
+            assert loser.archived
+            return
+        assert identities.release_active_session(pid, LEAD_IDENTITY_UUID, winner.id)
+    elif placement == "remote":
+
+        async def remote_create(request):
+            reply = await create(RoleSessionRequest.model_validate_json(request.model_dump_json()))
+            bind.assert_not_called()
+            return RoleSessionReply.model_validate_json(reply.model_dump_json())
+
+        app.state.role_sessions = SimpleNamespace(create=remote_create)
+    elif placement == "unbound":
+        # A local managed create that never reaches bind() must still check authority.
+        session_create = app.state.session_create
+        candidates = []
+
+        async def create_without_bind(context, *args, **kwargs):
+            del context.state.bind_role_session
+            candidates.append(await session_create(context, *args, **kwargs))
+            return candidates[-1]
+
+        async def refuse(request):
+            raise OmnigentError("Account authority is unavailable", code=ErrorCode.UNAUTHORIZED)
+
+        monkeypatch.setattr(app.state, "session_create", create_without_bind)
+        monkeypatch.setattr(app.state.role_sessions, "_validate_authority", refuse)
+        refused = await _start(client, pid, "orchestrator", headers)
+        assert refused.status_code == 401, refused.text
+        bind.assert_not_called()
+        [candidate] = candidates
+        assert store.get_conversation(candidate.id).archived
+        assert identities.get_identity(pid, LEAD_IDENTITY_UUID).active_session_id is None
+        return
+
     started = await _start(client, pid, "orchestrator", headers)
     assert started.status_code == 200, started.text
+    session_id = started.json()["session_id"]
+    if placement == "shared-lost-bind":
+        assert started.json()["created"] and session_id not in {winner.id, loser.id}
+        assert identities.get_identity(pid, LEAD_IDENTITY_UUID).active_session_id == session_id
+    if placement == "before-reply":
+        [(session, active)] = snapshots
+        assert PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels
+        assert active == session.id == session_id
+    if placement in {"remote", "before-reply"}:
+        bind.assert_called_once_with(pid, LEAD_IDENTITY_UUID, session_id, expected=None)
+        assert identities.get_identity(pid, LEAD_IDENTITY_UUID).active_session_id == session_id
+    if placement == "move-failed":
+        assert store.get_conversation(session_id).host_id == config["host_id"]
+        [message] = store.append(
+            session_id,
+            [NewConversationItem(response_id="resp_review", **_message("Review this."))],
+        )
+        path = f"/v1/sessions/{session_id}"
+        released = await client.patch(path, headers=HEADERS, json={"runner_id": ""})
+        assert released.status_code == 200, released.text
+        moved = await client.post(f"{path}/managed-host", headers=HEADERS, json={})
+        assert moved.status_code == 202, moved.text
+    if fail_launch:
+        await poll_until_async(
+            lambda: (
+                (session := store.get_conversation(session_id)).runner_id is None
+                and session.host_id is None
+                and session.labels.get(STARTUP_LABEL) == "failed"
+            ),
+            timeout_s=5,
+        )
+        assert snapshots[0][1] == session_id
+        restarted = await _start(client, pid, "orchestrator")
+        assert restarted.status_code == 200, restarted.text
+        if placement == "move-failed":
+            assert restarted.json() == {**started.json(), "created": False}
+            assert store.get_item(session_id, message.id) == message
+            assert identities.get_identity(pid, LEAD_IDENTITY_UUID).active_session_id == session_id
+            bind.assert_called_once_with(pid, LEAD_IDENTITY_UUID, session_id, expected=None)
+            return
+        replacement = restarted.json()["session_id"]
+        assert replacement != session_id and restarted.json()["created"]
+        assert identities.get_identity(pid, LEAD_IDENTITY_UUID).active_session_id == replacement
+        assert launch_task.call_count == 2
+        return
     if placement != "connected-host":
         await poll_until_async(lambda: launches, timeout_s=5)
         (launch,) = launches
@@ -7002,7 +7513,11 @@ async def test_restart_stopped_role_sandbox(
             return reply
 
         monkeypatch.setattr(lifecycle, "wait_for_starts", waiting)
-        monkeypatch.setattr(app.state.role_sessions, "create", delayed_reply)
+        if state == "adoption-timeout":
+            # Only a remote start still waits for the create reply before binding.
+            app.state.role_sessions = SimpleNamespace(create=delayed_reply)
+        else:
+            monkeypatch.setattr(app.state.role_sessions, "create", delayed_reply)
     if state == "concurrent":
         # Two independent creators. The HTTP loser stays unarchived and launches first.
         _use_role_form(client, "http")
@@ -7106,7 +7621,12 @@ async def test_restart_stopped_role_sandbox(
             stop_runner = AsyncMock(return_value=True)
             monkeypatch.setattr(sessions, "_stop_session_host_runner", stop_runner)
             end_grace.set()
-            await orchestration._pending_archive_stops[old.id]
+            try:
+                await orchestration._pending_archive_stops[old.id]
+            finally:
+                # An acknowledged stop keeps its marker until a disconnect consumes it, and
+                # none runs here. Drop it so later tests in this process see a clean cache.
+                sessions._intentional_stop_sessions.pop(old.id, None)
             assert stop_runner.await_args.args[:3] == (old.id, old.host_id, runner)
             assert launcher.stopped == ["sb-fake-1"]
         assert released == []
@@ -7230,11 +7750,44 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     with recorded_statements(db_uri) as statements:
         moved = await move(off, solo_role, other_id)
     assert moved.status_code == 200, moved.text
-    # An exact real-route SQL budget: the off path reads no session owner.
-    assert len(statements) == 70, statements
+    # An exact real-route SQL budget: the off path reads no session owner. Five are the
+    # Mac Chrome write middleware's one-time look at this session's provenance stamp on a
+    # fresh app, which it then remembers.
+    assert len(statements) == 75, statements
     unfiled = await move(off, plain, "")
     assert unfiled.status_code == 200, unfiled.text
     assert {m.project_id for m in conversations.get_session_family(plain)} == {None}
+
+
+@pytest.mark.parametrize("hide_codex", [False, True], ids=["prefer-codex", "hidden-from-picker"])
+async def test_new_role_honors_host_compatible_deployment_default(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, hide_codex: bool
+) -> None:
+    monkeypatch.setitem(
+        AGENT_SPECS, uuid.uuid4().hex, (CODEX_NATIVE_AGENT_NAME, "harness: codex-native")
+    )
+    client = client_for("factory")
+    app = client._transport.app
+    app.state.picker_curation = replace(
+        app.state.picker_curation,
+        default_agent_name=None if hide_codex else CODEX_NATIVE_AGENT_NAME,
+        restrict_to_agent_names=(CLAUDE_NATIVE_AGENT_NAME,) if hide_codex else (),
+    )
+    project, identity = await _project_without_agents(client, db_uri)
+    host_id = _online_host(app, monkeypatch)
+    app.state.host_store.update_harness_readiness(
+        host_id, {"codex-native": True, "claude-native": not hide_codex}
+    )
+    SqlAlchemyProjectStore(db_uri).update(
+        project, user_id=ALICE, config={"host_id": host_id, "workspace": "/work/p"}
+    )
+    reply = await _start(client, project, identity)
+    assert reply.status_code == 200, reply.text
+    session = app.state.factory.conversation_store.get_conversation(reply.json()["session_id"])
+    assert (
+        app.state.factory.agent_store.get_for_factory(session.agent_id).name
+        == CODEX_NATIVE_AGENT_NAME
+    )
 
 
 async def test_roles_without_a_project_default_run_their_own_copies_of_the_host_default(

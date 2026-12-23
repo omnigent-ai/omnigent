@@ -466,6 +466,9 @@ def test_unknown_thinking_defaults_leave_entry_unchanged() -> None:
         "system.ai.gpt-6-2-astra",
         "databricks-gpt-6-astra",
         "openai/gpt-6.2-astra",
+        "system.ai.gpt-6-1-sol",
+        "databricks-gpt-6-1-sol",
+        "openai/gpt-6.1-sol",
     ],
 )
 def test_models_without_none_effort_map_unsupported_pi_levels(model_id: str) -> None:
@@ -483,11 +486,9 @@ def test_models_without_none_effort_map_unsupported_pi_levels(model_id: str) -> 
     }
 
 
-@pytest.mark.parametrize(
-    "model_id", ["system.ai.gpt-6-luna", "system.ai.gpt-6-1-sol", "system.ai.gpt-5-5"]
-)
+@pytest.mark.parametrize("model_id", ["system.ai.gpt-6-luna", "system.ai.gpt-5-5"])
 def test_other_gpt_models_keep_default_thinking_levels(model_id: str) -> None:
-    """Models that accept ``none`` get no level map."""
+    """Models without a known restriction get no level map."""
     entry = pi_model_json_entry(
         _entry(model_id, reasoning=True, wire=ModelWireAPI.OPENAI_RESPONSES)
     )

@@ -15,6 +15,7 @@ from playwright.sync_api import Page, expect
 
 from tests.e2e_ui.conftest import open_right_rail
 from tests.e2e_ui.desktop._mac_shell import MAC_SHELL_INIT_SCRIPT
+from tests.e2e_ui.sessions.test_workspace_sidebar_v2 import _ALL_PAGES, _start_with_pinned_pages
 from tests.e2e_ui.shells.test_panes_view import _TWO_FRAMES, _capture, _set_flag
 
 # The command bridge on top of the base shell; `%s` is the commands its menu routes, or null.
@@ -97,6 +98,8 @@ def test_the_menus_close_closes_the_workspace_sidebar_tab_that_has_focus(
     session stays open; with focus in the chat, Close leaves the session, as before."""
     base_url, session_id = seeded_session
     _boot_shell(page, _COMMAND_BRIDGE % _GO_COMMANDS)
+    # Pinned pages fill the strip, so closing the opened New tab leaves none.
+    _start_with_pinned_pages(page, _ALL_PAGES)
     _set_flag(page, True)
     page.set_viewport_size({"width": 1440, "height": 900})
     page.goto(f"{base_url}/c/{session_id}")

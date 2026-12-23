@@ -31,6 +31,7 @@ from omnigent.entities import Agent, Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryAccess, FactoryAuthority, FactoryCaller, factory_for
 from omnigent.factory.agent_rules import require_agent_keeps_approval, usable_by_identities
+from omnigent.factory.agent_selection import resolve_fallback_agent
 from omnigent.factory.identities import router_identity
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
@@ -50,12 +51,12 @@ from omnigent.factory.role_agents import (
 )
 from omnigent.factory.runtime import FactoryRuntime, IdentityStart
 from omnigent.factory.session_overlay import (
+    SANDBOX_HOST_CHOICE,
     identity_start_key,
     uses_sandbox_placement,
     with_project_defaults,
 )
-from omnigent.harness_availability import harness_launch_availability
-from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
+from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
 from omnigent.planes.api import (
     RoleSessionAuthority,
     RoleSessionReply,
@@ -70,6 +71,7 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
     STARTUP_LABEL,
+    STARTUP_SETTLED_BY_LABEL,
     runner_seen_is_fresh,
 )
 from omnigent.telemetry.surface import resolve_session_surface
@@ -205,7 +207,7 @@ async def _ready_role_session(
         return (
             session is not None
             and not session.archived
-            and not is_session_closed(session.labels, session.title)
+            and not is_session_closed(session.labels, session.title, conversation_id=session.id)
             and session.project_id == project_id
             and session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == identity_id
         )
@@ -235,6 +237,34 @@ async def _ready_role_session(
     return started
 
 
+async def bind_role_session(
+    factory: FactoryRuntime,
+    project_id: str,
+    identity_id: str,
+    expected: str | None,
+    session_id: str,
+) -> bool:
+    """Claim the role, including when the previous session was deleted during creation."""
+    bound = await asyncio.to_thread(
+        factory.identities.set_active_session,
+        project_id,
+        identity_id,
+        session_id,
+        expected=expected,
+    )
+    if not bound:
+        current = await asyncio.to_thread(factory.identities.get_identity, project_id, identity_id)
+        if current is not None and current.active_session_id is None:
+            bound = await asyncio.to_thread(
+                factory.identities.set_active_session,
+                project_id,
+                identity_id,
+                session_id,
+                expected=None,
+            )
+    return bound
+
+
 async def _adopt_role_session(
     factory: FactoryRuntime,
     role_sessions: RoleSessions,
@@ -255,26 +285,16 @@ async def _adopt_role_session(
                     exc_info=True,
                 )
 
+    from omnigent.planes.inprocess import LocalRoleSessionReply
+
     try:
-        bound = await asyncio.to_thread(
-            factory.identities.set_active_session,
-            project_id,
-            identity_id,
-            started.session_id,
-            expected=expected,
-        )
-        if not bound:
-            current = await asyncio.to_thread(
-                factory.identities.get_identity, project_id, identity_id
+        bound = (
+            started.bound
+            if isinstance(started, LocalRoleSessionReply)
+            else await bind_role_session(
+                factory, project_id, identity_id, expected, started.session_id
             )
-            if current is not None and current.active_session_id is None:
-                bound = await asyncio.to_thread(
-                    factory.identities.set_active_session,
-                    project_id,
-                    identity_id,
-                    started.session_id,
-                    expected=None,
-                )
+        )
     except OmnigentError as exc:
         if exc.code in {ErrorCode.UNAUTHORIZED, ErrorCode.CONFLICT}:
             await discard_candidate()
@@ -294,6 +314,7 @@ def default_project_agent(
     factory: FactoryRuntime,
     host_id: str | None,
     *,
+    project: Project,
     configured_harnesses: Mapping[str, object] | None,
     by_name: dict[str, Agent | None] | None = None,
 ) -> tuple[Agent | None, list[str]]:
@@ -306,25 +327,24 @@ def default_project_agent(
             cache[name] = factory.agent_store.get_by_name(name) if factory.agent_store else None
         return cache[name]
 
-    unavailable = []
-    for native in NATIVE_CODING_AGENTS:
-        if native.agent_name in suppressed:
-            continue
-        available, _ = harness_launch_availability(
-            native.harness, configured_harnesses if host_id else None
+    if host_id == SANDBOX_HOST_CHOICE and request is not None:
+        # A sibling gets a fresh sandbox; the live router reports the image's harnesses.
+        # During the first Lead start there is no sandbox report yet.
+        hosts = getattr(request.app.state, "host_store", None)
+        router = factory.live_router_session(project) if hosts is not None else None
+        host = hosts.get_host(router.host_id) if hosts and router and router.host_id else None
+        configured_harnesses = (
+            host.configured_harnesses if host and host.sandbox_provider else None
         )
-        if available is False:
-            unavailable.append(native)
-            continue
-        agent = lookup(native.agent_name)
-        if agent is not None and agent.operator_authored:
-            return agent, []
-    blocked_harnesses = []
-    for native in unavailable:
-        agent = lookup(native.agent_name)
-        if agent is not None and agent.operator_authored:
-            blocked_harnesses.append(native.display_name)
-    return None, blocked_harnesses
+    curation = getattr(request.app.state, "picker_curation", None) if request else None
+    return resolve_fallback_agent(
+        default_agent_name=curation.default_agent_name if curation else None,
+        lookup=lookup,
+        usable=lambda agent: usable_by_identities(agent, project),
+        configured_harnesses=configured_harnesses if host_id else None,
+        agent_cache=factory.agent_cache,
+        suppressed_agent_names=suppressed,
+    )
 
 
 async def start_identity_session(
@@ -484,7 +504,7 @@ async def replace_identity_session(
             session is None
             or session.id != live_session.id
             or session.archived
-            or is_session_closed(session.labels, session.title)
+            or is_session_closed(session.labels, session.title, conversation_id=session.id)
             or session.project_id != project.id
             or session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != target.id
             or PROJECT_IDENTITY_PENDING_LABEL_KEY in session.labels
@@ -714,7 +734,7 @@ async def _start_identity_session(
         native default), a connected host that resolves no usable native default
         returns ``None``, and the role keeps its copy; otherwise that refuses too."""
         saved_host = identity.session_overrides.get("host_id") or project.config.get("host_id")
-        sandbox = saved_host == "__sandbox__" or uses_sandbox_placement(
+        sandbox = saved_host == SANDBOX_HOST_CHOICE or uses_sandbox_placement(
             identity.session_overrides, project.config
         )
         hosts = request.app.state.host_store
@@ -741,7 +761,11 @@ async def _start_identity_session(
         memo_key = (saved_host, repr(sorted(harnesses.items())) if harnesses else "")
         if memo_key not in native_defaults:
             native_defaults[memo_key] = default_project_agent(
-                request, factory, saved_host, configured_harnesses=harnesses
+                request,
+                factory,
+                SANDBOX_HOST_CHOICE if sandbox else saved_host,
+                project=project,
+                configured_harnesses=harnesses,
             )
         agent, blocked_harnesses = native_defaults[memo_key]
         if agent is None:
@@ -828,12 +852,14 @@ async def _start_identity_session(
                 )
             )
             if effective is not None and effective is not loaded_copy:
-                # Run the host's default by reference until the start claims the role's copy.
+                # Only native wrappers have recognizable automatic copy IDs. A custom
+                # deployment default stays inherited so it can follow the next host.
                 fields["agent_id"] = effective.id
                 agent = effective
-                claim = _CopyClaim(
-                    effective, native_copy_id(project.id, identity.id, effective.name)
-                )
+                if native_coding_agent_for_agent_name(effective.name) is not None:
+                    claim = _CopyClaim(
+                        effective, native_copy_id(project.id, identity.id, effective.name)
+                    )
         if not (fields.get("agent_id") or project.config.get("agent_id")):
             # A chosen agent that is gone or unusable, with no project default to fall back on.
             raise OmnigentError(
@@ -844,19 +870,33 @@ async def _start_identity_session(
             IdentityStart(start.identity_id, fields, start.active_session_id), agent, claim
         )
 
+    from omnigent.planes.inprocess import InProcessRoleSessions, LocalManagedRoleSessionRequest
+
+    role_sessions = request.app.state.role_sessions
+    local = isinstance(role_sessions, InProcessRoleSessions)
+
+    def resumable(session: Conversation, role_id: str) -> bool:
+        return (
+            not session.archived
+            and not is_session_closed(session.labels, session.title, conversation_id=session.id)
+            and session.project_id == project.id
+            and session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == role_id
+            and not (
+                local
+                and session.host_id is None
+                and session.runner_id is None
+                and session.labels.get(STARTUP_LABEL) == "failed"
+                and STARTUP_SETTLED_BY_LABEL not in session.labels
+            )
+        )
+
     def resolve_settings() -> _RoleSettings | None:
         existing = (
             factory._sessions.get_conversation(snapshot.active_session_id)
             if factory._sessions is not None and snapshot.active_session_id is not None
             else None
         )
-        if (
-            existing is not None
-            and not existing.archived
-            and not is_session_closed(existing.labels, existing.title)
-            and existing.project_id == project.id
-            and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == snapshot.id
-        ):
+        if existing is not None and resumable(existing, snapshot.id):
             return None
         settings = settings_for(snapshot)
         if settings.agent is not None:
@@ -924,13 +964,7 @@ async def _start_identity_session(
             if factory._sessions is not None and identity.active_session_id is not None
             else None
         )
-        if (
-            existing is not None
-            and not existing.archived
-            and not is_session_closed(existing.labels, existing.title)
-            and existing.project_id == project.id
-            and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == identity.id
-        ):
+        if existing is not None and resumable(existing, identity.id):
             return identity.active_session_id, RoleSessionReply(
                 session_id=existing.id, joined=True
             )
@@ -1020,7 +1054,10 @@ async def _start_identity_session(
                 )
     else:
         await require_starter_access()
-        role_sessions = request.app.state.role_sessions
+        if local and create_request.fields.get("host_type") == "managed":
+            create_request = LocalManagedRoleSessionRequest(
+                **dict(create_request), expected_session_id=expected
+            )
         pending = asyncio.create_task(role_sessions.create(create_request))
 
         async def finish_pending() -> None:

@@ -20,11 +20,13 @@ import { ThreeMFLoader } from "three/examples/jsm/loaders/3MFLoader.js";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
+import { Spinner } from "@/components/ui/spinner";
 import {
   fetchWorkspaceFileBytes,
   type FileContentResponse,
   fileContentToBlob,
 } from "@/hooks/useFileContent";
+import { applyThreeMfColors } from "./threeMfColors";
 import {
   type ModelFormat,
   type ModelViewerTheme,
@@ -42,6 +44,32 @@ interface ParsedModel {
 }
 
 const GENERIC_MODEL_ERROR = "Unable to render 3D model.";
+
+// Resolves after the next painted frame, so the loading status is on screen before
+// a synchronous parse blocks the page. Hidden tabs run no frames: parse at once.
+function afterNextPaint(): Promise<void> {
+  if (document.visibilityState === "hidden") return Promise.resolve();
+  return new Promise((resolve) => {
+    requestAnimationFrame(() => {
+      setTimeout(resolve, 0);
+    });
+  });
+}
+
+// Shown over the empty canvas host from mount until the first frame renders or
+// the load fails; downloading, parsing and building a large model can take seconds.
+function ModelLoadingOverlay() {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-background/80 p-8 text-center text-muted-foreground text-ui"
+    >
+      <Spinner className="size-5" aria-hidden="true" />
+      <span>Preparing model…</span>
+    </div>
+  );
+}
 const MODEL_SIZE_ERROR = "Model exceeds the 256 MiB preview limit — download it to view.";
 const EXTERNAL_GLTF_ERROR =
   "This glTF references external files, which preview does not support yet — download it to view.";
@@ -161,7 +189,7 @@ export async function parseModel(
     return { object: new THREE.Mesh(geometry, material), stlMaterial: material };
   }
   if (format === "3mf") {
-    return { object: new ThreeMFLoader().parse(buffer), stlMaterial: null };
+    return { object: new ThreeMFLoader().parse(applyThreeMfColors(buffer)), stlMaterial: null };
   }
   if (format === "gltf") {
     const isGlb = isGlbBuffer(buffer);
@@ -346,6 +374,8 @@ export function ModelViewer({
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  // True from mount and from each new load until its first frame is drawn.
+  const [loading, setLoading] = useState(true);
 
   // Theme comes from the app's shared next-themes source (same hook Monaco and
   // the terminal use). `mode` is a stable "light"|"dark" string, so the theme
@@ -378,10 +408,12 @@ export function ModelViewer({
     const format = getModelFormat(path, data.content_type);
     if (!format) {
       setErrorMessage(GENERIC_MODEL_ERROR);
+      setLoading(false);
       return;
     }
 
     setErrorMessage(null);
+    setLoading(true);
 
     let disposed = false;
     const abortController = new AbortController();
@@ -419,6 +451,8 @@ export function ModelViewer({
         const buffer = data.truncated
           ? await fetchWorkspaceFileBytes(conversationId, path, { signal: abortController.signal })
           : await fileContentToBlob(data).arrayBuffer();
+        if (disposed) return;
+        await afterNextPaint();
         if (disposed) return;
 
         const { object, stlMaterial } = await parseModel(format, buffer, theme);
@@ -472,6 +506,8 @@ export function ModelViewer({
           renderer.render(res.scene, camera);
         };
         render();
+        // A stale load (unmounted or switched away) must not clear the next one's status.
+        if (!disposed) setLoading(false);
 
         const onResize = () => {
           const r = container.getBoundingClientRect();
@@ -509,6 +545,7 @@ export function ModelViewer({
         aria-label={`3D preview of ${filename}`}
         className="absolute inset-0 cursor-grab active:cursor-grabbing"
       />
+      {loading && !errorMessage && <ModelLoadingOverlay />}
       {errorMessage && (
         <div className="absolute inset-0 flex items-center justify-center bg-background/80 p-8 text-center text-muted-foreground text-ui">
           {errorMessage}
