@@ -296,10 +296,11 @@ the header menu), and each place is a separate entry point.
   by default, and unpinning it is remembered. A role with no session says **No session** and opens
   in the Team dialog, where it starts. Roles with a session show a small line below
   their name with harness and environment icons, matching the sidebar session metadata.
-  Hover or focus each icon to see its tooltip: the harness product name and the local
-  machine, sandbox provider or connected host name. Starting or failed sandboxes show
+  Hover each icon to see its tooltip: the harness product name and model (for example
+  **Claude Code · Agent default**), and the local machine, sandbox provider or connected
+  host name. The icons aren't separate tab stops. Starting or failed sandboxes show
   that state; unavailable host details fall back to **Sandbox** or **Remote host**.
-  The row's accessible description includes the harness, environment and live status.
+  The row's accessible description includes the harness, model, environment and live status.
   **Agent default** means the session inherits a default whose value is not cached on
   this server. Roles without a session have no metadata line.
   On desktop the
