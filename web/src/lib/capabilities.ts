@@ -73,7 +73,10 @@ export type FeatureKey =
   | "workspace_content_search"
   | "grid_sessions_display_ui"
   | "automations_v2"
+  // Automations can run on Omnigent session and ticket events (`trigger_config`).
+  | "session_triggers"
   | "automation_run_history_chart"
+  | "automation_random_minute"
   | "splittable_terminal_view_ui"
   | "sidebar_windowed_rows"
   | "sidebar_owner_filter_all_default"
@@ -103,7 +106,8 @@ export type FeatureKey =
   | "terminal_file_upload"
   | "comparison_patch_diffs"
   | "github_read_budget"
-  | "inbox_subagent_read_only";
+  | "inbox_subagent_read_only"
+  | "main_session";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
@@ -126,6 +130,8 @@ export interface ServerInfo {
   factory_available?: boolean;
   ticket_activity_push?: boolean;
   factory_project_updates?: boolean;
+  /** The per-project updates socket pushes `settings_changed` to an opted-in owner. */
+  factory_project_settings_changes?: boolean;
   /** The server enforces the browser's Admin view cookie; absent on older servers. */
   admin_view?: boolean;
   sibling_sessions?: boolean;
@@ -922,6 +928,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         factory_ticket_events_newest_first: data.factory_ticket_events_newest_first === true,
         ticket_activity_push: data.ticket_activity_push === true,
         factory_project_updates: data.factory_project_updates === true,
+        factory_project_settings_changes: data.factory_project_settings_changes === true,
         sandbox_provider: typeof data.sandbox_provider === "string" ? data.sandbox_provider : null,
         sandbox_providers: Array.isArray(data.sandbox_providers)
           ? data.sandbox_providers.filter((p): p is string => typeof p === "string")

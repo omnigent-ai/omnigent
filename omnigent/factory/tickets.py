@@ -26,6 +26,7 @@ import hashlib
 import json
 import logging
 import re
+import unicodedata
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -48,6 +49,8 @@ from omnigent.factory.access import LEVEL_NAMES, FactoryCaller
 from omnigent.factory.asks import (
     ASK_EVENT,
     ASK_MEMBERS_MAX,
+    ASK_OPTION_MAX_CHARS,
+    ASK_OPTIONS_MAX,
     QUESTION,
     Ask,
     answers,
@@ -86,6 +89,7 @@ from omnigent.factory.signoffs import (
     KIND_LABEL,
     NEEDS_HUMAN_LABEL,
     RISK_LABEL,
+    SIGN_OFFS,
     given_sign_offs,
     pending_sign_offs,
 )
@@ -300,7 +304,11 @@ def _related(ticket_id: str | None, related_ids: Sequence[str]) -> list[str]:
 
 
 def _scanned(
-    caller: FactoryCaller, field: str, text: str, max_chars: int, found: list[dict[str, Any]]
+    caller: FactoryCaller,
+    field: str,
+    text: str,
+    max_chars: int | None,
+    found: list[dict[str, Any]],
 ) -> str:
     """Leave human text unchanged; fail closed for agents and bound the redacted text."""
     session_id = caller.actor.session_id
@@ -319,6 +327,39 @@ def _scanned(
         ", ".join(rules),
     )
     return stored[:max_chars]
+
+
+# Control, format (bidi, zero-width), surrogate, private-use, unassigned and line or
+# paragraph separator characters.
+_HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
+
+
+def _ask_options(options: Sequence[str] | None) -> tuple[str, ...]:
+    """Validate choices before and after scanning, counting Unicode code points."""
+    if options is None or options == [] or options == ():
+        return ()
+    if isinstance(options, str) or not 2 <= len(options) <= ASK_OPTIONS_MAX:
+        raise _invalid("ask_options needs 2–6 unique choices")
+    if any(not isinstance(option, str) for option in options):
+        raise _invalid("Each ask_options choice must be text")
+    trimmed = tuple(option.strip() for option in options)
+    if any(not 1 <= len(option) <= ASK_OPTION_MAX_CHARS for option in trimmed):
+        raise _invalid("Each ask_options choice needs 1–120 Unicode code points after trimming")
+    # A click posts the choice as the person's own comment, so it must read exactly as shown.
+    if any(
+        unicodedata.category(char) in _HIDDEN_CATEGORIES for option in trimmed for char in option
+    ):
+        raise _invalid(
+            "ask_options choices must be one line with no control or invisible characters"
+        )
+    # A mention hidden in a link would route the posted answer to someone it doesn't show.
+    if any("@" in option for option in trimmed):
+        raise _invalid("ask_options choices can't contain @")
+    if len({unicodedata.normalize("NFKC", option).casefold() for option in trimmed}) != len(
+        trimmed
+    ):
+        raise _invalid("ask_options choices must be unique after trimming and secret scanning")
+    return trimmed
 
 
 def _outputs(
@@ -830,7 +871,11 @@ def _settle(
             and ask.question is None
         ):
             raise _invalid(
-                "A needs-human ask needs the exact question: put it in `comment`, "
+                "A needs-human ask needs the exact question: "
+                "put it in the `needs-human` label value, "
+                "or create the ticket first and ask with ticket_update and `comment`."
+                if filing
+                else "A needs-human ask needs the exact question: put it in `comment`, "
                 "with an @mention of the person who decides."
             )
         return _Settled(after, raised=ask, previous=current)
@@ -1010,7 +1055,7 @@ def create_ticket(
             description=description,
             choose_stage=choose,
             check_project=check_project
-            if source_id is not None or APPROVED_LABEL in {label["key"] for label in stored}
+            if source_id is not None or any(label["key"] in SIGN_OFFS for label in stored)
             else None,
             actor=caller.actor,
             labels=stored,
@@ -1044,6 +1089,7 @@ def update_ticket(
     remove_labels: Sequence[str] = (),
     related_ids: Sequence[str] | None = None,
     comment: str | None = None,
+    ask_options: Sequence[str] | None = None,
     audience: str | None = None,
     final: bool = False,
     outputs: Sequence[Mapping[str, Any]] = (),
@@ -1066,6 +1112,13 @@ def update_ticket(
     if final and comment is None:
         raise _invalid("A final update needs its comment")
     found: list[dict[str, Any]] = []
+    options = _ask_options(ask_options)
+    options = _ask_options(
+        [
+            _scanned(caller, f"ask_options:{index}", option, None, found)
+            for index, option in enumerate(options)
+        ]
+    )
     new_title = (
         _scanned(caller, "title", _text(title, "title", TITLE_MAX_CHARS), TITLE_MAX_CHARS, found)
         if title is not None
@@ -1092,11 +1145,11 @@ def update_ticket(
     comment = _text(comment, "comment", COMMENT_MAX_CHARS) if comment is not None else None
     posted = _comment(caller, comment, audience or default, final) if comment is not None else None
     requested = (new_title, new_description, stage_id, related, posted)
-    if all(value is None for value in requested) and not (added or removed or linked):
+    if all(value is None for value in requested) and not (added or removed or linked or options):
         return get_ticket(factory, caller, ticket_key)
     reads = _reads(factory, caller, added, removed)
     current, current_reads = caller, reads
-    approving = APPROVED_LABEL in {label["key"] for label in added}
+    approving = any(label["key"] in SIGN_OFFS for label in added)
 
     def check_project(session: Session, project: Project) -> None:
         nonlocal current, current_reads
@@ -1133,10 +1186,25 @@ def update_ticket(
             original_comment=comment,
             original_labels=labels_after(ticket.labels, validated_labels, sorted(removed)),
         )
+        if options:
+            # _settle recognizes a refreshed question from the unsanitized labels, so its
+            # result decides; the choices must come with the comment that asks them.
+            if settled.raised is None or settled.raised.reason != QUESTION:
+                raise _invalid(
+                    "ask_options requires a new question ask: add or change needs-human"
+                )
+            if posted is None:
+                raise _invalid("ask_options requires a comment with the question")
+            settled = replace(settled, raised=replace(settled.raised, options=options))
         comment_payload = _marked(posted, settled, audience, caller)
         labels = settled.labels if settled.labels != ticket.labels else None
         # A refreshed ask can be the only write when sanitized labels are unchanged.
-        ask_redacted = [entry for entry in found if labels is None and entry["field"] == ask_field]
+        ask_redacted = [
+            entry
+            for entry in found
+            if (labels is None and entry["field"] == ask_field)
+            or entry["field"].startswith("ask_options:")
+        ]
         changes: dict[str, Any] = {
             name: value
             for name, value, previous_value in (
