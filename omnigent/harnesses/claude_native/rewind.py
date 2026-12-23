@@ -50,11 +50,14 @@ class AbandonedPrompt:
     :param uuid: The prompt record's uuid.
     :param source_ids: Source ids of the items the forwarder posted for it.
     :param claude_session_id: The Claude session the record belongs to.
+    :param text: The prompt's text, to find it among stored items when their ids no
+        longer match the transcript's, e.g. in a continuation's copied history.
     """
 
     uuid: str
     source_ids: tuple[str, ...]
     claude_session_id: str | None
+    text: str = ""
 
 
 @dataclass(frozen=True)
@@ -196,6 +199,7 @@ def _abandoned_prompt(
         uuid=uuid,
         source_ids=tuple(item.source_id for item in items),
         claude_session_id=session if isinstance(session, str) else None,
+        text="\n".join(_prompt_text(item) for item in items if _prompt_text(item)),
     )
 
 

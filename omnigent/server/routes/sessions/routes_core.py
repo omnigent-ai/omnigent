@@ -1015,6 +1015,10 @@ class _UnreturnedCreate:
         self.remove_worktree = remove_worktree
 
 
+# Most files a continuation fork copies, refused beyond that rather than copied in part.
+FORK_CONTINUATION_MAX_FILES = 1000
+
+
 def _grant_continuation(permission_store: Any, session_id: str, grants: dict[str, int]) -> None:
     """Give *session_id* each of *grants* (grantee to level), in one worker call."""
     for user_id, level in grants.items():
@@ -7166,13 +7170,22 @@ def register_core_routes(
                 files_page = await asyncio.to_thread(
                     file_store.list,
                     source_id,
-                    limit=1000,
+                    limit=min(1000, FORK_CONTINUATION_MAX_FILES + 1)
+                    if body.continuation
+                    else 1000,
                     after=files_after,
                     order="asc",
                 )
                 for stored_file in files_page.data:
                     fork_source_files.append(stored_file)
                     fork_file_id_map[stored_file.id] = generate_file_id()
+                if body.continuation and len(fork_source_files) > FORK_CONTINUATION_MAX_FILES:
+                    # Refused before the fork exists, like the item and grant budgets.
+                    raise OmnigentError(
+                        f"This session has more than {FORK_CONTINUATION_MAX_FILES} files, "
+                        "too many to copy onto a continuation.",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
                 if not files_page.has_more or not files_page.data:
                     break
                 files_after = files_page.last_id

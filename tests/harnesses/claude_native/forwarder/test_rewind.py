@@ -102,6 +102,11 @@ class _Server:
         self.terminal_unreadable = False
         # The transfer answers 429 this many times before it is acted on.
         self.transfer_rate_limits = 0
+        # Paged answers for "the items just before the rewound prompt", by the ``after`` asked
+        # for; the key ``"*"`` is the first page. Replaces ``items_before`` when set.
+        self.items_before_pages: dict[str, dict[str, Any]] | None = None
+        # Paths that answer 429 this many times before being acted on, e.g. the fork POST.
+        self.rate_limited_paths: dict[tuple[str, str], int] = {}
         # The old session's release PATCH fails at the transport this many times first.
         self.release_failures = 0
         # What ``GET /v1/info`` says about continuation forks; ``None`` is a server without it.
@@ -115,6 +120,9 @@ class _Server:
         body = json.loads(request.content) if request.content else None
         self.calls.append((request.method, request.url.path, body))
         path = request.url.path
+        if self.rate_limited_paths.get((request.method, path)):
+            self.rate_limited_paths[(request.method, path)] -= 1
+            return httpx.Response(429, headers={"Retry-After": "0"}, json={})
         if request.method == "GET" and path == "/v1/sessions/conv_old":
             return httpx.Response(
                 200,
@@ -132,6 +140,10 @@ class _Server:
                 info["session_fork_continuation"] = self.continuations
             return httpx.Response(200, json=info)
         if request.method == "GET" and path == "/v1/sessions/conv_old/items":
+            if "after" in request.url.params and self.items_before_pages is not None:
+                after = request.url.params["after"]
+                page = self.items_before_pages.get(after, self.items_before_pages["*"])
+                return httpx.Response(200, json=page)
             if "after" in request.url.params:
                 if self.items_before is None:
                     return httpx.Response(404, json={})
@@ -1127,3 +1139,189 @@ async def test_rate_limited_terminal_transfer_is_sent_again_not_treated_as_a_ref
     assert rotated == "conv_fork"
     assert not any(method == "DELETE" for method, _ in server.paths())
     assert sum(1 for m, p in server.paths() if m == "POST" and p.endswith("/transfer")) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "limited", [("GET", "/v1/sessions/conv_old"), ("POST", "/v1/sessions/conv_old/fork")]
+)
+async def test_rate_limit_before_the_transfer_is_waited_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limited: tuple[str, str]
+) -> None:
+    """A 429 on the snapshot read or the fork is sent again; it is not an unsent rewind."""
+    from omnigent.util import http_retry
+
+    async def no_wait(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(http_retry.asyncio, "sleep", no_wait)
+    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [_REWORDED])
+    server = _Server()
+    server.rate_limited_paths[limited] = 1
+
+    assert await _rotate(server, bridge_dir, state, forwarder._ForwardDedupeState()) == "conv_fork"
+    assert sum(1 for call in server.paths() if call == limited) >= 2
+    # The refused fork is sent again; the one that went through is the only fork made.
+    assert sum(1 for m, p in server.paths() if m == "POST" and p.endswith("/fork")) <= 2
+    assert not any(method == "DELETE" for method, _ in server.paths())
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_that_outlasts_the_wait_keeps_the_rewind_for_the_next_poll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing moved, so the plan is kept (and old-session forwarding paused), not consumed."""
+    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [_REWORDED])
+    dedupe = forwarder._ForwardDedupeState()
+    server = _Server()
+    # A Retry-After beyond the budget stops the wait at once with the 429.
+    real = server.__call__
+
+    def long_retry_after(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/fork") and server.blocked:
+            return httpx.Response(429, headers={"Retry-After": "9999"}, json={})
+        return real(request)
+
+    server.blocked = True  # type: ignore[attr-defined]
+    plan = await _plan(state, dedupe)
+    assert plan is not None
+    transport = httpx.MockTransport(long_retry_after)
+    async with httpx.AsyncClient(transport=transport, base_url="http://ap") as client:
+        first = await forwarder._rotate_session_for_rewind(
+            client=client,
+            session_id="conv_old",
+            bridge_dir=bridge_dir,
+            plan=plan,
+            dedupe=dedupe,
+            agent_name=_AGENT,
+        )
+        assert first is None
+        assert dedupe.rewind_retry is not None
+        assert dedupe.rewind_retry.plan is plan
+        assert not any(method == "DELETE" for method, _ in server.paths())
+
+        server.blocked = False  # type: ignore[attr-defined]
+        second = await forwarder._rotate_session_for_rewind(
+            client=client,
+            session_id="conv_old",
+            bridge_dir=bridge_dir,
+            plan=dedupe.rewind_retry.plan,
+            dedupe=dedupe,
+            agent_name=_AGENT,
+        )
+
+    assert second == "conv_fork"
+    assert dedupe.rewind_retry is None
+
+
+@pytest.mark.asyncio
+async def test_a_page_of_markers_after_the_last_reply_is_not_an_empty_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Journal markers have no response of their own, so a full page of them says nothing.
+
+    The cut reads older pages until the retained reply, and only a history that ends
+    with none is empty. Otherwise the viewers would move to an empty fork while Claude
+    still remembers the conversation.
+    """
+    markers = [
+        {"id": f"mark_{n}", "type": "journal_marker", "response_id": ""} for n in range(100)
+    ]
+    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [_REWORDED])
+    dedupe = forwarder._ForwardDedupeState()
+    dedupe.rewind_confirmed = (
+        RewindConfirmation(prompt="second question", age_seconds=20),
+        time.time(),
+    )
+    server = _Server()
+    server.items_before_pages = {
+        "*": {"data": markers, "has_more": True, "last_id": "mark_99"},
+        "mark_99": {
+            "data": [{"id": "item_first", "response_id": "resp_first"}],
+            "has_more": False,
+            "last_id": "item_first",
+        },
+    }
+
+    assert await _rotate(server, bridge_dir, state, dedupe) == "conv_fork"
+
+    fork = next(body for _, path, body in server.calls if path.endswith("/fork"))
+    assert fork["up_to_response_id"] == "resp_first"
+    assert "empty" not in fork
+
+
+@pytest.mark.asyncio
+async def test_cut_is_unknown_when_the_markers_outlast_the_read_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An exhausted read budget is not proof of an empty history: nothing is forked."""
+    monkeypatch.setattr(forwarder, "_REWIND_ITEM_PAGES", 2)
+    markers = [{"id": f"mark_{n}", "type": "journal_marker", "response_id": ""} for n in range(5)]
+    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [_REWORDED])
+    dedupe = forwarder._ForwardDedupeState()
+    dedupe.rewind_confirmed = (
+        RewindConfirmation(prompt="second question", age_seconds=20),
+        time.time(),
+    )
+    server = _Server()
+    server.items_before_pages = {"*": {"data": markers, "has_more": True, "last_id": "mark_4"}}
+
+    assert await _rotate(server, bridge_dir, state, dedupe) is None
+
+    assert not any(path.endswith("/fork") for _, path in server.paths())
+
+
+@pytest.mark.asyncio
+async def test_second_rewind_into_history_a_continuation_copied_is_placed_by_its_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A continuation's copied items have new ids, so the prompt is found by its text.
+
+    The transcript records still carry uuids derived from the first session's ids, which
+    match nothing in the continuation. A prompt that is the only one with its text is
+    still placed, and the cut is the response before it.
+    """
+    records = _records()
+    for record in records:
+        record["sessionId"] = "claude_session"
+    records[3]["uuid"] = "uuid_from_another_sessions_item_ids"
+    records[4]["parentUuid"] = "uuid_from_another_sessions_item_ids"
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
+    bridge_dir = prepare_bridge_dir("conv_old", bridge_id="bridge_shared", workspace=tmp_path)
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+    end = transcript.stat().st_size
+    state = forwarder.TranscriptForwardState(
+        transcript_path=transcript,
+        line_cursor=0,
+        byte_offset=end,
+        cursor_fingerprint=forwarder._jsonl_cursor_fingerprint(transcript, end),
+    )
+    dedupe = forwarder._ForwardDedupeState()
+    dedupe.rewind_confirmed = (
+        RewindConfirmation(prompt="second question", age_seconds=20),
+        time.time(),
+    )
+
+    def user(item_id: str, response_id: str, text: str) -> dict[str, Any]:
+        return {
+            "id": item_id,
+            "response_id": response_id,
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+        }
+
+    server = _Server(
+        items=[
+            user("copied_1", "resp_first", "first question"),
+            user("copied_2", "resp_second", "second question"),
+        ]
+    )
+
+    assert await _rotate(server, bridge_dir, state, dedupe) == "conv_fork"
+
+    fork = next(body for _, path, body in server.calls if path.endswith("/fork"))
+    assert fork["up_to_response_id"] == "resp_first"

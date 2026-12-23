@@ -1153,6 +1153,8 @@ class _ForwardDedupeState:
     rewind_mark: RewindMark | None = None
     # A rewind whose terminal transfer got no definitive answer, reconciled by the next polls.
     rewind_transfer_pending: _PendingRewindTransfer | None = None
+    # A rewind refused with a rate limit before anything moved, tried again by later polls.
+    rewind_retry: _RewindRetry | None = None
     # The old session of a finished rewind that still has to be released, retried per poll.
     old_session_release: _PendingRelease | None = None
     # Hook cursor of the latest parent prompt; it identifies a turn before any output.
@@ -1919,6 +1921,9 @@ async def forward_claude_transcript_to_session(
                                 dedupe=dedupe,
                                 agent_name=agent_name,
                             )
+                        elif dedupe.rewind_retry is not None:
+                            # A rate limit stopped this rewind before anything moved.
+                            rewind_plan = dedupe.rewind_retry.plan
                         else:
                             rewind_plan = await _plan_session_rewind(
                                 state=state,
@@ -1983,7 +1988,10 @@ async def forward_claude_transcript_to_session(
                             cost_cache = {}
                             await asyncio.sleep(poll_interval_s)
                             continue
-                        if dedupe.rewind_transfer_pending is not None:
+                        if (
+                            dedupe.rewind_transfer_pending is not None
+                            or dedupe.rewind_retry is not None
+                        ):
                             # Who owns the terminal, or whether the move is finished, is not
                             # known yet. Anything forwarded now could be posted to the session
                             # the rewind branched away from, so wait with the cursor where it is.
@@ -4508,9 +4516,12 @@ async def _create_fork_replacement_session(
         title = old.get("title")
         if isinstance(title, str) and title:
             fork_body["title"] = title[:USER_SESSION_TITLE_MAX_CHARS]
-    fork_resp = await client.post(
-        f"/v1/sessions/{url_component(old_session_id)}/fork",
-        json=fork_body,
+    # Only a 429 is sent again: it was refused before it was acted on, so a fork is not doubled.
+    fork_resp = await wait_out_rate_limits(
+        lambda: client.post(
+            f"/v1/sessions/{url_component(old_session_id)}/fork",
+            json=fork_body,
+        )
     )
     fork_resp.raise_for_status()
     forked = _parse_json_response(fork_resp, context=f"fork of session {old_session_id!r}")
@@ -4531,9 +4542,11 @@ async def _create_fork_replacement_session(
         label_resp.raise_for_status()
 
         if isinstance(runner_id, str) and runner_id:
-            bind_resp = await client.patch(
-                f"/v1/sessions/{url_component(new_session_id)}",
-                json={"runner_id": runner_id},
+            bind_resp = await wait_out_rate_limits(
+                lambda: client.patch(
+                    f"/v1/sessions/{url_component(new_session_id)}",
+                    json={"runner_id": runner_id},
+                )
             )
             bind_resp.raise_for_status()
     except BaseException:
@@ -4694,6 +4707,14 @@ class _PendingRewindTransfer:
 
 
 @dataclass
+class _RewindRetry:
+    """A rewind a rate limit stopped before the fork moved anything, and its tries so far."""
+
+    plan: _RewindPlan
+    tries: int = 0
+
+
+@dataclass
 class _PendingRelease:
     """The old session of a finished rewind that is still bound to the runner."""
 
@@ -4809,18 +4830,14 @@ async def _rewind_cutoff_response_id(
     try:
         for source_id in abandoned.source_ids:
             # Newest first, ``after`` names the items older than the rewound-away prompt.
-            resp = await client.get(
-                base,
-                params={
-                    "after": external_item_id(session_id, source_id),
-                    "order": "desc",
-                    "limit": 20,
-                },
+            found, response_id = await _response_before_item(
+                client, base, external_item_id(session_id, source_id)
             )
-            if resp.status_code == 200:
-                return True, _last_response_id(resp.json().get("data"))
+            if found:
+                return True, response_id
         previous: str | None = None
         after: str | None = None
+        text_matches: list[str | None] = []
         for _ in range(_REWIND_ITEM_PAGES):
             params: dict[str, str | int] = {"order": "asc", "limit": 1000}
             if after is not None:
@@ -4832,10 +4849,16 @@ async def _rewind_cutoff_response_id(
             for item in page.get("data", []):
                 if _rebuilt_record_uuid(session_id, abandoned, item) == abandoned.uuid:
                     return True, previous
+                if abandoned.text and _is_user_message_with_text(item, abandoned.text):
+                    text_matches.append(previous)
                 response_id = item.get("response_id")
                 if isinstance(response_id, str) and response_id.startswith("resp_"):
                     previous = response_id
             if not page.get("has_more") or not page.get("last_id"):
+                # A continuation's copied items have new ids, so a prompt that is the
+                # only one with this text is still placed; an ambiguous one is not.
+                if len(text_matches) == 1:
+                    return True, text_matches[0]
                 break
             after = page["last_id"]
     except (httpx.HTTPError, ValueError):
@@ -4845,6 +4868,55 @@ async def _rewind_cutoff_response_id(
             extra={"session_id": session_id},
         )
     return False, point.kept_response_id
+
+
+async def _response_before_item(
+    client: httpx.AsyncClient, base: str, item_id: str
+) -> tuple[bool, str | None]:
+    """
+    Find the response of the nearest item before *item_id*, reading as far back as needed.
+
+    Journal and sub-agent markers have no response of their own, so a page of them says
+    nothing; it keeps reading older pages within a budget. Only a history that ends
+    without one is empty, and a budget that runs out is not.
+
+    :param client: Omnigent HTTP client.
+    :param base: The session's items path.
+    :param item_id: The item the prompt was posted as.
+    :returns: ``(found, response_id)``: whether *item_id* exists, and the response before
+        it, ``None`` only when nothing precedes it.
+    :raises _RewindCutUnknown: When the budget ends before a response or the start.
+    """
+    after = item_id
+    for _ in range(_REWIND_ITEM_PAGES):
+        resp = await client.get(base, params={"after": after, "order": "desc", "limit": 100})
+        if resp.status_code != 200:
+            return False, None
+        page = resp.json()
+        if (response_id := _last_response_id(page.get("data"))) is not None:
+            return True, response_id
+        if not page.get("has_more") or not page.get("last_id"):
+            return True, None
+        after = page["last_id"]
+    raise _RewindCutUnknown(item_id)
+
+
+class _RewindCutUnknown(Exception):
+    """Too many items follow the retained reply to say where a rewind cut, so nothing is forked."""
+
+
+def _is_user_message_with_text(item: dict[str, object], text: str) -> bool:
+    """Whether *item* is a user message whose text is exactly *text*."""
+    if item.get("type") != "message" or item.get("role") != "user":
+        return False
+    content = item.get("content")
+    parts = content if isinstance(content, list) else []
+    joined = "\n".join(
+        part["text"]
+        for part in parts
+        if isinstance(part, dict) and isinstance(part.get("text"), str)
+    )
+    return joined == text
 
 
 def _last_response_id(items: object) -> str | None:
@@ -4920,6 +4992,7 @@ async def _rotate_session_for_rewind(
     if not await _server_forks_continuations(client):
         # Off, or an older server: the rewind is left as it always was, with the chat
         # on the old session.
+        dedupe.rewind_retry = None
         return None
     new_session_id: str | None = None
     try:
@@ -4936,6 +5009,26 @@ async def _rotate_session_for_rewind(
         )
     except asyncio.CancelledError:
         raise
+    except httpx.HTTPStatusError as exc:
+        retry = dedupe.rewind_retry or _RewindRetry(plan)
+        if exc.response.status_code == 429 and retry.tries < _REWIND_RECONCILE_POLLS:
+            # Refused before anything moved: keep the plan, and the poll waits and asks again.
+            retry.tries += 1
+            dedupe.rewind_retry = retry
+            _logger.warning(
+                "Claude /rewind was rate limited before it moved; trying again next poll. "
+                "old_session=%s",
+                session_id,
+                extra={"session_id": session_id},
+            )
+            return None
+        dedupe.rewind_retry = None
+        _logger.exception(
+            "Claude /rewind rotation failed; consuming the rewind to avoid a "
+            "re-rotation loop. old_session=%s",
+            session_id,
+            extra={"session_id": session_id},
+        )
     except _AmbiguousTerminalTransfer as exc:
         _logger.warning(
             "Claude /rewind terminal transfer has an unknown result; reconciling on the "
@@ -4956,6 +5049,7 @@ async def _rotate_session_for_rewind(
         )
     if new_session_id is None:
         return None
+    dedupe.rewind_retry = None
     # The fork owns the terminal: from here on only retry, never undo.
     pending = _PendingRewindTransfer(new_session_id, session_id, plan, committed=True)
     dedupe.rewind_transfer_pending = pending
@@ -5453,7 +5547,9 @@ async def _fetch_session_snapshot(
     :raises httpx.HTTPError: If Omnigent returns a non-2xx status.
     :raises RuntimeError: If the response body is not a JSON object.
     """
-    resp = await client.get(f"/v1/sessions/{url_component(session_id)}")
+    resp = await wait_out_rate_limits(
+        lambda: client.get(f"/v1/sessions/{url_component(session_id)}")
+    )
     resp.raise_for_status()
     return _parse_json_response(resp, context=f"session {session_id!r} snapshot")
 
