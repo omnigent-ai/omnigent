@@ -21,6 +21,7 @@ import logging
 import os
 import random
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -296,6 +297,11 @@ from omnigent.util.tunnel_limits import (
     TUNNEL_KEEPALIVE_PING_INTERVAL_S,
     TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
     tunnel_auth_retry_delay_s,
+)
+from omnigent.util.ws_proxy import (
+    open_proxy_connect_socket,
+    redact_proxy_url,
+    ws_env_proxy_url,
 )
 from omnigent.version import VERSION
 
@@ -939,6 +945,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_RUNNER_HUMAN_WAIT_HOLD_S",
         # Preserve the Claude config-edit guard switch in spawned runners.
         "OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED",
+        # The runner's tunnel connect reads this non-secret listener-owner kill switch, so it
+        # must survive both hops.
+        "OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK",
         "OMNIGENT_GOOSE_APPROVAL_GUARD",
         # Policy-server outage fallback the native policy hook reads in the
         # runner (``deny`` fails closed). Governance knob, not a secret.
@@ -972,14 +981,26 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # linux_bwrap's relative-grant kill switch; the runner that resolves the
         # sandbox policy must see a host-set value.
         "OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED",
+        # The non-secret switch that gives sandboxed goose, qwen and kimi a private copy of
+        # their CLI state. The runner that spawns those harnesses reads it, so it must
+        # survive the host filter.
+        "OMNIGENT_PRIVATE_HARNESS_HOME",
+        # Deferred-wake actor switch: a host-set value must reach the runners that read it.
+        "OMNIGENT_DEFERRED_WAKE_ACTOR",
         # The workspace git reads' no-fetch opt-out, read by spawned runners.
         "OMNIGENT_GIT_READS_ALLOW_FETCH",
+        # The local-Ollama listener owner-check mode; the runner prewarms provider detection.
+        "OMNIGENT_OLLAMA_LISTENER_CHECK",
         # Opt-in that puts Git's own message back into workspace git failure
         # details; the runner-side reads honor it too.
         "OMNIGENT_GIT_READS_VERBOSE_ERRORS",
         # Antigravity's hidepid refusal switch; the runner runs the agy
         # launch check, so a host-set value must reach it.
         "OMNIGENT_ANTIGRAVITY_REQUIRE_HIDEPID",
+        # The opencode-native relay-only policy switch, a non-secret boolean. The
+        # runner reads it at launch, so a host that set it must reach the runner or
+        # the fallback bearer is still provisioned.
+        "OMNIGENT_OPENCODE_POLICY_RELAY_ONLY",
         # Executable selection must survive CLI -> daemon -> runner. The
         # passthrough list is only applied at the second boundary.
         "OMNIGENT_CLAUDE_PATH",
@@ -996,12 +1017,24 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Keep the native-terminal idle-poll backoff kill switch (a non-secret
         # boolean) readable by spawned runners, where the watcher reads it.
         "OMNIGENT_TERMINAL_IDLE_POLL_BACKOFF",
+        # Non-secret switches for runner downloads, read by the runner: "0"
+        # turns off the policy mask check, "1" restores path-based opens.
+        "OMNIGENT_DOWNLOAD_MASK_CHECK",
+        "OMNIGENT_DOWNLOAD_PATH_OPEN",
+        # Non-secret boolean kill switch read by the runner's sys_terminal tools,
+        # so it must survive both hops.
+        "OMNIGENT_SYS_TERMINAL_ALLOW_RUNNER_TERMINALS",
+        # Kill switch for the uncontained Git read hardening; spawned runners and their
+        # helpers read it, so a host-set value must reach them.
+        "OMNIGENT_UNCONTAINED_GIT_READ_HARDENING",
         # Loopback DevTools address (not a secret) of the Chrome the Chrome
         # browser tab shows; runners need it to attach.
         "OMNIGENT_CHROME_BROWSER_CDP_URL",
         # Path of the host-owned Chrome's state file, where runners record
         # which session owns which tab.
         "OMNIGENT_CHROME_BROWSER_STATE_FILE",
+        # "1" when the host holds its Chrome's loopback grant, so runners give none.
+        "OMNIGENT_CHROME_BROWSER_LOOPBACK_HELD",
         # Which pages mean the Chrome profile needs a managed sign-in (JSON, no
         # secrets); a self-hosted fallback when the server sends no setting.
         "OMNIGENT_CHROME_BROWSER_PROFILE_SETUP",
@@ -4624,7 +4657,9 @@ class HostProcess:
                 ),
             )
         result = await (
-            copier.preview() if frame.preview else copier.copy(frame.session_id, frame.domains)
+            copier.preview()
+            if frame.preview
+            else copier.copy(frame.session_id, frame.domains, all_sites=frame.all_sites)
         )
         return HostChromeCopySignInsResultFrame(
             request_id=frame.request_id,
@@ -4638,6 +4673,8 @@ class HostProcess:
             domains_rejected=list(result.domains_rejected),
             skipped=result.skipped,
             source_profile=result.source_profile,
+            sites_total=result.sites_total,
+            sites_copied_total=result.sites_copied_total,
         )
 
     async def _cancel_all_harness_logins(self) -> None:
@@ -6649,11 +6686,17 @@ class HostProcess:
         # Fresh per-connection markers for the silent-connect streak.
         self._conn_upgrade_accepted = False
         self._conn_frame_received = False
-        if self._server_still_ours is not None and not self._server_still_ours():
-            # Our local server exited; another data dir's server may now own the
-            # port, and registering there steals that host's same-name row.
+        # The listener check reads /proc or runs psutil, so keep it off the event loop.
+        if self._server_still_ours is not None and not await asyncio.to_thread(
+            self._server_still_ours
+        ):
+            # Our local server exited, or its listener is not ours; another data dir's or
+            # user's server may now own the port, and registering there steals that host's
+            # same-name row or hands it the token.
             raise ConnectionRefusedError(
-                errno.ECONNREFUSED, f"the local server at {self._server_url} is no longer running"
+                errno.ECONNREFUSED,
+                f"the local server at {self._server_url} is no longer running or its listener "
+                "is not verifiably ours",
             )
         url = self._tunnel_url()
         # Credential discovery may invoke the Databricks CLI. Keep it off the
@@ -6661,7 +6704,6 @@ class HostProcess:
         # same time instead of starting only after authentication completes.
         headers = await self._run_host_subprocess_in_thread(self._build_connect_headers)
 
-        _logger.info("Connecting to %s", url)
         # Build a verifying SSL context from a real CA bundle for wss:// — a bare
         # default context loads zero roots on uv / python-build-standalone Pythons
         # (no OpenSSL default cert path), which fails handshake verification.
@@ -6673,6 +6715,25 @@ class HostProcess:
 
         user_agent = pop_client_user_agent(ws_headers)
         open_timeout = self._open_timeout_s
+        # Open the CONNECT tunnel (see omnigent.util.ws_proxy) immediately before
+        # handing its socket to websockets, so nothing in between can leak it.
+        proxy_url = ws_env_proxy_url(url)
+        proxy_sock: socket.socket | None = None
+        if proxy_url is None:
+            _logger.info("Connecting to %s", url)
+        else:
+            _logger.info("Connecting to %s via CONNECT proxy %s", url, redact_proxy_url(proxy_url))
+            # The CONNECT phase and the upgrade each get a full open_timeout on
+            # purpose: deducting dial time would starve TLS + upgrade behind a
+            # slow proxy and turn one slow attempt into a guaranteed retry.
+            try:
+                proxy_sock = await open_proxy_connect_socket(proxy_url, url, timeout=open_timeout)
+            except OSError as exc:
+                if isinstance(exc, TimeoutError):
+                    # A slow proxy gets a longer budget on the next attempt.
+                    self._open_timeout_s = min(open_timeout * 2, _OPEN_TIMEOUT_CAP_S)
+                # Fall back to a direct dial when the proxy cannot reach the server.
+                _logger.warning("CONNECT proxy failed (%s); connecting to %s directly", exc, url)
         try:
             ws_cm = websockets.asyncio.client.connect(
                 url,
@@ -6680,6 +6741,9 @@ class HostProcess:
                 user_agent_header=user_agent,
                 max_size=100 * 1024 * 1024,
                 ssl=ssl_ctx,
+                # Pre-connected through the mandatory egress proxy (None dials
+                # direct); TLS for wss:// is layered on top by connect().
+                sock=proxy_sock,
                 open_timeout=open_timeout,
                 # Align the host->server tunnel's protocol keepalive to the same
                 # 90 s app-level budget as the runner tunnel (not the 20 s library
@@ -6689,20 +6753,25 @@ class HostProcess:
                 ping_timeout=TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
             )
             ws = await ws_cm.__aenter__()
-        except TimeoutError:
-            self._open_timeout_s = min(open_timeout * 2, _OPEN_TIMEOUT_CAP_S)
-            raise
-        except (InvalidURI, InvalidStatus) as exc:
-            if isinstance(exc, InvalidURI) or exc.response.status_code in (401, 403):
-                # Rediscover repaired credentials instead of reusing a rejected SDK cache.
-                self._auth_token_factory = None
-                self._auth_token_factory_resolved = False
-            # The upgrade itself was rejected. Fail loud on permanent
-            # failures (auth / authorization / outdated server); let the
-            # reconnect loop retry transient ones.
-            fatal = self._fatal_upgrade_error(exc)
-            if fatal is not None:
-                raise fatal from exc
+        except BaseException as exc:
+            # Close the proxied socket on any connect failure; closing it again
+            # after the event loop has adopted it is harmless.
+            if proxy_sock is not None:
+                with contextlib.suppress(OSError):
+                    proxy_sock.close()
+            if isinstance(exc, TimeoutError):
+                self._open_timeout_s = min(open_timeout * 2, _OPEN_TIMEOUT_CAP_S)
+            elif isinstance(exc, InvalidURI | InvalidStatus):
+                if isinstance(exc, InvalidURI) or exc.response.status_code in (401, 403):
+                    # Rediscover repaired credentials instead of reusing a rejected SDK cache.
+                    self._auth_token_factory = None
+                    self._auth_token_factory_resolved = False
+                # The upgrade itself was rejected. Fail loud on permanent
+                # failures (auth / authorization / outdated server); let the
+                # reconnect loop retry transient ones.
+                fatal = self._fatal_upgrade_error(exc)
+                if fatal is not None:
+                    raise fatal from exc
             raise
         upgrade_response = getattr(ws, "response", None)
         self._server_capabilities = parse_server_capabilities(
