@@ -6,7 +6,8 @@ import asyncio
 import json
 import threading
 import uuid
-from collections.abc import AsyncIterator, Collection
+from collections.abc import AsyncIterator, Callable, Collection, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
@@ -38,6 +39,7 @@ from omnigent.factory.session_overlay import (
     identity_launch_label_updates,
     identity_session_launch_window,
 )
+from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 from omnigent.native.native_coding_agents import (
     CLAUDE_NATIVE_AGENT_NAME,
     CLAUDE_NATIVE_CODING_AGENT,
@@ -175,6 +177,8 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
         auth_provider: UnifiedAuthProvider | None = None,
         account_store: Any = None,
         mount_factory_gateway: bool = False,
+        space_store: Any = None,
+        factory_owner_scope: Callable[[str | None], AbstractContextManager[object]] | None = None,
     ) -> httpx.AsyncClient:
         """A server with *features*. Without *authenticated*, it has no sign-in, like a
         local server for one person."""
@@ -208,6 +212,8 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
             feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
             plane=plane,
             mount_factory_gateway=mount_factory_gateway,
+            space_store=space_store,
+            factory_owner_scope=factory_owner_scope,
         )
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
         clients.append(client)
@@ -1037,12 +1043,28 @@ def _start(
     )
 
 
-def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
+def _use_role_form(
+    client: httpx.AsyncClient,
+    form: str,
+    *,
+    pending_requests: list[asyncio.Task[httpx.Response]] | None = None,
+) -> None:
     if form == "http":
         app = client._transport.app
         internal = create_session_plane_app(app, auth=SharedTokenAuth("role-test-token"))
+        transport = httpx.ASGITransport(app=internal)
+        client_transport: httpx.AsyncBaseTransport = transport
+        if pending_requests is not None:
+            # A dispatched ASGI request outlives the client timeout; the test joins it.
+            class IndependentRolePlane(httpx.AsyncBaseTransport):
+                async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                    dispatched = asyncio.create_task(transport.handle_async_request(request))
+                    pending_requests.append(dispatched)
+                    return await asyncio.shield(dispatched)
+
+            client_transport = IndependentRolePlane()
         app.state.role_sessions = HttpRoleSessions(
-            token="role-test-token", transport=httpx.ASGITransport(app=internal)
+            token="role-test-token", transport=client_transport
         )
 
 
@@ -1220,7 +1242,10 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     split_plane = state == "placed-lead-no-runner" and form == "http"
     first = client_for("factory")
     second = client_for("factory") if two_processes else first
-    _use_role_form(first, form)
+    plane_requests: list[asyncio.Task[httpx.Response]] = []
+    _use_role_form(
+        first, form, pending_requests=plane_requests if state.startswith("deadline-") else None
+    )
     if second is not first:
         _use_role_form(second, form)
     project_id, identity_id = await _project_with_identity(first, db_uri, factory_on=True)
@@ -1350,6 +1375,7 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
             monkeypatch.setattr(runtime, "_ROLE_FINISH_TTL", 0.05)
         if state == "deadline-limit":
             monkeypatch.setattr(runtime, "_ROLE_FINISH_LIMIT", 0)
+        recovery_budget = HttpRoleSessions._timeout
         if form == "http":
             monkeypatch.setattr(HttpRoleSessions, "_timeout", 0.1)
         app = first._transport.app
@@ -1419,6 +1445,9 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                     else:
                         retried = await retry
                         assert retried.status_code == 503, retried.text
+                if form == "http":
+                    # Initial starts use the short HTTP budget; recovery gets the default one.
+                    monkeypatch.setattr(HttpRoleSessions, "_timeout", recovery_budget)
                 if state == "deadline-expired":
                     await poll_until_async(lambda: "finisher expired" in caplog.text, timeout_s=5)
                 if state == "deadline-limit":
@@ -1473,7 +1502,9 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                 await asyncio.gather(pending, return_exceptions=True)
                 await asyncio.wait_for(
                     asyncio.gather(
-                        *app.state.factory._role_finishers.values(), return_exceptions=True
+                        *app.state.factory._role_finishers.values(),
+                        *plane_requests,
+                        return_exceptions=True,
                     ),
                     10,
                 )
@@ -2669,6 +2700,7 @@ async def test_the_owner_starts_an_identity_session_in_person_and_later_starts_r
         "revoked-stop",
         "manager-default-agent",
         "manager-empty-object",
+        "manager-owner-scope",
     ],
 )
 async def test_lead_lifecycle_actor_grid(
@@ -2678,7 +2710,16 @@ async def test_lead_lifecycle_actor_grid(
     from omnigent.factory.share_provider import SqlProjectShareProvider
     from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 
-    client = client_for("factory")
+    owner_scope_entries: list[str | None] = []
+
+    @contextmanager
+    def owner_scope(owner_id: str | None) -> Iterator[None]:
+        owner_scope_entries.append(owner_id)
+        yield
+
+    client = client_for(
+        "factory", factory_owner_scope=owner_scope if actor == "manager-owner-scope" else None
+    )
     app = client._transport.app
     project_id, other_role = await _project_with_identity(client, db_uri, factory_on=True)
     host_id = _online_host(app, monkeypatch)
@@ -2689,6 +2730,11 @@ async def test_lead_lifecycle_actor_grid(
         config.pop("agent_id")
     projects.update(project_id, config=config, user_id=ALICE)
     _use_role_form(client, form)
+    if actor == "manager-owner-scope":
+        _share(db_uri, project_id, LEVEL_READ)
+        refused = await _start(client, project_id, "orchestrator", AS_BOB)
+        assert refused.status_code == 403, refused.text
+        assert owner_scope_entries == []
     _share(
         db_uri, project_id, {"editor": LEVEL_EDIT, "viewer": LEVEL_READ}.get(actor, LEVEL_MANAGE)
     )
@@ -2705,7 +2751,12 @@ async def test_lead_lifecycle_actor_grid(
         headers = _from_agent(db_uri, BOB)
     headers = {**headers, "X-Omnigent-Browser-Agent-Tools": "on"}
     url = f"/v1/projects/{project_id}/identities/orchestrator/session"
-    manager = actor in {"manager", "manager-default-agent", "manager-empty-object"}
+    manager = actor in {
+        "manager",
+        "manager-default-agent",
+        "manager-empty-object",
+        "manager-owner-scope",
+    }
     allowed = actor == "owner" or manager
     expected = 200 if allowed else 404 if actor == "revoked" else 403
     store = app.state.factory.conversation_store
@@ -2754,6 +2805,8 @@ async def test_lead_lifecycle_actor_grid(
         assert response.status_code == expected, (phase, response.text)
         if not allowed:
             continue
+        if actor == "manager-owner-scope":
+            assert owner_scope_entries and set(owner_scope_entries) == {ALICE}
         session_id = response.json()["session_id"]
         session = store.get_conversation(session_id)
         assert store.get_session_owner(session_id, owner_only=True) == ALICE
@@ -5095,7 +5148,18 @@ async def test_an_agent_in_factory_never_sets_a_mode_that_skips_approval(
                 assert saved.terminal_launch_args == edit.get(
                     "terminal_launch_args", before.terminal_launch_args
                 )
-                assert saved.labels == {**before.labels, **edit.get("labels", {})}
+                # A person's launch-args edit records the mode it chose as the launch memory.
+                launch_key = "omnigent.claude_native.launch_permission_mode"
+                labels = dict(saved.labels)
+                remembered = labels.pop(launch_key, None)
+                expected = {**before.labels, **edit.get("labels", {})}
+                expected.pop(launch_key, None)
+                assert labels == expected
+                # An empty memory records an owner edit that picked no mode.
+                assert (remembered or None) in (
+                    None,
+                    claude_launch_permission_mode(saved.terminal_launch_args),
+                )
     if refused:
         # Launch args are bounded before any check scans them.
         oversized = ["--dangerously-skip-permissions"] * 257
@@ -5764,6 +5828,20 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
         assert fork.status_code == 201, fork.text
         saved = conversations.get_conversation(fork.json()["id"])
         assert saved is not None and saved.terminal_launch_args == ["--permission-mode", "auto"]
+        # An unreadable pane's ``unknown`` keeps the role's validated launch args.
+        role_id = started.json()["id"]
+        conversations.set_labels(role_id, {_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: "unknown"})
+        fork = await client.post(f"{role}/fork", json={}, headers=HEADERS)
+        assert fork.status_code == 201, fork.text
+        saved = conversations.get_conversation(fork.json()["id"])
+        assert saved is not None and saved.terminal_launch_args == ["--permission-mode", "auto"]
+        previous_mode = before.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+        if previous_mode is None:
+            conversations.delete_label(role_id, _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+        else:
+            conversations.set_labels(
+                role_id, {_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: previous_mode}
+            )
     session = SqlAlchemyConversationStore(db_uri).get_conversation(started.json()["id"])
     assert session is not None
     assert session.terminal_launch_args == (["--permission-mode", "auto"] if native else None)
@@ -5926,7 +6004,13 @@ async def test_an_ordinary_session_edit_is_unchanged_and_reads_no_factory_table(
                 assert saved.terminal_launch_args == edit.get(
                     "terminal_launch_args", before.terminal_launch_args
                 )
-                assert saved.labels == {**before.labels, **edit.get("labels", {})}
+                # An owner's launch-args edit also records the remembered launch mode.
+                launch_key = "omnigent.claude_native.launch_permission_mode"
+                assert {k: v for k, v in saved.labels.items() if k != launch_key} == {
+                    k: v
+                    for k, v in {**before.labels, **edit.get("labels", {})}.items()
+                    if k != launch_key
+                }
         archived = await client.patch(url, json={"archived": True}, headers=HEADERS)
         assert archived.status_code == 200, archived.text
     assert not [s for s in statements if "project_identit" in s or "project_ticket" in s]
@@ -7424,7 +7508,12 @@ async def test_restart_stopped_role_sandbox(
             stop_runner = AsyncMock(return_value=True)
             monkeypatch.setattr(sessions, "_stop_session_host_runner", stop_runner)
             end_grace.set()
-            await orchestration._pending_archive_stops[old.id]
+            try:
+                await orchestration._pending_archive_stops[old.id]
+            finally:
+                # An acknowledged stop keeps its marker until a disconnect consumes it, and
+                # none runs here. Drop it so later tests in this process see a clean cache.
+                sessions._intentional_stop_sessions.pop(old.id, None)
             assert stop_runner.await_args.args[:3] == (old.id, old.host_id, runner)
             assert launcher.stopped == ["sb-fake-1"]
         assert released == []
@@ -7548,8 +7637,10 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     with recorded_statements(db_uri) as statements:
         moved = await move(off, solo_role, other_id)
     assert moved.status_code == 200, moved.text
-    # An exact real-route SQL budget: the off path reads no session owner.
-    assert len(statements) == 70, statements
+    # An exact real-route SQL budget: the off path reads no session owner. Five are the
+    # Mac Chrome write middleware's one-time look at this session's provenance stamp on a
+    # fresh app, which it then remembers.
+    assert len(statements) == 75, statements
     unfiled = await move(off, plain, "")
     assert unfiled.status_code == 200, unfiled.text
     assert {m.project_id for m in conversations.get_session_family(plain)} == {None}

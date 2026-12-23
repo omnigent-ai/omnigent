@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import json
 import math
+import os
 import re
 import secrets
 import threading
@@ -30,6 +31,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from datetime import UTC
+from functools import partial
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
@@ -44,6 +46,7 @@ from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError, StatementError
 from starlette.datastructures import UploadFile
 
+from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
 from omnigent.codex_approval_modes import CODEX_NATIVE_PERMISSION_VALUES
 from omnigent.db.utils import generate_task_id, now_epoch_us
 from omnigent.db.workspace_cache import WorkspaceScopedCache
@@ -111,7 +114,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runner.launch_failure import classify_native_turn_error, diagnose_model_unavailable
-from omnigent.runner.routing import RunnerRouter
+from omnigent.runner.routing import ROUTING_LABEL_KEYS, RunnerRouter
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runner.subagent_routing import ROUTING_DECISION_LABEL_KEY
 from omnigent.runner.transports.ws_tunnel.registry import RunnerSession, TunnelRegistry
@@ -122,6 +125,25 @@ from omnigent.runtime import (
     pending_inputs,
 )
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.runtime.conversation_events import (
+    _optional_error_text as _optional_error_text,
+)
+from omnigent.runtime.conversation_events import (
+    assistant_text_item,
+    normalized_assistant_text,
+)
+from omnigent.runtime.conversation_events import (
+    error_item_from_event as _error_item_from_sse,
+)
+from omnigent.runtime.conversation_events import (
+    persistent_item_from_event as _extract_persistent_item_from_sse,
+)
+from omnigent.runtime.conversation_events import (
+    resource_item_from_event as _resource_event_item_from_sse,
+)
+from omnigent.runtime.conversation_events import (
+    routing_item_from_event as _routing_decision_item_from_sse,
+)
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.server import (
@@ -206,7 +228,10 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _CLAUDE_NATIVE_DESCRIPTION_LABEL_KEY,
     _CLAUDE_NATIVE_EDIT_TOOLS,
     _CLAUDE_NATIVE_HARNESS,
+    _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
+    _CLAUDE_NATIVE_OWNER_PERMISSION_MODES,
     _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+    _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY,
     _CLAUDE_NATIVE_PERMISSION_MODES,
     _CLAUDE_NATIVE_READABLE_PERMISSION_MODES,
     _CLAUDE_NATIVE_REMEMBER_INELIGIBLE_TOOLS,
@@ -403,6 +428,7 @@ from omnigent.stores.conversation_store import (
     ConversationNotFoundError,
     NameAlreadyExistsError,
     muted_label_key,
+    runner_seen_is_fresh,
 )
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import Host, HostStore
@@ -1269,6 +1295,33 @@ def _client_supplied_hook_elicitation_id(
     return raw
 
 
+def _refuse_foreign_harness_elicitation(elicitation_id: str, session_id: str) -> None:
+    """
+    Refuse a hook call whose ``elicitation_id`` another session has pending.
+
+    Called by the shared harness wait before it registers the id, so every hook
+    route that passes a caller-chosen id is covered. Re-parking under the same
+    session is allowed.
+
+    :param elicitation_id: The id the call would park, e.g. ``"elicit_agy_" + 32 hex``.
+    :param session_id: The calling session, e.g. ``"conv_abc123"``.
+    :raises OmnigentError: 400 when another session owns the id.
+    """
+    owner = _harness_elicitation_owners.get(elicitation_id)
+    if owner is None or owner == session_id:
+        return
+    _logger.warning(
+        "Harness elicitation hook for session %s named elicitation_id %r pending for session %s",
+        session_id,
+        elicitation_id,
+        owner,
+    )
+    raise OmnigentError(
+        "Hook 'elicitation_id' is pending for another session.",
+        code=ErrorCode.INVALID_INPUT,
+    )
+
+
 #: The Claude permission hook mints this id from 128 random bits for each prompt
 #: and re-sends it only for that prompt, so a verdict stored under it answers it.
 _PER_PROMPT_ELICITATION_ID_RE = re.compile(r"^elicit_claude_[0-9a-f]{32}$")
@@ -1462,21 +1515,46 @@ class _SharedSseEncodings:
         self._max_entries = max_entries
         self._max_chars = max_chars
         self._chars = 0
-        self._entries: OrderedDict[int, tuple[dict[str, Any], str]] = OrderedDict()
+        self._entries: OrderedDict[tuple[int, bool], tuple[dict[str, Any], str]] = OrderedDict()
 
-    def encode(self, event: dict[str, Any], event_type: str) -> str:
+    def encode(
+        self, event: dict[str, Any], event_type: str, *, without_bound_device: bool = False
+    ) -> str:
         """Validate and format *event* once; return the cached string after that.
 
         :param event: A published session-stream event dict.
         :param event_type: Its ``type``.
+        :param without_bound_device: Encode the view of a browser action for viewers who
+            don't own the session, without its bound desktop. A browser action naming a
+            device is encoded once, without it; the owner's view swaps in just the device.
         :returns: The SSE message for the wire, as :func:`_format_sse` writes it.
         """
-        key = id(event)
+        device = event.get("bound_device") if event_type == "browser.action_request" else None
+        if device is None:
+            return self._cached(event, False, lambda: self._format(event, event_type))
+        redacted = self._cached(
+            event, True, lambda: self._format(event, event_type, bound_device=None)
+        )
+        if without_bound_device:
+            return redacted
+        return self._cached(
+            event,
+            False,
+            lambda: _with_bound_device(redacted, device) or self._format(event, event_type),
+        )
+
+    @staticmethod
+    def _format(event: dict[str, Any], event_type: str, **overrides: Any) -> str:
+        payload = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event).model_dump()
+        payload.update(overrides)
+        return _format_sse(event_type, payload)
+
+    def _cached(self, event: dict[str, Any], variant: bool, build: Callable[[], str]) -> str:
+        key = (id(event), variant)
         entry = self._entries.get(key)
         if entry is not None and entry[0] is event:
             return entry[1]
-        validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
-        wire = _format_sse(event_type, validated.model_dump())
+        wire = build()
         if len(wire) <= self._max_chars:
             if entry is not None:
                 self._chars -= len(self._entries.pop(key)[1])
@@ -1485,6 +1563,19 @@ class _SharedSseEncodings:
             while len(self._entries) > self._max_entries or self._chars > self._max_chars:
                 self._chars -= len(self._entries.popitem(last=False)[1][1])
         return wire
+
+
+# ``bound_device`` is the browser action's last field, so its device-free encoding ends
+# with this, and the owner's view replaces only it.
+_UNBOUND_DEVICE_SUFFIX: Final[str] = '"bound_device": null}\n\n'
+
+
+def _with_bound_device(redacted: str, device: str) -> str | None:
+    """The owner's encoding of a browser action, from the one without its device;
+    ``None`` if that encoding doesn't end with the field."""
+    if not redacted.endswith(_UNBOUND_DEVICE_SUFFIX):
+        return None
+    return redacted[: -len(_UNBOUND_DEVICE_SUFFIX)] + f'"bound_device": {json.dumps(device)}}}\n\n'
 
 
 _shared_sse_encodings = _SharedSseEncodings(max_entries=256, max_chars=64 * 1024 * 1024)
@@ -1988,6 +2079,33 @@ class SessionLiveness:
     runner_online: bool
     host_online: bool | None
     host_version: str | None = None
+
+
+def runner_tunnel_is_up(
+    runner_id: str | None,
+    runner_last_seen: int | None,
+    tunnel_registry: Any,
+    *,
+    now: int | None = None,
+) -> bool:
+    """Whether a bound runner's tunnel is registered here or fresh on the row.
+
+    The strict ``runner_online`` signal of :class:`SessionLiveness`.
+
+    :param runner_id: The session's runner binding, or ``None`` when unbound.
+    :param runner_last_seen: The row's ``runner_last_seen`` stamp, epoch seconds.
+    :param tunnel_registry: This replica's runner tunnel registry.
+    :param now: Epoch seconds to judge freshness against; defaults to now.
+    :returns: ``True`` when a runner is bound and its tunnel is up.
+    """
+    if runner_id is None:
+        return False
+    if tunnel_registry.get(runner_id) is not None:
+        return True
+    # Another replica may hold the tunnel: it stamps ``runner_last_seen`` on
+    # connect and a periodic sweep, and clears it on graceful disconnect. An
+    # ungraceful death goes stale and self-corrects after the TTL.
+    return runner_seen_is_fresh(runner_last_seen, now=now)
 
 
 async def _apply_liveness_to_items(
@@ -3387,17 +3505,21 @@ async def _persist_external_permission_mode_change(
     """
     Persist a pane-observed claude-native permission mode as a session label.
 
-    The forwarder reports startup and observed shifts separately: a saved
-    label can outlive the process that observed it. Unlike the PATCH path,
-    this needs no runner confirmation because the pane is the source.
+    A pane report is not an owner action. It may update the displayed mode,
+    report ``unknown`` after the debounce, and persist a downgrade to a safe
+    mode (``default``/``plan``). It never writes the owner launch memory or an
+    approval-skipping launch mode, which only an authenticated owner action
+    grants. A failed revision compare-and-set raises a conflict so the forwarder
+    retries, and the launch-args write re-reads the row first.
 
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
     :param conv: Conversation row for ``session_id`` at the route boundary.
-    :param body: Event body; ``data.permission_mode`` must be a mode the pane
-        footer can report (the switchable modes plus ``bypassPermissions``).
+    :param body: Event body; ``data.permission_mode`` must be ``unknown`` or a
+        mode the pane footer can report (the switchable modes plus ``bypassPermissions``).
     :param conversation_store: Store used to upsert the mode label.
     :returns: None.
-    :raises OmnigentError: If ``data.permission_mode`` is missing or unsupported.
+    :raises OmnigentError: If ``data.permission_mode`` is missing or unsupported,
+        or the stored mode changed under the report (a retryable conflict).
     """
     raw_mode = body.data.get("permission_mode")
     if not isinstance(raw_mode, str) or not raw_mode.strip():
@@ -3407,7 +3529,7 @@ async def _persist_external_permission_mode_change(
             code=ErrorCode.INVALID_INPUT,
         )
     mode = raw_mode.strip()
-    if mode not in _CLAUDE_NATIVE_READABLE_PERMISSION_MODES:
+    if mode != "unknown" and mode not in _CLAUDE_NATIVE_READABLE_PERMISSION_MODES:
         raise OmnigentError(
             "external_permission_mode_change requires data.permission_mode in "
             f"{sorted(_CLAUDE_NATIVE_READABLE_PERMISSION_MODES)}; got {mode!r}",
@@ -3420,7 +3542,9 @@ async def _persist_external_permission_mode_change(
     )
 
     if role_requires_approval(conv.labels):
-        role_permission_args("claude-native", mode)
+        # ``unknown`` is not a launch mode; the role's stored args are still validated.
+        if mode != "unknown":
+            role_permission_args("claude-native", mode)
         role_relaunch_args("claude-native", conv.labels, conv.terminal_launch_args)
 
     # Legacy forwarders omit provenance; their reports may be passive startup
@@ -3431,25 +3555,76 @@ async def _persist_external_permission_mode_change(
             "external_permission_mode_change requires data.initial_observation to be a boolean",
             code=ErrorCode.INVALID_INPUT,
         )
+    if mode == "unknown":
+        if conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY) != mode:
+            changed = await asyncio.to_thread(
+                conversation_store.set_labels_if_match,
+                session_id,
+                {
+                    _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: conv.labels.get(
+                        _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
+                    ),
+                    _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY: conv.labels.get(
+                        _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY
+                    ),
+                },
+                {
+                    _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: mode,
+                    _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY: secrets.token_hex(16),
+                },
+            )
+            if not changed:
+                raise OmnigentError(
+                    "external_permission_mode_change was based on a stale mode; retry",
+                    code=ErrorCode.CONFLICT,
+                )
+            _publish_permission_mode(session_id, mode)
+        return
+    # An observed mode may update the displayed mode and persist a downgrade to a
+    # safe mode. Owner launch memory and approval-skipping launch args are never
+    # written from a pane observation.
     merged_args = _merge_claude_permission_launch_args(
         conv.terminal_launch_args,
         mode,
         add_if_missing=not initial_observation,
     )
+    labels_to_set: dict[str, str] = {
+        _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY: secrets.token_hex(16)
+    }
+    if conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY) != mode:
+        labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY] = mode
+    changed = await asyncio.to_thread(
+        conversation_store.set_labels_if_match,
+        session_id,
+        {
+            _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: conv.labels.get(
+                _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
+            ),
+            _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY: conv.labels.get(
+                _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY
+            ),
+        },
+        labels_to_set,
+    )
+    if not changed:
+        raise OmnigentError(
+            "external_permission_mode_change was based on a stale mode; retry",
+            code=ErrorCode.CONFLICT,
+        )
+    if conv.terminal_launch_args != merged_args:
+        # Re-read after the label commit so args derived from the pre-commit
+        # snapshot cannot overwrite a newer owner selection.
+        fresh = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if fresh is None or fresh.terminal_launch_args != conv.terminal_launch_args:
+            merged_args = conv.terminal_launch_args
     if conv.terminal_launch_args != merged_args:
         await asyncio.to_thread(
-            conversation_store.update_conversation,
+            conversation_store.update_conversation_with_changes,
             session_id,
             terminal_launch_args=merged_args,
         )
-    if conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY) == mode:
-        return
-    await asyncio.to_thread(
-        conversation_store.set_labels,
-        session_id,
-        {_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: mode},
-    )
-    _publish_permission_mode(session_id, mode)
+    if _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in labels_to_set:
+        _publish_permission_mode(session_id, mode)
 
 
 async def _persist_external_codex_approval_mode_change(
@@ -3578,24 +3753,78 @@ def _strip_claude_permission_launch_arg(args: list[str]) -> tuple[list[str], boo
     return stripped, had_flag
 
 
+def _claude_native_args_pin_mode(args: list[str] | None) -> str | None:
+    """Return the mode Claude Code launches in with *args*, using the launcher's parser."""
+    from omnigent.harnesses.claude_native.bridge import (  # noqa: FlagLocalImports
+        claude_launch_permission_mode,
+    )
+
+    return claude_launch_permission_mode(args)
+
+
+def _claude_native_owner_mode_from_args(args: list[str] | None) -> str | None:
+    """Return the approval-skipping or auto-accept mode explicitly selected in args, if any."""
+    mode = _claude_native_args_pin_mode(args)
+    return mode if mode in _CLAUDE_NATIVE_OWNER_PERMISSION_MODES else None
+
+
+def _labels_with_remembered_launch_mode(
+    labels: dict[str, str] | None, args: list[str] | None, *, explicitly_selected: bool
+) -> dict[str, str] | None:
+    """
+    Merge the remembered owner mode into a create's label map.
+
+    Only a trusted owner-controlled choice can create launch memory; launch
+    args alone do not establish it.
+
+    :param labels: The create's label map, or ``None``.
+    :param args: The create's validated launch args.
+    :param explicitly_selected: Whether the request supplied the choice.
+    :returns: The merged label map, or ``None`` when both are empty.
+    """
+    merged = dict(labels or {})
+    merged.pop(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY, None)
+    owner_mode = _claude_native_owner_mode_from_args(args) if explicitly_selected else None
+    if owner_mode is not None:
+        merged[_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY] = owner_mode
+    return merged or None
+
+
+def _remembered_claude_continuation_mode(
+    labels: dict[str, str], args: list[str] | None
+) -> str | None:
+    """Keep continuation provenance only while the source args still pin that mode."""
+    mode = labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY)
+    return mode if mode and _claude_native_owner_mode_from_args(args) == mode else None
+
+
+def _claude_launch_memory_labels_for_mode(conv: Conversation, mode: str) -> dict[str, str] | None:
+    """Remember a confirmed owner selection, clearing memory for safe modes."""
+    wanted = mode if mode in _CLAUDE_NATIVE_OWNER_PERMISSION_MODES else ""
+    current = conv.labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY) or ""
+    return {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: wanted} if current != wanted else None
+
+
 def _merge_claude_permission_launch_args(
     existing_args: list[str] | None,
     mode: str,
     *,
     add_if_missing: bool = False,
 ) -> list[str] | None:
-    """Persist a Claude permission mode in the args used for relaunch.
+    """Persist only a safe-mode downgrade observed in the pane.
 
-    Explicit selections and observed live transitions add the flag even if
-    launch used a settings default. An initial footer observation only updates
-    an existing flag, so merely observing startup does not pin that default.
-    Selecting Manual pins ``default`` too: a selection overrides later settings edits.
+    An observed mode other than ``default`` or ``plan`` never reaches the launch
+    args: it is honored for the live session alone, and relaunching into it
+    needs the owner's authenticated choice. ``add_if_missing`` is false for a
+    startup observation, which must not pin a mode the owner never selected.
 
     :param existing_args: Current launch args, or ``None``.
-    :param mode: Confirmed permission mode, e.g. ``"auto"``.
+    :param mode: Observed permission mode, e.g. ``"plan"``.
     :param add_if_missing: Whether a mode selection requires adding the flag.
     :returns: Updated args preserving other flags, or the unchanged input.
     """
+    if mode not in {"default", "plan"}:
+        return existing_args
     stripped, had_flag = _strip_claude_permission_launch_arg(list(existing_args or ()))
     if not had_flag and not add_if_missing:
         return existing_args
@@ -3655,13 +3884,43 @@ def _drop_claude_launch_args_from_another_host(
     source_host_id = routing_host_id(source, conversation_store)
     if copied != source_args or source_host_id is None or source_host_id == conv.host_id:
         return conv
-    mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
-    kept: list[str] = (
-        ["--permission-mode", mode]
-        if mode is not None and mode in _CLAUDE_NATIVE_PERMISSION_MODES
-        else []
+    # The pane's observed mode can only lower the rebuilt mode. An approval-skipping
+    # mode comes from owner memory that matches the stored args, or from the stored
+    # args alone when no memory exists.
+    observed = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+    stored_mode = _claude_native_args_pin_mode(conv.terminal_launch_args)
+    remembered = conv.labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY)
+    memory_absent = _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY not in conv.labels
+    if observed in {"default", "plan"}:
+        mode: str | None = observed
+    elif (
+        remembered
+        and remembered in _CLAUDE_NATIVE_PERMISSION_MODES
+        and remembered == _claude_native_owner_mode_from_args(conv.terminal_launch_args)
+    ):
+        mode = remembered
+    elif (memory_absent and stored_mode in {"auto", "acceptEdits"}) or stored_mode in {
+        "default",
+        "plan",
+    }:
+        mode = stored_mode
+    else:
+        mode = None
+    kept: list[str] = ["--permission-mode", mode] if mode is not None else []
+    # Absent memory is not revoked: an explicit revocation would turn a retained legacy
+    # auto or acceptEdits into default. Any other rebuild clears the memory so a grant
+    # never outlives the args it matches.
+    keeps_memory = mode is not None and mode == remembered
+    result = conversation_store.update_conversation_with_changes(
+        conv.id,
+        terminal_launch_args=kept,
+        label_updates=(
+            {}
+            if keeps_memory or memory_absent
+            else {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: ""}
+        ),
     )
-    return conversation_store.update_conversation(conv.id, terminal_launch_args=kept) or conv
+    return (result.conversation if result is not None else None) or conv
 
 
 def _pin_claude_permission_launch_args(
@@ -3960,10 +4219,23 @@ def _publish_elicitation_resolved(
     session_stream.publish(session_id, payload)
 
 
+# switch for attributing deferred runner wakes to
+# the responsible actor. On unless OMNIGENT_DEFERRED_WAKE_ACTOR is "0" (the runner reads the
+# same variable); "0" restores the owner attribution and drops the forwarded resolver.
+_DEFERRED_WAKE_ACTOR_ENV_VAR = "OMNIGENT_DEFERRED_WAKE_ACTOR"
+
+
+def deferred_wake_actor_enforced() -> bool:
+    """Whether deferred runner wakes are attributed to the actor responsible for them."""
+    return os.environ.get(_DEFERRED_WAKE_ACTOR_ENV_VAR, "1").strip() != "0"
+
+
 async def _forward_approval_to_runner(
     session_id: str,
     data: dict[str, Any],
     runner_router: RunnerRouter | None,
+    *,
+    resolved_by: str | None = None,
 ) -> None:
     """
     Forward an approval verdict to the session's bound runner.
@@ -3984,6 +4256,8 @@ async def _forward_approval_to_runner(
         "action": "accept"}``.
     :param runner_router: Router used to resolve the bound runner, or
         ``None`` in in-process setups (forward skipped).
+    :param resolved_by: Authenticated user who resolved it, sent beside ``data``
+        (which the client supplies) rather than inside it.
     """
     if data.get("action") in ("decline", "cancel"):
         runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
@@ -3994,7 +4268,15 @@ async def _forward_approval_to_runner(
     try:
         await runner_client.post(
             f"/v1/sessions/{session_id}/events",
-            json={"type": _APPROVAL_TYPE, "data": data},
+            json={
+                "type": _APPROVAL_TYPE,
+                "data": data,
+                **(
+                    {"resolved_by": resolved_by}
+                    if resolved_by and deferred_wake_actor_enforced()
+                    else {}
+                ),
+            },
             timeout=10.0,
         )
     except (httpx.HTTPError, ConnectionError):
@@ -6729,27 +7011,16 @@ def _codex_side_chat_resume_supported(
     return host is not None and CAP_CODEX_SIDE_CHAT_RESUME in host.hello.capabilities
 
 
-async def _runner_supports_side_chat_settings(
-    conv: Conversation,
-    conversation_store: ConversationStore,
+def _runner_supports_side_chat_settings(
+    parent: Conversation | None,
     tunnel_registry: TunnelRegistry | None,
 ) -> bool:
-    """Read the parent runner's advertised support; a child's runner binding may be stale."""
+    """Use the parent runner's advertised support; a child's runner binding may be stale."""
     from omnigent.harnesses.codex_native.side_chat import CAP_SIDE_CHAT_SETTINGS
 
-    if (
-        tunnel_registry is None
-        or not _is_codex_native_subagent(conv)
-        or not is_side_chat_child(conv.labels)
-        or not conv.parent_conversation_id
-    ):
+    if tunnel_registry is None or parent is None or not parent.runner_id:
         return False
-    parent = await asyncio.to_thread(
-        conversation_store.get_conversation, conv.parent_conversation_id
-    )
-    connection = (
-        tunnel_registry.get(parent.runner_id) if parent is not None and parent.runner_id else None
-    )
+    connection = tunnel_registry.get(parent.runner_id)
     return connection is not None and CAP_SIDE_CHAT_SETTINGS in connection.hello.capabilities
 
 
@@ -6771,6 +7042,9 @@ async def _get_runner_client_impl(
     *,
     conversation: Conversation | None = None,
     for_control: bool = False,
+    label_keys: tuple[str, ...] | None = None,
+    raise_wrong_replica: bool = False,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> httpx.AsyncClient | None:
     """
     Get an HTTP client for the runner bound to a session.
@@ -6784,6 +7058,8 @@ async def _get_runner_client_impl(
         ``None`` for in-process setups.
     :param conversation: An already-loaded conversation to reuse for routing.
     :param for_control: Route stop, interrupt, and teardown without admitting execution.
+    :param label_keys: Labels for control routing, including ancestor lookups.
+    :param raise_wrong_replica: Re-raise wrong-replica errors and default to routing labels.
     :returns: An ``httpx.AsyncClient`` pointed at the runner,
         or ``None`` if no runner is available.
     """
@@ -6797,12 +7073,21 @@ async def _get_runner_client_impl(
                 if for_control
                 else runner_router.client_for_session_resources
             )
+            if for_control:
+                if ancestry is not None:
+                    resolve = partial(resolve, ancestry=ancestry)
+                if label_keys is None and raise_wrong_replica:
+                    label_keys = ROUTING_LABEL_KEYS
+                if label_keys is not None:
+                    resolve = partial(resolve, label_keys=label_keys)
             if conversation is None:
                 routed = await asyncio.to_thread(resolve, session_id)
             else:
                 routed = await asyncio.to_thread(resolve, session_id, conversation=conversation)
             return routed.client
         except (LookupError, httpx.HTTPError, OmnigentError) as exc:
+            if raise_wrong_replica and isinstance(exc, WrongReplicaError):
+                raise
             if isinstance(exc, RuntimeSupportError) or (
                 isinstance(exc, OmnigentError) and exc.code == ErrorCode.RUNNER_CAPABILITY_MISMATCH
             ):
@@ -9087,6 +9372,54 @@ async def _persist_native_policy_notice(
         _publish_error_event(session_id, error)
 
 
+_DEFERRED_WAKE_NOT_RUN_CODE = "deferred_wake_not_run"
+_DEFERRED_WAKE_NOT_RUN_MESSAGE = (
+    "A wake-up set earlier in this session (a timer, background task, sub-agent result or "
+    "workflow answer) was not run, because the user it would run as can no longer edit this "
+    "session. Any results it would have announced are still in the session's inbox."
+)
+
+
+async def _persist_deferred_wake_not_run_notice(
+    session_id: str,
+    conversation_store: ConversationStore,
+) -> None:
+    """
+    Persist + publish the advisory recorded in place of a deferred wake that was not run.
+
+    Like :func:`_persist_native_policy_notice` it consumes no queued input and fails no
+    turn; it renders as a neutral notice (``level="info"``). It names no one, so other
+    readers of the session don't learn who lost access. Repeats collapse until the next
+    user message (see :func:`_relay_persist_error_once`).
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+    :param conversation_store: Store used for the durable append.
+    :returns: None.
+    """
+    error = ErrorData(
+        source="execution",
+        code=_DEFERRED_WAKE_NOT_RUN_CODE,
+        message=_DEFERRED_WAKE_NOT_RUN_MESSAGE,
+        # A notice, not a failure: no error card or sidebar error badge.
+        level="info",
+    )
+    persisted = await _relay_persist_error_once(
+        conversation_store,
+        session_id,
+        NewConversationItem(type="error", response_id=generate_task_id(), data=error),
+    )
+    if persisted != "persisted":
+        return
+    # Published as the stored item, like the workspace-recreated notice, so live clients
+    # render it at its info level rather than as a turn error.
+    latest = await asyncio.to_thread(
+        conversation_store.list_items, session_id, limit=1, order="desc"
+    )
+    for item in latest.data:
+        if isinstance(item.data, ErrorData) and item.data.code == _DEFERRED_WAKE_NOT_RUN_CODE:
+            _publish_external_conversation_item(session_id, item)
+
+
 def _extract_claude_native_runner_failure(resp: httpx.Response) -> str | None:
     """
     Return a harness failure message from a runner SSE response.
@@ -9515,7 +9848,13 @@ def _build_new_item(
         item_data["startup_options"] = {
             key: value
             for key, value in item_data["startup_options"].items()
-            if key not in {"factory_level_cap", "factory_source_session_id"}
+            if key
+            not in {
+                "user_authored",
+                "factory_level_cap",
+                "factory_source_session_id",
+                "factory_delivery",
+            }
         }
 
     if body.type == "terminal_command":
@@ -9588,6 +9927,9 @@ def _stable_id_reuse_is_exact_retry(
         )
     persisted_payload = persisted.data.model_dump(mode="json", by_alias=True)
     request_payload = item.data.model_dump(mode="json", by_alias=True)
+    for payload in (persisted_payload, request_payload):
+        if isinstance(options := payload.get("startup_options"), dict):
+            options.pop("user_authored", None)
     # A server stamps the runtime origin and an older or newer one may not, so a
     # retry must not read as a different body over that stamp alone.
     if {persisted_payload.get("origin"), request_payload.get("origin")} <= {
@@ -10175,266 +10517,6 @@ class _SessionEventDispatchResult:
     rejected: str | None = None
 
 
-def _extract_persistent_item_from_sse(
-    event: dict[str, Any],
-    response_id: str | None = None,
-) -> NewConversationItem | None:
-    """
-    Extract a persistable conversation item from a runner SSE event.
-
-    Returns a ``NewConversationItem`` for:
-
-    - ``response.output_item.done`` events carrying an assistant
-      message, function_call, or function_call_output.
-    - ``compaction`` events carrying a conversation summary from
-      the runner's compaction system.
-
-    Returns ``None`` for all other events (transient deltas, turn
-    lifecycle, compaction progress indicators, etc.).
-
-    :param event: Parsed SSE event dict from the runner stream.
-    :param response_id: Turn-scoped id from the most recent
-        ``response.in_progress`` event. All items persisted within
-        the same turn share this id so the web UI can group them
-        into a single bubble and pair function_calls with their
-        outputs. Falls back to a fresh uuid when unavailable.
-    :returns: A ``NewConversationItem`` ready for
-        ``conv_store.append()``, or ``None``.
-    """
-    import uuid
-
-    evt_type = event.get("type")
-
-    if evt_type == "compaction":
-        try:
-            data = parse_item_data("compaction", event)
-        except (ValueError, TypeError):
-            _logger.warning("Failed to parse compaction item from SSE")
-            return None
-
-        return NewConversationItem(
-            type="compaction",
-            response_id=f"compact_{uuid.uuid4().hex}",
-            data=data,
-        )
-
-    if evt_type != "response.output_item.done":
-        return None
-    item = event.get("item")
-    if not isinstance(item, dict):
-        return None
-    item_type = item.get("type")
-    if item_type not in ("message", "function_call", "function_call_output"):
-        return None
-    # Skip transient observed function_call events (status
-    # ``in_progress`` / ``action_required``).  Only ``completed``
-    # function_calls are durable — the scaffold emits them after
-    # the dispatch Future resolves.  Persisting interim statuses
-    # creates orphan conversation items whose spinners never
-    # resolve in the web UI.
-    if item_type == "function_call" and item.get("status") != "completed":
-        return None
-    try:
-        data = parse_item_data(item_type, item)
-    except (ValueError, TypeError):
-        _logger.warning(
-            "Failed to parse persistent item from SSE: %s",
-            item_type,
-        )
-        return None
-
-    return NewConversationItem(
-        type=item_type,
-        response_id=response_id or f"turn_{uuid.uuid4().hex}",
-        data=data,
-    )
-
-
-def _resource_event_item_from_sse(
-    session_id: str,
-    event: dict[str, Any],
-) -> NewConversationItem | None:
-    """
-    Build a ``resource_event`` conversation item from a runner SSE event.
-
-    The runner emits ``session.resource.created`` /
-    ``session.resource.deleted`` when an agent tool
-    (``sys_terminal_launch`` / ``sys_terminal_close``) materializes or
-    tears down a session resource mid-turn. The relay republishes the
-    raw event onto the live ``session_stream`` (so connected clients
-    update instantly); this helper produces the durable conversation
-    item so a client that reconnects mid-turn rediscovers the resource
-    in the snapshot — matching the REST resource path
-    (:func:`_publish_and_persist_resource_event`).
-
-    Returns ``None`` for every other event type, and for malformed
-    resource events (missing id / type) so a bad frame can't poison
-    the relay.
-
-    :param session_id: Session/conversation identifier,
-        e.g. ``"conv_abc123"``.
-    :param event: Parsed SSE event dict from the runner stream.
-    :returns: A ``resource_event`` :class:`NewConversationItem`, or
-        ``None``.
-    """
-    from omnigent.entities.conversation import ResourceEventData
-
-    evt_type = event.get("type")
-    if evt_type == "session.resource.created":
-        resource = event.get("resource")
-        if not isinstance(resource, dict):
-            return None
-        resource_id = resource.get("id")
-        resource_type = resource.get("type")
-    elif evt_type == "session.resource.deleted":
-        resource = None
-        resource_id = event.get("resource_id")
-        resource_type = event.get("resource_type")
-    else:
-        return None
-
-    # Require non-empty id/type. ``isinstance(x, str)`` alone admits
-    # ``""``, which would persist a malformed resource_event item the
-    # snapshot can't resolve back to a real resource. Drop the frame
-    # instead — the snapshot endpoint stays the source of truth.
-    if not resource_id or not isinstance(resource_id, str):
-        return None
-    if not resource_type or not isinstance(resource_type, str):
-        return None
-
-    return NewConversationItem(
-        type="resource_event",
-        response_id=session_id,
-        data=ResourceEventData(
-            event_type=evt_type,
-            resource_id=resource_id,
-            resource_type=resource_type,
-            resource=resource,
-        ),
-    )
-
-
-def _routing_decision_item_from_sse(
-    event: dict[str, Any],
-) -> NewConversationItem | None:
-    """
-    Build a ``routing_decision`` conversation item from a runner SSE event.
-
-    The runner's cost advisor emits a ``response.output_item.done`` with a
-    ``routing_decision`` item at the START of an advised turn (the
-    intelligent model router's pick). This produces the durable,
-    display-only transcript item so the pick survives reload at the right
-    position (BEFORE the turn's assistant output); the relay also
-    re-publishes a live event carrying the persisted item id so the live
-    chip and a turn-start snapshot refetch dedup by the same id (no
-    double render).
-
-    Returns ``None`` for every other event, and for a malformed routing
-    item (empty model) so a bad frame can't poison the relay.
-
-    :param event: Parsed SSE event dict from the runner stream.
-    :returns: A ``routing_decision`` :class:`NewConversationItem`, or
-        ``None``.
-    """
-    if event.get("type") != "response.output_item.done":
-        return None
-    item = event.get("item")
-    if not isinstance(item, dict) or item.get("type") != "routing_decision":
-        return None
-    try:
-        data = parse_item_data("routing_decision", item)
-    except (ValueError, TypeError):
-        _logger.warning("Failed to parse routing_decision item from SSE")
-        return None
-    # No turn response_id exists yet (emitted before response.in_progress),
-    # so stamp a fresh routing id — the chip renders as its own standalone
-    # line at turn start.
-    import uuid
-
-    return NewConversationItem(
-        type="routing_decision",
-        response_id=f"routing_{uuid.uuid4().hex}",
-        data=data,
-    )
-
-
-def _optional_error_text(value: object) -> str | None:
-    """Return *value* when it is a non-empty string, else ``None``."""
-    return value if isinstance(value, str) and value.strip() else None
-
-
-def _error_item_from_sse(
-    event: dict[str, Any],
-    response_id: str | None = None,
-) -> NewConversationItem | None:
-    """
-    Build a durable ``error`` item from a runner error SSE event.
-
-    The web UI already renders live ``response.error`` and
-    ``response.failed`` error payloads as real error banners. This
-    helper mirrors turn-scoped payloads into conversation history so the
-    banner survives refresh/reconnect.
-
-    A bare ``response.error`` emitted before ``response.in_progress`` is
-    a session/startup signal, not a transcript turn. Leaving it live-only
-    avoids creating an orphan banner at the top of the transcript; when
-    a user sends a message into the failed native terminal, the AP-side
-    fast-fail path records that user item and its sibling error in order.
-
-    :param event: Parsed runner SSE event.
-    :param response_id: Current response id, e.g. ``"resp_abc123"``.
-        ``None`` means no turn is active.
-    :returns: A ``type="error"`` item, or ``None`` when the event has
-        no structured error payload or is not tied to a turn.
-    """
-    evt_type = event.get("type")
-    raw_error: Any
-    source = event.get("source")
-    if evt_type == "response.error":
-        if response_id is None:
-            return None
-        raw_error = event.get("error")
-    elif evt_type == "response.failed":
-        raw_response = event.get("response")
-        raw_error = raw_response.get("error") if isinstance(raw_response, dict) else None
-        if raw_error is None:
-            raw_error = event.get("error")
-        source = event.get("source") or "execution"
-        if response_id is None and isinstance(raw_response, dict):
-            raw_response_id = raw_response.get("id")
-            if isinstance(raw_response_id, str) and raw_response_id:
-                response_id = raw_response_id
-    else:
-        return None
-    if response_id is None:
-        return None
-    if not isinstance(raw_error, dict):
-        return None
-    raw_code = raw_error.get("code")
-    raw_message = raw_error.get("message")
-    if not isinstance(raw_code, str) or not raw_code.strip():
-        return None
-    if not isinstance(raw_message, str) or not raw_message.strip():
-        return None
-    if source not in ("llm", "execution", "tool", "harness"):
-        source = "execution"
-    return NewConversationItem(
-        type="error",
-        response_id=response_id,
-        data=ErrorData(
-            source=source,
-            code=raw_code,
-            message=raw_message,
-            # A classified failure's headline and next step must survive a
-            # reload, or the card loses its sign-in link once it comes from
-            # history instead of the live stream.
-            title=_optional_error_text(raw_error.get("title")),
-            cause=_optional_error_text(raw_error.get("cause")),
-            remediation=_optional_error_text(raw_error.get("remediation")),
-        ),
-    )
-
-
 async def _relay_persist_error_once(
     conversation_store: ConversationStore | None,
     session_id: str,
@@ -10699,8 +10781,8 @@ async def _flush_relay_text(
     """
     if not text_acc:
         return None
-    text = "".join(text_acc)
-    if not text.strip():
+    text = normalized_assistant_text(text_acc)
+    if not text:
         # Whitespace-only: nothing worth persisting. Drop it so it neither
         # accumulates into the next segment nor replays as an empty bubble.
         text_acc.clear()
@@ -10730,22 +10812,8 @@ async def _flush_relay_text(
         # DENY could flip to ALLOW and leak the original text.
         text_acc[:] = [text]
         _publish_policy_deny(session_id, deny_reason)
-    import uuid
-
     try:
-        item = NewConversationItem(
-            type="message",
-            response_id=response_id or f"turn_{uuid.uuid4().hex}",
-            data=parse_item_data(
-                "message",
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "agent": model_id or "unknown",
-                    "content": [{"type": "output_text", "text": text}],
-                },
-            ),
-        )
+        item = assistant_text_item(text, response_id, model_id)
         persisted = await asyncio.to_thread(conversation_store.append, session_id, [item])
     except Exception:  # noqa: BLE001
         # Keep text_acc + the in-flight buffer so the narration isn't lost:
@@ -10974,8 +11042,14 @@ def _filesystem_attachment_in_history(
     retained = up_to_response_id is None and before_item_id is None
     items_after: str | None = None
     while True:
+        # A fork cutoff can land on any item. Once inside the retained
+        # history, only messages can reference the files we check here.
         page = conversation_store.list_items(
-            session_id, limit=1000, after=items_after, order="desc"
+            session_id,
+            limit=1000,
+            after=items_after,
+            order="desc",
+            type="message" if retained else None,
         )
         for item in page.data:
             if item.response_id == up_to_response_id:
@@ -11661,6 +11735,7 @@ async def _stream_live_events(
     viewer_user_id: str | None = None,
     viewer_idle: bool = False,
     presence_root_id: str | None = None,
+    viewer_owns_session: Callable[[], Awaitable[bool]] | None = None,
 ) -> AsyncIterator[str]:
     """
     Yield SSE-formatted events from the conversation's live stream.
@@ -11729,6 +11804,9 @@ async def _stream_live_events(
         viewers of different agents/sub-agents in one session see
         each other. Required when *viewer_user_id* is set; ignored
         otherwise.
+    :param viewer_owns_session: Whether this viewer owns the session, asked at most
+        once, when a browser action names its bound desktop. Only the owner sees that
+        device; ``None`` shows it to no one.
     :returns: An async iterator of SSE message strings.
     :raises ValueError: If *viewer_user_id* is set without
         *presence_root_id* — a per-conversation presence scope would
@@ -11745,6 +11823,7 @@ async def _stream_live_events(
         presence_token = presence.connect(
             presence_root_id, session_id, viewer_user_id, viewer_idle
         )
+    owns_session: bool | None = None
     try:
         # ``aclosing`` propagates outer ``aclose`` into ``subscribe``;
         # a bare ``async for`` would leave the subscriber slot until GC.
@@ -11771,6 +11850,16 @@ async def _stream_live_events(
                 # Validated and encoded once per published event, then shared
                 # by every viewer of the session.
                 wire = _shared_sse_encodings.encode(event, event_type)
+                if event_type == "browser.action_request" and event.get("bound_device"):
+                    if owns_session is None:
+                        owns_session = viewer_owns_session is not None and (
+                            await viewer_owns_session()
+                        )
+                    if not owns_session:
+                        # A read-only viewer or an editor doesn't learn the owner's device.
+                        wire = _shared_sse_encodings.encode(
+                            event, event_type, without_bound_device=True
+                        )
                 if event_type == "session.child_session.updated":
                     try:
                         await require_session_scope(
@@ -12304,6 +12393,8 @@ def _session_live_permission_mode(conv: Conversation) -> tuple[str, str] | None:
     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 
     mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+    if mode == "unknown":
+        mode = "default"
     mode = mode or claude_launch_permission_mode(list(conv.terminal_launch_args or []))
     if not mode:
         return None
@@ -12475,7 +12566,9 @@ def _reject_server_reserved_label_seed(
     """
     if not labels:
         return
+    from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
     from omnigent.stores.conversation_store import (
+        CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
         STUCK_LABEL_KEY,
         STUCK_NOTIFIED_LABEL_KEY,
     )
@@ -12486,6 +12579,18 @@ def _reject_server_reserved_label_seed(
             if not at_creation:
                 raise OmnigentError("Startup state is server-owned", code=ErrorCode.INVALID_INPUT)
             # Native /clear copies its predecessor's snapshot labels.
+            del labels[key]
+        elif normalized_key.startswith(SERVER_OWNED_LABEL_PREFIX):
+            # The Chrome browser's labels (binding, provenance marks and stamps) are all
+            # server-owned.
+            if not at_creation:
+                raise OmnigentError(
+                    "The Chrome browser's desktop binding is set through its own route"
+                    if key == CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
+                    else f"label {key!r} is server-internal and cannot be set by clients",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            # A /clear copies the source's labels; the server sets these on a new session.
             del labels[key]
     if STUCK_LABEL_KEY in labels or STUCK_NOTIFIED_LABEL_KEY in labels:
         raise OmnigentError(
@@ -12533,6 +12638,7 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_SOURCE_LABEL_KEY,
         SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
         SIDE_CHAT_SOURCE_LABEL_KEY,
+        SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
     )
 
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
@@ -12610,6 +12716,13 @@ def _reject_server_reserved_label_seed(
             code=ErrorCode.INVALID_INPUT,
         )
 
+    if SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY in labels:
+        raise OmnigentError(
+            f"label {SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY!r} is server-internal"
+            " and cannot be set by clients",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
     if WORKTREE_ROOT_LABEL_KEY in labels:
         raise OmnigentError(
             f"label {WORKTREE_ROOT_LABEL_KEY!r} is server-internal and cannot be set by clients",
@@ -12621,6 +12734,21 @@ def _reject_server_reserved_label_seed(
         raise OmnigentError(
             f"label {_TURN_ACTOR_LABEL!r} is server-internal and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
+        )
+    # Permission state is server-owned: a copied value on create grants nothing,
+    # and a client may not set it on an existing session.
+    server_permission_keys = (
+        _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
+        _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY,
+    )
+    if at_creation:
+        for key in server_permission_keys:
+            labels.pop(key, None)
+    elif _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in labels or any(
+        key in labels for key in server_permission_keys
+    ):
+        raise OmnigentError(
+            "permission-mode labels are server-internal", code=ErrorCode.INVALID_INPUT
         )
     reject_level_cap_labels(labels)
     # The browser-tool mode is fixed at creation: from the app's header, or the
@@ -13292,7 +13420,7 @@ def _child_session_summary_from_conversation(
         repeated.
     :returns: A populated :class:`ChildSessionSummary`.
     """
-    display_title = title_without_closed_marker(conv.title)
+    display_title = title_without_closed_marker(conv.title, conversation_id=conv.id)
     # Child sessions aren't pinnable (the pin affordance lives on top-level
     # sidebar rows only), but strip any per-user ``omnigent.pinned.<user>`` keys
     # defensively so a shared child's summary can never expose another viewer's
@@ -13300,9 +13428,12 @@ def _child_session_summary_from_conversation(
     raw_labels = {
         k: v
         for k, v in conv.labels.items()
-        if not k.startswith((f"{PINNED_LABEL_KEY}.", f"{MUTED_LABEL_KEY}."))
+        # Nor the Chrome browser's server-owned labels, the owner's desktop among them.
+        if not k.startswith(
+            (f"{PINNED_LABEL_KEY}.", f"{MUTED_LABEL_KEY}.", SERVER_OWNED_LABEL_PREFIX)
+        )
     }
-    labels = labels_with_closed_status(raw_labels, conv.title)
+    labels = labels_with_closed_status(raw_labels, conv.title, conversation_id=conv.id)
     tool: str | None
     session_name: str | None
     if _is_codex_native_subagent(conv):
@@ -14425,6 +14556,9 @@ __all__ = [
     "_canonical_tool_input",
     "_child_session_current_task_status_from_cached_status",
     "_child_session_summary_from_conversation",
+    "_claude_launch_memory_labels_for_mode",
+    "_claude_native_args_pin_mode",
+    "_claude_native_owner_mode_from_args",
     "_claude_native_remember_host",
     "_claude_subagent_display_tool",
     "_clear_model_options_hold",
@@ -14483,6 +14617,7 @@ __all__ = [
     "_is_codex_native_subagent",
     "_is_devin_native_subagent",
     "_is_kiro_native_session",
+    "_labels_with_remembered_launch_mode",
     "_last_task_error_from_labels",
     "_last_task_error_runner_id_from_labels",
     "_latest_assistant_text_from_store",
@@ -14584,6 +14719,7 @@ __all__ = [
     "_reject_server_reserved_label_seed",
     "_relay_persist",
     "_relay_persist_error_once",
+    "_remembered_claude_continuation_mode",
     "_remove_session_worktree_best_effort",
     "_repl_terminal_ui_labels",
     "_replace_text_in_message_body",
@@ -14644,4 +14780,5 @@ __all__ = [
     "cancel_managed_launch_tasks",
     "cost_display_hidden",
     "prefetch_session_routing_catalogs",
+    "runner_tunnel_is_up",
 ]

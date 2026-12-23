@@ -11,8 +11,8 @@ import re
 import time
 import weakref
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Coroutine
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, Literal, NamedTuple
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -33,6 +33,7 @@ from omnigent.entities.conversation import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runtime import pending_inputs
 from omnigent.server.feature_flags import Feature, factory_may_be_enabled, resolve_feature_flags
 from omnigent.server.host_registry import HostConnection, HostRegistry
@@ -46,6 +47,7 @@ from omnigent.server.scheduled.telemetry import (
     start_fire_stage,
 )
 from omnigent.server.schemas import ErrorDetail, SessionEventInput, SessionStartupInput
+from omnigent.server.session_wake import start_session_wake
 from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, parse_automatic_expiry
 from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
@@ -62,6 +64,11 @@ from omnigent.stores.conversation_store import (
     LabelChange,
     StartupAttemptSuperseded,
     runner_seen_is_fresh,
+)
+from omnigent.stores.factory_delivery import (
+    FactoryDeliveryCollision,
+    FactoryDeliveryDeferred,
+    delivery_matches,
 )
 from omnigent.stores.host_store import host_is_live
 from omnigent.util.backoff import retry_delay
@@ -294,6 +301,9 @@ class StartupInputContext:
     factory_source_session_id: str | None = None
     #: Set when a native continuation had closed the session's queue at the claim.
     deferred: bool = False
+    # Automation can record a sender without being a person's input.
+    user_authored: bool = False
+    waiting_inputs: Sequence[ConversationItem] = ()
 
     async def is_disconnected(self) -> bool:
         return False
@@ -448,6 +458,13 @@ class StartupInputContext:
         )
 
 
+@dataclass(kw_only=True)
+class InterruptContext(StartupInputContext):
+    """Rows loaded while checking project membership for this interrupt."""
+
+    ancestry: dict[str, Conversation | None]
+
+
 StartupDispatch = Callable[
     [StartupInputContext, str, SessionEventInput], Coroutine[Any, Any, dict[str, bool | str]]
 ]
@@ -503,6 +520,7 @@ async def deliver_turn(
     automatic: str | None = None,
     label_keys: tuple[str, ...] | None = None,
     delivery_claim: DeliveryClaim | None = None,
+    factory_delivery: bool = False,
 ) -> bool | None:
     """Accept a turn, preserving the delivered/saved, drop and retry results."""
     result = await deliver_turn_result(
@@ -515,8 +533,27 @@ async def deliver_turn(
         automatic=automatic,
         label_keys=label_keys,
         delivery_claim=delivery_claim,
+        factory_delivery=factory_delivery,
     )
     return True if isinstance(result, str) else result
+
+
+def _wake_held_turn(app: Any, inputs: ManagedStartupInputs, conv: Conversation) -> None:
+    """Start a background wake for a turn held for its sleeping host, deduped per session."""
+    start_session_wake(
+        conv,
+        app.state,
+        inputs.conversations,
+        getattr(app.state, "runner_router", None),
+        failure_message="Could not start session %s on a wake",
+    )
+
+
+def factory_input_saved(store: ConversationStore, session_id: str, input_id: str) -> bool:
+    """Recognize saved input only after its destination becomes ineligible."""
+    return store.get_item(session_id, input_id) is not None or store.factory_delivery_saved(
+        session_id, input_id
+    )
 
 
 async def deliver_turn_result(
@@ -530,6 +567,7 @@ async def deliver_turn_result(
     automatic: str | None = None,
     label_keys: tuple[str, ...] | None = None,
     delivery_claim: DeliveryClaim | None = None,
+    factory_delivery: bool = False,
 ) -> Literal["delivering", "saved", False] | None:
     """Save *text* as the session's next user turn and start delivering it.
 
@@ -539,33 +577,66 @@ async def deliver_turn_result(
 
     :returns: The accepted state, False to drop, or None to retry later.
     """
+    factory_delivery = factory_delivery and _feature_enabled(app, Feature.FACTORY_DIGEST_WRITES)
+    candidate = NewConversationItem(
+        type="message",
+        response_id=PENDING_INPUT_RESPONSE_ID,
+        created_by=user_id,
+        data=MessageData(role="user", content=[{"type": "input_text", "text": text}]),
+    )
     local = inputs.drains_here(app, conv)
+    held = False
     if not local:
         if conv.archived or conv.agent_id is None:
             return False
-        saved = await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id)
+
+        def load_saved_input() -> ConversationItem | None:
+            saved = inputs.conversations.get_item(conv.id, stable_id)
+            if saved is not None and factory_delivery and not delivery_matches(saved, candidate):
+                raise FactoryDeliveryCollision()
+            return saved
+
+        saved = await asyncio.to_thread(load_saved_input)
         if saved is not None and saved.response_id != PENDING_INPUT_RESPONSE_ID:
-            return "delivering"
+            return "saved"
         flags = getattr(app.state, "feature_flags", None)
-        if not (
-            getattr(app.state, "host_sharded", False)
-            and flags is not None
-            and factory_may_be_enabled(flags)
-        ):
-            return None
         host_store = getattr(app.state, "host_store", None)
-        remote = False
-        if conv.host_id and inputs.hosts.get(conv.host_id) is None and host_store is not None:
-            remote = await asyncio.to_thread(host_store.is_online, conv.host_id)
-        if not remote and conv.runner_id:
-            liveness = await asyncio.to_thread(inputs.conversations.get_runner_liveness, conv.id)
-            remote = (
-                liveness is not None
-                and liveness[0] == conv.runner_id
-                and runner_seen_is_fresh(liveness[1])
-            )
-        if not remote:
+        sharded = getattr(app.state, "host_sharded", False)
+        if sharded and not (flags is not None and factory_may_be_enabled(flags)):
+            # Another replica may hold the host and this one can't tell: retry, as before.
             return None
+        remote = False
+        # Only a sharded deployment has other replicas that could hold the turn's host or runner.
+        if sharded:
+            if conv.host_id and inputs.hosts.get(conv.host_id) is None and host_store is not None:
+                remote = await asyncio.to_thread(host_store.is_online, conv.host_id)
+            if not remote and conv.runner_id:
+                liveness = await asyncio.to_thread(
+                    inputs.conversations.get_runner_liveness, conv.id
+                )
+                remote = (
+                    liveness is not None
+                    and liveness[0] == conv.runner_id
+                    and runner_seen_is_fresh(liveness[1])
+                )
+        if not remote:
+            if saved is not None and conv.host_id is not None:
+                # A held duplicate still needs its sleeping host to wake.
+                _wake_held_turn(app, inputs, conv)
+                return None
+            if factory_delivery and (
+                saved is not None
+                or await asyncio.to_thread(
+                    inputs.conversations.factory_delivery_saved,
+                    conv.id,
+                    stable_id,
+                    candidate=candidate,
+                )
+            ):
+                return "saved"
+            if conv.host_id is None:
+                return None
+            held = True
     event = SessionEventInput(
         type="message",
         data={
@@ -575,6 +646,9 @@ async def deliver_turn_result(
         },
     )
     try:
+        factory_delivery = factory_delivery and _feature_enabled(
+            app, Feature.FACTORY_DIGEST_WRITES
+        )
         await inputs.enqueue(
             conv.id,
             event,
@@ -582,21 +656,39 @@ async def deliver_turn_result(
             headers=Headers(),
             first=False,
             automatic=automatic,
-            delivery_claim=delivery_claim,
+            user_authored=False,
+            # A held turn isn't delivered yet, so its caller's claim stays retryable.
+            delivery_claim=(
+                replace(delivery_claim, complete=False)
+                if held and delivery_claim is not None
+                else delivery_claim
+            ),
+            factory_delivery=factory_delivery,
         )
+    except FactoryDeliveryCollision:
+        raise
+    except FactoryDeliveryDeferred as exc:
+        _logger.warning("Factory delivery deferred: %s", exc)
+        raise
     except OmnigentError as exc:
         if exc.code != ErrorCode.CONFLICT:
             raise
-        # A conflict can also mean the queue refused this input before saving it.
-        saved = await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id)
-        if saved is None:
+        if factory_delivery:
+            _logger.warning("Factory delivery deferred: %s", exc)
             return None
+        # Legacy callers retry by id, including after their text or author changed.
+        if await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id) is None:
+            return None
+    if held:
+        # Pending until the saved turn is delivered: the retry returns "delivering" then.
+        _wake_held_turn(app, inputs, conv)
+        return None
     if not local:
         return "saved"
     started = await inputs.deliver_pending(
         app, conv.id, conv if label_keys is not None else None, label_keys=label_keys
     )
-    return "delivering" if started else None
+    return "delivering" if started else "saved"
 
 
 class ManagedStartupInputs:
@@ -725,9 +817,11 @@ class ManagedStartupInputs:
         headers: Headers,
         first: bool = True,
         automatic: str | None = None,
+        user_authored: bool = False,
         factory_level_cap: int | None = None,
         factory_source_session_id: str | None = None,
         delivery_claim: DeliveryClaim | None = None,
+        factory_delivery: bool = False,
     ) -> ConversationItem:
         """Save *event* as the session's next input, to be delivered in order.
 
@@ -770,8 +864,16 @@ class ManagedStartupInputs:
                     background_titles_enabled=background_session_titles_enabled(headers),
                     scheduled_run=current_scheduled_run(),
                     automatic=automatic,
+                    user_authored=user_authored
+                    and not (
+                        factory_delivery
+                        or headers.get(ORCHESTRATION_SOURCE_HEADER)
+                        or headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
+                        or event.workflow_run_id is not None
+                    ),
                     factory_level_cap=factory_level_cap,
                     factory_source_session_id=factory_source_session_id,
+                    factory_delivery=factory_delivery,
                 )
             }
         )
@@ -794,11 +896,14 @@ class ManagedStartupInputs:
                 factory_level_cap,
                 append,
             )
-        if saved[0].deduplicated and not _stable_id_reuse_is_exact_retry(saved[0], item):
-            raise OmnigentError(
-                "This input id already belongs to a different message",
-                code=ErrorCode.CONFLICT,
-            )
+        if saved[0].deduplicated:
+            if factory_delivery:
+                return saved[0]
+            if not _stable_id_reuse_is_exact_retry(saved[0], item):
+                raise OmnigentError(
+                    "This input id already belongs to a different message",
+                    code=ErrorCode.CONFLICT,
+                )
         if not first:
             conv = await asyncio.to_thread(
                 self.conversations.get_conversation,
@@ -1142,6 +1247,7 @@ class ManagedStartupInputs:
             after = None
             idle_delay = 0.25
             scan_busy = False
+            retried_failed_page = False
             while self.hosts.get(host_id) is connection:
                 if not _feature_enabled(app, Feature.HOST_SAVED_INPUT_SCAN):
                     return
@@ -1159,8 +1265,15 @@ class ManagedStartupInputs:
                             app, session_id, connection, housekeeping_enabled=housekeeping_enabled
                         )
                     after = next_after
+                    if after is None:
+                        retried_failed_page = False
                 except Exception:
                     _logger.exception("Unable to recover startup messages on host %s", host_id)
+                    # A scan that failed past its first page left sessions unscanned: retry it
+                    # soon, but only once, so a page that keeps failing backs off as usual.
+                    if after is not None and not retried_failed_page:
+                        scan_busy = True
+                        retried_failed_page = True
                     after = None
                 if after is None:
                     # Full pages alone must not reset the backoff for an idle host.
@@ -1457,7 +1570,9 @@ class ManagedStartupInputs:
                     if deliver is not None and (wait := self._closed_retry_wait(key)):
                         delay = wait
                     elif deliver is not None and key not in self._deliveries:
-                        await self._deliver(app, session_id, deliver, label_keys=label_keys)
+                        await self._deliver(
+                            app, session_id, deliver, label_keys=label_keys, waiting_inputs=items
+                        )
                         delay = self._closed_retry_wait(key) or None
                         # The next input may go out when this submission's hold ends.
                         if _feature_enabled(
@@ -1526,7 +1641,8 @@ class ManagedStartupInputs:
                 return False
             if head.status == "in_progress" and key not in self._deliveries:
                 task = asyncio.create_task(
-                    self._deliver(app, session_id, head), name=f"startup-input-{session_id}"
+                    self._deliver(app, session_id, head, waiting_inputs=items),
+                    name=f"startup-input-{session_id}",
                 )
                 self._deliveries[key] = task
             elif head.status == "incomplete":
@@ -1564,6 +1680,7 @@ class ManagedStartupInputs:
         item: ConversationItem,
         *,
         label_keys: tuple[str, ...] | None = None,
+        waiting_inputs: Sequence[ConversationItem] = (),
     ) -> None:
         options = (
             item.data.startup_options
@@ -1580,7 +1697,9 @@ class ManagedStartupInputs:
             scheduled_run_scope(options.scheduled_run if options else None, session_id=session_id),
         ):
             start_fire_stage("input_validation", session_id=session_id)
-            await self._deliver_scoped(app, session_id, item, label_keys=label_keys)
+            await self._deliver_scoped(
+                app, session_id, item, label_keys=label_keys, waiting_inputs=waiting_inputs
+            )
 
     async def _deliver_scoped(
         self,
@@ -1589,6 +1708,7 @@ class ManagedStartupInputs:
         item: ConversationItem,
         *,
         label_keys: tuple[str, ...] | None = None,
+        waiting_inputs: Sequence[ConversationItem] = (),
     ) -> None:
         if self.dispatch is None:
             return
@@ -1634,7 +1754,15 @@ class ManagedStartupInputs:
                 item.id,
                 factory_level_cap=options.factory_level_cap if options else None,
                 input_created_at=item.created_at,
+                waiting_inputs=waiting_inputs,
                 factory_source_session_id=options.factory_source_session_id if options else None,
+                user_authored=bool(
+                    options
+                    and options.user_authored
+                    and not (
+                        options.factory_delivery or options.automatic or options.scheduled_run
+                    )
+                ),
             )
             event = SessionEventInput(
                 type=item.type,
@@ -1905,6 +2033,7 @@ class ManagedStartupInputs:
                         user_id=user_id,
                         headers=Headers(),
                         first=False,
+                        user_authored=False,
                         delivery_claim=DeliveryClaim(
                             session_id, EXPIRED_AUTOMATIC_LABEL, raw, input_id
                         ),

@@ -51,6 +51,7 @@ from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from omnigent.host.chrome_browser_host import ChromeBrowserMode
+from omnigent.host.frames import MAX_REPORTED_COPY_SITES
 from omnigent.runner.chrome_browser import (
     CdpCommandError,
     connect_cdp,
@@ -232,6 +233,9 @@ class SignInCopyResult:
     :param domains_rejected: Listed sites with a cookie Chrome didn't keep.
     :param skipped: Cookies that couldn't be decrypted (not ``v10``, or a bad value).
     :param source_profile: The everyday Chrome profile's name, as Chrome shows it.
+    :param sites_total: For a copy of every site, how many sites it had; the site lists
+        then name at most :data:`MAX_REPORTED_COPY_SITES` of them.
+    :param sites_copied_total: For a copy of every site, how many have a cookie Chrome holds.
     """
 
     status: str
@@ -244,6 +248,8 @@ class SignInCopyResult:
     domains_rejected: tuple[str, ...] = ()
     skipped: int = 0
     source_profile: str | None = None
+    sites_total: int | None = None
+    sites_copied_total: int | None = None
 
     @classmethod
     def refused(cls, refusal: SignInCopyRefused) -> SignInCopyResult:
@@ -429,8 +435,9 @@ def _now_chrome_time() -> int:
     return (int(time.time()) + _CHROME_EPOCH_OFFSET_S) * 1_000_000
 
 
-def read_cookie_rows(copied: Path, domains: Sequence[str]) -> list[CookieRow]:
-    """Read the unexpired cookies of *domains* from *copied*, a private copy of the database.
+def read_cookie_rows(copied: Path, domains: Sequence[str] | None) -> list[CookieRow]:
+    """Read the unexpired cookies of *domains* (every site's when None) from *copied*, a
+    private copy of the database.
 
     Session cookies are kept: they work until the host's Chrome next restarts.
     Partitioned cookies are left out, since set without their partition they
@@ -447,7 +454,7 @@ def read_cookie_rows(copied: Path, domains: Sequence[str]) -> list[CookieRow]:
     try:
         connection.execute("PRAGMA query_only = ON")
         columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(cookies)")}
-        where, params = domain_filter(domains)
+        where, params = ("1", []) if domains is None else domain_filter(domains)
         where = f"({where}) AND (expires_utc = 0 OR expires_utc > ?)"
         params = [*params, _now_chrome_time()]
         if "top_frame_site_key" in columns:
@@ -731,8 +738,13 @@ class _Plan:
     skipped: int
 
 
-def plan_cookies(rows: Sequence[CookieRow], domains: Sequence[str], key: bytes) -> _Plan:
-    """Decrypt *rows* into DevTools cookies, counting the ones that don't decrypt."""
+def plan_cookies(
+    rows: Sequence[CookieRow], sites_of: Callable[[CookieRow], list[str]], key: bytes
+) -> _Plan:
+    """Decrypt *rows* into DevTools cookies, counting the ones that don't decrypt.
+
+    :param sites_of: The sites a row counts for.
+    """
     cookies: list[dict[str, Any]] = []
     sites: list[list[str]] = []
     skipped = 0
@@ -743,8 +755,13 @@ def plan_cookies(rows: Sequence[CookieRow], domains: Sequence[str], key: bytes) 
             skipped += 1
             continue
         cookies.append(devtools_cookie(row, value))
-        sites.append([domain for domain in domains if cookie_in_site(row.host_key, domain)])
+        sites.append(sites_of(row))
     return _Plan(cookies, sites, skipped)
+
+
+def _own_site(row: CookieRow) -> list[str]:
+    """A cookie's own site, as a copy of every site counts it: linear, with no matching."""
+    return [row.host_key.removeprefix(".")]
 
 
 async def _connect_browser(cdp_url: str) -> CdpConnection:
@@ -829,12 +846,21 @@ class SignInCopier:
         )
 
     async def copy(
-        self, session_id: str, domains: Sequence[str] | None = None
+        self, session_id: str, domains: Sequence[str] | None = None, *, all_sites: bool = False
     ) -> SignInCopyResult:
-        """Copy the cookies of *domains* (the setting's when None) into the host's Chrome."""
+        """Copy the cookies of *domains* (the setting's when None) into the host's Chrome.
+
+        With *all_sites*, every site the everyday Chrome has, each cookie counted for its own.
+        """
         not_now = self._not_now()
         if not_now is not None:
             return not_now
+        if all_sites:
+            self._copying = True
+            try:
+                return await self._run(session_id, None)
+            finally:
+                self._copying = False
         try:
             chosen = tuple(
                 normalize_sign_in_domains(self._setting() if domains is None else domains)
@@ -864,27 +890,43 @@ class SignInCopier:
                 self._keychain_retry_at = self._clock() + KEYCHAIN_COOLDOWN_S
             raise
 
-    async def _run(self, session_id: str, domains: tuple[str, ...]) -> SignInCopyResult:
+    async def _run(self, session_id: str, wanted: tuple[str, ...] | None) -> SignInCopyResult:
         try:
-            source, rows = await asyncio.to_thread(self._read_rows, domains)
+            source, rows = await asyncio.to_thread(self._read_rows, wanted)
         except SignInCopyRefused as refused:
             return SignInCopyResult.refused(refused)
-        without = tuple(
-            domain
-            for domain in domains
-            if not any(cookie_in_site(row.host_key, domain) for row in rows)
-        )
+        every_site = wanted is None
+        if every_site:
+            # Each cookie counts for its own site, so nothing is matched and none is missing.
+            domains = tuple(sorted({_own_site(row)[0] for row in rows}))
+            without: tuple[str, ...] = ()
+
+            def sites_of(row: CookieRow) -> list[str]:
+                return _own_site(row)
+        else:
+            domains = wanted or ()
+            without = tuple(
+                domain
+                for domain in domains
+                if not any(cookie_in_site(row.host_key, domain) for row in rows)
+            )
+
+            def sites_of(row: CookieRow) -> list[str]:
+                return [domain for domain in domains if cookie_in_site(row.host_key, domain)]
+
         result = SignInCopyResult(
             COPY_OK,
-            domains=domains,
+            domains=domains[:MAX_REPORTED_COPY_SITES] if every_site else domains,
             domains_without_cookies=without,
             source_profile=source.display_name,
+            sites_total=len(domains) if every_site else None,
+            sites_copied_total=0 if every_site else None,
         )
         if not rows:
             # Nothing to add, so the Keychain isn't asked either.
             return result
         try:
-            plan = plan_cookies(rows, domains, cookie_key(await self._password()))
+            plan = plan_cookies(rows, sites_of, cookie_key(await self._password()))
         except SignInCopyRefused as refused:
             return SignInCopyResult.refused(refused)
         result = dataclasses.replace(result, skipped=plan.skipped)
@@ -916,14 +958,24 @@ class SignInCopier:
             len(domains),
             session_id,
         )
+        domains_copied = tuple(domain for domain in domains if domain in copied_sites)
+        if every_site:
+            # Totals, and at most a page of names: every site can be thousands.
+            return dataclasses.replace(
+                result,
+                copied=sum(kept),
+                domains_copied=domains_copied[:MAX_REPORTED_COPY_SITES],
+                domains_rejected=tuple(rejected[:MAX_REPORTED_COPY_SITES]),
+                sites_copied_total=len(domains_copied),
+            )
         return dataclasses.replace(
             result,
             copied=sum(kept),
-            domains_copied=tuple(domain for domain in domains if domain in copied_sites),
+            domains_copied=domains_copied,
             domains_rejected=tuple(rejected),
         )
 
-    def _read_rows(self, domains: Sequence[str]) -> tuple[CookieSource, list[CookieRow]]:
+    def _read_rows(self, domains: Sequence[str] | None) -> tuple[CookieSource, list[CookieRow]]:
         source = self._find_source()
         # The snapshot is still encrypted, and it is gone once the rows are read.
         with tempfile.TemporaryDirectory(prefix="omnigent-cookies-") as workspace:

@@ -442,11 +442,6 @@ export function buildBubbles(
   // already-streaming `activeResponse` covers the in-process harnesses without
   // it, so this is null unless the session is running.
   const liveTurnId = sessionRunning ? newestAssistantTurnId(blocks) : null;
-  // Resolved over the whole transcript before any reuse decision: a create-time
-  // chip and the turn chip that repeats it verbatim are one verdict however far
-  // apart they landed, and whether the pair is still visible decides whether the
-  // cached prefix may be reused at all.
-  const superseded = supersededRoutingChips(blocks);
   if (cache === undefined) {
     return markContinuedTurns(
       walkBubbles(
@@ -456,7 +451,7 @@ export function buildBubbles(
         0,
         [],
         new Map(),
-        superseded,
+        supersededRoutingChips(blocks),
         liveTurnId,
       ).bubbles,
       activeResponse,
@@ -473,16 +468,24 @@ export function buildBubbles(
     return cache.bubbles;
   }
 
-  // Try the incremental path: reuse every finalized bubble (all but the
-  // last) and rebuild only from where the last cached bubble started.
-  const reuse = reusablePrefix(
-    blocks,
-    activeResponse,
-    interruptedResponses,
-    cache,
-    superseded,
-    liveTurnId,
-  );
+  // Only a change to a routing decision or its position can supersede a chip.
+  // A live preview can be replaced, so check both sides of the changed suffix.
+  const previous = cache.blocks;
+  const unchanged = previous ? commonBlockPrefix(previous, blocks) : 0;
+  const prefixMatches = unchanged >= cache.lastBubbleStart;
+  const superseded =
+    previous &&
+    prefixMatches &&
+    previous.length <= blocks.length &&
+    !hasRoutingDecision(previous, unchanged) &&
+    !hasRoutingDecision(blocks, unchanged)
+      ? cache.supersededChips
+      : supersededRoutingChips(blocks);
+
+  // A history prepend, edit or shorter transcript can invalidate the entire prefix.
+  const reuse = prefixMatches
+    ? reusablePrefix(blocks, activeResponse, interruptedResponses, cache, superseded, liveTurnId)
+    : null;
   if (reuse !== null) {
     const subIndexSeed = new Map<string, number>();
     for (const b of reuse.prefix) {
@@ -693,17 +696,24 @@ function hasAssistantContinuation(bubbles: Bubble[], from: number): boolean {
   return false;
 }
 
+function commonBlockPrefix(previous: AnyBlock[], next: AnyBlock[]): number {
+  if (previous === next) return next.length;
+  const length = Math.min(previous.length, next.length);
+  let index = 0;
+  while (index < length && previous[index] === next[index]) index += 1;
+  return index;
+}
+
+function hasRoutingDecision(blocks: AnyBlock[], from: number): boolean {
+  for (let index = from; index < blocks.length; index += 1) {
+    if (blocks[index]!.type === "routing_decision") return true;
+  }
+  return false;
+}
+
 /**
- * Decide whether `cache` can be reused as an append-only prefix of
- * the current `(blocks, activeResponse)`, and if so return the
- * reusable bubble prefix plus the block index to resume walking from.
- *
- * Reuse is valid only when (1) every block before the last cached
- * bubble is reference-identical in the new array — so an in-place edit
- * or history prepend forces a full rebuild — and (2) none of the
- * reused bubbles' lifecycle depends on `activeResponse` (i.e. no reused
- * assistant bubble matches the active response id), since that bubble's
- * rendered state could otherwise change without its blocks changing.
+ * Given unchanged blocks before the last cached bubble, check whether
+ * later blocks or lifecycle changes affect any of those earlier bubbles.
  *
  * :param superseded: create-time chips the current transcript drops, compared
  *     against the set the cached walk used.
@@ -721,11 +731,6 @@ function reusablePrefix(
     return null;
   }
   const startBlock = cache.lastBubbleStart;
-  // The new array must be at least as long as the finalized prefix region.
-  // Checked BEFORE any indexing below: a stale cache whose start points past
-  // a now-shorter block array (session switch, history reload) must bail to a
-  // full rebuild, not read off the end (crashes chipPendingBeforeRegion).
-  if (blocks.length < startBlock) return null;
   // A chip separated from its message by skippable blocks (claude-native's
   // injected `/model` echo) sits BEFORE the re-walk region, because the echo
   // opened its own bubble in between. Rebuild in full so the arriving message
@@ -736,11 +741,6 @@ function reusablePrefix(
   // applied by re-walking it. One rebuild on the frame the verdict flips; after
   // it the sets agree again and reuse resumes.
   if (supersededPrefixChanged(superseded, cache.supersededChips, startBlock)) return null;
-  // The finalized prefix region must be byte-for-byte (reference-for-
-  // reference) unchanged.
-  for (let j = 0; j < startBlock; j += 1) {
-    if (blocks[j] !== cache.blocks[j]) return null;
-  }
   // A tool_result appended since the last walk whose call has no
   // tool_group in the rewalk region folds into a FINALIZED prefix
   // bubble's card — reuse would render that card without its output.
@@ -798,6 +798,7 @@ function supersededPrefixChanged(
   cached: ReadonlySet<number>,
   startBlock: number,
 ): boolean {
+  if (next === cached) return false;
   for (const j of next) if (j < startBlock && !cached.has(j)) return true;
   for (const j of cached) if (j < startBlock && !next.has(j)) return true;
   return false;
