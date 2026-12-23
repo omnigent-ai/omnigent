@@ -274,9 +274,11 @@ export const NewProjectButton = memo(function NewProjectButton({
     !roleModesLoading &&
     permissionMode !== NO_RUN_ON_TARGET &&
     savedPermissionMode === undefined;
-  const permissionModeIssue = permissionModeUnavailable
-    ? "Choose a permission mode for this agent. The previous choice is not available for its harness."
-    : null;
+  const permissionModeIssue = !permissionModeUnavailable
+    ? null
+    : permissionModes.length === 0
+      ? "This agent doesn't use a permission mode. Clear the previous choice to continue."
+      : "Choose a permission mode for this agent. The previous choice is not available for its harness.";
   const projectLeadIssue =
     choosingFactoryAgent && agentId
       ? homeProjectLeadIssue({

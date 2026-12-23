@@ -508,6 +508,27 @@ describe("Factory project shared agent defaults", () => {
     });
   });
 
+  it("asks to clear a previous mode when the new agent uses none", async () => {
+    vi.stubGlobal("fetch", vi.fn(factoryRequests()));
+    openProject();
+    await chooseAgent("claude");
+    chooseDefault("permission-mode", "Plan");
+    await chooseAgent("kiro");
+    await waitFor(() =>
+      expect(
+        screen
+          .getAllByRole("alert")
+          .some((alert) =>
+            alert.textContent?.includes(
+              "This agent doesn't use a permission mode. Clear the previous choice to continue.",
+            ),
+          ),
+      ).toBe(true),
+    );
+    expect(screen.queryByText(/Choose a permission mode for this agent/)).toBeNull();
+    expect(screen.getByTestId("new-project-confirm")).toBeDisabled();
+  });
+
   it("resets model and effort on agent changes and clears the selected agent", async () => {
     vi.stubGlobal("fetch", vi.fn(factoryRequests()));
     openProject();
