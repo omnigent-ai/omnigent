@@ -37,6 +37,8 @@ class _FakeApi:
         self._cfg = SimpleNamespace(workspace_id=None)
         self.calls: list[dict[str, Any]] = []
         self.states: dict[str, list[str]] = {}
+        self.current_state: dict[str, str] = {}
+        self.files: dict[tuple[str, str], bytes] = {}
         self.exec_results: list[dict[str, Any]] = []
         self.errors: dict[tuple[str, str], Exception] = {}
 
@@ -54,13 +56,14 @@ class _FakeApi:
         headers: dict[str, str] | None = None,
         data: Any = None,
     ) -> dict[str, Any]:
+        contents = data.read() if data is not None else None
         self.calls.append(
             {
                 "method": method,
                 "path": path,
                 "query": query,
                 "body": body,
-                "data": data.read() if data is not None else None,
+                "data": contents,
                 "stream": data,
             }
         )
@@ -78,7 +81,17 @@ class _FakeApi:
                 raise NotFound(f"Sandbox '{sid}' not found")
             queue = self.states[sid]
             state = queue.pop(0) if len(queue) > 1 else queue[0]
+            self.current_state[sid] = state
             return {"name": f"sandboxes/{sid}", "status": {"state": state}}
+        if method == "POST" and path.endswith("/start"):
+            sid = path.split("/")[-2]
+            assert self.current_state[sid] == "SANDBOX_STATE_STOPPED"
+            self.set_states(sid, "SANDBOX_STATE_PENDING", "SANDBOX_STATE_RUNNING")
+        if method == "PUT" and path.endswith("/content"):
+            sid = path.split("/")[-2]
+            assert self.current_state[sid] == "SANDBOX_STATE_RUNNING"
+            assert query is not None and contents is not None
+            self.files[sid, query["path"]] = contents
         if method == "POST" and path.startswith(_EXEC_PREFIX):
             if self.exec_results:
                 return self.exec_results.pop(0)
@@ -113,7 +126,6 @@ def test_capabilities_declare_managed_resumable_terminable() -> None:
     caps = DatabricksSandboxLauncher().capabilities
     assert caps.managed_launch and caps.resume_stopped and caps.programmatic_terminate
     assert caps.streaming_exec and caps.foreground_exec
-    assert caps.file_copy
     assert not caps.cli_bootstrap and not caps.local_port_forward
     assert DatabricksSandboxLauncher.provider == "databricks"
 
@@ -188,8 +200,11 @@ def test_put_uploads_binary_file_and_closes_stream(tmp_path: Path, contents: byt
     local_file = tmp_path / "wheels.tgz"
     local_file.write_bytes(contents)
     api = _FakeApi()
+    api.current_state["sb-1"] = "SANDBOX_STATE_RUNNING"
 
-    _launcher(api).put("sb-1", local_file, "/tmp/files/wheels.tgz")
+    launcher = _launcher(api)
+    assert launcher.capabilities.file_copy
+    launcher.put("sb-1", local_file, "/tmp/files/wheels.tgz")
 
     (upload,) = api.calls
     assert upload["method"] == "PUT"
@@ -200,17 +215,16 @@ def test_put_uploads_binary_file_and_closes_stream(tmp_path: Path, contents: byt
     assert not api.exec_calls()
 
 
-def test_put_rejects_relative_destination_before_io(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("destination", "message"),
+    [("relative/path", "must be absolute"), ("/tmp/target", "could not upload")],
+)
+def test_put_rejects_invalid_paths_before_upload(
+    tmp_path: Path, destination: str, message: str
+) -> None:
     api = _FakeApi()
-    with pytest.raises(click.ClickException, match="must be absolute"):
-        _launcher(api).put("sb-1", tmp_path / "missing", "relative/path")
-    assert not api.calls
-
-
-def test_put_reports_missing_local_file_without_api_call(tmp_path: Path) -> None:
-    api = _FakeApi()
-    with pytest.raises(click.ClickException, match="could not upload"):
-        _launcher(api).put("sb-1", tmp_path / "missing", "/tmp/target")
+    with pytest.raises(click.ClickException, match=message):
+        _launcher(api).put("sb-1", tmp_path / "missing", destination)
     assert not api.calls
 
 
@@ -236,22 +250,20 @@ def test_put_maps_api_failures_and_closes_stream(
 
 
 @pytest.mark.parametrize("state", ["SANDBOX_STATE_RUNNING", "SANDBOX_STATE_STOPPED"])
-def test_cli_attach_validates_and_resumes_existing_sandbox(state: str) -> None:
+def test_cli_attach_makes_existing_sandbox_ready_for_upload(tmp_path: Path, state: str) -> None:
     api = _FakeApi()
-    api.set_states("sb-1", state, "SANDBOX_STATE_RUNNING")
+    api.set_states("sb-1", state)
     launcher = _launcher(api, launcher_class=mod.DatabricksSandboxCliLauncher)
+    local_file = tmp_path / "wheels.tgz"
+    local_file.write_bytes(b"payload")
 
     launcher.attach("sb-1")
+    launcher.put("sb-1", local_file, "/tmp/wheels.tgz")
 
+    assert api.files == {("sb-1", "/tmp/wheels.tgz"): b"payload"}
     starts = [call for call in api.calls if call["path"] == "/api/2.0/sandboxes/sb-1/start"]
     assert len(starts) == int(state == "SANDBOX_STATE_STOPPED")
     assert not any(call["path"] == "/api/2.0/sandboxes" for call in api.calls)
-
-
-def test_cli_attach_reports_deleted_sandbox() -> None:
-    launcher = _launcher(_FakeApi(), launcher_class=mod.DatabricksSandboxCliLauncher)
-    with pytest.raises(SandboxGoneError, match="no longer exists"):
-        launcher.attach("missing")
 
 
 def test_cli_wheel_install_uses_local_wheels_and_user_owned_tool_environment(
@@ -416,7 +428,6 @@ def test_resume_stopping_waits_for_stopped_then_starts() -> None:
         "SANDBOX_STATE_STOPPING",
         "SANDBOX_STATE_STOPPING",
         "SANDBOX_STATE_STOPPED",
-        "SANDBOX_STATE_RUNNING",
     )
     _launcher(api).resume("sb-1")
     starts = [c for c in api.calls if c["path"] == "/api/2.0/sandboxes/sb-1/start"]
@@ -432,9 +443,14 @@ def test_resume_tolerates_concurrent_start() -> None:
     _launcher(api).resume("sb-1")
 
 
-def test_resume_missing_sandbox_raises_gone() -> None:
-    with pytest.raises(SandboxGoneError):
-        _launcher(_FakeApi()).resume("sb-missing")
+@pytest.mark.parametrize("cli", [False, True], ids=["resume", "attach"])
+def test_missing_sandbox_raises_gone(cli: bool) -> None:
+    api = _FakeApi()
+    with pytest.raises(SandboxGoneError, match="no longer exists"):
+        if cli:
+            _launcher(api, launcher_class=mod.DatabricksSandboxCliLauncher).attach("sb-missing")
+        else:
+            _launcher(api).resume("sb-missing")
 
 
 @pytest.mark.parametrize(
@@ -601,18 +617,18 @@ def test_host_launch_logs_under_home_and_holds_a_lock() -> None:
 
 
 @pytest.mark.parametrize(
-    "call",
+    ("missing", "operation", "args"),
     [
-        lambda launcher: launcher.prepare(),
-        lambda launcher: launcher.is_running("sb-1"),
-        lambda launcher: launcher.resume("sb-1"),
-        lambda launcher: launcher.run("sb-1", "true"),
+        ("service", "prepare", ()),
+        ("service", "is_running", ("sb-1",)),
+        ("service", "resume", ("sb-1",)),
+        ("service", "run", ("sb-1", "true")),
+        ("upload_file", "prepare", ()),
+        ("upload_file", "is_running", ("sb-1",)),
     ],
-    ids=["prepare", "is_running", "resume", "run"],
 )
-@pytest.mark.parametrize("missing", ["service", "upload_file"])
 def test_incompatible_sandbox_sdk_asks_for_an_upgrade(
-    monkeypatch: pytest.MonkeyPatch, call: Any, missing: str
+    monkeypatch: pytest.MonkeyPatch, missing: str, operation: str, args: tuple[str, ...]
 ) -> None:
     import databricks.sdk.service
 
@@ -622,7 +638,7 @@ def test_incompatible_sandbox_sdk_asks_for_an_upgrade(
     else:
         monkeypatch.delattr(SandboxAPI, "upload_file")
     with pytest.raises(click.ClickException, match=r"databricks-sdk\[sandbox\]>=0\.159"):
-        call(DatabricksSandboxLauncher())
+        getattr(DatabricksSandboxLauncher(), operation)(*args)
 
 
 # ── Streaming exec ──────────────────────────────────────────────────────────

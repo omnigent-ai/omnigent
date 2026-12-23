@@ -364,10 +364,10 @@ redirecting your credentials to a different workspace.
 Then run `omnigent sandbox connect --provider databricks --sandbox-id <id>
 --server https://server.example.com` to start its host.
 
-Offline tests exercise CLI creation and native HTTP upload against a simulated
-Sandbox API, and run the installation shell command with a stand-in for `uv`.
-They do not verify live provisioning, package installation in a sandbox, or a
-host connection to a running server.
+The CLI test builds real wheels and uploads them to a local simulation of the
+Sandbox API. The build may access a package index. A separate shell test uses
+a stand-in for `uv`. These tests do not verify live provisioning, package
+installation in a sandbox, or a host connection to a running server.
 
 Local SDK authentication is restricted to the CLI launcher: server-managed
 sessions still require their owner's connected credential and never fall back
