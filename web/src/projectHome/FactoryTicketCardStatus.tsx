@@ -27,7 +27,11 @@ import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import { nativeCodingAgentForAgentName } from "@/lib/nativeCodingAgents";
 import { relativeTime } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
-import { FactoryCachedHarnessLabel } from "./FactoryHarnessLabel";
+import {
+  FactoryCachedHarnessLabel,
+  FactoryHarnessIcon,
+  useCachedFactoryHarness,
+} from "./FactoryHarnessLabel";
 import { FactoryAvatar } from "./FactoryAvatar";
 import {
   askAttentionText,
@@ -367,10 +371,10 @@ function sessionName(row: { name?: string | null; redacted?: boolean }): string 
 }
 
 /**
- * A linked session that isn't a role's: a neutral bot, not initials its title would make up.
+ * A linked session's harness icon, or a neutral bot when its harness isn't cached.
  * The filled, opaque disc still reads as an avatar when the stack half-covers it.
  */
-function SessionPlaceholderAvatar() {
+function SessionPlaceholderAvatar({ children }: { children?: ReactNode }) {
   return (
     <Avatar
       aria-hidden
@@ -378,9 +382,25 @@ function SessionPlaceholderAvatar() {
       className="size-5 bg-card-solid after:hidden"
     >
       <AvatarFallback className="bg-muted-foreground/15 text-muted-foreground">
-        <BotIcon aria-hidden className="size-3" />
+        {children ?? <BotIcon aria-hidden className="size-3" />}
       </AvatarFallback>
     </Avatar>
+  );
+}
+
+function TicketAgentAvatar({ agent }: { agent: NonNullable<TicketCardStatus["agents"]>[number] }) {
+  // Older servers leave out the role, so a named session keeps its initials.
+  const role = agent.identity_id !== null && !!agent.name;
+  const harness = useCachedFactoryHarness(role ? null : agent.session_id);
+  return role ? (
+    <FactoryAvatar
+      name={sessionName(agent)!}
+      colorKey={agent.identity_id ? apiRoleId(agent.identity_id) : undefined}
+    />
+  ) : (
+    <SessionPlaceholderAvatar>
+      {harness && <FactoryHarnessIcon agent={harness.agent} className="size-3" />}
+    </SessionPlaceholderAvatar>
   );
 }
 
@@ -513,10 +533,15 @@ export function TicketCardAgents({
   const agents = status.agents;
   const named = (agents ?? []).flatMap((agent) => {
     const name = sessionName(agent);
-    // Only a role's current session has initials; older servers leave out its role.
-    const roleless = agent.identity_id === null || !agent.name;
-    return name !== null ? [{ ...agent, name, roleless }] : [];
+    return name !== null ? [{ ...agent, name }] : [];
   });
+  const avatars = agents?.length
+    ? agents.map((agent) => ({
+        id: agent.session_id,
+        name: sessionName(agent) ?? "Linked session",
+        avatar: <TicketAgentAvatar agent={agent} />,
+      }))
+    : [{ id: "placeholder", name: "Linked session", avatar: <SessionPlaceholderAvatar /> }];
   const stale = isStale(status, now);
   const activity = cardActivity(status, now);
   const working = named.find((agent) =>
@@ -533,47 +558,32 @@ export function TicketCardAgents({
         </span>
       )}
       <span className="inline-flex shrink-0 items-center">
-        {named.length === 0 ? (
-          count
-        ) : (
-          <TooltipProvider delayDuration={0}>
-            {/* The screen reader text below names each agent and the count. */}
-            <AvatarStack
-              overlap
-              aria-hidden
-              data-testid="factory-card-agents"
-              overflowTestId="factory-card-agents-more"
-              countClassName="size-5 w-auto min-w-5 px-0.5 text-[0.5625rem] font-semibold"
-              items={named.map((agent) => ({
-                id: agent.session_id,
-                name: agent.name,
-                avatar: agent.roleless ? (
-                  <SessionPlaceholderAvatar />
-                ) : (
-                  <FactoryAvatar
-                    name={agent.name}
-                    colorKey={agent.identity_id ? apiRoleId(agent.identity_id) : undefined}
-                  />
-                ),
-              }))}
-              more={Math.max(0, total - named.length)}
-              tooltipProps={CARD_TOOLTIP_GUARDS}
-              tooltip={
-                <TicketAgentNames
-                  projectId={projectId}
-                  ticketId={ticketId}
-                  count={count}
-                  known={named}
-                  total={total}
-                  capped={capped}
-                />
-              }
-            />
-          </TooltipProvider>
-        )}
+        <TooltipProvider delayDuration={0}>
+          {/* The screen reader text below names each agent and the count. */}
+          <AvatarStack
+            overlap
+            aria-hidden
+            data-testid="factory-card-agents"
+            overflowTestId="factory-card-agents-more"
+            countClassName="size-5 w-auto min-w-5 px-0.5 text-[0.5625rem] font-semibold"
+            items={avatars}
+            more={Math.max(0, total - avatars.length)}
+            tooltipProps={CARD_TOOLTIP_GUARDS}
+            tooltip={
+              <TicketAgentNames
+                projectId={projectId}
+                ticketId={ticketId}
+                count={count}
+                known={named}
+                total={total}
+                capped={capped}
+              />
+            }
+          />
+        </TooltipProvider>
       </span>
       <span className="sr-only">
-        {named.length > 0 && `${count}. `}
+        {`${count}. `}
         {agents?.map((agent) => {
           if (agent.state === "unknown") return "Session activity unknown. ";
           // The corner mark already names each working session and its last update.

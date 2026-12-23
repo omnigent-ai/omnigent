@@ -1,5 +1,5 @@
 // Guards that a stalled card shows its stall note and one Wake comment to the router, waits for the router's name, and shows neither on a moving card.
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
@@ -344,6 +344,110 @@ it("uses sign-off attention wording for a person wait with no responders", () =>
   expect(screen.getByTestId("factory-card-status-text")).toHaveTextContent(/^Sign-off needed$/);
 });
 
+it.each([true, undefined, false])(
+  "keeps nameless agents in the avatar stack with redacted=%s",
+  async (redacted) => {
+    const ticket = cardWith(null);
+    ticket.card_status = {
+      ...ticket.card_status!,
+      agents_total: 1,
+      agents: [
+        {
+          session_id: "worker",
+          name: null,
+          identity_id: null,
+          redacted,
+          state: "unknown",
+          last_update: null,
+          raised_ask: false,
+          can_respond: false,
+        },
+      ],
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json({ data: ticket.card_status!.agents })),
+    );
+    const view = renderCard(ticket);
+    const stack = screen.getByTestId("factory-card-agents");
+    expect(within(stack).getByTestId("factory-session-placeholder")).toHaveClass("bg-card-solid");
+    expect(within(stack).queryByTestId("factory-card-agents-more")).toBeNull();
+    expect(screen.queryByText(/^1 agent$/)).toBeNull();
+    expect(view.container.querySelector(".sr-only")).toHaveTextContent("1 agent.");
+    fireEvent.pointerMove(stack, { pointerType: "mouse" });
+    const tooltip = await screen.findByRole("tooltip");
+    expect(tooltip).toHaveTextContent("1 agent");
+    await waitFor(() =>
+      expect(tooltip).toHaveTextContent(
+        redacted === false ? "Untitled session" : "1 more you can't open",
+      ),
+    );
+  },
+);
+
+it("uses a cached Codex harness as a nameless agent's avatar without exposing its name or fetching", () => {
+  const fetch = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  const client = new QueryClient();
+  client.setQueryData(["session", "worker"], {
+    id: "worker",
+    title: "Private worker title",
+    harness: "codex-native",
+  });
+  const ticket = cardWith(null);
+  ticket.card_status = {
+    ...ticket.card_status!,
+    agents_total: 1,
+    agents: [
+      {
+        session_id: "worker",
+        name: null,
+        identity_id: null,
+        redacted: true,
+        state: "unknown",
+        last_update: null,
+        raised_ask: false,
+        can_respond: false,
+      },
+    ],
+  };
+  const view = renderCard(ticket, { client });
+  const stack = screen.getByTestId("factory-card-agents");
+  const avatar = within(stack).getByTestId("factory-session-placeholder");
+  expect(avatar).toHaveClass("bg-card-solid");
+  expect(avatar.querySelector('[data-harness-icon="codex"]')).not.toBeNull();
+  expect(avatar.querySelector(".lucide-bot")).toBeNull();
+  expect(view.container).not.toHaveTextContent("Private worker title");
+  expect(screen.queryByTitle("Codex")).toBeNull();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each([
+  { agents: null, total: 2, capped: false, overflow: "+1" },
+  { agents: [], total: 2, capped: false, overflow: "+1" },
+  { agents: null, total: 500, capped: true, overflow: "99+" },
+])(
+  "shows a bot avatar and $overflow when agents=$agents and total=$total",
+  ({ agents, total, capped, overflow }) => {
+    const ticket = cardWith(null);
+    ticket.card_status = {
+      ...ticket.card_status!,
+      agents,
+      agents_total: total,
+      agents_total_capped: capped,
+    };
+    const view = renderCard(ticket);
+    const stack = screen.getByTestId("factory-card-agents");
+    expect(within(stack).getAllByTestId("factory-session-placeholder")).toHaveLength(1);
+    expect(stack.querySelector(".lucide-bot")).not.toBeNull();
+    expect(within(stack).getByTestId("factory-card-agents-more")).toHaveTextContent(overflow);
+    expect(screen.queryByText(`${total}${capped ? "+" : ""} agents`)).toBeNull();
+    expect(view.container.querySelector(".sr-only")).toHaveTextContent(
+      `${total}${capped ? "+" : ""} agents.`,
+    );
+  },
+);
+
 it("shows a working session's loaded harness and icon without fetching its details", async () => {
   const reads: string[] = [];
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
@@ -374,6 +478,9 @@ it("shows a working session's loaded harness and icon without fetching its detai
     harness: "claude-native",
   });
   const view = renderCard(ticket, { client });
+  expect(
+    within(screen.getByTestId("factory-card-agents")).getByTestId("factory-avatar"),
+  ).toHaveTextContent("CC");
   expect(screen.getByTitle("Claude Code")).toHaveTextContent("Claude Code");
   expect(view.container.querySelector('[data-harness-icon="claude"]')).not.toBeNull();
   expect(view.container).toHaveTextContent("Claude Codeworking");
