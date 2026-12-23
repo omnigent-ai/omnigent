@@ -15,6 +15,7 @@ import userEvent from "@testing-library/user-event";
 import { fetchConversationById } from "@/hooks/useOpenSessionRow";
 import { sessionRowsPage } from "@/lib/sidebarData";
 import { wireListRow } from "@/test/sessionListWire";
+import { installResizableWidth } from "@/test/resizableWidth";
 import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import type * as IdentityModule from "@/lib/identity";
@@ -9457,7 +9458,8 @@ describe("Factory board retained state", () => {
     expect(screen.getByTestId("project-floating-composer")).toBeInTheDocument();
   });
 
-  it("collapses card labels, describes attention and keeps the label popover independent", async () => {
+  it("collapses overflowing card labels, describes attention and keeps the popover independent", async () => {
+    installResizableWidth(100);
     const viewer = "owner@example.com";
     identity.owner = viewer;
     const labels = [
@@ -9515,7 +9517,7 @@ describe("Factory board retained state", () => {
     const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
     const mine = await screen.findByRole("link", { name: /Pick the phone layout/ });
     expect(card).toHaveAccessibleDescription(/1 comment/);
-    expect(within(card.parentElement!).getByRole("button", { name: "+4 labels" })).toBeVisible();
+    expect(within(card.parentElement!).getByRole("button", { name: "+3 labels" })).toBeVisible();
     expect(card).toHaveAccessibleName("Fix the login redirect");
     expect(card).toHaveAccessibleDescription(/Owner: Lee Park/);
     expect(card).toHaveAccessibleDescription(/2 agents/);
@@ -9527,10 +9529,14 @@ describe("Factory board retained state", () => {
       within(card.parentElement!).queryByRole("img", { name: "assignee: Builder" }),
     ).toBeNull();
     expect(within(card.parentElement!).queryByRole("img", { name: "Approved" })).toBeNull();
-    const labelsTrigger = within(card.parentElement!).getByRole("button", { name: "+4 labels" });
+    const labelsTrigger = within(card.parentElement!).getByRole("button", { name: "+3 labels" });
     fireEvent.mouseEnter(labelsTrigger);
     const labelsList = await screen.findByRole("dialog", { name: "Ticket labels" });
     expect(within(labelsList).getByText("assignee: Builder")).toBeVisible();
+    expect(within(labelsList).getAllByRole("listitem")).toHaveLength(3);
+    expect(
+      within(labelsList).queryByText("priority: Check the redirect before the next release"),
+    ).toBeNull();
     expect(within(labelsList).queryByText("needs-human: Choose a release window")).toBeNull();
     expect(within(card.parentElement!).getByTestId("factory-label-needs")).toHaveTextContent(
       "Needs a person",
@@ -10928,8 +10934,11 @@ describe("Factory board controls", () => {
     });
     renderHome(true);
     const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
-    expect(within(card.parentElement!).getByRole("button", { name: "+1 label" })).toBeVisible();
-    expect(within(card.parentElement!).queryByText("priority: Before release")).toBeNull();
+    const labels = card.parentElement!.querySelector<HTMLElement>(
+      '[data-slot="ticket-card-label-rows"]',
+    )!;
+    expect(within(labels).getByText("priority: Before release")).toBeVisible();
+    expect(within(labels).queryByRole("button", { name: /labels/ })).toBeNull();
     expect(within(card.parentElement!).queryByRole("img")).toBeNull();
     expect(
       within(screen.getByRole("tablist", { name: "Lanes" }))

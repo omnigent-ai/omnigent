@@ -8,6 +8,8 @@ import type { Ticket, TicketCardStatus } from "@/lib/factoryApi";
 import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
 import { CardStatusProvider, TicketCardStatusLine } from "./FactoryTicketCardStatus";
 import { TicketCard } from "./FactoryTicketCards";
+import { fitTicketLabels } from "./factoryTicketLabelFit";
+import { installResizableWidth } from "@/test/resizableWidth";
 import type { ComponentProps } from "react";
 
 const nowSeconds = () => Math.floor(Date.now() / 1000);
@@ -143,15 +145,101 @@ const WAKE_TEXT =
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+/** Only the chip geometry varies; the shared primitive drives observer notifications. */
+function installLabelWidths() {
+  const resize = installResizableWidth(100);
+  const rect = HTMLElement.prototype.getBoundingClientRect;
+  const base = vi.mocked(rect).getMockImplementation()!;
+  vi.mocked(rect).mockImplementation(function (this: HTMLElement) {
+    const measured = base.call(this);
+    if (this.hasAttribute("data-overflow-measure")) return { ...measured, width: 60 };
+    if (this.parentElement?.hasAttribute("data-label-measure"))
+      return { ...measured, width: this.textContent === "bug" ? 40 : 100 };
+    return measured;
+  });
+  return resize;
+}
+
+describe("label fitting", () => {
+  it.each([
+    {
+      name: "unmeasured first pass",
+      widths: [80, 80, 80],
+      width: 0,
+      gap: 6,
+      overflow: [60, 60, 60],
+      expected: 3,
+    },
+    { name: "empty labels", widths: [], width: 100, gap: 6, overflow: [], expected: 0 },
+    { name: "one row", widths: [40, 40], width: 100, gap: 6, overflow: [60, 60], expected: 2 },
+    {
+      name: "two exact rows",
+      widths: [47, 47, 100],
+      width: 100,
+      gap: 6,
+      overflow: [60, 60, 60],
+      expected: 3,
+    },
+    {
+      name: "reserve overflow space",
+      widths: [100, 100, 100],
+      width: 100,
+      gap: 6,
+      overflow: [60, 60, 60],
+      expected: 1,
+    },
+    {
+      name: "count changes overflow width",
+      widths: [100, 40, 100],
+      width: 100,
+      gap: 6,
+      overflow: [54, 65, 65],
+      expected: 2,
+    },
+    {
+      name: "gap wraps overflow",
+      widths: [100, 40, 100],
+      width: 100,
+      gap: 7,
+      overflow: [54, 65, 65],
+      expected: 1,
+    },
+    {
+      name: "long chip clamps to row",
+      widths: [500],
+      width: 50,
+      gap: 6,
+      overflow: [60],
+      expected: 1,
+    },
+    {
+      name: "narrow row still shows count",
+      widths: [100, 100, 100],
+      width: 20,
+      gap: 6,
+      overflow: [60, 60, 60],
+      expected: 1,
+    },
+  ])("fits $name", ({ widths, width, gap, overflow, expected }) => {
+    expect(fitTicketLabels(widths, width, gap, overflow)).toBe(expected);
+  });
 });
 
 describe("ticket card metadata", () => {
   it.each(["Meta", "Control", "middle"])(
     "keeps the native stretched link and href for %s-click",
     (modifier) => {
+      installLabelWidths();
       renderCard({
         ...cardWith(null),
-        labels: [{ key: "context", value: "Example label" }],
+        labels: [
+          { key: "priority", value: "Visible" },
+          { key: "context", value: "Example label" },
+          { key: "note", value: "" },
+        ],
       });
       const link = screen.getByRole("link", { name: "Inbox filter by project" });
       const card = link.parentElement!;
@@ -161,7 +249,7 @@ describe("ticket card metadata", () => {
       expect(card).not.toHaveAttribute("role");
       expect(card).toHaveClass("relative", "isolate", "pointer-events-none");
       expect(card.querySelector("a button")).toBeNull();
-      const labels = screen.getByRole("button", { name: "+1 label" });
+      const labels = screen.getByRole("button", { name: "+2 labels" });
       expect(link).not.toContainElement(labels);
       expect(labels).toHaveClass("relative", "z-10", "pointer-events-auto");
       if (modifier === "middle") {
@@ -277,9 +365,44 @@ describe("ticket card metadata", () => {
     }
   });
 
+  it("shows text chips in order, recomputes overflow on resize and disconnects on unmount", () => {
+    const resize = installLabelWidths();
+    const view = renderCard({
+      ...cardWith(null),
+      labels: [
+        { key: "assignee", value: "Builder", retired: true },
+        { key: "kind", value: "bug" },
+        { key: "approved", value: "checked" },
+        { key: "context", value: "" },
+      ],
+    });
+    const rows = document.querySelector<HTMLElement>('[data-slot="ticket-card-label-rows"]')!;
+    expect(rows).toHaveClass("flex-wrap", "overflow-hidden", "max-h-[3.375rem]");
+    expect(rows).toHaveTextContent("bug+3 labels");
+    fireEvent.focus(screen.getByRole("button", { name: "+3 labels" }));
+    expect(within(screen.getByRole("dialog")).getAllByRole("listitem")).toHaveLength(3);
+    expect(within(screen.getByRole("dialog")).queryByText("kind: bug")).toBeNull();
+    resize(500);
+    expect(screen.queryByRole("button", { name: /labels/ })).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect([...rows.children].map((chip) => chip.textContent)).toEqual([
+      "bug",
+      "assignee: Builder (retired)",
+      "approved: checked",
+      "context",
+    ]);
+    expect(rows.querySelector("svg")).toBeNull();
+    resize(100);
+    expect(screen.getByRole("button", { name: "+3 labels" })).toBeVisible();
+    view.unmount();
+    resize(500);
+    expect(screen.queryByRole("button", { name: /labels/ })).toBeNull();
+  });
+
   it.each(["hover", "focus", "tap"])(
-    "shows the kind and every non-kind label in a popover opened by %s",
+    "shows fitting labels and opens the hidden labels by %s",
     async (input) => {
+      installLabelWidths();
       const user = userEvent.setup();
       const presses = vi.fn();
       renderCard(
@@ -300,7 +423,11 @@ describe("ticket card metadata", () => {
             ...cardWith(null),
             id: "other-ticket",
             title: "Another ticket",
-            labels: [{ key: "context", value: "Other card" }],
+            labels: [
+              { key: "priority", value: "Visible" },
+              { key: "context", value: "Other card" },
+              { key: "note", value: "" },
+            ],
           },
         ],
         {
@@ -313,7 +440,11 @@ describe("ticket card metadata", () => {
           },
         },
       );
-      expect(screen.getByText("bug")).toBeVisible();
+      expect(
+        within(
+          document.querySelector('[data-slot="ticket-card-label-rows"]')! as HTMLElement,
+        ).getByText("bug"),
+      ).toBeVisible();
       expect(screen.queryByTestId("factory-label-assignee")).toBeNull();
       expect(screen.queryByTestId("factory-label-approved")).toBeNull();
       expect(screen.queryByRole("dialog")).toBeNull();
@@ -362,7 +493,7 @@ describe("ticket card metadata", () => {
         expect(screen.queryByRole("dialog")).toBeNull();
         await user.pointer({ target: trigger, keys: "[TouchA]" });
         const firstList = screen.getByRole("dialog");
-        const otherTrigger = screen.getByRole("button", { name: "+1 label" });
+        const otherTrigger = screen.getByRole("button", { name: "+2 labels" });
         await user.pointer({ target: otherTrigger, keys: "[TouchA]" });
         const otherList = screen.getByRole("dialog", { name: "Ticket labels" });
         expect(firstList).not.toBeInTheDocument();
@@ -403,9 +534,13 @@ describe("ticket card metadata", () => {
     expect(screen.queryByRole("button", { name: /labels/ })).toBeNull();
     expect(screen.queryByText("A comment that should stay in the ticket")).toBeNull();
     const header = link.parentElement!.querySelector('[data-slot="ticket-card-header"]')!;
-    const owner = header.querySelector<HTMLElement>('[data-slot="ticket-card-owner"]')!;
+    const owner = link.parentElement!.querySelector<HTMLElement>(
+      '[data-slot="ticket-card-owner"]',
+    )!;
     expect(header.firstElementChild).toHaveTextContent("T-14");
-    expect(header.lastElementChild).toBe(owner);
+    expect(header).not.toContainElement(owner);
+    expect(owner.previousElementSibling?.id).toMatch(/-updated$/);
+    expect(owner.parentElement?.lastElementChild).toBe(owner);
     expect(within(owner).getByTestId("factory-avatar")).toHaveTextContent("LP");
     expect(header.nextElementSibling).toHaveTextContent("Inbox filter by project");
     for (const id of link.getAttribute("aria-describedby")!.split(" ")) {
@@ -439,12 +574,13 @@ describe("ticket card metadata", () => {
       expect(screen.queryByTestId("factory-card-waiting")).toBeNull();
       expect(link).toHaveAccessibleDescription(/Needs a person.*Choose a layout/);
     }
-    const trigger = screen.getByRole("button", { name: "+1 label" });
-    fireEvent.focus(trigger);
-    const list = screen.getByRole("dialog", { name: "Ticket labels" });
-    expect(within(list).getAllByRole("listitem")).toHaveLength(1);
-    expect(within(list).getByText("context", { exact: true })).toBeVisible();
-    expect(list).not.toHaveTextContent("needs-human");
+    const rows = link.parentElement!.querySelector<HTMLElement>(
+      '[data-slot="ticket-card-label-rows"]',
+    )!;
+    expect(within(rows).getByText("context", { exact: true })).toBeVisible();
+    expect(rows).toHaveClass("flex-wrap", "overflow-hidden", "max-h-[3.375rem]");
+    expect(rows).not.toHaveTextContent("needs-human");
+    expect(screen.queryByRole("button", { name: /labels?/ })).toBeNull();
   });
 
   it("keeps metadata wrappers transparent to presses on the stretched link", () => {
@@ -495,9 +631,17 @@ describe("ticket card metadata", () => {
     }
   });
 
-  it("shows +1 label and keeps the list open between trigger and content while scrolling", () => {
-    renderCard({ ...cardWith(null), labels: [{ key: "context", value: "" }] });
-    const trigger = screen.getByRole("button", { name: "+1 label" });
+  it("keeps the hidden list open between trigger and content while scrolling", () => {
+    installLabelWidths();
+    renderCard({
+      ...cardWith(null),
+      labels: [
+        { key: "priority", value: "Visible" },
+        { key: "context", value: "" },
+        { key: "note", value: "" },
+      ],
+    });
+    const trigger = screen.getByRole("button", { name: "+2 labels" });
     fireEvent.mouseEnter(trigger);
     const list = screen.getByRole("dialog", { name: "Ticket labels" });
     expect(trigger).toHaveAttribute("aria-controls", list.id);

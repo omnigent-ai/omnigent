@@ -33,6 +33,7 @@ import { FactoryAvatar } from "./FactoryAvatar";
 import { CARD_TOOLTIP_GUARDS, TicketLabelChips } from "./FactoryTicketLabelControls";
 import { FactoryTicketNumberLabel } from "./FactoryTicketNumber";
 import { NEEDS_HUMAN_LABEL, personName } from "./factoryTicketLabels";
+import { fitTicketLabels } from "./factoryTicketLabelFit";
 import { projectTicketPanelSearch } from "./projectHomeNavigation";
 
 export interface TicketCardsProps {
@@ -290,11 +291,6 @@ export function TicketCard({
         <span id={metadataId("number")} className="contents">
           <FactoryTicketNumberLabel number={ticket.number} />
         </span>
-        {ticket.owner_id && (
-          <span id={metadataId("owner")} className="ml-auto shrink-0" data-slot="ticket-card-owner">
-            <TicketOwner ownerId={ticket.owner_id} />
-          </span>
-        )}
       </span>
       <span className="flex items-start gap-2">
         <span
@@ -337,6 +333,11 @@ export function TicketCard({
           <span id={metadataId("updated")} className="shrink-0 whitespace-nowrap">
             <SessionUpdatedLabel updatedAt={ticket.updated_at} />
           </span>
+          {ticket.owner_id && (
+            <span id={metadataId("owner")} className="shrink-0" data-slot="ticket-card-owner">
+              <TicketOwner ownerId={ticket.owner_id} />
+            </span>
+          )}
         </span>
         <span className="flex shrink-0 items-center gap-2">
           <span id={metadataId("agents")} className="contents">
@@ -429,25 +430,23 @@ function TicketCardChips({
   askShown: boolean;
   descriptionId: string;
 }) {
-  const kind = ticket.labels.find((label) => label.key === "kind");
+  const labels = useMemo(() => {
+    const kind = ticket.labels.find((label) => label.key === "kind");
+    return [
+      ...(kind ? [kind] : []),
+      ...ticket.labels.filter((label) => label.key !== "kind" && label.key !== NEEDS_HUMAN_LABEL),
+    ];
+  }, [ticket.labels]);
+  const kind = labels[0]?.key === "kind" ? labels[0] : undefined;
+  const labelCount = labels.length - (kind ? 1 : 0);
   const needsHuman = ticket.labels.find((label) => label.key === NEEDS_HUMAN_LABEL);
-  const labels = ticket.labels.filter(
-    (label) => label.key !== "kind" && label.key !== NEEDS_HUMAN_LABEL,
-  );
-  if (!kind && !labels.length && (!needsHuman || askShown)) return null;
+  if (!labels.length && (!needsHuman || askShown)) return null;
   return (
-    <span className="flex min-w-0 items-center gap-1.5" data-slot="ticket-card-chips">
+    <span className="flex min-w-0 flex-col gap-1.5" data-slot="ticket-card-chips">
       {kind && (
-        <Badge
-          id={`${descriptionId}-kind`}
-          variant="secondary"
-          className="min-w-0 max-w-full shrink"
-        >
-          <span className="sr-only">Kind: {kind.value}</span>
-          <span aria-hidden className="truncate">
-            {kind.value}
-          </span>
-        </Badge>
+        <span id={`${descriptionId}-kind`} className="sr-only">
+          Kind: {kind.value}
+        </span>
       )}
       {!askShown && needsHuman && (
         <span id={`${descriptionId}-needs`} className="contents">
@@ -455,14 +454,102 @@ function TicketCardChips({
           {needsHuman.value && <span className="sr-only">: {needsHuman.value}</span>}
         </span>
       )}
-      {labels.length > 0 && (
-        <>
-          <span id={`${descriptionId}-labels`} className="sr-only">
-            {labels.length} {labels.length === 1 ? "label" : "labels"}
-          </span>
-          <TicketCardLabels labels={labels} />
-        </>
+      {labelCount > 0 && (
+        <span id={`${descriptionId}-labels`} className="sr-only">
+          {labelCount} {labelCount === 1 ? "label" : "labels"}
+        </span>
       )}
+      {labels.length > 0 && <TicketCardFittedLabels labels={labels} />}
+    </span>
+  );
+}
+
+function TicketCardLabelText({ label }: { label: TicketLabel }) {
+  return (
+    <>
+      {label.value ? `${label.key}: ${label.value}` : label.key}
+      {label.retired && " (retired)"}
+    </>
+  );
+}
+
+const LABEL_CHIP_CLASS = "h-6 min-w-0 max-w-full shrink-0 text-xs";
+const LABEL_OVERFLOW_CLASS =
+  "inline-flex h-6 max-w-full shrink-0 items-center overflow-hidden whitespace-nowrap rounded-full border px-2 py-0.5 text-xs";
+
+function TicketCardLabelChip({ label }: { label: TicketLabel }) {
+  return (
+    <Badge variant="secondary" className={LABEL_CHIP_CLASS}>
+      <span className="truncate">
+        {label.key === "kind" ? (
+          <>
+            {label.value || label.key}
+            {label.retired && " (retired)"}
+          </>
+        ) : (
+          <TicketCardLabelText label={label} />
+        )}
+      </span>
+    </Badge>
+  );
+}
+
+function TicketCardFittedLabels({ labels }: { labels: TicketLabel[] }) {
+  const rowRef = useRef<HTMLSpanElement>(null);
+  const measureRef = useRef<HTMLSpanElement>(null);
+  const [fit, setFit] = useState<{ labels: TicketLabel[]; count: number } | null>(null);
+  useEffect(() => {
+    const row = rowRef.current;
+    const measure = measureRef.current;
+    if (!row || !measure) return;
+    const chips = [...measure.querySelectorAll<HTMLElement>("[data-label-measure]")];
+    const overflows = [...measure.querySelectorAll<HTMLElement>("[data-overflow-measure]")];
+    function update() {
+      const count = fitTicketLabels(
+        chips.map((chip) => chip.firstElementChild!.getBoundingClientRect().width),
+        row!.getBoundingClientRect().width,
+        parseFloat(getComputedStyle(row!).columnGap) || 0,
+        overflows.map((chip) => chip.getBoundingClientRect().width),
+      );
+      setFit((previous) =>
+        previous?.labels === labels && previous.count === count ? previous : { labels, count },
+      );
+    }
+    update();
+    const observer = new ResizeObserver(update);
+    for (const element of [row, ...chips.map((chip) => chip.firstElementChild!), ...overflows])
+      observer.observe(element);
+    return () => observer.disconnect();
+  }, [labels]);
+  const count = fit?.labels === labels ? fit.count : labels.length;
+  return (
+    <span className="relative min-w-0">
+      <span
+        ref={rowRef}
+        data-slot="ticket-card-label-rows"
+        className="flex max-h-[3.375rem] min-w-0 flex-wrap items-center gap-1.5 overflow-hidden"
+      >
+        {labels.slice(0, count).map((label) => (
+          <TicketCardLabelChip key={label.key} label={label} />
+        ))}
+        {count < labels.length && <TicketCardLabels labels={labels.slice(count)} />}
+      </span>
+      <span
+        ref={measureRef}
+        aria-hidden
+        className="pointer-events-none invisible absolute inset-x-0 top-0 flex h-0 min-w-0 flex-wrap gap-1.5 overflow-hidden"
+      >
+        {labels.map((label) => (
+          <span key={label.key} data-label-measure className="contents">
+            <TicketCardLabelChip label={label} />
+          </span>
+        ))}
+        {labels.map((label, index) => (
+          <span key={label.key} data-overflow-measure className={LABEL_OVERFLOW_CLASS}>
+            +{index + 1} {index === 0 ? "label" : "labels"}
+          </span>
+        ))}
+      </span>
     </span>
   );
 }
@@ -521,7 +608,10 @@ function TicketCardLabels({ labels }: { labels: TicketLabel[] }) {
             );
             openedByFocus.current = false;
           }}
-          className="pointer-events-auto relative z-10 shrink-0 rounded-full border px-2 py-0.5 text-xs outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+          className={cn(
+            LABEL_OVERFLOW_CLASS,
+            "pointer-events-auto relative z-10 outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring",
+          )}
         >
           +{labels.length} {labels.length === 1 ? "label" : "labels"}
         </button>
@@ -542,8 +632,7 @@ function TicketCardLabels({ labels }: { labels: TicketLabel[] }) {
         <ul className="space-y-1">
           {labels.map((label) => (
             <li key={label.key} className="whitespace-pre-wrap wrap-anywhere">
-              {label.value ? `${label.key}: ${label.value}` : label.key}
-              {label.retired && " (retired)"}
+              <TicketCardLabelText label={label} />
             </li>
           ))}
         </ul>
