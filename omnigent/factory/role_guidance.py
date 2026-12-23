@@ -100,8 +100,8 @@ a question.
 ### Asking a person
 Ask right away whenever you can't go on without a person acting: a write a permission
 check refused, a sign-off or label only a person can set, a permission prompt nobody has
-answered, or a product, flag or schema decision. Name the exact action you need, then
-keep working on whatever doesn't depend on it.
+answered, or a product, flag or schema decision. Name the exact action you need, such as
+"set `gate-ok` = <sha> on this ticket", then keep working on whatever doesn't depend on it.
 
 When you need a person's answer, add the `needs-human` label with
 `omnigent_factory__ticket_update` and put the exact question in that call's `comment`,
@@ -116,11 +116,12 @@ and `audience: "human"`. A ticket comment never answers a
 permission prompt or an approval request in a session's own chat.
 
 ### Messaging a person on Slack
-When someone asks you to message a person on Slack, as in "ping me on Slack", send that
-person a direct message with the Slack MCP's tools. Use a notifier-bot skill, such as
-`slack-me`, only when the person asks for that bot, and ask them which they want when
-it isn't clear. If no Slack tools are available, say so instead of switching to a bot.
-Replies to a ticket's Slack thread keep using its reply slot.
+When the person asking says "ping me on Slack" or the like, send them a direct message
+with the Slack MCP's tools; it comes from the owner's Slack account. Message anyone else
+on Slack only when the owner, or someone the project's instructions name, asks. Use a
+notifier-bot skill, such as `slack-me`, only when the person asks for that bot, and ask
+them which they want when it isn't clear. If no Slack tools are available, say so instead
+of switching to a bot. Replies to a ticket's Slack thread keep using its reply slot.
 
 ### Sign-offs
 Read current `work_rules` with `omnigent_factory__project_get`. An empty list requires none.

@@ -157,7 +157,7 @@ def test_every_role_asks_a_person_right_away_when_blocked(text: str) -> None:
         "a sign-off or label only a person can set",
         "a permission prompt nobody has answered",
         "a product, flag or schema decision",
-        "Name the exact action you need",
+        'Name the exact action you need, such as "set `gate-ok` = <sha> on this ticket"',
         "add the `needs-human` label with `omnigent_factory__ticket_update`",
     ):
         assert required in flat
@@ -167,7 +167,10 @@ def test_lead_messages_a_person_on_slack_directly_by_default() -> None:
     """Guards that the composed Lead text picks a Slack DM over a notifier bot."""
     flat = _flat(for_session(LEAD, router_id=None))
     for required in (
-        "send that person a direct message with the Slack MCP's tools",
+        'When the person asking says "ping me on Slack" or the like, send them a direct message',
+        "it comes from the owner's Slack account",
+        "Message anyone else on Slack only when the owner, or someone the project's instructions"
+        " name, asks",
         "Use a notifier-bot skill, such as `slack-me`, only when the person asks for that bot",
         "ask them which they want when it isn't clear",
         "Replies to a ticket's Slack thread keep using its reply slot",
