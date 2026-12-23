@@ -77,6 +77,7 @@ from omnigent.planes.api import (
     TicketIntakeRequest,
     TicketUpdateRequest,
 )
+from omnigent.planes.image_admission import image_admission_gate
 from omnigent.planes.ticket_writes import dispatch_ticket_write, ticket_write_actor
 from omnigent.runtime.content_resolver import (
     IMAGE_UNCOMPRESSED_UPLOAD_BYTES,
@@ -778,8 +779,10 @@ async def _file_view(call: _Call, arguments: BaseModel) -> _ToolText | _ToolImag
             and content is not None
             and len(content) <= IMAGE_UNCOMPRESSED_UPLOAD_BYTES
         ):
-            encoded = base64.b64encode(content).decode("ascii")
-            canonical = await to_thread_joined(native_image_payload, encoded, media_type)
+            # Decoding holds a full image in memory, so it shares the uploads' admission gate.
+            async with image_admission_gate():
+                encoded = base64.b64encode(content).decode("ascii")
+                canonical = await to_thread_joined(native_image_payload, encoded, media_type)
             if canonical is not None:
                 return _ToolImage(files.fenced(found), canonical, media_type)
         found["text"] = None

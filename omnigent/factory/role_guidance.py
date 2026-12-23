@@ -97,8 +97,9 @@ a question.
   log of your tool calls.
 - Attach screenshots and evidence with `sys_files_upload`, passing `factory_project_id`
   and `factory_ticket_id`, then paste its returned markdown into the ticket; never use a
-  local path or say it is "in my chat". Read attached images with `omnigent_factory__file_view`
-  using the file id from the attachment link.
+  local path or say it is "in my chat". Never attach secrets, credentials or unrelated files.
+  Read attached images with `omnigent_factory__file_view` using the file id from the
+  attachment link.
 - An agent's comment is for agents unless you set `audience` to `human`. Write anything
   meant for people in plain language, leaving out ids, paths and hashes they don't need.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import re
@@ -10,6 +11,7 @@ from typing import Any
 import pytest
 
 from omnigent.factory import files
+from omnigent.factory import tools as factory_tools
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.tools import FILE_VIEW_MAX_CHARS
 from omnigent.runtime.content_resolver import IMAGE_UNCOMPRESSED_UPLOAD_BYTES
@@ -308,8 +310,21 @@ async def test_file_view_carries_images_through_the_native_mcp_transport(
     db_uri: str,
     media_type: str,
     image_data: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The gateway's string output becomes metadata and a visible native MCP image."""
+    gate = asyncio.Semaphore(1)
+    admitted: list[bool] = []
+
+    class _RecordingGate:
+        async def __aenter__(self) -> None:
+            await gate.acquire()
+            admitted.append(True)
+
+        async def __aexit__(self, *exc: object) -> None:
+            gate.release()
+
+    monkeypatch.setattr(factory_tools, "image_admission_gate", _RecordingGate)
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id = await _project(client, db_uri)
@@ -333,6 +348,8 @@ async def test_file_view_carries_images_through_the_native_mcp_transport(
         "mimeType": media_type,
         "data": image_data,
     }
+    # Decoding shares the uploads' image admission gate.
+    assert admitted == [True]
 
     other_project = await _project(client, db_uri)
     other_agent = _agent_in(db_uri, other_project)

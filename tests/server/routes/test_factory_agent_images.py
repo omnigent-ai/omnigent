@@ -379,6 +379,44 @@ async def test_factory_selection_does_not_grant_session_uploads(
             assert "url" in json.loads(attached), attached
 
 
+async def test_image_route_refusal_returns_its_error_without_falling_back(
+    board: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    client, app, project_id = board
+    ticket_id = await _ticket(client, project_id)
+    headers = _from_agent(db_uri, ALICE)
+    # PNG magic bytes send it to the image route, which refuses the broken body.
+    (tmp_path / "capture.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"not an image")
+    posts: list[str] = []
+
+    async def record(request: httpx.Request) -> None:
+        posts.append(request.url.path)
+
+    async with httpx.AsyncClient(
+        transport=client._transport,
+        base_url="http://test",
+        headers=headers,
+        event_hooks={"request": [record]},
+    ) as runner_client:
+        refused = await _execute_file_tool(
+            "sys_files_upload",
+            {
+                "path": "capture.png",
+                "factory_project_id": project_id,
+                "factory_ticket_id": ticket_id,
+            },
+            runner_client,
+            conversation_id=headers[ORCHESTRATION_SOURCE_HEADER],
+            agent_spec=_spec(),
+            session_workspace=tmp_path,
+        )
+    assert refused.startswith("Error:"), refused
+    assert posts == [f"/v1/projects/{project_id}/tickets/{ticket_id}/attachments/images/v1"]
+    assert app.state.factory.file_store.list(session_id=files.files_scope(project_id)).data == []
+
+
 async def test_older_server_refuses_image_upload_without_saving(
     board: Any,  # noqa: F811
     db_uri: str,
