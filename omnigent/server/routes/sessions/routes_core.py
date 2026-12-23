@@ -440,6 +440,8 @@ def _project_levels(
     conversations: Sequence[Conversation],
     perms_by_conv: Mapping[str, list[SessionPermission]],
     user_is_admin: bool,
+    *,
+    role_labels_loaded: bool = False,
 ) -> dict[str, int]:
     """Levels list rows get through their projects, asked only for rows below MANAGE."""
     below = [
@@ -452,7 +454,11 @@ def _project_levels(
         )
         < LEVEL_MANAGE
     ]
-    return project_session_levels(user_id, below)
+    return project_session_levels(
+        user_id,
+        below,
+        loaded_role_sessions={conv.id: conv for conv in below} if role_labels_loaded else None,
+    )
 
 
 def _update_skips_approval(body: UpdateSessionRequest, *, harness: str | None = None) -> bool:
@@ -4224,7 +4230,9 @@ def register_core_routes(
                     if (conv := by_id.get(cid)) is not None and conv.agent_id is not None
                 ]
                 project_levels = (
-                    _project_levels(user_id, convs, perms_by_conv, user_is_admin)
+                    _project_levels(
+                        user_id, convs, perms_by_conv, user_is_admin, role_labels_loaded=True
+                    )
                     if permission_store is not None
                     else {}
                 )

@@ -9,7 +9,7 @@ this single function.
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from typing import Protocol
 
@@ -46,7 +46,11 @@ class ProjectSessionAccess(Protocol):
     """Session access a server's projects confer, beyond the sessions' own grants."""
 
     def session_levels(
-        self, user_id: str | None, sessions: Sequence[Conversation]
+        self,
+        user_id: str | None,
+        sessions: Sequence[Conversation],
+        *,
+        loaded_role_sessions: Mapping[str, Conversation] | None = None,
     ) -> dict[str, int]: ...
 
     def shares_input(self, user_id: str, session: Conversation) -> bool: ...
@@ -85,14 +89,20 @@ def project_session_access_scope(access: ProjectSessionAccess) -> Iterator[None]
 
 
 def project_session_levels(
-    user_id: str | None, sessions: Sequence[Conversation]
+    user_id: str | None,
+    sessions: Sequence[Conversation],
+    *,
+    loaded_role_sessions: Mapping[str, Conversation] | None = None,
 ) -> dict[str, int]:
     """Session levels *user_id* holds through the projects *sessions* are filed in.
 
     Not cached, so a grant, revoke or opt-out applies on the next check. Empty
-    outside a request and while the project's gate is off.
+    outside a request and while the project's gate is off. Loaded hints must
+    include the identity label or its known absence; omit partially loaded rows.
     """
     access = _project_session_access.get()
+    if access is not None and loaded_role_sessions is not None:
+        return access.session_levels(user_id, sessions, loaded_role_sessions=loaded_role_sessions)
     return access.session_levels(user_id, sessions) if access is not None else {}
 
 
@@ -103,13 +113,19 @@ def project_shares_input(user_id: str, session: Conversation) -> bool:
 
 
 def project_level(
-    user_id: str | None, conversation: Conversation, own_level: int | None
+    user_id: str | None,
+    conversation: Conversation,
+    own_level: int | None,
+    *,
+    loaded_role_sessions: Mapping[str, Conversation] | None = None,
 ) -> int | None:
     """The session level *conversation*'s project gives *user_id*, when it could add to
     *own_level*; a project confers at most MANAGE, so MANAGE or more asks nothing."""
     if own_level is not None and own_level >= LEVEL_MANAGE:
         return None
-    return project_session_levels(user_id, [conversation]).get(conversation.id)
+    return project_session_levels(
+        user_id, [conversation], loaded_role_sessions=loaded_role_sessions
+    ).get(conversation.id)
 
 
 # Called with (user, session, level) when this request's own authorization lets a caller

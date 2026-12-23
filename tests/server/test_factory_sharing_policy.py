@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import time
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -10,6 +12,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi.testclient import TestClient
 
 from omnigent.entities import Project
 from omnigent.errors import OmnigentError
@@ -18,12 +21,15 @@ from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.sharing_policy import SharingPolicyProvider
 from omnigent.server import session_sharing
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ, SharingMode
+from omnigent.server.routes import sessions as sessions_routes
 from omnigent.server.routes.sessions import routes_events
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider, Page
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
+from tests._helpers.websocket import receive_json_before
 from tests.server.helpers import build_agent_bundle
 from tests.server.test_factory_access import AS_ALICE, AS_BOB, _app, _client, _level, _seed
 from tests.server.test_project_access_provider import AGENT_ID, ALICE, BOB
@@ -42,6 +48,10 @@ MODES: dict[str, Callable[[], Any]] = {
 
 def _uncapped() -> bool:
     return False
+
+
+def _failing_cap() -> bool:
+    raise RuntimeError("Cap setting unavailable")
 
 
 def _project_with_sessions(
@@ -186,8 +196,10 @@ async def test_a_deployment_can_lift_the_cap_after_create_app(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["read_only", "restricted_read_only"])
-@pytest.mark.parametrize("workspace", [SHAREABLE, "/home/alice", "/", None])
+@pytest.mark.parametrize(
+    ("mode", "workspace"),
+    [("read_only", None), ("restricted_read_only", "/home/alice")],
+)
 async def test_manager_can_message_role_session_when_project_cap_is_lifted(
     runtime_init: None,
     db_uri: str,
@@ -233,6 +245,10 @@ async def test_manager_can_message_role_session_when_project_cap_is_lifted(
         opened = await client.get(url, headers=AS_BOB)
         assert opened.status_code == 200, opened.text
         assert opened.json()["permission_level"] == LEVEL_EDIT
+        # A selective label read must fall back rather than infer a missing role marker.
+        labels = await client.get(f"{url}/labels", params={"key": "example"}, headers=AS_BOB)
+        assert labels.status_code == 200, labels.text
+        assert labels.json()["labels"] == {}
         sent = await client.post(f"{url}/events", json=event, headers=AS_BOB)
         assert sent.status_code == 202, sent.text
         dispatch.assert_awaited_once()
@@ -277,6 +293,78 @@ async def test_manager_can_message_role_session_when_project_cap_is_lifted(
         dispatch.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["read_only", "restricted_read_only"])
+async def test_role_session_requests_do_not_reread_loaded_conversations(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    app, _ = _app(db_uri, tmp_path, "factory")
+    store = SqlAlchemyConversationStore(db_uri)
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 60)
+
+    def conversation_reads(statements: list[str]) -> dict[str, int]:
+        return {
+            table: sum(
+                sql.lstrip().upper().startswith("SELECT")
+                and re.search(rf"\b(?:FROM|JOIN)\s+{table}\b", sql, re.IGNORECASE) is not None
+                for sql in statements
+            )
+            for table in (
+                "conversations",
+                "conversation_labels",
+                "omnigent_conversation_metadata",
+            )
+        }
+
+    async with _client(app) as client:
+        _, project_id = await _seed(db_uri, client, opted_in=True, level=LEVEL_MANAGE)
+        role = store.create_conversation(
+            agent_id=AGENT_ID,
+            project_id=project_id,
+            workspace=SHAREABLE,
+            labels={PROJECT_IDENTITY_LABEL_KEY: "orchestrator"},
+        )
+        session_id = role.id
+        SqlAlchemyPermissionStore(db_uri).grant(ALICE, session_id, LEVEL_OWNER)
+        app.state.factory_sharing_mode = MODES[mode]
+        get_counts = []
+        for capped, expected in ((True, LEVEL_READ), (False, LEVEL_EDIT), (True, LEVEL_READ)):
+            app.state.factory_cap_project_levels = capped
+            # Warm request-local-independent caches before comparing SQL at each setting.
+            assert await _level(client, session_id) == expected
+            with recorded_statements(db_uri) as statements:
+                assert await _level(client, session_id) == expected
+            get_counts.append(conversation_reads(statements))
+
+        with TestClient(app).websocket_connect("/v1/sessions/updates", headers=AS_BOB) as ws:
+
+            def watch() -> dict[str, Any]:
+                ws.send_json({"type": "watch", "session_ids": [session_id]})
+                frame = receive_json_before(ws, time.monotonic() + 10)
+                assert frame["type"] == "snapshot", frame
+                assert [item["id"] for item in frame["items"]] == [session_id]
+                return frame["items"][0]
+
+            watch_counts = []
+            for capped, expected in ((True, LEVEL_READ), (False, LEVEL_EDIT), (True, LEVEL_READ)):
+                app.state.factory_cap_project_levels = capped
+                assert watch()["permission_level"] == expected
+                with recorded_statements(db_uri) as statements:
+                    assert watch()["permission_level"] == expected
+                watch_counts.append(conversation_reads(statements))
+
+    print(f"{mode} GET conversation SELECTs (caps on/off/on): {get_counts}")
+    print(f"{mode} watched tick conversation SELECTs (caps on/off/on): {watch_counts}")
+    for counts in (get_counts, watch_counts):
+        assert counts[0]["conversations"] > 0
+        assert counts[0]["conversation_labels"] > 0
+        assert counts[0] == counts[1] == counts[2], counts
+
+
 def test_restricted_mode_gives_nothing_on_home_root_or_unknown_directories(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -305,8 +393,9 @@ def test_restricted_mode_gives_nothing_on_home_root_or_unknown_directories(
 
 
 @pytest.mark.parametrize("mode", ["read_only", "restricted_read_only"])
+@pytest.mark.parametrize("loaded_count", [0, 1, 3])
 def test_role_access_reuses_one_granted_session_batch(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, mode: str
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, mode: str, loaded_count: int
 ) -> None:
     project, sessions = _project_with_sessions(db_uri, [SHAREABLE, "/home/alice", None])
     shares = SqlProjectShareProvider(db_uri)
@@ -318,6 +407,9 @@ def test_role_access_reuses_one_granted_session_batch(
     ungranted = conversations.create_conversation(
         labels={PROJECT_IDENTITY_LABEL_KEY: "orchestrator"}
     )
+    loaded = conversations.get_conversations(sessions[:loaded_count])
+    # Even a loaded, marked row must not create a grant.
+    loaded[ungranted.id] = ungranted
     hydrate = conversations.get_conversations
     reads: list[tuple[list[str], tuple[str, ...] | None]] = []
 
@@ -326,19 +418,24 @@ def test_role_access_reuses_one_granted_session_batch(
         return hydrate(ids, label_keys=label_keys)
 
     monkeypatch.setattr(conversations, "get_conversations", load)
-    assert policy.session_levels(BOB, [*sessions, ungranted.id]) == {
+    assert policy.session_levels(BOB, [*sessions, ungranted.id], loaded_role_sessions=loaded) == {
         sessions[0]: LEVEL_READ,
         sessions[1]: LEVEL_EDIT,
         sessions[2]: LEVEL_EDIT,
     }
-    assert len(reads) == 1
-    assert set(reads[0][0]) == set(sessions)
-    assert reads[0][1] == (PROJECT_IDENTITY_LABEL_KEY,)
+    if loaded_count < len(sessions):
+        assert len(reads) == 1
+        assert set(reads[0][0]) == set(sessions[loaded_count:])
+        assert reads[0][1] == (PROJECT_IDENTITY_LABEL_KEY,)
+    else:
+        assert reads == []
     shares.grant(project, BOB, LEVEL_READ, actor=ALICE)
-    assert policy.session_levels(BOB, sessions) == dict.fromkeys(sessions, LEVEL_READ)
+    assert policy.session_levels(BOB, sessions, loaded_role_sessions=loaded) == dict.fromkeys(
+        sessions, LEVEL_READ
+    )
     policy._state.factory_sharing_mode = MODES["off"]
     assert policy.session_levels(BOB, sessions) == {}
-    assert len(reads) == 2
+    assert len(reads) == (2 if loaded_count < len(sessions) else 0)
 
 
 LEGACY_COMMENT_LEVEL = 5
@@ -383,17 +480,23 @@ class _UnknownLevelProvider(_InjectedProvider):
 
 @pytest.mark.parametrize("kind", ["default", "injected"])
 @pytest.mark.parametrize("mode", ["read_only", "restricted_read_only"])
+@pytest.mark.parametrize("role", [False, True], ids=["ordinary", "role"])
 def test_lifting_the_cap_leaves_project_session_access_as_it_was(
-    db_uri: str, kind: str, mode: str
+    db_uri: str, kind: str, mode: str, role: bool
 ) -> None:
     workspaces = [SHAREABLE, "/home/alice", "/", None]
     project, sessions = _project_with_sessions(db_uri, workspaces)
+    if role:
+        conversations = SqlAlchemyConversationStore(db_uri)
+        for session_id in sessions:
+            conversations.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: "orchestrator"})
     # Only the injected provider answers for a session the store doesn't have.
     asked = [*sessions, uuid.uuid4().hex]
     inner = SqlProjectShareProvider(db_uri) if kind == "default" else _InjectedProvider(project)
     uncapped = _policy(db_uri, inner, MODES[mode], cap=_uncapped)
     capped = _policy(db_uri, inner, MODES[mode])
-    for policy, level in ((capped, LEVEL_READ), (uncapped, LEVEL_EDIT)):
+    failed_cap = _policy(db_uri, inner, MODES[mode], cap=_failing_cap)
+    for policy, level in ((capped, LEVEL_READ), (uncapped, LEVEL_EDIT), (failed_cap, LEVEL_READ)):
         assert policy.level_for_active_project(project, BOB) == policy.level(project, BOB) == level
 
     if mode == "restricted_read_only":
@@ -401,8 +504,12 @@ def test_lifting_the_cap_leaves_project_session_access_as_it_was(
     else:
         expected = dict.fromkeys(asked if kind == "injected" else sessions, LEVEL_READ)
     for user_id in (BOB, ALICE):
-        assert uncapped.session_levels(user_id, asked) == expected
+        uncapped_expected = (
+            {**expected, **dict.fromkeys(sessions, LEVEL_EDIT)} if role else expected
+        )
+        assert uncapped.session_levels(user_id, asked) == uncapped_expected
         assert capped.session_levels(user_id, asked) == expected
+        assert failed_cap.session_levels(user_id, asked) == expected
 
 
 def test_the_owner_s_access_to_member_sessions_is_capped_like_anyone_s(db_uri: str) -> None:

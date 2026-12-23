@@ -42,6 +42,7 @@ from omnigent.server.permissions import (
     resolved_level,
 )
 from omnigent.stores import ConversationStore
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.permission_store import PermissionStore
 
 _LEVEL_NAMES = {1: "read", 2: "edit", 3: "manage", 4: "owner"}
@@ -441,7 +442,16 @@ def require_access_and_level_sync(
         if conv.parent_conversation_id is None:
             # Top-level session: the access-governing grant lives on this same
             # conversation, so reuse the rows already fetched, then add its project's.
-            via_project = project_level(user_id, conv, level)
+            via_project = project_level(
+                user_id,
+                conv,
+                level,
+                loaded_role_sessions=(
+                    {conv.id: conv}
+                    if label_keys is None or PROJECT_IDENTITY_LABEL_KEY in label_keys
+                    else None
+                ),
+            )
             if via_project is not None:
                 level = via_project if level is None else max(level, via_project)
             allowed = resolved_allows(access, required_level) or (
