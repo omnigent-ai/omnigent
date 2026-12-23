@@ -2245,6 +2245,9 @@ class ManagedStartupInputs:
         return PendingInputRetryResult(changed=changed, waiting=waiting or changed)
 
     async def cancel(self, session_id: str) -> None:
+        saved_message_delivery = self._app is not None and _feature_enabled(
+            self._app, Feature.SAVED_MESSAGE_DELIVERY
+        )
         items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
         # Skip an idle queue. Settlement rechecks the state under lock before
         # changing any inputs, even if a failure committed after this read.
@@ -2260,13 +2263,13 @@ class ManagedStartupInputs:
             self.conversations.settle_pending_inputs,
             session_id,
             cancel=True,
-            **({"preserve_failed": True} if self._app is not None else {}),
+            **({"preserve_failed": True} if saved_message_delivery else {}),
         )
         task = self._deliveries.get(key)
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        if interrupted and self._app is not None:
+        if interrupted and saved_message_delivery:
             try:
                 await self._close_stopped(session_id, submitted=interrupted)
             except Exception:

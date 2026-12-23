@@ -1385,7 +1385,7 @@ async def test_stopped_startup_queue(
             SimpleNamespace(**{**vars(asyncio), "sleep": receipt_sleep}),
         )
     repairing = scenario.startswith("repair_") and scenario != "repair_flag_off"
-    if repairing or scenario.startswith("post_stop_pair_") or scenario == "cleanup_failure":
+    if scenario != "flag_off_head" and not scenario.endswith("_flag_off"):
         env.app.state.feature_flags = resolve_feature_flags(
             {"OMNIGENT_FEATURES": "saved_message_delivery"}
         )
@@ -2024,9 +2024,27 @@ async def test_stopped_startup_queue(
                         await asyncio.gather(stop, return_exceptions=True)
                 else:
                     await startup.cancel(session_id)
+                    if not features:
+                        assert (
+                            env.conv_store.get_item(session_id, automatic.id).status
+                            == "incomplete"
+                        )
+                        assert env.conv_store.get_labels(session_id, (STARTUP_LABEL,)) == {
+                            STARTUP_LABEL: "cancelled"
+                        }
+                        with monkeypatch.context() as deadline:
+                            deadline.setattr(
+                                "omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0
+                            )
+                            await startup._expire_unconfirmed(
+                                session_id,
+                                automatic.id,
+                                pending_inputs.make_pending_id(session_id, automatic.id),
+                            )
                 assert env.conv_store.get_item(session_id, automatic.id) is None
                 ledger = parse_automatic_expiry(env.conv_store.get_automatic_expiry(session_id))
                 assert ledger.count == expected_count
+                await startup._finish(session_id)
             return
         if repairing:
             peer_event = _message_event("Another agent's message")
@@ -4932,7 +4950,7 @@ async def test_host_scan_recovers_startup_work_written_without_a_wake(
     assert latency < 10
 
 
-@pytest.mark.parametrize("queue_state", ["ready", "cancelled"])
+@pytest.mark.parametrize("queue_state", ["ready", "cancelled", "stop"])
 async def test_host_pass_and_drain_keep_their_sql_budget_without_housekeeping(
     startup_env: _Env,
     db_uri: str,
@@ -4950,6 +4968,19 @@ async def test_host_pass_and_drain_keep_their_sql_budget_without_housekeeping(
     seeded = env.conv_store.get_conversation(session_id)
     assert seeded is not None
     startup = env.app.state.startup_inputs
+    if queue_state == "stop":
+        _saved_input(env.conv_store, session_id, "incomplete")
+        with recorded_statements(
+            engines=[env.conv_store._engine, env.conv_store._conv_engine], own_work_only=True
+        ) as stop_statements:
+            await startup.cancel(session_id)
+        stop_data_statements = [
+            statement
+            for statement in stop_statements
+            if statement.lstrip().upper().startswith(("SELECT ", "INSERT ", "UPDATE ", "DELETE "))
+        ]
+        assert len(stop_data_statements) == 5, stop_statements
+        return
     if queue_state == "cancelled":
         _saved_input(env.conv_store, session_id, "incomplete")
     env.conv_store.set_labels(session_id, {STARTUP_LABEL: queue_state})
