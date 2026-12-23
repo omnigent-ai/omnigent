@@ -71,11 +71,19 @@ def _decode_image_payload(data: str, media_type: str) -> tuple[str, bytes] | Non
         decoded = base64.b64decode(padded, validate=True)
     except (binascii.Error, ValueError):
         return None
-    if len(decoded) < _MIN_IMAGE_BYTES or not decoded.startswith(magic):
-        return None
-    if media_type == "image/webp" and decoded[8:12] != b"WEBP":
+    if not _image_bytes_match_type(decoded, media_type):
         return None
     return padded, decoded
+
+
+def _image_bytes_match_type(content: bytes, media_type: str) -> bool:
+    magic = _IMAGE_MAGIC_BY_MEDIA_TYPE.get(media_type)
+    return (
+        magic is not None
+        and len(content) >= _MIN_IMAGE_BYTES
+        and content.startswith(magic)
+        and (media_type != "image/webp" or content[8:12] == b"WEBP")
+    )
 
 
 def native_image_payload(data: str, media_type: str) -> str | None:
@@ -83,14 +91,19 @@ def native_image_payload(data: str, media_type: str) -> str | None:
 
     Byte and pixel ceilings are enforced before the full decode, reusing the
     attachment path's limits, so an untrusted MCP server cannot force a large
-    synchronous pixel allocation: the byte cap is checked on the encoded
-    length before any decode, and the declared dimensions are checked from
+    synchronous pixel allocation: raw bytes are capped before Pillow decoding,
+    and the declared dimensions are checked from
     the (cheap) header parse before ``load()`` materializes the pixel buffer.
     """
     payload = _decode_image_payload(data, media_type)
     if payload is None:
         return None
     canonical, decoded = payload
+    return canonical if valid_native_image_bytes(decoded, media_type) else None
+
+
+def valid_native_image_bytes(content: bytes, media_type: str) -> bool:
+    """Check raw image bytes against the native transport's type, byte and pixel limits."""
     from PIL import Image
 
     from omnigent.runtime.content_resolver import (
@@ -98,16 +111,16 @@ def native_image_payload(data: str, media_type: str) -> str | None:
         MAX_IMAGE_UPLOAD_BYTES,
     )
 
-    if len(canonical) // 4 * 3 > MAX_IMAGE_UPLOAD_BYTES:
-        return None
+    if len(content) > MAX_IMAGE_UPLOAD_BYTES or not _image_bytes_match_type(content, media_type):
+        return False
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(decoded)) as image:
+            with Image.open(io.BytesIO(content)) as image:
                 if image.width * image.height > IMAGE_MAX_DECODED_PIXELS:
-                    return None
+                    return False
                 image.verify()
-            with Image.open(io.BytesIO(decoded)) as image:
+            with Image.open(io.BytesIO(content)) as image:
                 image.load()
     except (
         OSError,
@@ -116,8 +129,8 @@ def native_image_payload(data: str, media_type: str) -> str | None:
         Image.DecompressionBombError,
         Image.DecompressionBombWarning,
     ):
-        return None
-    return canonical
+        return False
+    return True
 
 
 @dataclass(frozen=True)

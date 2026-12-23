@@ -83,7 +83,7 @@ from omnigent.runtime.content_resolver import (
     IMAGE_UNCOMPRESSED_UPLOAD_BYTES,
     MAX_TEXT_UPLOAD_BYTES,
 )
-from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
+from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, valid_native_image_bytes
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 from omnigent.stores.conversation_store import (
@@ -93,7 +93,7 @@ from omnigent.stores.conversation_store import (
 if TYPE_CHECKING:
     from fastapi import Request
 
-    from omnigent.entities import Project
+    from omnigent.entities import Project, StoredFile
     from omnigent.factory.runtime import FactoryRuntime
 
 _logger = logging.getLogger(__name__)
@@ -107,6 +107,7 @@ _SCOPE = " Works on this session's project."
 _PAGING = ("after", "limit")
 #: Most characters of a text file one ``file_view`` call returns.
 FILE_VIEW_MAX_CHARS = 50_000
+_FILE_VIEW_IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 
 Id = Field(min_length=1, max_length=_ID_MAX_CHARS)
 
@@ -320,15 +321,6 @@ class _ToolText:
     """A tool's output that is already text, such as fenced file data."""
 
     text: str
-
-
-@dataclass(frozen=True)
-class _ToolImage:
-    """Fenced file metadata and a validated image for the shared MCP transport."""
-
-    text: str
-    data: str
-    mime_type: str
 
 
 @dataclass(frozen=True)
@@ -758,33 +750,48 @@ async def _artifact_list(call: _Call, arguments: BaseModel) -> _ToolText:
     return _ToolText(files.fenced(page))
 
 
-async def _file_view(call: _Call, arguments: BaseModel) -> _ToolText | _ToolImage:
+async def _file_view(call: _Call, arguments: BaseModel) -> _ToolText:
     assert isinstance(arguments, _FileView)
     stored = await to_thread_joined(
         files.stored_file, call.factory, call.caller, arguments.file_id
     )
-    content: bytes | None = None
-    image_types = {"image/png", "image/jpeg", "image/gif", "image/webp"}
-    if files.is_text(stored) or (
-        stored.content_type in image_types and stored.bytes <= IMAGE_UNCOMPRESSED_UPLOAD_BYTES
+    if (
+        stored.content_type in _FILE_VIEW_IMAGE_TYPES
+        and stored.bytes <= IMAGE_UNCOMPRESSED_UPLOAD_BYTES
     ):
-        stored, content = await to_thread_joined(
-            files.read_file, call.factory, call.caller, stored
-        )
+        # Admission covers the blob and decoded pixels until the worker finishes encoding.
+        async with image_admission_gate():
+            return await to_thread_joined(_file_view_output, call, arguments, stored)
+    return await to_thread_joined(_file_view_output, call, arguments, stored)
+
+
+def _file_view_output(call: _Call, arguments: _FileView, stored: StoredFile) -> _ToolText:
+    """Read and render file content in a worker, including every image encoding pass."""
+    content: bytes | None = None
+    is_image = stored.content_type in _FILE_VIEW_IMAGE_TYPES
+    if (not is_image and files.is_text(stored)) or (
+        is_image and stored.bytes <= IMAGE_UNCOMPRESSED_UPLOAD_BYTES
+    ):
+        stored, content = files.read_file(call.factory, call.caller, stored)
     found: dict[str, Any] = {"file": files.file_view(call.caller.project.id, stored)}
-    if not files.is_text(stored):
+    if stored.content_type in _FILE_VIEW_IMAGE_TYPES or not files.is_text(stored):
         media_type = stored.content_type or ""
         if (
-            media_type in image_types
+            media_type in _FILE_VIEW_IMAGE_TYPES
             and content is not None
             and len(content) <= IMAGE_UNCOMPRESSED_UPLOAD_BYTES
+            and valid_native_image_bytes(content, media_type)
         ):
-            # Decoding holds a full image in memory, so it shares the uploads' admission gate.
-            async with image_admission_gate():
-                encoded = base64.b64encode(content).decode("ascii")
-                canonical = await to_thread_joined(native_image_payload, encoded, media_type)
-            if canonical is not None:
-                return _ToolImage(files.fenced(found), canonical, media_type)
+            encoded = base64.b64encode(content).decode("ascii")
+            return _ToolText(
+                encode_mcp_image_result(
+                    [
+                        {"type": "text", "text": files.fenced(found)},
+                        {"type": "image", "mimeType": media_type, "data": encoded},
+                    ],
+                    is_error=False,
+                )
+            )
         found["text"] = None
         found["note"] = (
             "This tool returns text files and valid PNG, JPEG, GIF or WebP images "
@@ -1119,19 +1126,6 @@ def _schema(model: type[BaseModel]) -> dict[str, Any]:
 
 
 def _result(payload: Any) -> dict[str, Any]:
-    if isinstance(payload, _ToolImage):
-        return {
-            "result": {
-                "output": encode_mcp_image_result(
-                    [
-                        {"type": "text", "text": payload.text},
-                        {"type": "image", "mimeType": payload.mime_type, "data": payload.data},
-                    ],
-                    is_error=False,
-                )
-            },
-            "isError": False,
-        }
     output = (
         payload.text if isinstance(payload, _ToolText) else json.dumps(payload, ensure_ascii=False)
     )

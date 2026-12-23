@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import re
+import threading
 from typing import Any
 
 import pytest
@@ -314,17 +315,20 @@ async def test_file_view_carries_images_through_the_native_mcp_transport(
 ) -> None:
     """The gateway's string output becomes metadata and a visible native MCP image."""
     gate = asyncio.Semaphore(1)
-    admitted: list[bool] = []
+    awaiting_admission = asyncio.Event()
+    encoded_threads: list[int] = []
+    original_encode = factory_tools.encode_mcp_image_result
 
-    class _RecordingGate:
-        async def __aenter__(self) -> None:
-            await gate.acquire()
-            admitted.append(True)
+    def admission() -> asyncio.Semaphore:
+        awaiting_admission.set()
+        return gate
 
-        async def __aexit__(self, *exc: object) -> None:
-            gate.release()
+    def encode(*args: Any, **kwargs: Any) -> str:
+        encoded_threads.append(threading.get_ident())
+        return original_encode(*args, **kwargs)
 
-    monkeypatch.setattr(factory_tools, "image_admission_gate", _RecordingGate)
+    monkeypatch.setattr(factory_tools, "image_admission_gate", admission)
+    monkeypatch.setattr(factory_tools, "encode_mcp_image_result", encode)
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id = await _project(client, db_uri)
@@ -337,19 +341,37 @@ async def test_file_view_carries_images_through_the_native_mcp_transport(
     )
     assert uploaded.status_code == 201, uploaded.text
     file_id = uploaded.json()["id"]
-    failed, envelope = await _call(client, agent, "file_view", file_id=file_id)
+    read_keys: list[str] = []
+    original_get = LocalArtifactStore.get
+
+    def recorded_get(store: LocalArtifactStore, key: str) -> bytes:
+        read_keys.append(key)
+        return original_get(store, key)
+
+    monkeypatch.setattr(LocalArtifactStore, "get", recorded_get)
+    async with asyncio.TaskGroup() as tasks:
+        async with gate:
+            pending = tasks.create_task(_call(client, agent, "file_view", file_id=file_id))
+            await asyncio.wait_for(awaiting_admission.wait(), timeout=10)
+            assert not pending.done()
+            assert encoded_threads == []
+            assert file_id not in read_keys
+        failed, envelope = await asyncio.wait_for(pending, timeout=10)
     assert not failed, envelope
     response = mcp_response_from_tool_result(envelope)
     assert response["isError"] is False
-    metadata, image = response["content"]
+    blocks = response["content"]
+    assert isinstance(blocks, list)
+    metadata, image = blocks
     assert json.loads(_fenced(metadata["text"]))["file"]["id"] == file_id
     assert image == {
         "type": "image",
         "mimeType": media_type,
         "data": image_data,
     }
-    # Decoding shares the uploads' image admission gate.
-    assert admitted == [True]
+    assert len(encoded_threads) == 1
+    assert encoded_threads[0] != threading.get_ident()
+    assert file_id in read_keys
 
     other_project = await _project(client, db_uri)
     other_agent = _agent_in(db_uri, other_project)
@@ -362,7 +384,6 @@ async def test_file_view_carries_images_through_the_native_mcp_transport(
 async def test_file_view_omits_oversized_and_invalid_images(
     client_for: Any,  # noqa: F811
     db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Oversized metadata skips the blob; invalid bytes never become model images."""
     client = client_for("factory")
@@ -371,26 +392,20 @@ async def test_file_view_omits_oversized_and_invalid_images(
     agent = _agent_in(db_uri, project_id)
     factory = client._transport.app.state.factory
     large = factory.file_store.create(
-        "large.png",
+        "large.txt",
         bytes=IMAGE_UNCOMPRESSED_UPLOAD_BYTES + 1,
         content_type="image/png",
         session_id=files.files_scope(project_id),
     )
 
-    def unread(*_args: Any) -> bytes:
-        pytest.fail("Oversized images must not read a blob")
-
-    with monkeypatch.context() as oversized:
-        oversized.setattr(files, "read_file", unread)
-        failed, viewed = await _call(
-            client, agent, "file_view", parse_json=False, file_id=large.id
-        )
+    # No blob exists: reading this file would fail instead of returning its metadata.
+    failed, viewed = await _call(client, agent, "file_view", parse_json=False, file_id=large.id)
     assert not failed, viewed
     found = json.loads(_fenced(viewed))
     assert found["text"] is None and "5 MB" in found["note"]
     invalid = await client.post(
         f"/v1/projects/{project_id}/files",
-        files={"file": ("invalid.png", b"\x89PNG\r\n\x1a\n", "image/png")},
+        files={"file": ("invalid.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 32, "image/png")},
         headers=HEADERS,
     )
     assert invalid.status_code == 201, invalid.text

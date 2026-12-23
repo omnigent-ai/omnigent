@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from io import BytesIO
 from pathlib import Path
@@ -12,10 +13,12 @@ import pytest
 from PIL import Image
 
 from omnigent.factory import files
+from omnigent.factory.tools import FactoryTools
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, selected_mcp_spec
 from omnigent.planes.routes import iter_effective_routes, retain_routes, route_identity
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.tool_dispatch import _execute_file_tool, build_native_relay_tool_schemas
+from omnigent.runtime.mcp_tool_result import mcp_response_from_tool_result
 from omnigent.server.auth import LEVEL_READ
 from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.spec.types import AgentSpec
@@ -116,6 +119,25 @@ async def test_workspace_image_is_a_ticket_output_with_detected_type(
     stored = app.state.factory.file_store.get(result["file_id"])
     assert stored.content_type == content_type
     assert app.state.factory.artifact_store.get(stored.blob_key or stored.id) == content
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session_id = headers[ORCHESTRATION_SOURCE_HEADER]
+    assert conversations.set_conversation_project(session_id, project_id)
+    source = conversations.get_conversation(session_id)
+    assert source is not None
+    viewed = await FactoryTools(app.state.factory).call(
+        source, "file_view", {"file_id": result["file_id"]}, {"run_as": ALICE}
+    )
+    assert not viewed["isError"], viewed
+    native = mcp_response_from_tool_result(json.loads(viewed["result"]["output"]))
+    blocks = native["content"]
+    assert isinstance(blocks, list)
+    metadata, image = blocks
+    assert "capture.txt" in metadata["text"]
+    assert image == {
+        "type": "image",
+        "mimeType": content_type,
+        "data": base64.b64encode(content).decode("ascii"),
+    }
     attachments = await client.get(
         f"/v1/projects/{project_id}/tickets/{ticket_id}/attachments", headers=AS_ALICE
     )
