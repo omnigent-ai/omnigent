@@ -1418,6 +1418,29 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
 
             send_runner = registry.send_text
             sent_to: list[str] = []
+            output = {"type": "response.output_text.delta", "delta": "Replacement output"}
+            relayed: list[Any] = []
+
+            async def relay_replacement_output() -> None:
+                transport = httpx.MockTransport(
+                    lambda request: httpx.Response(
+                        200, text=f"data: {json.dumps(output)}\n\ndata: [DONE]\n\n"
+                    )
+                )
+                async with (
+                    httpx.AsyncClient(
+                        transport=transport, base_url="https://runner.example.test"
+                    ) as runner_client,
+                    aclosing(session_stream.subscribe(session_id, ready_event={})) as live,
+                ):
+                    await anext(live)
+                    try:
+                        await _relay_runner_stream_once(
+                            session_id, runner_client, store, runner_id=replacement_id
+                        )
+                    finally:
+                        session_stream.close(session_id)
+                    relayed.extend([event async for event in live])
 
             async def answer_runner_stop(connection: Any, payload: str, **kwargs: Any) -> None:
                 await send_runner(connection, payload, **kwargs)
@@ -1432,6 +1455,8 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                 }
                 assert session_id in _interrupt_fenced_sessions
                 assert store.get_conversation(session_id).runner_id == replacement_id
+                # While Stop waits for A, the fence must not drop B's output.
+                await relay_replacement_output()
                 registry.route_response_frame(
                     connection.runner_id, ResponseHeadFrame(id=frame.id, status=204, headers=[])
                 )
@@ -1455,26 +1480,7 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
             assert store.get_conversation(session_id).runner_id == replacement_id
             assert identities.get_identity(project_id, identity_id).active_session_id == session_id
             if state == "placed-lead-rebound":
-                output = {"type": "response.output_text.delta", "delta": "Replacement output"}
-                transport = httpx.MockTransport(
-                    lambda request: httpx.Response(
-                        200, text=f"data: {json.dumps(output)}\n\ndata: [DONE]\n\n"
-                    )
-                )
-                async with (
-                    httpx.AsyncClient(
-                        transport=transport, base_url="https://runner.example.test"
-                    ) as runner_client,
-                    aclosing(session_stream.subscribe(session_id, ready_event={})) as live,
-                ):
-                    await anext(live)
-                    try:
-                        await _relay_runner_stream_once(
-                            session_id, runner_client, store, runner_id=replacement_id
-                        )
-                    finally:
-                        session_stream.close(session_id)
-                    assert [event async for event in live] == [output]
+                assert relayed == [output]
         if state == "placed-lead-other-replica":
             from omnigent.entities import NewConversationItem
             from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
@@ -6840,9 +6846,9 @@ async def test_role_starts_and_deleted_claims_keep_deployment_session_ids(
         assert persisted is not None and persisted.project_id == project
         again = await _start(client, project, role.id, {"X-Forwarded-Email": OWNER})
         assert again.status_code == 200 and again.json()["session_id"] == started_id
-        assert FACTORY_STOPPED_BY_LABEL_KEY not in store.get_labels(
-            started_id, (FACTORY_STOPPED_BY_LABEL_KEY,)
-        )
+        # A padded id must compare equal to itself: reuse carries no fresh-session notice.
+        assert "previous_session_id" not in again.json()
+        assert "session_notice" not in again.json()
     finally:
         app.state.factory.close()
 

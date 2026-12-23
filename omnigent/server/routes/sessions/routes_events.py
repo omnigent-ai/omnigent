@@ -211,6 +211,7 @@ from omnigent.server.routes._sessions.common import (
     _STOP_SESSION_TYPE,
     _SUBAGENT_STATUS_TYPE,
     _intentional_stop_sessions,
+    _interrupt_fence_runners,
     _interrupt_fenced_sessions,
     _logger,
     _next_status_intake,
@@ -2971,6 +2972,7 @@ def register_events_routes(
                 )
             else:
                 # Fence the cancelled turn (see _interrupt_fenced_sessions).
+                _interrupt_fence_runners.pop(session_id, None)
                 _interrupt_fenced_sessions.add(session_id)
                 # Read before the forward so a message sent after Stop stays live;
                 # marked only if the interrupt lands, else the turn may still run them.
@@ -3080,6 +3082,10 @@ def register_events_routes(
                     conv, request.app.state, conversation_store
                 )
             # Fence the cancelled turn, same as interrupt.
+            if require_confirmed_stop and conv.runner_id:
+                _interrupt_fence_runners[session_id] = conv.runner_id
+            else:
+                _interrupt_fence_runners.pop(session_id, None)
             _interrupt_fenced_sessions.add(session_id)
             # Harness-agnostic forward: the runner kills the external
             # process for harnesses that have one (claude-native
