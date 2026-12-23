@@ -1796,9 +1796,7 @@ def test_interrupt_after_paste_leaves_draft_without_submitting(
             assert not executor._send_lock.locked()
             assert executor._turn_interrupt is None
             count = len(writes)
-            await asyncio.sleep(
-                0.05
-            )  # custom-lint: disable=sleep-then-assert -- Observe late writes.
+            await asyncio.sleep(0.05)  # custom-lint: disable=sleep-then-assert -- late writes
             assert len(writes) == count
             return events
         finally:
