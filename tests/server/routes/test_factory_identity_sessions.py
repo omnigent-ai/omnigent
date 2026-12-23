@@ -7754,9 +7754,23 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     assert {m.project_id for m in conversations.get_session_family(plain)} == {None}
 
 
-@pytest.mark.parametrize("prefer_codex", [False, True], ids=["native-order", "prefer-codex"])
+@pytest.mark.parametrize(
+    ("default_agent", "hide_codex", "claude_ready", "expected"),
+    [
+        (None, False, True, CLAUDE_NATIVE_AGENT_NAME),
+        (CODEX_NATIVE_AGENT_NAME, False, True, CODEX_NATIVE_AGENT_NAME),
+        (None, True, False, CODEX_NATIVE_AGENT_NAME),
+    ],
+    ids=["native-order", "prefer-codex", "ready-agent-hidden-from-picker"],
+)
 async def test_new_role_honors_host_compatible_deployment_default(
-    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, prefer_codex: bool
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    default_agent: str | None,
+    hide_codex: bool,
+    claude_ready: bool,
+    expected: str,
 ) -> None:
     monkeypatch.setitem(
         AGENT_SPECS, uuid.uuid4().hex, (CODEX_NATIVE_AGENT_NAME, "harness: codex-native")
@@ -7765,12 +7779,13 @@ async def test_new_role_honors_host_compatible_deployment_default(
     app = client._transport.app
     app.state.picker_curation = replace(
         app.state.picker_curation,
-        default_agent_name=CODEX_NATIVE_AGENT_NAME if prefer_codex else None,
+        default_agent_name=default_agent,
+        restrict_to_agent_names=(CLAUDE_NATIVE_AGENT_NAME,) if hide_codex else (),
     )
     project, identity = await _project_without_agents(client, db_uri)
     host_id = _online_host(app, monkeypatch)
     app.state.host_store.update_harness_readiness(
-        host_id, {"codex-native": True, "claude-native": True}
+        host_id, {"codex-native": True, "claude-native": claude_ready}
     )
     SqlAlchemyProjectStore(db_uri).update(
         project, user_id=ALICE, config={"host_id": host_id, "workspace": "/work/p"}
@@ -7778,7 +7793,6 @@ async def test_new_role_honors_host_compatible_deployment_default(
     reply = await _start(client, project, identity)
     assert reply.status_code == 200, reply.text
     session = app.state.factory.conversation_store.get_conversation(reply.json()["session_id"])
-    expected = CODEX_NATIVE_AGENT_NAME if prefer_codex else CLAUDE_NATIVE_AGENT_NAME
     assert app.state.factory.agent_store.get_for_factory(session.agent_id).name == expected
 
 

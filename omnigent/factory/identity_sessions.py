@@ -344,7 +344,6 @@ def default_project_agent(
         configured_harnesses=configured_harnesses if host_id else None,
         agent_cache=factory.agent_cache,
         suppressed_agent_names=suppressed,
-        restrict_to_agent_names=curation.restrict_to_agent_names if curation else None,
     )
 
 
