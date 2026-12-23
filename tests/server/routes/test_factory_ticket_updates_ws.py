@@ -716,7 +716,7 @@ def test_project_socket_checks_access_on_watch(
         if access == "shared":
             assert frame["type"] == "ticket_activity"
             assert frame["ticket_id"] == ticket
-            access_reads = 2 if disable_at == 3 else 1
+            access_reads = 1
             assert sum("FROM projects" in sql for sql in statements) == access_reads, statements
             assert sum("FROM project_identities" in sql for sql in statements) == access_reads, (
                 statements
@@ -744,6 +744,9 @@ def test_project_socket_checks_access_on_watch(
                 }
         else:
             assert frame == {"type": "ticket_removed", "project_id": project, "ticket_id": ticket}
+            assert sum("FROM projects" in sql for sql in statements) == 1, statements
+            assert sum("FROM project_identities" in sql for sql in statements) <= 1, statements
+            assert sum("FROM project_shares" in sql for sql in statements) <= 1, statements
             for _ in range(2):
                 assert receive_json_before(socket, deadline)["type"] == "heartbeat"
 

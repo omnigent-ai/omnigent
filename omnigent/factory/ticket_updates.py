@@ -138,14 +138,21 @@ class SocketBoard:
             not self._active or self._runtime.enabled_for(self._owner)
         )
 
-    def _authorize(self) -> FactoryCaller | None:
+    def _authorize(
+        self, authorizations: dict[str, FactoryCaller | None] | None = None
+    ) -> FactoryCaller | None:
         if self._project_id is None or not self._allowed():
             return None
         try:
             caller = project_access(self._runtime, self._project_id, self._user_id)
-            return caller if self._allowed() else None
-        except OmnigentError:
+        except OmnigentError as error:
+            if authorizations is not None and error.code == ErrorCode.NOT_FOUND:
+                authorizations[self._project_id] = None
             return None
+        if authorizations is not None:
+            # A disabled board gate says nothing about access to watched tickets.
+            authorizations[self._project_id] = caller
+        return caller if self._allowed() else None
 
     async def watch(
         self, message: dict[str, Any], authorizations: dict[str, FactoryCaller | None]
@@ -159,12 +166,10 @@ class SocketBoard:
             if not await asyncio.to_thread(self._allowed):
                 await self._close()
                 return False
-            caller = await asyncio.to_thread(self._authorize)
+            caller = await asyncio.to_thread(self._authorize, authorizations)
             if caller is None:
                 await self._close()
                 return False
-            # A disabled board gate says nothing about access to watched tickets.
-            authorizations[self._project_id] = caller
             self._owner = caller.project.user_id
             if not self._active:
                 self._active = True
