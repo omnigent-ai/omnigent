@@ -1271,6 +1271,40 @@ describe("side-chat selection reply", () => {
     expect(screen.queryByAltText("shot.png")).toBeNull();
   });
 
+  it("refuses attachments in a Codex side chat and keeps Send disabled without text", () => {
+    conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" });
+    mockSession.labels = {
+      "omnigent.wrapper": "codex-native-ui-subagent",
+      "omnigent.codex_native.subagent_thread_id": "thread_side",
+    };
+    mockSession.snapshot = { kind: "sub_agent", parentSessionId: "conv_main" };
+    useChatStore.setState({
+      sideChatComposers: {
+        [childId]: { text: "", files: [new File(["x"], "stale.png", { type: "image/png" })] },
+      },
+    });
+    renderPane(<SideChatPane childId={childId} />);
+    const input = screen.getByTestId("side-chat-input");
+    const file = new File([new Uint8Array(10)], "shot.png", { type: "image/png" });
+    fireEvent.paste(input, {
+      clipboardData: { items: [{ kind: "file", type: file.type, getAsFile: () => file }] },
+    });
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+      "Codex side chats take text only. Attachments can't be sent.",
+    );
+    expect(useChatStore.getState().sideChatComposers[childId].files).toEqual([]);
+    expect(screen.queryByAltText("shot.png")).toBeNull();
+    expect(screen.getByTestId("side-chat-send")).toBeDisabled();
+    fireEvent.change(input, { target: { value: "Just text" } });
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      "Just text",
+      "agent_side",
+      undefined,
+      expect.anything(),
+    );
+  });
+
   it.each([false, true])("inserts pasted text as typed input (pending: %s)", (pending) => {
     if (!pending) conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" });
     renderPane(<SideChatPane childId={pending ? "pending:side" : childId} />);

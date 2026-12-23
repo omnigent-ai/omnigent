@@ -14,11 +14,41 @@ down_revision: str | None = "4ba762d9ce13"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
+_TABLE = "project_session_cleanup_intents"
+_INDEXES = (
+    (
+        "ix_project_session_cleanup_host_available",
+        ["workspace_id", "host_id", "available_at", "project_id", "session_id"],
+    ),
+    (
+        "ix_project_session_cleanup_host_created",
+        ["workspace_id", "host_id", "created_at", "project_id", "session_id"],
+    ),
+)
+
+
+def _publish_schema_changes() -> None:
+    if not op.get_context().as_sql and op.get_bind().dialect.name == "cockroachdb":
+        op.get_bind().commit()
+        op.get_bind().execute(sa.text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
+
 
 def upgrade() -> None:
     """Add the bounded, workspace-scoped cleanup intent table."""
+    _publish_schema_changes()
+    offline = op.get_context().as_sql
+    if offline or not sa.inspect(op.get_bind()).has_table(_TABLE):
+        _create_table()
+        _publish_schema_changes()
+    for name, columns in _INDEXES:
+        if offline or not sa.inspect(op.get_bind()).has_index(_TABLE, name):
+            op.create_index(name, _TABLE, columns)
+            _publish_schema_changes()
+
+
+def _create_table() -> None:
     op.create_table(
-        "project_session_cleanup_intents",
+        _TABLE,
         sa.Column("workspace_id", sa.BigInteger(), nullable=False),
         sa.Column("project_id", Uuid16(), nullable=False),
         sa.Column("host_id", Uuid16(), nullable=False),
@@ -61,24 +91,11 @@ def upgrade() -> None:
             name="pk_project_session_cleanup_intents",
         ),
     )
-    op.create_index(
-        "ix_project_session_cleanup_host_available",
-        "project_session_cleanup_intents",
-        ["workspace_id", "host_id", "available_at", "project_id", "session_id"],
-    )
-    op.create_index(
-        "ix_project_session_cleanup_host_created",
-        "project_session_cleanup_intents",
-        ["workspace_id", "host_id", "created_at", "project_id", "session_id"],
-    )
 
 
 def downgrade() -> None:
     """Drop the cleanup intent table."""
-    op.drop_index(
-        "ix_project_session_cleanup_host_created", table_name="project_session_cleanup_intents"
-    )
-    op.drop_index(
-        "ix_project_session_cleanup_host_available", table_name="project_session_cleanup_intents"
-    )
-    op.drop_table("project_session_cleanup_intents")
+    _publish_schema_changes()
+    if op.get_context().as_sql or sa.inspect(op.get_bind()).has_table(_TABLE):
+        op.drop_table(_TABLE)
+        _publish_schema_changes()

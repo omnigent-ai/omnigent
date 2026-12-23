@@ -804,6 +804,12 @@ _interrupt_fenced_sessions: WorkspaceScopedSet[str] = WorkspaceScopedSet()
 _interrupt_fence_runners: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 
 
+def _lift_interrupt_fence(session_id: str) -> None:
+    """Lift a session's Stop or interrupt fence together with its runner pin."""
+    _interrupt_fenced_sessions.discard(session_id)
+    _interrupt_fence_runners.pop(session_id, None)
+
+
 # Markers belong to one runner and expire after teardown plus disconnect grace.
 # Do not evict live markers under load: each one suppresses an expected drop.
 _intentional_stop_sessions: WorkspaceScopedCache[str, str] = WorkspaceScopedCache(
@@ -1442,6 +1448,7 @@ __all__ = [
     "_intentional_stop_sessions",
     "_interrupt_fence_runners",
     "_interrupt_fenced_sessions",
+    "_lift_interrupt_fence",
     "_llm_response_denied_turns",
     "_logger",
     "_managed_launch_tasks",

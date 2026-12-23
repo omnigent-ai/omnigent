@@ -15604,6 +15604,7 @@ describe("New Chat composer engine", () => {
 
 describe("starter card project mode", () => {
   const CARD = /^Codebase migration/;
+  const CUSTOM = /^Custom/;
   const NEW_FOLDER = "~/omnigent-projects/codebase-migration";
   // The host expands `~`, so a created folder comes back as an absolute path.
   const hostPath = (path: string) => path.replace(/^~/, "/home/user");
@@ -16035,6 +16036,7 @@ describe("starter card project mode", () => {
 
     await screen.findByTestId("home-project-retry");
     expect(screen.getByRole("button", { name: CARD })).toBeDisabled();
+    expect(screen.getByRole("button", { name: CUSTOM })).toBeDisabled();
     expect(screen.getByTestId("home-project-close")).toBeDisabled();
     // The retry uses the settings the project was saved with, so they can't change.
     expect(screen.getByTestId("new-chat-landing-permission-chip")).toBeDisabled();
@@ -16112,6 +16114,81 @@ describe("starter card project mode", () => {
     expect(factoryProject.enableFactory).toHaveBeenCalledWith(CREATED, expect.anything());
     expect(factoryProject.create).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(screen.getByTestId("landing-location")).toHaveTextContent(leadPath));
+  });
+
+  describe("Custom", () => {
+    const input = () => screen.getByTestId("new-chat-landing-input");
+
+    it("names the project My project and clears a card's prompt", async () => {
+      await chooseCard();
+      fireEvent.click(screen.getByRole("button", { name: CUSTOM }));
+      expect(input()).toHaveValue("");
+      expect(input()).toHaveAttribute("placeholder", "Describe what your factory should do…");
+      expect(screen.getByTestId("home-project-name")).toHaveTextContent("My project");
+      expect(screen.getByTestId("home-project-folder")).toHaveTextContent(
+        "my-project (new folder)",
+      );
+      expect(screen.getByTestId("new-chat-landing-submit")).toHaveAccessibleName("Create project");
+      expect(screen.getByRole("button", { name: CUSTOM })).toHaveTextContent("In the composer");
+      expect(screen.getByRole("button", { name: CARD })).not.toHaveTextContent("In the composer");
+    });
+
+    it("keeps text the person wrote, an edited card prompt included", async () => {
+      const prompt = await chooseCard();
+      fireEvent.change(input(), { target: { value: `${prompt} Start with the billing service.` } });
+      fireEvent.click(screen.getByRole("button", { name: CUSTOM }));
+      expect(input()).toHaveValue(`${prompt} Start with the billing service.`);
+      expect(screen.getByTestId("home-project-name")).toHaveTextContent("My project");
+    });
+
+    it("skips a name a saved project has", async () => {
+      useProjectsMock.mockReturnValue({
+        ...SUCCESS_QUERY_STATE,
+        data: [
+          { id: "proj_a", name: "My project" },
+          { id: "proj_b", name: "My project 2" },
+        ],
+      });
+      renderLanding(FACTORY_IDEAS_INFO);
+      fireEvent.click(await screen.findByRole("button", { name: CUSTOM }));
+      expect(screen.getByTestId("home-project-name")).toHaveTextContent("My project 3");
+    });
+
+    it("creates the project and briefs its Lead with the typed description", async () => {
+      factoryProject.create.mockResolvedValue({
+        project: { id: "proj_1", name: "My project" },
+        factory: true,
+        leadSessionId: "lead_1",
+      });
+      renderLanding(FACTORY_IDEAS_INFO);
+      fireEvent.click(await screen.findByRole("button", { name: CUSTOM }));
+      expect(screen.getByTestId("new-chat-landing-submit")).toBeDisabled();
+      const description = "Build a factory that triages our support inbox every morning.";
+      fireEvent.change(input(), { target: { value: description } });
+      fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+
+      await waitFor(() => expect(factoryProject.queueSetup).toHaveBeenCalledTimes(1));
+      expect(createDirectory).toHaveBeenCalledWith({
+        hostId: "host_1",
+        path: "~/omnigent-projects/my-project",
+      });
+      expect(factoryProject.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: "My project",
+          config: { host_id: "host_1", workspace: "/home/user/omnigent-projects/my-project" },
+        }),
+        expect.anything(),
+      );
+      expect(factoryProject.queueSetup).toHaveBeenCalledWith("proj_1", {
+        leadSessionId: "lead_1",
+        brief: description,
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("landing-location")).toHaveTextContent(
+          projectLeadHomePath("My project", "proj_1"),
+        ),
+      );
+    });
   });
 
   describe("in a sandbox", () => {
