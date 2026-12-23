@@ -1058,9 +1058,11 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "home_space_set",
         "Link a Space to the project's Home tab, or replace the one linked with another. "
-        "Only the Lead's own session may call, for a project its owner works in alone, and "
+        "Only the Lead's own session may call, including on a shared project, and "
         "the Space must be one of the owner's, published and not a template. It can't "
-        "unlink one." + _SCOPE,
+        "unlink one. On a shared project, keep the current Home or link a new candidate "
+        "created by this Lead session for this project. Other existing Spaces are the "
+        "owner's to choose." + _SCOPE,
         _HomeSpaceSet,
         _set_home_space,
     ),

@@ -280,6 +280,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _deferred_elicitation_clear_tasks,
     _intentional_runner_stop_locks,
     _intentional_stop_sessions,
+    _interrupt_fence_runners,
     _interrupt_fenced_sessions,
     _llm_response_denied_turns,
     _logger,
@@ -12430,7 +12431,10 @@ async def _relay_runner_stream_once(
                     # Stopped turn: drop its trailing response.* output (no
                     # forward, no persist) but keep the buffered text — the pre-stop
                     # narration the user watched persists at the terminal flush.
-                    if session_id in _interrupt_fenced_sessions:
+                    fenced_runner = _interrupt_fence_runners.get(session_id)
+                    if session_id in _interrupt_fenced_sessions and (
+                        fenced_runner is None or runner_id is None or fenced_runner == runner_id
+                    ):
                         if evt_type == "session.status" and event.get("status") == "running":
                             _interrupt_fenced_sessions.discard(session_id)
                         elif evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
@@ -15751,6 +15755,11 @@ async def _create_session_from_existing_agent(
             _parent_for_routing,
             selected_harness,
             own_spec,
+            parent_agent=(
+                agent
+                if _parent_for_routing is not None and _parent_for_routing.agent_id == agent.id
+                else None
+            ),
         )
         inherited_mode = _claude_native_owner_mode_from_args(validated_launch_args)
         inherited_launch_choice = bool(
@@ -16751,7 +16760,7 @@ def _create_session_from_bundle(
             ) from exc
         if terminal_launch_args is None:
             terminal_launch_args = _inherited_parent_permission_launch_args(
-                parent, _spec_harness(spec), spec
+                parent, _spec_harness(spec), spec, parent_agent=parent_agent
             )
         if _spec_harness(spec) == "genie":
             from omnigent.native.permission_modes import genie_agent_created_launch_args

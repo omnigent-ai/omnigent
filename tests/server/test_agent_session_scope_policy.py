@@ -519,7 +519,7 @@ def test_event_classification_uses_explicit_contract_examples(policy, monkeypatc
         ("external_conversation_item", "own"),
         ("external_btw_dismiss", "own"),
         ("message", "change"),
-        ("session_message", "change"),
+        ("session_message", "peer_message"),
         ("unrecognized_event", "change"),
     ]:
         checked.reset_mock()
