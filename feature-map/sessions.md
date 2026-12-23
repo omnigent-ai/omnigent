@@ -751,7 +751,8 @@ the header menu), and each place is a separate entry point.
   progress after leaving Settings. Results list every session saved in the run as
   it is saved, failures stay visible with their reasons, and sessions with no
   history sit in a collapsed skipped notice. Retry re-runs the original selection.
-- `resume-imported`: an imported session can be resumed onto a chosen local host.
+- `resume-imported`: an imported session can be resumed onto a chosen local host,
+  or onto a new managed sandbox with a chosen sandbox profile.
   Pi imports retain readable history and compaction checkpoints; continuation
   uses the latest summary, retained context and subsequent turns.
 - `recent-switcher`: the desktop app opens the five most recent sessions with
