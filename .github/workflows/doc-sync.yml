@@ -40,7 +40,7 @@ on:
         default: false
         type: boolean
       site_ref:
-        description: "omnigent-site ref to draft against instead of the X.Y-docs branch (for example pull/123/head). Only with dry_run; a live run fails."
+        description: "omnigent-site ref to draft against instead of the X.Y-docs branch (for example pull/123/head). Requires dry_run: a live run with site_ref fails."
         required: false
         default: ""
         type: string
@@ -74,7 +74,7 @@ jobs:
     timeout-minutes: 40
     steps:
       # site_ref replaces the X.Y-docs checkout, so a live run would push it as
-      # a new X.Y-docs or build the bot's docs PR on that ref's commits. Only
+      # a new X.Y-docs branch or build the bot's docs PR on that ref's commits. Only
       # dry runs may use it.
       - name: Check inputs
         if: github.event_name == 'workflow_dispatch'
@@ -532,7 +532,7 @@ jobs:
 
       # Release posts merge to site main, not X.Y-docs, so a post can be on main
       # while the docs branch was cut before it. Copy main's posts next to the
-      # checkout (outside it, so nothing here is committed) and list each
+      # site checkout (outside it, so they're never committed) and list each
       # off-by-default flag key that a post on either branch names in backticks.
       # If main can't be read, the drafter still sees the docs branch's posts.
       - name: Find announced release flags
@@ -564,7 +564,7 @@ jobs:
                       found.setdefault(key, set()).add(post.parent.name)
           lines = [f"{k}\t{', '.join(sorted(v))}" for k, v in sorted(found.items())]
           (ws / "_announced_flags.txt").write_text("".join(l + "\n" for l in lines))
-          print(f"::notice::{len(found)} off-by-default flags named in a release post: {', '.join(sorted(found)) or 'none'}")
+          print(f"::notice::Off-by-default flags named in a release post ({len(found)}): {', '.join(sorted(found)) or 'none'}")
           PYEOF
 
       - name: Build drafter prompt
