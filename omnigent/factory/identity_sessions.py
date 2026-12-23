@@ -568,6 +568,7 @@ async def replace_identity_session(
             return True
 
         async def revalidate() -> Conversation:
+            nonlocal current_project, current_target_identity
             next_project, next_target, next_session = await asyncio.to_thread(current_target)
             if (
                 next_project.id != current_project.id
@@ -586,6 +587,7 @@ async def replace_identity_session(
                 await asyncio.to_thread(
                     permissions.validate_account_authority, current_project.user_id
                 )
+            current_project, current_target_identity = next_project, next_target
             return next_session
 
         async def release() -> None:
@@ -594,7 +596,7 @@ async def replace_identity_session(
         async def resolve_launch(current_session: Conversation) -> tuple[str | None, Agent | None]:
             launch_settings = identity_launch_settings(current_project, current_target_identity)
             model_override = launch_settings.get("model")
-            role_agent: Agent | None = None
+            source_agent: Agent | None = None
             if model_override is not None:
                 explicit, automatic = split_agent_reference(
                     current_project, current_target_identity.id, current_target_identity.agent_id
@@ -605,6 +607,15 @@ async def replace_identity_session(
                     launch_settings,
                     role_copy=(current_target_identity.id, automatic) if automatic else None,
                 )
+                source_agent = role_agent
+                if source_agent is None or source_agent.id != current_session.agent_id:
+                    if factory.agent_store is None or current_session.agent_id is None:
+                        return None, None
+                    source_agent = await asyncio.to_thread(
+                        factory.agent_store.get, current_session.agent_id
+                    )
+                if source_agent is None:
+                    return None, None
                 role_harness = await asyncio.to_thread(
                     resolve_session_harness,
                     replace(
@@ -620,7 +631,7 @@ async def replace_identity_session(
                 source_harness = await asyncio.to_thread(
                     resolve_continuation_harness,
                     current_session,
-                    agent=role_agent,
+                    agent=source_agent,
                     agent_store=factory.agent_store,
                     agent_cache=factory.agent_cache,
                     preserve_acp_namespace=True,
@@ -635,7 +646,7 @@ async def replace_identity_session(
                 ):
                     model_override = None
 
-            return model_override, role_agent
+            return model_override, source_agent
 
         return await replace_session(
             request,

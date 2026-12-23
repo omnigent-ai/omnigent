@@ -1287,6 +1287,7 @@ def restart_case(client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch):
         unconfirmed_runner_status: str | None = None,
         model: str | None = None,
         harness: str | None = None,
+        agent_id: str | None = None,
         automatic_copy: bool = False,
     ):
         client = client_for("factory", auth_provider=auth, account_store=accounts)
@@ -1298,16 +1299,17 @@ def restart_case(client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch):
             project, role = await _project_without_agents(client, db_uri)
         else:
             project, role = await _project_with_identity(client, db_uri, factory_on=True)
-        if model is not None or harness is not None:
+        if model is not None or harness is not None or agent_id is not None:
             identity = app.state.factory.identities.get_identity(project, role)
             response = await client.patch(
                 f"/v1/projects/{project}/identities/{role}",
                 json={
+                    **({"agent_id": agent_id} if agent_id is not None else {}),
                     "session_overrides": {
                         **identity.session_overrides,
                         **({"model": model} if model is not None else {}),
                         **({"harness": harness} if harness is not None else {}),
-                    }
+                    },
                 },
                 headers=HEADERS,
             )
@@ -1679,7 +1681,7 @@ async def test_restart_uses_current_model(
                 )
                 == "claude-native"
             )
-        if model_source == "role":
+        if model_source in {"role", "legacy-wrapper"}:
             role_lookup = next(
                 index
                 for index, sql in enumerate(preparation_statements)
@@ -1721,32 +1723,55 @@ async def test_restart_uses_current_model(
                 f"Restart {model_source}: {len(agent_reads)} agent reads; "
                 f"uncached fork: {uncached_fork_reads}"
             )
-            assert len(agent_reads) == uncached_fork_reads, agent_reads
+            assert len(agent_reads) <= uncached_fork_reads, agent_reads
 
 
-async def test_restart_rechecks_agent_approval_after_claim(restart_case) -> None:
+@pytest.mark.parametrize("change", ["approval", "role-model"])
+async def test_restart_rechecks_launch_after_claim(restart_case, change: str) -> None:
     from omnigent.factory.identity_sessions import _identity_lifecycle_lock
     from omnigent.host.frames import HostStopRunnerFrame
 
     async with restart_case(model="example-model-b") as case:
         agents = case.app.state.agent_store
         source = case.store.get_conversation(case.source)
-        unsafe_bundle = agents.get(SDK_BYPASS_AGENT_ID).bundle_location
         lifecycle = _identity_lifecycle_lock(case.project, case.role)
         async with lifecycle.start():
             replacing = asyncio.create_task(case.replace())
             await poll_until_async(lifecycle._exclusive.locked, timeout_s=5, interval_s=0.01)
-            agents.update(source.agent_id, unsafe_bundle)
-        failed, error = await replacing
-        assert failed and "skipping approval" in error, error
-        assert not any(isinstance(frame, HostStopRunnerFrame) for frame in case.host_frames)
-        assert case.store.get_conversation(case.source).live_status == "running"
-        assert case.ids() == case.before
+            if change == "approval":
+                unsafe_bundle = agents.get(SDK_BYPASS_AGENT_ID).bundle_location
+                agents.update(source.agent_id, unsafe_bundle)
+            else:
+                identity = case.app.state.factory.identities.get_identity(case.project, case.role)
+                response = await case.client.patch(
+                    f"/v1/projects/{case.project}/identities/{case.role}",
+                    json={
+                        "session_overrides": {
+                            **identity.session_overrides,
+                            "model": "example-model-c",
+                        }
+                    },
+                    headers=HEADERS,
+                )
+                assert response.status_code == 200, response.text
+        failed, result = await replacing
+        if change == "approval":
+            assert failed and "skipping approval" in result, result
+            assert not any(isinstance(frame, HostStopRunnerFrame) for frame in case.host_frames)
+            assert case.store.get_conversation(case.source).live_status == "running"
+            assert case.ids() == case.before
+        else:
+            assert not failed, result
+            successor = case.store.get_conversation(result["session_id"])
+            assert successor.model_override == "example-model-c"
 
 
-async def test_restart_keeps_model_when_named_acp_agent_changes(
-    restart_case, monkeypatch: pytest.MonkeyPatch, tmp_path
+async def test_restart_preserves_source_on_named_acp_agent_reassignment(
+    restart_case, monkeypatch: pytest.MonkeyPatch, tmp_path, db_uri: str
 ) -> None:
+    import sqlalchemy as sa
+
+    from omnigent.db.utils import get_or_create_engine
     from omnigent.models.model_catalog import validate_acp_model
     from tests._helpers.providers import isolate_provider_resolution
 
@@ -1766,8 +1791,9 @@ async def test_restart_keeps_model_when_named_acp_agent_changes(
         for name in ("first", "second")
     }
     (config_home / "config.yaml").write_text(json.dumps({"providers": providers}))
+    first_agent_id = uuid.uuid4().hex
     second_agent_id = uuid.uuid4().hex
-    for agent_id, name in ((IDENTITY_AGENT_ID, "first"), (second_agent_id, "second")):
+    for agent_id, name in ((first_agent_id, "first"), (second_agent_id, "second")):
         monkeypatch.setitem(
             AGENT_SPECS,
             agent_id,
@@ -1776,7 +1802,7 @@ async def test_restart_keeps_model_when_named_acp_agent_changes(
                 f"harness: acp:{name}\n  auth:\n    type: provider\n    name: {name}",
             ),
         )
-    async with restart_case(model="example-first-model") as case:
+    async with restart_case(model="example-first-model", agent_id=first_agent_id) as case:
         source = case.store.get_conversation(case.source)
         assert source.harness_override is None
         factory = case.app.state.factory
@@ -1796,7 +1822,28 @@ async def test_restart_keeps_model_when_named_acp_agent_changes(
             agent_id=second_agent_id,
             session_overrides={**identity.session_overrides, "model": "example-second-model"},
         )
-        failed, result = await case.replace()
+        source_reads: list[str] = []
+        source_agent_key = uuid.UUID(source.agent_id).bytes
+        stopped = False
+
+        def record_source_read(_connection, _cursor, statement, parameters, *_args):
+            if not stopped and "FROM agents" in statement and source_agent_key in parameters:
+                source_reads.append(statement)
+
+        stop_session = case.app.state.role_session_stop
+
+        async def record_stop(*args: Any, **kwargs: Any) -> Any:
+            nonlocal stopped
+            stopped = True
+            return await stop_session(*args, **kwargs)
+
+        monkeypatch.setattr(case.app.state, "role_session_stop", record_stop)
+        engine = get_or_create_engine(db_uri)
+        sa.event.listen(engine, "before_cursor_execute", record_source_read)
+        try:
+            failed, result = await case.replace()
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", record_source_read)
         assert not failed, result
         successor = case.store.get_conversation(result["session_id"])
         assert (successor.agent_id, successor.harness_override, successor.model_override) == (
@@ -1804,6 +1851,9 @@ async def test_restart_keeps_model_when_named_acp_agent_changes(
             source.harness_override,
             source.model_override,
         )
+        assert stopped
+        print(f"Reassigned role: {len(source_reads)} source-agent reads before Stop")
+        assert len(source_reads) == 1, source_reads
 
 
 def _configure_managed_project(case: Any, db_uri: str) -> FakeSandboxLauncher:

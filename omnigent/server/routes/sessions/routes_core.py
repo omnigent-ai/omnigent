@@ -6635,6 +6635,9 @@ def register_core_routes(
         # The fork keeps the source's agent unless the body names another, so
         # check the agent the fork would actually bind.
         reject_proactive_agent_id(body.agent_id if body.agent_id is not None else source.agent_id)
+        reuse_source_agent = (
+            validate_only and source_agent is not None and source_agent.id == source.agent_id
+        )
         if source_agent is None or source_agent.id != source.agent_id:
             source_agent = await asyncio.to_thread(agent_store.get, source.agent_id)
         target_agent_id = body.agent_id
@@ -6743,6 +6746,7 @@ def register_core_routes(
             continuation_harness = await asyncio.to_thread(
                 resolve_continuation_harness,
                 source,
+                agent=source_agent if reuse_source_agent else None,
                 agent_store=agent_store,
                 agent_cache=agent_cache,
             )
