@@ -1133,9 +1133,13 @@ describe("ProjectSettingsDialog", () => {
       }
       fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
       fireEvent.click(screen.getByTestId("new-chat-landing-agent-ag_codex"));
-      expect(screen.getByTestId("project-settings-permission-mode")).toHaveTextContent(
-        "Agent / harness default",
-      );
+      // Without a saved harness there's no mode to offer, so none is saved without one.
+      if (harness === undefined)
+        expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
+      else
+        expect(screen.getByTestId("project-settings-permission-mode")).toHaveTextContent(
+          "Agent / harness default",
+        );
       expect(screen.getByTestId("project-settings-model")).toHaveTextContent("No default");
       expect(screen.getByTestId("project-settings-effort")).toHaveTextContent("No default");
       expect(screen.queryByRole("button", { name: /Clear saved/ })).toBeNull();

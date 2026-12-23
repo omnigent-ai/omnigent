@@ -804,7 +804,7 @@ export function ProjectSettingsDialog({
             setPermissionMode={setPermissionMode}
             agents={agents ?? []}
             choices={choices}
-            permissionHarness={permissionHarness ?? selectedAgent?.harness}
+            permissionHarness={permissionHarness}
             onHarnessChange={(next) => setPermissionHarness(permissionHarness ? next : null)}
             supportsProjectModes={supportsProjectModes}
             roleModes={roleModes}
