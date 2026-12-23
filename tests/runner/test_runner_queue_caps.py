@@ -298,6 +298,27 @@ async def test_evicted_subagent_completions_release_their_work_entries(
         }
         assert subagent_work.get_subagent_work(child_session_ids[3]) is None
         assert subagent_work.get_subagent_work(child_session_ids[2]) is not None
+
+        # A watcher inbox item at capacity evicts child 2's completion, releasing its work entry.
+        from omnigent.runner import watch as runner_watch
+
+        monkeypatch.setattr(runner_watch, "INBOX_CAP", 2)
+        for item in retained:
+            inbox.put_nowait(item)
+        delivered = runner_watch._deliver_untrusted_output_to_inbox(
+            inbox,
+            conversation_id=parent_session_id,
+            watch_id="watch_evict_test",
+            event="triggered",
+            exit_code=0,
+            untrusted_stdout="changed",
+        )
+        assert delivered is True
+        after_watch = [inbox.get_nowait() for _ in range(2)]
+        assert after_watch[0]["handle_id"] == handle["handle_id"]
+        assert after_watch[1]["handle_id"] == "watch_evict_test"
+        assert after_watch[1]["untrusted_command_output"] is True
+        assert subagent_work.get_subagent_work(child_session_ids[2]) is None
     finally:
         subagent_work._session_inboxes_ref.pop(parent_session_id, None)
         for child_session_id in child_session_ids:

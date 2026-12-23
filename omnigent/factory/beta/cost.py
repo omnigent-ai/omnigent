@@ -43,7 +43,8 @@ from typing import TYPE_CHECKING, Annotated, Any, NamedTuple
 
 from fastapi import APIRouter, Depends, Request
 
-from omnigent.db.db_models import current_workspace_id, workspace_scope
+from omnigent.db.db_models import current_workspace_id
+from omnigent.factory.background import background_scope
 from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.store import (
@@ -247,8 +248,8 @@ class CostBuffer:
             because the gate is closed or the write failed.
         """
         runtime = self._runtime
-        with workspace_scope(workspace):
-            try:
+        try:
+            with background_scope(workspace):
                 # The first two checks run no query. The project's gate then asks the
                 # project owner's flag, not the session owner's, so a shared member's
                 # costs count toward the project they worked in.
@@ -259,20 +260,20 @@ class CostBuffer:
                 ):
                     return None
                 return runtime.beta.add_to_totals(project, _KIND, amounts, field=_FIELD)
-            except BetaStoreError as exc:
-                from omnigent.factory.beta import hooks
+        except BetaStoreError as exc:
+            from omnigent.factory.beta import hooks
 
-                hooks.count_refused(type(exc).__name__)
-                _logger.warning(
-                    "A Factory cost flush was refused and dropped (%s): %s",
-                    type(exc).__name__,
-                    exc,
-                )
-                return None
-            except Exception as exc:  # noqa: BLE001 - beta totals are lossy and counted.
-                # No traceback: the bounded drop warning also covers a long outage.
-                _logger.warning("A Factory cost flush failed (%s)", type(exc).__name__)
-                return None
+            hooks.count_refused(type(exc).__name__)
+            _logger.warning(
+                "A Factory cost flush was refused and dropped (%s): %s",
+                type(exc).__name__,
+                exc,
+            )
+            return None
+        except Exception as exc:  # noqa: BLE001 - beta totals are lossy and counted.
+            # No traceback: the bounded drop warning also covers a long outage.
+            _logger.warning("A Factory cost flush failed (%s)", type(exc).__name__)
+            return None
 
     def _drop(self, count: int) -> None:
         with self._lock:

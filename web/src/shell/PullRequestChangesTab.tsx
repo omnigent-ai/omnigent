@@ -45,6 +45,7 @@ import { readFileViewPreferences, writeFileViewPreferences } from "@/lib/fileVie
 import { gitProviderCopy } from "@/lib/gitProviders";
 import { hasCommandModifier } from "@/lib/hotkeys";
 import { consumeLocalReviewNavigation, useLocalReviewNavigation } from "@/lib/localReviewContext";
+import { pullRequestMentionSource } from "@/lib/pullRequestMentions";
 import { PULL_REQUEST_DIFF_THEME, type ReviewThread } from "@/lib/pullRequestReviewThreads";
 import { patchFileHashes, useViewedFiles, type PullRequestIdentity } from "@/lib/pullRequestViewed";
 import { cn } from "@/lib/utils";
@@ -1293,6 +1294,12 @@ export function PullRequestChangesTab({
     baseSha: prDiff.data?.base_sha,
     loadComments: reviews.loadComments,
     loadingComments: reviews.loadingComments,
+    mentions: pullRequestMentionSource(
+      conversationId,
+      data.selected_pr_url ?? pr.url,
+      pr,
+      data.capabilities,
+    ),
   };
   // Review conversations belong to the PR's head, so a commit's patch shows none.
   const threads = reviewing ? (reviews.page?.data ?? []) : [];

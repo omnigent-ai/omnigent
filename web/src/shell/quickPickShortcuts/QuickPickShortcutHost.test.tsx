@@ -226,15 +226,24 @@ describe("QuickPickShortcutHost", () => {
     const unpin = headerRow("unpin");
     press(PIN);
     expect(unpin).toHaveBeenCalledTimes(1);
-    const archive = headerRow("archive");
-    press(ARCHIVE);
-    expect(archive).toHaveBeenCalledTimes(1);
     const fork = headerRow("fork");
     expect(press(FORK)).toBe(false);
     expect(fork).toHaveBeenCalledTimes(1);
     const greyed = headerRow("pin", { available: false, reason: "A pin change is still saving." });
     expect(press(PIN)).toBe(true);
     expect(greyed).not.toHaveBeenCalled();
+  });
+
+  it("leaves ⌘⇧A and Ctrl+Shift+A to the browser, which searches its tabs with them", () => {
+    shell.openSession = "c1";
+    const { unmount } = renderHost();
+    const archive = headerRow("archive");
+    expect(press(ARCHIVE)).toBe(true);
+    unmount();
+    shell.mac = false;
+    renderHost();
+    expect(press({ key: "A", code: "KeyA", ctrlKey: true, shiftKey: true })).toBe(true);
+    expect(archive).not.toHaveBeenCalled();
   });
 
   it("leaves Pin to the desktop menu, and to Go to a file off macOS", () => {
