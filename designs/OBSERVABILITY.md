@@ -327,8 +327,8 @@ the process's logger provider, the same OTLP log pipeline as above
 
 | Event name | Written when |
 |---|---|
-| `omnigent.session.created` | A session is created, including a bundled create, a fork and a rewind's fork |
-| `omnigent.event.created` | A user input, interrupt, stop, approval or slash command is submitted to a session; a slash command's record carries its input-policy verdict, including a deny |
+| `omnigent.session.created` | A session is created, including a bundled create, a fork and the fork a `/rewind`, `/clear` or role restart continues a session in |
+| `omnigent.event.created` | A user input, interrupt, stop, approval or slash command is submitted to a session; a slash command's record carries its input-policy verdict, including a deny; a user message the input policy denies writes none |
 | `omnigent.turn.completed` | The turn a request started finishes (so it is not one record per request) |
 | `omnigent.comment.created` | A comment is created on a session |
 | `omnigent.file.uploaded` | A file is uploaded to a session |
@@ -367,8 +367,9 @@ once and has no effect. Emitting never raises into the request.
 
 With records on, a turn writes one record when it finishes and every other operation one
 per accepted request. Most records use what the request already holds; these read more,
-off the event loop and without the session's labels: a bundled create and a rewind's
-fork read the new session's row and harness; `omnigent.turn.completed` reuses the row
+off the event loop and without the session's labels: a bundled create reads the new
+session's row and harness, and a `/rewind`, `/clear` or role-restart fork its row;
+`omnigent.turn.completed` reuses the row
 the relay read at the turn's end (for the turn's reported model, its session triggers or
 its usage), or reads it once, with only the session's wrapper label, when the relay read
 none, and for a completed turn resolves the session's harness to tell a native one,

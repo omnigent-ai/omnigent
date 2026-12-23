@@ -12,6 +12,7 @@ import asyncio
 import json
 import re
 import time
+from collections import Counter
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -337,13 +338,16 @@ async def test_session_create_records_session_created(
     assert {bundled["session.id"], created["session.id"]}.isdisjoint(loop_reads)
 
 
-async def test_rewind_records_session_created_for_the_fork(
+@pytest.mark.parametrize("command", ["rewind", "clear"])
+async def test_continuation_records_session_created_for_the_fork(
     client: httpx.AsyncClient,
     db_uri: str,
     live_runner: LiveRunner,
     request_activity_records: CapturedRecords,
     loop_reads: set[str],
+    command: str,
 ) -> None:
+    """``/rewind`` and a claude-sdk ``/clear`` record the fork they continue in, once."""
     store = SqlAlchemyConversationStore(db_uri)
     source_id = await create_placed_session(
         client, store, executor={"type": "omnigent", "config": {"harness": "claude-sdk"}}
@@ -351,17 +355,81 @@ async def test_rewind_records_session_created_for_the_fork(
     second_prompt = store.list_items(source_id).data[2].id
     request_activity_records.clear()
 
-    resp = await client.post(f"/v1/sessions/{source_id}/rewind", json={"item_id": second_prompt})
+    if command == "rewind":
+        resp = await client.post(
+            f"/v1/sessions/{source_id}/rewind", json={"item_id": second_prompt}
+        )
+    else:
+        resp = await client.post(
+            f"/v1/sessions/{source_id}/events", json={"type": "clear", "data": {}}
+        )
 
-    assert resp.status_code == 200, resp.text
+    status = 200 if command == "rewind" else 202
+    assert resp.status_code == status, resp.text
     (attributes,) = request_activity_records.named(SESSION_CREATED)
-    assert attributes["session.id"] == resp.json()["session_id"]
+    assert attributes["session.id"] == resp.json()["session_id"] != source_id
     assert (
         attributes["omnigent.session.is_fork"],
         attributes["omnigent.session.harness"],
+        attributes["omnigent.host.type"],
         attributes["http.response.status_code"],
-    ) == (True, "claude-sdk", 200)
+    ) == (True, "claude-sdk", "external", status)
     assert attributes["session.id"] not in loop_reads
+
+
+async def test_continuation_with_the_feature_off_runs_no_record_statement(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    live_runner: LiveRunner,
+    request_activity_records: CapturedRecords,
+    session_reads: list[SessionRead],
+) -> None:
+    """With the feature off, a ``/rewind`` runs the statements it runs with the
+    feature on, less the record's one label-free read of the fork's row."""
+    store = SqlAlchemyConversationStore(db_uri)
+
+    def selected_tables(statements: list[str]) -> Counter[str]:
+        return Counter(
+            match.group(1)
+            for sql in statements
+            if (match := re.match(r"\s*SELECT\b.*?\bFROM\s+(\w+)", sql, re.S | re.I))
+        )
+
+    async def rewind(records_on: bool) -> tuple[str, Counter[str], list[SessionRead]]:
+        """Rewind a new placed session; return the fork's id, the tables its
+        SELECTs read, and the reads only a record makes."""
+        request_activity_records.served.on = False
+        source_id = await create_placed_session(
+            client, store, executor={"type": "omnigent", "config": {"harness": "claude-sdk"}}
+        )
+        second_prompt = store.list_items(source_id).data[2].id
+        request_activity_records.served.on = records_on
+        session_reads.clear()
+        # Only this rewind's statements: other tests' threads run on the same
+        # Engine class.
+        with recorded_statements(engines=[sa.Engine], own_work_only=True) as statements:
+            resp = await client.post(
+                f"/v1/sessions/{source_id}/rewind", json={"item_id": second_prompt}
+            )
+        assert resp.status_code == 200, resp.text
+        return resp.json()["session_id"], selected_tables(statements), _record_reads(session_reads)
+
+    # The first rewind fills the caches every later one reuses.
+    await rewind(records_on=False)
+    request_activity_records.clear()
+    _, selects_off, record_reads_off = await rewind(records_on=False)
+    assert request_activity_records.names() == []
+    fork_id, selects_on, record_reads_on = await rewind(records_on=True)
+    assert len(request_activity_records.named(SESSION_CREATED)) == 1
+    with recorded_statements(engines=[sa.Engine], own_work_only=True) as statements:
+        store.get_conversation(fork_id, label_keys=())
+    row_read = selected_tables(statements)
+
+    assert record_reads_off == []
+    assert record_reads_on == [("conversation", (), False)]
+    assert "conversations" in row_read
+    assert selects_on - selects_off == row_read
+    assert not selects_off - selects_on
 
 
 async def test_fork_records_session_created(
@@ -679,9 +747,14 @@ async def _relay_on_a_clock(
     store: SqlAlchemyConversationStore,
     timed_events: list[tuple[float, dict[str, Any]]],
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    bookkeeping_s: float = 0.0,
 ) -> None:
     """Relay *timed_events* once, the relay's clock reading each event's time
-    (seconds after the stream starts) while that event is handled."""
+    (seconds after the stream starts) while that event is handled.
+
+    *bookkeeping_s* is how far the clock moves while the relay stores a turn's
+    end, after its terminal event arrived."""
     from omnigent.runtime import session_stream
     from omnigent.server.routes._sessions import orchestration
     from tests.server.routes.test_sessions_runner_relay import (
@@ -692,6 +765,13 @@ async def _relay_on_a_clock(
     clock = _RelayClock()
     start = clock.now
     monkeypatch.setattr(orchestration, "time", clock)
+    stored_turn_end = orchestration.notify_stored_turn_end
+
+    async def _slow_stored_turn_end(*args: Any, **kwargs: Any) -> None:
+        clock.now += bookkeeping_s
+        await stored_turn_end(*args, **kwargs)
+
+    monkeypatch.setattr(orchestration, "notify_stored_turn_end", _slow_stored_turn_end)
 
     class _ClockedStreamResponse(_ScriptedStreamResponse):
         async def aiter_text(self):  # type: ignore[override]
@@ -1093,6 +1173,8 @@ async def test_relay_turn_timing_spans_every_response_of_the_turn(
     (a re-armed timer would report 1000 ms) and every tool call is counted once,
     though a call awaiting approval or still running is reported again when it
     completes. The next turn arms its own timer and counts only its own calls.
+    A turn ends when its terminal event arrives: the 7 s the relay then spends
+    storing the turn's end is not part of it (else 10000 ms and 8000 ms).
     """
 
     def _call(call_id: str, status: str) -> dict[str, Any]:
@@ -1125,6 +1207,7 @@ async def test_relay_turn_timing_spans_every_response_of_the_turn(
             (5.0, {"type": "session.status", "status": "idle"}),
         ],
         monkeypatch,
+        bookkeeping_s=7.0,
     )
 
     first, second = request_activity_records.named(TURN_COMPLETED)

@@ -12318,6 +12318,8 @@ async def _relay_runner_stream_once(
     # until then, and its record is dropped.
     _activity_turn_started_s: float | None = None
     _activity_first_token_s: float | None = None
+    # When an armed turn's terminal arrived, before the relay's bookkeeping for it.
+    _activity_ended_s = 0.0
     _activity_tool_call_count = 0
     # The turn's counted call ids: a call's transient item and its completed
     # one both arrive as output_item.done with the same call_id.
@@ -12377,6 +12379,11 @@ async def _relay_runner_stream_once(
                     except json.JSONDecodeError:
                         continue
                     evt_type = event.get("type", "")
+                    if (
+                        _activity_turn_started_s is not None
+                        and evt_type in _TERMINAL_RESPONSE_EVENT_TYPES
+                    ):
+                        _activity_ended_s = time.monotonic()
                     if evt_type == "session.status":
                         status_intake = _next_status_intake()
                         status_at_intake = _session_status_cache.get(session_id)
@@ -13148,7 +13155,7 @@ async def _relay_runner_stream_once(
                         _activity_tool_count: int | None = None
                         if _activity_turn_started_s is not None:
                             _activity_duration_ms = int(
-                                (time.monotonic() - _activity_turn_started_s) * 1000
+                                (_activity_ended_s - _activity_turn_started_s) * 1000
                             )
                             if _activity_first_token_s is not None:
                                 _activity_ttft_ms = int(

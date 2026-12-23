@@ -224,8 +224,8 @@ from omnigent.server.routes._sessions.helpers import (
     _create_session_worktree,
     _delete_stored_session_bundle_after_failure,
     _discovery_key,
+    _emit_continued_session,
     _emit_create_session,
-    _emit_rewound_session,
     _emit_set_session_model,
     _enforce_filesystem_attachment_policy,
     _filesystem_attachment_in_history,
@@ -6204,11 +6204,8 @@ def register_core_routes(
                     conversation_store,
                 )
         if not body.silent and (model_override is not None or clear_model):
-            # Adoption telemetry for an explicit, non-silent model change, emitted once
-            # the whole PATCH has succeeded, whether or not a terminal applies it now
-            # (a side chat saves its pick for its next turn). ``conv`` is the
-            # pre-update row. The router's own pin and bind-time auto-applies write the
-            # store directly and never reach this route.
+            # Emit only after the whole PATCH succeeds, including side-chat picks
+            # saved for a later turn. ``conv`` is the pre-update row.
             model_change_record = functools.partial(
                 _emit_set_session_model,
                 session_id=session_id,
@@ -7798,6 +7795,7 @@ def register_core_routes(
         copied_files: dict[str, str] | None = None,
         acting_user_id: str | None = None,
         prepare_stops_source: bool = False,
+        http_status: int = 200,
     ) -> str:
         """
         Continue *source* in a fork on the same placement, superseding it.
@@ -7826,6 +7824,8 @@ def register_core_routes(
             the fork's copy.
         :param prepare_stops_source: Allow an active source only when *prepare*
             confirms its runner accepted a Stop before the fork is created.
+        :param http_status: The request's status, for the fork's
+            ``session.created`` record, e.g. ``202`` for ``/clear``.
         :returns: The fork's session id.
         :raises OmnigentError: When the caller does not own *source*, it is a
             sub-agent, a side chat or running a turn, or no runner or host can take the fork;
@@ -8191,6 +8191,22 @@ def register_core_routes(
                         runner_bound=runner_bound,
                     ),
                 )
+                # Past the fork route's emit, so the placed fork is recorded here.
+                if request_activity_enabled(SESSION_CREATED):
+                    try:
+                        continued = await asyncio.to_thread(
+                            conversation_store.get_conversation, fork.id, label_keys=()
+                        )
+                    except Exception:
+                        _logger.debug("activity: continued session lookup failed", exc_info=True)
+                        continued = None
+                    _emit_continued_session(
+                        session_id=fork.id,
+                        conv=continued,
+                        harness=fork.harness,
+                        host_registry=getattr(request.app.state, "host_registry", None),
+                        http_status=http_status,
+                    )
                 return fork.id
 
         # Shielded: once allowed, the move runs to its end (placed, or rolled
@@ -8294,6 +8310,8 @@ def register_core_routes(
             # Decided as the fork commits, so items a concurrent write adds
             # meanwhile stay behind too.
             copy_history=False,
+            # The events route's status.
+            http_status=202,
         )
 
     # ── POST /sessions/{session_id}/rewind ──────────────────────
@@ -8374,7 +8392,7 @@ def register_core_routes(
                 extra={"session_id": conv.id},
             )
             attachments = []
-        response = SessionRewindResponse(
+        return SessionRewindResponse(
             session_id=new_session_id,
             prompt="\n".join(
                 part["text"]
@@ -8385,22 +8403,6 @@ def register_core_routes(
             attachments_incomplete=len(attachments)
             < sum(part.get("type") in ("input_file", "input_image") for part in prompt.content),
         )
-        # A rewind forks without the fork route's emit, so record the new session here.
-        rewound, rewound_harness = None, None
-        if request_activity_enabled(SESSION_CREATED):
-            try:
-                rewound, rewound_harness = await asyncio.to_thread(
-                    _read_session_for_activity, conversation_store, new_session_id
-                )
-            except Exception:
-                _logger.debug("activity: rewound session lookup failed", exc_info=True)
-        _emit_rewound_session(
-            session_id=new_session_id,
-            conv=rewound,
-            harness=rewound_harness,
-            host_registry=getattr(request.app.state, "host_registry", None),
-        )
-        return response
 
     def _user_prompt_in_history(session_id: str, prompt: str) -> bool:
         """

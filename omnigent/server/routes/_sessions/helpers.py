@@ -2836,19 +2836,20 @@ def _emit_create_session(
     )
 
 
-def _emit_rewound_session(
+def _emit_continued_session(
     *,
     session_id: str,
     conv: Conversation | None,
     harness: str | None = None,
     host_registry: Any,
+    http_status: int,
 ) -> None:
-    """Session-create record for a ``/rewind`` fork, which skips the fork route's emit.
+    """Session-create record for the fork a ``/rewind``, ``/clear`` or role restart
+    continues its source in, which skips the fork route's emit.
 
-    The rewound session keeps its source's placement, so ``host_type`` reflects
-    that host: "managed" while a server-provisioned host holds it, otherwise "external".
-    ``conv`` is ``None`` when the rewound session could not be read; ``harness``
-    is read with it, off the event loop. Never raises.
+    The fork keeps its source's placement, so ``host_type`` reflects that host:
+    "managed" while a server-provisioned host holds it, otherwise "external".
+    ``conv`` is ``None`` when the fork could not be read. Never raises.
     """
     if not request_activity_enabled(SESSION_CREATED):
         return
@@ -2858,7 +2859,7 @@ def _emit_rewound_session(
     try:
         managed = host_is_managed_sandbox(host_registry, host_id)
     except Exception:  # noqa: BLE001 - activity logging must never break the request
-        _logger.debug("activity: rewound session host lookup failed", exc_info=True)
+        _logger.debug("activity: continued session host lookup failed", exc_info=True)
         managed = False
     _emit_create_session(
         session_id=session_id,
@@ -2868,7 +2869,7 @@ def _emit_rewound_session(
         harness=harness,
         host_type="managed" if managed else "external",
         has_host=host_id is not None,
-        http_status=200,
+        http_status=http_status,
     )
 
 
@@ -14914,8 +14915,8 @@ __all__ = [
     "_discovery_key",
     "_dispatch_skill_slash_command_to_runner",
     "_drop_claude_launch_args_from_another_host",
+    "_emit_continued_session",
     "_emit_create_session",
-    "_emit_rewound_session",
     "_emit_server_routing_decision",
     "_emit_set_session_model",
     "_emit_turn_completion",
