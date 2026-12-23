@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from omnigent.runner import session_projects
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, PROJECT_MOVE_TARGET_HEADER
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.session_projects import (
     execute_project_list,
     execute_project_update,
@@ -727,8 +727,6 @@ async def test_update_reports_a_project_it_created_before_a_refused_patch():
         "project": "New",
         "project_created": True,
     }
-    created = next(request for request in requests if request.method == "POST")
-    assert created.headers[PROJECT_MOVE_TARGET_HEADER] == PARENT
 
 
 async def test_resolve_project_id_pages_to_an_existing_project():

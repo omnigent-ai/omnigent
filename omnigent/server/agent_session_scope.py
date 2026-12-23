@@ -51,6 +51,7 @@ SessionOperation = Literal["read", "peer_message", "change", "fork", "own"]
 _ORIGIN_SCOPE_KEY = "omnigent.agent_scope_origin"
 _SOURCE_SCOPE_KEY = "omnigent.agent_scope_source"
 _EVENT_ANCESTRY_KEY = "omnigent.agent_event_ancestry"
+_FORK_ANCESTRY_KEY = "omnigent.agent_fork_ancestry"
 
 
 @dataclass(frozen=True)
@@ -302,7 +303,7 @@ class AgentSessionScope:
         """Use ordinary fork filing for resolved origins without a verified Factory project."""
         if not agent_scope_enabled(connection):
             return True
-        cache = {} if cache is None else cache
+        cache = connection.scope.get(_FORK_ANCESTRY_KEY, {}) if cache is None else cache
         source = self.source(connection, cache, include_unfiled=True)
         lineage = self._lineage(target, cache)
         if source is None or lineage is None:
@@ -358,6 +359,8 @@ class AgentSessionScope:
         ancestry = connection.scope.get(_EVENT_ANCESTRY_KEY)
         if cache is None:
             cache = {} if ancestry is None else ancestry
+        if operation == "fork" and connection.scope.get("type") == "http":
+            connection.scope[_FORK_ANCESTRY_KEY] = cache
         target = self._get(session_id, cache)
         if target is not None and self._own_target(connection, target, cache, fresh=fresh_source):
             return
@@ -443,7 +446,7 @@ class AgentSessionScope:
         source = self.source(connection, cache)
         restricted = source is not None
         if session_id is not None:
-            self.require(connection, session_id)
+            self.require(connection, session_id, cache=cache)
         if source is not None:
             target = self._get(session_id, cache)
             lineage = self._lineage(target, cache) if target is not None else None
@@ -542,7 +545,7 @@ class AgentSessionScope:
         """Resolve the creation project without allowing an agent to change its scope."""
         if not agent_scope_enabled(connection):
             return project_id
-        cache: dict[str, Any] = {}
+        cache: dict[str, Any] = connection.scope.get(_FORK_ANCESTRY_KEY, {})
         if parent_id:
             self.require(connection, parent_id, "change", cache=cache)
             parent = self._get(parent_id, cache)

@@ -399,7 +399,6 @@ def test_factory_off_never_reads_storage(policy):
         ("/hooks/route-turn", "POST", {}, "own"),
         ("/recovery/admit", "POST", {}, "own"),
         ("/new-operation", "POST", {}, "change"),
-        ("/fork", "POST", {}, "fork"),
         ("/browser/action_request", "POST", {"action": "snapshot"}, "read"),
         ("/browser/action_request", "POST", {"action": "screenshot"}, "read"),
         ("/browser/action_request", "POST", {"action": "click"}, "change"),

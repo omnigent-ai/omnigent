@@ -23,7 +23,7 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
-from omnigent.server.agent_session_scope import AgentSessionScope
+from omnigent.server.agent_session_scope import SESSION_SCOPE_LABEL_KEYS, AgentSessionScope
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
 from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
 from omnigent.server.routes import _agent_origin
@@ -217,6 +217,38 @@ async def test_ordinary_route_actions_match_factory_off(
         assert response.status_code == (404 if strict else 200), response.text
         assert (store.get_conversation(parent) is None) == (not strict)
         assert (store.get_conversation(child) is None) == (not strict)
+
+
+async def test_fork_reuses_its_verified_ancestors(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_factory(multi_user_app, True)
+    alice = await _alice_with_two_projects(multi_user_client, db_uri, factory_source=True)
+    store = SqlAlchemyConversationStore(db_uri)
+    project = store.get_conversation(alice["agent"][ORCHESTRATION_SOURCE_HEADER]).project_id
+    ancestor = alice["other_session"]
+    store.set_conversation_project(ancestor, project)
+    ancestor_reads: list[str] = []
+    get_conversation = SqlAlchemyConversationStore.get_conversation
+
+    def record_read(self, conversation_id, *, label_keys=None):
+        if conversation_id != ancestor or label_keys != SESSION_SCOPE_LABEL_KEYS:
+            return get_conversation(self, conversation_id, label_keys=label_keys)
+        with recorded_statements(db_uri) as statements:
+            conversation = get_conversation(self, conversation_id, label_keys=label_keys)
+        ancestor_reads.extend(sql for sql in statements if "FROM conversations" in sql)
+        return conversation
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", record_read)
+    response = await multi_user_client.post(
+        f"/v1/sessions/{alice['other_child']}/fork", headers=alice["agent"], json={}
+    )
+    assert response.status_code == 201, response.text
+    assert store.get_conversation(response.json()["id"]).project_id == project
+    assert len(ancestor_reads) == 1
 
 
 @pytest.mark.parametrize("caller_factory", [True, False], ids=["static", "caller_off"])

@@ -39,6 +39,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server.agent_session_scope import SESSION_SCOPE_LABEL_KEYS
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ, SharingMode
 from omnigent.server.feature_flags import resolve_feature_flags
@@ -934,8 +935,15 @@ async def test_sdk_schedule_review_requires_the_live_trusted_runner(
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
-@pytest.mark.parametrize("operation", ["create", "update", "partial"])
-@pytest.mark.parametrize("caller_mode", ["auto", "bypassPermissions", "approve-for-me", "sdk"])
+@pytest.mark.parametrize(
+    "caller_mode,operation,one_time",
+    [
+        (mode, operation, False)
+        for mode in ("auto", "bypassPermissions", "approve-for-me", "sdk")
+        for operation in ("create", "update", "partial")
+    ]
+    + [pytest.param("auto", "create", True, id="one-time-create")],
+)
 async def test_guarded_project_continuation(
     auth_app: FastAPI,
     auth_client: httpx.AsyncClient,
@@ -943,6 +951,7 @@ async def test_guarded_project_continuation(
     monkeypatch: pytest.MonkeyPatch,
     operation: str,
     caller_mode: str,
+    one_time: bool,
 ) -> None:
     """A project manager can schedule a different owned session and edit its effort."""
     from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
@@ -989,6 +998,10 @@ async def test_guarded_project_continuation(
         permission_mode=None if caller_mode == "approve-for-me" else "auto",
         project_id=None if caller_mode == "bypassPermissions" else project,
     )
+    if one_time:
+        auth_app.state.one_time_automations_enabled = True
+        rule, fire_at = _one_time_rule_in(hours=2)
+        initial.update(rrule=rule, first_run_at=fire_at)
     if operation == "create":
         arguments = {**initial, "reasoning_effort": "medium"}
         unbound = await auth_client.post(
@@ -1022,9 +1035,17 @@ async def test_guarded_project_continuation(
         SIDE_CHAT_SOURCE_LABEL_KEY,
     }
     reads: list[str] = []
+    eligibility_target_reads: list[str] = []
     get_conversation = SqlAlchemyConversationStore.get_conversation
 
     def record_read(self, conversation_id, *, label_keys=None):
+        if conversation_id == peer and label_keys == SESSION_SCOPE_LABEL_KEYS and not reads:
+            with recorded_statements(db_uri) as statements:
+                conversation = get_conversation(self, conversation_id, label_keys=label_keys)
+            eligibility_target_reads.extend(
+                sql for sql in statements if "FROM conversations" in sql
+            )
+            return conversation
         if label_keys and set(label_keys) == projection:
             reads.append(conversation_id)
         return get_conversation(self, conversation_id, label_keys=label_keys)
@@ -1041,6 +1062,8 @@ async def test_guarded_project_continuation(
         use_proxy=True,
         sdk_preapproved=caller_mode == "sdk",
     )
+    # Recurring tasks independently check Manager access after the target scope.
+    assert len(eligibility_target_reads) == (1 if one_time else 2)
     # Only eligibility reuses the caller. Updates also recheck both sessions under lock.
     assert reads == [peer] + [source, peer] * (1 if operation == "create" else 2)
     assert "content" in reply and "requestState" not in reply, reply
@@ -8391,7 +8414,7 @@ async def test_retained_automation_target_is_checked_before_and_during_update(
     auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
     checked = []
 
-    def require(connection, session_id, operation="change"):
+    def require(connection, session_id, operation="change", *, cache=None):
         checked.append(session_id)
         if denial == "snapshot" or len(checked) > 1:
             raise OmnigentError("Session scope denied", code=ErrorCode.NOT_FOUND)

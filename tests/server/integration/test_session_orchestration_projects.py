@@ -11,7 +11,11 @@ from fastapi import FastAPI
 
 from omnigent.errors import OmnigentError
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    PROJECT_MOVE_TARGET_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+)
 from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
@@ -723,6 +727,12 @@ async def test_project_tools_list_and_file_running_sessions(
         SqlAlchemyFactorySettingsStore(db_uri).update(
             existing_id, actor_user_id="alice", changes={"enabled": True}
         )
+        requests: list[httpx.Request] = []
+
+        async def record_request(request: httpx.Request) -> None:
+            requests.append(request)
+
+        auth_client.event_hooks["request"].append(record_request)
         refused = await _project_tool(
             auth_client,
             source,
@@ -731,6 +741,12 @@ async def test_project_tools_list_and_file_running_sessions(
             project="Refused move",
         )
         assert "error" in refused, refused
+        created = next(
+            request
+            for request in requests
+            if request.method == "POST" and request.url.path == "/v1/projects"
+        )
+        assert created.headers[PROJECT_MOVE_TARGET_HEADER] == source["id"]
         projects = (await auth_client.get("/v1/projects")).json()["data"]
         assert "Refused move" not in {project["name"] for project in projects}
 
