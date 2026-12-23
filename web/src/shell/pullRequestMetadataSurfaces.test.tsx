@@ -499,7 +499,18 @@ describe("the Pull Requests list on the catalog", () => {
     const transport = new FakeTransport();
     // A pass that goes before the load stays in flight, so nothing else moves.
     transport.listStats = () => new Promise(() => {});
-    const { scheduler } = await openCatalog(transport, { loaded: false });
+    const { client, scheduler } = await openCatalog(transport, { loaded: false });
+    let subscribes = 0;
+    let stops = 0;
+    const subscribeTarget = client.subscribeTarget.bind(client);
+    client.subscribeTarget = (...args) => {
+      subscribes += 1;
+      const stop = subscribeTarget(...args);
+      return () => {
+        stops += 1;
+        stop();
+      };
+    };
     let wants = 0;
     let releases = 0;
     const want = scheduler.want.bind(scheduler);
@@ -519,6 +530,8 @@ describe("the Pull Requests list on the catalog", () => {
 
     expect(wants).toBe(1);
     expect(releases).toBe(0);
+    expect(subscribes).toBe(1);
+    expect(stops).toBe(0);
   });
 
   it("reads rows as before while the session's host isn't known yet", async () => {
@@ -534,6 +547,22 @@ describe("the Pull Requests list on the catalog", () => {
     const options = reads.infoOptions.at(-1) as { readUrls?: unknown };
     // A list without a window reads every row, as without the catalog.
     expect(options.readUrls).toBeUndefined();
+  });
+
+  it("reads only a windowed list's read targets while the session's host isn't known yet", async () => {
+    await keptSizeAndReviewers("OPEN");
+    setSessionHost(SESSION, null);
+    route.decided = false;
+    await openCatalog(new FakeTransport());
+
+    // Scrolled off and not worked with: as without the catalog, the row isn't read.
+    const { result } = renderList({ readWindow: { visible: [], exceptions: [] } });
+    await settle();
+
+    expect(result.current.rows[0].stats).toBeUndefined();
+    const options = reads.infoOptions.at(-1) as { readUrls?: ReadonlySet<string> };
+    expect(options.readUrls).toBeInstanceOf(Set);
+    expect([...(options.readUrls ?? [])]).toEqual([]);
   });
 
   it("reads exactly as before with the flag off: the per-row read, and no catalog", async () => {
