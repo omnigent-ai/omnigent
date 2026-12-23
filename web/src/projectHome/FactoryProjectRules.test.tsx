@@ -100,7 +100,6 @@ function renderRules(
           active={visibility.active}
           viewActive={visibility.viewActive}
           owner={owner}
-          reviewWorkflow
           onMandate={() => undefined}
           onShare={() => undefined}
         />

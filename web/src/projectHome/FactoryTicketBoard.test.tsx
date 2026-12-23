@@ -7358,7 +7358,7 @@ describe("Factory project tools", () => {
   });
 
   // Choosing through the standard menu must clear the board’s missing-reviewer warning.
-  it("marks Team while review has no reviewer, points to choosing one, and clears once chosen", async () => {
+  it("marks Team when a review stage exists, focuses its Reviewer section, and clears once chosen", async () => {
     const reviewers = serveReviewers([]);
     serve({
       owned: true,
@@ -7369,20 +7369,25 @@ describe("Factory project tools", () => {
     });
     renderHome(true);
     const rail = await screen.findByRole("tablist", { name: "Project tools" });
-    const team = await within(rail).findByRole("tab", { name: "Team: No reviewer set" });
+    const team = await within(rail).findByRole("tab", {
+      name: "Team: Reviewer not set",
+    });
     expect(within(team).getByTestId("attention-dot")).toBeInTheDocument();
     fireEvent.click(team);
     const panel = await screen.findByRole("tabpanel", { name: "Team" });
     const setup = await within(panel).findByRole("region", { name: "Needs attention" });
-    expect(setup).toHaveTextContent(
-      "No reviewer set. Reviews won’t be handed off until you pick a reviewer.",
-    );
+    expect(setup).toHaveTextContent("No reviewer: you review changes yourself.");
     fireEvent.click(within(setup).getByRole("button", { name: "Choose reviewer" }));
     // Agent teams opens on Routing, at the reviewer picker.
     const dialog = await screen.findByTestId("factory-team-editor");
     await waitFor(() =>
       expect(within(dialog).getByRole("combobox", { name: "Add reviewer" })).toHaveFocus(),
     );
+    expect(within(dialog).getAllByRole("group", { name: "Reviewer" })).toHaveLength(1);
+    expect(within(dialog).getByRole("group", { name: "Reviewer" })).toContainElement(
+      within(dialog).getByRole("combobox", { name: "Add reviewer" }),
+    );
+    expect(within(dialog).queryByRole("region", { name: "Reviewer setup" })).toBeNull();
     await chooseReviewer(dialog, reviewers.written);
     expect(await within(rail).findByRole("tab", { name: "Team" })).toBeInTheDocument();
     expect(within(rail).queryByTestId("attention-dot")).toBeNull();
@@ -7399,9 +7404,29 @@ describe("Factory project tools", () => {
       ids: ["reviewer"],
       marked: false,
     },
-    { viewer: "the owner, with no review stage", owned: true, stage: null, ids: [], marked: false },
     {
-      viewer: "a Manager, who can't set reviewers",
+      viewer: "the owner, with no review stage",
+      owned: true,
+      stage: null,
+      ids: [],
+      marked: false,
+    },
+    {
+      viewer: "the owner, on a server without review_stage",
+      owned: true,
+      stage: undefined,
+      ids: [],
+      marked: false,
+    },
+    {
+      viewer: "the owner, with an empty review stage",
+      owned: true,
+      stage: "",
+      ids: [],
+      marked: false,
+    },
+    {
+      viewer: "a Manager (no setup notice)",
       owned: false,
       stage: "open",
       ids: [],
@@ -7418,7 +7443,9 @@ describe("Factory project tools", () => {
     const recorded = serve({
       owned,
       level: LEVEL_MANAGE,
-      extraSettings: () => ({ review_stage: stage }),
+      extraSettings: () => ({
+        ...(stage !== undefined && { review_stage: stage }),
+      }),
       override: serveReviewers(ids).override,
     });
     renderHome(true);
@@ -7431,7 +7458,7 @@ describe("Factory project tools", () => {
     fireEvent.click(within(rail).getByRole("tab", { name: /^Team/ }));
     const panel = await screen.findByRole("tabpanel", { name: "Team" });
     await within(panel).findByRole("list", { name: "Team members" });
-    const name = marked ? "Team: No reviewer set" : "Team";
+    const name = marked ? "Team: Reviewer not set" : "Team";
     expect(within(rail).getByRole("tab", { name })).toBeInTheDocument();
     expect(within(rail).queryAllByTestId("attention-dot")).toHaveLength(marked ? 1 : 0);
     expect(within(panel).queryByRole("region", { name: "Needs attention" }) !== null).toBe(marked);
@@ -7448,7 +7475,7 @@ describe("Factory project tools", () => {
       override: reviewers.override,
     });
     renderHome(true, undefined, { title: true });
-    const teamButton = await screen.findByRole("button", { name: "Team: No reviewer set" });
+    const teamButton = await screen.findByRole("button", { name: "Team: Reviewer not set" });
     expect(teamButton.querySelector("svg")?.parentElement).toHaveClass(
       "size-8",
       "rounded-full",
@@ -7460,7 +7487,9 @@ describe("Factory project tools", () => {
     const trigger = screen.getByRole("button", { name: "Project actions for Payments" });
     expect(within(trigger).queryByTestId("attention-dot")).toBeNull();
     fireEvent.pointerDown(trigger, { button: 0 });
-    const team = await screen.findByRole("menuitem", { name: "Team: No reviewer set" });
+    const team = await screen.findByRole("menuitem", {
+      name: "Team: Reviewer not set",
+    });
     expect(within(team).getByTestId("attention-dot")).toBeInTheDocument();
     fireEvent.click(team);
     const fromMenu = await screen.findByRole("tabpanel", { name: "Team" });
@@ -7472,7 +7501,7 @@ describe("Factory project tools", () => {
     fireEvent.click(await within(panel).findByRole("button", { name: "Choose reviewer" }));
     await chooseReviewer(await screen.findByTestId("factory-team-editor"), reviewers.written);
     await waitFor(() =>
-      expect(screen.queryByRole("button", { name: "Team: No reviewer set" })).toBeNull(),
+      expect(screen.queryByRole("button", { name: "Team: Reviewer not set" })).toBeNull(),
     );
     const cleared = await screen.findByRole("button", { name: "Project actions for Payments" });
     expect(within(cleared).queryByTestId("attention-dot")).toBeNull();

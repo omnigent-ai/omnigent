@@ -124,7 +124,7 @@ import {
   useSetupCommandQueued,
   useSetupPromptVisible,
 } from "./FactorySetupProject";
-import { FactoryTeamDialog, reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
+import { FactoryTeamDialog, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTeamPanel, useTeamAttention } from "./FactoryTeamPanel";
 import { FactoryProjectAutomations, useUnavailableProjectTools } from "./FactoryProjectAutomations";
 import {
@@ -133,7 +133,7 @@ import {
   availableProjectTool,
   type FactoryProjectToolId,
 } from "./FactoryProjectToolsRail";
-import { useReviewerSetupNeeded } from "./FactoryReviewerStatus";
+import { REVIEWER_SETUP_ATTENTION, useReviewerSetupNeeded } from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
@@ -170,7 +170,6 @@ import {
 } from "./projectHomeNavigation";
 import {
   AmbiguousFactoryProjectError,
-  hasReviewWorkflow,
   readFactorySettings,
   useFactoryProject,
 } from "./useFactoryProject";
@@ -763,11 +762,7 @@ function FactoryProjectHome({
     sessionPanelId,
     closeSessionPanel,
   ]);
-  const reviewerSetupNeeded = useReviewerSetupNeeded(
-    projectId,
-    owner,
-    hasReviewWorkflow(settings.data?.review_stage),
-  );
+  const reviewerSetupNeeded = useReviewerSetupNeeded(projectId, owner, settings.data?.review_stage);
   const canManageMandate =
     settings.data !== undefined && teamAccess(owner, settings.data.permission_level).canManage;
   const mandateProposals = usePendingMandateProposalsState(
@@ -818,7 +813,6 @@ function FactoryProjectHome({
   const { stages } = settings.data.stages;
   const initialStageId = stages[0]?.id ?? "";
   const level = settings.data.permission_level;
-  const reviewWorkflow = hasReviewWorkflow(settings.data.review_stage);
   return (
     <FactoryProjectToolsRail
       boardAndTicketRef={boardAndTicketRef}
@@ -833,7 +827,7 @@ function FactoryProjectHome({
       attention={{
         team: [
           teamNeedsResponse && "Needs response",
-          reviewerSetupNeeded && reviewerEmptyStateText(true),
+          reviewerSetupNeeded && REVIEWER_SETUP_ATTENTION,
         ]
           .filter(Boolean)
           .join(", "),
@@ -1019,7 +1013,6 @@ function FactoryProjectHome({
                     viewActive={rulesOpen}
                     settings={settings.data}
                     owner={owner}
-                    reviewWorkflow={reviewWorkflow}
                     onMandate={() => setRulesDialog("mandate")}
                     onShare={() => setRulesDialog("share")}
                     onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
@@ -1161,7 +1154,6 @@ function FactoryProjectHome({
           projectName={projectName}
           access={teamAccess(owner, level)}
           initialSelection={teamDialogMember}
-          reviewWorkflow={reviewWorkflow}
           onClose={() => setTeamDialogMember(null)}
         />
       )}
