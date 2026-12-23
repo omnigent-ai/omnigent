@@ -3941,19 +3941,13 @@ async def _persist_external_codex_subagent_start(
             and not is_side_chat_child(existing.labels)
             and not is_side_chat_child(labels)
         ):
-            with contextlib.suppress(ConversationNotFoundError):
-                if existing.runner_id is None:
-                    # Absent-only bind, so a binding made after the lookup wins.
-                    await asyncio.to_thread(
-                        conversation_store.set_runner_id, existing.id, parent_conv.runner_id
-                    )
-                else:
-                    await asyncio.to_thread(
-                        conversation_store.replace_runner_id,
-                        existing.id,
-                        parent_conv.runner_id,
-                        expected_runner_id=existing.runner_id,
-                    )
+            # Moves only the binding read above, so one made after the lookup wins.
+            await asyncio.to_thread(
+                conversation_store.set_runner_id,
+                existing.id,
+                parent_conv.runner_id,
+                expected_runner_id=existing.runner_id,
+            )
         await record_subagent_activity(
             existing.id, "delegated", conversation_store, parent_id=parent_id
         )
