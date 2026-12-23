@@ -5,7 +5,7 @@ import {
   QueryObserver,
   type QueryKey,
 } from "@tanstack/react-query";
-import { act, cleanup, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -67,15 +67,11 @@ let members: ProjectIdentity[];
 let unwatch: (() => void)[];
 let sessionReads: string[];
 let detail: (id: string) => Response;
-let workerReads: { parent: string; limit: string | null; after: string | null }[];
-let workerPage: (id: string) => Response;
 const openSession = vi.fn();
 
 beforeEach(async () => {
   vi.stubGlobal("WebSocket", TeamSocket);
   sessionReads = [];
-  workerReads = [];
-  workerPage = () => Response.json({ data: [], has_more: false });
   unwatch = [];
   detail = () => new Response("{}", { status: 503 });
   vi.stubGlobal("fetch", async (input: string | Request) => {
@@ -85,15 +81,6 @@ beforeEach(async () => {
     }
     if (url.pathname.endsWith("/identities")) {
       return new Response(JSON.stringify({ data: members, next_cursor: null }));
-    }
-    const children = /^\/v1\/sessions\/([^/]+)\/child_sessions$/.exec(url.pathname);
-    if (children) {
-      workerReads.push({
-        parent: children[1],
-        limit: url.searchParams.get("limit"),
-        after: url.searchParams.get("after"),
-      });
-      return workerPage(children[1]);
     }
     const session = /^\/v1\/sessions\/([^/]+)$/.exec(url.pathname);
     if (session) {
@@ -169,113 +156,6 @@ function renderTeam() {
 }
 
 const reviewer = () => screen.getByRole("link", { name: "Reviewer" });
-
-function worker(id: string, fields = {}) {
-  return {
-    id,
-    title: `T-12: ${id}`,
-    tool: null,
-    session_name: null,
-    current_task_status: "completed",
-    busy: false,
-    pending_elicitations_count: 0,
-    ...fields,
-  };
-}
-
-it("lists workers under their own role with task, busy and needs-attention states", async () => {
-  setMembers([
-    REVIEWER,
-    { ...REVIEWER, id: "engineer", name: "Engineer", active_session_id: "engineer-1" },
-    { ...REVIEWER, id: "writer", name: "Writer", active_session_id: null },
-  ]);
-  workerPage = (id) =>
-    Response.json({
-      data:
-        id === "reviewer-1"
-          ? [worker("review-fix", { busy: true }), worker("review-docs")]
-          : [worker("fix-login", { busy: true, pending_elicitations_count: 2 })],
-      has_more: false,
-    });
-  renderTeam();
-  const reviewers = within(await screen.findByRole("list", { name: "Reviewer workers" }));
-  expect(reviewers.getByRole("link", { name: "T-12: review-fix Working" })).toHaveAttribute(
-    "href",
-    "/c/review-fix",
-  );
-  expect(reviewers.getByRole("link", { name: "T-12: review-docs Done" })).toBeInTheDocument();
-  expect(reviewers.queryByText("T-12: fix-login")).not.toBeInTheDocument();
-  const engineers = within(screen.getByRole("list", { name: "Engineer workers" }));
-  expect(
-    engineers.getByRole("link", { name: "T-12: fix-login Needs attention (2)" }),
-  ).toHaveAttribute("href", "/c/fix-login");
-  expect(engineers.getByText("Needs attention (2)")).toHaveAttribute("data-slot", "badge");
-  expect(screen.queryByRole("list", { name: "Writer workers" })).not.toBeInTheDocument();
-  expect(workerReads.map((read) => read.parent).sort()).toEqual(["engineer-1", "reviewer-1"]);
-});
-
-it("reads only one page of twenty workers and links more workers to the main session", async () => {
-  workerPage = () =>
-    Response.json({
-      data: Array.from({ length: 20 }, (_, index) => worker(`worker-${index}`)),
-      has_more: true,
-      last_id: "worker-19",
-    });
-  renderTeam();
-  const workers = within(await screen.findByRole("list", { name: "Reviewer workers" }));
-  expect(workers.getAllByRole("link")).toHaveLength(21);
-  expect(workers.getByRole("link", { name: /^All workers in / })).toHaveAttribute(
-    "href",
-    "/c/reviewer-1",
-  );
-  expect(workerReads).toEqual([{ parent: "reviewer-1", limit: "20", after: null }]);
-});
-
-it("fetches workers only while Team is open, without polling, and refreshes on reopening", async () => {
-  vi.useFakeTimers({ shouldAdvanceTime: true });
-  const rail = renderHook(() => useTeamAttention(PROJECT_ID, members), {
-    wrapper: ({ children }) => (
-      <QueryClientProvider client={client}>
-        <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
-          {children}
-        </CapabilitiesProvider>
-      </QueryClientProvider>
-    ),
-  });
-  expect(workerReads).toEqual([]);
-  const panel = renderTeam();
-  await waitFor(() => expect(workerReads).toHaveLength(1));
-  await act(() => vi.advanceTimersByTimeAsync(120_000));
-  expect(workerReads).toHaveLength(1);
-  panel.unmount();
-  await act(() => vi.advanceTimersByTimeAsync(120_000));
-  expect(workerReads).toHaveLength(1);
-  renderTeam();
-  await waitFor(() => expect(workerReads).toHaveLength(2));
-  rail.unmount();
-});
-
-it.each([200, 401, 403, 404])(
-  "shows no workers for an empty or denied read (%s)",
-  async (status) => {
-    workerPage = () => Response.json({ data: [], has_more: false }, { status });
-    renderTeam();
-    await waitFor(() =>
-      expect(client.getQueryState(["factory-team-workers", "reviewer-1"])?.status).toBe("success"),
-    );
-    expect(screen.queryByRole("list", { name: "Reviewer workers" })).not.toBeInTheDocument();
-    expect(screen.queryByText("Couldn’t load workers.")).not.toBeInTheDocument();
-  },
-);
-
-it("shows a worker read error without leaking the response body", async () => {
-  workerPage = () => new Response("private diagnostic", { status: 503 });
-  renderTeam();
-  expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t load workers.");
-  expect(screen.queryByText("private diagnostic")).not.toBeInTheDocument();
-  expect(screen.queryByRole("list", { name: "Reviewer workers" })).not.toBeInTheDocument();
-  expect(workerReads).toHaveLength(1);
-});
 
 it("follows a listed role session through its states without any request", () => {
   setSession({ status: "running" });

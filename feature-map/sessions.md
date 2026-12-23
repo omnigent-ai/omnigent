@@ -269,10 +269,7 @@ the header menu), and each place is a separate entry point.
   Lead and the active roles. Selecting any member with an active session opens
   its chat beside the board; the row remains a normal full-session link for new-tab
   and modified-click actions. A role with no session says **No session** and opens
-  in the Team dialog, where it starts. Under each role with a session, the tool
-  lists up to 20 of its child worker sessions, with status and **Needs attention**
-  when they wait on a prompt; **All workers in <role>** opens the role's session for
-  more. The list is read when the tool opens. On desktop the
+  in the Team dialog, where it starts. On desktop the
   rail and its open tool run the window's full height, beside the project header.
   **Edit team**, in the tool's header beside close, opens the roles and role-session controls,
   starting on the Lead, whose instructions are its **Charter**. Its list runs
