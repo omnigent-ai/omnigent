@@ -11978,7 +11978,7 @@ describe("NewChatLandingScreen custom-agent sandbox gating", () => {
     expect(screen.queryByTestId("new-chat-landing-agent-pending")).toBeNull();
   });
 
-  it("gates an Agent SDK override and submit on the profile's declared native harnesses", async () => {
+  it("gates an Agent SDK override and submit on the profile's declared harnesses", async () => {
     vi.mocked(fetchSandboxProfiles).mockResolvedValue({
       profiles: [
         {
@@ -11987,7 +11987,7 @@ describe("NewChatLandingScreen custom-agent sandbox gating", () => {
           description: "",
           provider: "agent_sandbox",
           revision: "rev-1",
-          harnesses: ["claude-native", "codex-native"],
+          harnesses: ["claude-native", "codex-native", "claude-sdk"],
         },
       ],
       managed_providers: ["agent_sandbox"],
@@ -12005,7 +12005,8 @@ describe("NewChatLandingScreen custom-agent sandbox gating", () => {
       sandbox_provider: "agent_sandbox",
       sandbox_providers: ["agent_sandbox"],
     });
-    // Choose the Pi override on the host, then move to the sandbox whose profile ships only native CLIs.
+    // Choose the Pi override on the host, then move to a sandbox whose profile ships the agent's
+    // own claude-sdk harness but not Pi, so only the override can block it.
     selectAgent("a3");
     openAgentConfig("a3");
     pickSelectOption("new-chat-landing-config-harness", "Pi");

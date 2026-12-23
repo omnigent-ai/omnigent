@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import io
 import json
-import tarfile
 import threading
 import uuid
 from types import SimpleNamespace
@@ -47,6 +45,7 @@ from omnigent.server.scheduled.schedule import (
 from omnigent.server.startup_inputs import STARTUP_LABEL
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests._helpers.polling import poll_until_async
+from tests._helpers.session import bundle_files
 from tests.server.helpers import (
     HostStartInvocation,
     register_test_runner,
@@ -262,17 +261,14 @@ async def test_create_refuses_a_harness_the_profile_does_not_ship(env, transport
 
 
 def _executor_type_bundle(executor_type: str) -> bytes:
-    # The shared bundle helper always writes config.harness; this agent names its
+    # build_agent_bundle always writes config.harness; this agent names its
     # harness only through executor.type, as SDK agent bundles do.
-    config = yaml.dump(
-        {"spec_version": 1, "name": f"{executor_type}-agent", "executor": {"type": executor_type}}
-    ).encode()
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
-        info = tarfile.TarInfo(name="config.yaml")
-        info.size = len(config)
-        archive.addfile(info, io.BytesIO(config))
-    return buffer.getvalue()
+    config = {
+        "spec_version": 1,
+        "name": f"{executor_type}-agent",
+        "executor": {"type": executor_type},
+    }
+    return bundle_files({"config.yaml": yaml.dump(config).encode()})
 
 
 @pytest.mark.parametrize(
