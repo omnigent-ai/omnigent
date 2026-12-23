@@ -170,6 +170,9 @@ def test_refresh_adopts_changed_config_over_settings_model(tmp_path: Path) -> No
     fwd._refresh_model_from_config(tmp_path, state)
 
     assert state.model == "gpt-5.6-sol"
+    # The next turn's re-read of the unchanged file keeps the pick.
+    fwd._refresh_model_from_config(tmp_path, state)
+    assert state.model == "gpt-5.6-sol"
 
 
 def test_refresh_launch_race_ends_on_routed_model(tmp_path: Path) -> None:
@@ -219,15 +222,17 @@ async def test_unpinned_launch_reports_the_model_its_thread_runs(tmp_path: Path)
     # A later turn re-reads the unchanged copy without reverting.
     fwd._refresh_model_from_config(tmp_path, state)
     await fwd._sync_model_change(client, session_id="conv_x", forwarder_state=state)
+    # An in-TUI /model rewrites the file, wins, and holds on the next unchanged read.
+    _write_codex_config(tmp_path, 'model = "databricks-gpt-6-luna"\n')
+    for _ in range(2):
+        fwd._refresh_model_from_config(tmp_path, state)
+        await fwd._sync_model_change(client, session_id="conv_x", forwarder_state=state)
 
     assert [body["data"]["model"] for _, body in client.posts] == [
         "gpt-5.6-sol",
         "databricks-gpt-6-1-sol",
+        "databricks-gpt-6-luna",
     ]
-    # An in-TUI /model rewrites the file and still wins.
-    _write_codex_config(tmp_path, 'model = "databricks-gpt-6-luna"\n')
-    fwd._refresh_model_from_config(tmp_path, state)
-    assert state.model == "databricks-gpt-6-luna"
 
 
 def test_resumed_thread_model_beats_a_first_read_of_the_copied_config(tmp_path: Path) -> None:

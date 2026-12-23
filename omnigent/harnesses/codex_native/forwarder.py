@@ -755,8 +755,8 @@ class _CodexForwarderState:
 
     model: str | None = None
     posted_model: str | None = None
-    # The running thread's authoritative model, from ``thread/resume`` or a live
-    # ``thread/settings/updated``; beats a stale config.toml re-read.
+    # The running thread's authoritative model, from ``thread/resume``, a live
+    # ``thread/settings/updated`` or a config.toml rewrite; beats a stale re-read.
     settings_model: str | None = None
     # The config.toml model as of the last _refresh_model_from_config read,
     # so the refresh can tell an unchanged file from a rewritten one.
@@ -3751,10 +3751,9 @@ async def _finish_subscription(
     """
     if forwarder_state is not None:
         forwarder_state.note_resume_response(response)
-        # Source of truth for the cost policy is config.toml's model (what
-        # /model writes). Read it now so model_override reflects it from
-        # the first tool call, not a turn later. Falls back to the resume
-        # response's model when config.toml has none.
+        # Settle the model now so model_override reflects it from the first
+        # tool call, not a turn later: a config.toml /model rewrite since the
+        # last read wins, otherwise the resume response's model does.
         _refresh_model_from_config(bridge_dir, forwarder_state)
         _refresh_developer_instructions_from_config(bridge_dir, forwarder_state)
         _refresh_effort_from_config(bridge_dir, forwarder_state)
@@ -4621,7 +4620,8 @@ def _refresh_model_from_config(bridge_dir: Path, forwarder_state: _CodexForwarde
 
     Precedence: a config.toml value that CHANGED since the last read wins
     (an in-TUI ``/model`` or the executor's mirror write — the freshest
-    signal). The first read is the baseline, not a change. An unchanged
+    signal), and becomes the thread's model, so later unchanged reads keep
+    it. The first read is the baseline, not a change. An unchanged
     config defers to the thread's own model when one was seen, from
     ``thread/resume`` or a live ``thread/settings/updated``: an
     Omnigent-initiated ``thread/settings/update`` switches the running
@@ -4646,6 +4646,8 @@ def _refresh_model_from_config(bridge_dir: Path, forwarder_state: _CodexForwarde
         forwarder_state.last_config_model = config_model
     if config_changed:
         forwarder_state.model = config_model
+        # The rewrite switched the thread, so later unchanged reads keep it.
+        forwarder_state.settings_model = config_model
     elif forwarder_state.settings_model:
         forwarder_state.model = forwarder_state.settings_model
     elif config_model:
