@@ -108,13 +108,15 @@ export interface WorkspacePlaceViewProps {
   /** Move this tab to `place`: a step in its history, or a correction with `replace`. */
   /** Resolves whether the tab moved there; unsaved edits the reader keeps hold it where it is. */
   onNavigate: (place: WorkspacePlace, options: { replace: boolean }) => Promise<boolean>;
-  /** Open a place elsewhere through the tab store's open rules; resolves whether it opened. */
-  onOpen: (link: WorkspaceLink, options: OpenOptions) => Promise<boolean>;
+  /** Open a place elsewhere through the tab store's open rules. */
+  onOpen: (link: WorkspaceLink, options: OpenOptions) => void;
   /** Open a file to start a comment on a selection made here, such as in the Changes review. */
   onCommentOnFile?: (request: CommentSelectionRequest) => void;
   files: PlaceViewFileSettings;
   /** A citation's position for a file, which the tab's request gives; else the place's line. */
   position?: FilePosition;
+  /** A selection, from the tab's request, to start a comment on in its file. */
+  commentSelection?: CommentSelectionRequest;
   /** Registers the question the tab asks before it leaves a file's unsaved edits. */
   registerLeaveGuard?: (guard: FilesPageLeaveGuard) => () => void;
 }
@@ -281,6 +283,7 @@ function FilesPlaceView({
   onOpen,
   files,
   position,
+  commentSelection,
   registerLeaveGuard,
   filesTab,
   keyboardTarget = true,
@@ -327,13 +330,12 @@ function FilesPlaceView({
         ? treeFileChosen(path, { newTab: options?.newTab, tabId })
         : fileTabFileChosen(place, path),
     );
-  // The path's / shows every file: the Files tab's list from the working folder, once that tab
-  // shows it, since a reader may keep the unsaved edits it would leave instead.
+  // In the Files tab, the path's root closes the file for the list of every file, from the
+  // working folder, once it leaves; a reader may keep the unsaved edits it would leave instead.
   const showAllFiles = async () => {
-    const shown = filesTab
-      ? await onNavigate({ kind: "files" }, { replace: false })
-      : await onOpen({ place: { kind: "files" } }, { opener: "user" });
-    if (shown) rememberBrowseLocation(conversationId, null);
+    if (await onNavigate({ kind: "files" }, { replace: false })) {
+      rememberBrowseLocation(conversationId, null);
+    }
   };
   return (
     <WorkspaceSidebarLayout
@@ -396,6 +398,7 @@ function FilesPlaceView({
           conversationId={conversationId}
           path={place.path}
           position={shownPosition}
+          commentSelection={commentSelection}
           active={active}
           toolbarTrailing={treeToggle}
           registerLeaveGuard={registerLeaveGuard}
@@ -405,7 +408,7 @@ function FilesPlaceView({
             onNavigate({ kind: "files", path: place.path, comment }, { replace: false })
           }
           onOpenFile={(path) => openPickedFile(path)}
-          onShowAllFiles={showAllFiles}
+          onShowAllFiles={filesTab ? showAllFiles : undefined}
           // A Files tab closes its file back to the tree; another file tab goes to the Files tab
           // used last.
           onClose={() =>

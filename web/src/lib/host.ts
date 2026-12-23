@@ -216,6 +216,16 @@ export interface OmnigentHostConfig {
    */
   cliServerUrlSuffix?: string;
   /**
+   * Optional embed-only command prefix for the "connect a host" snippet (e.g.
+   * `"mycli omni"`). Some deployments hand users a wrapper CLI that already
+   * targets their server and runs first-use login itself, so the generic
+   * `omnigent host --server <url>` snippet would point them at an entry point
+   * they don't have. The UI appends `--server <url>` to this prefix. When
+   * omitted (standalone/OSS, or a workspace with no wrapper), the UI builds
+   * `omnigent host --server <url>` from {@link getCliServerUrl} itself.
+   */
+  connectHostCommand?: string;
+  /**
    * Optional URL to the host's appearance settings, linked beside the browser
    * embed's automatic theme option. Omitted standalone and hidden in Electron.
    */
@@ -338,6 +348,14 @@ export function getOmnigentUserSearch(): OmnigentHostConfig["searchUsers"] {
  */
 export function getOmnigentPollIntervals(): OmnigentHostConfig["pollIntervals"] {
   return hostConfig.pollIntervals;
+}
+
+/**
+ * The host-provided connect-a-host command, or `undefined` when none is
+ * configured. Absence means the UI builds `omnigent host --server <url>` itself.
+ */
+export function getOmnigentConnectHostCommand(): OmnigentHostConfig["connectHostCommand"] {
+  return hostConfig.connectHostCommand;
 }
 
 /**

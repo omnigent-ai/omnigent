@@ -912,9 +912,10 @@ describe("omnigent SDK runtime", () => {
       requestsWithMethod(hostPort, "data.v1.list").filter(
         (request) => (request.params as { collection: string }).collection === collection,
       );
-    const answerLatestList = (items: unknown[]) => {
-      const request = listsOf("cards").at(-1);
-      if (!request) throw new Error("no list request");
+    const answerLatestList = (items: unknown[], collection = "cards") => {
+      const request = listsOf(collection).at(-1);
+      if (!request) throw new Error(`no ${collection} list request`);
+      answeredLists.add(request.id);
       respond(hostPort, { id: request.id, ok: true, result: { items, nextCursor: null } });
     };
 
@@ -972,24 +973,51 @@ describe("omnigent SDK runtime", () => {
       expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(readsBefore);
     });
 
-    it("re-reads only the watch whose snapshot differs, and keeps showing its records while it waits", async () => {
+    it("re-reads only the watches a snapshot shows out of date, a partial one only those it names", async () => {
       await pushEvent({ event: "space.push", live: true });
       const cardsSeen: OmnigentWatchSnapshot[] = [];
+      const notesSeen: OmnigentWatchSnapshot[] = [];
       client.data.collection("cards").watch((snapshot) => cardsSeen.push(snapshot));
-      client.data.collection("notes").watch(() => undefined);
+      client.data.collection("notes").watch((snapshot) => notesSeen.push(snapshot));
       answerEveryList([{ id: "a", value: {}, version: "1" }]);
       await vi.advanceTimersByTimeAsync(0);
-      const cardsReads = listsOf("cards").length;
-      const notesReads = listsOf("notes").length;
+      const versions = (seen: OmnigentWatchSnapshot[]) =>
+        seen.at(-1)?.items.map((item) => item.version);
+      const notesReads = () => listsOf("notes").length;
+      const notesBefore = notesReads();
+      const cardsReads = () => listsOf("cards").length;
+      const cardsBefore = cardsReads();
 
-      await snapshotOf({
-        cards: [{ id: "a", version: "2" }],
-        notes: [{ id: "a", version: "1" }],
+      // A full snapshot: cards differs and is read again, keeping its records meanwhile; notes
+      // matches and is left alone.
+      await snapshotOf({ cards: [{ id: "a", version: "2" }], notes: [{ id: "a", version: "1" }] });
+      expect(cardsReads()).toBe(cardsBefore + 1); // exactly one new read
+      expect(versions(cardsSeen)).toEqual(["1"]);
+      answerLatestList([{ id: "a", value: {}, version: "2" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(versions(cardsSeen)).toEqual(["2"]);
+      expect(notesReads()).toBe(notesBefore);
+
+      // A partial snapshot reconciles only cards, which overflowed: notes is unchanged by it.
+      await pushEvent({
+        event: "space.snapshot",
+        collections: { cards: [{ id: "a", version: "3" }] },
+        partial: true,
       });
+      expect(cardsReads()).toBe(cardsBefore + 2);
+      answerLatestList([{ id: "a", value: {}, version: "3" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(versions(cardsSeen)).toEqual(["3"]);
+      expect(notesReads()).toBe(notesBefore);
+      expect(versions(notesSeen)).toEqual(["1"]);
 
-      expect(listsOf("cards")).toHaveLength(cardsReads + 1);
-      expect(listsOf("notes")).toHaveLength(notesReads);
-      expect(cardsSeen.at(-1)?.items.map((item) => item.version)).toEqual(["1"]);
+      // A full snapshot that leaves notes out still marks its watch out of date.
+      await snapshotOf({ cards: [{ id: "a", version: "3" }] });
+      expect(notesReads()).toBe(notesBefore + 1);
+      expect(cardsReads()).toBe(cardsBefore + 2); // cards matches: no read
+      answerLatestList([{ id: "a", value: {}, version: "2" }], "notes");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(versions(notesSeen)).toEqual(["2"]);
     });
 
     it("recovers a change whose notice was lost during a disconnect through the reconnect snapshot", async () => {
@@ -1868,6 +1896,8 @@ describe("omnigent SDK runtime", () => {
           .watch((snapshot) => partialSnapshots.push(snapshot));
         await answerChangeCheck(partial.hostPort);
         await answerListReads(partial.hostPort); // read at 0; the safety read is due at 300 s
+        const visibility: boolean[] = [];
+        partial.client.ui.onVisibilityChange((visible) => visibility.push(visible));
 
         const sentBeforeHiding = partial.hostPort.peer?.posted.length ?? 0;
         document.visibilityState = "hidden";
@@ -1875,6 +1905,8 @@ describe("omnigent SDK runtime", () => {
         partial.hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
         // Six minutes hidden: the safety read is overdue, but nothing is read.
         await vi.advanceTimersByTimeAsync(6 * 60_000);
+        expect(visibility).toEqual([false]);
+        expect(partial.client.ui.visible).toBe(false);
         const sentWhileHidden = partial.hostPort.peer?.posted.length ?? 0;
         expect(requestsOn(partial.hostPort, sentBeforeHiding).map(methodOf)).toEqual([]);
 
@@ -1887,6 +1919,9 @@ describe("omnigent SDK runtime", () => {
         });
         await vi.advanceTimersByTimeAsync(0);
         expect(partial.hostPort.peer?.posted.slice(sentWhileHidden)).toEqual([]);
+        // The document is still hidden, so the page is still not visible and nobody is told.
+        expect(partial.client.ui.visible).toBe(false);
+        expect(visibility).toEqual([false]);
 
         // The document shows too: the change check and the overdue read go out at once.
         document.visibilityState = "visible";
@@ -1896,6 +1931,8 @@ describe("omnigent SDK runtime", () => {
           "data.v1.changes",
           "data.v1.list",
         ]);
+        expect(visibility).toEqual([false, true]);
+        expect(partial.client.ui.visible).toBe(true);
         const readOfCards = requestsWithMethod(partial.hostPort, "data.v1.list").at(-1);
         respond(partial.hostPort, {
           id: readOfCards?.id,
@@ -1904,6 +1941,12 @@ describe("omnigent SDK runtime", () => {
         });
         await vi.advanceTimersByTimeAsync(0);
         expect(partialSnapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-7"]);
+
+        // A disposed client tells its listeners nothing more.
+        partial.client.dispose();
+        document.visibilityState = "hidden";
+        document.listeners.forEach((listener) => listener());
+        expect(visibility).toEqual([false, true]);
       });
 
       it("reads a change that arrived while hidden as soon as the page shows, without another check", async () => {
@@ -3209,6 +3252,50 @@ describe("omnigent SDK runtime", () => {
 });
 
 // The injected SDK runs against a real DOM; each case asserts the controls it changes.
+describe("omnigent SDK visibility", () => {
+  const settle = () =>
+    new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
+  const setVisible = async (hostPort: FakePort, visible: boolean) => {
+    hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: !visible });
+    await settle();
+  };
+
+  it("starts from the context, tells each change once, and stops after unsubscribe", async () => {
+    const started = await connected(loadRuntime(), { ...CONTEXT, hidden: true });
+    expect(started.client.ui.visible).toBe(false);
+    const { client, hostPort } = await connected(loadRuntime());
+    expect(client.ui.visible).toBe(true);
+    const seen: boolean[] = [];
+    const stop = client.ui.onVisibilityChange((visible) => seen.push(visible));
+    await setVisible(hostPort, false);
+    await setVisible(hostPort, false);
+    expect(client.ui.visible).toBe(false);
+    await setVisible(hostPort, true);
+    await setVisible(hostPort, true);
+    expect(client.ui.visible).toBe(true);
+    expect(seen).toEqual([false, true]);
+    stop();
+    stop();
+    await setVisible(hostPort, false);
+    expect(seen).toEqual([false, true]);
+  });
+
+  it("isolates a throwing listener from the others and from the runtime", async () => {
+    const { client, hostPort } = await connected(loadRuntime());
+    const seen: boolean[] = [];
+    client.ui.onVisibilityChange(() => {
+      throw new Error("listener failed");
+    });
+    client.ui.onVisibilityChange((visible) => seen.push(visible));
+    await setVisible(hostPort, false);
+    await setVisible(hostPort, true);
+    expect(seen).toEqual([false, true]);
+    expect(client.ui.visible).toBe(true);
+  });
+});
+
 describe("omnigent SDK pending input", () => {
   const SESSIONS_CONTEXT: SpaceInitContext = { ...CONTEXT, capabilities: ["sessions.read"] };
   const waiting = { sessionId: "s1", kind: "permission", count: 2, since: 1700000000 };
