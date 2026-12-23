@@ -168,6 +168,7 @@ function serve({
   let remainingRoutingRefusals = routingRefusals;
   const state = {
     enabled,
+    ownedProjects: [{ id: PROJECT_ID, name: "Payments" }],
     permissionLevel: LEVEL_MANAGE,
     settingsGate: null as Promise<void> | null,
     taskRows: [] as Record<string, unknown>[],
@@ -178,6 +179,7 @@ function serve({
     missingLinks: false,
     connectionsError: null as "unsupported" | "resource" | null,
     refuseSettings: false,
+    settingsFailure: null as 500 | "network" | null,
     claimedChannel: false,
     repairFails,
     ticket: newTicket(),
@@ -283,9 +285,8 @@ function serve({
       });
     if (path === "/v1/harnesses") return json({ data: [] });
     if (path === "/v1/sessions") return json({ data: [], has_more: false, last_id: null });
-    if (path === "/v1/projects")
-      return json({ data: [{ id: PROJECT_ID, name: "Payments" }], has_more: false });
-    if (path === "/v1/sessions/projects") return json([{ id: PROJECT_ID, name: "Payments" }]);
+    if (path === "/v1/projects") return json({ data: state.ownedProjects, has_more: false });
+    if (path === "/v1/sessions/projects") return json(state.ownedProjects);
     if (path === PROJECT)
       return json({
         id: PROJECT_ID,
@@ -294,6 +295,9 @@ function serve({
       });
     if (path === `${PROJECT}/factory`) {
       if (state.settingsGate) await state.settingsGate;
+      if (state.settingsFailure === "network") throw new TypeError("Failed to fetch");
+      if (state.settingsFailure !== null)
+        return json({ error: { message: "Settings unavailable" } }, state.settingsFailure);
       if (state.refuseSettings) return json({ error: { message: "Settings unavailable" } }, 503);
       if (method === "PUT") state.enabled = body.enabled;
       if (method === "GET" && !state.enabled)
@@ -611,6 +615,54 @@ function BoardView() {
     </SidebarDataProvider>
   );
 }
+
+it.each([
+  { name: "non-Factory with projectId", withProjectId: true, result: "sessions" },
+  { name: "non-Factory without projectId", withProjectId: false, result: "sessions" },
+  { name: "Factory with projectId", withProjectId: true, result: "board" },
+  { name: "HTTP 500 with projectId", withProjectId: true, result: 500 },
+  { name: "network failure with projectId", withProjectId: true, result: "network" },
+  { name: "unowned projectId with HTTP 404", withProjectId: true, result: 404 },
+] as const)("renders the correct project view for $name", async ({ withProjectId, result }) => {
+  const server = serve({ enabled: result !== "sessions" && result !== 404 });
+  if (result === 404) server.ownedProjects = [];
+  if (result === 500 || result === "network") server.settingsFailure = result;
+  await resolveIdentity();
+  mount(
+    <Routes>
+      <Route path="/projects/:projectName" element={<BoardView />} />
+    </Routes>,
+    `/projects/Payments${withProjectId ? `?projectId=${PROJECT_ID}` : ""}`,
+  );
+
+  if (result === "sessions") {
+    expect(await screen.findByText("Sessions")).toBeVisible();
+  } else if (result === "board") {
+    expect(await screen.findByTestId("factory-ticket-board")).toBeVisible();
+    expect(await screen.findByText("Fix the login redirect")).toBeVisible();
+  } else {
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Couldn’t load this project’s board.",
+    );
+  }
+  if (result !== "sessions") expect(screen.queryByText("Sessions")).toBeNull();
+  if (result !== "board") expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
+  if (result === "sessions" || result === "board")
+    expect(screen.queryByText("Couldn’t load this project’s board.")).toBeNull();
+  expect(server.requests.filter((request) => request === `GET ${PROJECT}/factory`)).toEqual([
+    `GET ${PROJECT}/factory`,
+  ]);
+  expect(server.requests.filter((request) => request === "GET /v1/sessions/projects")).toEqual([
+    "GET /v1/sessions/projects",
+  ]);
+  expect(server.requests).not.toContain("GET /v1/factory/shared-projects");
+  if (result !== "board") {
+    expect(server.requests.filter((request) => request.includes("/factory"))).toEqual([
+      `GET ${PROJECT}/factory`,
+    ]);
+    expect(server.requests.filter((request) => /\/tickets\b/.test(request))).toEqual([]);
+  }
+});
 
 /** Opens the share dialog as the project menu's Share does, for its own journeys. */
 function ShareOpener({ owner = true }: { owner?: boolean }) {
