@@ -116,7 +116,12 @@ export function ProjectSettingsDialog({
   projectId: string;
   projectName: string;
 }) {
-  const { data: stored, isLoading, isError } = useProjectConfig(open ? projectId : null);
+  const {
+    data: stored,
+    isLoading,
+    isFetching,
+    isError,
+  } = useProjectConfig(open ? projectId : null);
   // A failed read must not turn a config replacement into an accidental reset.
   const loadFailed = isError;
   // The project's last start fills the fields, as it does the composer, until
@@ -130,7 +135,6 @@ export function ProjectSettingsDialog({
   );
   const queryClient = useQueryClient();
   const updateConfig = useUpdateProjectConfig();
-  const inputsDisabled = isLoading || updateConfig.isPending;
   const hosts = useHosts();
   // Pin the stored default agent into discovery so an already-configured
   // session-scoped agent (archived / paginated out of the scan) still
@@ -177,6 +181,8 @@ export function ProjectSettingsDialog({
   } | null>(null);
   const [runtimeIssue, setRuntimeIssue] = useState<FactoryRuntimeConfigIssue | null>(null);
   const [factoryPending, setFactoryPending] = useState(false);
+  // The save's detached config refetch can settle after the Factory request.
+  const inputsDisabled = isFetching || updateConfig.isPending || factoryPending;
   const [placementChanged, setPlacementChanged] = useState(false);
   // A Factory project's repository: the picked one, else a URL typed but not added.
   const [repositories, setRepositories] = useState<LastSandboxRepo[]>([]);
@@ -1053,7 +1059,7 @@ export function ProjectSettingsDialog({
               type="submit"
               data-testid="project-settings-save"
               loading={updateConfig.isPending}
-              disabled={isLoading || loadFailed || factoryPending}
+              disabled={inputsDisabled || loadFailed}
             >
               Save
             </Button>

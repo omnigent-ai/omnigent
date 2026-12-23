@@ -174,6 +174,7 @@ function serve({
     permissionLevel: LEVEL_MANAGE,
     settingsGate: null as Promise<void> | null,
     projectSaveGate: null as Promise<void> | null,
+    projectReadGate: null as Promise<void> | null,
     taskRows: [] as Record<string, unknown>[],
     taskCreates: [] as Record<string, unknown>[],
     taskEdits: [] as Record<string, unknown>[],
@@ -299,6 +300,7 @@ function serve({
     if (path === "/v1/projects") return json({ data: state.ownedProjects, has_more: false });
     if (path === "/v1/sessions/projects") return json(state.ownedProjects);
     if (path === PROJECT) {
+      if (method === "GET" && state.projectReadGate) await state.projectReadGate;
       if (method === "GET" && state.refuseProjectConfig)
         return json({ detail: "Project settings unavailable" }, 503);
       if (method === "PATCH") {
@@ -830,6 +832,15 @@ it("locks Project settings inputs while enabling Factory saves the draft", async
   await waitFor(() => expect(toggle).toBeEnabled());
   const branch = screen.getByTestId("project-settings-base-branch");
   fireEvent.change(branch, { target: { value: "save-this" } });
+  let finishEnable!: () => void;
+  server.settingsGate = new Promise<void>((resolve) => {
+    finishEnable = resolve;
+  });
+  let finishRefetch!: () => void;
+  server.projectReadGate = new Promise<void>((resolve) => {
+    finishRefetch = resolve;
+  });
+  const initialReads = server.requests.filter((request) => request === `GET ${PROJECT}`).length;
 
   fireEvent.click(toggle);
   await waitFor(() => expect(server.requests).toContain(`PATCH ${PROJECT}`));
@@ -842,7 +853,30 @@ it("locks Project settings inputs while enabling Factory saves the draft", async
 
   await act(async () => finishSave());
 
+  await waitFor(() => expect(server.requests).toContain(`PUT ${PROJECT}/factory`));
+  await waitFor(() =>
+    expect(
+      server.requests.filter((request) => request === `GET ${PROJECT}`).length,
+    ).toBeGreaterThan(initialReads),
+  );
+  expect(branch).toBeDisabled();
+  await user.type(branch, "-during-enable");
+  expect(branch).toHaveValue("save-this");
+  expect(server.enabled).toBe(false);
+
+  await act(async () => finishEnable());
+
   await waitFor(() => expect(toggle).toBeChecked());
+  await waitFor(() => expect(toggle).toBeEnabled());
+  expect(server.enabled).toBe(true);
+  expect(branch).toBeDisabled();
+  expect(screen.getByTestId("project-settings-save")).toBeDisabled();
+  await user.type(branch, "-during-refetch");
+  expect(branch).toHaveValue("save-this");
+
+  // The config GET reads the new Factory state only after the PUT has committed.
+  await act(async () => finishRefetch());
+
   await waitFor(() => expect(branch).toBeEnabled());
   expect(branch).toHaveValue("save-this");
   expect(server.calls.find((call) => call.method === "PATCH")?.body).toEqual({
