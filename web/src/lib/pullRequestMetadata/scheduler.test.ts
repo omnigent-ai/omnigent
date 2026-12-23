@@ -11,7 +11,7 @@ import { createGitHubCooldowns, githubCooldownKey } from "@/lib/githubCooldown";
 import { createGitHubReadBudgets } from "@/lib/githubReadBudget";
 import type { AutomaticReadPacers } from "@/lib/githubAutomaticReads";
 
-import { DUE_STEP_MS } from "./pacing";
+import { DUE_STEP_MS, IDLE_AFTER_MS } from "./pacing";
 import {
   COALESCE_MS,
   PullRequestMetadataScheduler,
@@ -38,6 +38,8 @@ const NAMESPACE: Namespace = {
 };
 const TARGET: Target = { sessionId: SESSION, githubHost: GITHUB, url: URL };
 const VISIBLE = { fields: ["title", "state", "ci"] as const, visibility: "visible" as const };
+/** How long an open pull request with settled CI waits between confirmations. */
+const CONFIRM_MS = 15 * 60_000;
 
 function urlOf(number: number): string {
   return `https://github.com/example-org/example-repo/pull/${number}`;
@@ -386,7 +388,7 @@ describe("revalidation", () => {
       readAt: 1000,
     });
 
-    await advance(DUE_STEP_MS + 60_000);
+    await advance(DUE_STEP_MS + CONFIRM_MS);
 
     expect(transport.calls).toHaveLength(2);
     expect(transport.calls[1].call.validators[URL].pull).toBe('W/"one"');
@@ -457,7 +459,7 @@ describe("CI", () => {
 
     // The deferred read stood for nothing: the next confirmation, behind the pull's 304, asks
     // for CI against the new base, and records what GraphQL says.
-    await advance(DUE_STEP_MS + 60_000);
+    await advance(DUE_STEP_MS + CONFIRM_MS);
     expect(transport.calls[1].call.validators[URL]).toEqual({
       pull: 'W/"one"',
       headSha: HEAD,
@@ -471,12 +473,12 @@ describe("CI", () => {
     });
 
     // Settled and just read: the one after doesn't ask.
-    await advance(DUE_STEP_MS + 60_000);
+    await advance(DUE_STEP_MS + CONFIRM_MS);
     expect(transport.calls).toHaveLength(3);
     expect(transport.calls[2].call.validators[URL].readCi).toBe(false);
 
-    // Settled CI is read again once it hasn't been asked about for 5 minutes.
-    await advance(5 * 60_000 + DUE_STEP_MS);
+    // Settled CI is read again once it hasn't been asked about for 30 minutes.
+    await advance(CONFIRM_MS + DUE_STEP_MS);
     const asks = transport.calls.slice(3).map(({ call }) => call.validators[URL].readCi);
     expect(asks.filter(Boolean)).toHaveLength(1);
   });
@@ -521,8 +523,8 @@ describe("CI owed", () => {
     });
     scheduler.want(TARGET, VISIBLE);
     await settle();
-    await advance(3 * (DUE_STEP_MS + 60_000));
-    await advance(DUE_STEP_MS + 60_000);
+    await advance(3 * (DUE_STEP_MS + CONFIRM_MS));
+    await advance(DUE_STEP_MS + CONFIRM_MS);
 
     const asks = transport.calls.map(({ call }) => call.validators[URL].readCi);
     // Deferred, then two 304s with no CI: still owed each time. Read at last, then settled.
@@ -572,7 +574,7 @@ describe("CI owed", () => {
     });
     scheduler.want(TARGET, VISIBLE);
     await settle();
-    await advance(DUE_STEP_MS + 60_000);
+    await advance(DUE_STEP_MS + CONFIRM_MS);
 
     const asks = transport.calls.map(({ call }) => call.validators[URL].readCi);
     expect(asks.slice(0, 2)).toEqual([true, true]);
@@ -591,10 +593,12 @@ describe("review states", () => {
     requestedReviewers: { login: string; kind: "user" | "team" }[] = [
       { login: "reviewer-user", kind: "user" },
     ],
+    /** When the kept review states were read, on the host's clock. */
+    readAt = 500,
   ) {
     const shownTab = await tab({ transport });
     shownTab.client.recordRead(READER, URL, {
-      readAt: 500,
+      readAt,
       data: {
         title: "Seeded",
         state: "OPEN",
@@ -613,22 +617,44 @@ describe("review states", () => {
     return shownTab;
   }
 
-  it("are read again with a cold fill every 10 minutes while an open PR is shown", async () => {
+  it("aren't read again on a schedule while the pull request doesn't change", async () => {
+    const transport = new FakeTransport();
+    transport.answer = (call) =>
+      call.revalidate
+        ? revalidation(call, Date.now(), () => ({ unchanged: true }))
+        : transport.coldFill(call, Date.now());
+    await shown(transport, undefined, Date.now());
+
+    await advance(60 * 60_000);
+
+    expect(transport.calls.length).toBeGreaterThanOrEqual(3);
+    expect(coldFills(transport)).toBe(0);
+  });
+
+  it("are read again at once when a revalidation shows the pull request updated", async () => {
     const transport = new FakeTransport();
     transport.answer = (call, index) =>
-      call.revalidate
-        ? revalidation(call, 1000 + index, () => ({ unchanged: true }))
-        : transport.coldFill(call, 1000 + index);
-    await shown(transport);
+      !call.revalidate
+        ? transport.coldFill(call, Date.now())
+        : index === 0
+          ? revalidation(call, Date.now(), (url) => ({
+              etag: 'W/"commented"',
+              // Same reviewers requested; someone commented, so GitHub moved its update time.
+              fields: {
+                ...pullFields(url, "Seeded"),
+                requested_reviewers: ["reviewer-user"],
+                updated_at: new Date(Date.now() + 1000).toISOString(),
+              },
+            }))
+          : revalidation(call, Date.now(), () => ({ unchanged: true }));
+    await shown(transport, undefined, Date.now() - CONFIRM_MS);
+    expect(transport.calls[0].call.revalidate).toBe(true);
 
-    await advance(10 * 60_000 + 2 * DUE_STEP_MS);
+    await settle();
+    await advance(DUE_STEP_MS);
 
-    const modes = transport.calls.map(({ call }) => (call.revalidate ? "revalidate" : "cold_fill"));
-    expect(modes.filter((mode) => mode === "cold_fill")).toHaveLength(1);
-    const coldFill = transport.calls.find(({ call }) => !call.revalidate)!.call;
-    expect(coldFill.fields).toContain(PullRequestListField.REVIEWERS);
-    // Revalidations ran every minute before it, and none read reviews.
-    expect(modes.indexOf("cold_fill")).toBeGreaterThanOrEqual(9);
+    expect(transport.calls[1]?.call.revalidate).toBe(false);
+    expect(transport.calls[1]?.call.fields).toContain(PullRequestListField.REVIEWERS);
   });
 
   it("are read again at once when a revalidation shows the requested reviewers change", async () => {
@@ -703,22 +729,28 @@ describe("review states", () => {
 
   it("aren't read again when GitHub lists the same requested reviewers in another order", async () => {
     const transport = new FakeTransport();
+    const updatedAt = new Date(Date.now()).toISOString();
     transport.answer = (call, index) =>
       call.revalidate
-        ? revalidation(call, 1000 + index, (url) => ({
+        ? revalidation(call, Date.now(), (url) => ({
             etag: `W/"same-${index}"`,
             fields: {
               ...pullFields(url, "Seeded"),
               requested_reviewers: ["reviewer-user"],
               requested_teams: ["example-org/core"],
+              updated_at: updatedAt,
             },
           }))
-        : transport.coldFill(call, 1000 + index);
-    await shown(transport, [
-      { login: "example-org/core", kind: "team" },
-      { login: "reviewer-user", kind: "user" },
-    ]);
-    await advance(3 * 60_000);
+        : transport.coldFill(call, Date.now());
+    await shown(
+      transport,
+      [
+        { login: "example-org/core", kind: "team" },
+        { login: "reviewer-user", kind: "user" },
+      ],
+      Date.now() - CONFIRM_MS,
+    );
+    await advance(2 * CONFIRM_MS);
 
     expect(transport.calls.length).toBeGreaterThan(1);
     expect(coldFills(transport)).toBe(0);
@@ -741,7 +773,7 @@ describe("review states", () => {
 });
 
 describe("pacing and priority", () => {
-  it("never confirms a merged pull request on its own, and a closed one at most daily", async () => {
+  it("never confirms a merged or closed pull request on its own", async () => {
     const transport = new FakeTransport();
     transport.answer = (call) => transport.coldFill(call, 1000, { state: "MERGED" });
     const { scheduler } = await tab({ transport });
@@ -758,10 +790,8 @@ describe("pacing and priority", () => {
     const closed = await tab({ transport: closedTransport });
     closed.scheduler.want(TARGET, VISIBLE);
     await settle();
-    await advance(23 * 60 * 60_000);
+    await advance(2 * 24 * 60 * 60_000);
     expect(closedTransport.calls).toHaveLength(1);
-    await advance(DUE_STEP_MS + 60 * 60_000);
-    expect(closedTransport.calls).toHaveLength(2);
   });
 
   it("sends visible keys first and at most 25 a call", async () => {
@@ -1061,14 +1091,14 @@ describe("an entry loaded from IndexedDB", () => {
     expect(transport.calls).toEqual([]);
 
     // Recently updated, so it's confirmed a minute after load, not after the host's hour.
-    await advance(60_000 + DUE_STEP_MS);
+    await advance(CONFIRM_MS + DUE_STEP_MS);
     expect(transport.calls).toHaveLength(1);
     expect(transport.calls[0].call.revalidate).toBe(true);
   });
 
   it("is due from its last read, not from a later change's answer", async () => {
-    // Read 50 s ago; a title change answered just now.
-    await kept(Date.now() - 50_000, { readAt: Date.now() });
+    // Read 10 s short of an interval ago; a title change answered just now.
+    await kept(Date.now() - (CONFIRM_MS - 10_000), { readAt: Date.now() });
     const transport = await reloaded();
     expect(transport.calls).toEqual([]);
 
@@ -1139,7 +1169,7 @@ describe("GitHub's pacing", () => {
     const { transport, setPaused } = await seeded();
     setPaused(true);
 
-    await advance(10 * 60_000);
+    await advance(CONFIRM_MS + DUE_STEP_MS);
     expect(transport.calls).toHaveLength(1);
 
     setPaused(false);
@@ -1149,14 +1179,15 @@ describe("GitHub's pacing", () => {
 
   it("holds a login's reads through its cooldown, while a refresh still goes", async () => {
     const { transport, scheduler, pacers } = await seeded();
-    pacers.cooldowns.rateLimited(KEY, Date.now() + 10 * 60_000);
+    pacers.cooldowns.rateLimited(KEY, Date.now() + CONFIRM_MS + 5 * 60_000);
 
-    await advance(5 * 60_000);
+    // Due, but held.
+    await advance(CONFIRM_MS + DUE_STEP_MS);
     expect(transport.calls).toHaveLength(1);
     await scheduler.refresh([TARGET]);
     expect(transport.calls).toHaveLength(2);
 
-    await advance(6 * 60_000);
+    await advance(CONFIRM_MS + DUE_STEP_MS);
     expect(transport.calls.length).toBeGreaterThan(2);
   });
 
@@ -1169,7 +1200,7 @@ describe("GitHub's pacing", () => {
       resetAt: Date.now() + 30 * 60_000,
     });
 
-    await advance(10 * 60_000);
+    await advance(CONFIRM_MS + DUE_STEP_MS);
 
     expect(transport.calls).toHaveLength(1);
   });
@@ -1370,4 +1401,91 @@ describe("memory-only catalogs", () => {
     expect(first.transport.calls.map((entry) => entry.call.prUrls)).toEqual([[urlOf(1)]]);
     expect(second.transport.calls.map((entry) => entry.call.prUrls)).toEqual([[urlOf(2)]]);
   });
+});
+describe("an hour's GitHub budget", () => {
+  const LIST_FIELDS = [
+    "title",
+    "state",
+    "author",
+    "reviewers",
+    "reviews",
+    "labels",
+    "ci",
+    "size",
+    "updatedAt",
+    "refs",
+  ] as const;
+  /** 10 with CI pending all hour, 8 updated 10 minutes ago, 6 hours ago and 6 days ago. */
+  const ageOf = (number: number) =>
+    number <= 10 ? 5 : number <= 18 ? 10 : number <= 24 ? 3 * 60 : 3 * 24 * 60;
+
+  /** 30 open pull requests shown in one list, with a host whose GitHub never changes. */
+  async function anHourOf(idleMs: number) {
+    const start = Date.now();
+    const transport = new FakeTransport();
+    const pulls = (number: number) => ({
+      updated_at: new Date(start - ageOf(number) * 60_000).toISOString(),
+      ci: number <= 10 ? "pending" : "passing",
+    });
+    transport.answer = (call) => {
+      const number = (url: string) => Number(url.split("/").pop());
+      if (!call.revalidate)
+        return {
+          ...(transport.coldFill(call, Date.now()) as Row),
+          data: call.prUrls.map((url) =>
+            coldRow(url, Date.now(), {
+              ...pulls(number(url)),
+              requested_reviewers: [],
+              reviews: [],
+              labels: [],
+            }),
+          ),
+        };
+      return revalidation(
+        call,
+        Date.now(),
+        (url) =>
+          call.validators[url]?.pull
+            ? { unchanged: true }
+            : {
+                etag: `W/"pull-${number(url)}"`,
+                fields: {
+                  ...pullFields(url, `Pull request ${number(url)}`),
+                  updated_at: pulls(number(url)).updated_at,
+                  labels: [],
+                },
+              },
+        (url) => ({ read_at: Date.now(), state: pulls(number(url)).ci }),
+      );
+    };
+    const activity = new FakeActivity();
+    activity.set({ idleMs });
+    const { scheduler } = await tab({ transport, activity });
+    for (let number = 1; number <= 30; number += 1)
+      scheduler.want(
+        { ...TARGET, url: urlOf(number) },
+        { fields: LIST_FIELDS, visibility: "visible" },
+      );
+    await settle();
+    await advance(60 * 60_000, 1000);
+    const revalidations = transport.calls.filter(({ call }) => call.revalidate);
+    return {
+      calls: transport.calls.length,
+      restReads: revalidations.reduce((sum, { call }) => sum + call.prUrls.length, 0),
+      graphqlQueries:
+        transport.calls.length -
+        revalidations.length +
+        revalidations.filter(({ call }) => Object.values(call.validators).some((v) => v.readCi))
+          .length,
+    };
+  }
+
+  it("stays within its budget while someone works in the tab", async () => {
+    // Measured: 10 calls, 110 conditional REST reads and 9 GraphQL queries.
+    expect(await anHourOf(0)).toEqual({ calls: 10, restReads: 110, graphqlQueries: 9 });
+  }, 60_000);
+
+  it("watches only pending CI while nobody uses it", async () => {
+    expect(await anHourOf(IDLE_AFTER_MS)).toEqual({ calls: 5, restReads: 30, graphqlQueries: 5 });
+  }, 60_000);
 });

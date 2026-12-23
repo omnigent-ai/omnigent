@@ -33,16 +33,7 @@ import {
   type ReleaseLock,
   type SchedulerChannel,
 } from "./leadership";
-import {
-  confirmationInterval,
-  DUE_STEP_MS,
-  IDLE_AFTER_MS,
-  IDLE_FACTOR,
-  readsCi,
-  REVIEWS_REFRESH_MS,
-  roundDue,
-  type Activity,
-} from "./pacing";
+import { confirmationInterval, DUE_STEP_MS, readsCi, roundDue, type Activity } from "./pacing";
 import {
   COLD_FILL_CAPABILITY,
   REVALIDATE_CAPABILITY,
@@ -126,12 +117,12 @@ interface TargetState {
   ciAskedAt?: number;
   /** The last CI read was held back or failed, so the next confirmation asks again. */
   ciOwed?: boolean;
+  /** How many confirmations in a row found its CI still pending on the same head. */
+  pendingReads: number;
   /**
-   * When this tab last read review states with a cold fill, or first counted the key, on the
-   * browser's clock. Revalidation doesn't read them, so they're re-read on a schedule.
+   * A revalidation showed the pull request updated or its requested reviewers change: someone
+   * may have reviewed. Revalidation doesn't read review states, so a cold fill does.
    */
-  reviewsAskedAt?: number;
-  /** A revalidation showed the requested reviewers change: someone may have reviewed. */
   reviewsDue?: boolean;
   /** A review re-read that recorded nothing is retried no sooner than this. */
   reviewsRetryAt?: number;
@@ -258,6 +249,18 @@ const documentActivity = (): ActivitySource => {
     },
   };
 };
+
+/** Whether CI was pending before a read and still is, on the same head. */
+function stillPending(
+  before: PullRequestMetadata | undefined,
+  after: PullRequestMetadata | undefined,
+): boolean {
+  return (
+    before?.ci?.rollup === "pending" &&
+    after?.ci?.rollup === "pending" &&
+    before.ci.headSha === after.ci.headSha
+  );
+}
 
 /** Requested reviewers as a set: GitHub may list the same ones in another order. */
 function reviewerSet(reviewers: PullRequestMetadata["requestedReviewers"]): string | undefined {
@@ -434,6 +437,7 @@ export class PullRequestMetadataScheduler {
         refresh: false,
         refreshWaiters: [],
         trackedAt: this.now(),
+        pendingReads: 0,
         inFlight: false,
       };
       this.targets.set(key, state);
@@ -649,7 +653,7 @@ export class PullRequestMetadataScheduler {
     // A cached entry is confirmed only while it's shown; `near` waits for the next look.
     if (need.visibility !== "visible") return null;
     const reviewsAt = this.reviewsDueAt(state, entry, need, now);
-    const interval = confirmationInterval(entry, this.activity.current());
+    const interval = confirmationInterval(entry, this.activity.current(), state.pendingReads);
     // An entry this tab hasn't asked about, as one loaded from IndexedDB, waits its interval
     // from its newest read: a warm load paints with no host call. That read is on the host's
     // clock, so it's capped at when this tab started tracking the key: a host clock ahead of
@@ -662,9 +666,9 @@ export class PullRequestMetadataScheduler {
   }
 
   /**
-   * When an open pull request shown with its reviews has them read again, with a cold fill:
-   * every 10 minutes from the last read (40 while idle), or at once when a revalidation saw
-   * its requested reviewers change. Null where none is due, or the host serves no cold fill.
+   * When an open pull request shown with its reviews has them read, with a cold fill: once
+   * none are known, or when a revalidation saw it updated or its requested reviewers change.
+   * Null otherwise, or where the host serves no cold fill.
    */
   private reviewsDueAt(
     state: TargetState,
@@ -675,12 +679,9 @@ export class PullRequestMetadataScheduler {
     if (entry.data.state !== "OPEN") return null;
     if (!need.fields.some((field) => field === "reviews" || field === "reviewers")) return null;
     if (!this.serves(state, COLD_FILL_CAPABILITY, now)) return null;
-    if (state.reviewsDue || entry.setAt.reviews === undefined)
-      // A re-read that failed, was deferred or found nothing waits as any cold fill does.
-      return Math.max(now, state.reviewsRetryAt ?? now);
-    state.reviewsAskedAt ??= now;
-    const idle = this.activity.current().idleMs >= IDLE_AFTER_MS;
-    return roundDue(state.reviewsAskedAt + REVIEWS_REFRESH_MS * (idle ? IDLE_FACTOR : 1));
+    if (!state.reviewsDue && entry.setAt.reviews !== undefined) return null;
+    // A re-read that failed, was deferred or found nothing waits as any cold fill does.
+    return Math.max(now, state.reviewsRetryAt ?? now);
   }
 
   /** Whether the session's host lists `capability`, here or in the tab that forwarded the key. */
@@ -857,7 +858,6 @@ export class PullRequestMetadataScheduler {
     call.fields = [...fields].sort((left, right) => left - right);
     if (mode === "cold_fill")
       for (const state of batch) {
-        state.reviewsAskedAt = now;
         // Not again before then, unless the answer records the row.
         state.reviewsRetryAt = now + COLD_RETRY_MS;
       }
@@ -926,9 +926,7 @@ export class PullRequestMetadataScheduler {
           sentAt,
         );
       } else {
-        const reviewersBefore = reviewerSet(
-          this.client.lookup(sessionId, githubHost, state.target.url)?.data.requestedReviewers,
-        );
+        const before = this.client.lookup(sessionId, githubHost, state.target.url)?.data;
         const recorded = recordRevalidateRow(
           this.client,
           sessionId,
@@ -942,10 +940,13 @@ export class PullRequestMetadataScheduler {
         outcome = recorded.outcome;
         // A deferred or failed CI read never stands for unchanged: the next one asks again.
         if (outcome === "recorded") state.ciOwed = recorded.ciOwed;
-        const reviewersAfter = reviewerSet(
-          this.client.lookup(sessionId, githubHost, state.target.url)?.data.requestedReviewers,
-        );
-        if (reviewersAfter !== reviewersBefore) state.reviewsDue = true;
+        const after = this.client.lookup(sessionId, githubHost, state.target.url)?.data;
+        if (
+          after?.updatedAt !== before?.updatedAt ||
+          reviewerSet(after?.requestedReviewers) !== reviewerSet(before?.requestedReviewers)
+        )
+          state.reviewsDue = true;
+        state.pendingReads = stillPending(before, after) ? state.pendingReads + 1 : 0;
       }
       outcomes.push(outcome);
       if (mode === "cold_fill" && outcome === "recorded") {
