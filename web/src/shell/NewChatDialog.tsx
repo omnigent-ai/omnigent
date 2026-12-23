@@ -4616,10 +4616,12 @@ function NewChatLandingContent({
                   : normalizeEffortLabel(pickedEffort),
               },
             ];
-      // A Default agent running Genie keeps the SDK row its approval-mode branch would drop.
-      const genieSdkRows = isGenieAgent
-        ? [{ label: "SDK", value: brainHarnessLabelsAll[effectiveHarness ?? ""] ?? "Genie" }]
-        : [];
+      // A Default agent running Genie keeps the SDK row its approval-mode branch would drop;
+      // a headless Genie row runs its own harness, so it shows none.
+      const genieSdkRows =
+        isGenieAgent && !isHeadlessCliHarness(selectedAgent)
+          ? [{ label: "SDK", value: brainHarnessLabelsAll[effectiveHarness ?? ""] ?? "Genie" }]
+          : [];
       return [
         ...genieSdkRows,
         ...modelRows,

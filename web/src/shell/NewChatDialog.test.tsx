@@ -7431,6 +7431,7 @@ describe("NewChatLandingScreen", () => {
       fireEvent.click(screen.getByTestId("new-chat-landing-agent-g1"));
       closeMenu();
       expect(screen.queryByTestId("new-chat-landing-config-harness")).toBeNull();
+      expect(screen.getByTestId("new-chat-landing-agent-select")).not.toHaveAccessibleName(/SDK/);
 
       fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
         target: { value: "run the build" },
