@@ -12,7 +12,6 @@ import asyncio
 import json
 import re
 import time
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -23,6 +22,7 @@ import sqlalchemy as sa
 
 from omnigent._wrapper_labels import CLAUDE_NATIVE_WRAPPER_VALUE, WRAPPER_LABEL_KEY
 from omnigent.db.utils import generate_agent_id
+from omnigent.llms import context_window
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.request_activity import (
     COMMENT_CREATED,
@@ -770,20 +770,28 @@ async def test_relay_turn_completion_carries_timing_and_tool_count(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("usage", "agent_bound"),
+    ("usage", "agent"),
     [
-        ({"model": "test-model", "input_tokens": 3, "output_tokens": 5}, False),
+        ({"model": "test-model", "input_tokens": 3, "output_tokens": 5}, None),
         # No model to persist: only pricing the usage reads the row.
-        ({"input_tokens": 3, "output_tokens": 5}, False),
-        # The session trigger's native check reads the bound agent; the record
-        # reuses its answer rather than reading the agent again.
-        ({"model": "test-model", "input_tokens": 3, "output_tokens": 5}, True),
+        ({"input_tokens": 3, "output_tokens": 5}, None),
+        # Session triggers on and a runner-reported cost, so pricing resolves no
+        # harness: the trigger's native check reads the bound agent, and the
+        # record reuses its answer rather than reading the agent again.
+        (
+            {"model": "test-model", "input_tokens": 3, "output_tokens": 5, "cost_usd": 0.25},
+            "trigger",
+        ),
+        # Session triggers off, a real agent and agent cache: pricing the usage at
+        # catalog rates resolves the agent's harness, and the record reuses it.
+        ({"model": "test-model", "input_tokens": 3, "output_tokens": 5}, "pricing"),
     ],
-    ids=["model-read", "usage-read", "agent-bound-trigger"],
+    ids=["model-read", "usage-read", "agent-bound-trigger", "agent-bound-pricing"],
 )
 async def test_relay_turn_completion_reuses_the_relays_row(
     usage: dict[str, Any],
-    agent_bound: bool,
+    agent: str | None,
+    client: httpx.AsyncClient,
     db_uri: str,
     request_activity_records: CapturedRecords,
     session_reads: list[SessionRead],
@@ -793,7 +801,7 @@ async def test_relay_turn_completion_reuses_the_relays_row(
     reports or to price its usage, the record reuses that row. Every statement
     counts, not just the record's reads: the relay runs the same SQL with the
     record on as with it off."""
-    from omnigent.runtime import _globals, session_stream
+    from omnigent.runtime import session_stream
     from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
     from omnigent.server.scheduled import session_triggers
     from tests.server.routes.test_sessions_runner_relay import _ScriptedRunnerClient
@@ -801,29 +809,24 @@ async def test_relay_turn_completion_reuses_the_relays_row(
     store = SqlAlchemyConversationStore(db_uri)
     agent_id: str | None = None
     triggered: list[str] = []
-    if agent_bound:
-        agent_store = SqlAlchemyAgentStore(db_uri)
-        agent_id = generate_agent_id()
-        agent_store.create(agent_id, name="activity-relay-agent", bundle_location="bundle")
-        spec = SimpleNamespace(executor=SimpleNamespace(type="claude-sdk", config={}))
+    if agent is not None:
+        # A real agent, read through the server's own agent store and cache.
+        agent_id = (await create_test_agent(client, name=f"activity-{agent}-agent"))["id"]
+        request_activity_records.clear()  # the agent's own session create
+    monkeypatch.setattr(session_triggers, "enabled", lambda: agent == "trigger")
+    priced_with: list[str | None] = []
+    fetch_pricing = context_window.fetch_model_pricing_with_provider
 
-        class _WarmAgentCache:
-            @staticmethod
-            def load(*_args: Any, **_kwargs: Any) -> Any:
-                return SimpleNamespace(spec=spec)
+    def recording_fetch(*args: Any, **kwargs: Any) -> Any:
+        priced_with.append(kwargs.get("harness"))
+        return fetch_pricing(*args, **kwargs)
 
-            @staticmethod
-            def load_spec(*_args: Any, **_kwargs: Any) -> Any:
-                return spec
-
-        monkeypatch.setattr(_globals, "_agent_store", agent_store)
-        monkeypatch.setattr(_globals, "_agent_cache", _WarmAgentCache())
-        monkeypatch.setattr(session_triggers, "enabled", lambda: True)
-        monkeypatch.setattr(
-            session_triggers,
-            "notify",
-            lambda event_type, *_args, **_kwargs: triggered.append(event_type),
-        )
+    monkeypatch.setattr(context_window, "fetch_model_pricing_with_provider", recording_fetch)
+    monkeypatch.setattr(
+        session_triggers,
+        "notify",
+        lambda event_type, *_args, **_kwargs: triggered.append(event_type),
+    )
     events = [
         {"type": "response.in_progress", "response": {"id": "turn", "model": "test"}},
         {
@@ -869,10 +872,15 @@ async def test_relay_turn_completion_reuses_the_relays_row(
     assert _record_reads(session_reads) == []
     assert "conversations" in selects_on
     assert selects_on == selects_off
-    if agent_bound:
-        # Both relays told session triggers of the turn, so both made the native check.
-        assert triggered == ["turn.completed", "turn.completed"]
+    # With session triggers on, both relays told them of the turn, so both made the
+    # native check.
+    assert triggered == (["turn.completed", "turn.completed"] if agent == "trigger" else [])
+    if agent is not None:
+        # The relay read the bound agent, and the record added no read of it.
         assert "agents" in selects_on
+    if agent == "pricing":
+        # Catalog pricing got the bound agent's harness on both relays.
+        assert priced_with == ["claude-sdk", "claude-sdk"]
 
 
 @pytest.mark.asyncio
@@ -938,20 +946,45 @@ async def test_turn_without_in_progress_leaves_timing_off(
     assert [key for key in _TIMING_KEYS if key in attributes] == []
 
 
+_PRICED_USAGE = {"model": "test-model", "input_tokens": 3, "output_tokens": 5}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("create", "acceptance_only"),
+    ("create", "usage", "acceptance_only"),
     [
-        ({"harness_override": "claude-native"}, True),
+        ({"harness_override": "claude-native"}, None, True),
         # A terminal-first wrapper session is native by its wrapper label alone.
-        ({"labels": {WRAPPER_LABEL_KEY: CLAUDE_NATIVE_WRAPPER_VALUE}}, True),
-        ({"harness_override": "claude-sdk"}, None),
-        ({}, None),
+        ({"labels": {WRAPPER_LABEL_KEY: CLAUDE_NATIVE_WRAPPER_VALUE}}, None, True),
+        ({"harness_override": "claude-sdk"}, None, None),
+        ({}, None, None),
+        # Pricing the turn's usage resolves the harness; the record reuses it.
+        ({"harness_override": "claude-native"}, _PRICED_USAGE, True),
+        # Pricing resolves only the "auto" sentinel; the wrapper label names the pane.
+        (
+            {
+                "harness_override": "auto",
+                "labels": {WRAPPER_LABEL_KEY: CLAUDE_NATIVE_WRAPPER_VALUE},
+            },
+            _PRICED_USAGE,
+            True,
+        ),
+        # Pricing resolves no harness here, so the record still reads the wrapper label.
+        ({"labels": {WRAPPER_LABEL_KEY: CLAUDE_NATIVE_WRAPPER_VALUE}}, _PRICED_USAGE, True),
     ],
-    ids=["native-harness", "native-wrapper", "sdk", "unbound"],
+    ids=[
+        "native-harness",
+        "native-wrapper",
+        "sdk",
+        "unbound",
+        "native-priced",
+        "auto-priced",
+        "wrapper-priced",
+    ],
 )
 async def test_relay_marks_a_native_turns_acceptance(
     create: dict[str, Any],
+    usage: dict[str, Any] | None,
     acceptance_only: bool | None,
     db_uri: str,
     request_activity_records: CapturedRecords,
@@ -967,9 +1000,10 @@ async def test_relay_marks_a_native_turns_acceptance(
     session = store.create_conversation(**create)
     release = asyncio.Event()
     release.set()
+    completed = {"id": "turn", "status": "completed", **({"usage": usage} if usage else {})}
     events = [
         {"type": "response.in_progress", "response": {"id": "turn", "model": "test"}},
-        {"type": "response.completed", "response": {"id": "turn", "status": "completed"}},
+        {"type": "response.completed", "response": completed},
         {"type": "session.status", "status": "idle"},
     ]
     try:
@@ -1058,7 +1092,7 @@ async def test_relay_turn_timing_spans_every_response_of_the_turn(
     second, so duration and first token are measured from the first in_progress
     (a re-armed timer would report 1000 ms) and every tool call is counted once,
     though a call awaiting approval or still running is reported again when it
-    completes.
+    completes. The next turn arms its own timer and counts only its own calls.
     """
 
     def _call(call_id: str, status: str) -> dict[str, Any]:
@@ -1084,14 +1118,23 @@ async def test_relay_turn_timing_spans_every_response_of_the_turn(
             (2.75, _call("c2", "completed")),
             (2.9, _call("c3", "completed")),
             (3.0, {"type": "response.completed", "response": {"id": "r2", "status": "completed"}}),
-            (3.0, {"type": "session.status", "status": "idle"}),
+            (4.0, {"type": "response.in_progress", "response": {"id": "r3", "model": "test"}}),
+            (4.5, {"type": "response.output_text.delta", "delta": "ok", "response_id": "r3"}),
+            (4.75, _call("c4", "completed")),
+            (5.0, {"type": "response.completed", "response": {"id": "r3", "status": "completed"}}),
+            (5.0, {"type": "session.status", "status": "idle"}),
         ],
         monkeypatch,
     )
 
-    (attributes,) = request_activity_records.named(TURN_COMPLETED)
+    first, second = request_activity_records.named(TURN_COMPLETED)
     assert (
-        attributes["omnigent.turn.tool_call_count"],
-        attributes["omnigent.turn.duration_ms"],
-        attributes["omnigent.turn.time_to_first_token_ms"],
+        first["omnigent.turn.tool_call_count"],
+        first["omnigent.turn.duration_ms"],
+        first["omnigent.turn.time_to_first_token_ms"],
     ) == (3, 3000, 250)
+    assert (
+        second["omnigent.turn.tool_call_count"],
+        second["omnigent.turn.duration_ms"],
+        second["omnigent.turn.time_to_first_token_ms"],
+    ) == (1, 1000, 500)

@@ -1991,6 +1991,7 @@ async def test_an_identity_start_runs_on_the_projects_saved_host(
             engine = get_or_create_engine(db_uri)
             sa.event.listen(engine, "before_cursor_execute", fail_archive)
             sa.event.listen(sa.orm.Session, "after_transaction_create", change_finalization)
+            request_activity_records.clear()  # only the competing start's records
             task = asyncio.create_task(
                 client.post(_url(project_id, f"/{builder}/session"), headers=AS_ALICE)
             )
@@ -2012,10 +2013,10 @@ async def test_an_identity_start_runs_on_the_projects_saved_host(
                     assert entered.status_code == 202, entered.text
                     resume.set()
                 response = await task
-                created_records = {
+                created_records = [
                     record["session.id"]
                     for record in request_activity_records.named(SESSION_CREATED)
-                }
+                ]
                 if starts == -1:
                     assert response.status_code == 409, response.text
                     [candidate] = created
@@ -2030,7 +2031,8 @@ async def test_an_identity_start_runs_on_the_projects_saved_host(
                         response.status_code == 200 and response.json()["session_id"] == winner_id
                     ), response.text
                     [candidate] = created - {winner_id}
-                    assert winner_id in created_records
+                    # The losing start records the create it kept, once, and not the winner.
+                    assert created_records == [candidate]
                     kept = store.get_conversation(candidate)
                     assert kept is not None and kept.archived == (starts != -2)
                     assert kept.git_branch == worktrees[-1].branch_name

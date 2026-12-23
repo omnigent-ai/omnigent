@@ -6203,10 +6203,12 @@ def register_core_routes(
                     updated.model_override,
                     conversation_store,
                 )
+        if not body.silent and (model_override is not None or clear_model):
             # Adoption telemetry for an explicit, non-silent model change, emitted once
-            # the whole PATCH has succeeded. ``conv`` is the pre-update row. The
-            # router's own pin and bind-time auto-applies write the store directly and
-            # never reach this route.
+            # the whole PATCH has succeeded, whether or not a terminal applies it now
+            # (a side chat saves its pick for its next turn). ``conv`` is the
+            # pre-update row. The router's own pin and bind-time auto-applies write the
+            # store directly and never reach this route.
             model_change_record = functools.partial(
                 _emit_set_session_model,
                 session_id=session_id,

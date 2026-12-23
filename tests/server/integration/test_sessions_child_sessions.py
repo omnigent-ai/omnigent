@@ -39,7 +39,7 @@ from omnigent.host.frames import CAP_CODEX_SIDE_CHAT_RESUME, HostHelloFrame
 from omnigent.native._native_supersession import clear_replacement_create_body
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime import session_stream
-from omnigent.server.request_activity import SESSION_CREATED
+from omnigent.server.request_activity import SESSION_CREATED, SESSION_MODEL_SET
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.routes.sessions import routes_events as routes_events_module
 from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
@@ -2346,6 +2346,7 @@ async def test_codex_side_settings_are_saved_and_forwarded_only_to_child_turn(
     app: FastAPI,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    request_activity_records: CapturedRecords,
     effort: str | None,
     reset_model: str,
 ) -> None:
@@ -2404,6 +2405,7 @@ async def test_codex_side_settings_are_saved_and_forwarded_only_to_child_turn(
 
     monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", no_terminal_change)
     saved_effort = None if effort == "default" else effort
+    request_activity_records.clear()
     response = await client.patch(
         f"/v1/sessions/{child['id']}",
         json={
@@ -2413,6 +2415,12 @@ async def test_codex_side_settings_are_saved_and_forwarded_only_to_child_turn(
     )
     assert response.status_code == 200, response.text
     assert response.json()["model_override"] == "gpt-6-sol"
+    # The saved pick is recorded once, though no terminal applies it until the next turn.
+    (model_set,) = request_activity_records.named(SESSION_MODEL_SET)
+    assert model_set["session.id"] == child["id"]
+    assert model_set["omnigent.model.change"] == "set"
+    assert model_set["omnigent.model.id"] == "gpt-6-sol"
+    assert model_set["omnigent.model.previous_id"] == "gpt-5.6-luna"
     assert response.json()["reasoning_effort"] == saved_effort
     assert response.json()["side_chat_settings_supported"] is True
     refused_reset = await client.patch(
@@ -2447,6 +2455,8 @@ async def test_codex_side_settings_are_saved_and_forwarded_only_to_child_turn(
     assert after_failure.labels.get(EFFORT_RESET_LABEL) == (
         "true" if effort == "default" else "false" if effort is not None else None
     )
+    # The refused reset and the failed PATCH recorded no model change.
+    assert len(request_activity_records.named(SESSION_MODEL_SET)) == 1
     repeated = await client.post(
         f"/v1/sessions/{parent['id']}/events",
         json={

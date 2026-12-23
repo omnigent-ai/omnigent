@@ -2321,8 +2321,13 @@ def _resolve_session_provider_entry(
         return None
 
 
-def _resolve_session_pricing_context(conv: Any) -> tuple[str | None, Any | None]:
-    """Prefer a session's saved inference binding, with legacy pricing as fallback."""
+def _resolve_session_pricing_context(
+    conv: Any, resolve_harness: Callable[[Any], str | None] | None = None
+) -> tuple[str | None, Any | None]:
+    """Prefer a session's saved inference binding, with legacy pricing as fallback.
+
+    ``resolve_harness`` stands in for :func:`_resolve_harness` in the fallback.
+    """
     snapshot = getattr(conv, "inference_snapshot", None)
     if snapshot is not None:
         try:
@@ -2342,7 +2347,8 @@ def _resolve_session_pricing_context(conv: Any) -> tuple[str | None, Any | None]
                     "saved inference provider lookup failed for session %s; using legacy pricing",
                     getattr(conv, "id", None),
                 )
-    return _resolve_harness(conv) if conv else None, _resolve_session_provider_entry(conv)
+    harness = (resolve_harness or _resolve_harness)(conv) if conv else None
+    return harness, _resolve_session_provider_entry(conv)
 
 
 def _sane_relay_token_count(value: object) -> int:
@@ -2396,6 +2402,7 @@ def _accumulate_session_usage_and_row(
     conversation_store: ConversationStore,
     *,
     conversation: Conversation | None = None,
+    resolve_harness: Callable[[Conversation], str | None] | None = None,
 ) -> tuple[float | None, Conversation | None]:
     """
     Increment the session's cumulative token counters from a terminal
@@ -2427,6 +2434,8 @@ def _accumulate_session_usage_and_row(
     :param conversation_store: Store for reading and writing
         the ``session_usage`` column.
     :param conversation: The session as the relay hop already read it, for pricing.
+    :param resolve_harness: Resolves the harness to price with, in place of
+        :func:`_resolve_harness`; the relay hop's keeps the answer for its record.
     :returns: The session's cumulative priced cost in USD after this
         update (for the caller to broadcast on a ``session.usage``
         event), or ``None`` when the session is unpriced or carries no
@@ -2500,7 +2509,11 @@ def _accumulate_session_usage_and_row(
             )
             from omnigent.onboarding.provider_config import load_config
 
-            harness, provider_entry = _resolve_session_pricing_context(conv)
+            harness, provider_entry = (
+                _resolve_session_pricing_context(conv)
+                if resolve_harness is None
+                else _resolve_session_pricing_context(conv, resolve_harness)
+            )
             provider_config = load_config() if provider_entry is None else None
             pricing = fetch_model_pricing_with_provider(
                 llm_model,
@@ -9605,17 +9618,30 @@ class _PaneHarnessOnce:
 
     A finished turn's session trigger and its activity record both ask whether
     the pane runs a native harness. When they hold the same row, the second ask
-    reuses the answer instead of reading the bound agent again.
+    reuses the answer instead of reading the bound agent again. So does an ask
+    after the turn's pricing resolved the row's harness through
+    :meth:`resolve_harness`.
     """
 
     def __init__(self) -> None:
         self._row: Conversation | None = None
         self._harness: str | None = None
+        self._priced: tuple[Conversation, str] | None = None
+
+    def resolve_harness(self, conv: Conversation) -> str | None:
+        """:func:`_resolve_harness` for pricing, keeping a resolved harness for ``conv``."""
+        harness = _resolve_harness(conv)
+        self._priced = (conv, harness) if harness is not None and harness != "auto" else None
+        return harness
 
     def __call__(self, conv: Conversation) -> str | None:
         """The harness ``conv``'s pane runs, e.g. ``"claude-native"``, or ``None``."""
         if self._row is not conv:
-            self._harness = _native_pane_harness(conv)
+            priced = self._priced
+            # A resolved harness is the pane's; only the "auto" sentinel looks further.
+            self._harness = (
+                priced[1] if priced and priced[0] is conv else _native_pane_harness(conv)
+            )
             self._row = conv
         return self._harness
 
@@ -12945,6 +12971,9 @@ async def _relay_runner_stream_once(
                             session_id,
                             conversation_store,
                             conversation=terminal_snapshot,
+                            resolve_harness=(
+                                _pane_harness.resolve_harness if _pane_harness else None
+                            ),
                         )
                         _activity_row = terminal_snapshot or _usage_row
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
