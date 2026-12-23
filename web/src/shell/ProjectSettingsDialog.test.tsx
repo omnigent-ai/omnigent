@@ -961,33 +961,43 @@ describe("ProjectSettingsDialog", () => {
   });
 
   it.each([
-    ["claude-native", ["Manual", "Plan", "Accept edits", "Auto"], "plan"],
-    ["codex-native", ["Read Only", "Ask for approval", "Approve for me"], "ask-for-approval"],
-  ] as const)("keeps %s modes across agent changes", async (harness, options, mode) => {
-    factoryEnabledMock.value = true;
-    availableAgentsMock.mockReturnValue({ data: [claudeAgent(), codexAgent()] });
-    const config = { agent_id: "ag_claude", harness };
-    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
-    writeProjectLaunchDefaults("p_1", { agentId: "ag_codex" }, config);
-    renderDialog();
+    ["claude-native", ["Plan", "Manual", "Accept edits", "Auto"], "Plan", "plan"],
+    [
+      "codex-native",
+      ["Read Only", "Ask for approval", "Approve for me"],
+      "Ask for approval",
+      "ask-for-approval",
+    ],
+  ] as const)(
+    "keeps %s modes across agent changes",
+    async (harness, options, selectedLabel, mode) => {
+      factoryEnabledMock.value = true;
+      availableAgentsMock.mockReturnValue({ data: [claudeAgent(), codexAgent()] });
+      const config = { agent_id: "ag_claude", harness };
+      projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
+      writeProjectLaunchDefaults("p_1", { agentId: "ag_codex" }, config);
+      renderDialog();
 
-    const field = await screen.findByTestId("project-settings-permission-mode");
-    fireEvent.pointerDown(field, { button: 0, pointerType: "mouse" });
-    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
-      "Agent / harness default",
-      ...options,
-    ]);
-    fireEvent.click(screen.getByRole("option", { name: options[1] }));
-    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
-    expect(screen.getByTestId("project-settings-permission-mode")).toHaveTextContent(options[1]);
-    fireEvent.click(screen.getByTestId("project-settings-save"));
-    await waitFor(() =>
-      expect(projectPatch).toHaveBeenCalledWith("p_1", {
-        harness,
-        permission_mode: mode,
-      }),
-    );
-  });
+      const field = await screen.findByTestId("project-settings-permission-mode");
+      fireEvent.pointerDown(field, { button: 0, pointerType: "mouse" });
+      expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+        "Agent / harness default",
+        ...options,
+      ]);
+      fireEvent.click(screen.getByRole("option", { name: selectedLabel }));
+      fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+      expect(screen.getByTestId("project-settings-permission-mode")).toHaveTextContent(
+        selectedLabel,
+      );
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          harness,
+          permission_mode: mode,
+        }),
+      );
+    },
+  );
 
   it.each([
     ["Factory is off", false, true],

@@ -18,6 +18,7 @@ from omnigent.factory.agent_rules import (
     require_agent_keeps_approval,
     usable_by_identities,
 )
+from omnigent.factory.identities import _RoleAgents
 from omnigent.factory.identity_sessions import default_project_agent
 from omnigent.factory.identity_store import (
     IDENTITY_MAX_COUNT,
@@ -28,6 +29,7 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.module import gate
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.role_agents import effective_native_copy, split_agent_reference
+from omnigent.factory.role_launch import role_create_permission_args
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_defaults import _validate_model
 from omnigent.factory.session_overlay import (
@@ -93,6 +95,7 @@ class PlacementChoices:
         identity_next_after: str | None = None,
         list_server_agents: bool = True,
     ) -> None:
+        self.request = request
         self.factory = factory
         self.project = project
         self.caller = caller
@@ -371,7 +374,8 @@ class PlacementChoices:
             )
             changes["agent_id"] = parse_id(selected_agent_id) if selected_agent_id else None
         overrides = dict(self.identity.session_overrides)
-        if changes.get("agent_id", self.identity.agent_id) != self.identity.agent_id:
+        agent_changed = changes.get("agent_id", self.identity.agent_id) != self.identity.agent_id
+        if agent_changed:
             overrides.pop("harness", None)
         for key in PLACEMENT_KEYS:
             if key in changes:
@@ -406,6 +410,21 @@ class PlacementChoices:
                 )
             except OmnigentError as exc:
                 raise HTTPException(status_code=422, detail=exc.message) from exc
+            if agent_changed and (mode := overrides.get("permission_mode")) is not None:
+                harness, _ = _RoleAgents(self.factory, self.project, self.request).launch(
+                    agent.id, overrides, self.identity.name
+                )
+                if harness is not None:
+                    try:
+                        role_create_permission_args(harness, mode)
+                    except OmnigentError as exc:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                "This role's permission mode isn't available for the new "
+                                "agent; the owner must choose a mode first."
+                            ),
+                        ) from exc
         return changes
 
 
