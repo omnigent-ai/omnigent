@@ -10524,6 +10524,7 @@ describe("Composer Factory question tray", () => {
   const tray = () => screen.queryByTestId("composer-factory-question-tray");
   const composerCard = () => document.querySelector("[data-composer-card]");
   const suggestionNote = () => screen.queryByTestId("composer-factory-suggestion-note");
+  const questionStub = () => screen.queryByTestId("pinned-card-stub");
   const QUESTION = "What should agents leave alone?";
 
   afterEach(() => {
@@ -10726,13 +10727,28 @@ describe("Composer Factory question tray", () => {
     expect(getSessionDraft("conv_test")?.files).toHaveLength(1);
   });
 
-  it("sends exactly the suggestion from Use this on the open question's card, leaving the draft alone", () => {
+  it("leaves a stub of the open question's card, and sends exactly the suggestion from Use this in the tray", () => {
     setSessionDraft("conv_test", { text: "My own notes", files: [] });
     const props = renderLead({ withCard: true });
-    fireEvent.click(screen.getByTestId("factory-question-use-suggestion"));
+    expect(screen.queryByTestId("factory-question-card")).toBeNull();
+    expect(questionStub()).toHaveTextContent("Question, shown above the message box");
+    expect(tray()).toHaveTextContent("Suggested answer: Billing");
+    fireEvent.click(within(tray()!).getByTestId("factory-question-use-suggestion"));
     expect(props.onSend).toHaveBeenCalledExactlyOnceWith("Billing");
     expect(textarea()).toHaveValue("My own notes");
     expect(screen.queryByTestId("factory-question-use-suggestion")).toBeNull();
+  });
+
+  it("keeps its note, not the suggestion, while the composer holds the suggestion", () => {
+    renderLead({ withCard: true });
+    expect(textarea()).toHaveValue("Billing");
+    expect(questionStub()).toHaveTextContent("Question");
+    expect(suggestionNote()).toBeVisible();
+    expect(screen.queryByTestId("composer-factory-suggestion")).toBeNull();
+    // Edited, the composer no longer holds it, so the tray offers it.
+    fireEvent.change(textarea(), { target: { value: "Billing and payments" } });
+    expect(suggestionNote()).toBeNull();
+    expect(within(tray()!).getByTestId("factory-question-use-suggestion")).toBeVisible();
   });
 
   it("shows no Use this in a read-only Lead session", () => {
@@ -10758,11 +10774,13 @@ describe("Composer Factory question tray", () => {
       </CapabilitiesProvider>,
     );
     expect(screen.getByTestId("factory-question-card")).toBeVisible();
+    expect(questionStub()).toBeNull();
     expect(screen.queryByTestId("factory-question-use-suggestion")).toBeNull();
   });
 
-  it("clears for a newer reply without a question", () => {
-    renderLead();
+  it("clears for a newer reply without a question, putting the card back in its reply", () => {
+    renderLead({ withCard: true });
+    expect(questionStub()).not.toBeNull();
     act(() =>
       useChatStore.setState({
         blocks: blocks(
@@ -10773,13 +10791,18 @@ describe("Composer Factory question tray", () => {
       }),
     );
     expect(tray()).toBeNull();
+    expect(screen.getByTestId("factory-question-card")).toBeVisible();
+    expect(questionStub()).toBeNull();
   });
 
   it("shows only the sub-agent tray, without the outline, in a sub-agent's chat", () => {
-    renderLead({ subAgentLabel: "check-account-eligibility" });
+    renderLead({ subAgentLabel: "check-account-eligibility", withCard: true });
     expect(screen.getByTestId("composer-subagent-tray")).toBeInTheDocument();
     expect(tray()).toBeNull();
     expect(composerCard()).not.toHaveClass("ring-brand-accent");
+    // With no question tray, the card stays in its reply.
+    expect(screen.getByTestId("factory-question-card")).toBeVisible();
+    expect(questionStub()).toBeNull();
   });
 
   it.each([
