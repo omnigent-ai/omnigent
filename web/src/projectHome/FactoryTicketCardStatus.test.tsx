@@ -6,6 +6,7 @@ import { MemoryRouter } from "react-router-dom";
 import type { Ticket, TicketCardStatus } from "@/lib/factoryApi";
 import { fetchConversationById } from "@/hooks/useOpenSessionRow";
 import { sessionQueryOptions } from "@/hooks/useSession";
+import { fetchConversationsPage, fetchPinnedConversations } from "@/hooks/useConversations";
 import { FactoryCachedHarnessLabel } from "./FactoryHarnessLabel";
 import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
 import {
@@ -439,7 +440,7 @@ it.each(["session", "conversation-backfill"])(
     );
     expect(screen.getByTitle("Codex")).toBeInTheDocument();
     expect(reads).toEqual([]);
-    const refresh = async (status: number) => {
+    const refresh = async (status: number, recovered = false) => {
       code = status;
       let release = () => {};
       proceed = new Promise<void>((resolve) => {
@@ -461,7 +462,8 @@ it.each(["session", "conversation-backfill"])(
         );
       });
       if (code === 200) {
-        expect(screen.queryByTitle("Codex")).toBeNull();
+        if (recovered) expect(screen.getByTitle("Codex")).toBeInTheDocument();
+        else expect(screen.queryByTitle("Codex")).toBeNull();
         expect(screen.queryByTitle("Claude Code")).toBeNull();
       }
       await act(async () => {
@@ -483,10 +485,87 @@ it.each(["session", "conversation-backfill"])(
     await refresh(403);
     await refresh(500);
     await refresh(200);
-    expect(reads).toHaveLength(3);
+    await refresh(200, true);
+    expect(reads).toHaveLength(4);
     expect(reads.every((url) => url.includes("/v1/sessions/worker?include_items=false"))).toBe(
       true,
     );
+  },
+);
+
+it.each(["conversations", "project-sessions", "pinned-conversations"])(
+  "hides a %s-only harness after refusal until its source recovers",
+  async (source) => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const reads: string[] = [];
+    let code = 200;
+    let proceed = Promise.resolve();
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      reads.push(String(input));
+      await proceed;
+      return code === 200
+        ? Response.json({
+            data: [{ id: "worker", harness: "claude-native", labels: { "omnigent.pinned": "1" } }],
+            has_more: false,
+          })
+        : Response.json({ detail: "Read failed" }, { status: code });
+    });
+    const queryKey = source === "project-sessions" ? [source, "project"] : [source];
+    const refresh = () =>
+      source === "pinned-conversations"
+        ? client.fetchQuery({
+            queryKey,
+            queryFn: () => fetchPinnedConversations(false),
+            staleTime: 0,
+          })
+        : client.fetchInfiniteQuery({
+            queryKey,
+            queryFn: () =>
+              fetchConversationsPage({
+                searchQuery: "",
+                includeArchived: false,
+                ...(source === "project-sessions" ? { project: "project" } : {}),
+                queryClient: client,
+              }),
+            initialPageParam: undefined,
+            getNextPageParam: () => undefined,
+            staleTime: 0,
+          });
+    await refresh();
+    render(
+      <QueryClientProvider client={client}>
+        <FactoryCachedHarnessLabel sessionId="worker" />
+      </QueryClientProvider>,
+    );
+    expect(screen.getByTitle("Claude Code")).toBeInTheDocument();
+    await act(async () => {
+      code = 403;
+      await expect(refresh()).rejects.toBeInstanceOf(Error);
+    });
+    expect(screen.queryByTitle("Claude Code")).toBeNull();
+    await act(async () => {
+      code = 404;
+      await expect(refresh()).rejects.toBeInstanceOf(Error);
+    });
+    expect(screen.queryByTitle("Claude Code")).toBeNull();
+    let release = () => {};
+    proceed = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    code = 200;
+    let recovery: Promise<unknown> = Promise.resolve();
+    await act(async () => {
+      recovery = refresh();
+    });
+    expect(screen.queryByTitle("Claude Code")).toBeNull();
+    await act(async () => {
+      release();
+      await recovery;
+    });
+    expect(screen.getByTitle("Claude Code")).toBeInTheDocument();
+    expect(reads).toHaveLength(4);
+    expect(reads.every((url) => url.startsWith("/v1/sessions?"))).toBe(true);
+    client.clear();
   },
 );
 

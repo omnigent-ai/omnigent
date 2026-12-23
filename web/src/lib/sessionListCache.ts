@@ -9,7 +9,7 @@
 // useRenameConversation (overlaying the PATCH response after a rename), and
 // the chat store's `session.title` handler (a terminal-side `/rename`).
 
-import type { InfiniteData, QueryClient } from "@tanstack/react-query";
+import type { InfiniteData, QueryClient, QueryFilters } from "@tanstack/react-query";
 import { scopeBoundaryRow } from "@/lib/sidebarData";
 import type { Conversation, ConversationsPage, SessionSortBy } from "@/hooks/useConversations";
 import type { Session } from "@/lib/types";
@@ -289,9 +289,16 @@ export const LIST_ROW_QUERY_ROOTS = ["conversations", "project-sessions"] as con
  * @param queryClient - The app QueryClient.
  * @param id - Conversation id to find.
  */
-export function findCachedListRow(queryClient: QueryClient, id: string): Conversation | undefined {
+export function findCachedListRow(
+  queryClient: QueryClient,
+  id: string,
+  predicate?: QueryFilters["predicate"],
+): Conversation | undefined {
   for (const root of LIST_ROW_QUERY_ROOTS) {
-    const caches = queryClient.getQueriesData<ConversationsInfiniteData>({ queryKey: [root] });
+    const caches = queryClient.getQueriesData<ConversationsInfiniteData>({
+      queryKey: [root],
+      predicate,
+    });
     for (const [, data] of caches) {
       for (const page of data?.pages ?? []) {
         const row = page.data.find((c) => c.id === id);
