@@ -701,7 +701,7 @@ export function SideChatPane({
         <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-center text-sm text-muted-foreground">
           {ended
             ? "This side chat has ended and can’t be continued."
-            : "You have read-only access to this session."}
+            : "This session is read-only."}
         </p>
       ) : (
         <SideChatComposer
