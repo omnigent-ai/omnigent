@@ -101,6 +101,8 @@ class Feature(StrEnum):
     PULL_REQUEST_OPEN_IN_OMNIGENT = "pull_request_open_in_omnigent"
     PULL_REQUEST_METADATA_SDK = "pull_request_metadata_sdk"
     FACTORY = "factory"
+    FACTORY_HIDE_SLACK_CONNECTION = "factory_hide_slack_connection"
+    FACTORY_HIDE_SOURCE_CONNECTIONS = "factory_hide_source_connections"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
     FACTORY_OUTBOX_ELECTION = "factory_outbox_election"
     FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
@@ -795,6 +797,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.30.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_HIDE_SLACK_CONNECTION,
+        description="Hide Slack in the ticket board Connections UI",
+        owner="web",
+        review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_HIDE_SOURCE_CONNECTIONS,
+        description="Hide non-Slack providers in the ticket board Connections UI",
+        owner="web",
+        review_by_release="0.30.0",
     ),
     FeatureDefinition(
         feature=Feature.FACTORY,

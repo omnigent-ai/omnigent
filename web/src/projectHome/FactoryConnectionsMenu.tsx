@@ -53,7 +53,10 @@ export function useFactoryConnectionsAvailable(owner: boolean, slackAvailable = 
   const automations = useAutomationsEnabled();
   const sharedFactoryOn = useFactoryFeature();
   const factoryOn = owner ? isFeatureEnabled(info, "factory") : sharedFactoryOn;
+  const slackVisible = !isFeatureEnabled(info, "factory_hide_slack_connection");
+  const sourcesVisible = !isFeatureEnabled(info, "factory_hide_source_connections");
   const sourcesAvailable =
+    sourcesVisible &&
     automations &&
     info !== "loading" &&
     info.scheduled_task_projects === true &&
@@ -62,16 +65,19 @@ export function useFactoryConnectionsAvailable(owner: boolean, slackAvailable = 
   return {
     factoryOn,
     sourcesAvailable,
-    available: factoryOn && (!owner || sourcesAvailable || slackAvailable),
+    slackVisible,
+    sourcesVisible,
+    available:
+      factoryOn &&
+      (slackVisible || sourcesVisible) &&
+      (!owner || sourcesAvailable || (slackVisible && slackAvailable)),
   };
 }
 
 /** Queries live inside the open panel, so a closed control never starts polling. */
 export function FactoryConnectionsMenu(props: ConnectionsProps) {
-  const { factoryOn, sourcesAvailable, available } = useFactoryConnectionsAvailable(
-    props.owner,
-    props.slackAvailable,
-  );
+  const { sourcesAvailable, slackVisible, sourcesVisible, available } =
+    useFactoryConnectionsAvailable(props.owner, props.slackAvailable);
   const rebasePath = useRebasePath();
   const titleId = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -91,11 +97,12 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
   const connections = useQuery({
     queryKey: factoryKeys.connections(props.projectId),
     queryFn: () => getProjectConnections(props.projectId),
-    enabled: factoryOn && open && !props.owner,
+    enabled: available && open && !props.owner,
     retry: false,
     staleTime: 30_000,
   });
-  if (slackOpen && (!factoryOn || !props.slackAvailable)) setSlackOpen(false);
+  if (slackOpen && (!available || !slackVisible || !props.slackAvailable)) setSlackOpen(false);
+  if (source !== null && !sourcesAvailable) setSource(null);
   if (!available) return null;
   return (
     <>
@@ -141,6 +148,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
               <OwnerConnections
                 {...props}
                 sourcesAvailable={sourcesAvailable}
+                slackVisible={slackVisible}
                 onSetup={(provider) => {
                   setOpen(false);
                   setSource(provider);
@@ -157,6 +165,8 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
                 error={connections.isError}
                 retry={() => void connections.refetch()}
                 slackAvailable={props.slackAvailable === true}
+                slackVisible={slackVisible}
+                sourcesVisible={sourcesVisible}
                 onOpenSlackSettings={() => {
                   setOpen(false);
                   setSlackOpen(true);
@@ -165,7 +175,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
             ))}
         </PopoverContent>
       </Popover>
-      {props.slackAvailable && slackOpen && (
+      {slackVisible && props.slackAvailable && slackOpen && (
         <Dialog open onOpenChange={setSlackOpen}>
           <DialogContent
             className="max-h-[85vh] overflow-y-auto sm:max-w-xl"
@@ -214,6 +224,8 @@ function ReaderConnections({
   error,
   retry,
   slackAvailable,
+  slackVisible,
+  sourcesVisible,
   onOpenSlackSettings,
 }: {
   connections: ProjectConnections | null | undefined;
@@ -221,6 +233,8 @@ function ReaderConnections({
   error: boolean;
   retry: () => void;
   slackAvailable: boolean;
+  slackVisible: boolean;
+  sourcesVisible: boolean;
   onOpenSlackSettings: () => void;
 }) {
   if (pending) {
@@ -245,42 +259,45 @@ function ReaderConnections({
   }
   return (
     <div className="space-y-1 pt-2 text-sm">
-      {SOURCES.map((provider) => {
-        const configured = connections.sources.find((source) => source.provider === provider);
-        const state = configured?.states.map((value) => value.replaceAll("_", " ")).join(", ");
-        const stateSuffix = state ? ` · ${state}` : "";
-        let summary = connections.source_scan_complete ? "Not configured" : "Unknown";
-        if (configured) {
-          const more = connections.source_scan_complete ? "" : "+";
-          summary = `${configured.automation_count}${more} configured${stateSuffix}`;
-        }
-        return (
-          <div key={provider} className="flex items-start justify-between gap-3 border-t py-2">
-            <div>
-              <p className="font-medium">{triggerServiceName(provider)}</p>
-              <p className="text-muted-foreground">{summary}</p>
+      {sourcesVisible &&
+        SOURCES.map((provider) => {
+          const configured = connections.sources.find((source) => source.provider === provider);
+          const state = configured?.states.map((value) => value.replaceAll("_", " ")).join(", ");
+          const stateSuffix = state ? ` · ${state}` : "";
+          let summary = connections.source_scan_complete ? "Not configured" : "Unknown";
+          if (configured) {
+            const more = connections.source_scan_complete ? "" : "+";
+            summary = `${configured.automation_count}${more} configured${stateSuffix}`;
+          }
+          return (
+            <div key={provider} className="flex items-start justify-between gap-3 border-t py-2">
+              <div>
+                <p className="font-medium">{triggerServiceName(provider)}</p>
+                <p className="text-muted-foreground">{summary}</p>
+              </div>
             </div>
+          );
+        })}
+      {slackVisible && (
+        <div className="flex items-center justify-between gap-3 border-t pt-2">
+          <div>
+            <p className="font-medium">Slack channels</p>
+            <p className="text-muted-foreground">
+              {connections.slack_count}
+              {connections.slack_count_more ? "+" : ""} linked
+            </p>
           </div>
-        );
-      })}
-      <div className="flex items-center justify-between gap-3 border-t pt-2">
-        <div>
-          <p className="font-medium">Slack channels</p>
-          <p className="text-muted-foreground">
-            {connections.slack_count}
-            {connections.slack_count_more ? "+" : ""} linked
-          </p>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!slackAvailable}
+            onClick={onOpenSlackSettings}
+          >
+            View
+          </Button>
         </div>
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={!slackAvailable}
-          onClick={onOpenSlackSettings}
-        >
-          View
-        </Button>
-      </div>
-      {!connections.source_scan_complete && (
+      )}
+      {sourcesVisible && !connections.source_scan_complete && (
         <p className="text-xs text-muted-foreground">More source connections may exist.</p>
       )}
       <p className="border-t pt-2 text-xs text-muted-foreground">
@@ -297,27 +314,31 @@ function OwnerConnections({
   onOpenSlackSettings,
   slackAvailable,
   sourcesAvailable,
+  slackVisible,
 }: ConnectionsProps & {
   onSetup: (source: Source) => void;
   onOpenSlackSettings: () => void;
   sourcesAvailable: boolean;
+  slackVisible: boolean;
 }) {
   return (
     <>
       {sourcesAvailable && (
         <SourceConnections projectId={projectId} initialStage={initialStage} onSetup={onSetup} />
       )}
-      <section aria-label="Slack" className="space-y-2 border-t pt-3 text-sm">
-        <h3 className="font-medium">Slack</h3>
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={!slackAvailable}
-          onClick={onOpenSlackSettings}
-        >
-          Manage channel links
-        </Button>
-      </section>
+      {slackVisible && (
+        <section aria-label="Slack" className="space-y-2 border-t pt-3 text-sm">
+          <h3 className="font-medium">Slack</h3>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!slackAvailable}
+            onClick={onOpenSlackSettings}
+          >
+            Manage channel links
+          </Button>
+        </section>
+      )}
     </>
   );
 }

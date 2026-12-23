@@ -789,6 +789,56 @@ const CONNECTIONS_INFO = {
   enabled_connections: ["github", "mcp"],
 };
 
+describe.each([true, false])("Connections visibility (owner: %s)", (owner) => {
+  it.each([
+    [false, false],
+    [true, false],
+    [false, true],
+    [true, true],
+  ])("hides Slack=%s and non-Slack=%s independently", async (hideSlack, hideSources) => {
+    const server = serve();
+    server.taskRows = [sourceAutomation()];
+    mount(
+      <FactoryConnectionsMenu
+        projectId={PROJECT_ID}
+        projectName="Payments"
+        initialStage={STAGES[0]}
+        owner={owner}
+        slackAvailable
+      />,
+      undefined,
+      {
+        ...CONNECTIONS_INFO,
+        features: {
+          ...CONNECTIONS_INFO.features,
+          factory_hide_slack_connection: hideSlack,
+          factory_hide_source_connections: hideSources,
+        },
+      },
+    );
+    expect(server.requests).toEqual([]);
+    if (hideSlack && hideSources) {
+      expect(screen.queryByRole("button", { name: "Connections" })).toBeNull();
+      return;
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+    if (owner && !hideSources)
+      await screen.findByText("Your automations · Runs use your accounts.");
+    if (!owner) await screen.findByText(/read-only for your project role/);
+    for (const provider of ["jira", "linear", "github", "pagerduty"] as const) {
+      expect(screen.queryByText(triggerServiceName(provider)) !== null).toBe(!hideSources);
+    }
+    expect(screen.queryByText(owner ? "Slack" : "Slack channels") !== null).toBe(!hideSlack);
+    expect(
+      screen.queryByRole("button", { name: owner ? "Manage channel links" : "View" }) !== null,
+    ).toBe(!hideSlack);
+    expect(server.requests.some((request) => request.includes("scheduled-tasks"))).toBe(
+      owner && !hideSources,
+    );
+    expect(server.requests.filter((request) => request.includes("/slack/"))).toEqual([]);
+  });
+});
+
 function mountBoard() {
   return mount(
     <Routes>

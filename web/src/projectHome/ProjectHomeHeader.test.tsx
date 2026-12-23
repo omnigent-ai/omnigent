@@ -15,7 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { toast } from "sonner";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
-import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import { factoryKeys } from "@/lib/factoryApi";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import {
@@ -371,6 +371,7 @@ describe("ProjectHomeTitle", () => {
     queryProjects = false,
     initialEntry = "/projects/Payments",
     onLocationChange,
+    connectionInfo = {},
   }: {
     sharedLevel?: number;
     factoryAvailable?: boolean;
@@ -382,6 +383,7 @@ describe("ProjectHomeTitle", () => {
     queryProjects?: boolean;
     initialEntry?: string;
     onLocationChange?: (path: string) => void;
+    connectionInfo?: Partial<ServerInfo>;
   } = {}) {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     if (!queryProjects) client.setQueryData(["projects"], mocks.projects);
@@ -410,7 +412,8 @@ describe("ProjectHomeTitle", () => {
               : {
                   ...FALLBACK_SERVER_INFO,
                   factory_available: factoryAvailable,
-                  features: { factory: true, quick_pick_palette: true },
+                  ...connectionInfo,
+                  features: { factory: true, quick_pick_palette: true, ...connectionInfo.features },
                 }
           }
         >
@@ -1356,6 +1359,50 @@ describe("ProjectHomeTitle", () => {
     fireEvent.keyDown(screen.getByRole("dialog", { name: "Connections" }), { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(overflow).toHaveFocus();
+  });
+
+  it.each([
+    [false, false],
+    [true, false],
+    [false, true],
+    [true, true],
+  ])("gates the phone entry with hide Slack=%s and sources=%s", async (hideSlack, hideSources) => {
+    setHeaderViewport(390);
+    serveProject({ leadSession: "session-lead", betaAvailable: true });
+    mocks.factoryFeature = true;
+    mocks.realFactoryProject = true;
+    renderTitle({
+      factoryAvailable: true,
+      showActions: true,
+      connectionInfo: {
+        automations_enabled: true,
+        scheduled_task_projects: true,
+        scheduled_task_session_modes: true,
+        features: {
+          session_orchestration: true,
+          factory_hide_slack_connection: hideSlack,
+          factory_hide_source_connections: hideSources,
+        },
+      },
+    });
+    await screen.findByRole("button", { name: "Open Coordinator chat" });
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Project actions for Payments" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    await screen.findByRole("menuitem", { name: "New ticket" });
+    expect(screen.queryByRole("menuitem", { name: "Connections" }) !== null).toBe(
+      !(hideSlack && hideSources),
+    );
+    if (hideSlack && hideSources) return;
+    fireEvent.click(screen.getByRole("menuitem", { name: "Connections" }));
+    await screen.findByRole("dialog", { name: "Connections" });
+    expect(screen.queryByRole("button", { name: "Manage channel links" }) !== null).toBe(
+      !hideSlack,
+    );
+    for (const provider of ["Jira", "Linear", "GitHub", "PagerDuty"]) {
+      expect(screen.queryByText(provider) !== null).toBe(!hideSources);
+    }
   });
 
   it("omits unavailable Connections from the owner's phone menu", async () => {
