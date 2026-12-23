@@ -10,12 +10,14 @@ import { Outlet, useLocation, useNavigate, useParams, useSearchParams } from "@/
 import { isFeatureEnabled, type FeatureKey } from "@/lib/capabilities";
 import { useProjectKanbanBoardPreference } from "@/lib/projectKanbanPreferences";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { useFallbackDocumentTitle } from "@/lib/documentTitle";
 import { AppShell } from "@/shell/AppShell";
 import { FLOATING_COMPOSER_PATH } from "@/lib/floatingComposer/floatingComposerRoute";
 import { isElectronShell } from "@/lib/nativeBridge";
 import { CANVAS_SESSION_ROUTE, CHAT_SESSION_ROUTE } from "@/lib/sessionRoutes";
 import { PROJECT_ID_PARAM } from "@/projectHome/projectHomeNavigation";
 import { ExtensionPageRoute } from "@/extensions/ExtensionPageRoute";
+import { useSpaceNavigationTracker } from "@/spaces/ui/spaceNavigation";
 
 // Bind a page component to its analytics page-view id. Declaring the id here,
 // beside the component, keeps the route table clean and means no route ships
@@ -472,6 +474,8 @@ function AppRoutes({ basename }: AppProps) {
 
 export default function App(props: AppProps = {}) {
   const { pathname } = useLocation();
+  useSpaceNavigationTracker(pathname);
+  useFallbackDocumentTitle();
   return (
     <ChunkLoadErrorBoundary>
       <RenderErrorBoundary name="this page" resetKey={pathname}>

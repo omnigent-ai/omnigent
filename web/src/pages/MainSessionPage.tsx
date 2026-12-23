@@ -1,5 +1,6 @@
 // The Main session's page: it opens the caller's Main session, or, before they have one, sets
 // it up. Its host, agent and model start as New session's do.
+import { useDocumentTitle } from "@/lib/documentTitle";
 import { useEffect, useRef, useState } from "react";
 import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { Loader2Icon } from "lucide-react";
@@ -167,6 +168,7 @@ async function archiveExtraSession(queryClient: QueryClient, sessionId: string):
 }
 
 export function MainSessionPage() {
+  useDocumentTitle("Main session");
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   // A cached Main session may since have been archived, or one made elsewhere: open it only once

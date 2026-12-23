@@ -98,6 +98,8 @@ function agentPartition(scope, viewId) {
 // default partition scope. In-memory partitions never outlive the process, so
 // no cross-run uniqueness is needed.
 let registrySeq = 0;
+const NO_PORTS = new Map();
+const NO_ADDRESSES = new Set();
 
 function createBrowserViewRegistry({
   WebContentsViewCtor, // (opts) => new WebContentsView(opts) — injectable for tests
@@ -119,6 +121,12 @@ function createBrowserViewRegistry({
   showContextMenu = () => {}, // (items) => Menu.buildFromTemplate(items).popup(...)
   onSuppressionChange = () => {}, // dismiss shell-owned UI when an overlay hides the pane
   allowsLocalhost: contextAllowsLocalhost = () => false,
+  // () => Map of the desktop's own Omnigent server ports to where each was found. Those ports
+  // are refused under each loopback name.
+  omnigentPorts = () => NO_PORTS,
+  onRefusedOmnigentPort = () => {}, // (port, source) => log the refusal
+  // () => { has(address) } of this machine's own interface addresses, refused like internal ones.
+  ownAddresses = () => NO_ADDRESSES,
   // (hostname, partition) => Promise<string[]> for the agent DNS check, and
   // (url, partition) => Promise<string> ("DIRECT" or a PAC-style proxy list).
   resolveHost = lookupHostAddresses,
@@ -153,6 +161,24 @@ function createBrowserViewRegistry({
     });
   }
   const allowsLocalhost = (context) => !context?.revoked && contextAllowsLocalhost(context);
+  // Read only when the policy checks a loopback URL that may open, so other requests skip it.
+  const refusedLoopbackPortsLookup = {
+    has(port) {
+      const ports = omnigentPorts();
+      if (!ports.has(port)) return false;
+      onRefusedOmnigentPort(port, ports.get(port) ?? "unknown");
+      return true;
+    },
+  };
+  const ownAddressesView = { has: (address) => ownAddresses().has(address) };
+  const localhostPolicy = (context) => {
+    const allowLocalhost = allowsLocalhost(context);
+    return {
+      allowLocalhost,
+      refusedLoopbackPorts: allowLocalhost ? refusedLoopbackPortsLookup : undefined,
+      ownAddresses: ownAddressesView,
+    };
+  };
 
   function needsAgentViewRevocation(entry, nextContext) {
     const context = entry?.agentContext;
@@ -295,9 +321,7 @@ function createBrowserViewRegistry({
         return { action: "deny" };
       }
       if (entry.navigationPolicyEnforced) {
-        const verdict = isAgentNavigationAllowed(url, {
-          allowLocalhost: allowsLocalhost(entry.agentContext),
-        });
+        const verdict = isAgentNavigationAllowed(url, localhostPolicy(entry.agentContext));
         if (!verdict.ok) {
           sendToRenderer("browser-nav-blocked", {
             conversationId: entry.conversationId,
@@ -365,9 +389,7 @@ function createBrowserViewRegistry({
     if (!wc || typeof wc.on !== "function") return;
     const guard = (event, targetUrl) => {
       if (!entry.navigationPolicyEnforced) return;
-      const verdict = isAgentNavigationAllowed(targetUrl, {
-        allowLocalhost: allowsLocalhost(entry.agentContext),
-      });
+      const verdict = isAgentNavigationAllowed(targetUrl, localhostPolicy(entry.agentContext));
       if (!verdict.ok) {
         try {
           event.preventDefault();
@@ -516,9 +538,14 @@ function createBrowserViewRegistry({
     });
   }
 
-  function checkAgentNavigationWithPolicy(url, { allowLocalhost, partition }) {
+  function checkAgentNavigationWithPolicy(
+    url,
+    { allowLocalhost, refusedLoopbackPorts, ownAddresses: own, partition },
+  ) {
     return checkAgentNavigation(url, {
       allowLocalhost,
+      refusedLoopbackPorts,
+      ownAddresses: own,
       resolveHost: (hostname) => resolveHost(hostname, partition),
     });
   }
@@ -526,7 +553,7 @@ function createBrowserViewRegistry({
   // The IPC first hop uses the same partition resolver as network preflight.
   function checkAgentNavigationFor(conversationId, url, agentContext) {
     return checkAgentNavigationWithPolicy(url, {
-      allowLocalhost: allowsLocalhost(agentContext),
+      ...localhostPolicy(agentContext),
       partition: agentPartition(partitionScope, conversationId),
     });
   }
@@ -556,7 +583,7 @@ function createBrowserViewRegistry({
     if (entry) {
       return entry.navigationPolicyEnforced
         ? {
-            allowLocalhost: allowsLocalhost(entry.agentContext),
+            ...localhostPolicy(entry.agentContext),
             conversationId: entry.conversationId,
             partition: partition ?? agentPartition(partitionScope, entry.conversationId),
           }
@@ -568,12 +595,15 @@ function createBrowserViewRegistry({
     const owners = [...entries.values()].filter(
       (owner) => agentPartition(partitionScope, owner.conversationId) === partition,
     );
+    const allowLocalhost =
+      owners.length > 0 &&
+      owners.every(
+        (owner) => owner.navigationPolicyEnforced && allowsLocalhost(owner.agentContext),
+      );
     return {
-      allowLocalhost:
-        owners.length > 0 &&
-        owners.every(
-          (owner) => owner.navigationPolicyEnforced && allowsLocalhost(owner.agentContext),
-        ),
+      allowLocalhost,
+      refusedLoopbackPorts: allowLocalhost ? refusedLoopbackPortsLookup : undefined,
+      ownAddresses: ownAddressesView,
       partition,
     };
   }
@@ -700,9 +730,7 @@ function createBrowserViewRegistry({
     }
     // Validate before creating a view.
     if (opts && opts.agent && url) {
-      const verdict = isAgentNavigationAllowed(url, {
-        allowLocalhost: allowsLocalhost(opts.agentContext),
-      });
+      const verdict = isAgentNavigationAllowed(url, localhostPolicy(opts.agentContext));
       if (!verdict.ok) {
         return { ok: false, error: verdict.error };
       }

@@ -22,6 +22,7 @@ from omnigent.native.permission_modes import (
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.routes._sessions.common import (
+    _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
     _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
     _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
 )
@@ -50,7 +51,16 @@ _CONTINUATION_LABEL_KEYS = (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
 )
 
-# Native harnesses with no tool approval of their own: they never ask a person.
+# Every label scheduled_task_review and session_asks_before_pi_changes read.
+REVIEW_SELECTION_LABEL_KEYS: tuple[str, ...] = (
+    *_CONTINUATION_LABEL_KEYS,
+    CREATED_BY_SESSION_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+)
+
+# Native harnesses with no tool approval of their own: they ask a person only in a
+# mode Omnigent enforces, such as Pi's ``ask``, and never without one.
 _HARNESSES_WITHOUT_APPROVAL: frozenset[str] = frozenset({"pi-native"})
 
 INHERITED_APPROVAL_SKIPPING_MESSAGE = (
@@ -361,6 +371,9 @@ def session_permission_mode(session: Conversation, harness: str) -> str | None:
         ``"full-access"``, or ``None`` when it cannot be told.
     """
     reported = session.labels.get(_REPORTED_PERMISSION_MODE_LABEL_KEYS.get(harness, ""))
+    # An unreadable Claude Code pane reports no mode, since its saved args may not be what runs.
+    if harness == "claude-native" and reported == "unknown":
+        return None
     if (
         reported in PERMISSION_LAUNCH_ARGS.get(harness, {})
         and reported not in APPROVAL_SKIPPING_PERMISSION_MODES
@@ -393,6 +406,20 @@ def source_permission_mode(source: Conversation) -> str | None:
     return "custom" if _codex_permission_settings(source.terminal_launch_args) != {} else None
 
 
+def session_asks_before_pi_changes(session: Conversation | None, harness: str | None) -> bool:
+    """Whether *session* is a Pi session its owner or runner launched in ``ask`` mode.
+
+    :param session: The session, freshly read, or ``None`` when there is none.
+    :param harness: The harness it runs, e.g. ``"pi-native"``.
+    :returns: Whether the server must ask before its Pi tools that aren't reads.
+    """
+    return (
+        session is not None
+        and canonicalize_harness(harness) == "pi-native"
+        and _launch_permission_mode(session, "pi-native") == "ask"
+    )
+
+
 def scheduled_task_review(
     session: Conversation, harness: str | None
 ) -> Literal["ask", "check", "check_updates", "check_sdk_mode"]:
@@ -400,7 +427,8 @@ def scheduled_task_review(
 
     Editor-writable labels may restore review after a mode switch, never waive it.
     A harness with no reviewer or a mode that denies requests without asking keeps
-    the existing create and reminder exceptions, but still reviews updates.
+    the existing create and reminder exceptions, but still reviews updates. Pi in its
+    ``ask`` mode asks a person, so it keeps the full review.
     """
     started_by_an_agent = session.parent_conversation_id is not None or any(
         key in session.labels
@@ -415,12 +443,25 @@ def scheduled_task_review(
         return "ask"
     if harness == "claude-sdk":
         return "check_sdk_mode"
-    if harness in _HARNESSES_WITHOUT_APPROVAL:
-        return "check"
     mode = _launch_permission_mode(session, harness)
+    if harness in _HARNESSES_WITHOUT_APPROVAL and mode is None:
+        return "check"
     reported = session.labels.get(_REPORTED_PERMISSION_MODE_LABEL_KEYS.get(harness, ""))
     if mode is None or (reported is not None and reported != mode):
         return "ask"
+    if harness == "claude-native":
+        from omnigent.harnesses.claude_native.bridge import (  # noqa: FlagLocalImports
+            claude_effective_permission_mode,
+        )
+
+        # The runner relaunches a saved mode that the owner's memory does not back at
+        # default, so only the mode it actually runs in can waive review.
+        relaunch_mode = claude_effective_permission_mode(
+            session.terminal_launch_args,
+            session.labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY),
+        )
+        if relaunch_mode != mode:
+            return "ask"
     if harness == "claude-native" and mode in CLAUDE_PREAPPROVED_MODES:
         return "check_updates"
     if (
@@ -492,7 +533,12 @@ def owned_project_continuation(
     ):
         return False
     harness = canonicalize_harness(_resolve_harness(target))
-    if harness is None or session_approval_skipping_mode(target) is not None:
+    # The exemption trusts the target to ask on its own; Pi asks only through this server.
+    if (
+        harness is None
+        or harness in _HARNESSES_WITHOUT_APPROVAL
+        or session_approval_skipping_mode(target) is not None
+    ):
         return False
     mode = _launch_permission_mode(target, harness)
     reported = target.labels.get(_REPORTED_PERMISSION_MODE_LABEL_KEYS.get(harness, ""))
@@ -565,6 +611,14 @@ def creator_session_launch_options(
     ):
         return None
     mode = session_permission_mode(creator, harness)
+    if (
+        mode is None
+        and harness == "claude-native"
+        and creator.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY) == "unknown"
+    ):
+        # An unreadable Claude Code pane inherits the approval-asking default, not the
+        # agent default that could be more permissive.
+        mode = "default"
     if mode is None or (mode in APPROVAL_SKIPPING_PERMISSION_MODES and not on_creator_host):
         return None
     return permission_mode_launch_options(harness, mode)
