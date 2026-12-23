@@ -208,6 +208,9 @@ the header menu), and each place is a separate entry point.
 - `factory-project-home`: when the server advertises `factory_available` and
   the project has opted in, project home shows stage lanes and ticket search in
   place of session Kanban.
+  Removing its Home space checks that Home is still the one shown. If it changed,
+  removal leaves it linked and shows the current Home instead; see
+  [Home space controls](factory-rules.md#how-to-get-to-it-user-pov).
   Selecting a card opens ticket details, comments and
   linked sessions. Details render the description as Markdown and show labels,
   the assignee, the open question (one-click answers for the person it waits on,
@@ -226,10 +229,13 @@ the header menu), and each place is a separate entry point.
   The width is remembered independently of session panels, clamped to leave
   board space, and restored after Expand/Restore or a temporary viewport squeeze.
   Resizing retains mounted drafts and scroll; phones keep the full-width ticket.
-  Activity names each entry's role or person, says what changed, tags
-  final and work updates, renders comments as Markdown with **Show more** for
-  long ones, and folds runs of agent notes until opened or linked to. A long
-  question on the ask card folds behind **Show more** and **Show less**, and
+  Activity names each entry's role or person and shows whom an agent acts for
+  in the actor's hover. It tags final and work updates and renders Markdown
+  comments with **Show more** for long ones. Agent notes start open. Each actor's
+  description-only edits fold into one “edited the description N times” row at
+  the newest edit. Expanding lists earlier edits; folds never cross the unread
+  line. A long question on the ask card folds behind **Show more** and
+  **Show less**, and
   expands to the whole comment that raised it once that has loaded. Markdown
   formatting and links work both folded and expanded; following a question link
   leaves its choices and folding alone. **See the full ask** links to, scrolls
@@ -1045,9 +1051,21 @@ browser.
   outline and a "The Lead asked a question" tray, which clears on send or when a newer
   reply ends without one (`web/src/lib/factoryReply.test.ts`). An empty composer, but
   not a grid cell's, is pre-filled with the suggested answer, muted until edited; it is
-  taken back if the question closes unedited. The open question's card has **Use this**,
-  which sends the suggestion and leaves any draft alone, and comes back if the send fails
+  taken back if the question closes unedited. While a composer that can answer shows the
+  tray, the question's card in the reply is a "Question" stub. If the composer doesn't hold
+  the suggestion, the tray shows it with **Use this**, which sends it and leaves any draft
+  alone, and comes back if the send fails; a `/` or `!` command gets no **Use this**. A
+  read-only viewer, a sub-agent's chat or an answered question keeps the card in its reply
   (`web/src/components/chat/SideChatPane.test.tsx`, `web/src/pages/ChatPage.composer.test.tsx`).
+  For the owner and Managers of a beta project, the newest reply's waiting mandate
+  proposal, then its last team, pin at the end of the main chat and side chat, above the
+  composer. Every copy of a pinned card in the chat's replies, older ones included, keeps
+  a stub with only the card's name; an edit open on an older copy moves into the pin. A
+  proposal has one open edit: **Edit** on another copy moves it there, text and all. The
+  proposal stays pinned until it's accepted, dismissed or replaced; the team card's X
+  unpins it, remembered per chat in the browser, and brings every copy back. Once the
+  owner sends a newer message, the cards go back in place, and an open edit returns to the
+  reply it was pinned from (`web/src/components/blocks/FactoryCardPins.test.tsx`).
   Lane headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;

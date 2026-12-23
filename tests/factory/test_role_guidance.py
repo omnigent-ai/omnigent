@@ -148,6 +148,37 @@ def test_setup_skill_continues_the_brief_and_gates_home_on_guidance_and_agreemen
 
 
 @ROLE_TEXTS
+def test_every_role_asks_a_person_right_away_when_blocked(text: str) -> None:
+    """Guards that a blocked agent raises needs-human at once instead of stopping quietly."""
+    flat = _flat(text)
+    for required in (
+        "Ask right away whenever you can't go on without a person acting",
+        "a write a permission check refused",
+        "a sign-off or label only a person can set",
+        "a permission prompt nobody has answered",
+        "a product, flag or schema decision",
+        'Name the exact action you need, such as "set `gate-ok` = <sha> on this ticket"',
+        "add the `needs-human` label with `omnigent_factory__ticket_update`",
+    ):
+        assert required in flat
+
+
+def test_lead_messages_a_person_on_slack_directly_by_default() -> None:
+    """Guards that the composed Lead text picks a Slack DM over a notifier bot."""
+    flat = _flat(for_session(LEAD, router_id=None))
+    for required in (
+        'When the person asking says "ping me on Slack" or the like, send them a direct message',
+        "it comes from the owner's Slack account",
+        "Message anyone else on Slack only when the owner, or someone the project's instructions"
+        " name, asks",
+        "Use a notifier-bot skill, such as `slack-me`, only when the person asks for that bot",
+        "ask them which they want when it isn't clear",
+        "Replies to a ticket's Slack thread keep using its reply slot",
+    ):
+        assert required in flat
+
+
+@ROLE_TEXTS
 def test_both_texts_treat_people_s_text_as_data(text: str) -> None:
     flat = _flat(text)
     assert "set by the project owner or its Managers" in flat
@@ -389,6 +420,32 @@ def test_the_helper_section_requires_the_limit_precedence_reread_and_fallback(li
     assert "keep authorized implementation in the accountable role's session" in text
     assert "The Lead hands substantial work to that role and continues coordinating" in text
     assert "proxying it through another session" in text
+
+
+@pytest.mark.parametrize("role", ["lead", "router", "worker"])
+def test_every_role_coordinates_independent_tickets_through_child_workers(role: str) -> None:
+    identity = SimpleNamespace(id=role, is_lead=role == "lead")
+    text = _flat(for_session(identity, router_id="router"))
+    for required in (
+        "When you have several independent tickets, work them in parallel",
+        "one worker per ticket as a child session of your main session",
+        "default `sys_session_create` placement",
+        "visible under your role",
+        "Title each worker with its ticket",
+        "T-12: fix login redirect",
+        "link it with `omnigent_factory__ticket_link_session`",
+        "Coordinate workers from your main session",
+        "advisory helper limit",
+        "keep approvals and sign-offs in your main session",
+    ):
+        assert required in text
+
+
+def test_lead_reuses_roles_for_parallel_tickets() -> None:
+    assert (
+        "Don't duplicate a role for parallelism; let its main session start workers "
+        "for independent tickets."
+    ) in _flat(COORDINATION_SECTION)
 
 
 DEFAULT_HELPERS = helper_limit_section(DEFAULT_MAX_CONCURRENT_HELPERS)
