@@ -260,6 +260,7 @@ from omnigent.server.routes._sessions.helpers import (
     _RunnerForwardResult,
     _same_provider_family,
     _scope_muted_label_seed,
+    _session_change_runner_resolvable,
     _session_status_cache,
     _session_status_from_cache,
     _set_read_state,
@@ -328,7 +329,6 @@ from omnigent.server.schemas import (
     SessionListItem,
     SessionManagedHostRequest,
     SessionProjectSummary,
-    SessionPullRequestSummary,
     SessionResponse,
     SessionRewindAttachment,
     SessionRewindRequest,
@@ -4009,9 +4009,7 @@ def register_core_routes(
             pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(
                 conv_ids
             )
-            pull_requests = _pull_requests_from_summaries(
-                batch.pull_request_summaries, batch.conversations
-            )
+            _refresh_pull_requests(batch.pull_request_summaries, batch.conversations)
             # Settle orphaned running/waiting rows only after stale heartbeats
             # and a missing local cache entry justify a cross-replica probe.
             await _settle_orphaned_running_rows(
@@ -4046,8 +4044,7 @@ def register_core_routes(
                         pending_revision=pending_revisions.get(conv.id, 0),
                         child_session_ids=child_ids_by_parent[conv.id],
                         comments_fingerprint=comments_fingerprints.get(conv.id),
-                        pull_request=pull_requests.get(conv.id, (None, None))[0],
-                        pull_requests_synced=pull_requests.get(conv.id, (None, None))[1],
+                        pull_requests=batch.pull_request_summaries.get(conv.id),
                         project_level=batch.project_levels.get(conv.id),
                     )
                     for conv in list_batch
@@ -4111,7 +4108,7 @@ def register_core_routes(
 
     def _pull_request_summaries_sync(conv_ids: list[str]) -> dict[str, SessionSummary]:
         """
-        Read each session's first linked pull request in one query.
+        Read each session's linked pull request summary in one query.
 
         Safe inside :func:`shared_read_scope`: a failed read rolls the shared
         session back so the enclosing burst's later reads still run.
@@ -4128,11 +4125,11 @@ def register_core_routes(
             _logger.warning("Could not load session pull requests", exc_info=True)
             return {}
 
-    def _pull_requests_from_summaries(
+    def _refresh_pull_requests(
         summaries: dict[str, SessionSummary],
         conversations: Sequence[Conversation],
-    ) -> dict[str, tuple[SessionPullRequestSummary | None, bool]]:
-        """Shape store summaries for list items, requesting refreshes of stale ones.
+    ) -> None:
+        """Request refreshes of stale PR summaries.
 
         A refresh only reads from the session's runner or host, so one is
         requested only when this replica holds that tunnel. Otherwise the
@@ -4140,8 +4137,6 @@ def register_core_routes(
 
         :param summaries: Output of :func:`_pull_request_summaries_sync`.
         :param conversations: The sessions the summaries describe.
-        :returns: Map from session id to its first PR (or ``None``) and whether
-            it is synced.
         """
         now = time.time()
         if pull_request_refresher is not None:
@@ -4153,15 +4148,6 @@ def register_core_routes(
                     and tunnel_is_local(conv, host_registry)
                 ):
                     pull_request_refresher.request(conv.id)
-        return {
-            conv_id: (
-                SessionPullRequestSummary(**server_prs.primary_summary(summary.primary))
-                if summary.primary is not None
-                else None,
-                summary.synced,
-            )
-            for conv_id, summary in summaries.items()
-        }
 
     # ── WS /sessions/updates ────────────────────────────────────
 
@@ -4278,7 +4264,7 @@ def register_core_routes(
         )
         child_ids_by_parent = rows.child_ids_by_parent
         comments_fingerprints = rows.comments_fingerprints
-        pull_requests = _pull_requests_from_summaries(rows.pull_request_summaries, convs)
+        _refresh_pull_requests(rows.pull_request_summaries, convs)
         conv_ids = [c.id for c in convs]
         pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(conv_ids)
         items = [
@@ -4295,8 +4281,7 @@ def register_core_routes(
                 pending_revision=pending_revisions.get(conv.id, 0),
                 child_session_ids=child_ids_by_parent[conv.id],
                 comments_fingerprint=comments_fingerprints.get(conv.id),
-                pull_request=pull_requests.get(conv.id, (None, None))[0],
-                pull_requests_synced=pull_requests.get(conv.id, (None, None))[1],
+                pull_requests=rows.pull_request_summaries.get(conv.id),
             )
             for conv in convs
         ]
@@ -6141,21 +6126,26 @@ def register_core_routes(
                 _runner_result,
             )
         if requested_permission_mode is not None and live_forward:
-            _mode_result = await _forward_session_change_to_runner(
-                session_id,
-                runner_router,
-                {
-                    "type": "permission_mode_change",
-                    "permission_mode": requested_permission_mode,
-                },
-            )
-            # Raises unless the runner confirms the switch, so the label can
-            # never claim a mode Claude isn't in. Stores the mode it reached.
-            _confirmed_permission_mode = _require_permission_mode_forward(
-                session_id,
-                requested_permission_mode,
-                _mode_result,
-            )
+            if await _session_change_runner_resolvable(session_id, runner_router):
+                _mode_result = await _forward_session_change_to_runner(
+                    session_id,
+                    runner_router,
+                    {
+                        "type": "permission_mode_change",
+                        "permission_mode": requested_permission_mode,
+                    },
+                )
+                # Raises unless the runner confirms the switch, so the label can
+                # never claim a mode Claude isn't in. Stores the mode it reached.
+                _confirmed_permission_mode = _require_permission_mode_forward(
+                    session_id,
+                    requested_permission_mode,
+                    _mode_result,
+                )
+            else:
+                # No runner bound yet (sandbox still starting): no pane is
+                # running, and the spawn reads the mode pinned into launch args below.
+                _confirmed_permission_mode = requested_permission_mode
             labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY] = _confirmed_permission_mode
             labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY] = secrets.token_hex(
                 16

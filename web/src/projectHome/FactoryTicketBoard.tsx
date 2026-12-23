@@ -35,6 +35,7 @@ import {
   ChevronsLeftRightIcon,
   ChevronsRightIcon,
   ChevronsRightLeftIcon,
+  CircleAlertIcon,
   HouseIcon,
   PanelsTopLeftIcon,
   ScrollTextIcon,
@@ -84,6 +85,7 @@ import {
   type TicketReadPages,
 } from "@/lib/factoryApi";
 import { isSupersededWrite } from "@/lib/supersededWrite";
+import { ApiError } from "@/lib/sessionsApi";
 import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
@@ -465,7 +467,7 @@ function FactoryProjectHome({
     };
   }, [projectId]);
   const unlinkHomeSpace = useMutation({
-    mutationFn: () => setHomeSpace(projectId, null),
+    mutationFn: (expectedHomeSpaceId: string) => setHomeSpace(projectId, null, expectedHomeSpaceId),
     onSuccess: (updated) => {
       setRemoveHomeSpaceFor(null);
       queryClient.setQueryData(factoryKeys.settings(projectId), updated);
@@ -479,6 +481,9 @@ function FactoryProjectHome({
     },
     onError: (error) => {
       toast.error(`Couldn’t remove Home space: ${writeErrorMessage(error)}`);
+      if (error instanceof ApiError && error.status === 409) {
+        void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
+      }
     },
   });
   if (
@@ -916,9 +921,10 @@ function FactoryProjectHome({
                     <Alert
                       role="note"
                       aria-label="Project mandate"
-                      className="flex flex-wrap items-center gap-3"
+                      className="flex flex-wrap items-center gap-3 border-warning/50 bg-warning/10 *:[svg]:translate-y-0 *:[svg]:text-[#8f5c0a] dark:*:[svg]:text-warning"
                     >
-                      <AlertDescription className="min-w-0 flex-1">
+                      <CircleAlertIcon aria-hidden className="size-4 shrink-0" />
+                      <AlertDescription className="min-w-0 flex-1 font-medium text-foreground">
                         {proposalWaiting
                           ? mandateProposals.count === 1
                             ? "A mandate proposal is waiting."
@@ -1188,7 +1194,7 @@ function FactoryProjectHome({
           projectName={projectName}
           pending={unlinkHomeSpace.isPending}
           onClose={() => setRemoveHomeSpaceFor(null)}
-          onConfirm={() => unlinkHomeSpace.mutate()}
+          onConfirm={() => unlinkHomeSpace.mutate(removeHomeSpaceFor)}
         />
       )}
       {homeSpaceDialogOpen && settings.data.beta_available === true && owner && spacesEnabled && (

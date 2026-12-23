@@ -1689,8 +1689,49 @@ export function setReviewStage(projectId: string, stageId: string): Promise<Fact
 }
 
 /** Link or unlink the Space shown in the project's Home tab (the owner, in person). */
-export function setHomeSpace(projectId: string, spaceId: string | null): Promise<FactorySettings> {
-  return send(projectPath(projectId, "/factory/settings"), "PATCH", { home_space_id: spaceId });
+export async function setHomeSpace(
+  projectId: string,
+  spaceId: string | null,
+  expectedHomeSpaceId?: string,
+): Promise<FactorySettings> {
+  const path = projectPath(projectId, "/factory/settings");
+  const res = await authenticatedFetch(path, {
+    method: "PATCH",
+    retryRateLimited: true,
+    replaces: `factory-project:${projectId}:home_space`,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      home_space_id: spaceId,
+      ...(expectedHomeSpaceId === undefined ? {} : { expected_home_space_id: expectedHomeSpaceId }),
+    }),
+  });
+  if (
+    spaceId === null &&
+    expectedHomeSpaceId !== undefined &&
+    (await refusesExpectedHomeSpace(res))
+  ) {
+    return setHomeSpace(projectId, null);
+  }
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  return res.json() as Promise<FactorySettings>;
+}
+
+/** Older servers reject the conditional unlink field before applying any changes. */
+async function refusesExpectedHomeSpace(res: Response): Promise<boolean> {
+  if (res.status !== 422) return false;
+  const body = (await res
+    .clone()
+    .json()
+    .catch(() => null)) as { detail?: unknown } | null;
+  return (
+    Array.isArray(body?.detail) &&
+    body.detail.some(
+      (issue: { type?: unknown; loc?: unknown }) =>
+        issue?.type === "extra_forbidden" &&
+        Array.isArray(issue.loc) &&
+        issue.loc.at(-1) === "expected_home_space_id",
+    )
+  );
 }
 
 /** Files and ticket attachments share the project's authorized content endpoint. */
