@@ -88,6 +88,7 @@ def require_owned_session(
     grant_cache: dict[str, SessionPermission | None] | None = None,
     checked_project_id: str | None = None,
     editor_cache: dict[str, bool] | None = None,
+    project_input_check: Callable[[str, Conversation], bool] = project_shares_input,
 ) -> Conversation:
     """Resolve a direct grant on a session and its root, without administrator bypass.
 
@@ -105,6 +106,7 @@ def require_owned_session(
     separately.
     *editor_cache* reuses direct-editor decisions within one request for the same user
     and grant-page bound; overflow remains a refused decision.
+    *project_input_check* may retain the loaded project within this authorization attempt.
     """
     if label_keys is not None:
         label_keys = tuple(
@@ -173,7 +175,7 @@ def require_owned_session(
                     if editor_cache is not None:
                         editor_cache[current.id] = has_editors
                 if has_editors or (
-                    not project_input_checked and project_shares_input(user_id, current)
+                    not project_input_checked and project_input_check(user_id, current)
                 ):
                     raise OmnigentError(
                         "Sessions shared with edit access cannot send messages, launch "
@@ -207,6 +209,7 @@ def require_private_bound_source(
     grant_cache: dict[str, SessionPermission | None] | None = None,
     grant_page_limit: int | None = None,
     editor_cache: dict[str, bool] | None = None,
+    project_input_check: Callable[[str, Conversation], bool] = project_shares_input,
 ) -> Conversation:
     """Resolve the header's source as a private owned session on the caller's runner."""
     source = require_owned_session(
@@ -221,6 +224,7 @@ def require_private_bound_source(
         grant_cache=grant_cache,
         grant_page_limit=grant_page_limit,
         editor_cache=editor_cache,
+        project_input_check=project_input_check,
     )
     token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
     if not token or not source.runner_id or token_bound_runner_id(token) != source.runner_id:

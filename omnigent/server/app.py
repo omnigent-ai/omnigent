@@ -78,7 +78,7 @@ from omnigent.factory import module as factory_module
 from omnigent.factory.access import FactoryAccess
 from omnigent.factory.background import OwnedProjects
 from omnigent.factory.board_scan import BoardScanDelivery
-from omnigent.factory.home_router import home_space_router_session
+from omnigent.factory.home_router import HOME_ROUTER_LABEL_KEYS, home_space_router_session
 from omnigent.factory.instructions import FactoryInstructionsProvider
 from omnigent.factory.notifications import FactoryNotifications, TurnActor
 from omnigent.factory.runtime import FactoryRuntime
@@ -6138,12 +6138,30 @@ def create_app(
             )
             account_store.attach_spaces(app.state.deleted_account_spaces)
 
-        def _home_router(space_id: str, project_id: str, viewer_id: str) -> Any:
+        def _home_router(
+            space_id: str, project_id: str | None, viewer_id: str, session_id: str | None
+        ) -> Any:
             # Read at each lookup: the Factory runtime and the Spaces flag are set up around here.
             factory_runtime = getattr(app.state, "factory", None)
-            if factory_runtime is None or not app.state.spaces_available():
+            if (
+                factory_runtime is None
+                or not app.state.spaces_available()
+                or not factory_runtime.enabled_for(viewer_id)
+            ):
                 return None
-            return home_space_router_session(factory_runtime, project_id, space_id, viewer_id)
+            conversation = None
+            if project_id is None:
+                if session_id is None:
+                    return None
+                conversation = conversation_store.get_conversation(
+                    session_id, label_keys=HOME_ROUTER_LABEL_KEYS
+                )
+                if conversation is None or conversation.project_id is None:
+                    return None
+                project_id = conversation.project_id
+            return home_space_router_session(
+                factory_runtime, project_id, space_id, viewer_id, conversation=conversation
+            )
 
         app.include_router(
             spaces.create_spaces_router(

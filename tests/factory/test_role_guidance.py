@@ -478,6 +478,10 @@ def test_the_lead_gets_the_offer_only_with_spaces_on() -> None:
         "**Home space**",
     ):
         assert rule in offered, rule
+    shared = home_space_section(None, shared=True)
+    assert "`sys_space_create` in this session" in shared
+    assert "Don't reuse or swap in other Spaces found with `sys_space_list`" in shared
+    assert "On an unshared project" not in shared
 
 
 def test_a_stored_home_space_id_selects_the_keep_current_text() -> None:
@@ -488,6 +492,10 @@ def test_a_stored_home_space_id_selects_the_keep_current_text() -> None:
         spaces_on=True,
     )
     assert linked.startswith(f"{LEAD_SKILL}\n\n{LINKED_TEXT}")
+    shared = home_space_section("project-overview", shared=True)
+    assert "`sys_space_create` in this session" in shared
+    assert "Don't reuse or swap in other Spaces found with `sys_space_list`" in shared
+    assert "another of the owner's published Spaces" not in shared
     assert "`project-overview`" in linked and "Keep it current" in linked
     assert "only when the owner asks or you rebuild the page as a new Space" in linked
     assert "Never delete it" in linked

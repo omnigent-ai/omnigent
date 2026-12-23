@@ -291,6 +291,9 @@ async def test_project_roles_build_and_maintain_home_with_editor_and_manager_sha
     private = await client.post("/v1/spaces", headers=HEADERS, json={"name": "Private notes"})
     assert private.status_code == 201, private.text
     private_base = f"/v1/spaces/{private.json()['id']}"
+    pinned = await client.put(f"{private_base}/pin", headers=HEADERS, json={"pinned": True})
+    assert pinned.status_code == 200, pinned.text
+    assert private.json()["id"] in {item["id"] for item in pinned.json()["pinned"]}
     private_revision = await client.post(
         f"{private_base}/revisions",
         headers=HEADERS,
@@ -348,6 +351,12 @@ async def test_project_roles_build_and_maintain_home_with_editor_and_manager_sha
             assert response.status_code == 200, response.text
         for method, path, body in (
             ("GET", "/v1/spaces", None),
+            ("PUT", f"/v1/spaces/{space['id']}/pin", {"pinned": True}),
+            ("PUT", f"/v1/spaces/{space['id']}/share-mode", {"mode": "space"}),
+            ("POST", f"/v1/spaces/{space['id']}/copy", {"name": "Copy"}),
+            ("PATCH", f"/v1/spaces/{space['id']}", {"name": "Renamed"}),
+            ("PUT", f"/v1/spaces/{space['id']}/session", {"session_id": _session_of(session)[0]}),
+            ("DELETE", f"/v1/spaces/{space['id']}", None),
             ("GET", private_base, None),
             ("GET", f"{private_base}/content", None),
             ("GET", f"{private_base}/describe", None),
@@ -549,6 +558,12 @@ async def test_home_source_privacy_scan_is_bounded_and_not_repeated(
     ]
     assert len(grant_pages) == 1, statements
     assert "LIMIT" in grant_pages[0]
+    for table, expected in (
+        ("projects", 1 if expected_status == 200 else 0),
+        ("project_identities", 2 if expected_status == 200 else 0),
+    ):
+        reads = [sql for sql in statements if re.search(rf"\bFROM\s+{table}\b", sql)]
+        assert len(reads) == expected, (table, reads)
     assert not [sql for sql in statements if is_write_statement(sql)]
 
 

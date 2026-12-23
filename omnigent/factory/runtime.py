@@ -1349,7 +1349,11 @@ class FactoryRuntime:
                 _logger.exception("A Factory session hook failed")
 
     def live_router_session(
-        self, project: Project, *, conversation: Conversation | None = None
+        self,
+        project: Project,
+        *,
+        conversation: Conversation | None = None,
+        label_keys: tuple[str, ...] = LIVE_IDENTITY_LABEL_KEYS,
     ) -> Conversation | None:
         """Resolve manager placement through keyed identity/session reads, without writes.
 
@@ -1372,7 +1376,9 @@ class FactoryRuntime:
         known = (
             conversation if conversation and conversation.id == router.active_session_id else None
         )
-        return self.live_identity_session(project, router, read_only=True, conversation=known)
+        return self.read_live_identity_session(
+            project, router, conversation=known, label_keys=label_keys
+        )
 
     def read_live_identity_session(
         self,
@@ -1380,12 +1386,13 @@ class FactoryRuntime:
         identity: ProjectIdentity,
         *,
         conversation: Conversation | None = None,
+        label_keys: tuple[str, ...] = LIVE_IDENTITY_LABEL_KEYS,
     ) -> Conversation | None:
         """Read a live role binding without repairing labels or archiving stalled starts."""
         if identity.active_session_id is None or self._sessions is None:
             return None
         session = conversation or self._sessions.get_conversation(
-            identity.active_session_id, label_keys=LIVE_IDENTITY_LABEL_KEYS
+            identity.active_session_id, label_keys=label_keys
         )
         if session is None or session.id != identity.active_session_id:
             return None
@@ -1846,9 +1853,13 @@ class FactoryRuntime:
             )
         return levels
 
+    def session_input_project(self, user_id: str, session: Conversation) -> Project | None:
+        """The active project whose shares can add input to this top-level session."""
+        return self._session_projects(user_id, [session]).get(session.id)
+
     def shares_input(self, user_id: str, session: Conversation) -> bool:
         """Whether *session*'s Factory project lets anyone but *user_id* add input to it."""
-        project = self._session_projects(user_id, [session]).get(session.id)
+        project = self.session_input_project(user_id, session)
         if project is None:
             return False
         if project.user_id != user_id:

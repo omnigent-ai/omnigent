@@ -1016,11 +1016,81 @@ async def test_a_home_lookup_names_the_router_session_and_registers_nothing(
         assert lookup.json()["session_id"] is None
         assert lookup.json()["home_session_id"] == ids["lead"]
 
+        # The browser's shared-Home lifecycle uses the same session_id-only write.
+        share_project(db_uri, ids["project"], BOB, LEVEL_EDIT)
+        lookup = await client.get(f"{base}/session?project_id={ids['project']}")
+        assert lookup.status_code == 200, lookup.text
+        assert lookup.json()["home_session_id"] == ids["lead"]
         registered = await client.put(
             f"{base}/session", json={"session_id": ids["lead"]}, headers=as_user(ALICE)
         )
         assert registered.status_code == 200, registered.text
         assert (await client.get(f"{base}/session")).json()["session_id"] == ids["lead"]
+
+        # The Home authorization belongs to this Space, never another Space owned by Alice.
+        unrelated = await client.put(
+            f"/v1/spaces/{different['space']}/session", json={"session_id": ids["lead"]}
+        )
+        assert unrelated.status_code == 403, unrelated.text
+        revision = await client.post(
+            f"{base}/revisions",
+            json={"html": "<main>Home</main>", "sdk_version": 1, "actions": [_ACTION]},
+        )
+        assert revision.status_code == 201, revision.text
+        publication = await client.post(
+            f"{base}/publish", json={"revision_id": revision.json()["id"], "if_version": None}
+        )
+        assert publication.status_code == 200, publication.text
+        action_body = {
+            "action": "run_card",
+            "params": {"cardId": "first"},
+            "operation_id": "home-action",
+        }
+        action = await client.post(f"{base}/actions", json=action_body)
+        assert action.status_code == 201, action.text
+        delivery = await client.post(
+            f"{base}/actions/{action.json()['id']}/delivery", json={"session_id": ids["lead"]}
+        )
+        assert delivery.status_code == 200, delivery.text
+        replay = await client.post(f"{base}/actions", json=action_body)
+        assert replay.status_code == 201, replay.text
+        assert replay.json()["delivered"] is True
+
+        # Changing the linked Home invalidates this Space's existing registration.
+        from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+
+        settings = SqlAlchemyFactorySettingsStore(db_uri)
+        settings.update(
+            ids["project"], actor_user_id=ALICE, changes={"home_space_id": different["space"]}
+        )
+        assert (await client.get(f"{base}/session")).json()["session_id"] is None
+        refused = await client.put(f"{base}/session", json={"session_id": ids["lead"]})
+        assert refused.status_code == 403, refused.text
+        settings.update(
+            ids["project"], actor_user_id=ALICE, changes={"home_space_id": ids["space"]}
+        )
+
+        # Caps and a stale binding also invalidate an existing browser registration.
+        from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+        from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+
+        conversations = SqlAlchemyConversationStore(db_uri)
+        conversations.set_labels(ids["lead"], {TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+        assert (await client.get(f"{base}/session")).json()["session_id"] is None
+        refused = await client.put(f"{base}/session", json={"session_id": ids["lead"]})
+        assert refused.status_code == 403, refused.text
+        conversations.delete_label(ids["lead"], TURN_LEVEL_CAP_LABEL)
+        assert app.state.factory.identities.set_active_session(
+            ids["project"], LEAD_IDENTITY_UUID, None
+        )
+        assert (await client.get(f"{base}/session")).json()["session_id"] is None
+        refused = await client.post(
+            f"{base}/actions/{action.json()['id']}/delivery", json={"session_id": ids["lead"]}
+        )
+        assert refused.status_code == 403, refused.text
+        assert app.state.factory.identities.set_active_session(
+            ids["project"], LEAD_IDENTITY_UUID, ids["lead"]
+        )
 
         # Once the router session is shared with an editor, it is no longer eligible: the lookup
         # routes nowhere, and the viewer's registration of it stops taking actions.
@@ -1028,6 +1098,10 @@ async def test_a_home_lookup_names_the_router_session_and_registers_nothing(
         refused = (await client.get(f"{base}/session?project_id={ids['project']}")).json()
         assert refused["home_session_id"] is None
         assert (await client.get(f"{base}/session")).json()["session_id"] is None
+        refused_delivery = await client.post(
+            f"{base}/actions/{action.json()['id']}/delivery", json={"session_id": ids["lead"]}
+        )
+        assert refused_delivery.status_code == 403, refused_delivery.text
 
 
 async def test_viewers_read_only_the_published_revision(client: httpx.AsyncClient) -> None:

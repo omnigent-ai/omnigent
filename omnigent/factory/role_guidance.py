@@ -582,17 +582,41 @@ def _kind_policy_applied(text: str, settings: Mapping[str, Any] | None) -> str:
     return text.replace("### Kind", "### Kind\n" + detail)
 
 
-def home_space_section(home_space_id: str | None) -> str:
-    """The Lead's Home space guidance: build and offer one, or keep the linked one current."""
+def home_space_section(home_space_id: str | None, *, shared: bool | None = None) -> str:
+    """Home guidance; unknown sharing keeps both rules without querying the grant store."""
+    shared_build = (
+        "On a shared project, listing is owner-private: create a new Home candidate with "
+        "`sys_space_create` in this session, keep its id, then call `sys_space_describe` on "
+        "that candidate. Don't reuse or swap in other Spaces found with `sys_space_list`."
+    )
+    private_build = (
+        "On an unshared project, look for a Space you made earlier for this project with "
+        "`sys_space_list` before creating one."
+    )
+    build = shared_build if shared is True else private_build
+    if shared is None:
+        build = f"{private_build} {shared_build}"
+    replacement = (
+        "Replace it only when the owner asks or you rebuild the page as a new Space. "
+        f"{shared_build} Publish the candidate, then link it with "
+        "`omnigent_factory__home_space_set`. "
+    )
+    private_replacement = (
+        "Replace it with another of the owner's published Spaces, using "
+        "`omnigent_factory__home_space_set`, only when the owner asks or you rebuild "
+        "the page as a new Space. "
+    )
+    if shared is False:
+        replacement = private_replacement
+    elif shared is None:
+        replacement = f"On an unshared project: {private_replacement}{replacement}"
     if home_space_id is not None:
         return (
             "## Home space\n"
             f"The project's Home tab shows Space `{home_space_id}`. "
             "Keep it current: publish a new revision of the same Space when the project's "
-            "shape changes and when the owner asks. Prefer that to replacing it. Replace it "
-            "with another of the owner's published Spaces, using "
-            "`omnigent_factory__home_space_set`, only when the owner asks or you rebuild the "
-            "page as a new Space. Never delete it.\n"
+            "shape changes and when the owner asks. Prefer that to replacing it. "
+            f"{replacement}Never delete it.\n"
             "Keep both the page and its data current yourself: record a new point or event "
             "whenever the project makes progress, without waiting for the owner to ask.\n"
             "The `space` skill explains building and publishing. If the Space reads tickets, "
@@ -603,10 +627,7 @@ def home_space_section(home_space_id: str | None) -> str:
         "The project's Home tab shows a Space. Build one only while none is linked. On a "
         "project still being set up, wait until the owner agrees to a setup plan that "
         "includes it.\n"
-        "- On an unshared project, look for a Space you made earlier for this project with "
-        "`sys_space_list` before creating one. On a shared project, listing is owner-private: "
-        "create a new Home candidate with `sys_space_create`, keep its id, then call "
-        "`sys_space_describe` on that candidate.\n"
+        f"- {build}\n"
         '- Name it "<project name> overview", so you can tell it from another project\'s. '
         "Build a page unique to this project and its mandate, not another view of tickets; "
         "the Board already shows them. For example, build a metric dashboard tracking the "
@@ -639,6 +660,7 @@ def for_session(
     router_id: str | None,
     settings: Mapping[str, Any] | None = None,
     spaces_on: bool = False,
+    shared: bool | None = None,
 ) -> str:
     """The guidance for a session working as *identity*, or as no role.
 
@@ -652,7 +674,7 @@ def for_session(
         text = _kind_policy_applied(LEAD_SKILL, settings)
         if spaces_on:
             home_space_id = home_space_id_or_none((settings or {}).get(HOME_SPACE_SETTING))
-            text = f"{text}\n\n{home_space_section(home_space_id)}"
+            text = f"{text}\n\n{home_space_section(home_space_id, shared=shared)}"
     elif identity.id == router_id:
         text = _kind_policy_applied(ROUTER_GUIDANCE, settings)
     else:

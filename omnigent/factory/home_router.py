@@ -16,8 +16,18 @@ from omnigent.factory.project_settings import (
     factory_settings,
     home_space_id_or_none,
 )
-from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.runtime import LIVE_IDENTITY_LABEL_KEYS, FactoryRuntime
 from omnigent.factory.ticket_store import parse_id
+from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
+from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
+
+HOME_ROUTER_LABEL_KEYS = (
+    *LIVE_IDENTITY_LABEL_KEYS,
+    SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+    TURN_LEVEL_CAP_LABEL,
+    FORWARDED_INPUT_CAP_LABEL,
+)
 
 
 @dataclass(frozen=True)
@@ -33,7 +43,12 @@ class HomeRouter:
 
 
 def home_space_router_session(
-    factory: FactoryRuntime, project_id: str, space_id: str, viewer_id: str
+    factory: FactoryRuntime,
+    project_id: str,
+    space_id: str,
+    viewer_id: str,
+    *,
+    conversation: Conversation | None = None,
 ) -> HomeRouter | None:
     """Return the eligible Home project's live router, or ``None`` when refused.
 
@@ -52,5 +67,7 @@ def home_space_router_session(
         return None
     shared = factory.project_has_other_editors(project)
     # A missing Lead makes the router lookup return None, so no separate Lead check is needed.
-    router = factory.live_router_session(project)
+    router = factory.live_router_session(
+        project, conversation=conversation, label_keys=HOME_ROUTER_LABEL_KEYS
+    )
     return HomeRouter(router, project_input_checked=not shared) if router is not None else None

@@ -899,7 +899,7 @@ class SpaceService:
         on_access_lost: Callable[[str], None] | None = None,
         cached_space: str | None = None,
         on_created: Callable[[str], None] | None = None,
-        home_router: Callable[[str, str, str], Any] | None = None,
+        home_router: Callable[[str, str | None, str, str | None], Any] | None = None,
     ) -> None:
         """
         :param store: Where spaces are kept.
@@ -921,9 +921,9 @@ class SpaceService:
             removed it after a failure: a request that read the space while it was made may
             have cached it half made, and that is dropped.
         :param home_router: Returns the router conversation a project's Home space routes actions
-            to, as ``home_router(space_id, project_id, viewer_id)``, or ``None`` when the project
-            does not route this space to it. Consulted only for a space-session lookup that names
-            a project; any exception, including the eligibility check, counts as no route.
+            to, as ``home_router(space_id, project_id, viewer_id, session_id)``, or ``None``.
+            Without a project, resolve it from the target session and reuse that conversation.
+            Any exception, including the eligibility check, counts as no route.
         """
         self.store = store
         self.access = access
@@ -2269,7 +2269,11 @@ class SpaceService:
             hidden = [value for value in hidden if value != app_id]
             # Shown beside a session whose agent can't do the viewer's space work (someone
             # else's, or shared with edit access), it only shows the space there.
-            if permissions.publish and handles_actions and self._takes_actions(session_id):
+            if (
+                permissions.publish
+                and handles_actions
+                and self._takes_space_actions(space, permissions, session_id)
+            ):
                 self._register_space_session(space, session_id)
         elif app_id in shown:
             shown = [value for value in shown if value != app_id]
@@ -2894,14 +2898,19 @@ class SpaceService:
         home_id, checked_project_id = home if home is not None else (None, None)
         # A session the Home check just validated needs no second check for the registration.
         result = self._registered_space_session(
-            space, validated=home_id, checked_project_id=checked_project_id
+            space, permissions, validated=home_id, checked_project_id=checked_project_id
         )
         if project_id is not None:
             result["home_session_id"] = home_id
         return result
 
     def _registered_space_session(
-        self, space: Space, *, validated: str | None = None, checked_project_id: str | None = None
+        self,
+        space: Space,
+        permissions: SpacePermissions,
+        *,
+        validated: str | None = None,
+        checked_project_id: str | None = None,
     ) -> dict:
         record = self._viewer_record(space)
         if record is None:
@@ -2910,7 +2919,9 @@ class SpaceService:
         if (
             isinstance(session_id, str)
             and session_id != validated
-            and not self._takes_actions(session_id, checked_project_id=checked_project_id)
+            and not self._takes_space_actions(
+                space, permissions, session_id, checked_project_id=checked_project_id
+            )
         ):
             # A deleted or archived session, or one since shared with edit access, no longer
             # takes the space's work; the next one started from the space replaces it.
@@ -2918,7 +2929,12 @@ class SpaceService:
         return {"session_id": session_id, "version": record.version}
 
     def _home_session(
-        self, space: Space, permissions: SpacePermissions, project_id: str
+        self,
+        space: Space,
+        permissions: SpacePermissions,
+        project_id: str | None,
+        *,
+        session_id: str | None = None,
     ) -> tuple[str, str | None] | None:
         """The Home router session and its already-checked project, or ``None`` when refused.
 
@@ -2927,10 +2943,12 @@ class SpaceService:
         if self._home_router is None or not permissions.publish:
             return None
         try:
-            found = self._home_router(space.id, project_id, self.viewer.user_id)
+            found = self._home_router(space.id, project_id, self.viewer.user_id, session_id)
             if found is None:
                 return None
             router = found.conversation
+            if session_id is not None and router.id != session_id:
+                return None
             # The resolver verified this project's live router role. Project shares don't
             # disqualify that role; its direct session grants still need checking.
             if self.sessions is not None and not self.sessions.home_eligible(
@@ -2944,6 +2962,23 @@ class SpaceService:
             return None
         return (session_id, checked_project_id) if isinstance(session_id, str) else None
 
+    def _takes_space_actions(
+        self,
+        space: Space,
+        permissions: SpacePermissions,
+        session_id: str,
+        *,
+        checked_project_id: str | None = None,
+    ) -> bool:
+        # Resolve from the session for clients that send only session_id. Never persist
+        # an authorization: Home, router binding, caps and grants are checked on each request.
+        if checked_project_id is not None:
+            return self._takes_actions(session_id, checked_project_id=checked_project_id)
+        home = self._home_session(space, permissions, None, session_id=session_id)
+        if home is not None:
+            return True
+        return self._takes_actions(session_id, checked_project_id=checked_project_id)
+
     def _takes_actions(self, session_id: str, *, checked_project_id: str | None = None) -> bool:
         return self.sessions is None or self.sessions.takes_actions(
             session_id, checked_project_id=checked_project_id
@@ -2955,7 +2990,7 @@ class SpaceService:
         self._require(permissions, "publish")
         session_id = _session_id(body.get("session_id"))
         self._require_session(session_id)
-        if not self._takes_actions(session_id):
+        if not self._takes_space_actions(space, permissions, session_id):
             raise SpaceError(
                 "PERMISSION_DENIED",
                 "That session can't do this space's actions: use one of your own sessions "
@@ -3181,6 +3216,10 @@ class SpaceService:
         viewer = self._viewer_record(space)
         if viewer is None or viewer.value.get("session_id") != session_id:
             raise InvalidInput("Deliver actions only to your registered space session")
+        if not self._takes_space_actions(space, permissions, session_id):
+            raise SpaceError(
+                "PERMISSION_DENIED", "That session can't do this space's actions", 403
+            )
         open_records = self._open_records(viewer)
         record = next((record for record in open_records if record.get("id") == action_id), None)
         if record is None:
