@@ -1,7 +1,10 @@
 import { useState } from "react";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { useSidebarDisplayPagination } from "./useSidebarDisplayPagination";
+import {
+  SIDEBAR_PAGES_PER_CLICK,
+  useSidebarDisplayPagination,
+} from "./useSidebarDisplayPagination";
 
 afterEach(cleanup);
 const rows = Array.from({ length: 100 }, (_, i) => i);
@@ -134,43 +137,55 @@ it.each([undefined, false, 0, -1, 1.5, Infinity] as const)(
   },
 );
 
-it.each([true, false])(
-  "skips pages with no listed rows after one click (visible tail: %s)",
-  async (visibleTail) => {
-    const pages = [[0, 1], [2, 3], visibleTail ? [4] : []];
-    const fetch = vi.fn();
-    const { result } = renderHook(() => {
-      const [page, setPage] = useState(0);
-      return useSidebarDisplayPagination(
-        pages.slice(0, page + 1).flat(),
-        "project",
-        2,
-        page < pages.length - 1,
-        async () => {
-          fetch();
-          setPage((value) => value + 1);
-        },
-        -1,
-        (row) => row !== 2 && row !== 3,
-        page,
-      );
-    });
-    expect(fetch).not.toHaveBeenCalled();
-    await act(async () => result.current.loadMore());
-    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
-    expect(result.current.rows).toEqual(pages.flat());
-    expect(result.current.hasMore).toBe(false);
-  },
-);
+it.each([
+  { later: [[4]], rows: [0, 1, 2, 3, 4], hasMore: false },
+  { later: [[]], rows: [0, 1, 2, 3], hasMore: false },
+  { later: [[4], [5]], rows: [0, 1, 2, 3, 4], hasMore: true },
+])("skips pages with no listed rows after one click (later pages: $later)", async (outcome) => {
+  const pages = [[0, 1], [2, 3], ...outcome.later];
+  const fetch = vi.fn();
+  const { result } = renderHook(() => {
+    const [page, setPage] = useState(0);
+    return useSidebarDisplayPagination(
+      pages.slice(0, page + 1).flat(),
+      "project",
+      2,
+      page < pages.length - 1,
+      async () => {
+        fetch();
+        setPage((value) => value + 1);
+      },
+      -1,
+      (row) => row !== 2 && row !== 3,
+      page,
+    );
+  });
+  expect(fetch).not.toHaveBeenCalled();
+  await act(async () => result.current.loadMore());
+  // A listed row or the last page ends the walk.
+  await waitFor(() => expect(result.current.rows).toEqual(outcome.rows));
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(result.current.hasMore).toBe(outcome.hasMore);
+  expect(result.current.isLoadingMore).toBe(false);
+});
 
-it.each([undefined, 0])(
-  "fetches one page per click when rows change without a new backend page (page version: %s)",
-  async (pageVersion) => {
-    let resolvePage: () => void = () => undefined;
+it.each([
+  { pageVersion: undefined, settle: "resolve" },
+  // A refetch cancels the page fetch, which then resolves without a page.
+  { pageVersion: 0, settle: "resolve" },
+  { pageVersion: 0, settle: "isError" },
+  { pageVersion: 0, settle: "reject" },
+] as const)(
+  "fetches once when a click adds no backend page and allows another click (page version: $pageVersion, $settle)",
+  async ({ pageVersion, settle }) => {
+    let settlePage: () => void = () => undefined;
     const fetch = vi.fn(
       () =>
-        new Promise<void>((resolve) => {
-          resolvePage = resolve;
+        new Promise<{ isError: boolean }>((resolve, reject) => {
+          settlePage = () =>
+            settle === "reject"
+              ? reject(new Error("offline"))
+              : resolve({ isError: settle === "isError" });
         }),
     );
     const { result, rerender } = renderHook(
@@ -178,21 +193,32 @@ it.each([undefined, 0])(
         useSidebarDisplayPagination(listRows, "list", 2, true, fetch, -1, undefined, pageVersion),
       { initialProps: { listRows: [0, 1] } },
     );
-    act(() => void result.current.loadMore());
-    // A cache update re-memoises the rows before the requested page lands.
+    let click: unknown;
+    act(() => {
+      click = result.current.loadMore();
+    });
+    // A cache update re-memoises the rows before the requested page settles.
     rerender({ listRows: [0, 1] });
     rerender({ listRows: [0, 1] });
-    await act(async () => resolvePage());
+    await act(async () => {
+      settlePage();
+      await Promise.resolve(click).catch(() => undefined);
+    });
+    if (settle === "reject") await expect(click).rejects.toThrow("offline");
     expect(fetch).toHaveBeenCalledTimes(1);
+    expect(result.current.isLoadingMore).toBe(false);
+    act(() => void Promise.resolve(result.current.loadMore()).catch(() => undefined));
+    expect(fetch).toHaveBeenCalledTimes(2);
   },
 );
 
-it("bounds a click's page walk and allows another click to continue", async () => {
+it("bounds a click's page walk and lets another click reach a later row", async () => {
   const fetch = vi.fn();
+  const lastHiddenPage = SIDEBAR_PAGES_PER_CLICK + 4;
   const { result } = renderHook(() => {
     const [page, setPage] = useState(0);
     return useSidebarDisplayPagination(
-      [],
+      page > lastHiddenPage ? ["late"] : [],
       "project",
       2,
       true,
@@ -206,20 +232,36 @@ it("bounds a click's page walk and allows another click to continue", async () =
     );
   });
   await act(async () => result.current.loadMore());
-  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(20));
+  await waitFor(() => expect(result.current.isLoadingMore).toBe(false));
+  expect(fetch).toHaveBeenCalledTimes(SIDEBAR_PAGES_PER_CLICK);
+  expect(result.current.rows).toEqual([]);
   expect(result.current.hasMore).toBe(true);
   await act(async () => result.current.loadMore());
-  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(40));
+  await waitFor(() => expect(result.current.rows).toEqual(["late"]));
+  expect(fetch).toHaveBeenCalledTimes(lastHiddenPage + 1);
+  expect(result.current.isLoadingMore).toBe(false);
 });
 
-it("does not continue a page walk after the folder scope changes", async () => {
-  const fetch = vi.fn().mockResolvedValue(undefined);
+it("ends a pending page walk when the folder scope changes", async () => {
+  const resolvers: (() => void)[] = [];
+  const fetch = vi.fn(
+    () =>
+      new Promise<void>((resolve) => {
+        resolvers.push(resolve);
+      }),
+  );
   const { result, rerender } = renderHook(
     ({ scope, page }) =>
       useSidebarDisplayPagination([], scope, 2, true, fetch, -1, undefined, page),
     { initialProps: { scope: "expanded", page: 1 } },
   );
-  await act(async () => result.current.loadMore());
+  act(() => void result.current.loadMore());
+  expect(result.current.isLoadingMore).toBe(true);
   rerender({ scope: "collapsed", page: 2 });
-  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(result.current.isLoadingMore).toBe(false);
+  // The old scope's fetch settling later neither continues nor ends the new scope's walk.
+  act(() => void result.current.loadMore());
+  await act(async () => resolvers[0]());
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(result.current.isLoadingMore).toBe(true);
 });

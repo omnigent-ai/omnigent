@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+/** Most backend pages one Show more click fetches while looking for a listed row. */
+export const SIDEBAR_PAGES_PER_CLICK = 20;
+
 /**
  * Page the display independently of the retained cache and backend page size.
  * The window grows by whole pages to keep the row at `revealIndex` visible.
@@ -42,39 +45,68 @@ export function useSidebarDisplayPagination<T>(
   const hasCachedRows = listedIndexes.length > limit;
   const pageVersionRef = useRef(pageVersion);
   pageVersionRef.current = pageVersion;
+  const fetchIdRef = useRef(0);
   const [pending, setPending] = useState<{
     key: string;
     listedCount: number;
-    pageVersion: unknown;
+    pageVersion: number | undefined;
     remaining: number;
+    fetchId: number;
+    settled: boolean;
   } | null>(null);
-  const fetchPage = useCallback(() => {
-    const page = fetchNextPage();
-    if (!page || typeof page !== "object" || !("then" in page)) return page;
-    return Promise.resolve(page).then(
-      (result) => {
-        if (result && typeof result === "object" && "isError" in result && result.isError)
-          setPending(null);
-        return result;
-      },
-      () => setPending(null),
-    );
-  }, [fetchNextPage]);
+  const fetchWalkPage = useCallback(
+    (walk: {
+      key: string;
+      listedCount: number;
+      pageVersion: number | undefined;
+      remaining: number;
+    }) => {
+      const fetchId = ++fetchIdRef.current;
+      setPending({ ...walk, fetchId, settled: false });
+      // Only this fetch's own outcome may end the walk; a later fetch owns it after that.
+      const settle = (failed: boolean) =>
+        setPending((current) =>
+          current?.fetchId !== fetchId ? current : failed ? null : { ...current, settled: true },
+        );
+      const page = fetchNextPage();
+      if (!page || typeof page !== "object" || !("then" in page)) {
+        settle(false);
+        return page;
+      }
+      return Promise.resolve(page).then(
+        (result) => {
+          settle(
+            Boolean(result && typeof result === "object" && "isError" in result && result.isError),
+          );
+          return result;
+        },
+        (error: unknown) => {
+          settle(true);
+          throw error;
+        },
+      );
+    },
+    [fetchNextPage],
+  );
   useEffect(() => {
     if (!pending) return;
     if (pending.key !== key || listedIndexes.length > pending.listedCount || !hasNextPage) {
       setPending(null);
       return;
     }
-    // Continue only after a fetched page arrives, even if all its rows were filtered out.
-    if (pending.pageVersion === pageVersion) return;
+    if (pending.pageVersion === pageVersion) {
+      // A fetch that settled without a page (e.g. cancelled by a refetch) ends the walk.
+      if (pending.settled) setPending(null);
+      return;
+    }
     if (pending.remaining === 0) {
       setPending(null);
       return;
     }
-    setPending({ ...pending, pageVersion, remaining: pending.remaining - 1 });
-    void fetchPage();
-  }, [pending, key, listedIndexes.length, hasNextPage, pageVersion, fetchPage]);
+    void Promise.resolve(
+      fetchWalkPage({ ...pending, pageVersion, remaining: pending.remaining - 1 }),
+    ).catch(() => undefined);
+  }, [pending, key, listedIndexes.length, hasNextPage, pageVersion, fetchWalkPage]);
   const loadMore = useCallback(() => {
     if (pending?.key === key) return;
 
@@ -83,17 +115,24 @@ export function useSidebarDisplayPagination<T>(
     }
     // Reveal retained rows before requesting another backend page.
     if (hasCachedRows || !hasNextPage) return;
-    if (pageSize !== undefined && pageVersionRef.current !== undefined) {
-      // One click walks at most twenty server pages; a later click can continue.
-      setPending({
-        key,
-        listedCount: listedIndexes.length,
-        pageVersion: pageVersionRef.current,
-        remaining: 19,
-      });
-    }
-    return fetchPage();
-  }, [pageSize, key, limit, listedIndexes.length, hasCachedRows, hasNextPage, fetchPage, pending]);
+    if (pageSize === undefined || pageVersionRef.current === undefined) return fetchNextPage();
+    return fetchWalkPage({
+      key,
+      listedCount: listedIndexes.length,
+      pageVersion: pageVersionRef.current,
+      remaining: SIDEBAR_PAGES_PER_CLICK - 1,
+    });
+  }, [
+    pageSize,
+    key,
+    limit,
+    listedIndexes.length,
+    hasCachedRows,
+    hasNextPage,
+    fetchNextPage,
+    fetchWalkPage,
+    pending,
+  ]);
   return {
     rows: visibleRows,
     hasMore: hasCachedRows || hasNextPage,

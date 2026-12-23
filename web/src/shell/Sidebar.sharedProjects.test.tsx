@@ -201,14 +201,13 @@ function renderSharedProjects(
         const visibility = url.searchParams.get("visibility");
         if (url.searchParams.has("project"))
           return Response.json(
-            sharing.ownedProjectPages[url.searchParams.get("after") ?? "first"] ??
-              (url.searchParams.get("project") === namesake.name
-                ? {
-                    ...page(sharing.ownedProjectSessions),
-                    has_more: sharing.ownedProjectCursor !== null,
-                    last_id: sharing.ownedProjectCursor,
-                  }
-                : page([])),
+            url.searchParams.get("project") === namesake.name
+              ? (sharing.ownedProjectPages[url.searchParams.get("after") ?? "first"] ?? {
+                  ...page(sharing.ownedProjectSessions),
+                  has_more: sharing.ownedProjectCursor !== null,
+                  last_id: sharing.ownedProjectCursor,
+                })
+              : page([]),
           );
         body = page(
           visibility === "archived"
@@ -1714,55 +1713,51 @@ it.each(["rename", "delete", "create"] as const)(
   },
 );
 
-it.each([true, false])(
-  "walks hidden role and worker pages on one folder click (visible tail: %s)",
-  async (visibleTail) => {
-    const { namesake, mine, sharing } = renderSharedProjects("all", true);
-    sharing.ownedFactory = true;
-    const idle = wireListRow("hidden-role", {
+it("walks hidden role and worker pages on one folder click", async () => {
+  const { namesake, mine, sharing } = renderSharedProjects("all", true);
+  sharing.ownedFactory = true;
+  const idle = wireListRow("hidden-role", {
+    project_id: namesake.id,
+    owner: mine.owner,
+    labels: { "omnigent.project_identity_id": "reviewer" },
+  });
+  const worker = wireListRow("hidden-worker", {
+    project_id: namesake.id,
+    owner: mine.owner,
+    parent_session_id: idle.id,
+  });
+  sharing.ownedIdentities = [{ id: "reviewer", name: "Reviewer", active_session_id: idle.id }];
+  const first = Array.from({ length: 5 }, (_, index) =>
+    wireListRow(`visible-${index}`, {
       project_id: namesake.id,
       owner: mine.owner,
-      labels: { "omnigent.project_identity_id": "reviewer" },
-    });
-    const worker = wireListRow("hidden-worker", {
-      project_id: namesake.id,
-      owner: mine.owner,
-      parent_session_id: idle.id,
-    });
-    sharing.ownedIdentities = [{ id: "reviewer", name: "Reviewer", active_session_id: idle.id }];
-    const first = Array.from({ length: 5 }, (_, index) =>
-      wireListRow(`visible-${index}`, {
-        project_id: namesake.id,
-        owner: mine.owner,
-        updated_at: 100 - index,
-      }),
-    );
-    const tail = wireListRow("visible-tail", {
-      project_id: namesake.id,
-      owner: mine.owner,
-      updated_at: 1,
-    });
-    sharing.ownedProjectPages = {
-      first: { data: first, has_more: true, last_id: "hidden-page" },
-      "hidden-page": { data: [idle, worker], has_more: true, last_id: "last-page" },
-      "last-page": { data: visibleTail ? [tail] : [], has_more: false, last_id: null },
-    };
-    await screen.findByText(mine.title);
-    act(() => {
-      client.setQueryData(factoryKeys.settings(namesake.id), { enabled: true });
-      client.setQueryData(factoryKeys.identities(namesake.id), { data: sharing.ownedIdentities });
-    });
-    const header = await screen.findByRole("button", { name: namesake.name });
-    fireEvent.click(header.querySelector("[data-section-toggle]")!);
-    const folder = within(header.closest("section")!);
-    await folder.findByText(first[4].title!);
-    expect(sharing.sessionRequests.filter((path) => path.includes("after="))).toHaveLength(0);
-    fireEvent.click(folder.getByTestId("project-show-more"));
-    await waitFor(() => expect(folder.queryByTestId("project-show-more")).toBeNull());
-    expect(sharing.sessionRequests.filter((path) => path.includes("after="))).toHaveLength(2);
-    expect(folder.queryByText(idle.title!)).toBeNull();
-    expect(folder.queryByText(worker.title!)).toBeNull();
-    if (visibleTail) expect(folder.getByText(tail.title!)).toBeVisible();
-    else expect(folder.queryByText(tail.title!)).toBeNull();
-  },
-);
+      updated_at: 100 - index,
+    }),
+  );
+  const tail = wireListRow("visible-tail", {
+    project_id: namesake.id,
+    owner: mine.owner,
+    updated_at: 1,
+  });
+  sharing.ownedProjectPages = {
+    first: { data: first, has_more: true, last_id: "hidden-page" },
+    "hidden-page": { data: [idle, worker], has_more: true, last_id: "last-page" },
+    "last-page": { data: [tail], has_more: false, last_id: null },
+  };
+  await screen.findByText(mine.title);
+  act(() => {
+    client.setQueryData(factoryKeys.settings(namesake.id), { enabled: true });
+    client.setQueryData(factoryKeys.identities(namesake.id), { data: sharing.ownedIdentities });
+  });
+  const header = await screen.findByRole("button", { name: namesake.name });
+  fireEvent.click(header.querySelector("[data-section-toggle]")!);
+  const folder = within(header.closest("section")!);
+  await folder.findByText(first[4].title!);
+  expect(sharing.sessionRequests.filter((path) => path.includes("after="))).toHaveLength(0);
+  fireEvent.click(folder.getByTestId("project-show-more"));
+  await waitFor(() => expect(folder.queryByTestId("project-show-more")).toBeNull());
+  expect(sharing.sessionRequests.filter((path) => path.includes("after="))).toHaveLength(2);
+  expect(folder.queryByText(idle.title!)).toBeNull();
+  expect(folder.queryByText(worker.title!)).toBeNull();
+  expect(folder.getByText(tail.title!)).toBeVisible();
+});
