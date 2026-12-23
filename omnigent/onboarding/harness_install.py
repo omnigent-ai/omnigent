@@ -1493,8 +1493,18 @@ def install_harness_cli(key: str) -> bool:
 
 # Login-probe budget for a launcher's first (cold) attempt; see harness_cli_logged_in.
 LAUNCHER_PROBE_TIMEOUT_S = 30.0
-# Launchers probed once in this process; later probes use the caller's budget.
-_PROBED_LAUNCHERS: set[str] = set()
+
+
+class _LauncherFirstProbe:
+    """A launcher's first login probe, whose verdict concurrent callers share."""
+
+    def __init__(self) -> None:
+        self.finished = threading.Event()
+        self.logged_in = False
+
+
+# Each launcher's first probe in this process; later probes use the caller's budget.
+_LAUNCHER_FIRST_PROBES: dict[str, _LauncherFirstProbe] = {}
 
 
 def _claude_launcher_override(key: str) -> str | None:
@@ -1570,7 +1580,9 @@ def harness_cli_logged_in(
     Positive verdicts are cached for :data:`_LOGIN_PROBE_CACHE_TTL_S`
     seconds per ``(key, binary)`` so readiness refreshes don't exec the
     vendor CLI on every pass; negative verdicts are never cached, and
-    :func:`harness_logout` invalidates the key's entries.
+    :func:`harness_logout` invalidates the key's entries. A launcher's first
+    probe gets :data:`LAUNCHER_PROBE_TIMEOUT_S`; concurrent callers wait for
+    it and share its verdict instead of starting their own.
 
     :param key: A harness family, e.g. ``"anthropic"`` (Claude),
         ``"openai"`` (Codex), or ``"gemini"`` (Antigravity, via ``agy models``).
@@ -1593,10 +1605,6 @@ def harness_cli_logged_in(
     )
     if binary is None:
         return False
-    if launcher is not None and launcher not in _PROBED_LAUNCHERS:
-        # A launcher's first run may set itself up (auth refresh, local proxy) before
-        # answering; only that attempt gets the longer budget, even if it times out.
-        timeout = max(timeout, LAUNCHER_PROBE_TIMEOUT_S)
     probe_cwd = _cli_probe_cwd()
     if probe_cwd is not None and not os.path.isabs(binary):
         # The daemon's starting cwd is gone, so the probe would run under a
@@ -1608,12 +1616,57 @@ def harness_cli_logged_in(
     # refresh is the ambient storm. Negatives always re-probe so a login
     # made a moment ago is seen immediately.
     cache_key = (key, binary)
+    first_probe: _LauncherFirstProbe | None = None
+    owns_first_probe = False
     with _PROBE_CACHE_LOCK:
         if time.monotonic() < _LOGIN_PROBE_CACHE.get(cache_key, 0.0):
             return True
+        if launcher is not None:
+            first_probe = _LAUNCHER_FIRST_PROBES.get(launcher)
+            if first_probe is None:
+                first_probe = _LAUNCHER_FIRST_PROBES[launcher] = _LauncherFirstProbe()
+                owns_first_probe = True
+    if owns_first_probe:
+        # A launcher's first run may set itself up (auth refresh, local proxy) before
+        # answering; only that attempt gets the longer budget, even if it times out.
+        timeout = max(timeout, LAUNCHER_PROBE_TIMEOUT_S)
+    elif first_probe is not None and not first_probe.finished.is_set():
+        # Readiness probes several Claude harness keys at once; they share that attempt.
+        first_probe.finished.wait()
+        return first_probe.logged_in
+    logged_in = False
+    try:
+        logged_in = _status_command_reports_login(
+            [binary, *spec.status_args], spec.login_status_key, timeout, probe_cwd
+        )
+        if logged_in:
+            with _PROBE_CACHE_LOCK:
+                if len(_LOGIN_PROBE_CACHE) >= _PROBE_CACHE_MAX_ENTRIES:
+                    _LOGIN_PROBE_CACHE.clear()
+                _LOGIN_PROBE_CACHE[cache_key] = time.monotonic() + _LOGIN_PROBE_CACHE_TTL_S
+    finally:
+        if owns_first_probe and first_probe is not None:
+            first_probe.logged_in = logged_in
+            first_probe.finished.set()
+    return logged_in
+
+
+def _status_command_reports_login(
+    command: list[str], status_key: str | None, timeout: float, probe_cwd: str | None
+) -> bool:
+    """Run a harness CLI's login status command once and return its verdict.
+
+    :param command: The executable and its status arguments, e.g.
+        ``["claude", "auth", "status"]``.
+    :param status_key: The spec's ``login_status_key``, or ``None`` when the
+        exit code decides.
+    :param timeout: Seconds to wait for the status subprocess.
+    :param probe_cwd: Working directory for the probe, or ``None`` to inherit it.
+    :returns: ``True`` when the status command reports a usable login.
+    """
     try:
         result = run_isolated(
-            [binary, *spec.status_args],
+            command,
             timeout=timeout,
             # Concurrent probes must not change or restore a shared terminal's input mode.
             stdin=subprocess.DEVNULL,
@@ -1623,26 +1676,17 @@ def harness_cli_logged_in(
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
-    finally:
-        if launcher is not None:
-            _PROBED_LAUNCHERS.add(launcher)
     # Dispatch is explicit per spec: a harness that publishes a JSON status
     # object names its boolean field in ``login_status_key`` (Claude
     # ``loggedIn`` / Cursor ``isAuthenticated``). When that key is unset the
     # harness has no JSON verdict (Codex's human line, agy's model list), so the
     # exit code is authoritative and stdout is never parsed — output that merely
     # happens to be JSON can't flip the verdict.
-    status_key = spec.login_status_key
     logged_in = result.returncode == 0
     if status_key is not None:
         payload = _status_json(result.stdout)
         if isinstance(payload, dict) and status_key in payload:
             logged_in = bool(payload[status_key])
-    if logged_in:
-        with _PROBE_CACHE_LOCK:
-            if len(_LOGIN_PROBE_CACHE) >= _PROBE_CACHE_MAX_ENTRIES:
-                _LOGIN_PROBE_CACHE.clear()
-            _LOGIN_PROBE_CACHE[cache_key] = time.monotonic() + _LOGIN_PROBE_CACHE_TTL_S
     return logged_in
 
 

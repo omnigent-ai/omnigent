@@ -947,10 +947,11 @@ def _sdk_harness_availability(canonical: str) -> HarnessAvailability:
         _claude_token_env_configured()
         or _claude_managed_gateway_configured()
         or _claude_code_login_configured()
-        or _claude_launcher_logged_in()
     ):
         return True
     if _databricks_workspace_configured():
+        return True
+    if family == ANTHROPIC_FAMILY and _claude_launcher_logged_in():
         return True
     return HARNESS_NEEDS_AUTH
 
