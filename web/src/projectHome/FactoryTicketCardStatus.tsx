@@ -323,7 +323,6 @@ function StalledNote({
                   : "This router's name can't be mentioned in a comment"
           }
           onClick={(event) => {
-            // Keep the press from reaching card-level handlers.
             event.preventDefault();
             event.stopPropagation();
             if (!canEdit || sent.current || routerName === null || !mentionable) return;

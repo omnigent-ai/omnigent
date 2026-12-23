@@ -596,7 +596,6 @@ function TicketCardLabels({ labels }: { labels: TicketLabel[] }) {
             if (!open) openedByFocus.current = true;
             setOpen(true);
           }}
-          onKeyDown={(event) => event.stopPropagation()}
           onPointerDown={(event) => {
             event.stopPropagation();
             openBeforePress.current = open;

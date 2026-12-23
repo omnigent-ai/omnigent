@@ -9822,6 +9822,17 @@ describe("Factory board retained state", () => {
       "bg-brand-accent/5!",
       "ring-brand-accent/15",
     );
+    const user = userEvent.setup();
+    act(() => card.focus());
+    await user.tab();
+    expect(labelsTrigger).toHaveFocus();
+    expect(screen.getByRole("dialog", { name: "Ticket labels" })).toBeVisible();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: "Ticket labels" })).toBeNull();
+    expect(panel).toBeInTheDocument();
+    expect(labelsTrigger).toHaveFocus();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByTestId("factory-ticket-panel")).toBeNull());
     fireEvent.click(mine);
     expect(mine).toHaveAttribute("aria-current", "true");
     expect(mine.parentElement).toHaveClass(

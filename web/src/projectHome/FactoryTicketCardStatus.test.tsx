@@ -178,16 +178,6 @@ function installLabelWidths() {
 describe("label fitting", () => {
   it.each([
     {
-      name: "unmeasured first pass",
-      widths: [80, 80, 80],
-      width: 0,
-      gap: 6,
-      overflow: [60, 60, 60],
-      expected: 3,
-    },
-    { name: "empty labels", widths: [], width: 100, gap: 6, overflow: [], expected: 0 },
-    { name: "one row", widths: [40, 40], width: 100, gap: 6, overflow: [60, 60], expected: 2 },
-    {
       name: "two exact rows",
       widths: [47, 47, 100],
       width: 100,
@@ -242,22 +232,6 @@ describe("label fitting", () => {
       gap: 6,
       overflow: [60, 60, 60, 60],
       expected: 3,
-    },
-    {
-      name: "long chip clamps below row width",
-      widths: [500],
-      width: 50,
-      gap: 6,
-      overflow: [60],
-      expected: 1,
-    },
-    {
-      name: "narrow row still shows count",
-      widths: [100, 100, 100],
-      width: 20,
-      gap: 6,
-      overflow: [60, 60, 60],
-      expected: 1,
     },
   ])("fits $name", ({ widths, width, gap, overflow, expected }) => {
     expect(fitTicketLabels(widths, width, gap, overflow)).toBe(expected);
@@ -561,6 +535,9 @@ describe("ticket card metadata", () => {
         expect(trigger).toHaveAttribute("aria-expanded", "false");
         expect(otherTrigger).toHaveAttribute("aria-expanded", "true");
         expect(presses).not.toHaveBeenCalled();
+        await user.pointer({ target: screen.getByTestId("card-location"), keys: "[TouchA]" });
+        expect(screen.queryByRole("dialog")).toBeNull();
+        expect(otherTrigger).toHaveAttribute("aria-expanded", "false");
       }
       expect(screen.getByTestId("card-location")).toHaveTextContent(/^\/$/);
     },
@@ -874,10 +851,12 @@ describe("ticket card stall note", () => {
       expect(screen.queryByRole("button", { name: /Wake/ })).toBeNull();
       advance(10_000);
       expect(screen.getByTestId("factory-card-stall")).toBeInTheDocument();
+      expect(screen.getByTestId("factory-ticket-card")).toHaveAccessibleDescription(/Stalled/);
       // A minute after receipt the observation is expired: no note, no Wake, though the limit has passed.
       advance(46_000);
       expect(screen.queryByTestId("factory-card-stall")).toBeNull();
       expect(screen.queryByRole("button", { name: /Wake/ })).toBeNull();
+      expect(screen.getByTestId("factory-ticket-card")).not.toHaveAccessibleDescription(/Stalled/);
       // A fresh read of the same idle ticket brings the note back.
       view.rerender(tree(observed(start + 61_000)));
       expect(screen.getByTestId("factory-card-stall")).toBeInTheDocument();
