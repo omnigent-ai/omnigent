@@ -2566,7 +2566,15 @@ function ProjectFolder({
       ? []
       : heldFolderRows(conversations, activeConversationId, collapsedFamilies);
   const heldIds = new Set(orderSessionFamilies(heldRows, collapsedFamilies).map((row) => row.id));
-  const isHidden = (_row: unknown, index: number) => !heldIds.has(conversations[index].id);
+  const isHidden = (_row: unknown, index: number) =>
+    !heldIds.has(conversations[index].id) &&
+    // Collapsed shared folders no longer watch their cached roster summaries.
+    !(
+      shared &&
+      !expanded &&
+      isFactorySessionSummary(conversations[index]) &&
+      states[index]?.kind === "running"
+    );
   const marker = hiddenRowsMarkerState(
     conversations.filter(isHidden),
     states.filter(isHidden),

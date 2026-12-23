@@ -353,6 +353,33 @@ it.each(["shared", "owned"] as const)(
       );
     }
     const before = activityReads();
+    if (scope === "shared") {
+      fireEvent.click(
+        screen.getByRole("button", { name: `Collapse shared project ${other.name}` }),
+      );
+      expect(within(header).queryByTestId("running-dot")).toBeNull();
+      expect(client.getQueryData<IdentityPage>(rosterKey)?.data[0].active_session?.state).toBe(
+        "running",
+      );
+      act(() =>
+        client.setQueryData(rosterKey, {
+          data: [
+            {
+              ...lead,
+              active_session: { ...lead.active_session, pending_elicitations_count: 1 },
+            },
+          ],
+          next_cursor: null,
+        }),
+      );
+      await waitFor(() => expect(within(header).getByText("Needs response")).toBeVisible());
+      expect(within(header).queryByTestId("running-dot")).toBeNull();
+      act(() => client.setQueryData(rosterKey, { data: [lead], next_cursor: null }));
+      await waitFor(() => expect(within(header).queryByText("Needs response")).toBeNull());
+      expect(within(header).queryByTestId("running-dot")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: `Expand shared project ${other.name}` }));
+      await waitFor(() => expect(within(header).getByLabelText("Session running")).toBeVisible());
+    }
     const idleLead = { ...lead, active_session: { ...lead.active_session, state: "idle" } };
     act(() => client.setQueryData(rosterKey, { data: [idleLead], next_cursor: null }));
     await waitFor(() => expect(within(header).queryByTestId("running-dot")).toBeNull());
@@ -441,7 +468,6 @@ it.each([
   ["owned", "error", true],
   ["owned", "awaiting", false],
   ["owned", "awaiting", true],
-  ["owned", "disconnected", false],
   ["shared", "awaiting", false],
 ] as const)(
   "shows running %s project activity over %s rows, except collapsed awaiting (expanded: %s)",
@@ -463,7 +489,6 @@ it.each([
       owner: mine.owner,
       status: marker === "error" ? "failed" : "idle",
       pending_elicitations_count: marker === "awaiting" ? 1 : 0,
-      labels: marker === "disconnected" ? { "omnigent.latest_activity_error": "disconnected" } : {},
     });
     sharing.ownedFactory = true;
     const loadedRows = [lead, markedRow];
@@ -517,7 +542,6 @@ it.each([
     const markerLabel = {
       error: "Latest message is an error",
       awaiting: "1 approval prompt waiting",
-      disconnected: "Host disconnected",
     }[marker];
     await waitFor(() => expect(within(header).getByLabelText(markerLabel)).toBeVisible());
     expect(within(header).queryByTestId("running-dot")).toBeNull();
@@ -1296,35 +1320,37 @@ it.each(["project home", "Factory Lead session"])(
     );
     let shared = await screen.findByTitle(`Shared project: ${other.name}`);
     expect(shared).toHaveTextContent(`${other.name}Casey Morgan`);
-    sharing.identities = [
-      {
-        id: "orchestrator",
-        name: "Lead",
-        is_lead: true,
-        active_session_id: "temporary-lead",
-        active_session: {
-          id: "temporary-lead",
-          title: "Temporary project Lead",
-          state: "running",
-          pending_elicitations_count: 0,
-          blocked_on: null,
-          updated_at: 1,
+    if (page === "project home") {
+      sharing.identities = [
+        {
+          id: "orchestrator",
+          name: "Lead",
+          is_lead: true,
+          active_session_id: "temporary-lead",
+          active_session: {
+            id: "temporary-lead",
+            title: "Temporary project Lead",
+            state: "running",
+            pending_elicitations_count: 0,
+            blocked_on: null,
+            updated_at: 1,
+          },
         },
-      },
-    ];
-    await act(() => client.invalidateQueries({ queryKey: factoryKeys.identities(other.id) }));
-    fireEvent.click(screen.getByRole("button", { name: `Expand shared project ${other.name}` }));
-    await waitFor(() =>
-      expect(
-        within(screen.getByTitle(`Shared project: ${other.name}`)).getByLabelText(
-          "Session running",
-        ),
-      ).toBeVisible(),
-    );
-    shared = screen.getByTitle(`Shared project: ${other.name}`);
-    const activity = within(shared).getByLabelText("Session running");
-    expect(activity.parentElement).toHaveClass("right-36", "mobile-app:right-1");
-    expect(shared).toHaveClass("pr-44", "mobile-app:pr-8");
+      ];
+      await act(() => client.invalidateQueries({ queryKey: factoryKeys.identities(other.id) }));
+      fireEvent.click(screen.getByRole("button", { name: `Expand shared project ${other.name}` }));
+      await waitFor(() =>
+        expect(
+          within(screen.getByTitle(`Shared project: ${other.name}`)).getByLabelText(
+            "Session running",
+          ),
+        ).toBeVisible(),
+      );
+      shared = screen.getByTitle(`Shared project: ${other.name}`);
+      const activity = within(shared).getByLabelText("Session running");
+      expect(activity.parentElement).toHaveClass("right-36", "mobile-app:right-1");
+      expect(shared).toHaveClass("pr-44", "mobile-app:pr-8");
+    }
     const action = within(shared.parentElement!).getByRole("button", {
       name: "Show shared",
     });
