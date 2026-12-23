@@ -12036,6 +12036,60 @@ describe("NewChatLandingScreen custom-agent sandbox gating", () => {
     ).toBeVisible();
     expect(authenticatedFetchMock).not.toHaveBeenCalled();
   });
+
+  it("blocks submit for an authored agent whose harness the profile doesn't ship", async () => {
+    vi.mocked(fetchSandboxProfiles).mockResolvedValue({
+      profiles: [
+        {
+          id: "build",
+          name: "Build image",
+          description: "",
+          provider: "agent_sandbox",
+          revision: "rev-1",
+          harnesses: ["claude-native", "codex-native"],
+        },
+      ],
+      managed_providers: ["agent_sandbox"],
+      default_profile_ids: { agent_sandbox: "build" },
+      next_cursor: null,
+    });
+    // openai-agents has no Agent SDK menu label, so the check can't rely on that catalog.
+    mockAgents([
+      ...DEFAULT_LANDING_AGENTS,
+      testAgent("a4", "researcher", {
+        display_name: "Researcher",
+        harness: "openai-agents",
+        builtin: false,
+        mine: true,
+      }),
+    ]);
+    authenticatedFetchMock.mockResolvedValue(new Response(JSON.stringify({ id: "conv_gated" })));
+    renderLanding({
+      features: { sandbox_profiles: true },
+      managed_sandboxes_enabled: true,
+      sandbox_provider: "agent_sandbox",
+      sandbox_providers: ["agent_sandbox"],
+    });
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-custom-agents"));
+    fireEvent.click(await screen.findByTestId("new-chat-landing-agent-a4"));
+    closeMenu();
+    await selectSandbox();
+    expect(
+      await screen.findByRole("button", { name: "Sandbox profile: Build image" }),
+    ).toBeVisible();
+
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "research it" },
+    });
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeDisabled());
+    expect(
+      screen.getByText(
+        "Researcher isn't installed on the Build image sandbox profile. Choose another harness or profile.",
+      ),
+    ).toBeVisible();
+    expect(authenticatedFetchMock).not.toHaveBeenCalled();
+  });
 });
 
 // ---------------------------------------------------------------------------

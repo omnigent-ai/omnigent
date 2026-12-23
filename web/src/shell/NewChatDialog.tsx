@@ -196,6 +196,7 @@ import {
   isCodexHarness,
   isNativeCursorHarness,
   isNativeOpenCodeHarness,
+  isSdkHarness,
   MIN_TMUX_VERSION,
   skillInvocationPrefix,
   supportsNativeShellInput,
@@ -4256,13 +4257,15 @@ function NewChatLandingContent({
     return declared ? new Set(declared.map(canonicalHarness)) : null;
   }, [sandboxSelected, currentSandboxProfile]);
   const sandboxProfileName = currentSandboxProfile?.name;
-  // Gates only harnesses the client can name: native-registry rows and SDK labels. Plugin
-  // and acp:<slug> ids stay ungated here; the server checks the same list at create.
+  // Gates only harnesses the client can name: native-registry rows, in-process SDK
+  // harnesses and SDK labels. Plugin and acp:<slug> ids stay ungated here; the server
+  // checks the same list at create.
   const profileGatedHarness = useCallback(
     (harness: string | null | undefined): string | null => {
       if (!harness || harness === AUTO_HARNESS_ID) return null;
       const canonical = canonicalHarness(harness);
       return nativeCodingAgentForHarness(canonical) ||
+        isSdkHarness(canonical) ||
         Object.hasOwn(brainHarnessLabelsAll, canonical)
         ? canonical
         : null;

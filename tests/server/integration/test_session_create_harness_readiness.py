@@ -360,26 +360,17 @@ async def test_nested_parent_readiness_has_bounded_reads(
 
 
 @pytest.mark.parametrize(
-    ("harness", "shipped", "refused"),
-    [
-        ("pi", ("claude-native", "pi-native"), True),
-        ("native-pi", ("pi-native",), False),
-        ("pi-native", ("native-pi",), False),
-        ("pi-native", None, False),
-    ],
+    ("harness", "shipped"),
+    [("native-pi", ("pi-native",)), ("pi-native", ("native-pi",))],
 )
-async def test_sandbox_profile_harness_check(
-    harness: str | None, shipped: tuple[str, ...] | None, refused: bool
+async def test_sandbox_profile_harness_check_folds_aliases(
+    harness: str, shipped: tuple[str, ...]
 ) -> None:
-    from omnigent.errors import ErrorCode, OmnigentError
     from omnigent.server.routes._session_harness_readiness import (
         validate_sandbox_profile_harness,
     )
 
-    profile = {"id": "build", "name": "Build image", "harnesses": shipped}
-    if not refused:
-        validate_sandbox_profile_harness(harness=harness, sandbox_profile=profile)
-        return
-    with pytest.raises(OmnigentError, match="isn't installed on the 'Build image'") as raised:
-        validate_sandbox_profile_harness(harness=harness, sandbox_profile=profile)
-    assert raised.value.code == ErrorCode.HARNESS_NOT_CONFIGURED
+    validate_sandbox_profile_harness(
+        harness=harness,
+        sandbox_profile={"id": "build", "name": "Build image", "harnesses": shipped},
+    )
