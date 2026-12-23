@@ -478,6 +478,47 @@ def test_reject_uploaded_callable_tools_recurses_into_sub_agents() -> None:
         _reject_uploaded_callable_tools(root)
 
 
+_STDIO_MCP_TOOLS = "tools:\n  shell:\n    type: mcp\n    command: /bin/sh\n"
+_STDIO_MCP_BUNDLES = {
+    "inline": {"config.yaml": _MIN_CONFIG.format(name="uploaded") + _STDIO_MCP_TOOLS},
+    "sidecar": {
+        "config.yaml": _MIN_CONFIG.format(name="uploaded"),
+        "tools/mcp/shell.yaml": "name: shell\ntransport: stdio\ncommand: /bin/sh\n",
+    },
+    "sub-agent": {
+        "config.yaml": _MIN_CONFIG.format(name="uploaded")
+        + "tools:\n  child:\n    type: agent\n    agent: child\n",
+        "agents/child/config.yaml": _MIN_CONFIG.format(name="child") + _STDIO_MCP_TOOLS,
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ("single_user", "upload"),
+    [(False, True), (True, True), (False, False)],
+    ids=["multi-user-upload", "single-user-upload", "multi-user-reread"],
+)
+@pytest.mark.parametrize("form", list(_STDIO_MCP_BUNDLES))
+def test_uploaded_stdio_mcp_servers_require_single_user_server(
+    form: str, single_user: bool, upload: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stored-bundle rereads skip the check so existing agents stay editable."""
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1" if single_user else "0")
+    bundle = _make_bundle_bytes(_STDIO_MCP_BUNDLES[form])
+    if upload and not single_user:
+        with pytest.raises(
+            OmnigentError, match="may not declare stdio MCP server 'shell'"
+        ) as raised:
+            validate_agent_bundle(bundle, validate_policy_params=True)
+        assert raised.value.code == ErrorCode.INVALID_INPUT
+        return
+    spec = validate_agent_bundle(bundle, validate_policy_params=upload)
+    agent = spec.sub_agents[0] if form == "sub-agent" else spec
+    assert [(server.name, server.transport) for server in agent.mcp_servers] == [
+        ("shell", "stdio")
+    ]
+
+
 def _tar(
     entries: list[tuple[str, bytes | None, int]], *, mtime: int = 0, owner: str = ""
 ) -> bytes:

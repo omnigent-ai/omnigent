@@ -20,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 from omnigent.db.utils import generate_agent_id, uploaded_agent_id
 from omnigent.errors import SESSION_AGENT_BUNDLE_MISSING_MESSAGE, ErrorCode, OmnigentError
 from omnigent.inner.datamodel import OSEnvSpec
+from omnigent.server.auth import local_single_user_enabled
 from omnigent.spec import AgentSpec, ExtractionError, ToolRuntime, load
 
 if TYPE_CHECKING:
@@ -65,6 +66,25 @@ def _reject_uploaded_callable_tools(spec: AgentSpec) -> None:
             )
     for sub in spec.sub_agents:
         _reject_uploaded_callable_tools(sub)
+
+
+def _reject_uploaded_stdio_mcp_servers(spec: AgentSpec) -> None:
+    """Reject stdio MCP servers in the agent and all sub-agents on a multi-tenant server.
+
+    The runner spawns a stdio ``command`` unsandboxed with its own OS privileges,
+    matching the stdio rule in ``assert_mcp_server_request_safe``.
+    """
+    if local_single_user_enabled():
+        return
+    for server in spec.mcp_servers:
+        if server.transport == "stdio":
+            raise OmnigentError(
+                f"uploaded agent bundle may not declare stdio MCP server {server.name!r}; "
+                "stdio MCP servers are not permitted on this server, use an http transport",
+                code=ErrorCode.INVALID_INPUT,
+            )
+    for sub in spec.sub_agents:
+        _reject_uploaded_stdio_mcp_servers(sub)
 
 
 def _cwd_escapes_workspace(spec_cwd: str) -> bool:
@@ -248,15 +268,18 @@ def validate_agent_bundle(
         single-user servers. ``False`` is for direct trusted in-process callers.
     :param validate_policy_params: When ``True`` (only with
         *enforce_handler_allowlist*), also dry-run ``cel_policy`` expressions,
-        rejecting one that raises on some event type. Set by the upload / create /
-        install entry points. Stored-bundle rereads skip the dry run.
+        rejecting one that raises on some event type, and reject stdio MCP
+        servers unless the server is local single-user. Set by the upload /
+        create / install entry points. Stored-bundle rereads skip both checks.
     :returns: The validated :class:`AgentSpec`.
     :raises OmnigentError: If the bundle is invalid, the spec is
         missing a name, or (when *enforce_handler_allowlist*) a policy
         names an unregistered handler, ``os_env.cwd`` or an
         ``os_env.sandbox`` grant (``read_paths`` / ``write_paths`` /
-        ``write_files``) is an absolute or escaping path, or a tool declares a
-        server-side callable or Python/TS source file.
+        ``write_files``) is an absolute or escaping path, a tool declares a
+        server-side callable or Python/TS source file, or (when
+        *validate_policy_params* on a multi-tenant server) an agent declares a
+        stdio MCP server.
     """
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -293,6 +316,8 @@ def validate_agent_bundle(
         if validate_policy_params:
             # Policies that cannot evaluate on every event type would silently abstain.
             _reject_uploaded_invalid_policy_params(spec)
+            # Stored bundles that predate this check stay editable, so only uploads apply it.
+            _reject_uploaded_stdio_mcp_servers(spec)
 
         # Terminals and nested agents can override the session working directory.
         _reject_uploaded_escaping_cwd(spec)

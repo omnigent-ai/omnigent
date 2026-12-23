@@ -210,10 +210,14 @@ async def test_shared_stdio_policy_preserves_owner_only_removal(
     client: httpx.AsyncClient,
     db_uri: str,
     level: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Shared servers reject stdio registration while owners can remove old entries."""
     initial = _bundle(_mcp_config("stdio"))
+    # Shared servers reject stdio uploads, so store the old entry while stdio is permitted.
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
     session_id, headers = await _create_session(client, db_uri, initial, level)
+    monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER")
     url = f"/v1/sessions/{session_id}/agent/mcp-servers"
     for method, path in (("POST", url), ("PUT", f"{url}/service")):
         response = await client.request(
@@ -332,8 +336,11 @@ async def test_bundle_replacement_requires_owner(
     level: int,
     transport: Literal["http", "stdio"],
     nested: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Only owners may replace a bundle, including prompt-only and nested MCP edits."""
+    if transport == "stdio":
+        monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
     config = _mcp_config(transport)
     initial = _bundle(config, nested=nested)
     session_id, headers = await _create_session(client, db_uri, initial, level)
