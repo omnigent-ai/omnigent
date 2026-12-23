@@ -714,6 +714,7 @@ class ManagedStartupInputs:
     ) -> None:
         self.conversations = conversations
         self.hosts = hosts
+        # The app-bound startup service settles Stop immediately; ordinary turns await receipts.
         self._app = app
         _services.add(self)
         self.dispatch: StartupDispatch | None = None
@@ -1214,6 +1215,12 @@ class ManagedStartupInputs:
         queued: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
         for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
+            if (
+                self._app is None
+                and conv.labels.get(STARTUP_LABEL) == "cancelled"
+                and item.status == "incomplete"
+            ):
+                continue
             entry = {
                 "pending_id": pending_inputs.make_pending_id(session_id, item.id),
                 "content": input_content(item),
@@ -2176,6 +2183,7 @@ class ManagedStartupInputs:
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         if conv is None:
             return
+        cancelled_turn = self._app is None and conv.labels.get(STARTUP_LABEL) == "cancelled"
         # The echo replaces the row, so only an input still awaiting it changes here.
         try:
             if not await asyncio.to_thread(
@@ -2183,8 +2191,10 @@ class ManagedStartupInputs:
                 session_id,
                 item_id,
                 expected="incomplete",
-                status="failed",
-                label_change=LabelChange(STARTUP_LABEL, _unless_stopped),
+                status=None if cancelled_turn else "failed",
+                label_change=LabelChange(STARTUP_LABEL, _unless_stopped)
+                if self._app is not None
+                else None,
             ):
                 return
         except _StartupStopped:
@@ -2194,9 +2204,13 @@ class ManagedStartupInputs:
         else:
             # Its queued bubble now renders from the failed row instead.
             pending_inputs.resolve(session_id, pending_id)
-            await self._report_failure(
-                session_id, f"unconfirmed_{item_id}", _UNCONFIRMED_INPUT_NOTE, publish_status=False
-            )
+            if not cancelled_turn:
+                await self._report_failure(
+                    session_id,
+                    f"unconfirmed_{item_id}",
+                    _UNCONFIRMED_INPUT_NOTE,
+                    publish_status=False,
+                )
         if conv.host_id is not None:
             wake_startup_worker(conv.host_id)
         if (drain := self._drains.get((current_workspace_id(), session_id))) is not None:
@@ -2241,8 +2255,14 @@ class ManagedStartupInputs:
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        if interrupted:
+        if interrupted and self._app is not None:
             await self._close_stopped(session_id, submitted=interrupted)
+        else:
+            for item_id in interrupted:
+                pending_inputs.mark_interrupted(
+                    session_id, [pending_inputs.make_pending_id(session_id, item_id)]
+                )
+                self._watch_receipt(session_id, item_id)
         if (drain := self._drains.get(key)) is not None:
             drain[1].set()
 
@@ -2255,6 +2275,10 @@ class ManagedStartupInputs:
         ):
             return False
         connection = self.hosts.get(conv.host_id) if conv.host_id is not None else None
+        if self._app is None and (
+            connection is None or not connection.registered_with_managed_token
+        ):
+            return False
         if connection is None or connection.registered_with_managed_token:
             await self._close_stopped(conv.id)
         return True
@@ -2303,8 +2327,14 @@ class ManagedStartupInputs:
                 and self._app is not None
                 and _feature_enabled(self._app, Feature.SAVED_MESSAGE_DELIVERY)
             )
-            try:
-                changed = await to_thread_joined(
+            key = (current_workspace_id(), session_id, item.id)
+            pending_id = pending_inputs.make_pending_id(session_id, item.id)
+            receipt = pending_inputs.delivery_attributes_for(session_id, pending_id)
+            sent_at = self._sent_at.get(key)
+            # Detach without cancelling: a rolled-back settlement still needs this deadline.
+            watch = self._receipt_watches.pop(key, None)
+            transition = asyncio.create_task(
+                asyncio.to_thread(
                     self.conversations.transition_pending_input,
                     session_id,
                     item.id,
@@ -2316,21 +2346,45 @@ class ManagedStartupInputs:
                         STARTUP_LABEL, partial(retain_receipt, item, automatic)
                     ),
                 )
+            )
+            try:
+                changed = await await_joined(transition)
             except _StartupResumed:
                 break
+            finally:
+                committed = (
+                    transition.done()
+                    and not transition.cancelled()
+                    and transition.exception() is None
+                    and transition.result()
+                )
+                if committed:
+                    if key not in self._receipt_watches and self._sent_at.get(key) == sent_at:
+                        self._sent_at.pop(key, None)
+                    if automatic:
+                        attempt = receipt.get("delivery_attempt_id")
+                        current = pending_inputs.delivery_attributes_for(session_id, pending_id)
+                        if receipt and current.get("delivery_attempt_id") == attempt:
+                            pending_inputs.resolve(
+                                session_id,
+                                pending_id,
+                                delivery_attempt_id=attempt if isinstance(attempt, str) else None,
+                            )
+                    else:
+                        unconfirmed = unconfirmed or item.id
+                    if watch is not None and watch is not asyncio.current_task():
+                        watch.cancel()
+                elif watch is not None:
+                    if not watch.done():
+                        replacement = self._receipt_watches.setdefault(key, watch)
+                        if replacement is not watch and watch is not asyncio.current_task():
+                            watch.cancel()
+                    elif key not in self._receipt_watches and self._sent_at.get(key) == sent_at:
+                        self._sent_at.pop(key, None)
             if not changed:
                 continue
-            key = (current_workspace_id(), session_id, item.id)
-            watch = self._receipt_watches.pop(key, None)
-            self._sent_at.pop(key, None)
             if watch is not None and watch is not asyncio.current_task():
-                watch.cancel()
                 await asyncio.gather(watch, return_exceptions=True)
-            pending_id = pending_inputs.make_pending_id(session_id, item.id)
-            if automatic:
-                pending_inputs.resolve(session_id, pending_id)
-            else:
-                unconfirmed = unconfirmed or item.id
         if unconfirmed is not None:
             await self._report_failure(
                 session_id, f"stopped_{unconfirmed}", _UNCONFIRMED_INPUT_NOTE, publish_status=False

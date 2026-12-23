@@ -1296,6 +1296,9 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
     [
         "late_echo",  # A delayed native receipt replaces the stopped failure.
         "retry_after_stop",  # An intentional retry is forwarded despite retained correlation.
+        "settlement_handoff",  # A retry can arm its watch before the old commit returns.
+        "settlement_rollback",  # A failed discard keeps its receipt and original deadline.
+        "settlement_conflict",  # A resumed queue keeps its original receipt watch.
         "resend_after_stop",  # A new POST with the stopped stable id reaches the runner.
         "flag_off_head",  # Recovery still delivers a cancelled queue's unsubmitted head.
         "automatic_expiry_before_settlement",  # Receipt expiry shares Stop's accounting.
@@ -1357,6 +1360,131 @@ async def test_stopped_startup_queue(
             {"OMNIGENT_FEATURES": "saved_message_delivery"}
         )
     try:
+        if scenario.startswith("settlement_"):
+            if scenario == "settlement_rollback":
+                await startup.cancel(session_id)
+                entry = await startup.enqueue(
+                    session_id,
+                    _message_event(_TEXT),
+                    user_id=None,
+                    headers=Headers(),
+                    first=False,
+                    automatic="ticket_update",
+                )
+                env.app.state.feature_flags = resolve_feature_flags(
+                    {"OMNIGENT_FEATURES": "saved_message_delivery"}
+                )
+            await startup._deliver(env.app, session_id, entry)
+            key = (current_workspace_id(), session_id, entry.id)
+            pending_id = pending_inputs.make_pending_id(session_id, entry.id)
+            original_watch = startup._receipt_watches[key]
+            original_sent_at = startup._sent_at[key]
+            original_receipt = pending_inputs.delivery_attributes_for(session_id, pending_id)
+            reached, release = threading.Event(), threading.Event()
+
+            def hold_commit(_session):
+                if (current_query_name() or "").endswith(
+                    ".transition_pending_input"
+                ) and not reached.is_set():
+                    assert key not in startup._receipt_watches
+                    reached.set()
+                    if scenario == "settlement_rollback":
+                        raise RuntimeError("Settlement commit failed")
+                    assert release.wait(10)
+
+            def resume_before_lock(_conn, _cursor, statement, *_args):
+                upper = statement.lstrip().upper()
+                if (
+                    (current_query_name() or "").endswith(".transition_pending_input")
+                    and not reached.is_set()
+                    and (
+                        upper == "BEGIN IMMEDIATE"
+                        or ("FROM CONVERSATIONS" in upper and "FOR UPDATE" in upper)
+                    )
+                ):
+                    assert key not in startup._receipt_watches
+                    reached.set()
+                    assert env.conv_store.replace_label_if(
+                        session_id, STARTUP_LABEL, expected="cancelled", value="ready"
+                    )
+
+            stop = None
+            timing = "before_commit" if scenario == "settlement_rollback" else "after_commit"
+            if scenario == "settlement_conflict":
+                event.listen(
+                    env.conv_store._conv_engine, "before_cursor_execute", resume_before_lock
+                )
+            else:
+                event.listen(Session, timing, hold_commit)
+            try:
+                if scenario == "settlement_rollback":
+                    with pytest.raises(RuntimeError, match="Settlement commit failed"):
+                        await startup.cancel(session_id)
+                elif scenario == "settlement_conflict":
+                    await startup.cancel(session_id)
+                else:
+                    stop = asyncio.create_task(startup.cancel(session_id))
+                    assert await asyncio.to_thread(reached.wait, 5)
+                    assert not original_watch.done()
+                    await startup._close_stopped(session_id)
+                    assert (await startup.retry(session_id)).changed
+                    await startup._deliver(
+                        env.app, session_id, env.conv_store.get_item(session_id, entry.id)
+                    )
+                    replacement = startup._receipt_watches[key]
+                    sent_at = startup._sent_at[key]
+                    receipt = pending_inputs.delivery_attributes_for(session_id, pending_id)
+                    release.set()
+                    await asyncio.wait_for(stop, timeout=5)
+                    assert original_watch.cancelled() and replacement is not original_watch
+                    assert startup._receipt_watches[key] is replacement
+                    assert startup._sent_at[key] == sent_at
+                    assert (
+                        pending_inputs.delivery_attributes_for(session_id, pending_id)[
+                            "delivery_attempt_id"
+                        ]
+                        == receipt["delivery_attempt_id"]
+                    )
+                assert reached.is_set()
+                assert env.conv_store.get_item(session_id, entry.id).status == "incomplete"
+                if scenario != "settlement_handoff":
+                    assert startup._receipt_watches[key] is original_watch
+                    assert not original_watch.done()
+                    assert startup._sent_at[key] == original_sent_at
+                    assert (
+                        pending_inputs.delivery_attributes_for(session_id, pending_id)[
+                            "delivery_attempt_id"
+                        ]
+                        == original_receipt["delivery_attempt_id"]
+                    )
+            finally:
+                release.set()
+                if scenario == "settlement_conflict":
+                    event.remove(
+                        env.conv_store._conv_engine, "before_cursor_execute", resume_before_lock
+                    )
+                else:
+                    event.remove(Session, timing, hold_commit)
+                if stop is not None:
+                    stop.cancel()
+                    await asyncio.gather(stop, return_exceptions=True)
+            if scenario == "settlement_rollback":
+                assert (
+                    parse_automatic_expiry(env.conv_store.get_automatic_expiry(session_id)).count
+                    == 0
+                )
+                await startup.cancel(session_id)
+                assert original_watch.cancelled()
+                assert pending_inputs.pending_id_for_stable_id(session_id, entry.id) is None
+                assert env.conv_store.get_item(session_id, entry.id) is None
+                assert (
+                    parse_automatic_expiry(env.conv_store.get_automatic_expiry(session_id)).count
+                    == 1
+                )
+            else:
+                await _forwarder_echo(env.client, session_id, _TEXT, "settlement-echo")
+                assert env.conv_store.list_pending_inputs(session_id) == []
+            return
         if scenario == "flag_off_head":
             env.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
             env.conv_store.set_labels(session_id, {STARTUP_LABEL: "cancelled"})
@@ -4063,10 +4191,7 @@ async def test_cancelled_receipt_wait_uses_a_five_second_off_budget(
             await inputs._expire_unconfirmed(session.id, item.id, item.id)
         remaining = max(0, deadline - asyncio.get_running_loop().time())
         await asyncio.wait_for(task, timeout=remaining)
-        pending = store.list_pending_inputs(session.id)
-        assert [(saved.id, saved.status) for saved in pending] == (
-            [(item.id, "failed")] if receipt == "expired" else []
-        )
+        assert store.list_pending_inputs(session.id) == []
         assert not inputs._drains
     finally:
         await inputs.shutdown()
