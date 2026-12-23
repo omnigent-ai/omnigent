@@ -1547,8 +1547,11 @@ def test_inject_user_message_via_tui_types_nothing_without_agy_composer(
         "earlier answer\n>\n  second row of an earlier draft\n? for shortcuts",
         # A tall draft scrolled its prompt row out of the box.
         f"{'─' * 60}\n  ↑ 3 more lines\n  fourth row of a tall draft\n{'─' * 60}\n? for shortcuts",
-        # Typed text that only starts like agy's mode hint.
+        # Typed text shaped like agy's mode hint, whole or cut.
         f"{'─' * 60}\n> Auto mode: explain what it does\n{'─' * 60}\n? for shortcuts",
+        f"{'─' * 80}\n> Auto mode: explain what it does (shift+tab to cycle)\n"
+        f"{'─' * 80}\n? for shortcuts",
+        f"{'─' * 60}\n> Plan mode: research the bug...\n{'─' * 60}\n? for shortcuts",
     ],
     ids=[
         "single-line",
@@ -1558,6 +1561,8 @@ def test_inject_user_message_via_tui_types_nothing_without_agy_composer(
         "unframed-row-below-the-prompt",
         "prompt-row-scrolled-away",
         "starts-like-the-mode-hint",
+        "ends-like-the-mode-hint",
+        "cut-like-the-mode-hint",
     ],
 )
 def test_draft_left_in_agy_input_box_is_never_pasted_onto(
@@ -1574,15 +1579,26 @@ def test_draft_left_in_agy_input_box_is_never_pasted_onto(
     assert agy_pane.typed == []
 
 
+@pytest.mark.parametrize(
+    "hint",
+    [
+        "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+        "Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)",
+        # agy cuts the hint to fit a narrow pane (60, 44 and 30 columns).
+        "Accept-edits mode: file edits auto-approved (shift+tab...",
+        "Plan mode: research & plan only (shift...",
+        "Accept-edits mode: file ...",
+    ],
+    ids=["auto", "best-of-n", "cut-at-60-columns", "cut-at-44-columns", "cut-at-30-columns"],
+)
 def test_agy_mode_hint_in_an_empty_input_box_is_not_a_draft(
-    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None
+    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None, hint: str
 ) -> None:
     """agy 1.6.2 shows a mode hint in its empty input box; the message is still delivered."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     agy_pane.screen = (
-        f"{'─' * 80}\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
-        f"{'─' * 80}\n? for shortcuts{' ' * 20}auto · Gemini Neon · high"
+        f"{'─' * 80}\n> {hint}\n{'─' * 80}\n? for shortcuts{' ' * 20}auto · Gemini Neon · high"
     )
     agy_pane.reactions = {"paste-buffer": _AGY_DRAFT_PANE, "Enter": _AGY_RUNNING_PANE}
 

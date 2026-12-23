@@ -1833,9 +1833,14 @@ _AGY_STEER_KEY = "M-m"
 # so both the render gate and the submit verification key off the placeholder
 # appearing and then leaving the composer.
 _AGY_PASTE_PLACEHOLDER_RE = re.compile(r"\[Pasted text #\d+[^\]]*\]")
-# The mode hint agy (seen in 1.6.2) shows in its empty input box, e.g. ``Auto mode: edits &
-# safe commands auto-approved (shift+tab to cycle)``. It disappears once text is typed.
-_AGY_MODE_HINT_RE = re.compile(r"^[A-Z][\w -]* mode: .*\(shift\+tab to cycle\)$")
+# The mode hints agy (seen in 1.6.2) shows in its empty input box. They disappear once
+# text is typed. A narrow pane cuts a hint with ``...``; agy wraps a typed draft instead.
+_AGY_MODE_HINTS = (
+    "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+    "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+    "Plan mode: research & plan only (shift+tab to cycle)",
+    "Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)",
+)
 _AGY_SCROLL_INDICATOR_RE = re.compile(r"^[> ]*[↑↓]\s*\d+\s+more\s+lines", re.IGNORECASE)
 # agy's notice when a turn is submitted before its startup account-eligibility
 # check settles. The composer footer mounts ~3s after launch but eligibility is
@@ -2669,6 +2674,14 @@ def _draft_in_input_region(
     return any(_needle_matches_candidates(n, candidates) for n in needles)
 
 
+def _is_agy_mode_hint(text: str) -> bool:
+    """Whether *text* is one of agy's mode hints, whole or cut to fit a narrow pane."""
+    shown = text.removesuffix("...")
+    if shown == text:
+        return text in _AGY_MODE_HINTS
+    return " mode:" in shown and any(hint.startswith(shown) for hint in _AGY_MODE_HINTS)
+
+
 def _agy_draft_candidate_lines(region: str) -> list[str]:
     """Return composer lines that can represent editable draft text.
 
@@ -2687,7 +2700,7 @@ def _agy_draft_candidate_lines(region: str) -> list[str]:
             continue
         if line.startswith(">"):
             draft = line[1:].strip()
-            if draft and not _AGY_MODE_HINT_RE.match(draft):
+            if draft and not _is_agy_mode_hint(draft):
                 candidates.append(draft)
             continue
         if _AGY_IDLE_MARKER in line or _agy_turn_running(line):
