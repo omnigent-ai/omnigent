@@ -370,12 +370,15 @@ def test_each_owner_read_seeks_the_level_index(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(sqlalchemy_store, "_SESSION_OWNER_PAGE_SIZE", 5)
-    levels = [level for level in LEVEL_RANKS if level != LEVEL_OWNER]
+    levels = sorted((level for level in LEVEL_RANKS if level != LEVEL_OWNER), key=level_rank)
     # Many grants at every level below owner, and no owner. The first seven
     # managers are deleted, so the manager level takes a second, keyset page.
+    # Managers sort first, so the other levels' grants follow the keyset cursor:
+    # a range from it on the primary key or the conversation index reads them
+    # too, and only the level index reads the managers alone.
     grants: Grants = {
         f"{letter}{i:03d}": (level, DELETED if level == LEVEL_MANAGE and i < 7 else EXTERNAL)
-        for letter, level in zip("abcd", levels, strict=True)
+        for letter, level in zip("abcd", reversed(levels), strict=True)
         for i in range(50)
     }
     conversations, ownerless, ids = _seed(db_uri, grants)
@@ -397,7 +400,7 @@ def test_each_owner_read_seeks_the_level_index(
         if statement.lstrip().upper().startswith("SELECT") and "session_permissions" in statement:
             reads.append((statement, parameters))
 
-    manager = next(f"d{i:03d}" for i in range(50) if grants[f"d{i:03d}"][1] != DELETED)
+    manager = next(f"a{i:03d}" for i in range(50) if grants[f"a{i:03d}"][1] != DELETED)
     sa.event.listen(engine, "before_cursor_execute", record)
     try:
         assert conversations.get_session_owner(ownerless) == ids[manager]
