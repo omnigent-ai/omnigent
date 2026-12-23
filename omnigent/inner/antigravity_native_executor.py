@@ -59,6 +59,7 @@ mirroring cursor-native. Any prose the user typed is sent alongside the marker.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -75,6 +76,10 @@ import httpx
 from omnigent.harnesses.antigravity_native.bridge import (
     ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR,
     ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
+    AgyDeliveryStoppedAfterSubmitError,
+    AgyDeliveryStoppedError,
+    AgyDeliveryStoppedWithDraftError,
+    AgyExistingDraftError,
     AgyMessageNotSentError,
     agy_no_turn_command,
     agy_terminal_alive,
@@ -101,6 +106,7 @@ from omnigent.harnesses.antigravity_native.rpc import (
     get_trajectory_steps,
     resolve_language_server_port,
 )
+from omnigent.inner._subprocess_lifecycle import await_cleanup_task, await_joined
 from omnigent.inner.executor import (
     EnqueuedContent,
     Executor,
@@ -339,7 +345,18 @@ class AntigravityNativeExecutor(Executor):
         text = _content_to_text(content, self._bridge_dir)
         if not text:
             return False
-        failure, _ = await self._deliver(text, records_input=not agy_no_turn_command(text))
+        turn = self._turn_interrupt
+        stop = threading.Event() if turn is None else turn.typing_stop
+        try:
+            failure, _ = await self._deliver(
+                text, stop=stop, records_input=not agy_no_turn_command(text)
+            )
+        except AgyDeliveryStoppedWithDraftError as exc:
+            raise InjectionDeliveryAmbiguous(str(exc)) from exc
+        except AgyDeliveryStoppedError:
+            return False
+        except AgyDeliveryStoppedAfterSubmitError as exc:
+            raise InjectionDeliveryAmbiguous(str(exc)) from exc
         if failure is None:
             return True
         if failure.undelivered:
@@ -487,7 +504,32 @@ class AntigravityNativeExecutor(Executor):
                 return
             typed_at = datetime.now(UTC)
             interrupt.typed_at = typed_at
-            outcome, delivery = await self._deliver(text)
+            try:
+                outcome, delivery = await self._deliver(text, stop=interrupt.typing_stop)
+            except AgyDeliveryStoppedWithDraftError as exc:
+                if not interrupt.outcome.done():
+                    interrupt.outcome.set_result(InterruptOutcome.FAILED)
+                yield ExecutorError(
+                    message=f"Antigravity native turn did not finish: {exc}",
+                    preserve_session=True,
+                    code="antigravity_native_draft_left",
+                    title="Draft unsent — open Terminal to clear or send",
+                    undelivered=False,
+                )
+                return
+            except AgyDeliveryStoppedError:
+                if not interrupt.outcome.done():
+                    interrupt.outcome.set_result(InterruptOutcome.FAILED)
+                yield ExecutorError(
+                    message="Antigravity native turn did not finish: "
+                    "agy did not start the submitted turn before the interrupt deadline",
+                    preserve_session=True,
+                    undelivered=True,
+                )
+                return
+            except AgyDeliveryStoppedAfterSubmitError:
+                # The submitted message may have started a turn; confirm its stop.
+                outcome, delivery = None, self._deliveries
             if outcome is not None:
                 yield outcome
                 return
@@ -499,10 +541,14 @@ class AntigravityNativeExecutor(Executor):
                 agy_command=agy_no_turn_command(text),
             )
         finally:
-            if not interrupt.outcome.done():
-                interrupt.outcome.set_result(InterruptOutcome.FAILED)
-            if self._turn_interrupt is interrupt:
-                self._turn_interrupt = None
+            interrupt.typing_stop.set()
+            try:
+                await await_joined(self._wait_for_delivery())
+            finally:
+                if not interrupt.outcome.done():
+                    interrupt.outcome.set_result(InterruptOutcome.FAILED)
+                if self._turn_interrupt is interrupt:
+                    self._turn_interrupt = None
 
     async def _await_turn_end_unless_stopped(
         self,
@@ -870,8 +916,13 @@ class AntigravityNativeExecutor(Executor):
         except (httpx.HTTPError, ValueError):
             return None
 
+    async def _wait_for_delivery(self) -> None:
+        """Wait for an in-flight delivery to release the terminal."""
+        async with self._send_lock:
+            pass
+
     async def _deliver(
-        self, text: str, *, records_input: bool = True
+        self, text: str, *, stop: threading.Event, records_input: bool = True
     ) -> tuple[ExecutorError | None, int]:
         """
         Deliver one message to agy by typing it into the agy TUI.
@@ -910,12 +961,18 @@ class AntigravityNativeExecutor(Executor):
         """
         async with self._send_lock:
             if not records_input:
-                return await self._type_into_agy(text), self._deliveries
+                return await self._type_into_agy(text, stop=stop), self._deliveries
             previous = (self._deliveries, self._last_delivery_typed_at, self._last_delivery_began)
             self._deliveries += 1
             self._last_delivery_typed_at = datetime.now(UTC)
             self._last_delivery_began = time.monotonic()
-            failure = await self._type_into_agy(text)
+            try:
+                failure = await self._type_into_agy(text, stop=stop)
+            except AgyDeliveryStoppedError:
+                self._deliveries, self._last_delivery_typed_at, self._last_delivery_began = (
+                    previous
+                )
+                raise
             if failure is not None and failure.undelivered:
                 # agy cannot have recorded it, so the input agy may have still identifies the turn.
                 self._deliveries, self._last_delivery_typed_at, self._last_delivery_began = (
@@ -923,7 +980,7 @@ class AntigravityNativeExecutor(Executor):
                 )
             return failure, self._deliveries
 
-    async def _type_into_agy(self, text: str) -> ExecutorError | None:
+    async def _type_into_agy(self, text: str, *, stop: threading.Event) -> ExecutorError | None:
         """
         Type one message into agy's TUI while :meth:`_deliver` holds the send lock.
 
@@ -934,7 +991,7 @@ class AntigravityNativeExecutor(Executor):
         # The runner seeds bridge state before launching the terminal, so a
         # missing file means broken wiring (not a first turn) and is surfaced
         # as such.
-        state = await asyncio.to_thread(read_bridge_state, self._bridge_dir)
+        state = await await_joined(asyncio.to_thread(read_bridge_state, self._bridge_dir))
         if state is None:
             return ExecutorError(
                 message="Antigravity native bridge state is missing", undelivered=True
@@ -943,25 +1000,49 @@ class AntigravityNativeExecutor(Executor):
             return ExecutorError(
                 message="Antigravity native session is no longer active", undelivered=True
             )
-        try:
-            await asyncio.to_thread(
-                inject_user_message_via_tui,
-                self._bridge_dir,
-                content=text,
+        if stop.is_set():
+            raise AgyDeliveryStoppedError("the turn was stopped before its message was sent")
+        typing = asyncio.ensure_future(
+            asyncio.to_thread(
+                inject_user_message_via_tui, self._bridge_dir, content=text, stop=stop
             )
+        )
+        typing.add_done_callback(_settle_typing_outcome)
+        try:
+            await asyncio.shield(typing)
+        except asyncio.CancelledError:
+            stop.set()
+            raise
+        except (AgyDeliveryStoppedError, AgyDeliveryStoppedAfterSubmitError):
+            raise
         except RuntimeError as exc:
             # The TUI pane is gone / never advertised / the submit never
             # started a turn. Surface it so the UI can prompt a restart
             # rather than reporting a fake success the mirror never fills.
+            existing_draft = isinstance(exc, AgyExistingDraftError)
             return ExecutorError(
                 message=f"Could not deliver the turn to the agy TUI: {exc}",
+                code="antigravity_native_draft_left" if existing_draft else None,
+                title="Earlier draft — open Terminal to clear or send" if existing_draft else None,
                 undelivered=isinstance(exc, AgyMessageNotSentError),
             )
+        finally:
+            with contextlib.suppress(Exception):
+                await await_cleanup_task(typing)
         _logger.info(
             "antigravity native delivered turn via TUI injection (session=%s)",
             state.session_id,
         )
         return None
+
+
+def _settle_typing_outcome(typing: asyncio.Future[None]) -> None:
+    """Retrieve a fenced worker's exception, including after repeated cancellation."""
+    if typing.cancelled():
+        return
+    exc = typing.exception()
+    if isinstance(exc, AgyDeliveryStoppedError | AgyDeliveryStoppedAfterSubmitError):
+        _logger.info("antigravity native delivery stopped by an interrupt: %s", exc)
 
 
 def _bridge_dir_from_env() -> Path:
