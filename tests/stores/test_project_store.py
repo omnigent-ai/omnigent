@@ -6,10 +6,12 @@ real SQLite database, covering owner scoping and per-owner name uniqueness.
 
 from __future__ import annotations
 
+import os
 import re
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -28,7 +30,13 @@ from omnigent.db.db_models import (
     workspace_scope,
 )
 from omnigent.db.query_context import current_query_name
-from omnigent.db.utils import create_small_pool_engine, run_write_transaction
+from omnigent.db.utils import (
+    _engine_cache,
+    _engine_lock,
+    create_small_pool_engine,
+    normalize_database_url,
+    run_write_transaction,
+)
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
@@ -40,6 +48,7 @@ from omnigent.stores.project_store.sqlalchemy_store import (
     _ticket_counter_storage_exists,
     _ticket_number_schema_ready,
 )
+from tests._helpers.migrations import migration_connection
 from tests._helpers.statements import is_write_statement, recorded_statements
 
 
@@ -192,16 +201,41 @@ def test_delete_skips_factory_tables_until_they_are_ready(db_uri: str) -> None:
 
 
 @pytest.fixture
-def store_without_cleanup_intents(
-    store: SqlAlchemyProjectStore,
-) -> Iterator[SqlAlchemyProjectStore]:
-    # Server database workers reuse the schema across tests.
-    table = SqlProjectSessionCleanupIntent.__table__
-    table.drop(store._engine)
+def store_without_cleanup_intents(tmp_path: Path) -> Iterator[SqlAlchemyProjectStore]:
+    # Never alter the worker database: a failed DDL restore would poison later tests.
+    root_uri = os.environ.get("OMNIGENT_TEST_DB_URI")
+    admin = sa.create_engine(root_uri, isolation_level="AUTOCOMMIT") if root_uri else None
+    database_name = f"cleanup_schema_{uuid.uuid4().hex}"
+    uri = f"sqlite:///{tmp_path / 'without-cleanup-intents.db'}"
+    created = False
     try:
+        if admin is not None:
+            quoted = admin.dialect.identifier_preparer.quote(database_name)
+            with admin.connect() as connection:
+                connection.execute(sa.text(f"CREATE DATABASE {quoted}"))
+                created = True
+            uri = admin.url.set(database=database_name).render_as_string(hide_password=False)
+        store = SqlAlchemyProjectStore(uri)
+        table = SqlProjectSessionCleanupIntent.__table__
+        with migration_connection(store._engine) as connection:
+            table.drop(connection)
+        assert not sa.inspect(store._engine).has_table(table.name)
         yield store
     finally:
-        table.create(store._engine)
+        with _engine_lock:
+            engine = _engine_cache.pop(normalize_database_url(uri), None)
+        try:
+            if engine is not None:
+                engine.dispose()
+        finally:
+            if admin is not None:
+                try:
+                    if created:
+                        cascade = " CASCADE" if admin.dialect.name == "cockroachdb" else ""
+                        with admin.connect() as connection:
+                            connection.execute(sa.text(f"DROP DATABASE {quoted}{cascade}"))
+                finally:
+                    admin.dispose()
 
 
 def test_delete_ordinary_project_succeeds_without_cleanup_intent_table(
