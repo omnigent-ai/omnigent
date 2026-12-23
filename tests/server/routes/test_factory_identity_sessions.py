@@ -240,7 +240,7 @@ async def _project_with_identity(
     response = await client.post(
         "/v1/projects",
         json={"name": "Board", "config": {"agent_id": PROJECT_AGENT_ID, "workspace": "/work/p"}},
-        headers=HEADERS,
+        headers=HEADERS if owner is None else {"X-Forwarded-Email": owner},
     )
     assert response.status_code == 200, response.text
     project_id = response.json()["id"]
