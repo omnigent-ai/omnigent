@@ -1016,22 +1016,18 @@ async def test_a_home_lookup_names_the_router_session_and_registers_nothing(
         assert lookup.json()["session_id"] is None
         assert lookup.json()["home_session_id"] == ids["lead"]
 
-        # The browser's shared-Home lifecycle uses the same session_id-only write.
+        # Sharing the project invalidates an ordinary session's earlier private registration.
+        non_router = (await create_test_session(client))["id"]
+        SqlAlchemyConversationStore(db_uri).set_conversation_project(non_router, ids["project"])
+        registered = await client.put(f"{base}/session", json={"session_id": non_router})
+        assert registered.status_code == 200, registered.text
         share_project(db_uri, ids["project"], BOB, LEVEL_EDIT)
         lookup = await client.get(f"{base}/session?project_id={ids['project']}")
         assert lookup.status_code == 200, lookup.text
         assert lookup.json()["home_session_id"] == ids["lead"]
-        registered = await client.put(
-            f"{base}/session", json={"session_id": ids["lead"]}, headers=as_user(ALICE)
-        )
-        assert registered.status_code == 200, registered.text
-        assert (await client.get(f"{base}/session")).json()["session_id"] == ids["lead"]
+        refused = await client.put(f"{base}/session", json={"session_id": non_router})
+        assert refused.status_code == 403, refused.text
 
-        # The Home authorization belongs to this Space, never another Space owned by Alice.
-        unrelated = await client.put(
-            f"/v1/spaces/{different['space']}/session", json={"session_id": ids["lead"]}
-        )
-        assert unrelated.status_code == 403, unrelated.text
         revision = await client.post(
             f"{base}/revisions",
             json={"html": "<main>Home</main>", "sdk_version": 1, "actions": [_ACTION]},
@@ -1048,6 +1044,37 @@ async def test_a_home_lookup_names_the_router_session_and_registers_nothing(
         }
         action = await client.post(f"{base}/actions", json=action_body)
         assert action.status_code == 201, action.text
+        # The old registration remains stored, so delivery must recheck the exact target session.
+        refused = await client.post(
+            f"{base}/actions/{action.json()['id']}/delivery", json={"session_id": non_router}
+        )
+        assert refused.status_code == 403, refused.text
+        replay = await client.post(f"{base}/actions", json=action_body)
+        assert replay.status_code == 201, replay.text
+        assert replay.json()["delivered"] is False
+
+        # Read access to another owner's project session cannot borrow the router's authority.
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test", headers=as_user(BOB)
+        ) as bob_client:
+            read_only = (await create_test_session(bob_client))["id"]
+        SqlAlchemyConversationStore(db_uri).set_conversation_project(read_only, ids["project"])
+        share_session(db_uri, read_only, ALICE, LEVEL_READ)
+        refused = await client.put(f"{base}/session", json={"session_id": read_only})
+        assert refused.status_code == 403, refused.text
+
+        # The browser's shared-Home lifecycle uses the same session_id-only write.
+        registered = await client.put(
+            f"{base}/session", json={"session_id": ids["lead"]}, headers=as_user(ALICE)
+        )
+        assert registered.status_code == 200, registered.text
+        assert (await client.get(f"{base}/session")).json()["session_id"] == ids["lead"]
+
+        # The Home authorization belongs to this Space, never another Space owned by Alice.
+        unrelated = await client.put(
+            f"/v1/spaces/{different['space']}/session", json={"session_id": ids["lead"]}
+        )
+        assert unrelated.status_code == 403, unrelated.text
         delivery = await client.post(
             f"{base}/actions/{action.json()['id']}/delivery", json={"session_id": ids["lead"]}
         )
