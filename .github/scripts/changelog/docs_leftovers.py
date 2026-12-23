@@ -219,14 +219,14 @@ def comment_body(dec: Decision, facts: Facts, product_repo: str) -> str:
         return (
             f"{MARKER}\nMoved to `main`: {branch} has already been published, and this "
             "PR still merges into `main` without conflicts. Before merging, check it "
-            "against the current docs, since pages may have changed since it was drafted."
+            "against the current docs: pages may have changed after it was drafted."
         )
     return (
-        f"{MARKER}\nThis PR targets {branch}, which has already been published to "
-        f"`main`, so it can't reach the live site from there. It can't move to `main` "
-        f"as it is ({dec.reason}). To redraft it, close this PR and run doc-sync for "
-        f"{source}: it opens a new PR against the current docs branch. If the docs "
-        "aren't needed any more, close it."
+        f"{MARKER}\nNeeds a redraft: this PR targets {branch}, which has already been "
+        "published to `main`, so it can't reach the live site from there, and it can't "
+        f"move to `main` as it is ({dec.reason}). Close this PR. If the docs are still "
+        f"needed, run doc-sync for {source}, which opens a new PR against the current "
+        "docs branch."
     )
 
 
