@@ -12,6 +12,7 @@ import dataclasses
 import hashlib
 import uuid
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -33,6 +34,13 @@ from omnigent.factory.role_guidance import (
     TICKET_WORK_INSTRUCTIONS,
     helper_limit_section,
 )
+from omnigent.factory.role_launch import (
+    ROLE_PERMISSION_CONFIG_LABEL_KEY,
+    ROLE_PERMISSION_MODE_LABEL_KEY,
+    ROLE_PERMISSION_MODE_LABELS,
+    role_permission_args,
+    role_permission_config_labels,
+)
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.runner.session_init_protocol import (
@@ -42,6 +50,7 @@ from omnigent.runner.session_init_protocol import (
 from omnigent.server import session_instructions
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 
@@ -93,6 +102,7 @@ def runtime(db_uri: str, flag: dict[str, bool]) -> Iterator[FactoryRuntime]:
         enabled_for=lambda _owner_id: flag["on"],
         may_be_enabled=lambda: flag["on"],
         access_provider=SqlProjectShareProvider(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
     )
     yield factory
     factory.close()
@@ -161,18 +171,30 @@ def test_each_session_gets_the_mandate_then_only_its_own_identity(
     # Start text is owner-written identity-level guidance, bounded and unable to replace gates.
     from omnigent.errors import OmnigentError
     from omnigent.factory import role_guidance
-    from omnigent.factory.work_rules import default_work_rules
+    from omnigent.factory.project_settings import factory_settings
+    from omnigent.factory.work_rules import default_work_rules, work_rules_fingerprint
+
+    def save_rules() -> None:
+        current = runtime.project(project_id)
+        assert current is not None
+        revision = work_rules_fingerprint(factory_settings(current.config))
+        runtime.settings.update(
+            project_id,
+            actor_user_id=None,
+            changes={"work_rules": rules},
+            expected_config=f'"{revision}"',
+        )
 
     rules = default_work_rules().document()
     before = {role: text(role) for role in (None, reviewer.id, LEAD_IDENTITY_UUID)}
-    runtime.settings.update(project_id, actor_user_id=None, changes={"work_rules": rules})
+    save_rules()
     assert {role: text(role) for role in before} == before
     assert (
         role_guidance.for_session(reviewer, router_id=reviewer.id, settings={"work_rules": rules})
         == f"{role_guidance.ROUTER_GUIDANCE}\n\n{DEFAULT_HELPERS}"
     )
-    rules["kinds"][6]["start"]["instructions"] = "é" * 256
-    runtime.settings.update(project_id, actor_user_id=None, changes={"work_rules": rules})
+    rules["kinds"].append({"id": "fix", "name": "Fix", "start": {"instructions": "é" * 256}})
+    save_rules()
     for role in (None, reviewer.id, LEAD_IDENTITY_UUID):
         guidance = text(role)
         assert "Kind fix:" in guidance and "é" * 256 in guidance
@@ -180,11 +202,11 @@ def test_each_session_gets_the_mandate_then_only_its_own_identity(
         assert guidance.count("<project_identity_instructions>") == (0 if role is None else 1)
         assert "never widen it" in guidance and "or remove any structured gate" in guidance
         assert "approved" in guidance
-    rules["kinds"][6]["start"]["instructions"] += "é"
+    rules["kinds"][0]["start"]["instructions"] += "é"
     with pytest.raises(OmnigentError, match="512 bytes"):
-        runtime.settings.update(project_id, actor_user_id=None, changes={"work_rules": rules})
-    rules["kinds"][6]["start"]["instructions"] = BREAKOUTS[0]
-    runtime.settings.update(project_id, actor_user_id=None, changes={"work_rules": rules})
+        save_rules()
+    rules["kinds"][0]["start"]["instructions"] = BREAKOUTS[0]
+    save_rules()
     assert text(reviewer.id).count("<project_mandate>") == 1
     assert text(reviewer.id).endswith(f"{TICKET_WORK_INSTRUCTIONS}\n\n{DEFAULT_HELPERS}")
 
@@ -403,6 +425,247 @@ def test_a_cold_offer_check_reads_the_project_and_its_lead_once(
     assert sum("FROM project_identities" in statement for statement in reads) == 1
 
 
+@pytest.mark.parametrize(
+    "harness,configured,running,changed",
+    [
+        ("claude-native", "default", "auto", "plan"),
+        ("codex-native", "approve-for-me", "ask-for-approval", "read-only"),
+        ("claude-native", "read-only", "default", "plan"),
+        ("codex-native", "plan", "ask-for-approval", "read-only"),
+    ],
+)
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("configuration_source", ["role", "project"])
+@pytest.mark.parametrize(
+    "split_database",
+    [pytest.param(False, id="shared-store"), pytest.param(True, id="split-store")],
+)
+async def test_role_init_preserves_live_mode_until_configuration_narrows_it(
+    db_uri: str,
+    runtime: FactoryRuntime,
+    tmp_path: Path,
+    harness: str,
+    configured: str,
+    running: str,
+    changed: str,
+    legacy: bool,
+    configuration_source: str,
+    split_database: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.errors import OmnigentError
+    from omnigent.runner.native.orchestration import _factory_launch_args
+    from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
+
+    project_id = _project(db_uri)
+    projects = SqlAlchemyProjectStore(db_uri)
+    if configuration_source == "project":
+        project = projects.get(project_id, user_id=None)
+        assert project is not None
+        projects.update(
+            project_id,
+            user_id=None,
+            config={**project.config, "harness": harness, "permission_mode": configured},
+        )
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    role = identities.create_identity(
+        project_id,
+        actor_user_id=None,
+        name="Reviewer",
+        session_overrides={"permission_mode": configured}
+        if configuration_source == "role"
+        else {},
+    )
+    # Match the split store fixture: metadata and conversations have separate engines.
+    store = SqlAlchemyConversationStore(
+        db_uri, f"sqlite:///{tmp_path / 'conversations.db'}" if split_database else None
+    )
+    monkeypatch.setattr(runtime, "_sessions", store)
+    mode_label = ROLE_PERMISSION_MODE_LABELS[harness]
+    labels = {PROJECT_IDENTITY_LABEL_KEY: role.id, mode_label: running}
+    if not legacy:
+        labels.update(
+            role_permission_config_labels(
+                harness, configured, role_permission_args(harness, running)
+            )
+        )
+    session = store.create_conversation(
+        project_id=project_id,
+        harness_override=harness,
+        labels=labels,
+        terminal_launch_args=role_permission_args(harness, running),
+    )
+    unregister = session_instructions.register_session_instructions_provider(
+        FactoryInstructionsProvider(runtime)
+    )
+
+    async def initialize() -> Any:
+        current = store.get_conversation(session.id)
+        assert current is not None
+        current = dataclasses.replace(current, agent_id="agent_instr")
+        payload = build_runner_session_init_payload(current, server_version="1.0")
+        return await session_instructions.session_init_payload_with_window(payload, current)
+
+    try:
+        # No launch context runs the provider's unchanged pre-permission init path.
+        current = dataclasses.replace(session, agent_id="agent_instr")
+        payload = build_runner_session_init_payload(current, server_version="1.0")
+        with recorded_statements(db_uri, path=tmp_path / "baseline-init-sql.jsonl") as baseline:
+            await session_instructions.with_session_instructions(payload, current)
+        baseline_reads = {
+            table: sum(f"FROM {table}" in sql for sql in baseline)
+            for table in ("projects", "project_identities")
+        }
+        # Legacy baseline writes once; both paths reuse the provider's existing reads.
+        with recorded_statements(
+            db_uri, path=tmp_path / "permission-init-sql.jsonl"
+        ) as statements:
+            sent = await initialize()
+        snapshot = sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"]
+        assert _factory_launch_args(snapshot, harness) == role_permission_args(harness, running)
+        for table, baseline_count in baseline_reads.items():
+            assert baseline_count > 0
+            assert sum(f"FROM {table}" in sql for sql in statements) <= baseline_count
+        assert ROLE_PERMISSION_CONFIG_LABEL_KEY in store.get_labels(
+            session.id, (ROLE_PERMISSION_CONFIG_LABEL_KEY,)
+        )
+
+        identities.update_identity(
+            project_id, role.id, actor_user_id=None, instructions="Review carefully."
+        )
+        with recorded_statements(db_uri) as statements:
+            await initialize()
+        assert not any(
+            sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE")) for sql in statements
+        )
+
+        if configuration_source == "role":
+            identities.update_identity(
+                project_id,
+                role.id,
+                actor_user_id=None,
+                session_overrides={"permission_mode": changed},
+            )
+        else:
+            project = projects.get(project_id, user_id=None)
+            assert project is not None
+            projects.update(
+                project_id, user_id=None, config={**project.config, "permission_mode": changed}
+            )
+        # Ordinary instruction reads never apply permission settings or write metadata.
+        current = store.get_conversation(session.id)
+        with recorded_statements(db_uri) as statements:
+            FactoryInstructionsProvider(runtime).current_instructions(current)
+        assert not any(
+            sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE")) for sql in statements
+        )
+        assert store.get_labels(session.id, (mode_label,))[mode_label] == running
+
+        # A newer live selection invalidates an init built from a stale snapshot.
+        stale = dataclasses.replace(current, agent_id="agent_instr")
+        store.set_labels(session.id, {ROLE_PERMISSION_MODE_LABEL_KEY: changed})
+        with pytest.raises(OmnigentError, match="changed during initialization"):
+            await session_instructions.session_init_payload_with_window(
+                build_runner_session_init_payload(stale, server_version="1.0"), stale
+            )
+
+        # An older replica's args-only picker also invalidates a stale init.
+        # The preceding label conflict may already have committed the narrowing.
+        store.update_conversation(
+            session.id, terminal_launch_args=role_permission_args(harness, running)
+        )
+        stale = dataclasses.replace(store.get_conversation(session.id), agent_id="agent_instr")
+        store.update_conversation(
+            session.id, terminal_launch_args=role_permission_args(harness, changed)
+        )
+        with pytest.raises(OmnigentError, match="changed during initialization"):
+            await session_instructions.session_init_payload_with_window(
+                build_runner_session_init_payload(stale, server_version="1.0"), stale
+            )
+
+        sent = await initialize()
+        snapshot = sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"]
+        assert _factory_launch_args(snapshot, harness) == role_permission_args(harness, changed)
+        assert store.get_labels(session.id, (mode_label,))[mode_label] == changed
+        with recorded_statements(db_uri) as statements:
+            await initialize()
+        assert not any(
+            sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE")) for sql in statements
+        )
+
+        current = store.get_conversation(session.id)
+        assert current is not None
+        assert current.terminal_launch_args == role_permission_args(harness, changed)
+        # An old replica's owner picker writes args only; stale labels cannot override it.
+        store.update_conversation(
+            session.id, terminal_launch_args=role_permission_args(harness, running)
+        )
+        sent = await initialize()
+        assert _factory_launch_args(sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"], harness) == (
+            role_permission_args(harness, running)
+        )
+        store.update_conversation(
+            session.id, terminal_launch_args=role_permission_args(harness, changed)
+        )
+        # An unreadable pane does not discard the last known mode selected at init.
+        store.set_labels(session.id, {mode_label: "unknown"})
+        sent = await initialize()
+        assert _factory_launch_args(sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"], harness) == (
+            role_permission_args(harness, changed)
+        )
+
+        if configuration_source == "project":
+            rejected_modes = (
+                ("bypassPermissions", "dontAsk")
+                if harness == "claude-native"
+                else ("full-access",)
+            )
+            for rejected_mode in rejected_modes:
+                project = projects.get(project_id, user_id=None)
+                assert project is not None
+                projects.update(
+                    project_id,
+                    user_id=None,
+                    config={**project.config, "permission_mode": rejected_mode},
+                )
+                # Check both changed configuration and its recorded matching baseline.
+                for _ in range(2):
+                    sent = await initialize()
+                    assert _factory_launch_args(
+                        sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"], harness
+                    ) == role_permission_args(harness, changed)
+                    saved = store.get_conversation(session.id)
+                    assert saved is not None
+                    assert saved.terminal_launch_args == role_permission_args(harness, changed)
+                    assert saved.labels[mode_label] == changed
+
+        # The read-back label cannot turn malformed persisted flags into a valid launch.
+        store.update_conversation(session.id, terminal_launch_args=["--plugin-dir", "/tmp/plugin"])
+        with pytest.raises(OmnigentError, match="launch args"):
+            await initialize()
+
+        # Descendants receive instructions but do not inherit this role's configuration.
+        child = store.create_conversation(
+            project_id=project_id,
+            parent_conversation_id=session.id,
+            harness_override=harness,
+            labels={ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1", mode_label: running},
+            terminal_launch_args=role_permission_args(harness, running),
+        )
+        payload = build_runner_session_init_payload(
+            dataclasses.replace(child, agent_id="agent_instr"), server_version="1.0"
+        )
+        sent = await session_instructions.session_init_payload_with_window(payload, child)
+        assert _factory_launch_args(sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"], harness) == (
+            role_permission_args(harness, running)
+        )
+        assert ROLE_PERMISSION_CONFIG_LABEL_KEY not in store.get_labels(
+            child.id, (ROLE_PERMISSION_CONFIG_LABEL_KEY,)
+        )
+    finally:
+        unregister()
+
+
 HOME_SPACE_HEADING = "## Home space"
 
 
@@ -423,7 +686,11 @@ def test_the_lead_is_offered_a_home_space_on_an_unshared_project_with_spaces_on(
 
     on = _home_space_provider(runtime, spaces_on=True).current_instructions(lead)
     assert on is not None and on.count(HOME_SPACE_HEADING) == 1
-    assert 'overview", so you can tell it' in on and "ask the owner to link it" in on
+    assert 'overview", so you can tell it' in on
+    # The Lead links it itself, replies briefly, and falls back to the menu only on refusal.
+    assert "link it yourself with `omnigent_factory__home_space_set`" in on
+    assert "one short sentence" in on and "ask the owner to link it" not in on
+    assert "If the tool refuses, tell the owner in one sentence" in on
 
     runtime.settings.update(
         project_id, actor_user_id=owner_id, changes={"home_space_id": "project-overview"}
@@ -431,9 +698,12 @@ def test_the_lead_is_offered_a_home_space_on_an_unshared_project_with_spaces_on(
     linked = _home_space_provider(runtime, spaces_on=True).current_instructions(lead)
     assert linked is not None and "`project-overview`" in linked
     assert "Keep it current" in linked and 'overview", so you can tell it' not in linked
+    assert "Prefer that to replacing it" in linked
+    assert "only when the owner asks or you rebuild the page" in linked
+    assert "Never delete it" in linked
 
 
-def test_a_shared_project_gets_no_home_space_text_from_the_lead(
+def test_a_shared_project_keeps_home_space_text_from_the_lead(
     db_uri: str, runtime: FactoryRuntime
 ) -> None:
     owner_id = "owner@example.test"
@@ -448,28 +718,11 @@ def test_a_shared_project_gets_no_home_space_text_from_the_lead(
         project, "teammate@example.test", LEVEL_EDIT, actor=owner_id
     )
     shared = provider.current_instructions(lead) or ""
-    assert HOME_SPACE_HEADING not in shared and 'overview", so you can tell it' not in shared
+    assert HOME_SPACE_HEADING in shared and 'overview", so you can tell it' in shared
     assert LEAD_SKILL in shared
 
 
-def test_a_failed_sharing_read_leaves_out_only_the_home_space_section(
-    db_uri: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project_id = _project(db_uri, owner_id="owner@example.test")
-    lead = _session(project_id, LEAD_IDENTITY_UUID)
-
-    def unavailable(*_args: Any, **_kwargs: Any) -> Any:
-        raise RuntimeError("grant store unavailable")
-
-    monkeypatch.setattr(runtime._access_provider, "grants", unavailable)
-    text = _home_space_provider(runtime, spaces_on=True).current_instructions(lead) or ""
-
-    # The mandate and the Lead's guidance still arrive; only the Home space offer is gone.
-    assert LEAD_SKILL in text and "Ship weekly." in text
-    assert HOME_SPACE_HEADING not in text
-
-
-def test_the_sharing_check_runs_only_for_the_lead_with_spaces_on(
+def test_home_space_guidance_never_scans_project_shares(
     db_uri: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     owner_id = "owner@example.test"
@@ -493,7 +746,7 @@ def test_the_sharing_check_runs_only_for_the_lead_with_spaces_on(
     provider = _home_space_provider(runtime, spaces_on=True)
     for session in sessions.values():
         provider.current_instructions(session)
-    assert calls == [project_id]
+    assert calls == []
 
     calls.clear()
     _home_space_provider(runtime, spaces_on=False).current_instructions(sessions["lead"])

@@ -8,9 +8,17 @@ import {
   projectFileScopeId,
 } from "./projectFileViewerScope";
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
-import { useParams, useSearchParams, useRebasePath, useLocation } from "@/lib/routing";
+import {
+  useParams,
+  useSearchParams,
+  useRebasePath,
+  useLocation,
+  useReplaceSearchParams,
+} from "@/lib/routing";
 import { projectHomePath } from "./projectHomeNavigation";
 import { stripBasePath, withBasePath } from "@/lib/basePath";
+import { projectHrefWithoutSliceKey } from "@/lib/projectUrl";
+import { SLICE_KEY_PARAM } from "@/lib/routingKey";
 import { Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
 import {
   useLayoutEffect,
@@ -42,7 +50,7 @@ import {
 } from "@/lib/factoryApi";
 import { isProjectTextFile } from "@/lib/attachments";
 import { classifyImage, mimeEssence } from "@/lib/imageSource";
-import { safeProjectLinkUrl } from "@/lib/projectLinkUrl";
+import { projectLinkHref } from "@/lib/projectLinkUrl";
 import {
   FileError,
   ProjectFileDelete,
@@ -124,8 +132,8 @@ function useProjectFileRouteGuard(
 ) {
   const context = useContext(UNSAFE_NavigationContext);
   const location = useLocation();
-  const current = useRef({ leaveGuard, writePending });
-  current.current = { leaveGuard, writePending };
+  const current = useRef({ leaveGuard, writePending, location });
+  current.current = { leaveGuard, writePending, location };
   const accepted = useRef({ url: window.location.href, state: window.history.state });
   useLayoutEffect(() => {
     accepted.current = { url: window.location.href, state: window.history.state };
@@ -177,8 +185,19 @@ function useProjectFileRouteGuard(
       ask(attempt);
     };
     const push: typeof navigator.push = (...args) => run(() => originalPush.apply(navigator, args));
-    const replace: typeof navigator.replace = (...args) =>
-      run(() => originalReplace.apply(navigator, args));
+    const replace: typeof navigator.replace = (...args) => {
+      const { pathname, search, hash } = current.current.location;
+      const href = `${pathname}${search}${hash}`;
+      const cleaned = projectHrefWithoutSliceKey(new URL(href, document.baseURI), href);
+      const [to] = args;
+      const target =
+        typeof to === "string"
+          ? to
+          : `${to.pathname ?? pathname}${to.search ?? ""}${to.hash ?? ""}`;
+      // Removing an arrival key keeps the same document, including any unsaved draft.
+      if (cleaned !== href && target === cleaned) originalReplace.apply(navigator, args);
+      else run(() => originalReplace.apply(navigator, args));
+    };
     const go: typeof navigator.go = (...args) => run(() => originalGo.apply(navigator, args));
     navigator.push = push;
     navigator.replace = replace;
@@ -251,7 +270,7 @@ function projectFileViewerUrl(
 ): URL {
   const link = new URL(
     withBasePath(rebasePath(projectHomePath(projectName ?? projectId, projectId))),
-    window.location.origin,
+    document.baseURI,
   );
   link.searchParams.set("artifact", fileId);
   return link;
@@ -631,6 +650,7 @@ function ProjectDocumentBody({
   const text = isProjectTextFile(mime, file.filename);
   // Only explicit preview types select a renderer. Extension fallbacks stay plain text.
   const textExtension: Record<string, string> = {
+    "text/html": "html",
     "text/markdown": "md",
     "text/x-markdown": "md",
     "text/csv": "csv",
@@ -869,6 +889,13 @@ export function ProjectFileViewerHost({
     return unsubscribe;
   }, [client, projectId, owner]);
   const [search, setSearch] = useSearchParams();
+  const location = useLocation();
+  const replaceSearch = useReplaceSearchParams();
+  useEffect(() => {
+    const href = `${location.pathname}${location.search}${location.hash}`;
+    const cleaned = projectHrefWithoutSliceKey(new URL(href, document.baseURI), location.search);
+    if (cleaned !== location.search) replaceSearch(cleaned);
+  }, [location, replaceSearch]);
   const id = search.get("artifact");
   const [displayedId, setDisplayedId] = useState(id);
   const authorizedScope = useRef<{
@@ -945,6 +972,7 @@ export function ProjectFileViewerHost({
         next.delete("artifact");
         next.delete("comment");
         next.delete("full");
+        next.delete(SLICE_KEY_PARAM);
         return next;
       },
       { replace: true },
@@ -978,6 +1006,7 @@ export function ProjectFileViewerHost({
         setCommentActivation((activation) => activation + 1);
       setSearch((current) => {
         const next = new URLSearchParams(current);
+        next.delete(SLICE_KEY_PARAM);
         next.set("artifact", fileId);
         next.delete("comment");
         next.delete("full");
@@ -992,7 +1021,7 @@ export function ProjectFileViewerHost({
       if (!projectId || level === null || href.startsWith("#")) return false;
       let url: URL;
       try {
-        url = new URL(href, window.location.href);
+        url = new URL(href, document.baseURI);
       } catch {
         return false;
       }
@@ -1027,7 +1056,7 @@ export function ProjectFileViewerHost({
           : projectFileViewerUrl(rebasePath, projectName, projectId, fileId);
         if (hosted) viewer.pathname = withBasePath(url.pathname);
         else if (comment) viewer.searchParams.set("comment", comment);
-        window.open(viewer.href, "_blank", "noopener,noreferrer");
+        window.open(projectHrefWithoutSliceKey(viewer), "_blank", "noopener,noreferrer");
       } else void open(fileId, null, comment);
       return true;
     },
@@ -1134,7 +1163,7 @@ function FileBody({
       if (fileReadDenied(error)) void onReadDenied();
     },
   });
-  const linkDestination = safeProjectLinkUrl(file.link_url);
+  const linkDestination = projectLinkHref(file.link_url);
   return (
     <div className="grid gap-4">
       {canEdit && (linkAction === "edit" || linkAction === "rename") ? (
