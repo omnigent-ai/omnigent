@@ -72,7 +72,7 @@ export function describeApprovers(approvers: Approvers) {
 }
 
 export interface ApprovalRule {
-  /** Deprecated format-2 flags, preserved on save; remove in 0.30.0. */
+  /** Deprecated format-2 display flags; remove in 0.30.0. */
   enabled?: boolean;
   required?: boolean;
   approvers?: Approvers;
@@ -718,15 +718,12 @@ function normalizeFactoryResponse<T>(value: T): T {
 function normalizeTicketSignOffs(signOffs: TicketSignOffs): TicketSignOffs {
   return {
     ...signOffs,
-    approvals: (signOffs.approvals ?? []).map((row) => ({
+    approvals: signOffs.approvals?.map((row) => ({
       ...normalizeApproval(row),
       stages: row.stages ?? [],
     })),
     pending: signOffs.pending.map((row) => ({
       ...normalizeApproval(row),
-      // Deprecated pending-only responses are read-only; remove in 0.30.0.
-      eligible: signOffs.approvals ? row.eligible : false,
-      action: signOffs.approvals ? row.action : null,
       stages: (row as { stages?: string[] }).stages ?? [],
     })),
     stored_commits: (signOffs.stored_commits ?? []).map(normalizeApproval),
@@ -883,28 +880,13 @@ export async function updateWorkRules(
     | { action: "add" | "remove"; value: string; start?: { instructions?: string } },
   fingerprint: string | undefined,
 ): Promise<FactorySettings> {
-  // Deprecated format-2 editor requests; remove in 0.30.0.
-  const document =
-    "format" in rules && rules.format === 2
-      ? {
-          ...rules,
-          approvals: rules.approvals?.map(({ id, when, ...rule }) => ({
-            ...rule,
-            key: id,
-            enabled: rule.enabled ?? true,
-            required: rule.required ?? true,
-            ask_at: rule.ask_at ?? "completion",
-            when: when.map(({ stages: _stages, ...condition }) => condition),
-          })),
-        }
-      : rules;
   const res = await authenticatedFetch(projectPath(projectId, "/factory/settings"), {
     method: "PATCH",
     headers: {
       "Content-Type": "application/json",
       ...(fingerprint ? { "If-Match": `"${fingerprint}"` } : {}),
     },
-    body: JSON.stringify({ work_rules: document }),
+    body: JSON.stringify({ work_rules: rules }),
     // Replaying the entire registry later could overwrite a newer edit.
     retryRateLimited: false,
   });
@@ -1218,7 +1200,7 @@ export function listTicketSessions(
 
 export interface TicketSignOffs {
   membership?: string | null;
-  approvals: {
+  approvals?: {
     id: string;
     name: string;
     stages: string[];
@@ -1235,8 +1217,6 @@ export interface TicketSignOffs {
   last_position: number;
   pending: {
     id: string;
-    /** Deprecated pending-only display name; remove in 0.30.0. */
-    name?: string;
     scope: "ticket" | "commit";
     eligible: boolean;
     action: "approve" | null;

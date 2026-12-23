@@ -126,41 +126,86 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("shows pending-only legacy requirements read-only without approval permissions", async () => {
-  const { requests } = setup(() => [
-    200,
-    {
-      snapshot: initial.snapshot,
-      last_position: 1,
-      pending: [
-        {
-          key: "risk-ok",
-          name: "Risk approval",
-          scope: "ticket",
-          eligible: true,
-          action: "approve",
-          unavailable_reason: "Needs Editor access",
-        },
-        {
-          key: "owner-ok",
-          name: "Owner approval",
-          scope: "commit",
-          eligible: false,
-          action: null,
-          unavailable_reason: null,
-        },
-      ],
-      stored_commits: [],
-    },
-  ]);
-  const region = await screen.findByRole("region", { name: "Sign-offs are needed" });
+it.each([
+  {
+    name: "an eligible requirement",
+    pending: [
+      {
+        key: "risk-ok",
+        scope: "ticket",
+        eligible: true,
+        action: "approve",
+        unavailable_reason: null,
+      },
+    ],
+    title: "Your sign-off is needed",
+    canSign: true,
+  },
+  {
+    name: "unavailable and unsupported requirements",
+    pending: [
+      {
+        key: "risk-ok",
+        scope: "ticket",
+        eligible: false,
+        action: "approve",
+        unavailable_reason: "Needs Editor access",
+      },
+      {
+        key: "product-ok",
+        scope: "ticket",
+        eligible: true,
+        action: null,
+        unavailable_reason: null,
+      },
+      {
+        key: "approved",
+        scope: "commit",
+        eligible: true,
+        action: "approve",
+        unavailable_reason: null,
+      },
+      {
+        key: "unknown",
+        scope: "ticket",
+        eligible: true,
+        action: "approve",
+        unavailable_reason: null,
+      },
+    ],
+    title: "Sign-offs are needed",
+    canSign: false,
+  },
+  { name: "stored commits only", pending: [], title: "Formal sign-offs", canSign: false },
+])("shows pending-only legacy responses with $name", async ({ pending, title, canSign }) => {
+  const writes: unknown[] = [];
+  setup((method, body) => {
+    if (method === "POST") writes.push(body);
+    return [
+      200,
+      {
+        snapshot: (writes.length ? "b" : "a").repeat(64),
+        last_position: 1,
+        pending: writes.length ? [] : pending,
+        stored_commits: [{ key: stored.id, sha: stored.sha, freshness: stored.freshness }],
+      },
+    ];
+  });
+  const region = await screen.findByRole("region", { name: title });
   expect(screen.getAllByRole("region")).toHaveLength(1);
-  expect(screen.queryByRole("button")).toBeNull();
+  expect(region).toHaveTextContent(stored.sha);
+  expect(region).toHaveTextContent("Current pull request head not verified.");
   expect(screen.queryByRole("textbox")).toBeNull();
-  expect(region).toHaveTextContent(
-    /Risk approval.*Pending.*Needs Editor access.*Owner approval.*Pending/,
-  );
-  expect(requests).toEqual(["GET"]);
+  if (canSign) {
+    fireEvent.click(within(region).getByRole("button", { name: "Give risk-ok" }));
+    expect(await screen.findByText("Sign-off recorded.")).toBeVisible();
+    expect(writes).toEqual([{ key: "risk-ok", snapshot: initial.snapshot }]);
+    expect(screen.queryByRole("button")).toBeNull();
+  } else {
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(writes).toEqual([]);
+    if (pending.length) expect(region).toHaveTextContent("Needs Editor access");
+  }
 });
 
 // The current server's shape: each pending row is also its approvals row.

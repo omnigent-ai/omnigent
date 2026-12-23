@@ -19,6 +19,14 @@ function signable(requirement: TicketSignOffs["pending"][number]): boolean {
   return requirement.eligible && requirement.action === "approve";
 }
 
+// Deprecated pending-only response actions; remove in 0.30.0.
+function legacySignable(requirement: TicketSignOffs["pending"][number]): boolean {
+  return (
+    signable(requirement) &&
+    (/^(product-ok|risk-ok|[0-9a-f]{32})$/.test(requirement.id) || "approvers" in requirement)
+  );
+}
+
 export function FactoryTicketSignOffs({
   projectId,
   ticket,
@@ -89,6 +97,7 @@ export function FactoryTicketSignOffs({
     !query.isError &&
     !data?.approvals?.length &&
     data?.pending.length === 0 &&
+    (data.approvals !== undefined || data.stored_commits.length === 0) &&
     !approve.isSuccess
   )
     return renderAsk?.() ?? null;
@@ -101,8 +110,8 @@ export function FactoryTicketSignOffs({
             Reload sign-offs
           </Button>
         </div>
-      ) : (
-        data?.approvals.map((row) => {
+      ) : data?.approvals ? (
+        data.approvals.map((row) => {
           const commit = data.stored_commits.find((stored) => stored.id === row.id);
           const needsCommit = row.scope === "commit" && row.action === "approve";
           const sha =
@@ -187,17 +196,49 @@ export function FactoryTicketSignOffs({
             </div>
           );
         })
+      ) : (
+        <>
+          {data?.pending.map((requirement) => (
+            <div key={requirement.id} className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p>{requirement.id} · pending</p>
+                <p className="text-xs text-muted-foreground">
+                  {requirement.scope === "ticket"
+                    ? "Applies to this ticket, without accepting a pull request commit."
+                    : "Requires a verified commit."}
+                  {requirement.unavailable_reason && ` ${requirement.unavailable_reason}`}
+                </p>
+              </div>
+              {legacySignable(requirement) && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={!ready || approve.isPending}
+                  onClick={() =>
+                    approve.mutate(
+                      { id: requirement.id, snapshot: data.snapshot },
+                      {
+                        onSuccess: () => setSignedSnapshot(data.snapshot),
+                        onError: () => {
+                          void client.invalidateQueries({ queryKey: prefix });
+                        },
+                      },
+                    )
+                  }
+                >
+                  Give {requirement.id}
+                </Button>
+              )}
+            </div>
+          ))}
+          {data?.stored_commits.map((stored) => (
+            <p key={stored.id} className="break-all text-xs text-muted-foreground">
+              {stored.id} names <code>{stored.sha}</code>. Current pull request head not verified.
+            </p>
+          ))}
+        </>
       )}
-      {!query.isError &&
-        !data?.approvals.length &&
-        data?.pending.map((row) => (
-          <div key={row.id}>
-            <strong>{row.name ?? row.id}</strong> · Pending
-            {row.unavailable_reason && (
-              <p className="text-xs text-muted-foreground">{row.unavailable_reason}</p>
-            )}
-          </div>
-        ))}
       {approve.isSuccess && (
         <p role="status">
           {approve.variables?.withdraw ? "Approval withdrawn." : "Sign-off recorded."}
@@ -212,7 +253,7 @@ export function FactoryTicketSignOffs({
   );
   // Only pending requirements in a successful read block; stored SHAs, results and errors don't.
   if (!query.isError && data?.pending.length) {
-    const hasSignableApproval = data.pending.some(signable);
+    const hasSignableApproval = data.pending.some(data.approvals ? signable : legacySignable);
     if (renderAsk) return renderAsk(body, hasSignableApproval);
     return (
       <TicketAttentionCard
@@ -226,8 +267,11 @@ export function FactoryTicketSignOffs({
   return (
     <>
       {renderAsk?.()}
-      <section aria-label="Approvals" className="flex flex-col gap-2 rounded-md border p-3 text-sm">
-        <p className="font-medium">Approvals</p>
+      <section
+        aria-label={data?.approvals ? "Approvals" : "Formal sign-offs"}
+        className="flex flex-col gap-2 rounded-md border p-3 text-sm"
+      >
+        <p className="font-medium">{data?.approvals ? "Approvals" : "Sign-offs"}</p>
         {body}
       </section>
     </>

@@ -390,6 +390,7 @@ export function FactoryApprovalRules({
   fingerprint?: string;
 }) {
   const client = useQueryClient();
+  const canEdit = work.format !== 2 && !!fingerprint;
   const [previewRevision, setPreview] = useState<string | null>(null);
 
   const [draft, setDraft] = useState<{
@@ -416,12 +417,12 @@ export function FactoryApprovalRules({
   );
 
   function open(mode: "add" | "edit" | "delete", rule: ApprovalRule) {
-    if (!fingerprint) return;
+    if (!canEdit || !fingerprint) return;
     save.reset();
     setDraft({ mode, rule: editable(rule), revision: fingerprint });
   }
 
-  if (draft && fingerprint) {
+  if (canEdit && draft && fingerprint) {
     const { mode, rule, revision } = draft;
     const stale =
       revision !== fingerprint ||
@@ -502,7 +503,7 @@ export function FactoryApprovalRules({
     );
   }
 
-  if (previewRevision && template && fingerprint && rules.length === 0) {
+  if (canEdit && previewRevision && template && fingerprint && rules.length === 0) {
     const cancel = () => setPreview(null);
     if (previewRevision !== fingerprint) {
       return (
@@ -532,12 +533,15 @@ export function FactoryApprovalRules({
 
   return (
     <>
+      {work.format === 2 && (
+        <p>This server runs an older version. Update it to edit approvals here.</p>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="min-w-48 flex-1 text-muted-foreground">
           Choose which tickets need review and when agents should ask. Pending approvals never block
           Done.
         </p>
-        {template && fingerprint && rules.length === 0 && (
+        {canEdit && template && fingerprint && rules.length === 0 && (
           <Button
             variant="outline"
             size="sm"
@@ -550,7 +554,7 @@ export function FactoryApprovalRules({
             Preview software development template
           </Button>
         )}
-        {fingerprint && (
+        {canEdit && (
           <Button
             size="sm"
             disabled={remaining <= 0 || save.isPending}
@@ -575,7 +579,7 @@ export function FactoryApprovalRules({
         <div key={rule.id} className="rounded-xl border px-4 py-3">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
             <h4 className="min-w-0 break-words text-base font-semibold">{rule.name}</h4>
-            {fingerprint && (
+            {canEdit && (
               <div className="flex gap-1">
                 <Button
                   size="sm"
@@ -603,7 +607,10 @@ export function FactoryApprovalRules({
               <SavedConditions rule={rule} work={work} stages={stages} />
             </dd>
             <dt className="font-medium">Rule</dt>
-            <dd>{timingLabel(rule)}</dd>
+            <dd>
+              {work.format === 2 && rule.enabled === false && "Paused · "}
+              {work.format === 2 && rule.required === false ? "Optional" : timingLabel(rule)}
+            </dd>
             <dt className="font-medium">Approvers</dt>
             <dd>
               <SavedApprovers rule={rule} />
@@ -611,9 +618,7 @@ export function FactoryApprovalRules({
           </dl>
         </div>
       ))}
-      {fingerprint && !remaining && (
-        <p className="text-muted-foreground">Approval limit reached.</p>
-      )}
+      {canEdit && !remaining && <p className="text-muted-foreground">Approval limit reached.</p>}
     </>
   );
 }

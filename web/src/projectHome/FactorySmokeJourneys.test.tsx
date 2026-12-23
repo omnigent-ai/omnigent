@@ -414,7 +414,7 @@ function serve({
         snapshot: "b".repeat(64),
         last_position: state.ticket.last_position,
         pending: [],
-        approvals: state.signOffs.approvals.map((row) => ({
+        approvals: state.signOffs.approvals?.map((row) => ({
           ...row,
           recorded: true,
           action: null,

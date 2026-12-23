@@ -77,7 +77,9 @@ Only project owners can edit **Approvals**.
 - In **Config → Approvals**, choose **Add approval** or **Edit** on a saved rule.
   Name the approval. Use **+ Add** in **Conditions** to select one or more kinds, active stages, a requester
   and label filters. Match a label by name or include its exact value. Suggestions
-  come from recent tickets. Older servers offer **Risk** in place of **Labels**.
+  come from recent tickets. Without label-filter support, **Risk** replaces **Labels**.
+  On older servers returning format-2 work rules, approvals and ticket kinds are read-only.
+  Their saved Optional and Paused states remain visible; update the server to edit them.
   Sign-offs, `needs-human` and `waiting` are reserved.
   A ticket must meet every filter in a group, with any
   selected kind and any selected stage. Empty stage selections match any stage.
@@ -86,7 +88,7 @@ Only project owners can edit **Approvals**.
   means all tickets. Choose whether to ask before starting or before completing.
   With stages selected, **Ask before starting** means when entering that stage, before
   work there starts; **Ask before completing** means before leaving that stage.
-  Every saved approval is active. Optional, Paused and **Save and activate** are gone.
+  Every format-3 approval is active. Optional, Paused and **Save and activate** are gone from editing.
   **Save** writes one change and **Cancel** discards it. **Delete** requires confirmation and retains history.
   Owners can preview the software development template when no approvals are configured.
   Select approvals to see which ticket kinds **Apply template** will create. Existing

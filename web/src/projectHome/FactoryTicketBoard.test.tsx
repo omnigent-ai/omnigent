@@ -14077,7 +14077,7 @@ describe("Config contents", () => {
     });
 
     it.each([false, true])(
-      "keeps kind, requester and risk editable without label filters (previous contract: %s)",
+      "edits current approvals and displays older policies read-only (previous contract: %s)",
       async (previousContract) => {
         const { server, writes, decisions } = serveWorkRules(true, template, previousContract);
         server.delegation = true;
@@ -14086,74 +14086,53 @@ describe("Config contents", () => {
           `/projects/Payments?tab=rules&rules_section=approvals&ticket=${TICKET_ID}`,
         );
         const section = within(await screen.findByRole("region", { name: "Approvals" }));
-        fireEvent.click(section.getByRole("button", { name: "Edit Technical review" }));
-        fireEvent.click(section.getByRole("button", { name: "Add condition" }));
-        const menu = within(await screen.findByRole("dialog"));
-        expect(menu.queryByText("Labels")).toBeNull();
-        expect(menu.queryByText("Stage")).toBe(previousContract ? null : menu.getByText("Stage"));
-        fireEvent.click(menu.getByText("Bug"));
-        fireEvent.click(menu.getByText("Requester"));
-        fireEvent.click(menu.getByText("External requester"));
-        fireEvent.click(menu.getByText("Risk"));
-        await chooseRule(menu.getByRole("button", { name: "Risk label" }), "Exclude risk");
-        fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
-        fireEvent.click(section.getByText("Save"));
-        await section.findByRole("button", { name: "Edit Technical review" });
-        const saved = (writes()[0] as { work_rules: FactoryWorkRules }).work_rules.approvals;
-        expect(saved?.[0].when).toMatchObject([
-          { kinds: ["bug"], requester: "external", risk: false },
-        ]);
-        expect(saved?.[0].when[0]).not.toHaveProperty("labels");
         if (previousContract) {
-          expect(writes()[0]).toEqual({
-            work_rules: {
-              format: 2,
-              kinds: [feature, bug],
-              approvals: [
-                {
-                  key: "approved",
-                  name: "Technical review",
-                  enabled: true,
-                  required: true,
-                  ask_at: "completion",
-                  when: [{ kinds: ["bug"], no_kind: false, requester: "external", risk: false }],
-                },
-                {
-                  key: "product-ok",
-                  name: "Optional product",
-                  enabled: true,
-                  required: false,
-                  ask_at: "start",
-                  when: [{ kinds: [], requester: "any", risk: null }],
-                },
-                {
-                  key: "risk-ok",
-                  name: "Paused risk",
-                  enabled: false,
-                  required: true,
-                  ask_at: "completion",
-                  when: [{ kinds: [], requester: "any", risk: null }],
-                },
-              ],
-            },
-          });
-          fireEvent.click(section.getByText("Add approval"));
-          fireEvent.change(section.getByLabelText("Approval name"), {
-            target: { value: "Legal" },
-          });
-          fireEvent.click(section.getByText("Save"));
-          await section.findByRole("button", { name: "Edit Legal" });
-          expect(writes()[1]).toMatchObject({
-            work_rules: {
-              approvals: [
-                { key: "approved", enabled: true, required: true },
-                { key: "product-ok", enabled: true, required: false },
-                { key: "risk-ok", enabled: false, required: true },
-                { key: "", name: "Legal", enabled: true, required: true },
-              ],
-            },
-          });
+          expect(section.getByText("Technical review")).toBeVisible();
+          expect(section.getByText("Optional product")).toBeVisible();
+          expect(section.getByText("Paused risk")).toBeVisible();
+          expect(section.getByText("Optional", { exact: true })).toBeVisible();
+          expect(section.getByText("Paused · Ask before completing")).toBeVisible();
+          expect(section.getAllByText("All tickets")).toHaveLength(3);
+          expect(
+            section.queryByRole("button", { name: /^(Add approval|Edit |Delete |Preview)/ }),
+          ).toBeNull();
+          expect(
+            section.getByText(
+              "This server runs an older version. Update it to edit approvals here.",
+            ),
+          ).toBeVisible();
+          fireEvent.click(screen.getByRole("link", { name: "Ticket kinds" }));
+          const kinds = within(await screen.findByRole("region", { name: "Ticket kinds" }));
+          expect(kinds.getByText("Feature", { exact: true })).toBeVisible();
+          expect(kinds.getByText("Bug", { exact: true })).toBeVisible();
+          expect(
+            kinds.queryByRole("button", { name: /^(Add kind|Edit |Delete |Preview)/ }),
+          ).toBeNull();
+          expect(
+            kinds.getByText(
+              "This server runs an older version. Update it to edit ticket kinds here.",
+            ),
+          ).toBeVisible();
+          expect(writes()).toEqual([]);
         } else {
+          fireEvent.click(section.getByRole("button", { name: "Edit Technical review" }));
+          fireEvent.click(section.getByRole("button", { name: "Add condition" }));
+          const menu = within(await screen.findByRole("dialog"));
+          expect(menu.queryByText("Labels")).toBeNull();
+          expect(menu.getByText("Stage")).toBeVisible();
+          fireEvent.click(menu.getByText("Bug"));
+          fireEvent.click(menu.getByText("Requester"));
+          fireEvent.click(menu.getByText("External requester"));
+          fireEvent.click(menu.getByText("Risk"));
+          await chooseRule(menu.getByRole("button", { name: "Risk label" }), "Exclude risk");
+          fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+          fireEvent.click(section.getByText("Save"));
+          await section.findByRole("button", { name: "Edit Technical review" });
+          const saved = (writes()[0] as { work_rules: FactoryWorkRules }).work_rules.approvals;
+          expect(saved?.[0].when).toMatchObject([
+            { kinds: ["bug"], requester: "external", risk: false },
+          ]);
+          expect(saved?.[0].when[0]).not.toHaveProperty("labels");
           expect(saved?.[0]).not.toHaveProperty("key");
           expect(saved?.[0]).not.toHaveProperty("required");
           expect(saved?.[0]).not.toHaveProperty("enabled");
@@ -14392,33 +14371,6 @@ describe("Config contents", () => {
                     kinds: { name: string; start: { instructions: string } }[];
                   };
             };
-            if (previousContract && "format" in work_rules) {
-              const legacy = work_rules as unknown as {
-                format: number;
-                approvals?: Record<string, unknown>[];
-              };
-              if (
-                legacy.format !== 2 ||
-                legacy.approvals?.some(
-                  (rule) =>
-                    typeof rule.key !== "string" ||
-                    Object.keys(rule).some(
-                      (key) =>
-                        ![
-                          "key",
-                          "name",
-                          "enabled",
-                          "required",
-                          "ask_at",
-                          "approvers",
-                          "when",
-                        ].includes(key),
-                    ) ||
-                    (rule.when as Record<string, unknown>[]).some((group) => "stages" in group),
-                )
-              )
-                return [422, { detail: "Previous server requires format 2 without id or stages" }];
-            }
             if (
               !server.delegation &&
               "approvals" in work_rules &&
