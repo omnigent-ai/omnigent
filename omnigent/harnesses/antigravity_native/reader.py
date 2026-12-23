@@ -877,9 +877,17 @@ async def _post_event(
 
 
 def _resolve_cascade_id(
-    bridge_dir: Path, *, summaries_out: list[dict[str, object]] | None = None
+    bridge_dir: Path,
+    *,
+    summaries_out: list[dict[str, object]] | None = None,
+    skip_cascade_ids: frozenset[str] = frozenset(),
 ) -> str | None:
-    """Return agy's current root cascade id, or ``None`` while state is a placeholder."""
+    """
+    Return agy's current root cascade id, or ``None`` while state is a placeholder.
+
+    A running root a prior rotation failed on is not selected: the reader keeps the
+    persisted binding rather than mirroring that root into the old session.
+    """
     state = read_bridge_state(bridge_dir)
     if state is None or is_placeholder_conversation_id(state.conversation_id):
         return None
@@ -895,7 +903,12 @@ def _resolve_cascade_id(
         return state.conversation_id
     if summaries_out is not None:
         summaries_out.append(summaries)
-    return _running_root_cascade_id(summaries) or state.conversation_id
+    candidates = {
+        cascade_id: summary
+        for cascade_id, summary in summaries.items()
+        if cascade_id not in skip_cascade_ids
+    }
+    return _running_root_cascade_id(candidates) or state.conversation_id
 
 
 class _UnknownPersistedHistory(Exception):
@@ -1085,6 +1098,7 @@ async def _discover(
     stop: StopPredicate,
     on_adopted: Callable[[str], Awaitable[None]] | None = None,
     summaries_out: list[dict[str, object]] | None = None,
+    skip_cascade_ids: frozenset[str] = frozenset(),
 ) -> tuple[str, int] | None:
     """
     Resolve ``(cascade_id, port)``, polling until ready or asked to stop.
@@ -1111,6 +1125,9 @@ async def _discover(
     :param on_adopted: Awaited once with the cascade id the recovery scan adopted;
         the caller records it as the session's external id, since no
         rotation-based first adoption will run for it.
+    :param summaries_out: Receives the trajectory summaries read for the bound root.
+    :param skip_cascade_ids: Running roots a prior rotation failed on; discovery
+        keeps the persisted binding instead of selecting them.
     :returns: ``(cascade_id, port)`` once both resolve, or ``None`` if ``stop``
         fired before discovery completed.
     """
@@ -1119,7 +1136,10 @@ async def _discover(
     while True:
         summaries: list[dict[str, object]] = []
         cascade_id = await asyncio.to_thread(
-            _resolve_cascade_id, bridge_dir, summaries_out=summaries
+            _resolve_cascade_id,
+            bridge_dir,
+            summaries_out=summaries,
+            skip_cascade_ids=skip_cascade_ids,
         )
         if cascade_id is None and time.monotonic() >= next_recovery_at:
             next_recovery_at = time.monotonic() + _PLACEHOLDER_RECOVERY_INTERVAL_S
@@ -1344,6 +1364,7 @@ async def supervise_reader(
             stop=should_stop,
             on_adopted=_record_adopted,
             summaries_out=summaries,
+            skip_cascade_ids=skip_cascade_ids,
         )
         if discovered is None:
             return None

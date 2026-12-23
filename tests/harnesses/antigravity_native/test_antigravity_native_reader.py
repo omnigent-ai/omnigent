@@ -5559,33 +5559,88 @@ async def test_supervise_reader_retries_unknown_persisted_history(
 
 
 @pytest.mark.asyncio
-async def test_supervise_reader_binds_a_skipped_divergent_root(
+async def test_run_reader_with_bridge_keeps_the_old_root_after_a_failed_divergent_rotation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     patched_discovery: None,
 ) -> None:
-    """A divergent root a prior rotation failed on is bound without re-signalling."""
+    """A failed rotation onto a divergent root never mirrors that root into the old session.
+
+    Bridge state binds the session to a root the user typed into while agy runs a
+    post-``/clear`` root. Creating the replacement session fails, so the reader must
+    keep serving the persisted binding rather than rediscover the uncommitted root
+    and mirror its transcript under the old session's identity.
+    """
+    real_post = reader.post_session_event_with_retry
     _patch_divergent_discovery(monkeypatch, persisted_typed_into=True)
-    sink = cast(_PostSink, reader.post_session_event_with_retry)
-    committed: list[int] = []
+    monkeypatch.setattr(reader, "post_session_event_with_retry", real_post)
+    planner = _load("planner_response_text")
+    fetched: list[str] = []
 
-    async def _noop_pending(_cid: str, _port: int, _pending: PendingInteraction) -> None:
-        return None
+    def _steps(port: int, cascade_id: str) -> list[dict[str, object]]:
+        del port
+        fetched.append(cascade_id)
+        return [dict(planner)] if cascade_id == _DIVERGENT_ROOT else []
 
-    result = await reader.supervise_reader(
-        _bridge_dir(tmp_path),
-        _SESSION_ID,
-        client=cast(httpx.AsyncClient, object()),
-        on_pending_interaction=cast(Any, _noop_pending),
-        poll_interval_s=0.0,
-        stop=_stop_after(2),
-        skip_cascade_ids=frozenset({_DIVERGENT_ROOT}),
-        committed_steps_out=committed,
+    monkeypatch.setattr(reader, "get_trajectory_steps", _steps)
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.interactions.bridge_interaction",
+        lambda *a, **k: None,
+    )
+    requests: list[tuple[str, str, dict[str, object]]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else {}
+        requests.append((request.method, request.url.path, body))
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{_SESSION_ID}":
+            return httpx.Response(
+                200, json={"id": _SESSION_ID, "agent_id": "agent_agy", "labels": {}}
+            )
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            return httpx.Response(500, json={"error": "replacement create failed"})
+        return httpx.Response(200, json={"ok": True})
+
+    monkeypatch.setattr(
+        "omnigent.cli_auth.open_server_client",
+        lambda base_url, **_kwargs: httpx.AsyncClient(
+            base_url=base_url, transport=httpx.MockTransport(_handler)
+        ),
     )
 
-    assert result is None
-    assert committed == [0]
-    assert sink.posts == []
+    def _create_attempted() -> bool:
+        return any(method == "POST" and path == "/v1/sessions" for method, path, _ in requests)
+
+    bridge_dir = _bridge_dir(tmp_path)
+    reader_task = asyncio.create_task(
+        reader.run_reader_with_bridge(
+            base_url="http://test",
+            headers={},
+            auth=None,
+            session_id=_SESSION_ID,
+            bridge_dir=bridge_dir,
+        )
+    )
+    try:
+        await poll_until_async(_create_attempted, timeout_s=5)
+        # Let the reader rebind after the failure and poll its binding several times.
+        await poll_until_async(lambda: len(fetched) >= 3, timeout_s=5)
+    finally:
+        reader_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await reader_task
+
+    # The reader kept the persisted root; the uncommitted one was never read or mirrored.
+    assert set(fetched) == {_CASCADE_ID}
+    session_events = [
+        body for method, path, body in requests if path == f"/v1/sessions/{_SESSION_ID}/events"
+    ]
+    assert not any(
+        event.get("type") in {"external_conversation_item", "external_output_text_delta"}
+        for event in session_events
+    ), session_events
+    state = reader.read_bridge_state(bridge_dir)
+    assert state is not None
+    assert (state.session_id, state.conversation_id) == (_SESSION_ID, _CASCADE_ID)
 
 
 @pytest.mark.asyncio
