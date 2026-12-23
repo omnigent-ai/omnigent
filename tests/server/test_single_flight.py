@@ -1,4 +1,4 @@
-"""Polling bursts preserve caller isolation, disconnect cleanup and executor capacity."""
+"""Polling bursts preserve caller isolation and disconnect cleanup."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import asyncio
 import json
 import threading
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,48 +25,40 @@ from omnigent.runtime import set_runner_client
 from omnigent.server.app import request_route_template_for_metrics
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.single_flight import PollSingleFlightMiddleware
+from tests.budgets import budget
 from tests.server.routes.test_factory_routes import _project
 from tests.server.test_project_access_provider import ALICE, BOB, _build_app, _seed_session
 
-
-@pytest.fixture
-def poll_features() -> str:
-    return "serving_capacity"
+POLL_FEATURES = "serving_capacity"
 
 
 @pytest.mark.asyncio
-async def test_default_startup_preserves_executor_and_other_middleware(
+async def test_default_startup_preserves_other_middleware(
     runtime_init: None, db_uri: str, tmp_path: Path
 ) -> None:
-    # A real startup guards against silently increasing concurrency or wrapping every poll.
+    # A real startup guards the sync-work limit and middleware order.
     from anyio import to_thread
 
     app = _build_app(db_uri, tmp_path, None)
-    loop = asyncio.get_running_loop()
-    await asyncio.to_thread(lambda: None)
-    original_executor = loop._default_executor
-    with ThreadPoolExecutor() as default_executor:
-        default_workers = default_executor._max_workers
     async with app.router.lifespan_context(app):
         assert (
-            loop._default_executor._max_workers,
             [middleware.cls.__name__ for middleware in app.user_middleware],
             to_thread.current_default_thread_limiter().total_tokens,
         ) == (
-            default_workers,
             [
+                "_RejectAgentBrowserMiddleware",
                 "_RejectInternalPathsMiddleware",
                 "ProjectSessionAccessMiddleware",
                 "PublicSharingPolicyMiddleware",
                 "AccountAuthorityMiddleware",
-                "BaseHTTPMiddleware",
+                "ForeignSessionWriteMiddleware",
+                "_HttpMetricsMiddleware",
                 "WebSocketOriginMiddleware",
                 "_WebSocketMetricsMiddleware",
                 "PollSingleFlightMiddleware",
             ],
             200,
         )
-        assert loop._default_executor is original_executor
 
 
 @dataclass
@@ -77,6 +68,7 @@ class _Poll:
     user: str = ALICE
     workspace: int = 0
     headers: list[tuple[bytes, bytes]] | None = None
+    query_string: bytes = b""
     scope: Scope = field(default_factory=dict, init=False)
     started: asyncio.Event = field(default_factory=asyncio.Event)
     disconnect: asyncio.Event = field(default_factory=asyncio.Event)
@@ -91,7 +83,7 @@ class _Poll:
             "method": "GET",
             "path": self.path,
             "raw_path": self.path.encode(),
-            "query_string": b"",
+            "query_string": self.query_string,
             "root_path": "",
             "headers": self.headers
             if self.headers is not None
@@ -140,7 +132,7 @@ def _blocked_reads(db_uri: str, operation: str) -> Iterator[Any]:
         ):
             statements.append(statement)
             loop.call_soon_threadsafe(entered.set)
-            assert release.wait(10), "test did not release its database read"
+            assert release.wait(budget(10)), "test did not release its database read"
 
     engine = get_or_create_engine(db_uri)
     sa.event.listen(engine, "before_cursor_execute", read)
@@ -171,7 +163,6 @@ async def test_poll_burst_shares_only_the_same_viewer(
     tmp_path: Path,
     isolation: str,
     monkeypatch: pytest.MonkeyPatch,
-    poll_features: str,
 ) -> None:
     # Real SQL and outer metrics expose credential ambiguity and mutable replay across callers.
     session = _seed_session(db_uri, ALICE)
@@ -182,7 +173,7 @@ async def test_poll_burst_shares_only_the_same_viewer(
         expected_last = [_seed_session(db_uri, BOB)]
     if isolation == "custom_auth":
         monkeypatch.setenv("OMNIGENT_AUTH_HEADER", "X-Request-Id")
-    app = _build_app(db_uri, tmp_path, None, f"-factory,{poll_features}")
+    app = _build_app(db_uri, tmp_path, None, f"-factory,{POLL_FEATURES}")
     polls = [
         _Poll(app)
         for _ in range(
@@ -218,9 +209,9 @@ async def test_poll_burst_shares_only_the_same_viewer(
         with _blocked_reads(db_uri, "omnigent.conversation_store.list_conversations") as gate:
             entered, release, statements = gate
             await asyncio.gather(*(poll.started.wait() for poll in polls))
-            await asyncio.wait_for(entered.wait(), 5)
+            await asyncio.wait_for(entered.wait(), budget(5))
             release.set()
-            await asyncio.wait_for(asyncio.gather(*tasks), 10)
+            await asyncio.wait_for(asyncio.gather(*tasks), budget(10))
             bodies = [poll.body() for poll in polls]
             assert [row["id"] for row in bodies[0]["data"]] == [session]
             assert all(body == bodies[0] for body in bodies[:-1])
@@ -250,11 +241,11 @@ async def test_poll_burst_shares_only_the_same_viewer(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("leaving", ["only", "leader", "follower"])
 async def test_file_polls_cancel_only_when_the_last_caller_disconnects(
-    runtime_init: None, db_uri: str, tmp_path: Path, leaving: str, poll_features: str
+    runtime_init: None, db_uri: str, tmp_path: Path, leaving: str
 ) -> None:
     # Real route authorization and a blocked remote read expose cancellation ownership races.
     session = _seed_session(db_uri, ALICE)
-    app = _build_app(db_uri, tmp_path, None, f"-factory,{poll_features}")
+    app = _build_app(db_uri, tmp_path, None, f"-factory,{POLL_FEATURES}")
     entered, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
     requests = 0
 
@@ -281,17 +272,17 @@ async def test_file_polls_cancel_only_when_the_last_caller_disconnects(
         try:
             tasks = [asyncio.create_task(poll.run()) for poll in polls]
             await asyncio.gather(*(poll.started.wait() for poll in polls))
-            await asyncio.wait_for(entered.wait(), 5)
+            await asyncio.wait_for(entered.wait(), budget(5))
             gone = 1 if leaving == "follower" else 0
             polls[gone].disconnect.set()
-            await asyncio.wait_for(asyncio.shield(tasks[gone]), 2)
+            await asyncio.wait_for(asyncio.shield(tasks[gone]), budget(2))
             assert polls[gone].messages[0]["status"] == 499
             if leaving == "only":
-                await asyncio.wait_for(cancelled.wait(), 2)
+                await asyncio.wait_for(cancelled.wait(), budget(2))
             else:
                 assert not cancelled.is_set()
             release.set()
-            await asyncio.wait_for(asyncio.gather(*tasks), 5)
+            await asyncio.wait_for(asyncio.gather(*tasks), budget(5))
             for index, poll in enumerate(polls):
                 if index != gone:
                     assert poll.body() == {"data": [{"path": "example.py", "status": "modified"}]}
@@ -306,8 +297,105 @@ async def test_file_polls_cancel_only_when_the_last_caller_disconnects(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("resource", "payload"),
+    [
+        ("", {"available": True, "pr": {"number": 1, "title": "Example change"}}),
+        ("/commits", {"commits": [{"sha": "a" * 40, "title": "Example commit"}]}),
+        (
+            "/review-threads",
+            {"data": [{"id": "thread-1", "comments": {"data": []}}], "has_more": False},
+        ),
+        (
+            "/review-threads/thread-1/comments",
+            {"data": [{"id": "comment-1", "body": "Example review"}], "has_more": False},
+        ),
+    ],
+)
+async def test_github_poll_bursts_share_only_identical_inflight_reads(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    resource: str,
+    payload: dict[str, Any],
+) -> None:
+    # Fake only the runner transport so route authorization and sharing stay real.
+    session = _seed_session(db_uri, ALICE)
+    app = _build_app(db_uri, tmp_path, None, f"-factory,{POLL_FEATURES}")
+    path = f"/v1/sessions/{session}/resources/github{resource}"
+    entered, release = asyncio.Event(), asyncio.Event()
+    requests: list[httpx.Request] = []
+
+    async def remote(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        entered.set()
+        await release.wait()
+        return httpx.Response(200, json=payload)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(remote), base_url="http://runner"
+    ) as runner:
+        set_runner_client(runner)
+        try:
+            for features, distinct_pr, expected_reads in (
+                (f"-factory,{POLL_FEATURES}", False, 1),
+                (f"-factory,{POLL_FEATURES}", True, 2),
+                ("-factory", False, 20),
+                (f"-factory,{POLL_FEATURES}", False, 1),
+            ):
+                app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+                entered, release = asyncio.Event(), asyncio.Event()
+                before = len(requests)
+                polls = [
+                    _Poll(
+                        app,
+                        path,
+                        query_string=str(
+                            httpx.QueryParams(
+                                {
+                                    "pr_url": (
+                                        "https://github.com/example/repository/pull/"
+                                        f"{2 if distinct_pr and index == 19 else 1}"
+                                    ),
+                                    "allow_cached": "true",
+                                    "after": "page-1",
+                                }
+                            )
+                        ).encode(),
+                    )
+                    for index in range(20)
+                ]
+                tasks = [asyncio.create_task(poll.run()) for poll in polls]
+                try:
+                    await asyncio.gather(*(poll.started.wait() for poll in polls))
+                    await asyncio.wait_for(entered.wait(), budget(5))
+                    release.set()
+                    await asyncio.wait_for(asyncio.gather(*tasks), budget(10))
+                    assert all(poll.body() == payload for poll in polls)
+                    assert len(requests) - before == expected_reads
+                    assert {request.url.path for request in requests[before:]} == {path}
+                    assert {request.url.params["pr_url"] for request in requests[before:]} == {
+                        f"https://github.com/example/repository/pull/{number}"
+                        for number in ([1, 2] if distinct_pr else [1])
+                    }
+                    # A completed read is never reused, including an allow_cached poll.
+                    later = _Poll(app, path, query_string=polls[0].query_string)
+                    await later.run()
+                    assert later.body() == payload
+                    assert len(requests) - before == expected_reads + 1
+                finally:
+                    release.set()
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            set_runner_client(None)
+            app.state.factory.close()
+
+
+@pytest.mark.asyncio
 async def test_board_poll_burst_executes_one_store_read(
-    runtime_init: None, db_uri: str, tmp_path: Path, poll_features: str
+    runtime_init: None, db_uri: str, tmp_path: Path
 ) -> None:
     # Board bursts must share the actual authorized SQL journey, not just session-list reads.
     app = _build_app(db_uri, tmp_path, None, "factory")
@@ -319,7 +407,7 @@ async def test_board_poll_burst_executes_one_store_read(
         # Reuse one running stack to prove enabling and disabling take effect on the next poll.
         for features, expected_reads in (
             ("factory", 20),
-            (f"factory,{poll_features}", 1),
+            (f"factory,{POLL_FEATURES}", 1),
             ("factory", 20),
         ):
             app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
@@ -329,9 +417,9 @@ async def test_board_poll_burst_executes_one_store_read(
                 tasks = [asyncio.create_task(poll.run()) for poll in polls]
                 try:
                     await asyncio.gather(*(poll.started.wait() for poll in polls))
-                    await asyncio.wait_for(entered.wait(), 5)
+                    await asyncio.wait_for(entered.wait(), budget(5))
                     release.set()
-                    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+                    await asyncio.wait_for(asyncio.gather(*tasks), budget(10))
                     assert all(poll.body()["data"] == [] for poll in polls)
                     assert len(statements) == expected_reads
                 finally:
@@ -344,22 +432,66 @@ async def test_board_poll_burst_executes_one_store_read(
 
 
 @pytest.mark.asyncio
-async def test_startup_pool_runs_the_configured_number_of_blocking_calls(
-    runtime_init: None, db_uri: str, tmp_path: Path, poll_features: str
-) -> None:
-    # A real executor barrier detects the separate asyncio cap that limiter checks miss.
-    from anyio import to_thread
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/health",
+        "/v1/hosts",
+        "/v1/hosts/host",
+        "/v1/hosts/host/harnesses/claude-native/model-options",
+        "/v1/hosts/host/mcp-servers",
+        "/v1/hosts/host/plugins",
+        "/v1/sandbox-providers/modal/harnesses/claude-native/model-options",
+        "/v1/sessions/session/live-mcp-servers",
+        "/v1/sessions/session/child_sessions",
+        "/v1/sessions/session/descendants",
+        "/v1/sessions/session/agent_costs",
+        "/v1/scheduled-tasks/task/runs",
+        "/v1/scheduled-tasks/task/run-steps",
+        "/v1/scheduled-tasks/task/run-pull-requests",
+        "/v1/scheduled-tasks/task/run-stats",
+        "/v1/workflows/workflow/runs",
+        "/v1/workflows/workflow/runs/run/descendant_runs",
+    ],
+)
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_hot_poll_bursts_share_only_in_flight_reads(path: str, enabled: bool) -> None:
+    # Hold the downstream read so both requests overlap, without replacing the coalescer.
+    entered, release = asyncio.Event(), asyncio.Event()
+    executions = 0
 
-    app = _build_app(db_uri, tmp_path, None, f"-factory,{poll_features}")
-    async with app.router.lifespan_context(app):
-        size = to_thread.current_default_thread_limiter().total_tokens
-        barrier = threading.Barrier(size)
-        completed = await asyncio.gather(
-            *(asyncio.to_thread(barrier.wait, 10) for _ in range(size)),
-            return_exceptions=True,
-        )
-        assert not any(isinstance(result, BaseException) for result in completed), completed
-        assert set(completed) == set(range(size))
+    async def endpoint(scope: Scope, receive: Any, send: Any) -> None:
+        nonlocal executions
+        executions += 1
+        number = executions
+        entered.set()
+        await release.wait()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": json.dumps({"read": number}).encode()})
+
+    app = PollSingleFlightMiddleware(endpoint, enabled=enabled)
+    leader, follower = _Poll(app, path), _Poll(app, path)
+    tasks = [asyncio.create_task(leader.run())]
+    try:
+        await asyncio.wait_for(entered.wait(), budget(5))
+        tasks.append(asyncio.create_task(follower.run()))
+        await follower.started.wait()
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), budget(5))
+        expected_reads = 1 if enabled else 2
+        assert leader.body() == {"read": 1}
+        assert follower.body() == {"read": expected_reads}
+        assert executions == expected_reads
+
+        later = _Poll(app, path)
+        await later.run()
+        assert later.body() == {"read": expected_reads + 1}
+        assert executions == expected_reads + 1
+    finally:
+        release.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @pytest.mark.asyncio

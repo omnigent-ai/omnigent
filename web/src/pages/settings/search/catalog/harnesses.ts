@@ -300,6 +300,7 @@ export const HARNESS_DETAIL_ENTRIES = settingsEntryFamily({
       id: `harness-${harness}-detail`,
       section: "harnesses" as const,
       harness,
+      page: harnessName(harness),
       label: name,
       description: hasInventory
         ? `${name} on a machine: its MCP servers, skills and plugins, and its setup.`
@@ -352,6 +353,7 @@ export const HARNESS_CREDENTIAL_ENTRIES = settingsEntryFamily({
       id: `harness-${harness}-credential`,
       section: "harnesses",
       harness,
+      page: harnessName(harness),
       label: "Credential",
       description: `How ${harnessName(harness)} signs in on a machine, and changing it.`,
       keywords: ["credential", "sign in", "account", "login", "api key"],
@@ -390,6 +392,7 @@ export const HARNESS_PLUGIN_ENTRIES = settingsEntryFamily({
       id: `harness-${harness}-plugin`,
       section: "harnesses",
       harness,
+      page: harnessName(harness),
       label: "Plugin",
       description: `A plugin's skills and MCP servers in ${harnessName(harness)}.`,
       keywords: ["plugin", "skills", "mcp"],
@@ -414,6 +417,7 @@ export const HARNESS_SKILL_ENTRIES = settingsEntryFamily({
       id: `harness-${harness}-skill`,
       section: "harnesses",
       harness,
+      page: harnessName(harness),
       label: "Skill",
       description: `A skill's own instructions in ${harnessName(harness)}.`,
       keywords: ["skill", "instructions"],
@@ -446,6 +450,7 @@ export const MCP_SERVER_LIST_ENTRIES = settingsEntryFamily({
       id: `mcp-servers-${family}`,
       section: "harnesses" as const,
       harness,
+      page: harnessName(harness),
       label: `MCP servers for ${name}`,
       regions: { ...MCP_SERVER_REGIONS, listed: {} },
       // The list isn't a row of its own, so its page's MCP servers tab stands in for it.
