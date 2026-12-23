@@ -298,7 +298,7 @@ def test_postgres_rebuilds_an_invalid_concurrent_index(db_uri: str, engine: Engi
             "session_permissions",
             "ix_session_permissions_conversation_level",
             "5b8ebbc6c7be",
-            "403709079de4",
+            "3fd1939f09ed",
             False,
         ),
     ],
@@ -314,9 +314,7 @@ def test_postgres_recovery_and_downgrade_preserve_a_shadow_index(
 ) -> None:
     if engine.dialect.name != "postgresql":
         pytest.skip("PostgreSQL schema-qualified index resolution")
-    # Reach exactly ``revision``: downgrading to a merge parent keeps the other parent applied.
-    _migrate(db_uri, engine, command.downgrade, previous)
-    _migrate(db_uri, engine, command.upgrade, revision)
+    _migrate(db_uri, engine, command.downgrade, revision)
     with engine.begin() as connection:
         connection.execute(sa.text("CREATE SCHEMA migration_shadow"))
         connection.execute(sa.text("CREATE TABLE migration_shadow.unrelated (value integer)"))

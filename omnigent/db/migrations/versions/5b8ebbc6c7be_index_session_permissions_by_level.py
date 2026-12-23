@@ -1,7 +1,7 @@
 """Index a session's grants by level.
 
 Revision ID: 5b8ebbc6c7be
-Revises: 403709079de4
+Revises: 3fd1939f09ed
 
 Support the session owner lookup with (workspace_id, conversation_id, level,
 user_id): it seeks one level of one session's grants in user_id order instead of
@@ -32,7 +32,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "5b8ebbc6c7be"
-down_revision: str | None = "403709079de4"
+down_revision: str | None = "3fd1939f09ed"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

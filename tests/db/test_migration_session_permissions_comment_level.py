@@ -1,4 +1,4 @@
-"""Migration ``d8dd558fda70`` admits the comment level (5) in session_permissions."""
+"""Migration ``3fd1939f09ed`` admits the comment level (5) in session_permissions."""
 
 from __future__ import annotations
 
@@ -16,9 +16,9 @@ from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
 _TABLE = "session_permissions"
 _CHECK = "ck_session_permissions_level"
 _TEMP_TABLE = f"_alembic_tmp_{_TABLE}"
-_PREVIOUS = "c41f7a92d5b6"
-_REVISION = "d8dd558fda70"
-_MIGRATION = "omnigent.db.migrations.versions.d8dd558fda70_session_permissions_comment_level"
+_PREVIOUS = "4ba762d9ce13"
+_REVISION = "3fd1939f09ed"
+_MIGRATION = "omnigent.db.migrations.versions.3fd1939f09ed_session_permissions_comment_level"
 _CONVERSATION = bytes([7]) * 16
 _OTHER_CONVERSATION = bytes([8]) * 16
 # A MySQL CHECK violation is an OperationalError (3819); other backends raise IntegrityError.
