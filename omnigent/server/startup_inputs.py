@@ -2316,6 +2316,10 @@ class ManagedStartupInputs:
 
     async def _settle_stopped(self, session_id: str, items: list[ConversationItem]) -> None:
         """Settle only submitted inputs retained by Stop's locked transaction."""
+        # A fenced or failed settlement must leave every submission with a deadline.
+        for item in items:
+            if item.status == "incomplete":
+                self._watch_receipt(session_id, item.id)
 
         def retain_receipt(item: ConversationItem, automatic: bool, state: str | None) -> str:
             state = _only_stopped(state)

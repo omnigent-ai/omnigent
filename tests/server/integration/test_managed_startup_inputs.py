@@ -1361,7 +1361,10 @@ async def test_stopped_startup_queue(
     startup = env.app.state.startup_inputs
     forwarded: list[dict[str, Any]] = []
     runner = _stub_runner(monkeypatch, forwarded)
-    if scenario == "retry_after_stop" or resend_settlement == "receipt_expiry":
+    if (
+        scenario in ("retry_after_stop", "stop_preserves_failed")
+        or resend_settlement == "receipt_expiry"
+    ):
         receipt_now = 0.0
         receipt_waits: list[tuple[float, asyncio.Future[None]]] = []
 
@@ -1398,6 +1401,12 @@ async def test_stopped_startup_queue(
             assert labels[STARTUP_LABEL] == "failed"
             assert labels[STARTUP_FAILURE_DETAIL_LABEL_KEYS[0]] == "The sandbox could not start"
             assert env.conv_store.get_item(session_id, entry.id).status == "incomplete"
+            if label == "failed":
+                await startup.shutdown()
+                pending_inputs.reset_for_tests()
+                startup = ManagedStartupInputs(env.conv_store, startup.hosts, app=env.app)
+                env.app.state.startup_inputs = startup
+                assert startup._receipt_watches == {}
             resumed = False
 
             def resume_launch(_session):
@@ -1424,6 +1433,36 @@ async def test_stopped_startup_queue(
                 == expected
             )
             assert env.conv_store.get_item(session_id, entry.id).status == "incomplete"
+            if label == "failed":
+                receipt_key = (current_workspace_id(), session_id, entry.id)
+                watch = startup._receipt_watches[receipt_key]
+                await poll_until_async(
+                    lambda: any(
+                        deadline == 600 and not future.done() for deadline, future in receipt_waits
+                    ),
+                    timeout_s=5,
+                )
+                advance_receipts(599)
+                assert env.conv_store.get_item(session_id, entry.id).status == "incomplete"
+                advance_receipts(600)
+                await asyncio.wait_for(asyncio.shield(watch), timeout=5)
+                assert env.conv_store.get_item(session_id, entry.id).status == "failed"
+                queued, [failed] = await startup.snapshot(session_id)
+                assert queued == []
+                assert failed["pending_id"] == pending_inputs.make_pending_id(session_id, entry.id)
+                assert (
+                    env.conv_store.get_labels(
+                        session_id, (STARTUP_LABEL, *STARTUP_FAILURE_DETAIL_LABEL_KEYS)
+                    )
+                    == labels
+                )
+                assert (await startup.retry(session_id)).changed
+                assert env.conv_store.get_item(session_id, entry.id).status == "in_progress"
+                assert sum(_TEXT in json.dumps(turn) for turn in forwarded) == 1
+                assert not any(
+                    isinstance(item.data, MessageData)
+                    for item in env.conv_store.list_items(session_id).data
+                )
             return
         if scenario == "overlapping_stop":
             await startup._deliver(env.app, session_id, entry)
