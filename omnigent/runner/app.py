@@ -6040,7 +6040,27 @@ def create_runner_app(
             _invalidate_compaction_origin(conv_id)
             forward_status = await _forward_harness_interrupt(conv_id, turn_epoch=turn_epoch)
             if require_stop_confirmation:
+                # Whether the stopped generation still owns the turn, and if so whether
+                # its message may already be on its way to agy's harness.
+                handoff = _turn_handoff_state.get(conv_id)
+                handed_off = (
+                    handoff[1]
+                    if (
+                        conv_id in _active_turns
+                        and _active_turns.get(conv_id) is target
+                        and not (isinstance(target, asyncio.Task) and target.done())
+                        and _turn_bind_epoch.get(conv_id, 0) == turn_epoch
+                        and handoff is not None
+                        and handoff[0] == turn_epoch
+                    )
+                    else None
+                )
                 if forward_status is None or not 200 <= forward_status < 300:
+                    if handed_off is False:
+                        # The message has not reached the harness (on a fresh session it
+                        # has no executor to stop yet): fence it so the pre-handoff guard
+                        # drops it. agy itself is still unconfirmed idle, so report 503.
+                        _interrupted_sessions.add(conv_id)
                     return JSONResponse(
                         status_code=503,
                         content={
@@ -6052,25 +6072,15 @@ def create_runner_app(
                     # An accepted Antigravity input still in runner setup has not reached
                     # the executor the harness just confirmed idle. Fence that generation
                     # before returning success; its pre-handoff guard will drop the message.
-                    handoff = _turn_handoff_state.get(conv_id)
-                    if (
-                        conv_id in _active_turns
-                        and _active_turns.get(conv_id) is target
-                        and not (isinstance(target, asyncio.Task) and target.done())
-                        and _turn_bind_epoch.get(conv_id, 0) == turn_epoch
-                        and handoff is not None
-                        and handoff[0] == turn_epoch
-                    ):
-                        if handoff[1]:
-                            return JSONResponse(
-                                status_code=503,
-                                content={
-                                    "error": "antigravity_native_interrupt_failed",
-                                    "detail": (
-                                        "The accepted message may be reaching agy's harness."
-                                    ),
-                                },
-                            )
+                    if handed_off:
+                        return JSONResponse(
+                            status_code=503,
+                            content={
+                                "error": "antigravity_native_interrupt_failed",
+                                "detail": "The accepted message may be reaching agy's harness.",
+                            },
+                        )
+                    if handed_off is False:
                         _interrupted_sessions.add(conv_id)
                     return Response(status_code=204)
                 if _turn_bind_epoch.get(conv_id, 0) != turn_epoch:

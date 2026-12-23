@@ -3644,6 +3644,90 @@ async def test_events_interrupt_before_an_antigravity_turn_reaches_harness_fence
 
 
 @pytest.mark.parametrize("control", ["interrupt", "stop_session"])
+@pytest.mark.parametrize("harness_status", [404, 503], ids=["no-executor-yet", "unconfirmed"])
+@pytest.mark.asyncio
+async def test_events_stop_on_a_fresh_antigravity_session_fences_the_first_message(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, control: str, harness_status: int
+) -> None:
+    """An unconfirmed Stop still fences a first message that has not reached the harness."""
+    from omnigent.harnesses.antigravity_native import bridge as antigravity_native_bridge
+    from omnigent.runner import app as runner_app_module
+    from tests.runner.conftest import _sse
+
+    conv_id = uuid.uuid4().hex
+    monkeypatch.setattr(antigravity_native_bridge, "_BRIDGE_ROOT", tmp_path / "agy-bridge")
+    metadata_waiting = asyncio.Event()
+    release_metadata = asyncio.Event()
+    delay_metadata = False
+
+    async def _labels(*, server_client: Any, session_id: str) -> dict[str, str]:
+        del server_client
+        assert session_id == conv_id
+        if delay_metadata:
+            metadata_waiting.set()
+            await release_metadata.wait()
+        return {}
+
+    monkeypatch.setattr(runner_app_module, "_session_labels_for_runner_spawn", _labels)
+    monkeypatch.setattr(runner_app_module, "_launch_native_terminal", AsyncMock(return_value=True))
+
+    class _FreshHarness(_ScriptedHarnessClient):
+        # The adapter builds its executor on the first turn, so a Stop before that
+        # turn reaches it finds nothing in flight (404) or cannot confirm agy (503).
+        async def post(self, url: str, *, json: dict[str, Any], timeout: Any = None) -> Any:
+            if json == {"type": "interrupt"}:
+                self.interrupts += 1
+                return httpx.Response(harness_status)
+            return await super().post(url, json=json, timeout=timeout)
+
+        def __init__(self) -> None:
+            super().__init__([_sse({"type": "response.completed", "response": {"id": "resp"}})])
+            self.interrupts = 0
+
+    harness = _FreshHarness()
+    spec = _harness_spec("antigravity-native")
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions",
+            json={"session_id": conv_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert created.status_code == 201, created.text
+        delay_metadata = True
+        sent = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "delete the build dir"}],
+            },
+        )
+        assert sent.status_code == 202, sent.text
+        await asyncio.wait_for(metadata_waiting.wait(), timeout=5)
+        turn = app.state.active_turns[conv_id]
+        stopped = await client.post(f"/v1/sessions/{conv_id}/events", json={"type": control})
+        # agy is not confirmed idle, so the Stop still reports failure.
+        assert stopped.status_code == 503, stopped.text
+        assert harness.interrupts == 1
+        release_metadata.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(turn, timeout=5)
+
+    # The stopped first message was never handed to agy's harness.
+    assert turn.done()
+    assert harness.posted_bodies == []
+
+
+@pytest.mark.parametrize("control", ["interrupt", "stop_session"])
 @pytest.mark.parametrize(
     ("agy_stops", "status_code"), [(False, 503), (True, 204)], ids=["agy-still-runs", "agy-stops"]
 )
