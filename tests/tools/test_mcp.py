@@ -427,6 +427,41 @@ async def test_call_tool_raises_without_connect() -> None:
         await conn.call_tool("test_tool", {"query": "hi"})
 
 
+@pytest.mark.asyncio()
+async def test_call_tool_raises_after_close() -> None:
+    """
+    A closed connection rejects calls instead of reopening a transport.
+    """
+    with _mock_mcp_transport():
+        conn = McpServerConnection(config=_make_http_config())
+        await conn.connect()
+        await conn.close()
+
+        with pytest.raises(RuntimeError, match="no live session"):
+            await conn.call_tool("test_tool", {"query": "hi"})
+
+
+@pytest.mark.asyncio()
+async def test_retry_does_not_reconnect_after_close() -> None:
+    """
+    A call waiting to retry when the connection is closed fails instead of reopening it.
+    """
+    with _mock_mcp_transport() as mock_session:
+        conn = McpServerConnection(config=_make_http_config())
+        await conn.connect()
+        mock_session.call_tool.side_effect = EOFError("dead")
+
+        async def _close_during_backoff(_seconds: float) -> None:
+            await conn.close()
+
+        with patch.object(conn, "_reconnect", new_callable=AsyncMock) as mock_reconnect:
+            with patch("omnigent.tools.mcp._sleep", side_effect=_close_during_backoff):
+                with pytest.raises(RuntimeError, match="connection was closed"):
+                    await conn.call_tool("test_tool", {"query": "hi"})
+
+        mock_reconnect.assert_not_awaited()
+
+
 # ── McpServerConnection.close ────────────────────────────
 
 
@@ -925,6 +960,17 @@ def test_is_connection_error_httpx_timeout_not_transient() -> None:
     it must not trigger a reconnect-retry by itself.
     """
     assert _is_connection_error(httpx.ReadTimeout("slow")) is False
+
+
+def test_is_connection_error_exception_group() -> None:
+    """
+    A reconnect during an outage fails inside the transport's task group;
+    the group is a connection error only when every leaf is one.
+    """
+    network = ExceptionGroup("unhandled errors in a TaskGroup", [httpx.ReadError("")])
+    assert _is_connection_error(network) is True
+    assert _is_connection_error(ExceptionGroup("outer", [network, EOFError()])) is True
+    assert _is_connection_error(ExceptionGroup("mixed", [network, ValueError("bad")])) is False
 
 
 # ── _is_dead_session_timeout ─────────────────────────────
@@ -1464,6 +1510,44 @@ async def test_call_tool_retries_when_reconnect_itself_fails() -> None:
 
         assert result == "recovered"
         assert mock_reconnect.call_count == 2
+
+    await conn.close()
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("session_died_before_call", [True, False])
+async def test_concurrent_calls_share_one_reconnect(session_died_before_call: bool) -> None:
+    """
+    Callers that find the same session dead, or fail on it together,
+    reconnect once and both use the replacement session.
+    """
+    with _mock_mcp_transport() as mock_session:
+        conn = McpServerConnection(config=_make_http_config())
+        await conn.connect()
+
+        ok_result = MagicMock()
+        ok_result.content = [TextContent(type="text", text="recovered")]
+        ok_result.isError = False
+        replacement = AsyncMock()
+        replacement.call_tool.return_value = ok_result
+        if session_died_before_call:
+            conn._session = None
+        else:
+            mock_session.call_tool.side_effect = EOFError("dead")
+
+        async def _replace_session() -> None:
+            await asyncio.sleep(0)
+            conn._session = replacement
+
+        with patch.object(conn, "_reconnect", side_effect=_replace_session) as mock_reconnect:
+            with patch("omnigent.tools.mcp._sleep", new_callable=AsyncMock):
+                results = await asyncio.gather(
+                    conn.call_tool("test_tool", {"query": "first"}),
+                    conn.call_tool("test_tool", {"query": "second"}),
+                )
+
+        assert results == ["recovered", "recovered"]
+        assert mock_reconnect.call_count == 1
 
     await conn.close()
 

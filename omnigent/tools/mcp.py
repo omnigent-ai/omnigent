@@ -567,6 +567,9 @@ class McpServerConnection:
     # stay alive across ``call_tool`` invocations from sibling
     # tasks.
     _lifecycle_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
+    # Lets concurrent callers that find the session dead share one reconnect.
+    _restore_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
+    _closed: bool = field(default=False, init=False, repr=False)
     _close_event: asyncio.Event | None = field(default=None, init=False, repr=False)
     _ready_future: asyncio.Future[list[McpToolDef]] | None = field(
         default=None, init=False, repr=False
@@ -601,6 +604,7 @@ class McpServerConnection:
             session initialize, or tool discovery is propagated
             here via the ready future.
         """
+        self._closed = False
         loop = asyncio.get_running_loop()
         self._ready_future = loop.create_future()
         self._close_event = asyncio.Event()
@@ -625,7 +629,9 @@ class McpServerConnection:
         raises :class:`McpServerDisabledError` immediately. On
         success, resets the breaker. On failure (after exhausting
         reconnect retries), records the failure — tripping the
-        breaker if the threshold is reached.
+        breaker if the threshold is reached. A session that died
+        after :meth:`connect` (for example when an outage outlasted
+        the previous call's retries) is reopened before the call.
 
         :param name: The tool name as returned by discovery.
         :param arguments: The tool arguments dict (already parsed
@@ -634,11 +640,12 @@ class McpServerConnection:
             Forwarded to ``_invoke_tool`` for inline elicitation
             context. ``None`` when no session is available.
         :returns: A tagged image result or the legacy newline-joined text.
-        :raises RuntimeError: If ``connect()`` has not been called.
+        :raises RuntimeError: If ``connect()`` has not been called, or
+            the connection was closed.
         :raises McpServerDisabledError: If the circuit breaker is
             tripped.
         """
-        if self._session is None:
+        if self._closed or self._lifecycle_task is None:
             raise RuntimeError(
                 f"MCP server {self.config.name!r} has no live "
                 f"session — call connect() before call_tool()"
@@ -812,12 +819,25 @@ class McpServerConnection:
         new lifecycle task owns the new transport + session
         end to end.
         """
-        await self.close()
+        await self._teardown()
         loop = asyncio.get_running_loop()
         self._ready_future = loop.create_future()
         self._close_event = asyncio.Event()
         self._lifecycle_task = asyncio.create_task(self._run_lifecycle())
         await self._ready_future
+
+    async def _restore_session(self, failed: ClientSession | None) -> None:
+        """
+        Replace *failed* or a missing session, once for all waiting callers.
+
+        :param failed: The session the caller's last attempt used, or ``None``.
+        :raises RuntimeError: If the connection was closed.
+        """
+        async with self._restore_lock:
+            if self._closed:
+                raise RuntimeError(f"MCP server {self.config.name!r} connection was closed")
+            if self._session is None or self._session is failed:
+                await self._reconnect()
 
     async def _run_lifecycle(self) -> None:
         """
@@ -966,7 +986,15 @@ class McpServerConnection:
         ``async with AsyncExitStack`` block, then awaits the
         task's completion so resource teardown is observable
         from the caller. Safe to call multiple times or if
-        :meth:`connect` was never called.
+        :meth:`connect` was never called. A closed connection does
+        not reconnect until :meth:`connect` is called again.
+        """
+        self._closed = True
+        await self._teardown()
+
+    async def _teardown(self) -> None:
+        """
+        Stop the lifecycle task and drop the session; :meth:`_reconnect` reopens it.
         """
         if self._close_event is not None:
             self._close_event.set()
@@ -1556,6 +1584,9 @@ def _is_connection_error(exc: BaseException) -> bool:
     """
     if isinstance(exc, _CONNECTION_ERROR_TYPES):
         return True
+    # A reconnect during an outage fails inside the transport's task group.
+    if isinstance(exc, BaseExceptionGroup):
+        return all(_is_connection_error(inner) for inner in exc.exceptions)
     if isinstance(exc, McpError):
         if exc.error.code == CONNECTION_CLOSED:
             return True
@@ -1682,17 +1713,19 @@ async def _call_tool_with_reconnect(
     last_exc: Exception | None = None
     total_tries = retry.max_retries + 1
     needs_reconnect = False
+    failed_session: ClientSession | None = None
 
     for attempt in range(total_tries):
         try:
             # Reconnect first when the previous attempt broke the
-            # session. Inside the try so a reconnect that fails on a
-            # still-recovering network is itself classified and
-            # retried on the next attempt instead of aborting the
-            # whole call.
-            if needs_reconnect:
-                await conn._reconnect()
+            # session or its lifecycle already ended. Inside the try
+            # so a reconnect that fails on a still-recovering network
+            # is itself classified and retried on the next attempt
+            # instead of aborting the whole call.
+            if needs_reconnect or conn._session is None:
+                await conn._restore_session(failed_session)
                 needs_reconnect = False
+            failed_session = conn._session
             return await conn._invoke_tool(name, arguments, session_id=session_id)
         except Exception as exc:
             if not (_is_connection_error(exc) or _is_dead_session_timeout(exc, conn)):

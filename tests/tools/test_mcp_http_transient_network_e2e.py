@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import socket
 import struct
 import subprocess
@@ -133,6 +134,10 @@ class _BlipProxy:
                 # have already shut this socket down.
                 with contextlib.suppress(OSError):
                     s.shutdown(socket.SHUT_RDWR)
+
+    def heal(self) -> None:
+        """End the current outage so new connections are forwarded again."""
+        self._blip_until = 0.0
 
     def close(self) -> None:
         """Stop accepting and drop every connection."""
@@ -338,5 +343,45 @@ async def test_mcp_tool_call_survives_mid_call_connection_reset(
             "tool call did not survive a mid-call connection reset "
             f"(swallowed-408 path); got: {result!r}"
         )
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_mcp_connection_recovers_after_outage_outlasts_retry_budget(
+    flaky_http_mcp: tuple[MCPServerConfig, _BlipProxy],
+) -> None:
+    """A call after the network heals must reconnect, even after the retries ran out.
+
+    A long-lived unattended session polls the same shared connection for
+    hours. When an outage outlasts one call's retry budget, that call fails
+    and leaves no live session; later calls must reconnect once the server is
+    reachable instead of failing for the rest of the connection's life.
+    """
+    config, proxy = flaky_http_mcp
+    config = dataclasses.replace(
+        config,
+        retry=RetryPolicy(max_retries=1, backoff_base_s=0.1, backoff_max_s=0.1, jitter=False),
+        timeout=2,
+    )
+    conn = McpServerConnection(config)
+    try:
+        await conn.connect()
+        assert await conn.call_tool("echo", {"text": "warm"}) == "echo: warm"
+
+        proxy.blip(3600)
+        with pytest.raises(Exception) as outage:  # noqa: PT011 — the transport chooses the type
+            await asyncio.wait_for(
+                conn.call_tool("echo", {"text": "during-outage"}),
+                timeout=_CALL_DEADLINE_S,
+            )
+        assert "no live session" not in str(outage.value)
+
+        proxy.heal()
+        result = await asyncio.wait_for(
+            conn.call_tool("echo", {"text": _PROBE}),
+            timeout=_CALL_DEADLINE_S,
+        )
+        assert result == f"echo: {_PROBE}"
     finally:
         await conn.close()
