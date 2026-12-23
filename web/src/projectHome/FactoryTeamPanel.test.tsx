@@ -231,6 +231,29 @@ it("keeps focus on the same role pin after keyboard moves into and out of Pinned
     screen.getByRole("heading", { name: "Other roles" }).closest("li")!.nextElementSibling,
   ).toContainElement(pin);
   expect(pin).toHaveAttribute("aria-pressed", "false");
+  for (const button of [pin, leadPin]) {
+    expect(button).not.toHaveClass("bg-background", "hover:bg-muted", "dark:hover:bg-muted/50");
+    expect(button).toHaveClass(
+      "bg-transparent",
+      "hover:bg-transparent",
+      "dark:hover:bg-transparent",
+    );
+    expect(button).toHaveClass("pointer-coarse:opacity-100");
+  }
+  expect(leadPin).toHaveClass("text-foreground");
+  expect(reviewer()).toHaveClass("pointer-coarse:pr-9");
+  expect(screen.getByRole("button", { name: "Lead" })).toHaveClass("pointer-coarse:pr-9");
+  expect(screen.getByRole("button", { name: "Lead" })).toHaveAccessibleDescription("No session");
+  for (const status of [
+    screen.getByText("Idle"),
+    ...screen.getAllByText("No session"),
+    reviewer().lastElementChild,
+  ]) {
+    expect(status).toHaveClass(
+      "pointer-fine:group-hover/team-member:opacity-0",
+      "pointer-fine:group-has-[:focus-visible]/team-member:opacity-0",
+    );
+  }
   await userEvent.hover(pin);
   expect(await screen.findByRole("tooltip")).toHaveTextContent("Pin to sidebar");
   await userEvent.unhover(pin);
@@ -276,7 +299,7 @@ it("keeps focus on the same role pin after keyboard moves into and out of Pinned
 
 it("follows a listed role session through its states without any request", () => {
   setSession({ status: "running" });
-  renderTeam();
+  renderTeam(true);
   expect(reviewer()).toHaveAccessibleDescription("Running");
   expect(screen.getByText("Running")).not.toHaveAttribute("data-slot", "badge");
   expect(screen.getByText("Running")).toHaveClass("text-xs", "text-muted-foreground");
@@ -285,6 +308,10 @@ it("follows a listed role session through its states without any request", () =>
   act(() => setSession({ status: "running", pending_elicitations_count: 1 }));
   expect(reviewer()).toHaveAccessibleDescription("Needs response");
   expect(screen.getByText("Needs response")).toHaveAttribute("data-slot", "badge");
+  expect(screen.getByText("Needs response")).toHaveClass(
+    "pointer-fine:group-hover/team-member:opacity-0",
+    "pointer-fine:group-has-[:focus-visible]/team-member:opacity-0",
+  );
   act(() => setSession({ status: "idle", pending_elicitations_count: 0 }));
   expect(reviewer()).toHaveAccessibleDescription("Idle");
   expect(screen.getByText("Idle")).not.toHaveAttribute("data-slot", "badge");
@@ -298,6 +325,10 @@ it("follows a listed role session through its states without any request", () =>
   expect(screen.getByText("Failed")).toHaveAttribute("data-slot", "badge");
   expect(screen.getByText("Failed")).toHaveAttribute("data-variant", "destructive");
   expect(screen.getByText("Failed")).toHaveClass("shrink-0");
+  expect(screen.getByText("Failed")).toHaveClass(
+    "pointer-fine:group-hover/team-member:opacity-0",
+    "pointer-fine:group-has-[:focus-visible]/team-member:opacity-0",
+  );
   act(() => setSession({ status: "idle", labels: { "omnigent.latest_activity_error": "error" } }));
   expect(reviewer()).toHaveAccessibleDescription("Failed");
   expect(screen.getByText("Failed")).toHaveAttribute("data-variant", "destructive");

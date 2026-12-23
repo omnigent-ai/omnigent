@@ -890,8 +890,10 @@ it.each(
         });
         expect(link.classList.contains("pl-8")).toBe(ordinaryLink.classList.contains("pl-8"));
         expect(link.classList.contains("pl-8")).toBe(otherProjectLink.classList.contains("pl-8"));
-        expect(row.parentElement).toHaveClass("pl-6");
+        expect(row.parentElement!.classList.contains("pl-6")).toBe(showHarness);
         expect(otherProjectLink.closest("ul")).toHaveClass("pl-6");
+        expect(link).toHaveClass("px-2");
+        expect(ordinaryLink).toHaveClass("px-2");
         const avatar = within(link).getByTestId("factory-avatar");
         expect(avatar).toBeVisible();
         expect(within(ordinaryLink).queryByTestId("session-row-harness") !== null).toBe(
@@ -900,17 +902,15 @@ it.each(
         expect(within(otherProjectLink).queryByTestId("session-row-harness") !== null).toBe(
           showHarness,
         );
+        expect(link).toHaveClass("items-center");
+        expect(avatar.parentElement).toHaveClass("size-4");
+        expect(avatar.parentElement).not.toHaveClass("absolute", "-left-6");
         if (showHarness) {
-          expect(link).toHaveClass("items-center");
-          expect(avatar.parentElement).not.toHaveClass("absolute");
           expect(avatar.parentElement!.className).toBe(
             within(ordinaryLink).getByTestId("session-row-harness").parentElement!.className,
           );
         } else {
-          expect(link).toHaveClass("flex-col", "justify-center");
           expect(ordinaryLink).toHaveClass("flex-col", "justify-center");
-          expect(avatar.parentElement).toHaveClass("absolute", "-left-6", "size-4");
-          expect(avatar.parentElement!.parentElement).toHaveClass("relative", "w-full");
         }
       } else {
         expect(within(link).getByTestId("factory-avatar")).toBeVisible();
@@ -1019,12 +1019,12 @@ it.each([true, false])(
       expect(within(folder).queryByText("Team idle")).toBeNull();
       expect(within(folder).queryByText("Team blocked-idle")).toBeNull();
       expect(within(folder).queryByText("Team retired")).toBeNull();
-      // Both folders use the same indented session-list container.
+      // Ordinary projects retain their indentation; Factory rows start at the Lead's avatar.
       fireEvent.click(
         screen.getByRole("button", { name: own.name }).querySelector("[data-section-toggle]")!,
       );
       const ownedFolder = screen.getByRole("button", { name: own.name }).closest("section")!;
-      expect(lead.closest("ul")).toHaveClass("pl-6");
+      expect(lead.closest("ul")).not.toHaveClass("pl-6");
       await waitFor(() => expect(ownedFolder.querySelector(".pl-6")).not.toBeNull());
     } else {
       await within(folder).findByText("Loaded awaiting role");

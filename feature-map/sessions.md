@@ -271,7 +271,9 @@ the header menu), and each place is a separate entry point.
   and modified-click actions. Pinned roles appear first under **Pinned**, with the
   remaining roles under **Other roles**. With nothing pinned, the list has no section headings.
   Each row has a **Pin** toggle overlaid at its right edge on hover or keyboard
-  focus; desktop rows reserve no column or extra width while it is hidden. On touch it stays
+  focus, with a transparent background and the status visually hidden while the pin is shown.
+  The status stays in the row's accessible description. Desktop rows reserve no column or
+  extra width while the pin is hidden. On touch it stays
   at the right edge, with padding keeping it clear of the status, including **No session**.
   Its tooltip says **Pin to sidebar**
   or **Unpin from sidebar**. Pins belong to the viewer and project in this browser,
@@ -1453,10 +1455,11 @@ per shared project. Its expand control toggles the session list without opening 
 project. Expanding a shared folder loads only the role roster, showing pinned roles
 (the Lead by default) plus roles that need a response or whose session failed without fetching
 session pages. An unpinned Lead follows the same response/failure rule as other roles.
-Role and session rows use the same folder and title indentation as ordinary project sessions,
-with no extra label row. Role rows inside Factory folders always show a small role avatar;
-with Harness icons shown it replaces the session icon, and with Harness icons hidden it sits
-in the folder gutter so titles still align. Ordinary session icons follow the Harness setting. Pins come from the Team panel; pinned roles without an active
+Role and ordinary session rows inside Factory folders share the same leading position,
+with no extra label row. With Harness icons hidden, ordinary sessions move left to the Lead's
+avatar position without extra folder indentation. Role rows always show a small role avatar
+in the normal icon slot; with Harness icons shown it replaces the session icon and preserves
+the existing alignment. Ordinary session icons follow the Harness setting. Pins come from the Team panel; pinned roles without an active
 session and retired or removed roles add no row, and pinned roles that need attention appear once.
 Coverage: `web/src/projectHome/FactoryTeamPanel.test.tsx`,
 `web/src/projectHome/useFactorySessionRole.test.tsx`,

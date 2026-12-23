@@ -356,7 +356,10 @@ export function FactoryTeamPanel({
                             disabled={viewerId === null}
                             aria-label={`Pin ${identity.name}`}
                             aria-pressed={pinned}
-                            className="pointer-events-none absolute top-1/2 right-1 -translate-y-1/2 bg-background text-muted-foreground opacity-0 transition-opacity group-hover/team-member:pointer-events-auto group-hover/team-member:opacity-100 group-has-[:focus-visible]/team-member:pointer-events-auto group-has-[:focus-visible]/team-member:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100"
+                            className={cn(
+                              "pointer-events-none absolute top-1/2 right-1 -translate-y-1/2 bg-transparent text-muted-foreground opacity-0 transition-opacity hover:bg-transparent aria-expanded:bg-transparent dark:hover:bg-transparent group-hover/team-member:pointer-events-auto group-hover/team-member:opacity-100 group-has-[:focus-visible]/team-member:pointer-events-auto group-has-[:focus-visible]/team-member:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100",
+                              pinned && "text-foreground",
+                            )}
                             onClick={(event) => {
                               const button = event.currentTarget;
                               // Moving a focused row can blur its button.
@@ -399,6 +402,11 @@ function TeamMemberRow({
   const sessionId = identity.active_session_id;
   const status = useTeamSessionStatus(sessionId, listed);
   const statusId = useId();
+  const statusClassName = cn(
+    "shrink-0",
+    hasPinButton &&
+      "pointer-fine:group-hover/team-member:opacity-0 pointer-fine:group-has-[:focus-visible]/team-member:opacity-0",
+  );
   const rowClassName = cn(
     ROW_CLASS,
     ROW_ACTION_CLASS,
@@ -414,9 +422,17 @@ function TeamMemberRow({
   // With no session to open, the row opens the member in the full editor, where it starts.
   if (!sessionId) {
     return (
-      <button type="button" className={`${rowClassName} text-left`} onClick={onOpenInTeam}>
+      <button
+        type="button"
+        className={`${rowClassName} text-left`}
+        aria-label={identity.name}
+        aria-describedby={statusId}
+        onClick={onOpenInTeam}
+      >
         {name}
-        <span className="shrink-0 text-xs text-muted-foreground">No session</span>
+        <span id={statusId} className={cn(statusClassName, "text-xs text-muted-foreground")}>
+          No session
+        </span>
       </button>
     );
   }
@@ -439,20 +455,26 @@ function TeamMemberRow({
       {status === "Needs response" ? (
         <Badge
           id={statusId}
-          className="shrink-0 border-transparent bg-warning/15 text-[#8f5c0a] dark:text-warning"
+          className={cn(
+            statusClassName,
+            "border-transparent bg-warning/15 text-[#8f5c0a] dark:text-warning",
+          )}
         >
           {status}
         </Badge>
       ) : status === "Failed" ? (
-        <Badge id={statusId} variant="destructive" className="shrink-0">
+        <Badge id={statusId} variant="destructive" className={statusClassName}>
           {status}
         </Badge>
       ) : (
-        <span id={statusId} className="shrink-0 text-xs text-muted-foreground">
+        <span id={statusId} className={cn(statusClassName, "text-xs text-muted-foreground")}>
           {status}
         </span>
       )}
-      <ChevronRightIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+      <ChevronRightIcon
+        aria-hidden
+        className={cn(statusClassName, "size-4 text-muted-foreground")}
+      />
     </Link>
   );
 }

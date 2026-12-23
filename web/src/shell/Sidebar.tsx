@@ -50,6 +50,7 @@ import {
   type ProjectIdentity,
 } from "@/lib/factoryApi";
 import { factoryRoleAccessRefused } from "@/lib/factoryRoleAccess";
+import { isFactoryRoleSession } from "@/lib/sessionCapabilities";
 import {
   useFactorySessionRole,
   useSidebarTeamSessions,
@@ -597,6 +598,7 @@ const SidebarShowContext = createContext<readonly SidebarShowField[]>([]);
 const EnclosingProjectFolderContext = createContext<{
   id: string | null;
   name: string;
+  factory: boolean;
   rolesBySessionId: ReadonlyMap<string, ProjectIdentity>;
 } | null>(null);
 // Row-invariant values resolved once at the list owner and shared, so a row
@@ -2664,10 +2666,18 @@ function ProjectFolder({
     !!projectId &&
     !factoryRoleAccessRefused(projectId, "settings") &&
     !factoryRoleAccessRefused(projectId, "identities");
+  const factoryFolder =
+    canShowRoles &&
+    (!!shared ||
+      settings?.enabled === true ||
+      !!roster?.data.length ||
+      mergedRows.some(isFactoryRoleSession));
+  const showHarness = useContext(SidebarShowContext).includes("harness");
   const enclosingFolder = useMemo(
     () => ({
       id: projectId,
       name,
+      factory: factoryFolder,
       rolesBySessionId: new Map(
         canShowRoles
           ? (roster?.data ?? []).flatMap((role) =>
@@ -2678,7 +2688,7 @@ function ProjectFolder({
           : [],
       ),
     }),
-    [projectId, name, roster, canShowRoles],
+    [projectId, name, roster, canShowRoles, factoryFolder],
   );
   const sessionError = shared ? sharedRows.isError : query.isError;
   const sessionFetching = shared ? sharedRows.isFetching : query.isFetching;
@@ -2840,7 +2850,7 @@ function ProjectFolder({
               </span>
             )
           }
-          indentRows
+          indentRows={!factoryFolder || showHarness}
           headerAction={
             placeholder ? undefined : (
               <ProjectFolderActions
@@ -7935,8 +7945,8 @@ function ConversationRowImpl({
       ? enclosingFolder?.rolesBySessionId.get(conversation.id)
       : null);
   const showRowIcon = showHarness || !!factoryRole;
-  // With Harness hidden, the avatar occupies the folder gutter, preserving title alignment.
-  const iconInGutter = !!factoryRole && enclosingFolder !== null && !showHarness;
+  const iconInGutter =
+    !!factoryRole && enclosingFolder !== null && !enclosingFolder.factory && !showHarness;
   const iconInFlow = showRowIcon && !iconInGutter;
   const inOwnProjectFolder =
     enclosingFolder !== null && sessionBelongsToProject(conversation, enclosingFolder, viewerId);
