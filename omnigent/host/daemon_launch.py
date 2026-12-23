@@ -143,10 +143,8 @@ def open_daemon_client(
     pinned = httpx.Headers(headers)
     pinned.update(databricks_request_headers(base_url, host_id=host_id))
 
-    # Set once the auth re-sends a request unkeyed after a wrong_replica miss: the
-    # host's tunnels connected without a key, so its replica-local state (runner
-    # status, bindings) is only reachable unkeyed. Later requests stay there too,
-    # or a launch that succeeded unkeyed would be polled on the wrong replica.
+    # After an unkeyed wrong_replica resend, keep later requests unkeyed: the host's
+    # replica-local state (runner status, bindings) is only reachable there.
     route_unkeyed = False
 
     async def pin_request(request: httpx.Request) -> None:
@@ -160,7 +158,7 @@ def open_daemon_client(
             return
         # Auth refresh may inject this machine's key; the selected host wins.
         key = client.headers.get(OMNIGENT_SLICE_KEY_HEADER)
-        if key is not None and not request.extensions.get(UNKEYED_REQUEST_EXTENSION):
+        if key is not None:
             request.headers[OMNIGENT_SLICE_KEY_HEADER] = key
 
     # A proxy cannot reach a loopback server, so local targets bypass it.

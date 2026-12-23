@@ -153,29 +153,90 @@ def test_needs_a_server_and_never_starts_one(server: _FakeServer) -> None:
     assert not server.router.calls
 
 
-def test_refuses_a_session_on_another_sessions_runner(server: _FakeServer) -> None:
-    """A child session's shared runner is not replaced by a runner of its own."""
+def _child(server: _FakeServer, *, runner: str, parent_runner: str) -> None:
+    """Make the session a host-bound sub-agent of ``conv_parent``."""
     server.snapshot.mock(
-        return_value=httpx.Response(200, json={"id": _SESSION, "runner_id": "runner_parent"})
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": _SESSION,
+                "runner_id": runner,
+                "host_id": _OTHER_HOST,
+                "parent_session_id": "conv_parent",
+            },
+        )
     )
+    server.router.get(f"{_BASE}/v1/sessions/conv_parent").mock(
+        return_value=httpx.Response(200, json={"id": "conv_parent", "runner_id": parent_runner})
+    )
+
+
+def test_refuses_a_session_on_its_parents_runner(server: _FakeServer) -> None:
+    """A sub-agent sharing its parent's runner keeps it, even with a host of its own."""
+    _child(server, runner="runner_parent", parent_runner="runner_parent")
     launch = server.launch(_OTHER_HOST, "runner_4")
 
     result = _invoke(_SESSION, "--workspace", "/srv/proj", "--host", _OTHER_HOST)
 
     assert result.exit_code == 1
-    assert "runs on another session's runner" in result.output
+    assert "runs on its parent's runner" in result.output
+    assert "conv_parent" in result.output
     assert not launch.called
     assert not server.rebind.called
 
 
-def test_reports_a_session_it_cannot_read(server: _FakeServer) -> None:
-    """A missing or foreign session fails with the server's reason, before any launch."""
-    server.snapshot.mock(return_value=httpx.Response(404, json={"detail": "Session not found"}))
+def test_attaches_a_sub_agent_with_a_runner_of_its_own(server: _FakeServer) -> None:
+    """A sub-agent whose own runner went offline gets a new one like any session."""
+    _child(server, runner="runner_child_old", parent_runner="runner_parent")
+    server.router.get(f"{_BASE}/v1/runners/runner_child_old/status").mock(
+        return_value=httpx.Response(200, json={"online": False})
+    )
+    launch = server.launch(_OTHER_HOST, "runner_6")
+
+    result = _invoke(_SESSION, "--workspace", "/srv/proj", "--host", _OTHER_HOST)
+
+    assert result.exit_code == 0, result.output
+    assert launch.called
+    assert _body(server.rebind) == {"runner_id": "runner_6"}
+
+
+def test_leaves_a_running_session_where_it_is(server: _FakeServer) -> None:
+    """A session already on a live runner is not moved, and the output says so."""
+    server.snapshot.mock(
+        return_value=httpx.Response(
+            200, json={"id": _SESSION, "runner_id": "runner_live", "host_id": _THIS_HOST}
+        )
+    )
+    server.router.get(f"{_BASE}/v1/runners/runner_live/status").mock(
+        return_value=httpx.Response(200, json={"online": True})
+    )
+    launch = server.launch(_OTHER_HOST, "runner_7")
+
+    result = _invoke(_SESSION, "--workspace", "/srv/proj", "--host", _OTHER_HOST)
+
+    assert result.exit_code == 0, result.output
+    assert "already running on runner runner_live; left it where it is" in result.output
+    assert not launch.called
+
+
+@pytest.mark.parametrize(
+    ("reply", "message"),
+    [
+        (httpx.Response(404, json={"detail": "Session not found"}), "(404): Session not found"),
+        (httpx.Response(200, text="<!doctype html>"), "sent an unexpected reply"),
+    ],
+)
+def test_reports_a_session_it_cannot_read(
+    server: _FakeServer, reply: httpx.Response, message: str
+) -> None:
+    """A missing session or a non-Omnigent reply fails plainly, before any launch."""
+    server.snapshot.mock(return_value=reply)
 
     result = _invoke(_SESSION, "--workspace", "/srv/proj", "--host", _OTHER_HOST)
 
     assert result.exit_code == 1
-    assert "(404): Session not found" in result.output
+    assert message in result.output
+    assert "Traceback" not in result.output
 
 
 def test_reports_a_runner_that_dies_on_startup(server: _FakeServer) -> None:
@@ -208,3 +269,23 @@ def test_tells_an_unreachable_server_from_a_lost_response(
 
     assert result.exit_code == 1
     assert message in result.output
+
+
+def test_reports_an_unparseable_proxy_setting(
+    server: _FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A malformed proxy env var is named, not shown as a traceback."""
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy:not-a-port")
+
+    result = _invoke(
+        _SESSION,
+        "--workspace",
+        "/srv/proj",
+        "--host",
+        _OTHER_HOST,
+        server="https://omnigent.example.com",
+    )
+
+    assert result.exit_code == 1
+    assert "Traceback" not in result.output
+    assert "proxy" in result.output.lower()

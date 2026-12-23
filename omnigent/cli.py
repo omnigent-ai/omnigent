@@ -13155,7 +13155,7 @@ def host_attach(
 
     import httpx
 
-    from omnigent.chat import _remote_headers, _server_auth
+    from omnigent.chat import _remote_headers, _server_auth, _unparseable_proxy_env_error
     from omnigent.host.daemon_launch import (
         error_text,
         launch_or_reuse_daemon_runner,
@@ -13187,7 +13187,24 @@ def host_attach(
 
     base_url = _host_session_server(ctx, server).rstrip("/")
 
-    async def _attach() -> str:
+    async def _read_session(client: httpx.AsyncClient, sid: str) -> dict[str, object]:
+        resp = await client.get(f"/v1/sessions/{url_component(sid)}")
+        if resp.status_code != 200:
+            raise click.ClickException(
+                f"Couldn't read session {sid!r} ({resp.status_code}): {error_text(resp)}"
+            )
+        try:
+            body = resp.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            raise click.ClickException(
+                f"{display_server_url(base_url)} sent an unexpected reply for session "
+                f"{sid!r}. Check that --server points at an Omnigent server."
+            )
+        return body
+
+    async def _attach() -> tuple[str, bool]:
         # The same client setup as chat: the auth re-sends a request unkeyed after a
         # wrong_replica miss (and the client then stays on that route), and finite
         # timeouts keep a silent server from hanging the command.
@@ -13198,26 +13215,24 @@ def host_attach(
             auth=_server_auth(server_url=base_url),
             timeout=httpx.Timeout(30.0, read=120.0),
         ) as client:
-            snap = await client.get(f"/v1/sessions/{url_component(session_id)}")
-            if snap.status_code != 200:
-                raise click.ClickException(
-                    f"Couldn't read session {session_id!r} ({snap.status_code}): "
-                    f"{error_text(snap)}"
-                )
-            snapshot = snap.json()
-            if snapshot.get("runner_id") and not snapshot.get("host_id"):
-                # A child or side-chat session runs on a runner it shares with its
-                # parent; replacing that binding here would detach it.
-                raise click.ClickException(
-                    f"Session {session_id!r} runs on another session's runner, so it "
-                    "can't be attached on its own. Resume the session it belongs to."
-                )
+            snapshot = await _read_session(client, session_id)
+            existing = snapshot.get("runner_id")
+            parent_id = snapshot.get("parent_session_id")
+            if existing and isinstance(parent_id, str) and parent_id:
+                # A sub-agent can share its parent's runner (with or without a host of
+                # its own); launching here would replace that binding and detach it.
+                parent = await _read_session(client, parent_id)
+                if parent.get("runner_id") == existing:
+                    raise click.ClickException(
+                        f"Session {session_id!r} runs on its parent's runner, so it can't "
+                        f"be attached on its own. Resume session {parent_id!r} instead."
+                    )
             runner_id = await launch_or_reuse_daemon_runner(
                 client,
                 host_id=target_host,
                 session_id=session_id,
                 workspace=workspace,
-                fresh=not snapshot.get("runner_id"),
+                fresh=not existing,
             )
             # A runner that dies on startup (missing binary, bad workspace) must not
             # be reported as running.
@@ -13230,10 +13245,13 @@ def host_attach(
             # As in chat: the launch's atomic bind skips replace_runner_id, so re-bind to
             # clear a stopped session's marker. Only valid once the runner is registered.
             await bind_session_runner(client, session_id, runner_id)
-            return runner_id
+            return runner_id, runner_id == existing
 
     try:
-        runner_id = asyncio.run(_attach())
+        runner_id, reused = asyncio.run(_attach())
+    except httpx.InvalidURL as exc:
+        # Raised while building the client when a proxy env var can't be parsed.
+        raise _unparseable_proxy_env_error(base_url, exc) from exc
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError) as exc:
         # No connection was made, so nothing reached the server.
         raise click.ClickException(
@@ -13245,7 +13263,14 @@ def host_attach(
             f"Lost the connection to {display_server_url(base_url)} ({exc!r}); the session "
             "may already be running. Check it before attaching again."
         ) from exc
-    click.echo(f"Runner {runner_id} is running session {session_id}.")
+    if reused:
+        # The helper keeps a live runner wherever it runs; --host and --workspace
+        # only apply to a new one.
+        click.echo(
+            f"Session {session_id} is already running on runner {runner_id}; left it where it is."
+        )
+    else:
+        click.echo(f"Runner {runner_id} is running session {session_id}.")
 
 
 @host.command("reset-id")
