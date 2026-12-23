@@ -305,7 +305,7 @@ it("saves a Manager's helper limit alone and keeps the draft when a write is ref
   expect(save).toBeDisabled();
 
   fireEvent.change(input, { target: { value: "0" } });
-  expect(screen.getByRole("alert")).toHaveTextContent("Enter a whole number from 1 to 20.");
+  expect(screen.getByRole("alert")).toHaveTextContent("Enter a whole number from 1 to 1000.");
   fireEvent.keyDown(input, { key: "Enter" });
   expect(save).toBeDisabled();
   expect(writes).toEqual([]);
@@ -785,6 +785,22 @@ it("opens legacy Project tools links as Advanced and preserves query parameters"
   expect(screen.getByRole("heading", { name: "Advanced" })).toBeVisible();
   fireEvent.click(screen.getByRole("link", { name: "Ownership & access" }));
   expect(screen.getByRole("heading", { name: "Ownership & access" })).toBeVisible();
+  const sectionLinks = within(screen.getByRole("navigation", { name: "Config sections" }));
+  expect(sectionLinks.getByRole("link", { name: "Ownership & access" })).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  for (const link of sectionLinks.getAllByRole("link")) {
+    expect(link).toHaveClass(
+      "h-8",
+      "shrink-0",
+      "items-center",
+      "py-1.5",
+      "text-sm",
+      "leading-5",
+      "whitespace-nowrap",
+    );
+  }
   fireEvent.click(screen.getByRole("link", { name: "Mandate" }));
   const url = new URL(screen.getByTestId("location").textContent!, window.location.origin);
   expect(url.pathname).toBe(projectPath);
