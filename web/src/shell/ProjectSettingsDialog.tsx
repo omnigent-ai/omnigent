@@ -323,10 +323,10 @@ export function ProjectSettingsDialog({
     }
     if (savedAgentId) config.agent_id = savedAgentId;
     else delete config.agent_id;
-    // Store the worktree choice only when it overrides the user-global default;
-    // while it matches, leave the key unset so the project keeps inheriting
-    // (and an all-default dialog still clears to {}).
-    if (useWorktree !== readAlwaysUseWorktree()) config.use_worktree = useWorktree;
+    // Enabling Factory preserves untouched explicit preferences; plain Save
+    // stores only overrides of the user-global default.
+    if (enablingFactory && useWorktree === seeded.use_worktree) config.use_worktree = useWorktree;
+    else if (useWorktree !== readAlwaysUseWorktree()) config.use_worktree = useWorktree;
     else delete config.use_worktree;
     // A base branch only forks a worktree, so it's only meaningful when the
     // worktree default is on — drop it otherwise so it can't linger as a stale,

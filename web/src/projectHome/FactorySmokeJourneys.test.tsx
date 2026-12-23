@@ -32,6 +32,7 @@ import {
 import { setOmnigentHostConfig } from "@/lib/host";
 import { resolveIdentity } from "@/lib/identity";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
+import { writeAlwaysUseWorktree } from "@/lib/worktreeDefaultPreferences";
 import { LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import {
   decodeTriggerPrompt,
@@ -775,9 +776,10 @@ it("locks Project settings inputs while enabling Factory saves the draft", async
 });
 
 it("enables Factory without rewriting unchanged Project settings", async () => {
+  writeAlwaysUseWorktree(false);
   const server = serve({
     enabled: false,
-    config: { host_id: "intake-host", workspace: "/work/repo" },
+    config: { host_id: "intake-host", workspace: "/work/repo", use_worktree: false },
   });
   await resolveIdentity();
   mount(
@@ -804,6 +806,7 @@ it("enables Factory without rewriting unchanged Project settings", async () => {
   await waitFor(() => expect(toggle).toBeChecked());
   expect(server.enabled).toBe(true);
   expect(server.requests).not.toContain(`PATCH ${PROJECT}`);
+  expect((await (await fetch(PROJECT)).json()).config.use_worktree).toBe(false);
   expect(server.calls.filter((call) => call.method === "PUT")).toEqual([
     expect.objectContaining({ path: `${PROJECT}/factory`, body: { enabled: true } }),
   ]);
