@@ -1259,7 +1259,7 @@ def update_ticket(
     ticket, events = written
     asked = next((event for event in events if event.kind == ASK_EVENT), None)
     factory.ticket_events_written(ticket, events)
-    if events:
+    if any(event.kind == "updated" for event in events):
         changes = {
             {"stage_id": "stage", "related_ids": "related"}.get(field, field)
             for event in events
@@ -1273,6 +1273,16 @@ def update_ticket(
             session_id=caller.source_session_id,
             subject_id=ticket.id,
             props={"changes": sorted(changes)},
+        )
+    commented = next((event for event in events if event.kind == "comment"), None)
+    if commented is not None:
+        factory.queue_usage(
+            "ticket.commented",
+            project_id=caller.project.id,
+            user_id=None if caller.source_session_id else caller.user_id,
+            session_id=caller.source_session_id,
+            subject_id=ticket.id,
+            props={"audience": commented.payload["audience"]},
         )
     if asked is not None:
         factory.queue_usage(

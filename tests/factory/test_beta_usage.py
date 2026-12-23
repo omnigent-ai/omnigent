@@ -75,6 +75,7 @@ def test_ticket_writes_count_committed_changes_asks_and_comments(service: Any) -
         ("ticket.asked", {"reason": "question"}),
         ("ticket.commented", {"audience": "agents"}),
         ("ticket.commented", {"audience": "human"}),
+        ("ticket.commented", {"audience": "human"}),
         ("ticket.filed", {}),
         ("ticket.updated", {"changes": ["description", "labels", "related", "stage", "title"]}),
     ]
@@ -85,11 +86,57 @@ def test_ticket_writes_count_committed_changes_asks_and_comments(service: Any) -
         "ticket.filed": 2,
         "ticket.updated": 1,
         "ticket.asked": 1,
-        "ticket.commented": 2,
+        "ticket.commented": 3,
     }
     assert result["by_day"][-1]["ticket_changes"] == dict.fromkeys(
         ("description", "labels", "related", "stage", "title"), 1
     )
+    for update, activity_kinds, expected in (
+        (
+            {"comment": "Private comment-only update", "audience": "agents"},
+            ["comment"],
+            [("ticket.commented", {"audience": "agents"})],
+        ),
+        (
+            {"comment": "Private move comment", "stage_id": "in_progress"},
+            ["updated", "comment"],
+            [
+                ("ticket.commented", {"audience": "human"}),
+                ("ticket.updated", {"changes": ["stage"]}),
+            ],
+        ),
+        (
+            {
+                "comment": "Private ask comment",
+                "add_labels": [{"key": "needs-human", "value": "Private question"}],
+            },
+            ["updated", "comment", "ask"],
+            [
+                ("ticket.asked", {"reason": "question"}),
+                ("ticket.commented", {"audience": "human"}),
+                ("ticket.updated", {"changes": ["labels"]}),
+            ],
+        ),
+        (
+            {"add_labels": [{"key": "needs-human", "value": "Private question"}]},
+            ["updated", "ask"],
+            [
+                ("ticket.asked", {"reason": "question"}),
+                ("ticket.updated", {"changes": ["labels"]}),
+            ],
+        ),
+    ):
+        filed = tickets.create_ticket(factory, owner, title="Private scenario title")
+        tickets.update_ticket(factory, owner, filed["id"], **update)
+        activity = tickets.list_events(factory, owner, filed["id"])["data"]
+        assert [event["kind"] for event in activity[1:]] == activity_kinds
+        events = [
+            event
+            for event in _events(factory, owner.project.id)
+            if event["subject_id"] == filed["id"] and event["name"] != "ticket.filed"
+        ]
+        assert sorted([(event["name"], event["props"]) for event in events], key=repr) == expected
+        assert "Private" not in json.dumps(events)
 
 
 @pytest.mark.parametrize("custom", [False, True], ids=["builtin", "custom"])
@@ -147,6 +194,8 @@ def test_role_writes_count_once_and_keep_only_field_names(service: Any) -> None:
         instructions="Private replacement instructions",
         session_overrides={"model": "private-model", "effort": "high"},
     )
+    with pytest.raises(OmnigentError, match="person"):
+        identities.delete_identity(factory, replace(owner, source_session_id="a" * 32), role["id"])
     identities.delete_identity(factory, owner, role["id"])
     events = _events(factory, owner.project.id)
     assert sorted((event["name"], event["subject_id"], event["props"]) for event in events) == [
@@ -187,11 +236,17 @@ def test_usage_and_debug_mirror_share_the_text_allowlist(
     service: Any, name: str, props: dict[str, Any], expected: dict[str, Any]
 ) -> None:
     factory, owner = service
+    caller = replace(
+        owner,
+        user_id="asker@example.test",
+        source_session_id="a" * 32 if name == "role.deleted" else None,
+    )
     with capture_debug_rows("server") as rows:
         factory.queue_usage(
             name,
             project_id=owner.project.id,
             subject_id="a" * 32,
+            session_id=caller.source_session_id,
             props={
                 **props,
                 "title": "private title",
@@ -201,6 +256,8 @@ def test_usage_and_debug_mirror_share_the_text_allowlist(
         )
         events = _events(factory, owner.project.id)
     assert len(events) == 1 and events[0]["props"] == expected
+    assert events[0]["user_id"] is None
+    assert events[0]["session_id"] == caller.source_session_id
     mirrors = [row for row in rows if row.get("event_name") == "factory_usage"]
     assert len(mirrors) == 1
     attrs = mirrors[0]["attributes"]
@@ -211,16 +268,28 @@ def test_usage_and_debug_mirror_share_the_text_allowlist(
     assert "private" not in json.dumps(mirrors)
 
 
-def test_disabled_usage_has_no_records_or_debug_mirror(service: Any) -> None:
+@pytest.mark.parametrize("refusal", ["disabled", "expired", "duplicate", "invalid_id"])
+def test_unstored_usage_has_no_debug_mirror(service: Any, refusal: str) -> None:
     factory, owner = service
-    project = factory.settings.update(
-        owner.project.id, actor_user_id=None, changes={"enabled": False}
-    )
-    factory.refresh_project_gate(owner.project.id, project)
+    if refusal == "disabled":
+        project = factory.settings.update(
+            owner.project.id, actor_user_id=None, changes={"enabled": False}
+        )
+        factory.refresh_project_gate(owner.project.id, project)
+    options = {
+        "created_at": int(time.time()),
+        **{
+            "expired": {"created_at": 0},
+            "duplicate": {"event_id": "b" * 32},
+            "invalid_id": {"event_id": "invalid"},
+        }.get(refusal, {}),
+    }
+    if refusal == "duplicate":
+        factory.record_usage("ticket.filed", project_id=owner.project.id, **options)
     with capture_debug_rows("server") as rows:
-        factory.queue_usage("ticket.filed", project_id=owner.project.id, subject_id="a" * 32)
+        factory.record_usage("ticket.filed", project_id=owner.project.id, **options)
         events = _events(factory, owner.project.id)
-    assert events == []
+    assert len(events) == (1 if refusal == "duplicate" else 0)
     assert not [row for row in rows if row.get("event_name") == "factory_usage"]
 
 

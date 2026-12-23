@@ -170,6 +170,15 @@ def record(
             "subject_id": subject_id,
             "props": clean_properties(name, props),
         }
+        stored = runtime.beta.append_events(
+            project_id,
+            "usage",
+            [payload],
+            event_ids=[event_id] if event_id is not None else None,
+            created_at=created_at,
+        )
+        if not stored:
+            return
         _logger.info(
             "Factory usage",
             extra=debug_event(
@@ -179,13 +188,6 @@ def record(
                 subject_id=subject_id,
                 **payload["props"],
             ),
-        )
-        runtime.beta.append_events(
-            project_id,
-            "usage",
-            [payload],
-            event_ids=[event_id] if event_id is not None else None,
-            created_at=created_at,
         )
     except Exception:
         _logger.warning("Couldn't record Factory usage event %s", name, exc_info=True)

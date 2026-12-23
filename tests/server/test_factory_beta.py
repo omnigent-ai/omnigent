@@ -791,7 +791,7 @@ async def test_ticket_activity_reaches_project_telemetry(make: Any) -> None:
         "ticket.filed": 1,
         "ticket.updated": 1,
         "ticket.asked": 1,
-        "ticket.commented": 1,
+        "ticket.commented": 2,
     }
     assert result["by_day"] == [
         {

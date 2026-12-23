@@ -926,7 +926,7 @@ def delete_identity(
     factory.queue_usage(
         "role.deleted",
         project_id=caller.project.id,
-        user_id=caller.user_id,
+        user_id=None if caller.source_session_id else caller.user_id,
         session_id=caller.source_session_id,
         subject_id=key,
     )
