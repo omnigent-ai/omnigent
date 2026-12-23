@@ -432,8 +432,7 @@ RoleSessionReplace = Callable[
         Callable[[], Awaitable[bool]],
         Callable[[], Awaitable[Conversation]],
         Callable[[], Awaitable[None]],
-        str | None,
-        Agent | None,
+        Callable[[Conversation], Awaitable[tuple[str | None, Agent | None]]],
     ],
     Awaitable[tuple[str, bool]],
 ]
@@ -8027,7 +8026,6 @@ def register_core_routes(
                         fork_request,
                         fork_id=fork_id,
                         copied_files=copied_files,
-                        source_agent=source_agent if prepare is None else None,
                         **fork_options,
                     )
                     assert fork is not None
@@ -8264,8 +8262,7 @@ def register_core_routes(
         claim: Callable[[], Awaitable[bool]],
         revalidate: Callable[[], Awaitable[Conversation]],
         release: Callable[[], Awaitable[None]],
-        model_override: str | None = None,
-        source_agent: Agent | None = None,
+        resolve_launch: Callable[[Conversation], Awaitable[tuple[str | None, Agent | None]]],
     ) -> tuple[str, bool]:
         """Stop a role session, continue it in a fork, then archive the source."""
 
@@ -8285,6 +8282,7 @@ def register_core_routes(
                     raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
                 claimed = True
                 source = await revalidate()
+                model_override, source_agent = await resolve_launch(source)
 
                 async def stop_and_revalidate() -> None:
                     await revalidate()

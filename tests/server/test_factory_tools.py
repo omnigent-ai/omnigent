@@ -78,6 +78,7 @@ from tests.server.routes.test_factory_identity_sessions import (
     IDENTITY_AGENT_ID,
     NATIVE_AGENT_ID,
     PROJECT_AGENT_ID,
+    SDK_BYPASS_AGENT_ID,
     _agent_in,
     _message,
     _online_host,
@@ -1576,6 +1577,7 @@ async def test_restart_uses_current_model(
                 case.project, case.role, CLAUDE_NATIVE_AGENT_NAME
             )
             assert source.harness_override is None
+            # The newly selected project default is distinct from the retained source copy.
             project = case.app.state.factory.project(case.project)
             response = await case.client.patch(
                 f"/v1/projects/{case.project}",
@@ -1677,7 +1679,7 @@ async def test_restart_uses_current_model(
                 )
                 == "claude-native"
             )
-        if model_source in {"role", "automatic-copy", "legacy-wrapper"}:
+        if model_source == "role":
             role_lookup = next(
                 index
                 for index, sql in enumerate(preparation_statements)
@@ -1686,17 +1688,24 @@ async def test_restart_uses_current_model(
             agent_reads = [
                 sql for sql in preparation_statements[role_lookup:] if "FROM agents" in sql
             ]
-            main_fork_statements: list[str] = []
+            uncached_fork_statements: list[str] = []
 
-            async def record_main_fork(*args: Any, **kwargs: Any) -> Any:
-                start = len(baseline_statements)
+            async def record_uncached_fork(*args: Any, **kwargs: Any) -> Any:
+                resolve_launch = args[-1]
+                start = 0
+
+                async def resolve_without_handoff(source: Any) -> Any:
+                    nonlocal start
+                    model, _agent = await resolve_launch(source)
+                    start = len(baseline_statements)
+                    return model, None
+
                 try:
-                    # Without the prepared row, delegation performs main's fork-only reads.
-                    return await replace_session(*args[:-1], None, **kwargs)
+                    return await replace_session(*args[:-1], resolve_without_handoff, **kwargs)
                 finally:
-                    main_fork_statements.extend(baseline_statements[start:])
+                    uncached_fork_statements.extend(baseline_statements[start:])
 
-            monkeypatch.setattr(case.app.state, "role_session_replace", record_main_fork)
+            monkeypatch.setattr(case.app.state, "role_session_replace", record_uncached_fork)
             with recorded_statements(db_uri, own_work_only=True) as baseline_statements:
                 baseline_failed, baseline_result = await _call(
                     case.client,
@@ -1707,14 +1716,94 @@ async def test_restart_uses_current_model(
                     session_id=successor.id,
                 )
             assert not baseline_failed, baseline_result
-            main_fork_reads = sum("FROM agents" in sql for sql in main_fork_statements)
-            # An automatic copy also resolves the distinct, newly selected project agent.
-            extra_agents = int(model_source == "automatic-copy")
+            uncached_fork_reads = sum("FROM agents" in sql for sql in uncached_fork_statements)
             print(
                 f"Restart {model_source}: {len(agent_reads)} agent reads; "
-                f"main fork: {main_fork_reads}"
+                f"uncached fork: {uncached_fork_reads}"
             )
-            assert len(agent_reads) == main_fork_reads + extra_agents, agent_reads
+            assert len(agent_reads) == uncached_fork_reads, agent_reads
+
+
+async def test_restart_rechecks_agent_approval_after_claim(restart_case) -> None:
+    from omnigent.factory.identity_sessions import _identity_lifecycle_lock
+    from omnigent.host.frames import HostStopRunnerFrame
+
+    async with restart_case(model="example-model-b") as case:
+        agents = case.app.state.agent_store
+        source = case.store.get_conversation(case.source)
+        unsafe_bundle = agents.get(SDK_BYPASS_AGENT_ID).bundle_location
+        lifecycle = _identity_lifecycle_lock(case.project, case.role)
+        async with lifecycle.start():
+            replacing = asyncio.create_task(case.replace())
+            await poll_until_async(lifecycle._exclusive.locked, timeout_s=5, interval_s=0.01)
+            agents.update(source.agent_id, unsafe_bundle)
+        failed, error = await replacing
+        assert failed and "skipping approval" in error, error
+        assert not any(isinstance(frame, HostStopRunnerFrame) for frame in case.host_frames)
+        assert case.store.get_conversation(case.source).live_status == "running"
+        assert case.ids() == case.before
+
+
+async def test_restart_keeps_model_when_named_acp_agent_changes(
+    restart_case, monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from omnigent.models.model_catalog import validate_acp_model
+    from tests._helpers.providers import isolate_provider_resolution
+
+    config_home = isolate_provider_resolution(monkeypatch, tmp_path / "providers")
+    providers = {
+        name: {
+            "kind": "gateway",
+            "openai": {
+                "base_url": "https://gateway.example.com/v1",
+                "api_key": "example-key",
+                "models": {
+                    "default": f"example-{name}-model",
+                    "alternate": f"example-{name}-alternate",
+                },
+            },
+        }
+        for name in ("first", "second")
+    }
+    (config_home / "config.yaml").write_text(json.dumps({"providers": providers}))
+    second_agent_id = uuid.uuid4().hex
+    for agent_id, name in ((IDENTITY_AGENT_ID, "first"), (second_agent_id, "second")):
+        monkeypatch.setitem(
+            AGENT_SPECS,
+            agent_id,
+            (
+                f"{name}-agent",
+                f"harness: acp:{name}\n  auth:\n    type: provider\n    name: {name}",
+            ),
+        )
+    async with restart_case(model="example-first-model") as case:
+        source = case.store.get_conversation(case.source)
+        assert source.harness_override is None
+        factory = case.app.state.factory
+        for agent_id, name in ((source.agent_id, "first"), (second_agent_id, "second")):
+            agent = factory.agent_store.get(agent_id)
+            spec = factory.agent_cache.load_spec(agent.id, agent.bundle_location)
+            assert spec.executor.config["harness"] == f"acp:{name}"
+            validate_acp_model(spec, f"example-{name}-model")
+            if name == "first":
+                with pytest.raises(OmnigentError, match="configured model list"):
+                    validate_acp_model(spec, "example-second-model")
+        identity = factory.identities.get_identity(case.project, case.role)
+        factory.identities.update_identity(
+            case.project,
+            case.role,
+            actor_user_id=ALICE,
+            agent_id=second_agent_id,
+            session_overrides={**identity.session_overrides, "model": "example-second-model"},
+        )
+        failed, result = await case.replace()
+        assert not failed, result
+        successor = case.store.get_conversation(result["session_id"])
+        assert (successor.agent_id, successor.harness_override, successor.model_override) == (
+            source.agent_id,
+            source.harness_override,
+            source.model_override,
+        )
 
 
 def _configure_managed_project(case: Any, db_uri: str) -> FakeSandboxLauncher:

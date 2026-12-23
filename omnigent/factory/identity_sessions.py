@@ -57,7 +57,7 @@ from omnigent.factory.session_overlay import (
     uses_sandbox_placement,
     with_project_defaults,
 )
-from omnigent.harness_aliases import canonicalize_harness
+from omnigent.inference_config import normalize_inference_harness
 from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
 from omnigent.planes.api import (
     RoleSessionAuthority,
@@ -591,42 +591,51 @@ async def replace_identity_session(
         async def release() -> None:
             lifecycle.release()
 
-        launch_settings = identity_launch_settings(current_project, current_target_identity)
-        model_override = launch_settings.get("model")
-        role_agent: Agent | None = None
-        if model_override is not None:
-            explicit, automatic = split_agent_reference(
-                current_project, current_target_identity.id, current_target_identity.agent_id
-            )
-            role_agent = await asyncio.to_thread(
-                _RoleAgents(factory, current_project, request).resolve,
-                explicit,
-                launch_settings,
-                role_copy=(current_target_identity.id, automatic) if automatic else None,
-            )
-            role_harness = await asyncio.to_thread(
-                resolve_session_harness,
-                replace(
+        async def resolve_launch(current_session: Conversation) -> tuple[str | None, Agent | None]:
+            launch_settings = identity_launch_settings(current_project, current_target_identity)
+            model_override = launch_settings.get("model")
+            role_agent: Agent | None = None
+            if model_override is not None:
+                explicit, automatic = split_agent_reference(
+                    current_project, current_target_identity.id, current_target_identity.agent_id
+                )
+                role_agent = await asyncio.to_thread(
+                    _RoleAgents(factory, current_project, request).resolve,
+                    explicit,
+                    launch_settings,
+                    role_copy=(current_target_identity.id, automatic) if automatic else None,
+                )
+                role_harness = await asyncio.to_thread(
+                    resolve_session_harness,
+                    replace(
+                        current_session,
+                        agent_id=role_agent.id if role_agent is not None else None,
+                        harness_override=launch_settings.get("harness"),
+                    ),
+                    agent=role_agent,
+                    agent_store=factory.agent_store,
+                    agent_cache=factory.agent_cache,
+                    preserve_acp_namespace=True,
+                )
+                source_harness = await asyncio.to_thread(
+                    resolve_continuation_harness,
                     current_session,
-                    agent_id=role_agent.id if role_agent is not None else None,
-                    harness_override=launch_settings.get("harness"),
-                ),
-                agent=role_agent,
-                agent_store=factory.agent_store,
-                agent_cache=factory.agent_cache,
-            )
-            source_harness = await asyncio.to_thread(
-                resolve_continuation_harness,
-                current_session,
-                agent=role_agent,
-                agent_store=factory.agent_store,
-                agent_cache=factory.agent_cache,
-            )
-            # A continuation keeps its source harness after Team changes the role.
-            if role_harness is None or canonicalize_harness(role_harness) != canonicalize_harness(
-                source_harness
-            ):
-                model_override = None
+                    agent=role_agent,
+                    agent_store=factory.agent_store,
+                    agent_cache=factory.agent_cache,
+                    preserve_acp_namespace=True,
+                )
+                # A continuation keeps its source harness after Team changes the role.
+                # Named ACP agents have independent model catalogs.
+                if (
+                    role_harness is None
+                    or source_harness is None
+                    or normalize_inference_harness(role_harness)
+                    != normalize_inference_harness(source_harness)
+                ):
+                    model_override = None
+
+            return model_override, role_agent
 
         return await replace_session(
             request,
@@ -635,8 +644,7 @@ async def replace_identity_session(
             claim,
             revalidate,
             release,
-            model_override,
-            role_agent,
+            resolve_launch,
         )
 
     async def replace_current() -> tuple[str, bool]:

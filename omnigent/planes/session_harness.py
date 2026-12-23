@@ -18,8 +18,9 @@ def resolve_continuation_harness(
     agent: Agent | None = None,
     agent_store: AgentStore | None = None,
     agent_cache: AgentCache | None = None,
+    preserve_acp_namespace: bool = False,
 ) -> str | None:
-    """The harness a continuation keeps, including legacy native wrappers."""
+    """The continuation's harness, optionally retaining its named ACP identity."""
     from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
     from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 
@@ -28,7 +29,11 @@ def resolve_continuation_harness(
         wrapped.harness
         if wrapped is not None
         else resolve_session_harness(
-            conversation, agent=agent, agent_store=agent_store, agent_cache=agent_cache
+            conversation,
+            agent=agent,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+            preserve_acp_namespace=preserve_acp_namespace,
         )
     )
 
@@ -40,6 +45,7 @@ def resolve_session_harness(
     agent_cache: AgentCache | None = None,
     agents_by_id: Mapping[str, Agent] | None = None,
     agent: Agent | None = None,
+    preserve_acp_namespace: bool = False,
 ) -> str | None:
     """
     Resolve the canonical harness for a conversation's bound agent.
@@ -54,6 +60,8 @@ def resolve_session_harness(
     :param agents_by_id: Optional preloaded agents, avoiding per-session store reads.
     :param agent: The bound agent row when the caller already holds it, so
         the store is not read again. Ignored unless it is ``conv``'s agent.
+    :param preserve_acp_namespace: Keep the named ACP agent when comparing
+        model compatibility instead of folding it into the ACP family.
     :returns: The canonical harness (e.g. ``"openai-agents"`` or
         ``"claude-sdk"``), or ``None`` when unavailable.
     """
@@ -101,6 +109,10 @@ def resolve_session_harness(
         harness = (
             executor.config.get("harness") or spec.executor.config.get("harness") or executor.type
         )
+        if preserve_acp_namespace:
+            from omnigent.inference_config import normalize_inference_harness
+
+            return normalize_inference_harness(harness)
         return canonicalize_harness(harness) or harness
     # UUID bind failures are wrapped by SQLAlchemy; do not hide broader DB errors.
     except (
