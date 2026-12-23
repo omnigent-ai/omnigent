@@ -3338,17 +3338,16 @@ async def test_clean_turn_close_records_reader_completion(
 
 
 @pytest.mark.asyncio
-async def test_idle_backstop_records_only_the_turn_it_closed(
+async def test_idle_backstop_preserves_a_newer_turn_during_idle_post(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     patched_discovery: None,
 ) -> None:
     """
-    The idle backstop records the turn it closed, not one opened during its idle POST.
+    The idle backstop preserves a newer turn opened during its idle POST.
 
     The reader body keeps mirroring while the backstop posts idle. A newer input it
-    processes then must keep its own tracking and not be recorded as finished, or
-    the web turn waiting on it could end while agy is still running it.
+    processes then must keep its own tracking; idle alone verifies neither outcome.
     """
     bridge_dir = _bridge_dir(tmp_path)
     older_input = copy.deepcopy(_load("user_input"))
@@ -3409,7 +3408,7 @@ async def test_idle_backstop_records_only_the_turn_it_closed(
         timeout=10,
     )
 
-    assert bridge.read_completed_agy_turn(bridge_dir) == (_CASCADE_ID, "2026-06-01T12:00:01Z")
+    assert bridge.read_completed_agy_turn(bridge_dir) is None
     assert tracked == {"turn_active": True, "input_at": "2026-06-01T12:00:05Z"}
 
 

@@ -708,6 +708,108 @@ def test_run_turn_needs_a_clean_close_record_when_agy_exits(
 
 
 @pytest.mark.parametrize(
+    ("status_available", "planner_error"),
+    [(False, False), (True, False), (True, True)],
+    ids=["status-lost", "verified-clean", "verified-error"],
+)
+def test_idle_backstop_does_not_confirm_an_unverified_outcome(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    monkeypatch: pytest.MonkeyPatch,
+    status_available: bool,
+    planner_error: bool,
+) -> None:
+    """A real idle backstop closes the reader, but cannot certify an unseen outcome."""
+    _seed_state(tmp_path)
+    turn_open = asyncio.Event()
+    backstop_done = asyncio.Event()
+    backstop_finished = threading.Event()
+    injected_event = threading.Event()
+    idle_events: list[object] = []
+    marker_after_backstop: list[tuple[str, str] | None] = []
+    agy_status.entries = (
+        [_summary("IDLE")] if status_available else [httpx.ConnectError("connection refused")]
+    )
+    agy_status.alive = False
+    agy_status.steps = [
+        _turn_step("USER_INPUT"),
+        _turn_step("PLANNER_RESPONSE", "ERROR" if planner_error else "DONE"),
+    ]
+
+    def _before_read(_index: int) -> None:
+        assert backstop_finished.wait(timeout=10)
+
+    def _inject(bridge_dir: Path, *, content: str, **_kwargs: object) -> None:
+        _injected(injected).append({"bridge_dir": bridge_dir, "content": content})
+        injected_event.set()
+
+    async def _discover(*_args: Any, **_kwargs: Any) -> tuple[str, int]:
+        return _CONVERSATION_ID, _PORT
+
+    async def _post(_client: object, _session_id: str, event: object) -> None:
+        idle_events.append(event)
+
+    async def _body(*, state: Any, **_kwargs: object) -> None:
+        state.turn_active = True
+        state.active_turn_input_at = _FRESH_INPUT_AT
+        turn_open.set()
+        await backstop_done.wait()
+
+    async def _watch(*, on_quiescent: Any, **_kwargs: object) -> None:
+        await turn_open.wait()
+        assert await asyncio.to_thread(injected_event.wait, 10)
+        await on_quiescent()
+        marker_after_backstop.append(executor_mod.read_completed_agy_turn(tmp_path))
+        backstop_finished.set()
+        backstop_done.set()
+        await asyncio.Event().wait()
+
+    async def _on_pending(_cascade_id: str, _port: int, _pending: object) -> None:
+        return None
+
+    agy_status.before_read = _before_read
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
+    monkeypatch.setattr(reader_mod, "_discover", _discover)
+    monkeypatch.setattr(reader_mod, "_post_event", _post)
+    monkeypatch.setattr(reader_mod, "_stream_loop", _body)
+    monkeypatch.setattr(reader_mod, "_watch_for_rotation", _watch)
+
+    async def _drive() -> list[ExecutorEvent]:
+        reader = asyncio.create_task(
+            reader_mod.supervise_reader(
+                tmp_path,
+                "conv_test",
+                client=cast(httpx.AsyncClient, object()),
+                on_pending_interaction=_on_pending,
+            )
+        )
+        try:
+            await asyncio.wait_for(turn_open.wait(), timeout=10)
+            events = await asyncio.wait_for(_run(_executor(tmp_path), "edit the file"), timeout=10)
+            await asyncio.wait_for(reader, timeout=10)
+            return events
+        finally:
+            backstop_finished.set()
+            backstop_done.set()
+            if not reader.done():
+                reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+
+    events = asyncio.run(_drive())
+    assert idle_events == [reader_mod._status_event(reader_mod._STATUS_IDLE)]
+    assert len(events) == 1
+    if status_available and not planner_error:
+        assert isinstance(events[0], TurnComplete)
+        assert agy_status.step_reads == [_CONVERSATION_ID]
+    else:
+        assert isinstance(events[0], ExecutorError)
+        assert events[0].preserve_session
+        assert ("turn failed" if planner_error else "terminal exited before") in events[0].message
+    assert marker_after_backstop == [None]
+
+
+@pytest.mark.parametrize(
     ("user_input_at", "expected_complete"),
     [(_FRESH_INPUT_AT, True), (_STALE_INPUT_AT, False)],
     ids=["reader-closed-current-turn", "reader-closed-previous-turn"],
