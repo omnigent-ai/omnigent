@@ -1119,7 +1119,7 @@ def _cancel_runner_relays(session_ids: list[str]) -> None:
 # Strong references to detached archive stops so the tasks can't be
 # garbage-collected mid-stop (asyncio only holds weak refs to tasks).
 # custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
-_detached_stop_tasks: set[asyncio.Task[None]] = set()
+_detached_stop_tasks: set[asyncio.Task[bool]] = set()
 
 # Deferred archive stops still inside the undo grace, keyed by session id.
 # Scheduling a stop cancels the session's prior pending one, and an unarchive
@@ -1128,7 +1128,7 @@ _detached_stop_tasks: set[asyncio.Task[None]] = set()
 # fast path; the persisted ``archived`` re-check in _archive_stop is the
 # cross-replica backstop. One entry per session.
 # custom-lint: disable-next=workspace-scoped-cache -- undo-window teardown timers
-_pending_archive_stops: dict[str, asyncio.Task[None]] = {}
+_pending_archive_stops: dict[str, asyncio.Task[bool]] = {}
 
 # When the deferred archive stop re-reads the row and that read fails, retry a
 # few times before giving up: a transient blip must not force a blind stop-or-
@@ -1152,6 +1152,7 @@ async def _stop_host_runner_intentionally(
     conversation_store: ConversationStore,
     *,
     host_session_recoverer: HostSessionRecoverer | None = None,
+    expect_already_stopped: bool = False,
 ) -> bool:
     """Carry stop intent to the active sessions sharing the terminated runner.
 
@@ -1226,8 +1227,9 @@ async def _stop_host_runner_intentionally(
         acknowledged = False
         attempt = _HostRunnerStopAttempt()
         try:
+            options = {"expect_already_stopped": True} if expect_already_stopped else {}
             acknowledged = await _facade._stop_session_host_runner(
-                session_id, host_id, runner_id, host_registry, attempt=attempt
+                session_id, host_id, runner_id, host_registry, attempt=attempt, **options
             )
         finally:
             if not acknowledged and (not attempt.dispatched or attempt.rejected):
@@ -1281,7 +1283,8 @@ async def _archive_stop(
     host_store: HostStore | None = None,
     sandbox_config: ManagedSandboxDeployment | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
-) -> None:
+    require_stop_ack: bool = False,
+) -> bool:
     """
     Stop an archived session and tear down its host-launched runner.
 
@@ -1351,12 +1354,12 @@ async def _archive_stop(
                     exc_info=True,
                     extra={"session_id": session_id},
                 )
-                return
+                return False
             await asyncio.sleep(_ARCHIVE_STOP_LOOKUP_RETRY_S)
     # Confirmed read: skip when the session is no longer archived (an Undo,
     # possibly on another replica) — it's live again, so leave its runner alone.
     if conv is None or not conv.archived:
-        return
+        return False
     # Past the point of no return: unregister so a late cancel (an Undo racing
     # this teardown) can't interrupt it mid-stop and strand the intentional-
     # stop marker below, which would exclude the session from child recovery.
@@ -1365,6 +1368,7 @@ async def _archive_stop(
     await _facade._best_effort_stop(session_id, conversation_store, runner_router)
     # Idle native workers retain processes too. Release only this session's
     # resources so children sharing an ancestor's runner leave the ancestor up.
+    runner_teardown_ok = True
     try:
         runner_client = await _facade._get_runner_client(
             session_id,
@@ -1382,7 +1386,10 @@ async def _archive_stop(
                 timeout=_ARCHIVE_SESSION_TEARDOWN_TIMEOUT_S,
             )
             response.raise_for_status()
+        elif conv.runner_id is not None:
+            runner_teardown_ok = False
     except Exception:  # noqa: BLE001
+        runner_teardown_ok = False
         _logger.warning(
             "Archive runner-session teardown failed for %s",
             session_id,
@@ -1393,15 +1400,19 @@ async def _archive_stop(
         try:
             # A sub-agent riding an ancestor's runner leaves it up for the owner.
             if await _owns_host_runner(conv, conversation_store, label_keys=()):
-                await _stop_host_runner_intentionally(
+                options = {"expect_already_stopped": True} if require_stop_ack else {}
+                acknowledged = await _stop_host_runner_intentionally(
                     session_id,
                     conv.host_id,
                     conv.runner_id,
                     host_registry,
                     conversation_store,
                     host_session_recoverer=host_session_recoverer,
+                    **options,
                 )
+                runner_teardown_ok = acknowledged
         except Exception:  # noqa: BLE001
+            runner_teardown_ok = False
             _logger.debug(
                 "Archive host-runner teardown failed for %s",
                 session_id,
@@ -1435,6 +1446,7 @@ async def _archive_stop(
     # Last: the worktree cleanup above needs the sandbox's host online.
     if host_store is not None:
         await stop_archived_session_sandbox(conv, host_store, conversation_store, sandbox_config)
+    return runner_teardown_ok
 
 
 async def _await_archived_turn_end(session_id: str, conversation_store: ConversationStore) -> bool:
@@ -1496,7 +1508,8 @@ def _spawn_archive_stop(
     sandbox_config: ManagedSandboxDeployment | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
     after_turn: bool = False,
-) -> None:
+    require_stop_ack: bool = False,
+) -> asyncio.Task[bool]:
     """
     Defer :func:`_archive_stop` past the undo grace, as a retained task.
 
@@ -1534,7 +1547,7 @@ def _spawn_archive_stop(
     # Replace any pending stop from an earlier archive of this session.
     _cancel_pending_archive_stop(session_id)
 
-    async def _stop_after_grace() -> None:
+    async def _stop_after_grace() -> bool:
         # Resolve through the facade so a test's monkeypatch of the grace
         # constant is honored here.
         from omnigent.server.routes import sessions as _facade
@@ -1542,10 +1555,11 @@ def _spawn_archive_stop(
         try:
             await asyncio.sleep(_facade._ARCHIVE_STOP_UNDO_GRACE_S)
             if after_turn and not await _await_archived_turn_end(session_id, conversation_store):
-                return
+                return False
         except asyncio.CancelledError:
-            return
-        await _archive_stop(
+            return False
+        options = {"require_stop_ack": True} if require_stop_ack else {}
+        return await _archive_stop(
             session_id,
             conversation_store,
             runner_router,
@@ -1554,13 +1568,14 @@ def _spawn_archive_stop(
             host_store=host_store,
             sandbox_config=sandbox_config,
             host_session_recoverer=host_session_recoverer,
+            **options,
         )
 
     task = asyncio.create_task(_stop_after_grace())
     _pending_archive_stops[session_id] = task
     _detached_stop_tasks.add(task)
 
-    def _done(t: asyncio.Task[None]) -> None:
+    def _done(t: asyncio.Task[bool]) -> None:
         _detached_stop_tasks.discard(t)
         # Clear the map entry only if it still points at this task — a
         # re-archive may have already replaced it.
@@ -1568,6 +1583,7 @@ def _spawn_archive_stop(
             del _pending_archive_stops[session_id]
 
     task.add_done_callback(_done)
+    return task
 
 
 def _cancel_pending_archive_stop(session_id: str) -> None:

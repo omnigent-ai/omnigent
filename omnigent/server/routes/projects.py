@@ -603,6 +603,19 @@ def create_projects_router(
             cleanup_users = None
             if factory is not None:
                 project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
+                factory_data_available = (
+                    factory.tables_ready() and project is not None and "factory" in project.config
+                )
+                if factory_data_available:
+                    assert project is not None
+                    remaining = await asyncio.to_thread(
+                        factory.tickets.count_project_tickets, project.id, limit=1
+                    )
+                    if remaining:
+                        raise OmnigentError(
+                            "Delete this project's tickets first",
+                            code=ErrorCode.CONFLICT,
+                        )
                 if project is not None and project_uses_factory(project):
                     if await cleanup_factory_project_members(
                         request, user_id, project, defer_remote=True
@@ -612,15 +625,8 @@ def create_projects_router(
                             code=ErrorCode.CONFLICT,
                             fields={"cleanup_code": "members_remaining", "retryable": True},
                         )
-                if factory.tables_ready() and project is not None and "factory" in project.config:
-                    remaining = await asyncio.to_thread(
-                        factory.tickets.count_project_tickets, project.id, limit=1
-                    )
-                    if remaining:
-                        raise OmnigentError(
-                            "Delete this project's tickets first",
-                            code=ErrorCode.CONFLICT,
-                        )
+                if factory_data_available:
+                    assert project is not None
                     cleanup_users = await asyncio.to_thread(factory.project_cleanup_users, project)
                     if not await asyncio.to_thread(factory.prepare_project_deletion, project):
                         raise OmnigentError(

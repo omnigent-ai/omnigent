@@ -9834,10 +9834,9 @@ async def _stop_session_host_runner(
     :param host_registry: The :class:`HostRegistry` tracking live host
         tunnels on this replica, or ``None`` when host support is not wired
         (in-process / test setups without a host tunnel).
-    :param expect_already_stopped: Log a host-reported ``failed`` at debug
-        instead of warning, for callers that race another reaper for the same
-        runner (the relaunch belt: see
-        :func:`_spawn_superseded_runner_stop`). Delivery failures still warn.
+    :param expect_already_stopped: Accept the host's exact unknown-runner error
+        as success and log other host-reported failures at debug. Delivery
+        failures still warn.
     :param attempt: Optional caller-owned progress record that survives cancellation.
     :returns: ``True`` after a successful acknowledgement; ``False`` for an
         unavailable host, rejected send, timeout, or host-reported failure.
@@ -9897,6 +9896,8 @@ async def _stop_session_host_runner(
     finally:
         conn.pending_stops.pop(request_id, None)
     if result.get("status") == "failed":
+        if expect_already_stopped and result.get("error") == f"unknown runner: {runner_id}":
+            return True
         if attempt is not None:
             attempt.rejected = True
         # An unknown runner means someone already reaped it. Expected for the
@@ -9911,7 +9912,7 @@ async def _stop_session_host_runner(
             extra={"session_id": session_id},
         )
         return False
-    return True
+    return not expect_already_stopped or result.get("status") == "stopped"
 
 
 def _build_new_item(

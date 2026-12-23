@@ -107,7 +107,7 @@ def test_session_list_cursor_slots_are_private_scoped_and_expire(
             .scalars()
             .all()
         )
-    assert all(after.split(".")[2] not in value for value in values)
+    assert all(after not in value and before not in value for value in values)
     shared = SqlAlchemyPreferenceStore(db_uri, authority_id="test-authority")
     public_page = shared.read(user_id=ALICE, limit=20)
     assert "hidden-first" not in public_page.model_dump_json()

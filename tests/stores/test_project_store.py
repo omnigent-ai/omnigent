@@ -350,25 +350,43 @@ def test_cleanup_intent_retry_marks_recreated_host_and_checks_owner_and_workspac
 def test_cleanup_intent_claim_queries_follow_bounded_indexes(
     store: SqlAlchemyProjectStore,
 ) -> None:
-    assert store.session_cleanup_intent_tables_ready()
-    with store._engine.connect() as connection:
-        available_plan = connection.exec_driver_sql(
-            "EXPLAIN QUERY PLAN SELECT project_id, session_id "
-            "FROM project_session_cleanup_intents "
-            "WHERE workspace_id = 0 AND host_id = ? AND available_at <= 100 "
-            "ORDER BY available_at, project_id, session_id LIMIT 1",
-            (bytes.fromhex("f" * 32),),
-        ).all()
-        expired_plan = connection.exec_driver_sql(
-            "EXPLAIN QUERY PLAN SELECT project_id, session_id "
-            "FROM project_session_cleanup_intents "
-            "WHERE workspace_id = 0 AND host_id = ? AND created_at < 100 "
-            "ORDER BY created_at, project_id, session_id LIMIT 101",
-            (bytes.fromhex("f" * 32),),
-        ).all()
+    host_id, project_id, session_id = "a" * 32, "b" * 32, "c" * 32
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlProjectSessionCleanupIntent).values(
+                workspace_id=0,
+                project_id=project_id,
+                host_id=host_id,
+                session_id=session_id,
+                created_at=99,
+                available_at=99,
+            )
+        )
 
-    assert any("ix_project_session_cleanup_host_available" in row[3] for row in available_plan)
-    assert any("ix_project_session_cleanup_host_created" in row[3] for row in expired_plan)
+    reads: list[tuple[str, Any]] = []
+
+    def capture(_conn: Any, _cursor: Any, statement: str, params: Any, *_: Any) -> None:
+        if "FROM project_session_cleanup_intents" in statement and "ORDER BY" in statement:
+            reads.append((statement, params))
+
+    sa.event.listen(store._engine, "before_cursor_execute", capture)
+    try:
+        claimed = store.claim_session_cleanup_intent(host_id, workspace_id=0, now=100)
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", capture)
+
+    assert claimed is not None and claimed.session_id == session_id
+    assert len(reads) == 3
+    if store._engine.dialect.name == "sqlite":
+        indexes = (
+            "ix_project_session_cleanup_host_available",
+            "ix_project_session_cleanup_host_created",
+            "ix_project_session_cleanup_host_available",
+        )
+        with store._engine.connect() as connection:
+            for (sql, params), index in zip(reads, indexes, strict=True):
+                plan = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)
+                assert any(index in row[3] for row in plan)
 
 
 def test_delete_skips_cleanup_intent_write_when_factory_background_is_off(

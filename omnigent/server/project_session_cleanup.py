@@ -13,7 +13,7 @@ from starlette.requests import Request as StarletteRequest
 from omnigent.db.db_models import workspace_scope
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
-from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.routing import ROUTING_LABEL_KEYS
 from omnigent.server.session_orchestration import require_archive_outside_source_lineage
@@ -26,6 +26,7 @@ from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.project_store import ProjectSessionCleanupIntent
 
 _logger = logging.getLogger(__name__)
+_WORKER_ARCHIVE_CONCURRENCY = 32
 
 
 def require_family_in_project(
@@ -50,31 +51,43 @@ async def archive_project_member(
     user_id: str | None,
     project: Project,
     member: Conversation,
+    *,
+    wait_for_stop: bool = False,
 ) -> None:
-    if not await request.app.state.session_archive(
-        request, user_id, member.id, cleanup_project=project
-    ):
+    options: dict[str, Any] = {"cleanup_project": project}
+    if wait_for_stop:
+        options["wait_for_stop"] = True
+    if not await request.app.state.session_archive(request, user_id, member.id, **options):
         raise OmnigentError("Session archive failed", code=ErrorCode.CONFLICT)
 
 
 async def unfile_archived_project_family(
+    request: Request,
     project: Project,
     session_id: str,
     members: list[Conversation],
     conversation_store: ConversationStore,
 ) -> None:
+    project_store = getattr(request.app.state, "project_store", None)
+    ready = getattr(project_store, "session_cleanup_intent_tables_ready", None)
+    guard = callable(ready) and bool(await asyncio.to_thread(ready))
     if not await asyncio.to_thread(
         conversation_store.set_conversation_project,
         members[0].id if members else session_id,
         None,
         expected_project_id=project.id,
         require_archived=True,
+        require_no_cleanup_intents=guard,
     ):
         raise OmnigentError("Session unfile failed", code=ErrorCode.CONFLICT)
 
 
 async def preflight_project_family_archive(
-    request: Request, members: list[Conversation], conversation_store: ConversationStore
+    request: Request,
+    members: list[Conversation],
+    conversation_store: ConversationStore,
+    *,
+    reconcile_archived: bool = False,
 ) -> tuple[list[Conversation], list[tuple[Conversation, WrongReplicaError]]]:
     """Return active local members and every remote member, before any writes."""
     from omnigent.server.routes.sessions.routes_core import (
@@ -85,7 +98,7 @@ async def preflight_project_family_archive(
     local = []
     remote: list[tuple[Conversation, WrongReplicaError]] = []
     for member in members:
-        if member.archived:
+        if member.archived and not reconcile_archived:
             continue
         if request.headers.get(ORCHESTRATION_SOURCE_HEADER):
             await asyncio.to_thread(
@@ -95,7 +108,8 @@ async def preflight_project_family_archive(
         try:
             await _require_archive_teardown_replica(request, member.id, conversation_store, member)
         except WrongReplicaError as error:
-            remote.append((member, error))
+            if not member.archived:
+                remote.append((member, error))
         else:
             local.append(member)
     return local, remote
@@ -111,6 +125,8 @@ async def apply_project_family_cleanup(
     conversation_store: ConversationStore,
     *,
     queue_remote: bool = False,
+    wait_for_stop: bool = False,
+    defer_unfile: bool = False,
 ) -> set[str]:
     """Archive the local members, queue remote ones, then detach only archived families."""
     remote_host_ids: set[str] = set()
@@ -137,8 +153,22 @@ async def apply_project_family_cleanup(
                     "Project ownership changed during session cleanup",
                     code=ErrorCode.CONFLICT,
                 )
-    for member in local:
-        await archive_project_member(request, user_id, project, member)
+    if wait_for_stop:
+        semaphore = asyncio.Semaphore(_WORKER_ARCHIVE_CONCURRENCY)
+
+        async def archive(member: Conversation) -> None:
+            async with semaphore:
+                await archive_project_member(request, user_id, project, member, wait_for_stop=True)
+
+        results = await asyncio.gather(
+            *(archive(member) for member in local), return_exceptions=True
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+    else:
+        for member in local:
+            await archive_project_member(request, user_id, project, member)
     current = await asyncio.to_thread(
         conversation_store.get_project_cleanup_family,
         session_id,
@@ -150,8 +180,10 @@ async def apply_project_family_cleanup(
     if not placements:
         return remote_host_ids
     require_family_in_project(current, project.id, placements)
-    if not current or all(member.archived for member in current):
-        await unfile_archived_project_family(project, session_id, current, conversation_store)
+    if not defer_unfile and (not current or all(member.archived for member in current)):
+        await unfile_archived_project_family(
+            request, project, session_id, current, conversation_store
+        )
     return remote_host_ids
 
 
@@ -236,7 +268,7 @@ class ProjectSessionCleanupWorker:
                 workspace_id=workspace_id,
             )
             if intent is not None:
-                await self._process_intent(intent)
+                await await_joined(self._process_intent(intent))
         clear_generation = getattr(self._project_store, "clear_session_cleanup_generation", None)
         if cleanup_generation is not None and callable(clear_generation):
             await to_thread_joined(
@@ -279,7 +311,7 @@ class ProjectSessionCleanupWorker:
                 require_family_in_project(members, project.id, placements)
                 request = StarletteRequest({"type": "http", "headers": [], "app": self._app})
                 local, remote = await preflight_project_family_archive(
-                    request, members, self._conversation_store
+                    request, members, self._conversation_store, reconcile_archived=True
                 )
                 remote_host_ids = await apply_project_family_cleanup(
                     request,
@@ -290,11 +322,27 @@ class ProjectSessionCleanupWorker:
                     remote,
                     self._conversation_store,
                     queue_remote=True,
+                    wait_for_stop=True,
+                    defer_unfile=True,
                 )
                 if intent.host_id in remote_host_ids:
                     await self._release(intent)
                 else:
                     await self._complete(intent)
+                    if not remote_host_ids:
+                        current = await asyncio.to_thread(
+                            self._conversation_store.get_project_cleanup_family,
+                            intent.session_id,
+                            label_keys=ROUTING_LABEL_KEYS,
+                        )
+                        if not current or all(member.archived for member in current):
+                            await unfile_archived_project_family(
+                                request,
+                                project,
+                                intent.session_id,
+                                current,
+                                self._conversation_store,
+                            )
             except OmnigentError as error:
                 if error.fields.get("cleanup_code") == "family_spans_projects":
                     await self._complete(intent)

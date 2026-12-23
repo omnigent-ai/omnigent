@@ -64,6 +64,7 @@ from omnigent.db.db_models import (
     SqlPreference,
     SqlProject,
     SqlProjectIdentity,
+    SqlProjectSessionCleanupIntent,
     SqlSessionPermission,
     SqlUser,
     SqlUserDailyCost,
@@ -253,6 +254,7 @@ _logger = logging.getLogger(__name__)
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
 _LABEL_KEY_BATCH_SIZE = 500
+_SPAWN_TREE_METADATA_BATCH_SIZE = 500
 # Remembered external ids checked per call. An id past the bound is not reported present,
 # so its session is read again, which is safe.
 _MAX_EXTERNAL_ID_PROBES = 200
@@ -3900,6 +3902,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         expected_family_placements: Mapping[str, str | None] | None = None,
         protected_project_ids: Collection[str] | None = None,
         require_archived: bool = False,
+        require_no_cleanup_intents: bool = False,
     ) -> bool:
         """
         File a conversation into a first-class project (or unfile it).
@@ -3913,6 +3916,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param expected_family_placements: Required family member and source placement snapshot.
         :param protected_project_ids: Projects that cannot be entered or left by this move.
         :param require_archived: Detach only if every member remains archived through commit.
+        :param require_no_cleanup_intents: Refuse detachment while project cleanup is pending.
         :returns: ``True`` if a metadata row was updated; ``False`` if the
             conversation has no matching metadata row. A changed family raises a conflict.
         """
@@ -3921,6 +3925,26 @@ class SqlAlchemyConversationStore(ConversationStore):
             raise ValueError(
                 "Archived cleanup requires the source project and an empty destination"
             )
+
+        def require_cleanup_complete(session: Session) -> None:
+            if not require_no_cleanup_intents:
+                return
+            if not require_archived or expected_project_id is None:
+                raise ValueError("Cleanup intent guard requires archived project cleanup")
+            # Recording an intent takes the same project lock before inserting it.
+            session.get(
+                SqlProject, (current_workspace_id(), expected_project_id), with_for_update=True
+            )
+            pending = session.execute(
+                select(SqlProjectSessionCleanupIntent.project_id)
+                .where(
+                    SqlProjectSessionCleanupIntent.workspace_id == current_workspace_id(),
+                    SqlProjectSessionCleanupIntent.project_id == expected_project_id,
+                )
+                .limit(1)
+            ).first()
+            if pending is not None:
+                raise OmnigentError("Session cleanup remains pending", code=ErrorCode.CONFLICT)
 
         def clear_legacy_labels(labels_session: Session, ids: list[str]) -> None:
             # Clear until 0.29.0 because older servers still file sessions by this label.
@@ -3989,6 +4013,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         if family_id is None:
 
             def move_standalone(session: Session) -> bool:
+                require_cleanup_complete(session)
                 if expected_family_placements is not None:
                     meta = session.get(
                         SqlConversationMetadata, (current_workspace_id(), conversation_id)
@@ -4102,6 +4127,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             return count > 0
 
         def write(session: Session) -> bool:
+            require_cleanup_complete(session)
             self._lock_session_family(session, family_id)
             ids = family_members(session)
             with self._profile_label_session(
@@ -7047,17 +7073,16 @@ class SqlAlchemyConversationStore(ConversationStore):
         light = [stored for public, _parent, stored in tree if public not in full_row_ids]
         if light and not joined:
             with self._session("list_spawn_tree_for_policy_page") as session:
-                usage_by_id = {
-                    str(row.id): row.session_usage
-                    for row in session.execute(
+                for batch in batched(light, _SPAWN_TREE_METADATA_BATCH_SIZE):
+                    usage_rows = session.execute(
                         select(
                             SqlConversationMetadata.id, SqlConversationMetadata.session_usage
                         ).where(
                             SqlConversationMetadata.workspace_id == current_workspace_id(),
-                            SqlConversationMetadata.id.in_(light),
+                            SqlConversationMetadata.id.in_(batch),
                         )
-                    ).all()
-                }
+                    )
+                    usage_by_id.update((str(row.id), row.session_usage) for row in usage_rows)
         # One bulk read after the walk, so these rows are no older than the
         # listing they replace. A row recreated under another root since the
         # walk is no longer this tree's member: leave it out, so the engine

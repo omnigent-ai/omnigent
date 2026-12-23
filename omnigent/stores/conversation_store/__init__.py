@@ -2376,6 +2376,7 @@ class ConversationStore(ABC):
         expected_family_placements: Mapping[str, str | None] | None = None,
         protected_project_ids: Collection[str] | None = None,
         require_archived: bool = False,
+        require_no_cleanup_intents: bool = False,
     ) -> bool:
         """
         File a conversation into a first-class project (or unfile it).
@@ -2389,6 +2390,7 @@ class ConversationStore(ABC):
         :param expected_family_placements: Required family member and source placement snapshot.
         :param protected_project_ids: Projects that cannot be entered or left by this move.
         :param require_archived: Detach only if every member remains archived through commit.
+        :param require_no_cleanup_intents: Refuse detachment while project cleanup is pending.
         :returns: ``True`` if a metadata row was updated; ``False`` if the
             conversation has no matching metadata row. A changed family raises a conflict.
         """
