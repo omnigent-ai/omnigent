@@ -628,7 +628,9 @@ the header menu), and each place is a separate entry point.
   sessions with `sys_session_update` (see
   [session orchestration](session-orchestration.md)).
 - `project-show-more`: an expanded project folder lists its five newest
-  sessions; each Show more slides five more in until none remain. Re-expanding
+  sessions; each Show more slides five more in until none remain. A click skips
+  server pages containing only hidden rows, up to twenty page fetches per click, and
+  removes Show more when the server is exhausted. Re-expanding
   starts at five again, the open session stays listed once the sidebar has
   loaded it, and Show more carries the badge of a hidden session that needs
   attention or is unread. Filing a session into the folder leaves its listed
@@ -1520,7 +1522,9 @@ project. Expanding a shared folder loads only the role roster, showing pinned ro
 session pages. An unpinned Lead follows the same response/failure rule as other roles.
 Role and ordinary session rows inside Factory folders share the same leading position,
 with no extra label row. With Harness icons hidden, ordinary sessions move left to the Lead's
-avatar position without extra folder indentation. Role rows always show a small role avatar
+avatar position without extra folder indentation. Shared role rows carry their identity from the already loaded roster, including
+rows supplied by session pages, without an extra settings or session read.
+Role rows always show a small role avatar
 in the normal icon slot; with Harness icons shown it replaces the session icon and preserves
 the existing alignment. Ordinary session icons follow the Harness setting. Pins come from the Team panel; pinned roles without an active
 session and retired or removed roles add no row, and pinned roles that need attention appear once.
