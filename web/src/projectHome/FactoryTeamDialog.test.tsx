@@ -512,6 +512,120 @@ const PLACED = {
 };
 
 describe("a role's session settings", () => {
+  it.each(["claude-sdk", "acp", "custom-harness", "", "cursor-native"])(
+    "saves and replaces text overrides without a usable catalog for %s",
+    async (harness) => {
+      const recorded = serve({
+        owned: true,
+        projectConfig: {
+          harness,
+          ...(harness === "cursor-native" && { permission_mode: "auto-review" }),
+        },
+        identities: [{ ...DESIGNER, effective_harness: harness }],
+        override: (_, path) =>
+          path.endsWith("/model-options") ? [200, { models: [] }] : undefined,
+      });
+      renderHome();
+      const dialog = await openTeam();
+      pick(dialog, "Designer");
+      await enabledSelect(dialog, "Agent");
+      async function save(model: string, effort: string, index: number) {
+        for (const [name, value] of [
+          ["Model", model],
+          ["Effort", effort],
+        ]) {
+          fireEvent.change(within(dialog).getByRole("textbox", { name }), {
+            target: { value },
+          });
+        }
+        fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+        await waitFor(() => expect(writes(recorded)).toHaveLength(index + 1));
+        await waitFor(() =>
+          expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled(),
+        );
+        expect(JSON.parse(writes(recorded)[index].body!)).toEqual({
+          session_overrides: { model, effort },
+        });
+        expect(within(dialog).getByRole("textbox", { name: "Model" })).toHaveValue(model);
+        expect(within(dialog).getByRole("textbox", { name: "Effort" })).toHaveValue(effort);
+      }
+      await save("first-model", "low", 0);
+      await save("replacement-model", "high", 1);
+    },
+  );
+
+  it.each([
+    { owned: true, explicit: true, sameHarness: true },
+    { owned: true, explicit: false, sameHarness: true },
+    { owned: false, explicit: true, sameHarness: true },
+    { owned: true, explicit: true, sameHarness: false },
+  ])(
+    "resolves inherited effort against the project model: %j",
+    async ({ owned, explicit, sameHarness }) => {
+      const recorded = serve({
+        owned,
+        level: MANAGER,
+        projectConfig: {
+          harness: sameHarness ? "codex-native" : "claude-native",
+          model: "gpt-5.1",
+        },
+        identities: [
+          {
+            ...DESIGNER,
+            effective_harness: "codex-native",
+            session_overrides: {
+              ...(!sameHarness && { harness: "codex-native" }),
+              ...(explicit && { model: "gpt-5.1" }),
+              effort: explicit ? "high" : "low",
+            },
+          },
+        ],
+        override: (_, path) =>
+          path.endsWith("/model-options")
+            ? [
+                200,
+                {
+                  models: [
+                    {
+                      id: "gpt-5",
+                      isDefault: true,
+                      supportedReasoningEfforts: [{ reasoningEffort: "low" }],
+                    },
+                    { id: "gpt-5.1", supportedReasoningEfforts: [{ reasoningEffort: "high" }] },
+                  ],
+                },
+              ]
+            : undefined,
+      });
+      renderHome();
+      const dialog = await openTeam();
+      pick(dialog, "Designer");
+      await enabledSelect(dialog, "Model");
+      if (explicit) {
+        await pickOption(
+          dialog,
+          "Model",
+          owned && sameHarness ? "Project default (gpt-5.1)" : "Project default",
+        );
+      } else {
+        expect(await optionsOf(dialog, "Effort")).toEqual(["Project default", "High", "Low"]);
+        await pickOption(dialog, "Effort", "High");
+      }
+      if (owned && sameHarness) {
+        expect(await optionsOf(dialog, "Effort")).toEqual(["Project default", "High"]);
+        expect(await enabledSelect(dialog, "Effort")).toHaveTextContent("High");
+      } else {
+        expect(within(dialog).getByRole("textbox", { name: "Effort" })).toHaveValue("high");
+        expect(within(dialog).queryByRole("combobox", { name: "Effort" })).toBeNull();
+      }
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+      expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+        session_overrides: { ...(!sameHarness && { harness: "codex-native" }), effort: "high" },
+      });
+    },
+  );
+
   it.each(["Lead", "Designer"])(
     "saves and clears the owner's harness for %s over a project harness",
     async (name) => {
@@ -615,7 +729,7 @@ describe("a role's session settings", () => {
         expect(dialog).not.toHaveTextContent("ag_codex");
       }
       expect(await optionsOf(dialog, "Model")).toContain("gpt-5.1");
-      expect(await optionsOf(dialog, "Effort")).toContain("High");
+      expect(within(dialog).getByRole("textbox", { name: "Effort" })).toHaveValue("");
       pick(dialog, "Designer");
       await within(dialog).findByTestId("factory-identity-model");
       pick(dialog, "Lead");
@@ -770,7 +884,7 @@ describe("a role's session settings", () => {
       }
       expect(dialog).not.toHaveTextContent("ag_codex");
 
-      expect(within(dialog).getByRole("combobox", { name: "Model" })).toHaveTextContent("gpt-5");
+      expect(await enabledSelect(dialog, "Model")).toHaveTextContent("gpt-5");
       for (const label of ["Agent", "Permission mode"]) {
         expect(
           label === "Agent"
@@ -1284,7 +1398,9 @@ describe("a role's session settings", () => {
     await waitFor(() => expect(writes(recorded)).toHaveLength(1));
     expect(JSON.parse(writes(recorded)[0].body!)).toEqual({ instructions: "Updated instructions" });
     await within(dialog).findByTestId("factory-team-saved");
-    await pickOption(dialog, "Effort", "High");
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Effort" }), {
+      target: { value: "high" },
+    });
     expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
     expect(writes(recorded)).toHaveLength(1);
   });
@@ -1403,16 +1519,15 @@ describe("a role's session settings", () => {
       if (label === "Devin") {
         expect(within(dialog).queryByTestId("factory-identity-model")).toBeNull();
         expect(within(dialog).queryByTestId("factory-identity-effort")).toBeNull();
+        expect(within(dialog).getByRole("textbox", { name: "Model" })).toHaveValue("");
+        expect(within(dialog).getByRole("textbox", { name: "Effort" })).toHaveValue("");
       } else {
         expect(within(dialog).getByTestId("factory-identity-model")).toHaveTextContent(
           sameHarness ? "saved-model" : "Project default",
         );
-        if (label.includes("Cursor"))
-          expect(within(dialog).queryByTestId("factory-identity-effort")).toBeNull();
-        else
-          expect(within(dialog).getByTestId("factory-identity-effort")).toHaveTextContent(
-            sameHarness ? "High" : "Project default",
-          );
+        if (sameHarness)
+          expect(within(dialog).getByTestId("factory-identity-effort")).toHaveTextContent("High");
+        else expect(within(dialog).getByRole("textbox", { name: "Effort" })).toHaveValue("");
       }
       expect(JSON.parse(within(dialog).getByTestId("settings-overrides").textContent!)).toEqual(
         sameHarness
@@ -1501,9 +1616,7 @@ describe("a role's session settings", () => {
     expect(within(dialog).getByTestId("factory-identity-model")).toHaveTextContent(
       "unlisted-model",
     );
-    expect(within(dialog).getByTestId("factory-identity-effort")).toHaveTextContent(
-      "Unlisted-effort",
-    );
+    expect(within(dialog).getByRole("textbox", { name: "Effort" })).toHaveValue("unlisted-effort");
     await pickOption(dialog, "Cost control", "Off");
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(writes(recorded)).toHaveLength(1));
@@ -1593,7 +1706,7 @@ describe("the Factory Team", () => {
         expect(within(dialog).queryByRole("button", { name: action })).toBeNull();
       }
     }
-    expect(within(dialog).getByRole("combobox", { name: "Model" })).toBeDisabled();
+    expect(await within(dialog).findByRole("combobox", { name: "Model" })).toBeDisabled();
     expect(within(dialog).getByRole("combobox", { name: "Cost control" })).toBeDisabled();
     expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
     expect(dialog).not.toHaveTextContent("/work/design");

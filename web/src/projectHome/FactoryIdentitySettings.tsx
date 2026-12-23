@@ -547,6 +547,7 @@ function OwnerSettings({
             permissionMode: defaultLabel,
           }}
           canEdit={canEdit}
+          inheritedModel={inheritsAgent ? (projectConfig?.model ?? null) : undefined}
           hostId={
             typeof overrides.host_id === "string" ? overrides.host_id : projectConfig?.host_id
           }
@@ -619,6 +620,7 @@ function RoleAgentFields({
   harness,
   canEdit,
   hostId,
+  inheritedModel,
   ...fields
 }: {
   overrides: SessionOverrides;
@@ -626,6 +628,7 @@ function RoleAgentFields({
   harness: string;
   canEdit: boolean;
   hostId?: string | null;
+  inheritedModel?: string | null;
 } & Pick<
   React.ComponentProps<typeof ProjectAgentFields>,
   | "agentId"
@@ -655,20 +658,36 @@ function RoleAgentFields({
     pending = withOverride(pending, key, value === INHERIT ? undefined : value);
     onChange(pending);
   };
-  // With no known harness there is no catalog to pick from, so Model and Effort stay free text.
-  const freeText = !choiceAgent;
+  // A hidden or unrelated project model has no known effort ladder.
+  const resolvedModel = (model: string | null) => model ?? inheritedModel;
+  const effortLadder = (model: string | null) => {
+    const resolved = resolvedModel(model);
+    return resolved === undefined ? null : choices.effortLadder(resolved);
+  };
+  const knownEffortLevels = (model: string | null) => {
+    const resolved = resolvedModel(model);
+    return resolved === undefined ? null : choices.knownEffortLevels(resolved);
+  };
+  const freeTextModel = !choices.harnessTakesModel || choices.modelOptions.length === 0;
+  const freeTextEffort = !effortLadder(text("model") === INHERIT ? null : text("model"))?.length;
   const roleChoices = {
     ...choices,
-    harnessTakesModel: !freeText && (choices.harnessTakesModel || text("model") !== INHERIT),
+    harnessTakesModel: !freeTextModel,
+    effortLadder,
+    knownEffortLevels,
+    effortClearsOnModel: (effort: string | null, model: string | null) => {
+      const known = knownEffortLevels(model);
+      return (
+        effort === null || (known !== null && !known.some((option) => option.value === effort))
+      );
+    },
     shownEffort: (effort: string | null, model: string | null) => {
-      const shown = choices.shownEffort(effort, model);
+      const options = effortLadder(model);
       return {
-        ...shown,
-        options: freeText ? null : (shown.options ?? (effort ? [] : null)),
+        options: freeTextEffort ? null : options,
         value: effort,
         dropped: false,
-        missing:
-          effort !== null && !(shown.options ?? []).some((option) => option.value === effort),
+        missing: effort !== null && !(options ?? []).some((option) => option.value === effort),
       };
     },
   };
@@ -693,8 +712,9 @@ function RoleAgentFields({
         testIdPrefix="factory-identity"
         modelCatalogEmptyHint="No model catalog available."
       />
-      {freeText &&
-        (["model", "effort"] as const).map((key) => (
+      {(["model", "effort"] as const)
+        .filter((key) => (key === "model" ? freeTextModel : freeTextEffort))
+        .map((key) => (
           <FreeTextSetting
             key={key}
             label={key === "model" ? "Model" : "Effort"}
@@ -707,7 +727,7 @@ function RoleAgentFields({
   );
 }
 
-/** A Model or Effort row for a role whose harness, and so its catalog, isn't known here. */
+/** A supported Model or Effort setting without a catalog-backed editor. */
 function FreeTextSetting({
   label,
   value,
