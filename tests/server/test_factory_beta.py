@@ -487,8 +487,12 @@ async def test_turn_end_usage_follows_the_background_gate_after_startup(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lead", [False, True], ids=["role", "lead"])
-async def test_role_working_state_survives_a_session_replacement(make: Any, lead: bool) -> None:
+@pytest.mark.parametrize("operation", ["write", "delete"])
+async def test_role_working_state_survives_a_session_replacement(
+    make: Any, lead: bool, operation: str
+) -> None:
     # A real tool write and session-init envelope guard against losing work across role sessions.
+    from omnigent.factory.beta.memory import ProjectMemory
     from omnigent.factory.beta.tools import BetaToolProvider
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
     from omnigent.factory.instructions import FactoryInstructionsProvider
@@ -514,10 +518,29 @@ async def test_role_working_state_survives_a_session_replacement(make: Any, lead
     sessions.set_labels(old_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
     assert factory.identities.set_active_session(project_id, role.id, old_id, expected=None)
     old = sessions.get_conversation(old_id)
+    tools = BetaToolProvider(factory)
+    memory = ProjectMemory(factory.beta, project_id)
+    memory_role = "orchestrator" if lead else role.id
+    for path in ("/project/notes", "project/notes", f"/identities/{memory_role}/notes"):
+        resolved_path = "/" + path.lstrip("/")
+        if operation == "delete":
+            memory.write(resolved_path, "Keep this entry.")
+        before = memory.read(resolved_path)
+        arguments = {"path": path, **({"text": "Updated notes."} if operation == "write" else {})}
+        result = await tools.call(old, f"memory_{operation}", arguments, None)
+        if not lead and resolved_path.startswith("/project/"):
+            assert result.get("isError"), result
+            assert result["result"]["output"] == (
+                "Refused: Only the Lead writes shared memory; send it a suggestion."
+            )
+            assert memory.read(resolved_path) == before
+        else:
+            assert not result.get("isError"), result
+            assert memory.read(resolved_path) == (
+                {"path": resolved_path, "text": "Updated notes."} if operation == "write" else None
+            )
     text = "The release is waiting for approval; keep the current review open."
-    result = await BetaToolProvider(factory).call(
-        old, "memory_write", {"path": "working-state", "text": text}, None
-    )
+    result = await tools.call(old, "memory_write", {"path": "working-state", "text": text}, None)
     assert not result.get("isError"), result
     replacement = sessions.create_conversation(
         project_id=project_id,
@@ -527,7 +550,6 @@ async def test_role_working_state_survives_a_session_replacement(make: Any, lead
     assert factory.identities.set_active_session(
         project_id, role.id, replacement.id, expected=old_id
     )
-    tools = BetaToolProvider(factory)
     ordinary = sessions.create_conversation(project_id=project_id, agent_id=old.agent_id)
     other = factory.identities.create_identity(project_id, actor_user_id=None, name="Other")
     for author, path in (
