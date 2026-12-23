@@ -14,7 +14,7 @@ import type { Conversation } from "@/hooks/useConversations";
 import { SessionUpdatesProvider } from "@/hooks/SessionUpdatesProvider";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, resolveServerInfo } from "@/lib/capabilities";
-import { factoryKeys, type ProjectIdentity } from "@/lib/factoryApi";
+import { factoryKeys, type IdentityPage, type ProjectIdentity } from "@/lib/factoryApi";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { sessionRowsPage } from "@/lib/sidebarData";
 import { WIRE_STREAMED_ROW, wireListRow } from "@/test/sessionListWire";
@@ -1163,6 +1163,7 @@ it("names the live harness in its icon and tooltip without another read", async 
 
   // A roster response captured before a live report cannot restore the old model.
   serverModel("reported-model");
+  members = members.map((member) => ({ ...member, instructions: "Fresh roster instructions" }));
   const staleRoster = Response.json({ data: members, next_cursor: null });
   let resolveRoster!: (response: Response) => void;
   rosterResponse = new Promise((resolve) => {
@@ -1176,6 +1177,16 @@ it("names the live harness in its icon and tooltip without another read", async 
   await act(async () => {
     streamController.enqueue(
       new TextEncoder().encode(
+        `event: session.model\ndata: ${JSON.stringify({ conversation_id: "reviewer-1", model: "intermediate-reported-model" })}\n\n`,
+      ),
+    );
+  });
+  await waitFor(() =>
+    expect(mountedRow).toHaveAccessibleDescription(description("intermediate-reported-model")),
+  );
+  await act(async () => {
+    streamController.enqueue(
+      new TextEncoder().encode(
         `event: session.model\ndata: ${JSON.stringify({ conversation_id: "reviewer-1", model: "newer-reported-model" })}\n\n`,
       ),
     );
@@ -1186,6 +1197,12 @@ it("names the live harness in its icon and tooltip without another read", async 
   await act(async () => {
     resolveRoster(staleRoster);
     await refresh;
+    expect(client.getQueryData<IdentityPage>(factoryKeys.identities(PROJECT_ID))?.data).toEqual([
+      expect.objectContaining({
+        instructions: "Fresh roster instructions",
+        active_session: expect.objectContaining({ model: "newer-reported-model" }),
+      }),
+    ]);
   });
   await userEvent.hover(within(mountedRow).getByRole("img", { name: /^Harness: Future Harness/ }));
   expect(await screen.findByRole("tooltip")).toHaveTextContent("newer-reported-model");
