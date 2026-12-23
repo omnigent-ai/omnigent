@@ -1227,7 +1227,7 @@ async def _start_identity_session(
             ready = await _adopt_role_session(
                 factory, role_sessions, project.id, snapshot.id, expected, ready
             )
-            if factory.claim_role_start_report(factory.role_start_report(key)):
+            if factory.claim_role_start_report(factory.role_start_report(key), succeeded=True):
                 factory.record_identity_session_started(
                     project_id=project.id,
                     user_id=None if caller.source_session_id else caller.user_id,
@@ -1266,7 +1266,7 @@ async def _start_identity_session(
         started = await _adopt_role_session(
             factory, role_sessions, project.id, snapshot.id, expected, started
         )
-        if not factory.claim_role_start_report(joining):
+        if not factory.claim_role_start_report(joining, succeeded=True):
             attempt["deferred"] = True
     # A resume returns the bound session or another attempt's; a split plane's join can be new.
     attempt["_resumed"] = started.session_id == expected or (

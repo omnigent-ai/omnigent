@@ -1282,6 +1282,7 @@ async def test_a_late_start_is_adopted_once_an_unavailable_plane_answers(
             "deadline-retry",
             "deadline-retry-joins-first",
             "deadline-retry-joins-last",
+            "deadline-retry-outlives-finisher",
             "deadline-expired",
             "deadline-limit",
             "deadline-shutdown",
@@ -1299,7 +1300,10 @@ async def test_a_late_start_is_adopted_once_an_unavailable_plane_answers(
         for form in ("inprocess", "http")
         if (state, form) != ("deadline-cancel", "http")
         # Only a split plane's caller gives up and retries while the plane still answers.
-        and not (state.startswith("deadline-retry-joins") and form == "inprocess")
+        and not (
+            state.startswith(("deadline-retry-joins", "deadline-retry-outlives"))
+            and form == "inprocess"
+        )
     ]
     + [
         (state, form)
@@ -1721,6 +1725,39 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                         joined = await joining
                     finisher_turn.set()
                     assert joined.status_code == 200, joined.text
+                if state == "deadline-retry-outlives-finisher":
+                    # A retry still creating when the finisher fails reports its own success.
+                    from unittest.mock import Mock
+
+                    monkeypatch.setattr(identity_sessions, "_ROLE_START_WAIT", 10)
+                    usage = Mock()
+                    monkeypatch.setattr(app.state.factory, "queue_usage", usage)
+                    role_sessions = app.state.role_sessions
+                    create = role_sessions.create
+                    retry_creating, fail_finisher = asyncio.Event(), asyncio.Event()
+
+                    async def create_or_fail(request: Any, *, recovering: bool = False) -> Any:
+                        if asyncio.current_task() in set(
+                            app.state.factory._role_finishers.values()
+                        ):
+                            await fail_finisher.wait()
+                            raise OmnigentError("Late start refused", code=ErrorCode.CONFLICT)
+                        retry_creating.set()
+                        return await create(request, recovering=recovering)
+
+                    monkeypatch.setattr(role_sessions, "create", create_or_fail)
+                    retrying = asyncio.create_task(_start(first, project_id, identity_id))
+                    await asyncio.wait_for(retry_creating.wait(), 10)
+                    fail_finisher.set()
+                    await asyncio.wait_for(
+                        asyncio.gather(
+                            *app.state.factory._role_finishers.values(), return_exceptions=True
+                        ),
+                        10,
+                    )
+                    release.set()
+                    retried = await retrying
+                    assert retried.status_code == 200, retried.text
                 if state == "deadline-expired":
                     await poll_until_async(lambda: "finisher expired" in caplog.text, timeout_s=5)
                 if state == "deadline-limit":
@@ -1774,7 +1811,13 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                     for record in caplog.records
                     if getattr(record, "event_name", "").startswith("factory_role_session_")
                 ]
-                if state.startswith("deadline-retry"):
+                if state == "deadline-retry-outlives-finisher":
+                    assert events == [
+                        ("factory_role_session_start_failed", None),
+                        ("factory_role_session_started", bound),
+                    ]
+                    assert [call.kwargs["session_id"] for call in usage.call_args_list] == [bound]
+                elif state.startswith("deadline-retry"):
                     # The first Start, its retry and the late finisher report one start.
                     assert events == [("factory_role_session_started", bound)]
                 if state == "deadline-lost":

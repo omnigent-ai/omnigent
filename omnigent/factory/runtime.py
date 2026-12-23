@@ -414,9 +414,10 @@ def _live_for(project_id: str, identity_id: str, session: Conversation, now: int
 
 @dataclass(eq=False)
 class RoleStartReport:
-    """Whether a late start's outcome was reported, shared by the attempts that joined it."""
+    """What a late start has reported, shared by the attempts that joined it."""
 
-    claimed: bool = False
+    succeeded: bool = False
+    failed: bool = False
 
 
 def role_session_event(
@@ -648,13 +649,21 @@ class FactoryRuntime:
         """The report shared with the late finisher that owns *key*, if one runs."""
         return self._role_start_reports.get(key)
 
-    def claim_role_start_report(self, report: RoleStartReport | None) -> bool:
-        """Let one of a late start's finisher and its retries report its outcome."""
+    def claim_role_start_report(self, report: RoleStartReport | None, *, succeeded: bool) -> bool:
+        """Whether to report this outcome of a late start its finisher and retries share.
+
+        A success reports once, even after the finisher failed; a failure only before one.
+        """
         if report is None:
             return True
-        if report.claimed:
+        if report.succeeded:
             return False
-        report.claimed = True
+        if succeeded:
+            report.succeeded = True
+            return True
+        if report.failed:
+            return False
+        report.failed = True
         return True
 
     def finish_role_start(
@@ -704,7 +713,7 @@ class FactoryRuntime:
                     trigger=trigger,
                     error=exc,
                 )
-                if self.claim_role_start_report(report)
+                if self.claim_role_start_report(report, succeeded=False)
                 else None,
             )
         except Exception as exc:
@@ -719,7 +728,7 @@ class FactoryRuntime:
                     trigger=trigger,
                     error=exc,
                 )
-                if self.claim_role_start_report(report)
+                if self.claim_role_start_report(report, succeeded=False)
                 else None,
             )
         finally:
