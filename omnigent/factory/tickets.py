@@ -1259,6 +1259,30 @@ def update_ticket(
     ticket, events = written
     asked = next((event for event in events if event.kind == ASK_EVENT), None)
     factory.ticket_events_written(ticket, events)
+    if events:
+        changes = {
+            {"stage_id": "stage", "related_ids": "related"}.get(field, field)
+            for event in events
+            if event.kind == "updated"
+            for field in event.payload.get("changes", {})
+        }
+        factory.queue_usage(
+            "ticket.updated",
+            project_id=caller.project.id,
+            user_id=None if caller.source_session_id else caller.user_id,
+            session_id=caller.source_session_id,
+            subject_id=ticket.id,
+            props={"changes": sorted(changes)},
+        )
+    if asked is not None:
+        factory.queue_usage(
+            "ticket.asked",
+            project_id=caller.project.id,
+            user_id=None if caller.source_session_id else caller.user_id,
+            session_id=caller.source_session_id,
+            subject_id=ticket.id,
+            props={"reason": asked.payload["reason"]},
+        )
     return _with_ask(factory, current, ticket, asked)
 
 
@@ -1330,6 +1354,14 @@ def comment_on_ticket(
     ticket, events = written
     [event] = [event for event in events if event.kind == "comment"]
     factory.ticket_events_written(ticket, events)
+    factory.queue_usage(
+        "ticket.commented",
+        project_id=caller.project.id,
+        user_id=None if caller.source_session_id else caller.user_id,
+        session_id=caller.source_session_id,
+        subject_id=ticket.id,
+        props={"audience": event.payload["audience"]},
+    )
     return {
         "ticket": _with_ask(factory, caller, ticket),
         "comment": _event_views(factory, caller, ticket, [event])[0],

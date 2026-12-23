@@ -776,6 +776,13 @@ def create_identity(
         identity_id=identity_id,
         minted_agent=minted,
     )
+    factory.queue_usage(
+        "role.created",
+        project_id=caller.project.id,
+        user_id=None if caller.source_session_id else caller.user_id,
+        session_id=caller.source_session_id,
+        subject_id=identity.id,
+    )
     return _view(factory, caller, identity, agents=agents)
 
 
@@ -878,6 +885,27 @@ def update_identity(
     )
     if identity is None:
         raise _identity_not_found()
+    fields = [
+        field
+        for field, supplied in (
+            ("name", name is not None),
+            ("instructions", instructions is not None),
+            ("agent_id", agent_id is not UNCHANGED_AGENT),
+            *(
+                (field, field in (session_overrides or {}))
+                for field in ("model", "effort", "scope")
+            ),
+        )
+        if supplied
+    ]
+    factory.queue_usage(
+        "role.updated",
+        project_id=caller.project.id,
+        user_id=None if caller.source_session_id else caller.user_id,
+        session_id=caller.source_session_id,
+        subject_id=identity.id,
+        props={"fields": fields},
+    )
     return _view(factory, caller, identity, agents=agents)
 
 
@@ -895,6 +923,13 @@ def delete_identity(
         by_agent=caller.source_session_id is not None,
     ):
         raise _identity_not_found()
+    factory.queue_usage(
+        "role.deleted",
+        project_id=caller.project.id,
+        user_id=caller.user_id,
+        session_id=caller.source_session_id,
+        subject_id=key,
+    )
     return {"object": "project.identity.deleted", "id": api_identity_id(key), "deleted": True}
 
 
