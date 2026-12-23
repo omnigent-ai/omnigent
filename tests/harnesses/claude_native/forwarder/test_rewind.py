@@ -1160,3 +1160,55 @@ async def test_a_transfer_the_source_can_no_longer_make_halts_instead_of_resumin
     assert dedupe.rewind_halted is not None
     assert ("DELETE", "/v1/sessions/conv_fork") in server.paths()
     assert read_active_session_id(bridge_dir) != "conv_fork"
+
+
+@pytest.mark.asyncio
+async def test_release_that_stays_rate_limited_is_kept_for_retry_not_taken_as_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    An exhausted 429 on the old session's release leaves its bridge un-rekeyed, so it is retried.
+
+    Treated as done, the source keeps the shared bridge label and a later message to it
+    would take over the live continuation's bridge.
+    """
+    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [_REWORDED])
+    dedupe = forwarder._ForwardDedupeState()
+    server = _Server()
+    blocked = [True]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if (
+            blocked
+            and request.method == "PATCH"
+            and request.url.path == "/v1/sessions/conv_old"
+            and json.loads(request.content).get("runner_id") == ""
+        ):
+            return httpx.Response(429, headers={"Retry-After": "9999"}, json={})
+        return server(request)
+
+    plan = await _plan(state, dedupe)
+    assert plan is not None
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://ap"
+    ) as client:
+        rotated = await forwarder._rotate_session_for_rewind(
+            client=client,
+            session_id="conv_old",
+            bridge_dir=bridge_dir,
+            plan=plan,
+            dedupe=dedupe,
+            agent_name=_AGENT,
+        )
+        assert rotated == "conv_fork"
+        assert dedupe.old_session_release is not None
+
+        blocked.clear()
+        await forwarder._retry_old_session_release(client, dedupe)
+
+    assert dedupe.old_session_release is None
+    assert any(
+        m == "PATCH" and p == "/v1/sessions/conv_old" and b.get("labels")
+        for m, p, b in server.calls
+        if isinstance(b, dict)
+    )

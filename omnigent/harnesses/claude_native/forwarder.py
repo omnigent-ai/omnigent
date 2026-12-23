@@ -4643,7 +4643,8 @@ async def _release_old_session(
             clear_resp.text,
             extra={"session_id": old_session_id},
         )
-        return clear_resp.status_code < 500
+        # A rate limit that outlasted the wait is unfinished too, not a refusal.
+        return clear_resp.status_code < 500 and clear_resp.status_code != 429
     return True
 
 
