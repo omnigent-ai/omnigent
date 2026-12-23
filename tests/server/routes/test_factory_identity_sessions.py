@@ -3179,9 +3179,11 @@ _TURN_EDGES = {
 
 
 @pytest.mark.parametrize("edge", ["running", "terminal"])
-@pytest.mark.parametrize("order", ["resumed-after-stop", "stale-during-stop"])
+@pytest.mark.parametrize(
+    "order", ["resumed-after-stop", "stale-during-stop", "binding-read-fails"]
+)
 async def test_only_the_bound_runners_turn_edge_lifts_another_runners_fence(
-    client_for: Any, db_uri: str, edge: str, order: str
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, edge: str, order: str
 ) -> None:
     """A stopped runner's output stays fenced; only the bound runner's turn edge lifts it."""
     from omnigent.server.routes._sessions.common import (
@@ -3197,10 +3199,11 @@ async def test_only_the_bound_runners_turn_edge_lifts_another_runners_fence(
     store = client._transport.app.state.factory.conversation_store
     # resumed-after-stop: Stop fenced A, then the Lead resumed on C.
     # stale-during-stop: Stop fenced the new binding C while old runner A's relay still runs.
+    # binding-read-fails: the resume's binding can't be read, so the fence stays.
     fenced, bound, other = (
-        ("lead-runner-a", "lead-runner-c", "lead-runner-c")
-        if order == "resumed-after-stop"
-        else ("lead-runner-c", "lead-runner-c", "lead-runner-a")
+        ("lead-runner-c", "lead-runner-c", "lead-runner-a")
+        if order == "stale-during-stop"
+        else ("lead-runner-a", "lead-runner-c", "lead-runner-c")
     )
     store.clear_runner_id(session_id)
     assert store.set_runner_id(session_id, bound)
@@ -3211,6 +3214,12 @@ async def test_only_the_bound_runners_turn_edge_lifts_another_runners_fence(
         assert late not in await _relay_runner_events(store, session_id, fenced, late)
         assert session_id in _interrupt_fenced_sessions
 
+        if order == "binding-read-fails":
+
+            def unreadable(conversation_ids: list[str]) -> dict[str, str | None]:
+                raise RuntimeError("store unavailable")
+
+            monkeypatch.setattr(store, "get_runner_ids", unreadable)
         relayed = await _relay_runner_events(store, session_id, other, _TURN_EDGES[edge])
         assert _TURN_EDGES[edge]["type"] in [event.get("type") for event in relayed]
         if order == "resumed-after-stop":

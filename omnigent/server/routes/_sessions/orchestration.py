@@ -12220,7 +12220,12 @@ async def _turn_edge_lifts_interrupt_fence(
     """
     if fenced_runner is None or runner_id is None or fenced_runner == runner_id:
         return True
-    bindings = await asyncio.to_thread(conversation_store.get_runner_ids, [session_id])
+    try:
+        bindings = await asyncio.to_thread(conversation_store.get_runner_ids, [session_id])
+    except Exception:  # noqa: BLE001
+        # Keep the relay alive through a store outage; the fence stays until a provable edge.
+        _logger.warning("Binding read failed for %s; keeping its Stop fence", session_id)
+        return False
     return bindings.get(session_id) == runner_id
 
 
