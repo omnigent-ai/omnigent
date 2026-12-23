@@ -352,6 +352,41 @@ def find_branched_prompt(
     return None
 
 
+def examined_end(path: Path, *, cursor: int, end: int) -> int:
+    """
+    Return how far the rewind checks look into ``[cursor, end)``, as a record boundary.
+
+    Detection reads a bounded stretch, so a larger backlog must not be forwarded past it:
+    a prompt beyond would be posted to the session it branched away from before anything
+    had looked at it. Forwarding up to this offset leaves the rest for a later poll, which
+    reads it from a new cursor.
+
+    :param path: Claude transcript path.
+    :param cursor: Byte offset up to which records are already forwarded.
+    :param end: The snapshot end the poll would forward up to.
+    :returns: *end*, or the end of the last complete record that starts within the
+        bounded stretch; never less than *cursor*.
+    """
+    limit = cursor + _TAIL_SCAN_BYTES
+    if end <= limit:
+        return end
+    boundary = cursor
+    try:
+        with path.open("rb") as handle:
+            handle.seek(cursor)
+            offset = cursor
+            for raw in handle:
+                if offset >= limit or offset >= end:
+                    break
+                if not raw.endswith(b"\n"):
+                    break
+                offset += len(raw)
+                boundary = offset
+    except OSError:
+        return cursor
+    return min(boundary, end)
+
+
 def first_continuation_offset(
     path: Path, *, cursor: int, end: int, parent_uuid: str | None, agent_name: str
 ) -> int | None:

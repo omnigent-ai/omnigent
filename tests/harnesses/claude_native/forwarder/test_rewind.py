@@ -98,6 +98,10 @@ class _Server:
         self.terminal_owner = "conv_old"
         # Whether the transfer is refused or lost *before* it happens, not after.
         self.lose_transfer_before_commit = False
+        # While set, the runner cannot say who owns the terminal.
+        self.terminal_unreadable = False
+        # The old session's release PATCH fails at the transport this many times first.
+        self.release_failures = 0
         # What ``GET /v1/info`` says about continuation forks; ``None`` is a server without it.
         self.continuations = continuations
         # Answer to "the items just before the first rewound-away prompt"; ``None`` is unknown.
@@ -135,7 +139,16 @@ class _Server:
             )
         if request.method == "POST" and path == "/v1/sessions/conv_old/fork":
             return httpx.Response(201, json={"id": "conv_fork"})
+        if (
+            request.method == "PATCH"
+            and path == "/v1/sessions/conv_old"
+            and (body and body.get("runner_id") == "" and self.release_failures)
+        ):
+            self.release_failures -= 1
+            raise httpx.ConnectError("connection dropped", request=request)
         if request.method == "GET" and "/resources/terminals/" in path:
+            if self.terminal_unreadable:
+                return httpx.Response(503, json={})
             owner = path.split("/")[3]
             return httpx.Response(200 if owner == self.terminal_owner else 404, json={})
         if request.method == "POST" and path.endswith("/transfer"):
@@ -690,7 +703,6 @@ async def _reconcile(server: _Server, bridge_dir: Path, dedupe) -> str | None:
     ) as client:
         return await forwarder._reconcile_rewind_transfer(
             client=client,
-            session_id="conv_old",
             bridge_dir=bridge_dir,
             dedupe=dedupe,
             agent_name=_AGENT,
@@ -836,3 +848,255 @@ async def test_rewind_is_left_alone_when_the_server_takes_no_continuation_forks(
     assert server.paths().count(("GET", "/v1/info")) == 1
     assert not any(method != "GET" for method, _ in server.paths())
     assert read_active_session_id(bridge_dir) != "conv_fork"
+
+
+_CONTINUATION = [
+    _REWORDED,
+    {
+        "type": "assistant",
+        "uuid": "a3",
+        "parentUuid": "p3",
+        "requestId": "req_a3",
+        "message": {
+            "role": "assistant",
+            "id": "msg_a3",
+            "content": [{"type": "text", "text": "a different answer"}],
+        },
+    },
+]
+
+
+def _posted_texts(server: _Server, session_id: str) -> list[str]:
+    """Texts of the transcript items posted to *session_id*, in order."""
+    texts: list[str] = []
+    for method, path, body in server.calls:
+        if method != "POST" or path != f"/v1/sessions/{session_id}/events":
+            continue
+        for event in body["events"] if isinstance(body, dict) and "events" in body else [body]:
+            data = event.get("data") if isinstance(event, dict) else None
+            item = data.get("item_data") if isinstance(data, dict) else None
+            for part in (item or {}).get("content", []) or []:
+                if isinstance(part, dict) and "text" in part:
+                    texts.append(part["text"])
+    return texts
+
+
+async def _run_poll_loop(
+    server: _Server,
+    bridge_dir: Path,
+    transcript: Path,
+    state,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    until,
+    timeout_s: float = 15.0,
+) -> None:
+    """Run the real poll loop against *server* until ``until()`` holds."""
+    import asyncio
+
+    from omnigent import cli_auth
+    from omnigent.harnesses.claude_native import bridge as bridge_module
+
+    real_open = cli_auth.open_server_client
+
+    def open_client(url: str, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs["transport"] = httpx.MockTransport(server)
+        return real_open("http://ap", **kwargs)
+
+    monkeypatch.setattr(cli_auth, "open_server_client", open_client)
+    state_file = bridge_dir / bridge_module._STATE_FILE
+    saved = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
+    saved["transcript_path"] = str(transcript)
+    state_file.write_text(json.dumps(saved), encoding="utf-8")
+    forwarder._write_forward_state(bridge_dir, state)
+    task = asyncio.create_task(
+        forwarder.forward_claude_transcript_to_session(
+            base_url="http://ap",
+            headers={},
+            session_id="conv_old",
+            bridge_dir=bridge_dir,
+            agent_name=_AGENT,
+            start_at_end=False,
+            poll_interval_s=0.01,
+        )
+    )
+    try:
+        deadline = time.monotonic() + timeout_s
+        while not until():
+            assert time.monotonic() < deadline, "the poll loop did not get there"
+            assert not task.done(), task.exception()
+            await asyncio.sleep(0.01)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+@pytest.mark.asyncio
+async def test_poll_loop_forwards_nothing_while_the_terminal_owner_is_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    An unanswered transfer pauses forwarding; the continuation is posted once, to the fork.
+
+    The transfer commits but its response is lost, and the runner cannot yet say who owns
+    the terminal. The branch's prompt and reply are already written, so forwarding on as
+    if nothing had been found would post them to the source and then, once the fork is
+    known to own the terminal, again to the fork.
+    """
+    bridge_dir, transcript, cursor, state = _setup(tmp_path, monkeypatch, _CONTINUATION)
+    server = _Server(lose_transfer_response=True)
+    server.terminal_unreadable = True
+
+    def undecided_for_a_while() -> bool:
+        return (
+            sum(1 for m, p, _ in server.calls if m == "GET" and "/resources/terminals/" in p) >= 6
+        )
+
+    await _run_poll_loop(
+        server, bridge_dir, transcript, state, monkeypatch, until=undecided_for_a_while
+    )
+
+    assert ("POST", "/v1/sessions/conv_old/events") not in server.paths() or not any(
+        text in _posted_texts(server, "conv_old")
+        for text in ("second question, reworded", "a different answer")
+    )
+    assert read_active_session_id(bridge_dir) != "conv_fork"
+    assert forwarder._read_forward_state(bridge_dir).byte_offset == cursor
+
+    server.terminal_unreadable = False
+    await _run_poll_loop(
+        server,
+        bridge_dir,
+        transcript,
+        forwarder._read_forward_state(bridge_dir),
+        monkeypatch,
+        until=lambda: "a different answer" in _posted_texts(server, "conv_fork"),
+    )
+
+    assert read_active_session_id(bridge_dir) == "conv_fork"
+    assert _posted_texts(server, "conv_fork").count("second question, reworded") == 1
+    assert _posted_texts(server, "conv_fork").count("a different answer") == 1
+    assert "second question, reworded" not in _posted_texts(server, "conv_old")
+    assert "a different answer" not in _posted_texts(server, "conv_old")
+
+
+@pytest.mark.asyncio
+async def test_a_transport_failure_after_the_transfer_still_finishes_the_rewind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    The terminal moved, then releasing the old session dropped: nothing is lost.
+
+    The cursor and the old session's notice are still done and the continuation is
+    forwarded to the fork; the release is retried by later polls on its own.
+    """
+    bridge_dir, transcript, _, state = _setup(tmp_path, monkeypatch, _CONTINUATION)
+    server = _Server()
+    server.release_failures = 2
+
+    def released() -> bool:
+        return sum(
+            1
+            for m, p, b in server.calls
+            if m == "PATCH" and p == "/v1/sessions/conv_old" and b.get("runner_id") == ""
+        ) >= 3 and "a different answer" in _posted_texts(server, "conv_fork")
+
+    await _run_poll_loop(server, bridge_dir, transcript, state, monkeypatch, until=released)
+
+    assert read_active_session_id(bridge_dir) == "conv_fork"
+    assert not any(method == "DELETE" for method, _ in server.paths())
+    assert any(
+        path == "/v1/sessions/conv_old/events" and body["type"] == "external_session_superseded"
+        for _, path, body in server.calls
+        if isinstance(body, dict) and "type" in body
+    )
+    assert _posted_texts(server, "conv_fork").count("second question, reworded") == 1
+    assert "second question, reworded" not in _posted_texts(server, "conv_old")
+
+
+@pytest.mark.asyncio
+async def test_finalization_that_fails_after_the_transfer_is_retried_not_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cursor write that fails once leaves the committed rewind pending, then completes it."""
+    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [_REWORDED])
+    dedupe = forwarder._ForwardDedupeState()
+    server = _Server()
+    real_write = forwarder._write_forward_state_async
+    failures = [OSError("disk full")]
+
+    async def flaky(bridge: Path, forward_state: Any) -> None:
+        if failures:
+            raise failures.pop()
+        await real_write(bridge, forward_state)
+
+    monkeypatch.setattr(forwarder, "_write_forward_state_async", flaky)
+
+    assert await _rotate(server, bridge_dir, state, dedupe) is None
+    pending = dedupe.rewind_transfer_pending
+    assert pending is not None and pending.committed and pending.bridged
+    assert not pending.cursor_written
+    assert not any(method == "DELETE" for method, _ in server.paths())
+
+    assert await _reconcile(server, bridge_dir, dedupe) == "conv_fork"
+
+    assert dedupe.rewind_transfer_pending is None
+    assert forwarder._read_forward_state(bridge_dir).rewound_resume_offset is not None
+    assert any(
+        path == "/v1/sessions/conv_old/events"
+        and body.get("type") == "external_session_superseded"
+        for _, path, body in server.calls
+        if isinstance(body, dict)
+    )
+
+
+def test_a_backlog_past_what_rewind_looked_at_is_not_forwarded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A branching prompt beyond the checked stretch is left for a later poll, not skipped.
+
+    A stalled forwarder can come back to more than the rewind check reads. Forwarding the
+    whole backlog would move the cursor past a prompt nothing had looked at.
+    """
+    from omnigent.harnesses.claude_native import rewind as rewind_module
+
+    filler = {
+        "type": "system",
+        "subtype": "local_command",
+        "uuid": "f",
+        "parentUuid": "t2",
+        "content": "x" * 4000,
+    }
+    _, transcript, cursor, _ = _setup(tmp_path, monkeypatch, [])
+    monkeypatch.setattr(rewind_module, "_TAIL_SCAN_BYTES", 64 * 1024)
+    with transcript.open("a", encoding="utf-8") as handle:
+        for n in range(40):
+            handle.write(json.dumps({**filler, "uuid": f"f{n}"}) + "\n")
+        handle.write(json.dumps(_REWORDED) + "\n")
+    end = transcript.stat().st_size
+
+    examined = rewind_module.examined_end(transcript, cursor=cursor, end=end)
+
+    assert cursor < examined < end
+    with transcript.open("rb") as handle:
+        handle.seek(examined - 1)
+        assert handle.read(1) == b"\n"
+    # The first poll cannot see the branching prompt; the poll that reaches it does.
+    assert (
+        rewind_module.find_branched_prompt(
+            transcript, cursor=cursor, end=examined, agent_name=_AGENT
+        )
+        is None
+    )
+    assert rewind_module.examined_end(transcript, cursor=examined, end=end) == end or (
+        examined < rewind_module.examined_end(transcript, cursor=examined, end=end) <= end
+    )
+    cursor = examined
+    while (next_end := rewind_module.examined_end(transcript, cursor=cursor, end=end)) < end:
+        cursor = next_end
+    assert (
+        rewind_module.find_branched_prompt(transcript, cursor=cursor, end=end, agent_name=_AGENT)
+        is not None
+    )

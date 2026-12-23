@@ -9593,27 +9593,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             if cutoff_position is not None:
                 items_query = items_query.where(SqlConversationItem.position <= cutoff_position)
             if copy_items and max_copied_items is not None:
-                # One index range read of at most cap + 1 rows, before any item is
-                # loaded, so an oversized history is refused instead of materialized.
-                counted_query = select(SqlConversationItem.position).where(
-                    SqlConversationItem.workspace_id == current_workspace_id(),
-                    SqlConversationItem.conversation_id == source_conversation_id,
-                    SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
-                )
-                if cutoff_position is not None:
-                    counted_query = counted_query.where(
-                        SqlConversationItem.position <= cutoff_position
-                    )
-                retained = session.execute(
-                    select(func.count()).select_from(
-                        counted_query.limit(max_copied_items + 1).subquery()
-                    )
-                ).scalar_one()
-                if retained > max_copied_items:
-                    raise ValueError(
-                        f"history too large to copy: more than {max_copied_items} items"
-                    )
-                items_query = items_query.limit(max_copied_items)
+                # The candidates are read once, one past the cap: an overflow is refused
+                # from that same result, so the copy is exactly what was checked even
+                # while a pending input is replaced in range by a concurrent writer.
+                items_query = items_query.limit(max_copied_items + 1)
             if session.get_bind().dialect.driver == "mysqldb":
                 # mysqlclient's buffered cursor keeps the whole native result while it
                 # builds the rows, about doubling a long history's peak memory; streamed,
@@ -9621,6 +9604,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # so it keeps its default cursor.
                 items_query = items_query.execution_options(stream_results=True)
             source_items = session.execute(items_query).scalars().all() if copy_items else []
+            if (
+                copy_items
+                and max_copied_items is not None
+                and len(source_items) > max_copied_items
+            ):
+                raise ValueError(f"history too large to copy: more than {max_copied_items} items")
             # The fork carries the journal its history wrote: all of it, or for a
             # truncated fork what was written by its last copied item. A side chat
             # is about the session, not a continuation, so it starts with none, as

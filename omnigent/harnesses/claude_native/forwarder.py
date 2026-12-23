@@ -78,6 +78,7 @@ from omnigent.harnesses.claude_native.rewind import (
     AbandonedPrompt,
     RewindMark,
     RewindPoint,
+    examined_end,
     find_branched_prompt,
     find_confirmed_rewind,
     first_continuation_offset,
@@ -1152,6 +1153,8 @@ class _ForwardDedupeState:
     rewind_mark: RewindMark | None = None
     # A rewind whose terminal transfer got no definitive answer, reconciled by the next polls.
     rewind_transfer_pending: _PendingRewindTransfer | None = None
+    # The old session of a finished rewind that still has to be released, retried per poll.
+    old_session_release: _PendingRelease | None = None
     # Hook cursor of the latest parent prompt; it identifies a turn before any output.
     prompt_submit_cursor: int | None = None
     # The visible API retry already reported as failed / interrupted, and its prompt;
@@ -1891,13 +1894,27 @@ async def forward_claude_transcript_to_session(
                         hooks_cutoff_byte_offset, snapshot_end = await asyncio.to_thread(
                             _poll_snapshot, bridge_dir / _HOOKS_FILE, transcript_path
                         )
+                        if state.byte_offset is not None:
+                            # Nothing is forwarded past what the rewind checks looked at; a
+                            # larger backlog drains over the next polls.
+                            clipped_end = await asyncio.to_thread(
+                                examined_end,
+                                transcript_path,
+                                cursor=state.byte_offset,
+                                end=snapshot_end,
+                            )
+                            if clipped_end < snapshot_end and hook_state is not None:
+                                # A Stop must not outrun the replies left for the next poll.
+                                hooks_cutoff_byte_offset = hook_state.byte_offset
+                            snapshot_end = clipped_end
+                        if dedupe.old_session_release is not None:
+                            await _retry_old_session_release(client, dedupe)
                         rotation: str | None = None
                         rewind_plan: _RewindPlan | None = None
                         if dedupe.rewind_transfer_pending is not None:
                             # No new rewind is acted on until the lost transfer is settled.
                             rotation = await _reconcile_rewind_transfer(
                                 client=client,
-                                session_id=current_session_id,
                                 bridge_dir=bridge_dir,
                                 dedupe=dedupe,
                                 agent_name=agent_name,
@@ -1960,8 +1977,16 @@ async def forward_claude_transcript_to_session(
                             task_order = []
                             # The fork is a fresh dedupe context: its first usage, model
                             # and cost observations must post against no baseline.
+                            old_release = dedupe.old_session_release
                             dedupe = _ForwardDedupeState()
+                            dedupe.old_session_release = old_release
                             cost_cache = {}
+                            await asyncio.sleep(poll_interval_s)
+                            continue
+                        if dedupe.rewind_transfer_pending is not None:
+                            # Who owns the terminal, or whether the move is finished, is not
+                            # known yet. Anything forwarded now could be posted to the session
+                            # the rewind branched away from, so wait with the cursor where it is.
                             await asyncio.sleep(poll_interval_s)
                             continue
                         # Read deltas first for the lowest-latency preview. The
@@ -4442,6 +4467,7 @@ async def _create_fork_replacement_session(
     bridge_dir: Path,
     up_to_response_id: str | None = None,
     empty: bool = False,
+    hand_over: bool = True,
 ) -> str:
     """
     Create the forked Omnigent session for a Claude ``/fork``/``/branch``/``/rewind``.
@@ -4455,6 +4481,9 @@ async def _create_fork_replacement_session(
         source's title and sharing. ``None`` forks the whole history as before.
     :param empty: A ``/rewind`` to before the first prompt: the fork keeps no history,
         but is the same source-preserving continuation, shared as the source is.
+    :param hand_over: Whether to point the bridge at the fork and release the old session
+        once the terminal moved. A rewind passes ``False`` and does both as retryable
+        steps of its own, so nothing after the transfer can lose a fork that owns the terminal.
     :returns: New Omnigent session id, e.g. ``"conv_fork"``.
     :raises httpx.HTTPError: If Omnigent rejects session fetch, fork,
         new-session binding, or terminal transfer. Clearing the old
@@ -4533,13 +4562,11 @@ async def _create_fork_replacement_session(
             raise _AmbiguousTerminalTransfer(new_session_id) from exc
         raise
 
-    await _hand_bridge_to_fork(
-        client,
-        bridge_dir=bridge_dir,
-        old_session_id=old_session_id,
-        new_session_id=new_session_id,
-        rekey_old=rewind,
-    )
+    if hand_over:
+        write_active_session_id(bridge_dir, new_session_id)
+        await _release_old_session(
+            client, old_session_id=old_session_id, new_session_id=new_session_id, rekey_old=rewind
+        )
     return new_session_id
 
 
@@ -4551,39 +4578,48 @@ class _AmbiguousTerminalTransfer(Exception):
         self.new_session_id = new_session_id
 
 
-async def _hand_bridge_to_fork(
+async def _release_old_session(
     client: httpx.AsyncClient,
     *,
-    bridge_dir: Path,
     old_session_id: str,
     new_session_id: str,
     rekey_old: bool,
-) -> None:
+) -> bool:
     """
-    Point the bridge at a fork that now owns the terminal, and release the old session.
+    Release the old session from the live terminal once a fork owns it.
 
     :param client: Omnigent HTTP client.
-    :param bridge_dir: Native Claude bridge directory.
     :param old_session_id: The session the terminal came from, e.g. ``"conv_old"``.
     :param new_session_id: The fork that owns it, e.g. ``"conv_fork"``.
     :param rekey_old: Whether the old session gets its own bridge id, as a rewind's does.
+    :returns: ``False`` only when the attempt may succeed later (a dropped connection or
+        server error); a refusal is logged and not retried.
     """
-    write_active_session_id(bridge_dir, new_session_id)
     # Re-key the old session as /clear does, so resuming it never shares the
     # live terminal's bridge directory.
-    clear_resp = await wait_out_rate_limits(
-        lambda: client.patch(
-            f"/v1/sessions/{url_component(old_session_id)}",
-            json={
-                "runner_id": "",
-                **(
-                    {"labels": {BRIDGE_ID_LABEL_KEY: f"{old_session_id}-cleared"}}
-                    if rekey_old
-                    else {}
-                ),
-            },
+    try:
+        clear_resp = await wait_out_rate_limits(
+            lambda: client.patch(
+                f"/v1/sessions/{url_component(old_session_id)}",
+                json={
+                    "runner_id": "",
+                    **(
+                        {"labels": {BRIDGE_ID_LABEL_KEY: f"{old_session_id}-cleared"}}
+                        if rekey_old
+                        else {}
+                    ),
+                },
+            )
         )
-    )
+    except httpx.TransportError:
+        _logger.warning(
+            "Could not release the old claude-native session; old_session=%s new_session=%s",
+            old_session_id,
+            new_session_id,
+            exc_info=True,
+            extra={"session_id": old_session_id},
+        )
+        return False
     if clear_resp.status_code >= 400:
         _logger.warning(
             "Failed to clear old claude-native runner binding after /fork; "
@@ -4594,6 +4630,8 @@ async def _hand_bridge_to_fork(
             clear_resp.text,
             extra={"session_id": old_session_id},
         )
+        return clear_resp.status_code < 500
+    return True
 
 
 async def _discard_unplaced_fork(client: httpx.AsyncClient, session_id: str) -> None:
@@ -4625,16 +4663,40 @@ async def _discard_unplaced_fork(client: httpx.AsyncClient, session_id: str) -> 
 @dataclass
 class _PendingRewindTransfer:
     """
-    A rewind's fork whose terminal transfer may or may not have happened.
+    A rewind carried out as far as its fork, with the rest still to settle.
+
+    While this exists the poll forwards nothing session-scoped, so the continuation's
+    records are not posted to the session the rewind branched away from before it is
+    known which session owns the terminal.
 
     :param new_session_id: The fork, e.g. ``"conv_fork"``.
+    :param old_session_id: The session the rewind started from, e.g. ``"conv_old"``.
     :param plan: The rewind being carried out.
-    :param polls: Polls spent undecided; the rewind is given up on past a bound.
+    :param committed: Whether the fork is known to own the terminal. From then on the
+        steps below are only ever retried, never undone.
+    :param bridged: The bridge names the fork as the active session.
+    :param cursor_written: The transcript cursor starts the fork past the rewind.
+    :param noticed: The old session was told where it went.
+    :param polls: Polls spent on this; ownership is given up on past a bound.
     """
 
     new_session_id: str
+    old_session_id: str
     plan: _RewindPlan
+    committed: bool = False
+    bridged: bool = False
+    cursor_written: bool = False
+    noticed: bool = False
     polls: int = 0
+
+
+@dataclass
+class _PendingRelease:
+    """The old session of a finished rewind that is still bound to the runner."""
+
+    old_session_id: str
+    new_session_id: str
+    attempts: int = 0
 
 
 @dataclass(frozen=True)
@@ -4867,6 +4929,7 @@ async def _rotate_session_for_rewind(
             bridge_dir=bridge_dir,
             up_to_response_id=cutoff,
             empty=cutoff is None,
+            hand_over=False,
         )
     except asyncio.CancelledError:
         raise
@@ -4878,7 +4941,9 @@ async def _rotate_session_for_rewind(
             exc.new_session_id,
             extra={"session_id": session_id},
         )
-        dedupe.rewind_transfer_pending = _PendingRewindTransfer(exc.new_session_id, plan)
+        dedupe.rewind_transfer_pending = _PendingRewindTransfer(
+            exc.new_session_id, session_id, plan
+        )
     except Exception:
         _logger.exception(
             "Claude /rewind rotation failed; consuming the rewind to avoid a "
@@ -4888,49 +4953,108 @@ async def _rotate_session_for_rewind(
         )
     if new_session_id is None:
         return None
-    await _complete_rewind_rotation(
-        client,
-        old_session_id=session_id,
-        new_session_id=new_session_id,
-        bridge_dir=bridge_dir,
-        plan=plan,
-        agent_name=agent_name,
-    )
-    return new_session_id
+    # The fork owns the terminal: from here on only retry, never undo.
+    pending = _PendingRewindTransfer(new_session_id, session_id, plan, committed=True)
+    dedupe.rewind_transfer_pending = pending
+    if await _finalize_rewind(
+        client, bridge_dir=bridge_dir, pending=pending, dedupe=dedupe, agent_name=agent_name
+    ):
+        return new_session_id
+    return None
 
 
-async def _complete_rewind_rotation(
+async def _finalize_rewind(
     client: httpx.AsyncClient,
     *,
-    old_session_id: str,
-    new_session_id: str,
     bridge_dir: Path,
-    plan: _RewindPlan,
+    pending: _PendingRewindTransfer,
+    dedupe: _ForwardDedupeState,
     agent_name: str,
-) -> None:
-    """Point the transcript cursor past the rewind and tell the old session where it went."""
-    point = plan.point
-    path = plan.transcript_path
-    await _write_forward_state_async(
-        bridge_dir,
-        TranscriptForwardState(
-            transcript_path=path,
-            line_cursor=0,
-            byte_offset=plan.resume_offset,
-            cursor_fingerprint=_jsonl_cursor_fingerprint(path, plan.resume_offset),
-            rewound_parent_uuid=point.parent_uuid,
-            rewound_resume_offset=plan.resume_offset,
-        ),
-    )
-    await _post_clear_supersession(
+) -> bool:
+    """
+    Finish a rewind whose fork owns the terminal, resuming from the last step that held.
+
+    Each step is recorded on *pending* as it completes, so a failure leaves the rest to
+    the next poll rather than a half-moved session. The old session's release goes last
+    and is retried on its own (see :func:`_retry_old_session_release`).
+
+    :param client: Omnigent HTTP client.
+    :param bridge_dir: Native Claude bridge directory.
+    :param pending: The committed rewind and the steps already done.
+    :param dedupe: Per-session state; takes the release to retry, and drops *pending* once done.
+    :param agent_name: Agent/model name for the old session's notice.
+    :returns: ``True`` when the bridge, the cursor and the notice are all done.
+    """
+    try:
+        if not pending.bridged:
+            write_active_session_id(bridge_dir, pending.new_session_id)
+            pending.bridged = True
+        if not pending.cursor_written:
+            plan = pending.plan
+            await _write_forward_state_async(
+                bridge_dir,
+                TranscriptForwardState(
+                    transcript_path=plan.transcript_path,
+                    line_cursor=0,
+                    byte_offset=plan.resume_offset,
+                    cursor_fingerprint=_jsonl_cursor_fingerprint(
+                        plan.transcript_path, plan.resume_offset
+                    ),
+                    rewound_parent_uuid=plan.point.parent_uuid,
+                    rewound_resume_offset=plan.resume_offset,
+                ),
+            )
+            pending.cursor_written = True
+        if not pending.noticed:
+            # Best effort by design: it logs and swallows its own failures.
+            await _post_clear_supersession(
+                client,
+                old_session_id=pending.old_session_id,
+                new_session_id=pending.new_session_id,
+                agent_name=agent_name,
+                outcome=REWIND_OUTCOME,
+                link_text=REWIND_LINK_TEXT,
+                reason="rewind",
+            )
+            pending.noticed = True
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        _logger.exception(
+            "Finishing a /rewind failed; retrying next poll. old_session=%s new_session=%s",
+            pending.old_session_id,
+            pending.new_session_id,
+            extra={"session_id": pending.old_session_id},
+        )
+        return False
+    dedupe.rewind_transfer_pending = None
+    release = _PendingRelease(pending.old_session_id, pending.new_session_id)
+    if not await _release_old_session(
         client,
-        old_session_id=old_session_id,
-        new_session_id=new_session_id,
-        agent_name=agent_name,
-        outcome=REWIND_OUTCOME,
-        link_text=REWIND_LINK_TEXT,
-        reason="rewind",
+        old_session_id=release.old_session_id,
+        new_session_id=release.new_session_id,
+        rekey_old=True,
+    ):
+        dedupe.old_session_release = release
+    return True
+
+
+async def _retry_old_session_release(
+    client: httpx.AsyncClient, dedupe: _ForwardDedupeState
+) -> None:
+    """Retry releasing the old session of a finished rewind, a bounded number of polls."""
+    release = dedupe.old_session_release
+    if release is None:
+        return
+    release.attempts += 1
+    done = await _release_old_session(
+        client,
+        old_session_id=release.old_session_id,
+        new_session_id=release.new_session_id,
+        rekey_old=True,
     )
+    if done or release.attempts >= _REWIND_RECONCILE_POLLS:
+        dedupe.old_session_release = None
 
 
 async def _terminal_owned_by(client: httpx.AsyncClient, session_id: str) -> bool | None:
@@ -4955,72 +5079,52 @@ async def _terminal_owned_by(client: httpx.AsyncClient, session_id: str) -> bool
 async def _reconcile_rewind_transfer(
     *,
     client: httpx.AsyncClient,
-    session_id: str,
     bridge_dir: Path,
     dedupe: _ForwardDedupeState,
     agent_name: str,
 ) -> str | None:
     """
-    Settle a rewind whose terminal transfer result was lost, on the existing poll.
+    Settle a rewind that is not finished, on the existing poll.
 
-    The session that owns the terminal decides it. If the fork has it, the move
-    committed and the bridge, cursor and supersession are finished as a normal rewind
-    would have. If the old session still has it and the fork does not, nothing moved
-    and the unplaced fork is removed. Anything else is asked again next poll, up to a
-    bound, after which the fork is left alone.
+    While ownership is unknown the session that owns the terminal decides it. If the
+    fork has it, the move committed and the rewind is finished as an answered transfer
+    would have been. If the old session still has it and the fork does not, nothing
+    moved and the unplaced fork is removed. Anything else is asked again next poll, up
+    to a bound, after which the fork is left alone. Once committed, only the remaining
+    steps are retried.
 
     :param client: Omnigent HTTP client.
-    :param session_id: The session the rewind started from, e.g. ``"conv_old"``.
     :param bridge_dir: Native Claude bridge directory.
-    :param dedupe: Per-session state holding the pending transfer.
+    :param dedupe: Per-session state holding the pending rewind.
     :param agent_name: Agent/model name for the old session's notice.
-    :returns: The fork's id when the move had committed, otherwise ``None``.
+    :returns: The fork's id once the rewind is finished, otherwise ``None``.
     """
     pending = dedupe.rewind_transfer_pending
     if pending is None:
         return None
-    pending.polls += 1
-    fork_owns = await _terminal_owned_by(client, pending.new_session_id)
-    if fork_owns:
-        dedupe.rewind_transfer_pending = None
-        try:
-            await _hand_bridge_to_fork(
-                client,
-                bridge_dir=bridge_dir,
-                old_session_id=session_id,
-                new_session_id=pending.new_session_id,
-                rekey_old=True,
-            )
-            await _complete_rewind_rotation(
-                client,
-                old_session_id=session_id,
-                new_session_id=pending.new_session_id,
-                bridge_dir=bridge_dir,
-                plan=pending.plan,
-                agent_name=agent_name,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            _logger.exception(
-                "Finishing a reconciled /rewind failed; old_session=%s new_session=%s",
-                session_id,
-                pending.new_session_id,
-                extra={"session_id": session_id},
-            )
+    if not pending.committed:
+        pending.polls += 1
+        fork_owns = await _terminal_owned_by(client, pending.new_session_id)
+        if fork_owns:
+            pending.committed = True
+        elif fork_owns is False and await _terminal_owned_by(client, pending.old_session_id):
+            dedupe.rewind_transfer_pending = None
+            await _discard_unplaced_fork(client, pending.new_session_id)
+            return None
+        else:
+            if pending.polls >= _REWIND_RECONCILE_POLLS:
+                _logger.warning(
+                    "Giving up reconciling a /rewind transfer; old_session=%s new_session=%s",
+                    pending.old_session_id,
+                    pending.new_session_id,
+                    extra={"session_id": pending.old_session_id},
+                )
+                dedupe.rewind_transfer_pending = None
+            return None
+    if await _finalize_rewind(
+        client, bridge_dir=bridge_dir, pending=pending, dedupe=dedupe, agent_name=agent_name
+    ):
         return pending.new_session_id
-    if fork_owns is False and await _terminal_owned_by(client, session_id):
-        dedupe.rewind_transfer_pending = None
-        await _discard_unplaced_fork(client, pending.new_session_id)
-        return None
-    if pending.polls >= _REWIND_RECONCILE_POLLS:
-        _logger.warning(
-            "Giving up reconciling a /rewind transfer; old_session=%s new_session=%s",
-            session_id,
-            pending.new_session_id,
-            extra={"session_id": session_id},
-        )
-        dedupe.rewind_transfer_pending = None
     return None
 
 
@@ -9899,10 +10003,8 @@ def _poll_snapshot(hooks_file: Path, transcript_path: Path) -> tuple[int | None,
     """
     Fix what one poll treats as already written: the hooks file, then the transcript.
 
-    Claude writes a turn's reply before firing Stop, so hooks visible by the
-    cutoff never outrun the items they end; the transcript is read after the
-    hooks so a reply and its Stop that land between the reads are both left for
-    the next poll rather than the Stop being forwarded without its reply.
+    Claude writes a turn's reply before firing Stop, so hooks are sampled first:
+    capture hooks first so Stop cannot outrun its reply.
 
     :param hooks_file: The bridge's ``hooks.jsonl``.
     :param transcript_path: Claude transcript path.

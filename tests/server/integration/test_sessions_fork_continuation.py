@@ -6,6 +6,8 @@ shared as the source is and a history too long to copy is refused outright.
 
 from __future__ import annotations
 
+from typing import Any
+
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -169,31 +171,71 @@ async def test_ordinary_fork_ignores_the_cap(
     assert len(store.list_items(forked.json()["id"]).data) == 6
 
 
-async def test_store_counts_the_history_with_one_bounded_read(db_uri: str) -> None:
-    """The cap is checked in the store before any item is loaded."""
-    store = SqlAlchemyConversationStore(db_uri)
-    source = store.create_conversation()
+def _message(response_id: str, text: str) -> Any:
     from omnigent.entities import MessageData, NewConversationItem
 
+    return NewConversationItem(
+        type="message",
+        response_id=response_id,
+        data=MessageData(role="user", content=[{"type": "input_text", "text": text}]),
+    )
+
+
+async def test_store_caps_the_copy_from_one_read_of_the_candidates(db_uri: str) -> None:
+    """
+    The cap is judged on the very rows that are copied, from a single item read.
+
+    A pending input is not copied while it is pending. Once it is delivered in place
+    it counts, so a copy that now exceeds the cap is refused and never loses its last
+    retained reply; the response cutoff is read bounded and refuses an oversized
+    response before any item is loaded.
+    """
+    from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+    from tests._helpers.statements import recorded_statements
+
+    store = SqlAlchemyConversationStore(db_uri)
+    source = store.create_conversation()
     store.append(
         source.id,
         [
-            NewConversationItem(
-                type="message",
-                response_id=f"resp_{n}",
-                data=MessageData(role="user", content=[{"type": "input_text", "text": str(n)}]),
-            )
-            for n in range(5)
+            _message(PENDING_INPUT_RESPONSE_ID, "queued"),
+            *[_message("resp_a", str(n)) for n in range(3)],
         ],
     )
 
+    with recorded_statements(db_uri) as statements:
+        copied = store.fork_conversation(source.id, up_to_response_id="resp_a", max_copied_items=3)
+    reads = [
+        s for s in statements if "FROM conversation_items" in s and s.lstrip().startswith("SELECT")
+    ]
+    # The cutoff's bounded positions, the last position, and one candidate read: no count.
+    assert not any("count(" in s.lower() for s in reads)
+    assert len(store.list_items(copied.id).data) == 3
+
+    # The pending input is delivered in place, so the same cut now has one more item.
+    with store._session("test_deliver_pending_input") as session:
+        from sqlalchemy import update
+
+        from omnigent.db.db_models import SqlConversationItem
+
+        session.execute(
+            update(SqlConversationItem)
+            .where(
+                SqlConversationItem.conversation_id == source.id,
+                SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+            )
+            .values(response_id="resp_a")
+        )
+        session.commit()
     with pytest.raises(ValueError, match="history too large"):
-        store.fork_conversation(source.id, max_copied_items=4)
+        store.fork_conversation(source.id, up_to_response_id="resp_a", max_copied_items=3)
     assert (
-        len(store.list_items(store.fork_conversation(source.id, max_copied_items=5).id).data) == 5
+        len(store.list_items(store.fork_conversation(source.id, max_copied_items=4).id).data) == 4
     )
-    cut = store.fork_conversation(source.id, up_to_response_id="resp_2", max_copied_items=3)
-    assert len(store.list_items(cut.id).data) == 3
+    with pytest.raises(ValueError, match="history too large"):
+        store.fork_conversation(source.id, up_to_response_id="resp_a", max_copied_items=3)
+    with pytest.raises(ValueError, match="response not found"):
+        store.fork_conversation(source.id, up_to_response_id="resp_none", max_copied_items=5)
 
 
 async def test_continuation_fork_is_refused_while_the_feature_is_off(
@@ -390,34 +432,3 @@ async def test_empty_needs_a_continuation_and_no_cutoff(
     )
 
     assert refused.status_code == 422, refused.text
-
-
-async def test_store_refuses_a_response_larger_than_the_cap_before_copying(db_uri: str) -> None:
-    """
-    The cutoff of a capped copy reads at most cap + 1 positions of the response.
-
-    A response with more items than the cap cannot fit in it, so it is refused there
-    rather than aggregated over in full; one within the cap resolves as before.
-    """
-    store = SqlAlchemyConversationStore(db_uri)
-    source = store.create_conversation()
-    from omnigent.entities import MessageData, NewConversationItem
-
-    store.append(
-        source.id,
-        [
-            NewConversationItem(
-                type="message",
-                response_id="resp_long",
-                data=MessageData(role="user", content=[{"type": "input_text", "text": str(n)}]),
-            )
-            for n in range(5)
-        ],
-    )
-
-    with pytest.raises(ValueError, match="history too large"):
-        store.fork_conversation(source.id, up_to_response_id="resp_long", max_copied_items=4)
-    kept = store.fork_conversation(source.id, up_to_response_id="resp_long", max_copied_items=5)
-    assert len(store.list_items(kept.id).data) == 5
-    with pytest.raises(ValueError, match="response not found"):
-        store.fork_conversation(source.id, up_to_response_id="resp_none", max_copied_items=5)
