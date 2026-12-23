@@ -3762,6 +3762,24 @@ function ConversationList({
       sessions: displayPagination.rows.slice(sharedCount),
     };
   }, [loadedSections, displayPagination.rows]);
+  // Each project folder's activity reads its rows before role filtering.
+  const folderActivityRows = useMemo(
+    () =>
+      new Map(
+        sections.projectGroups.map((group) => [
+          group.name,
+          mergedRows.filter((row) =>
+            sessionInSidebarFolder(
+              row,
+              { id: group.id, name: group.name },
+              viewerId,
+              includeSharedRuns,
+            ),
+          ),
+        ]),
+      ),
+    [sections.projectGroups, mergedRows, viewerId, includeSharedRuns],
+  );
   // The paginated Sessions rows split into titled groups; null keeps the single
   // "Sessions" section (default/date grouping with nothing to group).
   const sessionGroups = useMemo(() => {
@@ -5040,14 +5058,7 @@ function ConversationList({
                               projectId={group.id}
                               icon={group.icon}
                               windowConversations={group.conversations}
-                              activityConversations={mergedRows.filter((row) =>
-                                sessionInSidebarFolder(
-                                  row,
-                                  { id: group.id, name: group.name },
-                                  viewerId,
-                                  includeSharedRuns,
-                                ),
-                              )}
+                              activityConversations={folderActivityRows.get(group.name)}
                               archived={activeTab === "archived"}
                               activeConversationId={displayedActiveId}
                               expanded={expandedProjects.includes(group.name)}
