@@ -564,12 +564,23 @@ def pending_id_for_stable_id(
     :returns: The matching entry's pending id, or ``None`` when the message
         is not queued (never sent, already mirrored, or settled after a failure).
     """
+    pending_ids = pending_ids_for_stable_id(
+        conversation_id, stable_id, include_interrupted=include_interrupted
+    )
+    return pending_ids[0] if pending_ids else None
+
+
+def pending_ids_for_stable_id(
+    conversation_id: str, stable_id: str, *, include_interrupted: bool = True
+) -> list[str]:
+    """Return all retained attempts for a stable id in submission order."""
     with _lock:
         _evict_stale_locked(conversation_id, _now())
-        for entry in _pending.get(conversation_id, {}).values():
-            if entry.stable_id == stable_id and (include_interrupted or not entry.interrupted):
-                return entry.pending_id
-    return None
+        return [
+            entry.pending_id
+            for entry in _pending.get(conversation_id, {}).values()
+            if entry.stable_id == stable_id and (include_interrupted or not entry.interrupted)
+        ]
 
 
 def delivery_attributes(entry: DrainedInput | _Entry) -> dict[str, object]:

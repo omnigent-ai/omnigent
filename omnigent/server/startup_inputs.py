@@ -2124,6 +2124,9 @@ class ManagedStartupInputs:
             return
         pending_id = (
             pending_id
+            or pending_inputs.pending_id_for_stable_id(
+                session_id, item_id, include_interrupted=False
+            )
             or pending_inputs.pending_id_for_stable_id(session_id, item_id)
             or pending_inputs.make_pending_id(session_id, item_id)
         )
@@ -2321,10 +2324,10 @@ class ManagedStartupInputs:
         def retain_receipt(item: ConversationItem, automatic: bool, state: str | None) -> str:
             state = _only_stopped(state)
             if not automatic:
-                pending_id = pending_inputs.pending_id_for_stable_id(session_id, item.id)
-                if pending_id is None:
-                    pending_id = _record_pending_input(session_id, item)
-                pending_inputs.mark_interrupted(session_id, [pending_id])
+                pending_ids = pending_inputs.pending_ids_for_stable_id(session_id, item.id)
+                if not pending_ids:
+                    pending_ids = [_record_pending_input(session_id, item)]
+                pending_inputs.mark_interrupted(session_id, pending_ids)
             return state
 
         unconfirmed: str | None = None

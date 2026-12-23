@@ -1308,6 +1308,8 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
         "settlement_rollback",  # A failed discard keeps its receipt and original deadline.
         "settlement_conflict",  # A resumed queue keeps its original receipt watch.
         "resend_after_stop",  # A new POST with the stopped stable id reaches the runner.
+        "resend_after_stop_second_stop",  # Stop settles both retained attempts.
+        "resend_after_stop_receipt_expiry",  # Recovery expires only the resend.
         "resend_after_stop_original_first",  # The original echo leaves the resend queued.
         "repeated_stop",  # Later Stops preserve failures while discarding unsent inputs.
         "cleanup_failure",  # A cleanup write failure cannot suppress the interrupt.
@@ -1343,8 +1345,9 @@ async def test_stopped_startup_queue(
     from omnigent.stores.automatic_updates import parse_automatic_expiry
     from tests._helpers.statements import recorded_statements
 
-    original_echo_first = scenario == "resend_after_stop_original_first"
-    if original_echo_first:
+    resend_settlement = scenario.removeprefix("resend_after_stop_")
+    original_echo_first = resend_settlement == "original_first"
+    if original_echo_first or resend_settlement in ("second_stop", "receipt_expiry"):
         scenario = "resend_after_stop"
     env = startup_env
     session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
@@ -1352,7 +1355,7 @@ async def test_stopped_startup_queue(
     startup = env.app.state.startup_inputs
     forwarded: list[dict[str, Any]] = []
     runner = _stub_runner(monkeypatch, forwarded)
-    if scenario == "retry_after_stop":
+    if scenario == "retry_after_stop" or resend_settlement == "receipt_expiry":
         receipt_now = 0.0
         receipt_waits: list[tuple[float, asyncio.Future[None]]] = []
 
@@ -2038,6 +2041,66 @@ async def test_stopped_startup_queue(
                     )
                     assert sum(_TEXT in json.dumps(turn) for turn in forwarded) == 3
                 elif scenario == "resend_after_stop":
+                    if resend_settlement in ("second_stop", "receipt_expiry"):
+                        original_id = pending_inputs.make_pending_id(session_id, entry.id)
+                        # Resume the saved submission while its original receipt is retained.
+                        assert env.conv_store.transition_pending_input(
+                            session_id, entry.id, expected="failed", status="in_progress"
+                        )
+                        if resend_settlement == "receipt_expiry":
+                            advance_receipts(591)
+                        await startup._deliver(
+                            env.app, session_id, env.conv_store.get_item(session_id, entry.id)
+                        )
+                        [active] = pending_inputs.snapshot_for(session_id)
+                        resend_id = active["pending_id"]
+                        assert resend_id != original_id
+                        assert pending_inputs.pending_ids(session_id) == [original_id, resend_id]
+                        assert env.conv_store.get_item(session_id, entry.id).status == "incomplete"
+                        assert sum(_TEXT in json.dumps(turn) for turn in forwarded) == 2
+                        receipt_key = (current_workspace_id(), session_id, entry.id)
+                        if resend_settlement == "second_stop":
+                            await startup.cancel(session_id)
+                        else:
+                            watch = startup._receipt_watches.pop(receipt_key)
+                            watch.cancel()
+                            await asyncio.gather(watch, return_exceptions=True)
+                            startup._watch_receipt(session_id, entry.id)
+                            recovered_watch = startup._receipt_watches[receipt_key]
+                            await poll_until_async(
+                                lambda: any(
+                                    deadline == 1191 and not future.done()
+                                    for deadline, future in receipt_waits
+                                ),
+                                timeout_s=5,
+                            )
+                            advance_receipts(600)
+                            assert (
+                                env.conv_store.get_item(session_id, entry.id).status
+                                == "incomplete"
+                            )
+                            advance_receipts(1191)
+                            await asyncio.wait_for(asyncio.shield(recovered_watch), timeout=5)
+                            assert pending_inputs.pending_ids(session_id) == [original_id]
+                        assert env.conv_store.get_item(session_id, entry.id).status == "failed"
+                        assert pending_inputs.snapshot_for(session_id) == []
+                        assert not pending_inputs.has_pending(session_id)
+                        queued, [settled] = await startup.snapshot(session_id)
+                        assert queued == []
+                        assert settled["pending_id"] == original_id
+                        assert settled["content"] == failed[0]["content"]
+                        await _forwarder_echo(
+                            env.client, session_id, _TEXT, "original-echo-after-resend-settled"
+                        )
+                        assert (
+                            pending_inputs.delivery_attributes_for(session_id, original_id) == {}
+                        )
+                        assert pending_inputs.pending_ids(session_id) == (
+                            [resend_id] if resend_settlement == "second_stop" else []
+                        )
+                        assert not pending_inputs.has_pending(session_id)
+                        assert await startup.snapshot(session_id) == ([], [])
+                        return
                     intervening = await env.client.post(
                         f"/v1/sessions/{session_id}/events",
                         json={

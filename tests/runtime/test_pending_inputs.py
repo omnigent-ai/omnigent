@@ -1352,6 +1352,11 @@ def test_interrupted_entry_still_answers_a_stable_id_retry(hold: bool) -> None:
         assert pending_inputs.pending_ids("conv_a") == [later, resend]
         pending_inputs.restore("conv_a", drained)
     assert pending_inputs.pending_ids("conv_a") == [cancelled, later, resend]
+    assert pending_inputs.pending_ids_for_stable_id("conv_a", stable_id) == [cancelled, resend]
+    assert pending_inputs.pending_ids_for_stable_id("conv_b", stable_id) == []
+    assert pending_inputs.pending_ids_for_stable_id(
+        "conv_a", stable_id, include_interrupted=False
+    ) == [resend]
     assert (
         pending_inputs.pending_id_for_stable_id("conv_a", stable_id, include_interrupted=False)
         == resend
