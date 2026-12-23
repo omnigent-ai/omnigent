@@ -1646,7 +1646,6 @@ class ManagedStartupInputs:
                     self._watch_receipt(session_id, item.id)
                 return False
             await self._finish(session_id)
-            return False
         # A refused input waits for an explicit retry without holding back the
         # ones behind it. One submitted to a native harness and awaiting its
         # transcript receipt still does: it may already have run.

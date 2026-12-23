@@ -488,7 +488,7 @@ def record(
         # and re-dispatching it would duplicate the turn.
         if stable_id is not None:
             for existing in _pending.get(conversation_id, {}).values():
-                if existing.stable_id == stable_id:
+                if existing.stable_id == stable_id and not existing.interrupted:
                     return existing.pending_id
         pending_id = make_pending_id(conversation_id, stable_id)
         entry = _Entry(
@@ -544,7 +544,9 @@ def dropped_count(conversation_id: str) -> int:
         return _cap_drops.get(conversation_id, 0)
 
 
-def pending_id_for_stable_id(conversation_id: str, stable_id: str) -> str | None:
+def pending_id_for_stable_id(
+    conversation_id: str, stable_id: str, *, include_interrupted: bool = True
+) -> str | None:
     """
     Return a recorded pending id, including retained shell correlation.
 
@@ -555,13 +557,14 @@ def pending_id_for_stable_id(conversation_id: str, stable_id: str) -> str | None
 
     :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
     :param stable_id: The client's stable 32-char hex message id.
+    :param include_interrupted: Include hidden receipt correlation when recovering a submission.
     :returns: The matching entry's pending id, or ``None`` when the message
         is not queued (never sent, already mirrored, or settled after a failure).
     """
     with _lock:
         _evict_stale_locked(conversation_id, _now())
         for entry in _pending.get(conversation_id, {}).values():
-            if entry.stable_id == stable_id:
+            if entry.stable_id == stable_id and (include_interrupted or not entry.interrupted):
                 return entry.pending_id
     return None
 

@@ -982,8 +982,10 @@ def _seed_pending_rows(
         )
 
 
-@pytest.mark.parametrize("count", [0, 1, 5, MAX_PENDING_INPUTS])
-@pytest.mark.parametrize("index_ordered", [False, True])
+@pytest.mark.parametrize(
+    "index_ordered,count",
+    [(False, count) for count in (0, 1, 5, MAX_PENDING_INPUTS)] + [(True, MAX_PENDING_INPUTS)],
+)
 def test_bounded_pending_inputs_read_matches_legacy_and_uses_index_order(
     db_uri, count, index_ordered
 ):

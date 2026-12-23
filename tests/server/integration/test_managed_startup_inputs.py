@@ -1298,6 +1298,8 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
         "handed_over",  # A handed-over message remains undelivered after its receipt deadline.
         "late_echo",  # A delayed native receipt replaces the stopped failure.
         "retry_after_stop",  # An intentional retry is forwarded despite retained correlation.
+        "resend_after_stop",  # A new POST with the stopped stable id reaches the runner.
+        "flag_off_head",  # Recovery still delivers a cancelled queue's unsubmitted head.
         "automatic_expiry_before_settlement",  # Receipt expiry shares Stop's accounting.
         "repair_flag_off",  # The live flag leaves an older cancelled queue untouched.
         "repair_index_order",  # Repair uses the response index with bounded reads off.
@@ -1336,6 +1338,19 @@ async def test_stopped_startup_queue(
             {"OMNIGENT_FEATURES": "saved_message_delivery"}
         )
     try:
+        if scenario == "flag_off_head":
+            env.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+            env.conv_store.set_labels(session_id, {STARTUP_LABEL: "cancelled"})
+            conv = env.conv_store.get_conversation(session_id)
+            assert conv is not None and conv.host_id is not None
+            assert await startup._recover_session(
+                env.app, session_id, _connect_host(env, conv.host_id)
+            )
+            delivery = startup._deliveries[(current_workspace_id(), session_id)]
+            await asyncio.wait_for(asyncio.shield(delivery), timeout=5)
+            assert env.conv_store.get_item(session_id, entry.id).status == "incomplete"
+            assert sum(_TEXT in json.dumps(turn) for turn in forwarded) == 1
+            return
         if scenario == "repair_flag_off":
             await startup._deliver(env.app, session_id, entry)
             assert env.conv_store.settle_pending_inputs(session_id, cancel=True) == [entry.id]
@@ -1677,7 +1692,13 @@ async def test_stopped_startup_queue(
                 title = queued.data.model_dump()["content"][0]["text"]
                 assert sum(title in json.dumps(turn) for turn in forwarded) == 1
         else:
-            if scenario in ("handed_over", "post_stop", "late_echo", "retry_after_stop"):
+            if scenario in (
+                "handed_over",
+                "post_stop",
+                "late_echo",
+                "retry_after_stop",
+                "resend_after_stop",
+            ):
                 await startup._deliver(env.app, session_id, entry)
                 assert env.conv_store.get_item(session_id, entry.id).status == "incomplete"
                 await startup.enqueue(
@@ -1710,7 +1731,14 @@ async def test_stopped_startup_queue(
             if repairing
             else (
                 [entry.id]
-                if scenario in ("handed_over", "post_stop", "late_echo", "retry_after_stop")
+                if scenario
+                in (
+                    "handed_over",
+                    "post_stop",
+                    "late_echo",
+                    "retry_after_stop",
+                    "resend_after_stop",
+                )
                 else []
             )
         )
@@ -1743,7 +1771,7 @@ async def test_stopped_startup_queue(
                 ]
                 assert len(catch_up) == 1
                 assert "about 2 automatic updates" in json.dumps(catch_up[0].data.model_dump())
-            if scenario in ("late_echo", "retry_after_stop"):
+            if scenario in ("late_echo", "retry_after_stop", "resend_after_stop"):
                 assert pending_inputs.snapshot_for(session_id) == []
                 if scenario == "retry_after_stop":
                     assert (await startup.retry(session_id)).changed
@@ -1751,6 +1779,24 @@ async def test_stopped_startup_queue(
                         env.app, session_id, env.conv_store.get_item(session_id, entry.id)
                     )
                     assert env.conv_store.get_item(session_id, entry.id).status == "incomplete"
+                    assert sum(_TEXT in json.dumps(turn) for turn in forwarded) == 2
+                elif scenario == "resend_after_stop":
+                    resend = {
+                        **_INPUT,
+                        "data": {**_INPUT["data"], "stable_id": entry.id},
+                    }
+                    response = await env.client.post(
+                        f"/v1/sessions/{session_id}/events", json=resend
+                    )
+                    assert response.status_code == 202, response.text
+                    assert sum(_TEXT in json.dumps(turn) for turn in forwarded) == 2
+                    [active] = pending_inputs.snapshot_for(session_id)
+                    assert active["pending_id"] == response.json()["pending_id"]
+                    repeated = await env.client.post(
+                        f"/v1/sessions/{session_id}/events", json=resend
+                    )
+                    assert repeated.status_code == 202, repeated.text
+                    assert repeated.json()["pending_id"] == active["pending_id"]
                     assert sum(_TEXT in json.dumps(turn) for turn in forwarded) == 2
                 await _forwarder_echo(env.client, session_id, _TEXT, "delayed-native-echo")
                 assert env.conv_store.list_pending_inputs(session_id) == []
