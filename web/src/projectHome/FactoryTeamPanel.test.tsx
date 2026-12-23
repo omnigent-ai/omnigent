@@ -517,6 +517,10 @@ it.each(["codex", null])(
   "keeps row harness %s normalized with the sidebar expanded, then stays live when collapsed",
   async (harness) => {
     const harnessLabel = harness ? "Codex" : "Unknown";
+    client.setQueryData(
+      ["hosts", { includeSandbox: true }],
+      [{ host_id: "bound-sandbox", name: "Build host", sandbox_provider: null, status: "online" }],
+    );
     setMembers([
       {
         ...REVIEWER,
@@ -649,6 +653,37 @@ it.each(["codex", null])(
         `Harness: ${harnessLabel} · review-model. Environment: Sandbox (starting). Idle`,
       ),
     );
+    await applyStatusFrame("changed", {
+      status: "running",
+      harness,
+      host_id: "bound-sandbox",
+      labels: { "omnigent.startup": "failed" },
+      updated_at: 7,
+    });
+    await waitFor(() =>
+      expect(roleRow()).toHaveAccessibleDescription(
+        `Harness: ${harnessLabel} · review-model. Environment: Build host. Running`,
+      ),
+    );
+    // A refreshed roster no longer has a startup status once the sandbox is bound.
+    act(() =>
+      setMembers(
+        members.map((member) =>
+          member.active_session
+            ? {
+                ...member,
+                active_session: {
+                  ...member.active_session,
+                  host_id: "bound-sandbox",
+                  sandbox_status: null,
+                },
+              }
+            : member,
+        ),
+      ),
+    );
+    const previousHostReads = hostReads.length;
+    const previousRosterReads = rosterReads.length;
     // A collapsed shared folder has no roster watcher and this reader owns no role sessions.
     sidebar.rerender({ expanded: false });
     await applyStatusFrame("changed", {
@@ -656,7 +691,7 @@ it.each(["codex", null])(
       harness,
       host_id: null,
       labels: { "omnigent.startup": "failed" },
-      updated_at: 7,
+      updated_at: 8,
     });
     await waitFor(() =>
       expect(roleRow()).toHaveAccessibleDescription(
@@ -666,6 +701,23 @@ it.each(["codex", null])(
     expect(
       within(roleRow()).getByRole("img", { name: "Environment: Sandbox (failed)" }),
     ).toBeInTheDocument();
+    expect(roleRow()).not.toHaveTextContent("Build host");
+    await applyStatusFrame("changed", {
+      status: "idle",
+      harness,
+      host_id: null,
+      labels: { "omnigent.startup": "pending" },
+      updated_at: 9,
+    });
+    await waitFor(() =>
+      expect(roleRow()).toHaveAccessibleDescription(
+        `Harness: ${harnessLabel} · review-model. Environment: Sandbox (starting). Idle`,
+      ),
+    );
+    expect(
+      within(roleRow()).getByRole("img", { name: "Environment: Sandbox (starting)" }),
+    ).toBeInTheDocument();
+    expect(roleRow()).not.toHaveTextContent("Build host");
     await applyStatusFrame("snapshot", { status: "running" });
     await waitFor(() =>
       expect(roleRow()).toHaveAccessibleDescription(
@@ -686,14 +738,16 @@ it.each(["codex", null])(
         `Harness: Codex · review-model. Environment: Sandbox. Idle`,
       ),
     );
-    // The frozen roster, unbound and failed, proves the bound row doesn't depend on its projection.
+    // The frozen roster retains its old binding while the row follows live updates.
     expect(client.getQueryData(factoryKeys.identities(PROJECT_ID))).toMatchObject({
-      data: [{ active_session: { host_id: null, sandbox_status: "failed" } }],
+      data: [{ active_session: { host_id: "bound-sandbox", sandbox_status: null } }],
     });
     expect(screen.getByRole("list", { name: "Team members" })).toBeInTheDocument();
     expect(reviewer()).toHaveAccessibleDescription(/Idle$/);
     expect(screen.queryByRole("list", { name: "Team overview" })).not.toBeInTheDocument();
     expect(sessionReads).toEqual([]);
+    expect(hostReads).toHaveLength(previousHostReads);
+    expect(rosterReads).toHaveLength(previousRosterReads);
     sidebar.unmount();
   },
 );

@@ -433,8 +433,9 @@ function environmentLabel(
 function liveSandboxStatus(
   rosterStatus: "starting" | "failed" | null | undefined,
   row: { host_id?: string | null; labels?: Record<string, string> | null } | null | undefined,
+  isSandbox: boolean | undefined,
 ) {
-  if (!rosterStatus || !row || row.host_id) return rosterStatus;
+  if ((!rosterStatus && !isSandbox) || !row || row.host_id) return rosterStatus;
   const startup = row.labels?.["omnigent.startup"];
   if (startup === "failed") return "failed" as const;
   if (startup === "pending") return "starting" as const;
@@ -466,8 +467,8 @@ function TeamMemberRow({
   const session = summary
     ? {
         ...summary,
-        ...(row?.host_id !== undefined ? { host_id: row.host_id } : {}),
-        sandbox_status: liveSandboxStatus(summary.sandbox_status, row),
+        ...(row && Object.hasOwn(row, "host_id") ? { host_id: row.host_id } : {}),
+        sandbox_status: liveSandboxStatus(summary.sandbox_status, row, summary.is_sandbox),
       }
     : row;
   const liveHarness = factorySessionHarness(row);
