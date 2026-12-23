@@ -12207,6 +12207,23 @@ def _runner_sse_frames(chunk: str, fragments: list[str]) -> Iterator[str]:
         fragments.append(chunk[start:])
 
 
+async def _turn_edge_lifts_interrupt_fence(
+    conversation_store: ConversationStore,
+    session_id: str,
+    fenced_runner: str | None,
+    runner_id: str | None,
+) -> bool:
+    """Whether a relayed turn edge ends the session's Stop or interrupt fence.
+
+    Another runner's edge counts only once that runner holds the binding, so a
+    stale runner can't lift the fence of the runner that replaced it.
+    """
+    if fenced_runner is None or runner_id is None or fenced_runner == runner_id:
+        return True
+    bindings = await asyncio.to_thread(conversation_store.get_runner_ids, [session_id])
+    return bindings.get(session_id) == runner_id
+
+
 async def _relay_runner_stream_once(
     session_id: str,
     runner_client: httpx.AsyncClient,
@@ -12434,12 +12451,15 @@ async def _relay_runner_stream_once(
                     # narration the user watched persists at the terminal flush.
                     if session_id in _interrupt_fenced_sessions:
                         fenced_runner = _interrupt_fence_runners.get(session_id)
-                        if evt_type == "session.status" and event.get("status") == "running":
-                            _lift_interrupt_fence(session_id)
-                        elif evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
-                            # Terminal proves the stopped turn is over (completed =
-                            # the stop lost the race); process it normally.
-                            _lift_interrupt_fence(session_id)
+                        if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES or (
+                            evt_type == "session.status" and event.get("status") == "running"
+                        ):
+                            # A turn edge proves the stopped turn is over (a terminal
+                            # may mean the stop lost the race); process it normally.
+                            if await _turn_edge_lifts_interrupt_fence(
+                                conversation_store, session_id, fenced_runner, runner_id
+                            ):
+                                _lift_interrupt_fence(session_id)
                         elif (
                             evt_type.startswith("response.")
                             and evt_type not in _FENCE_EXEMPT_EVENT_TYPES

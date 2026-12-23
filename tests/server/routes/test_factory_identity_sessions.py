@@ -3149,17 +3149,45 @@ async def test_lead_stop_start_resumes_context_repro(
     assert lead["active_session_id"] == session_id
 
 
-@pytest.mark.parametrize("edge", ["running", "terminal"])
-async def test_a_resumed_lead_runner_lifts_the_stopped_runners_fence(
-    client_for: Any, db_uri: str, edge: str
-) -> None:
-    """A stopped runner's late output stays fenced; the resumed runner's turn edge lifts it."""
+async def _relay_runner_events(
+    store: Any, session_id: str, runner_id: str, *events: dict[str, Any]
+) -> list[Any]:
+    """Relay ``events`` from ``runner_id`` through the real relay; return what subscribers saw."""
     from omnigent.runtime import session_stream
+    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+
+    body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, text=body + "data: [DONE]\n\n")
+    )
+    async with (
+        httpx.AsyncClient(transport=transport, base_url="https://runner.example.test") as runner,
+        aclosing(session_stream.subscribe(session_id, ready_event={})) as live,
+    ):
+        await anext(live)
+        try:
+            await _relay_runner_stream_once(session_id, runner, store, runner_id=runner_id)
+        finally:
+            session_stream.close(session_id)
+        return [event async for event in live]
+
+
+_TURN_EDGES = {
+    "running": {"type": "session.status", "status": "running"},
+    "terminal": {"type": "response.cancelled"},
+}
+
+
+@pytest.mark.parametrize("edge", ["running", "terminal"])
+@pytest.mark.parametrize("order", ["resumed-after-stop", "stale-during-stop"])
+async def test_only_the_bound_runners_turn_edge_lifts_another_runners_fence(
+    client_for: Any, db_uri: str, edge: str, order: str
+) -> None:
+    """A stopped runner's output stays fenced; only the bound runner's turn edge lifts it."""
     from omnigent.server.routes._sessions.common import (
         _interrupt_fence_runners,
         _interrupt_fenced_sessions,
     )
-    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
 
     client = client_for("factory")
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
@@ -3167,42 +3195,30 @@ async def test_a_resumed_lead_runner_lifts_the_stopped_runners_fence(
     assert started.status_code == 200, started.text
     session_id = started.json()["session_id"]
     store = client._transport.app.state.factory.conversation_store
-
-    async def relay(runner_id: str, *events: dict[str, Any]) -> list[Any]:
-        body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
-        transport = httpx.MockTransport(
-            lambda request: httpx.Response(200, text=body + "data: [DONE]\n\n")
-        )
-        async with (
-            httpx.AsyncClient(
-                transport=transport, base_url="https://runner.example.test"
-            ) as runner,
-            aclosing(session_stream.subscribe(session_id, ready_event={})) as live,
-        ):
-            await anext(live)
-            try:
-                await _relay_runner_stream_once(session_id, runner, store, runner_id=runner_id)
-            finally:
-                session_stream.close(session_id)
-            return [event async for event in live]
-
-    # The state a successful confirmed Stop of runner A leaves behind.
-    _interrupt_fence_runners[session_id] = "stopped-lead-runner"
+    # resumed-after-stop: Stop fenced A, then the Lead resumed on C.
+    # stale-during-stop: Stop fenced the new binding C while old runner A's relay still runs.
+    fenced, bound, other = (
+        ("lead-runner-a", "lead-runner-c", "lead-runner-c")
+        if order == "resumed-after-stop"
+        else ("lead-runner-c", "lead-runner-c", "lead-runner-a")
+    )
+    store.clear_runner_id(session_id)
+    assert store.set_runner_id(session_id, bound)
+    _interrupt_fence_runners[session_id] = fenced
     _interrupt_fenced_sessions.add(session_id)
     try:
-        late = {"type": "response.output_text.delta", "delta": "Late stopped output"}
-        assert late not in await relay("stopped-lead-runner", late)
+        late = {"type": "response.output_text.delta", "delta": "Stopped runner output"}
+        assert late not in await _relay_runner_events(store, session_id, fenced, late)
         assert session_id in _interrupt_fenced_sessions
 
-        if edge == "running":
-            running = {"type": "session.status", "status": "running"}
-            output = {"type": "response.output_text.delta", "delta": "Resumed output"}
-            assert output in await relay("resumed-lead-runner", running, output)
+        relayed = await _relay_runner_events(store, session_id, other, _TURN_EDGES[edge])
+        assert _TURN_EDGES[edge]["type"] in [event.get("type") for event in relayed]
+        if order == "resumed-after-stop":
+            assert session_id not in _interrupt_fenced_sessions
+            assert session_id not in _interrupt_fence_runners
         else:
-            relayed = await relay("resumed-lead-runner", {"type": "response.cancelled"})
-            assert any(event.get("type") == "response.cancelled" for event in relayed)
-        assert session_id not in _interrupt_fenced_sessions
-        assert session_id not in _interrupt_fence_runners
+            assert _interrupt_fence_runners.get(session_id) == fenced
+            assert late not in await _relay_runner_events(store, session_id, fenced, late)
     finally:
         _interrupt_fenced_sessions.discard(session_id)
         _interrupt_fence_runners.pop(session_id, None)
