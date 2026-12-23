@@ -1527,6 +1527,15 @@ PR's fork), and a button beside it copies its name; see
 click. With the flag off, the funnel sits on the Sessions header and
 offers Owner and Archived only.
 
+**Team Stop and Start:** in a Factory project's Team panel, **Stop** on a role ends
+its session's process and keeps the session; nothing is archived. **Start**, or the
+next message, timer or digest for that role, resumes the same session with its
+conversation. When the session can't resume, Start opens a new one and a toast offers
+**Open previous session**, linked under the deployment's base path. A split
+deployment serves Stop from its session plane. Coverage:
+`tests/server/routes/test_factory_identity_sessions.py` and
+`web/src/projectHome/FactoryTeamDialog.test.tsx`.
+
 **Offline pull requests:** link PRs to a session, then stop its host. Open the
 Pull Requests tab from the Workspace rail or composer (desktop and mobile).
 On phones, Refresh and Link sit beside Close in the single drawer header;

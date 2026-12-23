@@ -1257,8 +1257,6 @@ def create_identity_session_router(access: FactoryAccess) -> APIRouter:
                     before_stop=require_same_session,
                 )
                 stopped = True
-            if not stopped:
-                raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
         return {
             "object": "project.identity.session",
             "session_id": session.id if session else None,

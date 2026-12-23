@@ -2938,12 +2938,15 @@ async def test_lead_lifecycle_actor_grid(
         assert (await client.post(url + "/stop", headers=AS_BOB)).status_code == 404
 
 
-@pytest.mark.parametrize("form", ["inprocess", "http"])
+@pytest.mark.parametrize(
+    ("form", "plane"), [("inprocess", "all"), ("http", "all"), ("inprocess", "session")]
+)
 async def test_lead_stop_start_resumes_context_repro(
-    client_for: Any, db_uri: str, form: str
+    client_for: Any, db_uri: str, form: str, plane: str
 ) -> None:
     """Repro: Stop followed by Start must preserve the Lead's conversation."""
-    client = client_for("factory")
+    # A split deployment serves this route from its session plane.
+    client = client_for("factory", plane=plane)
     _use_role_form(client, form)
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
     url = f"/v1/projects/{project_id}/identities/orchestrator/session"
