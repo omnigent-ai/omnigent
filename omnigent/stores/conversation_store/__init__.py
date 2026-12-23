@@ -859,12 +859,14 @@ class ConversationStore(ABC):
         *,
         after: int | None = None,  # noqa: ARG002
         limit: int = MAX_PENDING_INPUTS,  # noqa: ARG002
+        index_ordered: bool = False,  # noqa: ARG002
     ) -> tuple[list[ConversationItem], int | None]:
         """
         Page the conversation's startup inputs in submission order.
 
         :param after: The cursor a previous page returned, or ``None`` to start.
         :param limit: Most inputs to return.
+        :param index_ordered: Read the capped queue in index order before sorting by position.
         :returns: The inputs and the cursor for the next page, ``None`` at the end.
         """
         return [], None

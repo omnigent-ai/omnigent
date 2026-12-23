@@ -1296,6 +1296,11 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
     [
         "unsent",  # Stop discards messages that have never been handed over.
         "handed_over",  # A handed-over message remains undelivered after its receipt deadline.
+        "late_echo",  # A delayed native receipt replaces the stopped failure.
+        "retry_after_stop",  # An intentional retry is forwarded despite retained correlation.
+        "automatic_expiry_before_settlement",  # Receipt expiry shares Stop's accounting.
+        "repair_flag_off",  # The live flag leaves an older cancelled queue untouched.
+        "repair_index_order",  # Repair uses the response index with bounded reads off.
         "post_stop",  # A message saved after Stop still reaches the agent.
         "repair_reconnect",  # Reconnect repairs authored leftovers and summarises automatic ones.
         "repair_message",  # A new message repairs the same leftovers without being discarded.
@@ -1317,6 +1322,7 @@ async def test_stopped_startup_queue(
 
     from omnigent.db.query_context import current_query_name
     from omnigent.stores.automatic_updates import parse_automatic_expiry
+    from tests._helpers.statements import recorded_statements
 
     env = startup_env
     session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
@@ -1324,12 +1330,35 @@ async def test_stopped_startup_queue(
     startup = env.app.state.startup_inputs
     forwarded: list[dict[str, Any]] = []
     runner = _stub_runner(monkeypatch, forwarded)
-    repairing = scenario.startswith("repair_")
-    if repairing:
+    repairing = scenario.startswith("repair_") and scenario != "repair_flag_off"
+    if repairing or scenario.startswith("post_stop_pair_"):
         env.app.state.feature_flags = resolve_feature_flags(
             {"OMNIGENT_FEATURES": "saved_message_delivery"}
         )
     try:
+        if scenario == "repair_flag_off":
+            await startup._deliver(env.app, session_id, entry)
+            assert env.conv_store.settle_pending_inputs(session_id, cancel=True) == [entry.id]
+            env.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+            conv = env.conv_store.get_conversation(session_id)
+            assert conv is not None and conv.host_id is not None
+            assert not await startup.accepts(conv, env.app)
+            followup = await startup.enqueue(
+                session_id,
+                _message_event("Message with repair disabled"),
+                user_id=None,
+                headers=Headers(),
+                first=False,
+            )
+            assert not await startup._recover_session(
+                env.app, session_id, _connect_host(env, conv.host_id)
+            )
+            assert env.conv_store.get_item(session_id, entry.id).status == "incomplete"
+            assert env.conv_store.get_item(session_id, followup.id).status == "in_progress"
+            assert env.conv_store.get_labels(session_id, (STARTUP_LABEL,)) == {
+                STARTUP_LABEL: "cancelled"
+            }
+            return
         if scenario.startswith("post_stop_pair_"):
             await startup._deliver(env.app, session_id, entry)
             assert env.conv_store.settle_pending_inputs(session_id, cancel=True) == [entry.id]
@@ -1506,7 +1535,7 @@ async def test_stopped_startup_queue(
                         task.cancel()
                         await asyncio.gather(task, return_exceptions=True)
             return
-        if scenario == "handed_over_automatic":
+        if scenario in ("handed_over_automatic", "automatic_expiry_before_settlement"):
             await startup.cancel(session_id)
             for features, expected_count in (("", 0), ("saved_message_delivery", 1), ("", 1)):
                 automatic = await startup.enqueue(
@@ -1523,7 +1552,46 @@ async def test_stopped_startup_queue(
                 env.app.state.feature_flags = resolve_feature_flags(
                     {"OMNIGENT_FEATURES": features}
                 )
-                await startup.cancel(session_id)
+                if scenario == "automatic_expiry_before_settlement":
+                    reached, release = threading.Event(), threading.Event()
+
+                    def pause_stop_commit(_session, *, reached=reached, release=release):
+                        if (current_query_name() or "").endswith(
+                            ".settle_pending_inputs"
+                        ) and not reached.is_set():
+                            reached.set()
+                            assert release.wait(10)
+
+                    event.listen(Session, "after_commit", pause_stop_commit)
+                    stop = asyncio.create_task(startup.cancel(session_id))
+                    try:
+                        assert await asyncio.to_thread(reached.wait, 5)
+                        assert env.conv_store.get_labels(session_id, (STARTUP_LABEL,)) == {
+                            STARTUP_LABEL: "cancelled"
+                        }
+                        with monkeypatch.context() as deadline:
+                            deadline.setattr(
+                                "omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0
+                            )
+                            await startup._expire_unconfirmed(
+                                session_id,
+                                automatic.id,
+                                pending_inputs.make_pending_id(session_id, automatic.id),
+                            )
+                        assert env.conv_store.get_item(session_id, automatic.id) is None
+                        ledger = parse_automatic_expiry(
+                            env.conv_store.get_automatic_expiry(session_id)
+                        )
+                        assert ledger.count == expected_count
+                        release.set()
+                        await asyncio.wait_for(stop, timeout=5)
+                    finally:
+                        release.set()
+                        event.remove(Session, "after_commit", pause_stop_commit)
+                        stop.cancel()
+                        await asyncio.gather(stop, return_exceptions=True)
+                else:
+                    await startup.cancel(session_id)
                 assert env.conv_store.get_item(session_id, automatic.id) is None
                 ledger = parse_automatic_expiry(env.conv_store.get_automatic_expiry(session_id))
                 assert ledger.count == expected_count
@@ -1580,12 +1648,28 @@ async def test_stopped_startup_queue(
                         for title in ("Queued after Stop A", "Queued after Stop B")
                     ],
                 )
-            if scenario in ("repair_reconnect", "repair_with_post_stop_messages"):
+            if scenario in (
+                "repair_reconnect",
+                "repair_with_post_stop_messages",
+                "repair_index_order",
+            ):
                 conv = env.conv_store.get_conversation(session_id)
                 assert conv is not None and conv.host_id is not None
-                await startup._recover_session(
-                    env.app, session_id, _connect_host(env, conv.host_id)
-                )
+                with recorded_statements(
+                    engines=[env.conv_store._conv_engine], own_work_only=True
+                ) as repair_statements:
+                    await startup._recover_session(
+                        env.app, session_id, _connect_host(env, conv.host_id)
+                    )
+                if scenario == "repair_index_order":
+                    [repair_sql] = [
+                        statement
+                        for statement in repair_statements
+                        if "FROM conversation_items" in statement and "ORDER BY" in statement
+                    ]
+                    assert "ORDER BY conversation_items.id" in repair_sql
+                    assert "LIMIT" in repair_sql
+                    assert "position" not in repair_sql.split("WHERE", 1)[1]
             for queued in queued_after_stop:
                 assert env.conv_store.get_item(session_id, queued.id).status == "in_progress"
                 await startup._deliver(env.app, session_id, queued)
@@ -1593,7 +1677,7 @@ async def test_stopped_startup_queue(
                 title = queued.data.model_dump()["content"][0]["text"]
                 assert sum(title in json.dumps(turn) for turn in forwarded) == 1
         else:
-            if scenario in ("handed_over", "post_stop"):
+            if scenario in ("handed_over", "post_stop", "late_echo", "retry_after_stop"):
                 await startup._deliver(env.app, session_id, entry)
                 assert env.conv_store.get_item(session_id, entry.id).status == "incomplete"
                 await startup.enqueue(
@@ -1624,7 +1708,11 @@ async def test_stopped_startup_queue(
         expected_failed = (
             [entry.id, peer.id]
             if repairing
-            else ([entry.id] if scenario in ("handed_over", "post_stop") else [])
+            else (
+                [entry.id]
+                if scenario in ("handed_over", "post_stop", "late_echo", "retry_after_stop")
+                else []
+            )
         )
         kept = env.conv_store.list_pending_inputs(session_id)
         assert [item.id for item in kept if item.status == "failed"] == expected_failed
@@ -1655,6 +1743,27 @@ async def test_stopped_startup_queue(
                 ]
                 assert len(catch_up) == 1
                 assert "about 2 automatic updates" in json.dumps(catch_up[0].data.model_dump())
+            if scenario in ("late_echo", "retry_after_stop"):
+                assert pending_inputs.snapshot_for(session_id) == []
+                if scenario == "retry_after_stop":
+                    assert (await startup.retry(session_id)).changed
+                    await startup._deliver(
+                        env.app, session_id, env.conv_store.get_item(session_id, entry.id)
+                    )
+                    assert env.conv_store.get_item(session_id, entry.id).status == "incomplete"
+                    assert sum(_TEXT in json.dumps(turn) for turn in forwarded) == 2
+                await _forwarder_echo(env.client, session_id, _TEXT, "delayed-native-echo")
+                assert env.conv_store.list_pending_inputs(session_id) == []
+                assert await startup.snapshot(session_id) == ([], [])
+                delivered = [
+                    item
+                    for item in env.conv_store.list_items(session_id).data
+                    if isinstance(item.data, MessageData)
+                    and _TEXT in json.dumps(item.data.model_dump())
+                ]
+                assert len(delivered) == 1
+                assert not (await startup.retry(session_id)).changed
+                return
             monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0)
             await startup._expire_unconfirmed(session_id, entry.id, entry.id)
             assert env.conv_store.get_item(session_id, entry.id).status == "failed"
@@ -4226,10 +4335,12 @@ async def test_host_scan_recovers_startup_work_written_without_a_wake(
     assert latency < 10
 
 
+@pytest.mark.parametrize("queue_state", ["ready", "cancelled"])
 async def test_host_pass_and_drain_keep_their_sql_budget_without_housekeeping(
     startup_env: _Env,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    queue_state: str,
 ) -> None:
     # Housekeeping-off host and drain passes keep their SELECT budgets and read no expiry label.
     from omnigent.stores.automatic_updates import record_expired_automatic
@@ -4242,7 +4353,17 @@ async def test_host_pass_and_drain_keep_their_sql_budget_without_housekeeping(
     seeded = env.conv_store.get_conversation(session_id)
     assert seeded is not None
     startup = env.app.state.startup_inputs
-    env.conv_store.set_labels(session_id, {STARTUP_LABEL: "ready"})
+    if queue_state == "cancelled":
+        _saved_input(env.conv_store, session_id, "incomplete")
+    env.conv_store.set_labels(session_id, {STARTUP_LABEL: queue_state})
+    admission = env.conv_store.get_conversation(session_id)
+    assert admission is not None
+    with recorded_statements(
+        engines=[env.conv_store._engine, env.conv_store._conv_engine], own_work_only=True
+    ) as admission_statements:
+        assert not await startup.accepts(admission, env.app)
+    if queue_state == "cancelled":
+        assert admission_statements == []
     # Match the conversation timestamp so the budget does not depend on crossing a second.
     with monkeypatch.context() as clock:
         clock.setattr(time, "time", lambda: seeded.updated_at)
@@ -4251,7 +4372,7 @@ async def test_host_pass_and_drain_keep_their_sql_budget_without_housekeeping(
         ) as enqueue_statements:
             await startup.enqueue(
                 session_id,
-                _message_event("Healthy queued input"),
+                _message_event("Queued input within the SQL budget"),
                 user_id=None,
                 headers=Headers(),
                 first=False,

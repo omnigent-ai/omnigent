@@ -983,7 +983,10 @@ def _seed_pending_rows(
 
 
 @pytest.mark.parametrize("count", [0, 1, 5, MAX_PENDING_INPUTS])
-def test_bounded_pending_inputs_read_matches_legacy_and_uses_index_order(db_uri, count):
+@pytest.mark.parametrize("index_ordered", [False, True])
+def test_bounded_pending_inputs_read_matches_legacy_and_uses_index_order(
+    db_uri, count, index_ordered
+):
     store = SqlAlchemyConversationStore(db_uri)
     session = store.create_conversation()
     bystander = store.create_conversation()
@@ -1014,21 +1017,30 @@ def test_bounded_pending_inputs_read_matches_legacy_and_uses_index_order(db_uri,
         with recorded_statements(engines=[store._conv_engine]) as off_stmts:
             legacy_page = store.list_pending_inputs_page(session.id, after=0, limit=10)
 
-        active.add(Feature.BOUNDED_STORE_READS)
-        bounded_all = store.list_pending_inputs(session.id)
+        if not index_ordered:
+            active.add(Feature.BOUNDED_STORE_READS)
+        bounded_all, after = store.list_pending_inputs_page(
+            session.id, index_ordered=index_ordered
+        )
+        assert after is None
         assert bounded_all == legacy_all
         assert [item.id for item in bounded_all] == [item.id for item in saved]
 
         with recorded_statements(engines=[store._conv_engine]) as on_stmts:
-            bounded_page = store.list_pending_inputs_page(session.id, after=0, limit=10)
+            bounded_page = store.list_pending_inputs_page(
+                session.id, after=0, limit=10, index_ordered=index_ordered
+            )
         assert bounded_page == legacy_page
 
         for after in (None, -1, 0, count // 2, count * 2):
             for limit in (1, 40, MAX_PENDING_INPUTS):
                 active.discard(Feature.BOUNDED_STORE_READS)
                 expected = store.list_pending_inputs_page(session.id, after=after, limit=limit)
-                active.add(Feature.BOUNDED_STORE_READS)
-                actual = store.list_pending_inputs_page(session.id, after=after, limit=limit)
+                if not index_ordered:
+                    active.add(Feature.BOUNDED_STORE_READS)
+                actual = store.list_pending_inputs_page(
+                    session.id, after=after, limit=limit, index_ordered=index_ordered
+                )
                 assert actual == expected
 
     [off_sql] = [s for s in off_stmts if "FROM conversation_items" in s]
@@ -1062,7 +1074,8 @@ def test_bounded_pending_inputs_read_handles_tied_positions_and_repeated_ids(db_
                 assert actual == expected
 
 
-def test_bounded_pending_inputs_read_rejects_queue_over_cap(db_uri):
+@pytest.mark.parametrize("index_ordered", [False, True])
+def test_bounded_pending_inputs_read_rejects_queue_over_cap(db_uri, index_ordered):
     store = SqlAlchemyConversationStore(db_uri)
     session = store.create_conversation()
     _seed_pending_rows(
@@ -1077,10 +1090,13 @@ def test_bounded_pending_inputs_read_rejects_queue_over_cap(db_uri):
     with serving_features(set()) as active:
         assert len(store.list_pending_inputs(session.id)) == MAX_PENDING_INPUTS + 1
 
-        active.add(Feature.BOUNDED_STORE_READS)
+        if not index_ordered:
+            active.add(Feature.BOUNDED_STORE_READS)
         for call in (
-            lambda: store.list_pending_inputs(session.id),
-            lambda: store.list_pending_inputs_page(session.id, after=50, limit=10),
+            lambda: store.list_pending_inputs_page(session.id, index_ordered=index_ordered),
+            lambda: store.list_pending_inputs_page(
+                session.id, after=50, limit=10, index_ordered=index_ordered
+            ),
         ):
             with pytest.raises(OmnigentError) as raised:
                 call()

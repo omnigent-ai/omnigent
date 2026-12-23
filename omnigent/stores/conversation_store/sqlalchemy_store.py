@@ -4822,13 +4822,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         after: int | None = None,
         limit: int = MAX_PENDING_INPUTS,
+        index_ordered: bool = False,
     ) -> tuple[list[ConversationItem], int | None]:
         query = select(SqlConversationItem).where(
             SqlConversationItem.workspace_id == current_workspace_id(),
             SqlConversationItem.conversation_id == conversation_id,
             SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
         )
-        if bounded_store_reads_enabled():
+        if index_ordered or bounded_store_reads_enabled():
             # ix_conversation_items_response_id ends in id, not position; append caps the
             # queue at MAX_PENDING_INPUTS, so one index-ordered read avoids a filesort.
             with self._conv_session("list_pending_inputs") as session:
