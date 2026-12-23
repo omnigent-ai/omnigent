@@ -815,7 +815,9 @@ def test_changed_line_numbers_with_a_pointer_offer_actions_for_the_lines_dragged
     numbers = review.locator("[data-column-number][data-line-type='change-addition']")
     deleted = review.locator("[data-column-number][data-line-type='change-deletion']")
     expect(numbers).to_have_count(3, timeout=30_000)
-    # Hovering waits for the highlighted rows to settle before the drag measures them.
+    # Syntax highlighting replaces the rows once; the drag measures the highlighted ones.
+    highlighted = review.locator("[data-line] span[style*='--diffs-token']")
+    expect(highlighted.first).to_be_attached(timeout=15_000)
     numbers.first.hover()
     expect(numbers.first).to_have_css("cursor", "pointer")
     page.mouse.down()
