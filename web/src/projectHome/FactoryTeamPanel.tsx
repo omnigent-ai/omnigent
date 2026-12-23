@@ -449,9 +449,17 @@ function TeamMemberRow({
   const metadataId = useId();
   const summary = identity.active_session;
   const session = summary
-    ? row?.host_id !== undefined
-      ? { ...summary, host_id: row.host_id }
-      : summary
+    ? {
+        ...summary,
+        ...(row?.host_id !== undefined ? { host_id: row.host_id } : {}),
+        sandbox_status:
+          summary.sandbox_status === "starting" &&
+          row &&
+          !row.host_id &&
+          row.labels?.["omnigent.startup"] === "failed"
+            ? ("failed" as const)
+            : summary.sandbox_status,
+      }
     : row;
   const liveHarness = factorySessionHarness(row);
   const summaryHarness =

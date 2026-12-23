@@ -83,11 +83,13 @@ let client: QueryClient;
 let members: ProjectIdentity[];
 let unwatch: (() => void)[];
 let sessionReads: string[];
+let hostReads: string[];
 let detail: (id: string) => Response;
 
 beforeEach(async () => {
   vi.stubGlobal("WebSocket", TeamSocket);
   sessionReads = [];
+  hostReads = [];
   unwatch = [];
   detail = () => new Response("{}", { status: 503 });
   vi.stubGlobal("fetch", async (input: string | Request) => {
@@ -96,7 +98,10 @@ beforeEach(async () => {
     if (url.pathname === "/v1/info") {
       return new Response(JSON.stringify({ features: { reduced_ui_polling: true } }));
     }
-    if (url.pathname === "/v1/hosts") return Response.json({ hosts: [] });
+    if (url.pathname === "/v1/hosts") {
+      hostReads.push(url.pathname);
+      return Response.json({ hosts: [] });
+    }
     if (url.pathname.endsWith("/identities")) {
       return new Response(JSON.stringify({ data: members, next_cursor: null }));
     }
@@ -208,6 +213,7 @@ it("shows no pin controls or pin preference reads while Factory is off", async (
   expect(reads.mock.calls.filter(([key]) => key.startsWith("omnigent:factory-role-pins:"))).toEqual(
     [],
   );
+  expect(hostReads).toEqual([]);
   reads.mockRestore();
 });
 
@@ -599,8 +605,38 @@ it.each(["codex", null])(
         `Harness: ${harnessLabel} · review-model. Environment: Sandbox (starting). Idle`,
       ),
     );
+    await applyStatusFrame("changed", {
+      status: "failed",
+      harness,
+      host_id: null,
+      labels: { "omnigent.startup": "failed" },
+      updated_at: 5,
+    });
+    await waitFor(() =>
+      expect(roleRow()).toHaveAccessibleDescription(
+        `Harness: ${harnessLabel} · review-model. Environment: Sandbox (failed). Failed`,
+      ),
+    );
+    expect(
+      within(roleRow()).getByRole("img", { name: "Environment: Sandbox (failed)" }),
+    ).toBeInTheDocument();
     // A collapsed shared folder has no roster watcher and this reader owns no role sessions.
     sidebar.rerender({ expanded: false });
+    await applyStatusFrame("changed", {
+      status: "failed",
+      harness,
+      host_id: null,
+      labels: { "omnigent.startup": "failed" },
+      updated_at: 6,
+    });
+    await waitFor(() =>
+      expect(roleRow()).toHaveAccessibleDescription(
+        `Harness: ${harnessLabel} · review-model. Environment: Sandbox (failed). Failed`,
+      ),
+    );
+    expect(
+      within(roleRow()).getByRole("img", { name: "Environment: Sandbox (failed)" }),
+    ).toBeInTheDocument();
     await applyStatusFrame("snapshot", { status: "running" });
     await waitFor(() =>
       expect(roleRow()).toHaveAccessibleDescription(
@@ -621,9 +657,9 @@ it.each(["codex", null])(
         `Harness: Codex · review-model. Environment: Sandbox. Idle`,
       ),
     );
-    // The unchanged roster proves live status does not depend on its projection.
+    // The frozen roster proves live status does not depend on its projection.
     expect(client.getQueryData(factoryKeys.identities(PROJECT_ID))).toMatchObject({
-      data: [{ active_session: { state: "idle", host_id: null, sandbox_status: "starting" } }],
+      data: [{ active_session: { state: "error", host_id: null, sandbox_status: "starting" } }],
     });
     expect(screen.getByRole("list", { name: "Team members" })).toBeInTheDocument();
     expect(reviewer()).toHaveAccessibleDescription(/Idle$/);
