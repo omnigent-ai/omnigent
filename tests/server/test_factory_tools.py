@@ -1613,7 +1613,7 @@ async def test_restart_before_managed_role_binds(
             assert old.labels[STARTUP_LABEL] == "failed"
             assert old.labels[STARTUP_SETTLED_BY_LABEL] == labels[STARTUP_SETTLED_BY_LABEL]
         else:
-            # The managed-host attach holds a move claim, which withdraws the old startup.
+            # Archiving the replaced session withdraws its startup unless it failed.
             assert old.labels[STARTUP_LABEL] == STARTUP_WITHDRAWN
 
 
