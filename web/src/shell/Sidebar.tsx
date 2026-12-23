@@ -42,7 +42,15 @@ import { useSessionRowQuickActions } from "@/lib/sessionRowQuickActionsPreferenc
 import { useNestedAgentsPlacement } from "@/lib/nestedAgentsPlacementPreferences";
 import { FactoryAvatar } from "@/projectHome/FactoryAvatar";
 import { apiRoleId, personName } from "@/projectHome/factoryTicketLabels";
-import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
+import {
+  LEAD_IDENTITY_ID,
+  factoryKeys,
+  type FactorySettings,
+  type IdentityPage,
+  type ProjectIdentity,
+} from "@/lib/factoryApi";
+import { factoryRoleAccessRefused } from "@/lib/factoryRoleAccess";
+import { isFactoryRoleSession } from "@/lib/sessionCapabilities";
 import {
   useFactorySessionRole,
   useSidebarTeamSessions,
@@ -507,6 +515,7 @@ import {
 import {
   resolvedSharedProjectId,
   sharedProjectLookupOptions,
+  useFactoryFeature,
 } from "@/projectHome/useFactoryProject";
 import { getEmbedRoot } from "../lib/host";
 import { canCreateProject, projectsMatching } from "./projectChoices";
@@ -586,9 +595,12 @@ const HostsByIdContext = createContext<ReadonlyMap<string, Host>>(new Map());
 const SidebarShowContext = createContext<readonly SidebarShowField[]>([]);
 // The project folder a row is listed in, if any. A row filed there sits under the
 // folder's name; another owner's run placed in the automation folder isn't filed there.
-const EnclosingProjectFolderContext = createContext<{ id: string | null; name: string } | null>(
-  null,
-);
+const EnclosingProjectFolderContext = createContext<{
+  id: string | null;
+  name: string;
+  factory: boolean;
+  rolesBySessionId: ReadonlyMap<string, ProjectIdentity>;
+} | null>(null);
 // Row-invariant values resolved once at the list owner and shared, so a row
 // doesn't run `useIsMobileViewport` (a matchMedia-on-every-render store) or
 // `useViewerId` (an identity-resolve effect) per instance.
@@ -2341,7 +2353,7 @@ function ProjectFolder({
   shared,
 }: {
   /** Shared folders use the roster summaries and keep their existing link and menu. */
-  shared?: { ownerId: string | null; header: ReactNode };
+  shared?: { ownerId: string | null; header: (marker: SessionState | null) => ReactNode };
   /** The sidebar's scroll container, the root for unpaginated auto-loading. */
   scrollRoot: RefObject<HTMLElement | null>;
   /** Rows listed before, and added by, each Show more; undefined lists them all. */
@@ -2418,6 +2430,7 @@ function ProjectFolder({
     expanded,
     shared?.ownerId ?? null,
     windowConversations,
+    viewerId,
   );
   const watchedRows = useMemo(
     () => query.data?.pages.flatMap((page) => page.data) ?? [],
@@ -2448,7 +2461,11 @@ function ProjectFolder({
     }
     return [...byId.values()];
   }, [query.data, windowConversations, applyLocalResolutions]);
-  const ownedRows = useSidebarTeamSessions(shared ? EMPTY_CONVERSATIONS : mergedRows, viewerId);
+  const ownedRows = useSidebarTeamSessions(
+    shared ? EMPTY_CONVERSATIONS : mergedRows,
+    viewerId,
+    shared ? null : projectId,
+  );
   const visibleRows = shared ? sharedRows.sessions : ownedRows;
   const conversations = useMemo(() => {
     // Pins take precedence over live folders.
@@ -2632,7 +2649,47 @@ function ProjectFolder({
   });
   const orderedMenuActions = { ...menuActions, ordering };
 
-  const enclosingFolder = useMemo(() => ({ id: projectId, name }), [projectId, name]);
+  const queryClient = useQueryClient();
+  const factoryAvailable = useFactoryFeature();
+  const serverInfo = useContext(ServerInfoContext);
+  // The folder's existing team hooks subscribe to these caches and access refusals.
+  const roster = projectId
+    ? queryClient.getQueryData<IdentityPage>(factoryKeys.identities(projectId))
+    : undefined;
+  const settings = projectId
+    ? queryClient.getQueryData<FactorySettings>(factoryKeys.settings(projectId))
+    : undefined;
+  const canShowRoles =
+    factoryAvailable &&
+    (!!shared || isFeatureEnabled(serverInfo, "factory")) &&
+    settings?.enabled !== false &&
+    !!projectId &&
+    !factoryRoleAccessRefused(projectId, "settings") &&
+    !factoryRoleAccessRefused(projectId, "identities");
+  const factoryFolder =
+    canShowRoles &&
+    (!!shared ||
+      settings?.enabled === true ||
+      !!roster?.data.length ||
+      mergedRows.some(isFactoryRoleSession));
+  const showHarness = useContext(SidebarShowContext).includes("harness");
+  const enclosingFolder = useMemo(
+    () => ({
+      id: projectId,
+      name,
+      factory: factoryFolder,
+      rolesBySessionId: new Map(
+        canShowRoles
+          ? (roster?.data ?? []).flatMap((role) =>
+              !role.retired && role.active_session_id
+                ? [[role.active_session_id, role] as const]
+                : [],
+            )
+          : [],
+      ),
+    }),
+    [projectId, name, roster, canShowRoles, factoryFolder],
+  );
   const sessionError = shared ? sharedRows.isError : query.isError;
   const sessionFetching = shared ? sharedRows.isFetching : query.isFetching;
   const retrySessions = shared ? sharedRows.refetch : query.refetch;
@@ -2713,7 +2770,7 @@ function ProjectFolder({
             placeholder || pendingName !== null ? undefined : () => setRenamingInline(true)
           }
           headerEditor={
-            shared?.header ??
+            shared?.header(marker) ??
             (renamingInline ? (
               <SidebarEditRow
                 initialTitle={name}
@@ -2793,7 +2850,7 @@ function ProjectFolder({
               </span>
             )
           }
-          indentRows
+          indentRows={!factoryFolder || showHarness}
           headerAction={
             placeholder ? undefined : (
               <ProjectFolderActions
@@ -2854,7 +2911,7 @@ function SharedProjectFolder({
   );
   const shared = useMemo(() => {
     const FolderGlyph = expanded ? FolderOpenIcon : FolderIcon;
-    const projectLink = (
+    const projectLink = (marker: SessionState | null) => (
       <Link
         key={project.id}
         to={projectHomePath(project.name, project.id)}
@@ -2882,20 +2939,26 @@ function SharedProjectFolder({
             {personName(project.owner_id)}
           </span>
         )}
-        {!temporary && (
-          <UsersIcon
-            aria-label="Shared project"
-            className="ml-auto size-3.5 shrink-0 text-muted-foreground transition-opacity md:group-hover/header:opacity-0 md:group-has-[[data-header-controls]_:focus-visible]/header:opacity-0 md:group-has-[[data-state=open]]/header:opacity-0"
-          />
+        {!expanded && marker ? (
+          <span className="ml-auto shrink-0 transition-opacity md:group-hover/header:opacity-0 md:group-has-[[data-header-controls]_:focus-visible]/header:opacity-0 md:group-has-[[data-state=open]]/header:opacity-0">
+            <SessionStateBadge state={marker} inSidebar />
+          </span>
+        ) : (
+          !temporary && (
+            <UsersIcon
+              aria-label="Shared project"
+              className="ml-auto size-3.5 shrink-0 text-muted-foreground transition-opacity md:group-hover/header:opacity-0 md:group-has-[[data-header-controls]_:focus-visible]/header:opacity-0 md:group-has-[[data-state=open]]/header:opacity-0"
+            />
+          )
         )}
       </Link>
     );
-    const header = (
+    const header = (marker: SessionState | null) => (
       <div
         key={project.id}
         className="group/header relative mobile-app:grid mobile-app:grid-cols-[minmax(0,1fr)_auto] mobile-app:items-center mobile-app:gap-1"
       >
-        {projectLink}
+        {projectLink(marker)}
         <button
           type="button"
           aria-label={`${expanded ? "Collapse" : "Expand"} shared project ${project.name}`}
@@ -7872,8 +7935,9 @@ function ConversationRowImpl({
   const trailingLayout =
     TRAILING_SLOT_LAYOUT[trailingSlotKind(sessionState, hasSessionIndicator, showUpdated)];
   const showHarness = show.includes("harness");
-  const factoryRole = useFactorySessionRole({
+  const resolvedFactoryRole = useFactorySessionRole({
     sidebar: true,
+    cacheOnly: isFactorySessionSummary(conversation),
     sessionId: conversation.id,
     projectId: !isOwner || isFeatureEnabled(serverInfo, "factory") ? conversation.project_id : null,
     labels: conversation.labels,
@@ -7881,6 +7945,15 @@ function ConversationRowImpl({
   // A row in its own project's folder already sits under that name; pins, other
   // groupings and runs placed in the automation folder don't.
   const enclosingFolder = useContext(EnclosingProjectFolderContext);
+  const factoryRole =
+    resolvedFactoryRole ??
+    (conversation.project_id === enclosingFolder?.id
+      ? enclosingFolder?.rolesBySessionId.get(conversation.id)
+      : null);
+  const showRowIcon = showHarness || !!factoryRole;
+  const iconInGutter =
+    !!factoryRole && enclosingFolder !== null && !enclosingFolder.factory && !showHarness;
+  const iconInFlow = showRowIcon && !iconInGutter;
   const inOwnProjectFolder =
     enclosingFolder !== null && sessionBelongsToProject(conversation, enclosingFolder, viewerId);
   const metaProject =
@@ -8123,6 +8196,22 @@ function ConversationRowImpl({
     rowHref = `/?project=${encodeURIComponent(conversation.project_draft_name)}`;
   }
 
+  const rowIcon = (
+    <span
+      className={cn(
+        "flex size-4 shrink-0 items-center justify-center",
+        iconInGutter && "absolute top-0.5",
+        iconInGutter && (selectionMode ? "-left-12" : "-left-6"),
+      )}
+    >
+      {factoryRole ? (
+        <FactoryAvatar name={factoryRole.name} colorKey={factoryRole.id} className="size-4" />
+      ) : (
+        <SessionHarnessIcon conversation={conversation} testId="session-row-harness" withFallback />
+      )}
+    </span>
+  );
+
   // The clickable row surface. Extracted so it can be rendered bare (selection
   // mode) or wrapped in the right-click ContextMenuTrigger below.
   const rowLink = (
@@ -8168,7 +8257,7 @@ function ConversationRowImpl({
           "relative flex text-left text-foreground transition-colors",
           // With the harness icon the row takes a project row's shape: a leading
           // icon centered against the title and meta column.
-          showHarness || factoryRole ? "items-center" : "flex-col justify-center",
+          iconInFlow ? "items-center" : "flex-col justify-center",
           SIDEBAR_HOVER_HIGHLIGHT,
           // Full width (not 100%+1rem) so the highlight stays inset from the
           // right edge, aligning with the project/folder rows above.
@@ -8266,23 +8355,14 @@ function ConversationRowImpl({
         }}
         title={isMobile ? (conversation.title ?? conversation.id) : undefined}
       >
-        {showHarness || factoryRole ? (
+        {iconInGutter ? (
+          <div className="relative flex w-full min-w-0">
+            {rowIcon}
+            <div className="flex min-w-0 flex-1 flex-col justify-center gap-2">{rowText}</div>
+          </div>
+        ) : showRowIcon ? (
           <>
-            <span className="flex size-4 shrink-0 items-center justify-center">
-              {factoryRole ? (
-                <FactoryAvatar
-                  name={factoryRole.name}
-                  colorKey={factoryRole.id}
-                  className="size-4"
-                />
-              ) : (
-                <SessionHarnessIcon
-                  conversation={conversation}
-                  testId="session-row-harness"
-                  withFallback
-                />
-              )}
-            </span>
+            {rowIcon}
             <div className="flex min-w-0 flex-1 flex-col justify-center gap-2">{rowText}</div>
           </>
         ) : (

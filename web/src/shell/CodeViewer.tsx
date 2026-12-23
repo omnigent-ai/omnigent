@@ -1354,6 +1354,7 @@ function CodeViewerBody({
         comments={previewComments}
         activeSelection={activeSelection}
         onSetActiveSelection={onSetActiveSelection}
+        selectionActionContainer={projectFile?.portalContainer}
       />
     );
   }

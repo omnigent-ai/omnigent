@@ -13,7 +13,7 @@ import time
 import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Literal, Never, cast
+from typing import Any, Literal, Never, cast, get_args
 
 import httpx
 from fastapi import (
@@ -349,6 +349,7 @@ from omnigent.server.schemas import (
     ErrorDetail,
     McpServerStartup,
     SessionEventInput,
+    SupersessionReason,
 )
 from omnigent.server.session_hooks import notify_stored_turn_end
 from omnigent.server.session_live_state import (
@@ -3595,9 +3596,20 @@ def register_events_routes(
                     "data.target_conversation_id",
                     code=ErrorCode.INVALID_INPUT,
                 )
+            reason = body.data.get("reason", "clear")
+            if reason not in get_args(SupersessionReason):
+                raise OmnigentError(
+                    "external_session_superseded data.reason must be one of "
+                    f"{', '.join(get_args(SupersessionReason))}",
+                    code=ErrorCode.INVALID_INPUT,
+                )
             # The native move already happened; loop cleanup must not prevent its redirect.
             await _stop_superseded_loops(session_id, conversation_store)
-            _publish_session_superseded(session_id, target_conversation_id.strip())
+            target = target_conversation_id.strip()
+            if reason == "clear":
+                _publish_session_superseded(session_id, target)
+            else:
+                _publish_session_superseded(session_id, target, reason=reason)
             return {"queued": False}
         if body.type == _EXTERNAL_BTW_SIDECHAT_TYPE:
             question = body.data.get("question")
@@ -5074,6 +5086,8 @@ def register_events_routes(
         # asyncio.to_thread wrapper covers the rare cold-cache path
         # where the bundle is extracted from disk for the first time.
         _has_mcp_servers = False
+        # Whether the spec selects Genie, so an unflagged session's turn names Full Access.
+        _runs_genie = False
         _legacy_skill_names: dict[str, str] = {}
         if _agent is not None and agent_cache is not None and _agent.bundle_location:
             try:
@@ -5094,6 +5108,9 @@ def register_events_routes(
                     _skill_spec = (
                         _find_spec_by_name(_skill_spec, conv.sub_agent_name) or _skill_spec
                     )
+                from omnigent.server.launch_resolver import _spec_harness
+
+                _runs_genie = _spec_harness(_skill_spec) == "genie"
                 _legacy_skill_names = {
                     skill.name: skill.display_name
                     for skill in _skill_spec.skills
@@ -5158,6 +5175,7 @@ def register_events_routes(
                 runner_client,
                 agent=_agent,
                 has_mcp_servers=_has_mcp_servers,
+                runs_genie=_runs_genie,
                 created_by=created_by,
                 legacy_skill_names=_legacy_skill_names,
                 startup_input=request if isinstance(request, StartupInputContext) else None,
@@ -5206,6 +5224,7 @@ def register_events_routes(
             file_store=file_store,
             artifact_store=artifact_store,
             has_mcp_servers=_has_mcp_servers,
+            runs_genie=_runs_genie,
             created_by=created_by,
             native_shell_authorized=native_shell_authorized,
             user_authored=user_authored,

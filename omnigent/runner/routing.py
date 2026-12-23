@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import httpx
 
@@ -276,7 +276,15 @@ class RunnerRouter:
             pinned runner is offline, or no online runner is available.
         """
         return self._client_for_session(
-            conversation_id, conversation=conversation, check_runtime=True
+            conversation_id, conversation=conversation, purpose="resources"
+        )
+
+    def client_for_session_snapshot(
+        self, conversation_id: str, *, conversation: Conversation
+    ) -> RoutedRunner:
+        """Probe the local runner without looking up a retry address on a miss."""
+        return self._client_for_session(
+            conversation_id, conversation=conversation, purpose="snapshot"
         )
 
     def client_for_session_control(
@@ -291,7 +299,7 @@ class RunnerRouter:
         return self._client_for_session(
             conversation_id,
             conversation=conversation,
-            check_runtime=False,
+            purpose="control",
             label_keys=label_keys,
             ancestry=ancestry,
         )
@@ -301,7 +309,7 @@ class RunnerRouter:
         conversation_id: str,
         *,
         conversation: Conversation | None,
-        check_runtime: bool,
+        purpose: Literal["resources", "snapshot", "control"],
         label_keys: tuple[str, ...] | None = None,
         ancestry: dict[str, Conversation | None] | None = None,
     ) -> RoutedRunner:
@@ -317,6 +325,10 @@ class RunnerRouter:
         if conv.runner_id:
             session = self._registry.get(conv.runner_id)
             if session is None:
+                if purpose == "snapshot":
+                    # Either miss uses the persisted snapshot. Resolving a retry
+                    # address can read the entire parent chain and the host.
+                    raise LookupError("no local runner for snapshot")
                 raise self._runner_absent_error(
                     conv,
                     conv.runner_id,
@@ -324,7 +336,7 @@ class RunnerRouter:
                     label_keys=label_keys,
                     ancestry=ancestry,
                 )
-            if check_runtime:
+            if purpose != "control":
                 self.require_runtime_support(conv)
             return RoutedRunner(
                 runner_id=conv.runner_id,
