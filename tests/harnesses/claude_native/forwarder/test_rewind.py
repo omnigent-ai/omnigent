@@ -100,6 +100,8 @@ class _Server:
         self.lose_transfer_before_commit = False
         # While set, the runner cannot say who owns the terminal.
         self.terminal_unreadable = False
+        # The transfer answers 429 this many times before it is acted on.
+        self.transfer_rate_limits = 0
         # The old session's release PATCH fails at the transport this many times first.
         self.release_failures = 0
         # What ``GET /v1/info`` says about continuation forks; ``None`` is a server without it.
@@ -152,6 +154,9 @@ class _Server:
             owner = path.split("/")[3]
             return httpx.Response(200 if owner == self.terminal_owner else 404, json={})
         if request.method == "POST" and path.endswith("/transfer"):
+            if self.transfer_rate_limits:
+                self.transfer_rate_limits -= 1
+                return httpx.Response(429, headers={"Retry-After": "0"}, json={})
             if self.refuse_transfer:
                 return httpx.Response(409, json={})
             if not self.lose_transfer_before_commit:
@@ -1100,3 +1105,25 @@ def test_a_backlog_past_what_rewind_looked_at_is_not_forwarded(
         rewind_module.find_branched_prompt(transcript, cursor=cursor, end=end, agent_name=_AGENT)
         is not None
     )
+
+
+@pytest.mark.asyncio
+async def test_rate_limited_terminal_transfer_is_sent_again_not_treated_as_a_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 429 on the transfer waits and retries; the fork is not deleted and the rewind moves."""
+    from omnigent.util import http_retry
+
+    async def no_wait(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(http_retry.asyncio, "sleep", no_wait)
+    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [_REWORDED])
+    server = _Server()
+    server.transfer_rate_limits = 1
+
+    rotated = await _rotate(server, bridge_dir, state, forwarder._ForwardDedupeState())
+
+    assert rotated == "conv_fork"
+    assert not any(method == "DELETE" for method, _ in server.paths())
+    assert sum(1 for m, p in server.paths() if m == "POST" and p.endswith("/transfer")) == 2

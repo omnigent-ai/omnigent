@@ -4543,12 +4543,15 @@ async def _create_fork_replacement_session(
 
     terminal_id = terminal_resource_id("claude", "main")
     try:
-        transfer_resp = await client.post(
-            (
-                f"/v1/sessions/{url_component(old_session_id)}"
-                f"/resources/terminals/{url_component(terminal_id)}/transfer"
-            ),
-            json={"target_session_id": new_session_id},
+        # A 429 was refused before it was acted on, so it is safe to send again.
+        transfer_resp = await wait_out_rate_limits(
+            lambda: client.post(
+                (
+                    f"/v1/sessions/{url_component(old_session_id)}"
+                    f"/resources/terminals/{url_component(terminal_id)}/transfer"
+                ),
+                json={"target_session_id": new_session_id},
+            )
         )
         transfer_resp.raise_for_status()
     except (httpx.HTTPStatusError, httpx.TransportError) as exc:

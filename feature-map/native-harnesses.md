@@ -255,8 +255,14 @@ implements them separately, so a fix for one harness does not reach the others.
   pane signals) when the restored prompt appears in the input box, and
   otherwise happens when the next prompt continues from an earlier record;
   nothing is written to the transcript before that. A rewind to before the first
-  prompt continues in an empty session. Rewinding only the code, summarizing,
+  prompt continues in an empty fork of the same session, shared as it is. Rewinding only the code, summarizing,
   or two identical prompts that fit the dialog are left for the next prompt.
+  Needs the server feature `terminal_rewind_continuation`; off, or on an older
+  server, a rewind is left as it was. To drive it: in the session's Terminal run
+  `/rewind`, pick a message, choose Restore conversation, and confirm. Check that
+  the chat moves to a new session holding history up to that point, that the old
+  session shows a notice linking to it, and, when the dialog was missed, that the
+  same happens once the next prompt is sent.
 - `idle-reap`: a finished native pane left alone past the idle window closes
   with its forwarder, helper server and tool relay; the next message brings it
   back with the conversation. Kimi is exempt; live work and open prompts stay.
