@@ -56,6 +56,7 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_agent_name,
     native_coding_agent_for_terminal_name,
 )
+from omnigent.planes.image_admission import image_admission_gate
 from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
 from omnigent.runner.session_init_protocol import LaunchWindowState
 from omnigent.runner.session_prs import ASSOCIATION_REPLY
@@ -489,25 +490,6 @@ _FAMILY_FILE_SCOPE_HEADERS = {
     "X-Omnigent-File-Scope": "family",
     "Access-Control-Expose-Headers": "X-Omnigent-File-Scope",
 }
-
-# Admission gate bounding how many image uploads hold their raw bytes in memory
-# and decode/re-encode at once. Created lazily on first use so it binds to the
-# running server loop (not import time) and picks up the configured size. The
-# raw upload is already spooled to disk by the multipart parser before the
-# handler runs, so waiting here serializes only the in-memory materialize +
-# decode — the memory-heavy work — never the network transfer.
-_image_compression_gate: asyncio.Semaphore | None = None
-
-
-def _get_image_compression_gate() -> asyncio.Semaphore:
-    """Return the process-wide image-compression admission semaphore."""
-    global _image_compression_gate
-    if _image_compression_gate is None:
-        from omnigent.server.server_config import image_compression_concurrency
-
-        _image_compression_gate = asyncio.Semaphore(image_compression_concurrency())
-    return _image_compression_gate
-
 
 # custom-lint: disable-next=workspace-scoped-cache -- lock; collision only serializes
 _attachment_upload_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
@@ -3077,7 +3059,7 @@ def register_resources_routes(
                 # file), instead of every one buffering the full image in RAM and
                 # decoding at once. This bounds peak memory to the gate size × the
                 # per-upload cost, without serializing the network transfer.
-                async with _get_image_compression_gate():
+                async with image_admission_gate():
                     content = await _read_upload_capped(file, read_limit)
                     if image_needs_compression(len(content), content_type):
                         try:

@@ -135,7 +135,7 @@ describe("shortcuts that wait for quick_pick_palette", () => {
     }
   });
 
-  it("give the browser the desktop menu's Pin, Fork and Archive keys, leaving the menu its own", () => {
+  it("give the browser the desktop menu's Pin and Fork keys, leaving the menu its own", () => {
     const chordsIn = (id: string, environment: ShortcutEnvironment) =>
       QUICK_PICK_SHORTCUT_BINDINGS.find((binding) => binding.id === id)!.chords(environment);
     for (const environment of ENVIRONMENTS) {
@@ -148,9 +148,30 @@ describe("shortcuts that wait for quick_pick_palette", () => {
       expect(chordsIn("session.fork", environment)).toEqual(
         pinAndFork ? [OPEN_SESSION_CHORDS.fork] : [],
       );
-      expect(chordsIn("session.archive", environment)).toEqual(
-        browser ? [OPEN_SESSION_CHORDS.archive] : [],
+    }
+  });
+
+  it("leave ⌘⇧A to a browser tab's own tab search", () => {
+    const bindings = [
+      ...SHORTCUT_BINDINGS,
+      ...QUICK_PICK_SHORTCUT_BINDINGS,
+      ...WORKSPACE_SIDEBAR_BINDINGS,
+    ];
+    const browserTabs = ENVIRONMENTS.filter(
+      (environment) => !environment.native && !environment.desktopMenu,
+    );
+    expect(browserTabs.length).toBeGreaterThan(0);
+    for (const environment of browserTabs) {
+      const tabSearch = pressFor({ mod: true, shift: true, code: "KeyA" }, environment.mac);
+      const taken = bindings.filter((binding) =>
+        [...binding.chords(environment), ...(binding.secondaryChords?.(environment) ?? [])].some(
+          (chord) => chordMatches(chord, tabSearch, environment.mac),
+        ),
       );
+      expect(
+        taken.map((binding) => binding.id),
+        JSON.stringify(environment),
+      ).toEqual([]);
     }
   });
 
