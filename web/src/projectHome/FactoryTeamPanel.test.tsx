@@ -907,6 +907,32 @@ it("shows accessible harness and environment icons on role rows, with no line fo
   expect(screen.queryByRole("link", { name: "Former role" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Overview" })).toBeNull();
   expect(screen.queryByText(/hidden-saved/)).toBeNull();
+  await waitFor(() => expect(TeamSocket.instances.length).toBeGreaterThan(0));
+  act(() => {
+    const socket = TeamSocket.instances.at(-1)!;
+    socket.open();
+    socket.emit({
+      type: "changed",
+      items: [
+        {
+          ...WIRE_STREAMED_ROW,
+          id: roles.find((role) => role.name === "Local role")!.active_session_id,
+          status: "running",
+          harness: "codex",
+          host_id: null,
+        },
+      ],
+    });
+  });
+  const localRow = screen.getByRole("link", { name: "Local role" });
+  await waitFor(() =>
+    expect(localRow).toHaveAccessibleDescription(
+      "Harness: Codex. Environment: Local machine. Running",
+    ),
+  );
+  expect(
+    within(localRow).getByRole("img", { name: "Environment: Local machine" }),
+  ).toBeInTheDocument();
   const lead = screen.getByRole("link", { name: "Lead" });
   const harnessIcon = within(lead).getByRole("img", {
     name: "Harness: Claude Code · claude-opus-4-8",

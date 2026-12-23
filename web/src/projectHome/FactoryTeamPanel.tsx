@@ -467,7 +467,7 @@ function TeamMemberRow({
   const session = summary
     ? {
         ...summary,
-        ...(row && Object.hasOwn(row, "host_id") ? { host_id: row.host_id } : {}),
+        ...(row && Object.hasOwn(row, "host_id") ? { host_id: row.host_id ?? null } : {}),
         sandbox_status: liveSandboxStatus(summary.sandbox_status, row, summary.is_sandbox),
       }
     : row;
