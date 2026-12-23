@@ -401,6 +401,14 @@ FACTORY_STARTED_BY_LABEL_KEY = "omnigent.factory.started_by"
 FACTORY_STOPPED_BY_LABEL_KEY = "omnigent.factory.stopped_by"
 # Server-owned approval provenance, inherited independently of identity binding.
 ROLE_APPROVAL_REQUIRED_LABEL_KEY = "omnigent.role_approval_required"
+# The same identity provenance keys are reserved on client, spec and policy writes.
+PROJECT_IDENTITY_LABEL_KEYS = frozenset(
+    {
+        PROJECT_IDENTITY_LABEL_KEY,
+        PROJECT_IDENTITY_PENDING_LABEL_KEY,
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    }
+)
 # Server-owned: the token count a Factory role session auto-compacts at, e.g. "250000".
 AUTO_COMPACT_WINDOW_LABEL_KEY = "omnigent.auto_compact_window"
 FAMILY_PIN_LABEL_PREFIX = "omnigent.family_pinned."
