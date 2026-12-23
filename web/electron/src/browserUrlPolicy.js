@@ -186,6 +186,39 @@ function isLoopbackPreviewUrl(url) {
   return ALLOWED_SCHEMES.has(protocol) && isLoopbackName(hostname);
 }
 
+/**
+ * True if `parsed` is a loopback name on a port in `refusedPorts`, the desktop's own Omnigent
+ * servers. Embedded agent views refuse those ports under each loopback name; other loopback ports,
+ * such as dev servers, stay open. The Mac Chrome path passes no ports, so it does not refuse them.
+ *
+ * @param {URL} parsed
+ * @param {{ has(port: number): boolean } | undefined} refusedPorts
+ */
+function isRefusedLoopbackPort(parsed, refusedPorts) {
+  if (!refusedPorts || !isLoopbackName(parsed.hostname)) return false;
+  const port = parsed.port === "" ? (parsed.protocol === "https:" ? 443 : 80) : Number(parsed.port);
+  return refusedPorts.has(port);
+}
+
+function refusedLoopbackPortVerdict(parsed) {
+  return {
+    ok: false,
+    error: `navigation blocked: ${parsed.host} is an Omnigent server, which browser views cannot open`,
+  };
+}
+
+/** Whether `address` is one of this machine's own interface addresses. */
+function isOwnAddress(ownAddresses, address) {
+  return Boolean(ownAddresses) && ownAddresses.has(String(address).replace(/^\[|\]$/g, ""));
+}
+
+function ownAddressVerdict(hostname) {
+  return {
+    ok: false,
+    error: `navigation blocked: ${hostname} is an address of this machine, which browser views cannot open`,
+  };
+}
+
 /** True if an IP address is in 127.0.0.0/8 or is ::1 (including IPv4-mapped forms). */
 function isLoopbackAddress(address) {
   const canonical = canonicalAddress(address);
@@ -212,10 +245,18 @@ function relativeHostname(hostname) {
  * `{ ok: false, error }`. Never throws — an unparseable URL is a rejection.
  * Judges the URL alone; `checkAgentNavigation` adds DNS resolution.
  *
+ * `refusedLoopbackPorts` holds the ports of the desktop's own Omnigent servers; they stay blocked
+ * under each loopback name, even with `allowLocalhost`. `ownAddresses` holds this machine's
+ * interface addresses, refused like internal ones.
+ *
  * @param {string} url
+ * @param {{ allowLocalhost?: boolean, allowLoopback?: boolean, refusedLoopbackPorts?: { has(port: number): boolean }, ownAddresses?: { has(address: string): boolean } }} [options]
  * @returns {{ ok: true } | { ok: false, error: string, localhostBlocked?: true }}
  */
-function isAgentNavigationAllowed(url, { allowLocalhost = false, allowLoopback = false } = {}) {
+function isAgentNavigationAllowed(
+  url,
+  { allowLocalhost = false, allowLoopback = false, refusedLoopbackPorts, ownAddresses } = {},
+) {
   if (typeof url !== "string" || url.trim() === "") {
     return { ok: false, error: "navigation blocked: empty url" };
   }
@@ -232,6 +273,8 @@ function isAgentNavigationAllowed(url, { allowLocalhost = false, allowLoopback =
     };
   }
   const hostname = parsed.hostname;
+  if (isRefusedLoopbackPort(parsed, refusedLoopbackPorts))
+    return refusedLoopbackPortVerdict(parsed);
   if ((allowLocalhost && isLoopbackName(hostname)) || (allowLoopback && isLoopbackHost(hostname))) {
     return { ok: true };
   }
@@ -241,6 +284,9 @@ function isAgentNavigationAllowed(url, { allowLocalhost = false, allowLoopback =
       error: `navigation blocked: host "${hostname}" is a loopback/internal host`,
       ...(isLoopbackName(hostname) ? { localhostBlocked: true } : {}),
     };
+  }
+  if (isIpLiteral(hostname) && isOwnAddress(ownAddresses, hostname)) {
+    return ownAddressVerdict(hostname);
   }
   return { ok: true };
 }
@@ -262,14 +308,25 @@ async function lookupHostAddresses(hostname) {
  * address it resolves to must be public. Resolution failure blocks.
  *
  * @param {string} url
- * @param {{ allowLocalhost?: boolean, allowLoopback?: boolean, resolveHost?: (hostname: string) => Promise<string[]> }} [options]
+ * @param {{ allowLocalhost?: boolean, allowLoopback?: boolean, refusedLoopbackPorts?: { has(port: number): boolean }, ownAddresses?: { has(address: string): boolean }, resolveHost?: (hostname: string) => Promise<string[]> }} [options]
  * @returns {Promise<{ ok: true } | { ok: false, error: string, localhostBlocked?: true }>}
  */
 async function checkAgentNavigation(
   url,
-  { allowLocalhost = false, allowLoopback = false, resolveHost = lookupHostAddresses } = {},
+  {
+    allowLocalhost = false,
+    allowLoopback = false,
+    refusedLoopbackPorts,
+    ownAddresses,
+    resolveHost = lookupHostAddresses,
+  } = {},
 ) {
-  const verdict = isAgentNavigationAllowed(url, { allowLocalhost, allowLoopback });
+  const verdict = isAgentNavigationAllowed(url, {
+    allowLocalhost,
+    allowLoopback,
+    refusedLoopbackPorts,
+    ownAddresses,
+  });
   if (!verdict.ok) return verdict;
   const { hostname } = new URL(url);
   if ((allowLocalhost && isLoopbackName(hostname)) || isIpLiteral(hostname)) {
@@ -287,7 +344,10 @@ async function checkAgentNavigation(
   if (allowLoopback && addresses.length > 0 && addresses.every(isLoopbackAddress)) {
     return verdict;
   }
-  if (addresses.length === 0 || addresses.some(isInternalAddress)) {
+  if (
+    addresses.length === 0 ||
+    addresses.some((address) => isInternalAddress(address) || isOwnAddress(ownAddresses, address))
+  ) {
     // One message for both cases so the agent can't probe internal DNS.
     return {
       ok: false,
@@ -305,15 +365,24 @@ async function checkAgentNavigation(
  *
  * @param {string} url
  * @param {string | undefined} ip
- * @param {{ allowLocalhost?: boolean, allowLoopback?: boolean }} [options]
+ * @param {{ allowLocalhost?: boolean, allowLoopback?: boolean, refusedLoopbackPorts?: { has(port: number): boolean }, ownAddresses?: { has(address: string): boolean } }} [options]
  * @returns {{ ok: true } | { ok: false, error: string }}
  */
-function isAgentConnectionAllowed(url, ip, { allowLocalhost = false, allowLoopback = false } = {}) {
+function isAgentConnectionAllowed(
+  url,
+  ip,
+  { allowLocalhost = false, allowLoopback = false, refusedLoopbackPorts, ownAddresses } = {},
+) {
   let hostname = "";
+  let parsed = null;
   try {
-    hostname = new URL(url).hostname;
+    parsed = new URL(url);
+    hostname = parsed.hostname;
   } catch {
     // Judge the address alone.
+  }
+  if (allowLocalhost && parsed && isRefusedLoopbackPort(parsed, refusedLoopbackPorts)) {
+    return refusedLoopbackPortVerdict(parsed);
   }
   const loopbackNamesAllowed = allowLocalhost || allowLoopback;
   // Mac Chrome takes "localhost." as "localhost"; the in-app browser's names stay as they are.
@@ -336,7 +405,7 @@ function isAgentConnectionAllowed(url, ip, { allowLocalhost = false, allowLoopba
   }
   // The Mac's own loopback, under any name that led there (`allowLoopback`).
   if (allowLoopback && isLoopbackAddress(ip)) return { ok: true };
-  if (isInternalAddress(ip)) {
+  if (isInternalAddress(ip) || isOwnAddress(ownAddresses, ip)) {
     return {
       ok: false,
       error: `navigation blocked: host "${hostname}" connected to a non-public address`,
@@ -401,6 +470,9 @@ module.exports = {
   isAgentNavigationAllowed,
   checkAgentNavigation,
   isAgentConnectionAllowed,
+  isRefusedLoopbackPort,
+  isOwnAddress,
+  canonicalAddress,
   isProxyAddress,
   isLoopbackPreviewUrl,
   isDirectOnly,
