@@ -6,12 +6,12 @@ from importlib import import_module
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
 from omnigent.db.cockroachdb import _crdb_server_version, _prepare_crdb_schema_transaction
-from omnigent.db.utils import _build_alembic_config, get_or_create_engine
+from omnigent.db.utils import get_or_create_engine
+from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
 
 _TABLE = "session_permissions"
 _CHECK = "ck_session_permissions_level"
@@ -23,16 +23,6 @@ _CONVERSATION = bytes([7]) * 16
 _OTHER_CONVERSATION = bytes([8]) * 16
 # A MySQL CHECK violation is an OperationalError (3819); other backends raise IntegrityError.
 _CHECK_VIOLATION = (sa.exc.IntegrityError, sa.exc.OperationalError)
-
-
-def _migrate(engine: sa.Engine, revision: str, *, downgrade: bool = False) -> None:
-    config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
-    with engine.connect() as connection:
-        if engine.dialect.name == "cockroachdb":
-            _prepare_crdb_schema_transaction(connection, _crdb_server_version(engine))
-        config.attributes["connection"] = connection
-        (command.downgrade if downgrade else command.upgrade)(config, revision)
-        connection.commit()
 
 
 def _insert(
@@ -116,7 +106,7 @@ def test_comment_level_round_trips_through_migration(db_uri: str) -> None:
 
         sa.event.listen(engine, "before_cursor_execute", explain)
         try:
-            _migrate(engine, _PREVIOUS, downgrade=True)
+            _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
         finally:
             sa.event.remove(engine, "before_cursor_execute", explain)
         if engine.dialect.name == "mysql":
@@ -140,13 +130,13 @@ def test_comment_level_round_trips_through_migration(db_uri: str) -> None:
         with pytest.raises(_CHECK_VIOLATION):
             _insert(engine, [(0, "rejected@example.com", 5)])
 
-        _migrate(engine, _REVISION)
+        _migrate_on_one_connection(engine, _REVISION)
         _insert(engine, [(0, "second-commenter@example.com", 5)])
         assert _levels(engine)[(0, "second-commenter@example.com", _CONVERSATION)] == 5
         with pytest.raises(_CHECK_VIOLATION):
             _insert(engine, [(0, "unknown@example.com", 6)])
     finally:
-        _migrate(engine, "head")
+        _migrate_on_one_connection(engine, "head")
 
 
 def test_upgrade_resumes_after_the_constraint_was_dropped(db_uri: str) -> None:
@@ -157,16 +147,17 @@ def test_upgrade_resumes_after_the_constraint_was_dropped(db_uri: str) -> None:
             "SQLite replaces the table with a temporary copy; the interruption tests cover it"
         )
     try:
-        _migrate(engine, _PREVIOUS, downgrade=True)
+        _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
         with engine.connect() as connection:
-            # Prepare like _migrate: CockroachDB 23.2 needs a SERIALIZABLE schema
-            # transaction, and preparation may commit, so not inside begin().
+            # Prepare like _migrate_on_one_connection: CockroachDB 23.2 needs a
+            # SERIALIZABLE schema transaction, and preparation may commit, so not
+            # inside begin().
             if engine.dialect.name == "cockroachdb":
                 _prepare_crdb_schema_transaction(connection, _crdb_server_version(engine))
             connection.execute(sa.text(f"ALTER TABLE {_TABLE} DROP CONSTRAINT {_CHECK}"))
             connection.commit()
 
-        _migrate(engine, _REVISION)
+        _migrate_on_one_connection(engine, _REVISION)
 
         checks = {c["name"] for c in sa.inspect(engine).get_check_constraints(_TABLE)}
         assert _CHECK in checks
@@ -175,7 +166,7 @@ def test_upgrade_resumes_after_the_constraint_was_dropped(db_uri: str) -> None:
         with pytest.raises(_CHECK_VIOLATION):
             _insert(engine, [(0, "unknown@example.com", 6)])
     finally:
-        _migrate(engine, "head")
+        _migrate_on_one_connection(engine, "head")
 
 
 @pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
@@ -205,7 +196,7 @@ def test_interrupted_downgrade_resumes_without_touching_other_grants(db_uri: str
         sa.event.listen(engine, "before_cursor_execute", fail_second_batch)
         try:
             with pytest.raises(RuntimeError, match="interrupted second batch"):
-                _migrate(engine, _PREVIOUS, downgrade=True)
+                _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
         finally:
             sa.event.remove(engine, "before_cursor_execute", fail_second_batch)
         partial = _levels(engine)
@@ -216,7 +207,7 @@ def test_interrupted_downgrade_resumes_without_touching_other_grants(db_uri: str
         assert commenters.count(1) == batch_size
         assert commenters.count(5) == len(commenters) - batch_size == batch_size + 3
 
-        _migrate(engine, _PREVIOUS, downgrade=True)
+        _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
 
         expected = {
             (ws, user, _CONVERSATION): 1 if level == 5 else level for ws, user, level in seeded
@@ -225,7 +216,7 @@ def test_interrupted_downgrade_resumes_without_touching_other_grants(db_uri: str
         with pytest.raises(_CHECK_VIOLATION):
             _insert(engine, [(0, "rejected@example.com", 5)])
     finally:
-        _migrate(engine, "head")
+        _migrate_on_one_connection(engine, "head")
 
 
 def _revision(engine: sa.Engine) -> str:
@@ -243,7 +234,7 @@ def test_upgrade_retries_after_interruption_before_rename(db_uri: str) -> None:
         (0, "editor@example.com", 2),
     ]
     try:
-        _migrate(engine, _PREVIOUS, downgrade=True)
+        _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
         _insert(engine, seeded)
 
         def interrupt_before_rename(conn, cursor, statement, parameters, context, executemany):
@@ -253,14 +244,14 @@ def test_upgrade_retries_after_interruption_before_rename(db_uri: str) -> None:
         sa.event.listen(engine, "before_cursor_execute", interrupt_before_rename)
         try:
             with pytest.raises(RuntimeError, match="interrupted before rename"):
-                _migrate(engine, _REVISION)
+                _migrate_on_one_connection(engine, _REVISION)
         finally:
             sa.event.remove(engine, "before_cursor_execute", interrupt_before_rename)
         # The rollback must discard the temporary copy, or the retry collides with it.
         assert _TEMP_TABLE not in sa.inspect(engine).get_table_names()
         assert _revision(engine) == _PREVIOUS
 
-        _migrate(engine, _REVISION)
+        _migrate_on_one_connection(engine, _REVISION)
 
         assert _revision(engine) == _REVISION
         assert _levels(engine) == {(ws, user, _CONVERSATION): level for ws, user, level in seeded}
@@ -268,7 +259,7 @@ def test_upgrade_retries_after_interruption_before_rename(db_uri: str) -> None:
         with pytest.raises(_CHECK_VIOLATION):
             _insert(engine, [(0, "unknown@example.com", 6)])
     finally:
-        _migrate(engine, "head")
+        _migrate_on_one_connection(engine, "head")
 
 
 def test_downgrade_retries_after_interruption_before_rename(db_uri: str) -> None:
@@ -290,14 +281,14 @@ def test_downgrade_retries_after_interruption_before_rename(db_uri: str) -> None
         sa.event.listen(engine, "before_cursor_execute", interrupt_before_rename)
         try:
             with pytest.raises(RuntimeError, match="interrupted before rename"):
-                _migrate(engine, _PREVIOUS, downgrade=True)
+                _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
         finally:
             sa.event.remove(engine, "before_cursor_execute", interrupt_before_rename)
         # The rollback must discard the temporary copy, or the retry collides with it.
         assert _TEMP_TABLE not in sa.inspect(engine).get_table_names()
         assert _revision(engine) == _REVISION
 
-        _migrate(engine, _PREVIOUS, downgrade=True)
+        _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
 
         assert _revision(engine) == _PREVIOUS
         expected = {
@@ -307,4 +298,4 @@ def test_downgrade_retries_after_interruption_before_rename(db_uri: str) -> None
         with pytest.raises(_CHECK_VIOLATION):
             _insert(engine, [(0, "rejected@example.com", 5)])
     finally:
-        _migrate(engine, "head")
+        _migrate_on_one_connection(engine, "head")
