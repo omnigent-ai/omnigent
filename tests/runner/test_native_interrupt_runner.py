@@ -224,7 +224,12 @@ def _install_agy_rpc(
         "resolve_language_server_port",
         lambda *_args, **_kw: None if outcome == "missing-port" else 52548,
     )
-    monkeypatch.setattr(interrupt_mod, "_ANTIGRAVITY_INTERRUPT_DEADLINE_S", 0.25)
+    if outcome == "still-running":
+        # Only the timeout case needs a shortened budget.
+        monkeypatch.setattr(interrupt_mod, "_ANTIGRAVITY_INTERRUPT_DEADLINE_S", 0.25)
+    elif outcome == "stopped":
+        # The fake is idle immediately after cancel; no real polling delay is needed.
+        monkeypatch.setattr(interrupt, "_STOP_POLL_INTERVAL_S", 0.0)
     return methods
 
 
@@ -267,6 +272,12 @@ async def test_antigravity_interrupt_presses_cancel_then_hands_back_the_turn(
         0 if outcome in {"idle", "missing-port"} else 1
     )
     assert ("antigravity native stop: RPC confirmed IDLE" in caplog.text) is (outcome == "stopped")
+    if outcome == "stopped":
+        assert methods == [
+            "GetAllCascadeTrajectories",
+            "CancelCascadeInvocation",
+            "GetAllCascadeTrajectories",
+        ]
     assert "HandleCascadeUserInteraction" not in methods
 
 
@@ -321,7 +332,7 @@ async def test_confirm_native_stop_reports_agy_still_running_after_the_cancel(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("elapsed_s", [0.0, 0.08, 1.0], ids=["early", "late", "expired"])
+@pytest.mark.parametrize("elapsed_s", [0.0, 3.5, 5.0], ids=["early", "late", "expired"])
 async def test_confirm_native_stop_fits_in_the_servers_interrupt_wait(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, elapsed_s: float
 ) -> None:
@@ -340,13 +351,13 @@ async def test_confirm_native_stop_fits_in_the_servers_interrupt_wait(
     began = time.monotonic() - elapsed_s
     response = await runner.confirm_native_stop("antigravity-native", "conv_agy", began=began)
     assert response is not None
-    if elapsed_s >= 0.25:
+    if elapsed_s >= interrupt_mod._ANTIGRAVITY_INTERRUPT_DEADLINE_S:
         assert response.status_code == 503
         assert methods == []
     else:
         assert response.status_code == 204
         assert methods.count("CancelCascadeInvocation") == 1
-        assert time.monotonic() - began < 0.25
+        assert time.monotonic() - began < interrupt_mod._ANTIGRAVITY_INTERRUPT_DEADLINE_S
 
 
 @pytest.mark.asyncio
