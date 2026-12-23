@@ -18,7 +18,7 @@ import { createProjectFolder } from "@/lib/projectFolder";
 import type { Project } from "@/lib/projectsApi";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
 import { queueProjectSetup } from "@/projectHome/FactorySetupProject";
-import { friendlyDirectoryError, friendlyProjectError } from "@/shell/NewProjectButton";
+import { friendlyDirectoryError, friendlyProjectError } from "@/shell/projectCreationErrors";
 
 export interface HomeProjectDraft {
   /** The starter card's title, which marks the chosen card. */

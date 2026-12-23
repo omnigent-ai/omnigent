@@ -158,6 +158,9 @@ class SessionInitLaunch:
 
     state: LaunchWindowState = LaunchWindowState.UNREAD
     auto_compact_window: int | None = None
+    permission_labels: dict[str, str] | None = None
+    permission_launch_args: list[str] | None = None
+    permission_error: Exception | None = None
 
 
 def with_launch_window(payload: dict[str, object], launch: SessionInitLaunch) -> dict[str, object]:
@@ -166,6 +169,8 @@ def with_launch_window(payload: dict[str, object], launch: SessionInitLaunch) ->
     A launch that wasn't read keeps the labels the payload was built with, so a failed
     lookup falls back to the stored window.
     """
+    if launch.permission_error is not None:
+        raise launch.permission_error
     envelope = payload.get(SESSION_INIT_PAYLOAD_KEY)
     if launch.state is LaunchWindowState.UNREAD or not isinstance(envelope, dict):
         return payload
@@ -173,13 +178,25 @@ def with_launch_window(payload: dict[str, object], launch: SessionInitLaunch) ->
     if not isinstance(snapshot, dict):
         return payload
     labels = dict(snapshot.get("labels", {}))
+    labels.update(launch.permission_labels or {})
     if launch.state is LaunchWindowState.DISABLED or launch.auto_compact_window is None:
         labels.pop(AUTO_COMPACT_WINDOW_LABEL_KEY, None)
     else:
         labels[AUTO_COMPACT_WINDOW_LABEL_KEY] = str(launch.auto_compact_window)
     return {
         **payload,
-        SESSION_INIT_PAYLOAD_KEY: {**envelope, "snapshot": {**snapshot, "labels": labels}},
+        SESSION_INIT_PAYLOAD_KEY: {
+            **envelope,
+            "snapshot": {
+                **snapshot,
+                "labels": labels,
+                **(
+                    {"terminal_launch_args": launch.permission_launch_args}
+                    if launch.permission_launch_args is not None
+                    else {}
+                ),
+            },
+        },
     }
 
 

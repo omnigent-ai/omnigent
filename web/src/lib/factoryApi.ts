@@ -1,8 +1,9 @@
 // Typed client for Factory board routes. Callers must pass the server feature and project gates.
 
+import { toast } from "sonner";
 import { type AuthenticatedRequestInit, authenticatedFetch } from "./identity";
 import { managerSetupFetch } from "./managerRouting";
-import { getApiBasePath } from "./basePath";
+import { getApiBasePath, withBasePath } from "./basePath";
 import { getOmnigentServerIdentity } from "./host";
 import { formatSessionCostUsd } from "./formatCost";
 import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
@@ -284,6 +285,7 @@ export interface TicketAsk {
   /** `question`, or the sign-off it waits on. */
   reason: string;
   question: string | null;
+  options?: string[];
   /** The people the server routed it to. */
   responders?: string[];
   /** Where its `ask` event sits in the ticket's activity. */
@@ -376,14 +378,6 @@ export interface TicketEvent {
 export interface TicketSession {
   session_id: string;
   involvement: string | null;
-}
-
-/** A linked session with its card name and role id, both null when the viewer can't read it. */
-export interface NamedTicketSession extends TicketSession {
-  name: string | null;
-  identity_id: string | null;
-  /** Hidden from the viewer, unlike a session with no name; older servers leave it out. */
-  redacted?: boolean;
 }
 
 /**
@@ -518,9 +512,7 @@ export interface TicketEdit {
 
 /** Query keys: a project's board, and each ticket with its activity, refresh as a whole. */
 export const factoryKeys = {
-  memoryEntries: (projectId: string) => ["factory", projectId, "memory-entries"] as const,
-  memoryEntry: (projectId: string, path: string | null) =>
-    ["factory", projectId, "memory-entry", path] as const,
+  memory: (projectId: string) => ["factory", projectId, "memory"] as const,
   identities: (projectId: string) => ["factory", projectId, "identities"] as const,
   optIn: (projectId: string) => ["factory", projectId, "opt-in"] as const,
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
@@ -652,8 +644,6 @@ export function factoryFilesUnsupported(error: unknown): boolean {
 
 const PAGE = 50;
 export const TICKET_EVENTS_PAGE_SIZE = PAGE;
-/** Linked sessions an agent tooltip names; the server's largest ticket page. */
-const TICKET_SESSION_NAMES = 100;
 
 function projectPath(projectId: string, rest = ""): string {
   return `/v1/projects/${encodeURIComponent(projectId)}${rest}`;
@@ -767,11 +757,12 @@ export function listFactoryMemoryEntries(
   projectId: string,
   pageToken: string | null,
   signal?: AbortSignal,
+  pathPrefix = "/",
 ): Promise<FactoryMemoryPage> {
   return request(
     projectPath(
       projectId,
-      `/memory/entries${query({ path_prefix: "/", page_size: 50, page_token: pageToken })}`,
+      `/memory/entries${query({ path_prefix: pathPrefix, page_size: 50, page_token: pageToken })}`,
     ),
     { signal },
   );
@@ -783,6 +774,38 @@ export function getFactoryMemoryEntry(
   signal?: AbortSignal,
 ): Promise<FactoryMemoryEntry> {
   return request(projectPath(projectId, `/memory/entry${query({ path })}`), { signal });
+}
+
+export function searchFactoryMemoryEntries(
+  projectId: string,
+  text: string,
+  pageToken: string | null,
+  signal?: AbortSignal,
+): Promise<{ hits: FactoryMemoryPage["entries"]; next_page_token: string | null }> {
+  return request(projectPath(projectId, "/memory/search"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ query: text, path_prefix: "/", limit: 50, page_token: pageToken }),
+    retryRateLimited: true,
+    signal,
+  });
+}
+
+export function saveFactoryMemoryEntry(projectId: string, path: string, text: string) {
+  return send<FactoryMemoryEntry>(
+    projectPath(projectId, "/memory/entry"),
+    "PUT",
+    { path, text },
+    false,
+    { retryRateLimited: false },
+  );
+}
+
+export function deleteFactoryMemoryEntry(projectId: string, path: string) {
+  return request<{ deleted: boolean }>(projectPath(projectId, `/memory/entry${query({ path })}`), {
+    method: "DELETE",
+    retryRateLimited: false,
+  });
 }
 
 export async function updateWorkRules(
@@ -1111,20 +1134,6 @@ export function listTicketSessions(
   return request(ticketPath(projectId, ticketId, `/sessions${query({ after, limit: PAGE })}`));
 }
 
-/** The first page of the ticket's linked sessions, named as its card names them. */
-export function listTicketSessionNames(
-  projectId: string,
-  ticketId: string,
-): Promise<Page<NamedTicketSession>> {
-  return request(
-    ticketPath(
-      projectId,
-      ticketId,
-      `/sessions${query({ limit: TICKET_SESSION_NAMES, names: "true" })}`,
-    ),
-  );
-}
-
 export interface TicketSignOffs {
   membership?: string | null;
   approvals?: {
@@ -1385,6 +1394,8 @@ export interface IdentitySessionStart {
   identity_id: string;
   session_id: string;
   created: boolean;
+  previous_session_id?: string;
+  session_notice?: string;
 }
 
 /** The Lead's id in the API. */
@@ -1626,20 +1637,41 @@ export function deleteIdentity(
  * The route takes no body: the identity is in the path, and the server applies
  * only the identity's own settings.
  */
-export function startIdentitySession(
+export async function startIdentitySession(
   projectId: string,
   identityId: string,
 ): Promise<IdentitySessionStart> {
   // Before a routing refusal, Start only makes idempotent repairs to stale sessions and
   // role agents. A resend repeats them harmlessly, just like a second click.
-  return request(identityPath(projectId, identityId, "/session"), { method: "POST" }, true);
+  const started = await request<IdentitySessionStart>(
+    identityPath(projectId, identityId, "/session"),
+    { method: "POST" },
+    true,
+  );
+  const previousSessionId = started.previous_session_id;
+  if (started.session_notice) {
+    toast.info(started.session_notice, {
+      ...(previousSessionId && {
+        action: {
+          label: "Open previous session",
+          onClick: () => window.location.assign(previousSessionHref(previousSessionId)),
+        },
+      }),
+    });
+  }
+  return started;
+}
+
+/** The previous session's page, under the deployment's base path. */
+export function previousSessionHref(sessionId: string): string {
+  return withBasePath(`/c/${encodeURIComponent(sessionId)}`);
 }
 
 export function stopIdentitySession(
   projectId: string,
   identityId: string,
 ): Promise<{ session_id: string | null; stopped: boolean }> {
-  // Archive routing refusals precede writes, so the bounded setup replay is safe here too.
+  // Stop routing refusals precede writes, so the bounded setup replay is safe here too.
   return request(identityPath(projectId, identityId, "/session/stop"), { method: "POST" }, true);
 }
 
@@ -1688,8 +1720,49 @@ export function setReviewStage(projectId: string, stageId: string): Promise<Fact
 }
 
 /** Link or unlink the Space shown in the project's Home tab (the owner, in person). */
-export function setHomeSpace(projectId: string, spaceId: string | null): Promise<FactorySettings> {
-  return send(projectPath(projectId, "/factory/settings"), "PATCH", { home_space_id: spaceId });
+export async function setHomeSpace(
+  projectId: string,
+  spaceId: string | null,
+  expectedHomeSpaceId?: string,
+): Promise<FactorySettings> {
+  const path = projectPath(projectId, "/factory/settings");
+  const res = await authenticatedFetch(path, {
+    method: "PATCH",
+    retryRateLimited: true,
+    replaces: `factory-project:${projectId}:home_space`,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      home_space_id: spaceId,
+      ...(expectedHomeSpaceId === undefined ? {} : { expected_home_space_id: expectedHomeSpaceId }),
+    }),
+  });
+  if (
+    spaceId === null &&
+    expectedHomeSpaceId !== undefined &&
+    (await refusesExpectedHomeSpace(res))
+  ) {
+    return setHomeSpace(projectId, null);
+  }
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  return res.json() as Promise<FactorySettings>;
+}
+
+/** Older servers reject the conditional unlink field before applying any changes. */
+async function refusesExpectedHomeSpace(res: Response): Promise<boolean> {
+  if (res.status !== 422) return false;
+  const body = (await res
+    .clone()
+    .json()
+    .catch(() => null)) as { detail?: unknown } | null;
+  return (
+    Array.isArray(body?.detail) &&
+    body.detail.some(
+      (issue: { type?: unknown; loc?: unknown }) =>
+        issue?.type === "extra_forbidden" &&
+        Array.isArray(issue.loc) &&
+        issue.loc.at(-1) === "expected_home_space_id",
+    )
+  );
 }
 
 /** Files and ticket attachments share the project's authorized content endpoint. */

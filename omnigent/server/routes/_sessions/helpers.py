@@ -339,6 +339,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _unbound_managed_launch_tasks,
     build_policy_engine,
     deny_sentinel,
+    genie_permission_turn_fields,
     get_agent_cache,
     get_caps,
     get_server_host_registry,
@@ -3505,12 +3506,13 @@ async def _persist_external_permission_mode_change(
     """
     Persist a pane-observed claude-native permission mode as a session label.
 
-    A pane report is not an owner action. It may update the displayed mode,
+    For ordinary sessions a pane report is not an owner action. It may update the displayed mode,
     report ``unknown`` after the debounce, and persist a downgrade to a safe
     mode (``default``/``plan``). It never writes the owner launch memory or an
     approval-skipping launch mode, which only an authenticated owner action
     grants. A failed revision compare-and-set raises a conflict so the forwarder
     retries, and the launch-args write re-reads the row first.
+    Identity roles persist only observed narrowing of their stored approval-asking mode.
 
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
     :param conv: Conversation row for ``session_id`` at the route boundary.
@@ -3536,6 +3538,8 @@ async def _persist_external_permission_mode_change(
             code=ErrorCode.INVALID_INPUT,
         )
     from omnigent.factory.role_launch import (
+        ROLE_PERMISSION_MODE_LABEL_KEY,
+        role_observed_permission_args,
         role_permission_args,
         role_relaunch_args,
         role_requires_approval,
@@ -3580,17 +3584,25 @@ async def _persist_external_permission_mode_change(
                 )
             _publish_permission_mode(session_id, mode)
         return
-    # An observed mode may update the displayed mode and persist a downgrade to a
-    # safe mode. Owner launch memory and approval-skipping launch args are never
-    # written from a pane observation.
+    # Observations may narrow a role; only the owner picker may persist escalation.
     merged_args = _merge_claude_permission_launch_args(
         conv.terminal_launch_args,
         mode,
         add_if_missing=not initial_observation,
     )
+    identity_role = (
+        PROJECT_IDENTITY_LABEL_KEY in conv.labels and conv.parent_conversation_id is None
+    )
+    if identity_role:
+        merged_args = role_observed_permission_args(
+            "claude-native", conv.labels, conv.terminal_launch_args, mode
+        )
     labels_to_set: dict[str, str] = {
         _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY: secrets.token_hex(16)
     }
+    if identity_role and merged_args != conv.terminal_launch_args:
+        labels_to_set[_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY] = mode
+        labels_to_set[ROLE_PERMISSION_MODE_LABEL_KEY] = mode
     if conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY) != mode:
         labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY] = mode
     changed = await asyncio.to_thread(
@@ -3650,16 +3662,27 @@ async def _persist_external_codex_approval_mode_change(
             code=ErrorCode.INVALID_INPUT,
         )
     from omnigent.factory.role_launch import (
+        ROLE_PERMISSION_CONFIG_LABEL_KEY,
+        ROLE_PERMISSION_MODE_LABEL_KEY,
         role_codex_report_args,
+        role_observed_permission_args,
         role_permission_args,
         role_relaunch_args,
         role_requires_approval,
     )
+    from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 
     is_role = role_requires_approval(conv.labels)
     if is_role and raw_mode is not None:
         role_permission_args("codex-native", raw_mode)
+        if (
+            raw_args is None
+            and PROJECT_IDENTITY_LABEL_KEY in conv.labels
+            and conv.parent_conversation_id is None
+        ):
+            raw_args = role_permission_args("codex-native", raw_mode)
 
+    terminal_launch_args = conv.terminal_launch_args
     if raw_args is not None:
         if not isinstance(raw_args, list):
             raise OmnigentError(
@@ -3685,13 +3708,47 @@ async def _persist_external_codex_approval_mode_change(
             terminal_launch_args = role_relaunch_args(
                 "codex-native", conv.labels, terminal_launch_args
             )
+            if PROJECT_IDENTITY_LABEL_KEY in conv.labels and conv.parent_conversation_id is None:
+                observed_mode = next(
+                    mode
+                    for mode, canonical in PERMISSION_LAUNCH_ARGS["codex-native"].items()
+                    if canonical == terminal_launch_args
+                )
+                terminal_launch_args = role_observed_permission_args(
+                    "codex-native", conv.labels, conv.terminal_launch_args, observed_mode
+                )
         if conv.terminal_launch_args != terminal_launch_args:
-            await asyncio.to_thread(
-                conversation_store.update_conversation,
-                session_id,
-                terminal_launch_args=terminal_launch_args,
-            )
+            if is_role:
+                changed = await asyncio.to_thread(
+                    conversation_store.set_labels_if_match,
+                    session_id,
+                    {},
+                    {},
+                    terminal_launch_args=terminal_launch_args,
+                    expected_terminal_launch_args=conv.terminal_launch_args,
+                )
+                if not changed:
+                    return
+            else:
+                await asyncio.to_thread(
+                    conversation_store.update_conversation,
+                    session_id,
+                    terminal_launch_args=terminal_launch_args,
+                )
+    identity_role = (
+        PROJECT_IDENTITY_LABEL_KEY in conv.labels and conv.parent_conversation_id is None
+    )
+    launch_labels = {}
+    if identity_role and ROLE_PERMISSION_CONFIG_LABEL_KEY in conv.labels and raw_args is not None:
+        for mode, canonical in PERMISSION_LAUNCH_ARGS["codex-native"].items():
+            if canonical == terminal_launch_args:
+                launch_labels[ROLE_PERMISSION_MODE_LABEL_KEY] = mode
+                break
     if raw_mode is None:
+        if launch_labels and any(
+            conv.labels.get(key) != value for key, value in launch_labels.items()
+        ):
+            await asyncio.to_thread(conversation_store.set_labels, session_id, launch_labels)
         return
     if raw_mode not in CODEX_NATIVE_PERMISSION_VALUES:
         raise OmnigentError(
@@ -3699,12 +3756,14 @@ async def _persist_external_codex_approval_mode_change(
             f"{sorted(CODEX_NATIVE_PERMISSION_VALUES)}; got {raw_mode!r}",
             code=ErrorCode.INVALID_INPUT,
         )
-    if conv.labels.get(_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY) == raw_mode:
+    if conv.labels.get(_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY) == raw_mode and all(
+        conv.labels.get(key) == value for key, value in launch_labels.items()
+    ):
         return
     await asyncio.to_thread(
         conversation_store.set_labels,
         session_id,
-        {_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY: raw_mode},
+        {_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY: raw_mode, **launch_labels},
     )
     _publish_codex_approval_mode(session_id, raw_mode)
 
@@ -9012,7 +9071,9 @@ async def _proxy_get_session_resources_to_runner(
         ) from exc
 
 
-def _native_coding_agent_for_session(conv: Conversation) -> NativeCodingAgent | None:
+def _native_coding_agent_for_session(
+    conv: Conversation, *, agent: Agent | None = None
+) -> NativeCodingAgent | None:
     """
     Resolve native terminal metadata for a session, by wrapper label OR harness.
 
@@ -9035,6 +9096,7 @@ def _native_coding_agent_for_session(conv: Conversation) -> NativeCodingAgent | 
       harnesses resolve to ``None``.
 
     :param conv: Conversation row for the target session.
+    :param agent: The session's already-loaded agent, when available.
     :returns: The :class:`NativeCodingAgent` for the session's harness, or
         ``None`` when it is not a native terminal harness.
     """
@@ -9042,7 +9104,8 @@ def _native_coding_agent_for_session(conv: Conversation) -> NativeCodingAgent | 
     native_agent = native_coding_agent_for_wrapper_label(wrapper)
     if native_agent is not None:
         return native_agent
-    return native_coding_agent_for_harness(_resolve_harness(conv))
+    harness = _resolve_harness(conv, agent=agent) if agent is not None else _resolve_harness(conv)
+    return native_coding_agent_for_harness(harness)
 
 
 def _native_terminal_name_for_harness(harness: str) -> str:
@@ -9597,6 +9660,27 @@ async def _forward_session_change_to_runner_impl(
     return _RunnerForwardResult(status_code=resp.status_code, body=resp.text)
 
 
+async def _session_change_runner_resolvable(
+    session_id: str,
+    runner_router: Any,
+) -> bool:
+    """
+    Whether :func:`_forward_session_change_to_runner` would find a runner.
+
+    Separates "no runner bound yet" (e.g. the sandbox is still starting, so the
+    next spawn reads the persisted value) from a forward that failed in transit.
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+    :param runner_router: The session's ``RunnerRouter``, or ``None``.
+    :returns: ``True`` when a runner client resolves for the session.
+    """
+    from omnigent.runtime import get_runner_client
+
+    if await _get_runner_client(session_id, runner_router) is not None:
+        return True
+    return get_runner_client() is not None
+
+
 async def _stop_session_via_runner(*args: Any, **kwargs: Any) -> bool:
     """Call-time proxy so a facade patch of this symbol is honored here."""
     from omnigent.server.routes import sessions as _facade
@@ -9607,6 +9691,8 @@ async def _stop_session_via_runner(*args: Any, **kwargs: Any) -> bool:
 async def _stop_session_via_runner_impl(
     session_id: str,
     runner_router: Any,
+    *,
+    conversation: Conversation | None = None,
 ) -> bool:
     """
     Forward a ``stop_session`` request to the bound runner, surfacing
@@ -9622,8 +9708,8 @@ async def _stop_session_via_runner_impl(
     helper therefore raises on a transport error or non-2xx runner
     response.
 
-    Runner-client resolution mirrors the best-effort helper's fallback
-    chain: prefer the per-session router binding, fall back to the
+    Without a supplied conversation, resolution mirrors the best-effort
+    helper's fallback chain: prefer the per-session router binding, fall back to the
     global runner client (in-process / test setups). When neither
     resolves to a client there is no live runner bound — the session is
     not running on any runner, so the stop is a no-op success and this
@@ -9635,6 +9721,7 @@ async def _stop_session_via_runner_impl(
         ``"conv_abc123"``.
     :param runner_router: The session's ``RunnerRouter`` (may be
         ``None`` in tests / in-process setups).
+    :param conversation: Pin control routing to this validated binding, without fallback.
     :returns: ``True`` if the stop was delivered to a runner (2xx),
         ``False`` if no runner client resolved (nothing forwarded).
     :raises OmnigentError: ``RUNNER_UNAVAILABLE`` (HTTP 503) if the
@@ -9645,8 +9732,13 @@ async def _stop_session_via_runner_impl(
     """
     from omnigent.runtime import get_runner_client
 
-    runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
-    if runner_client is None:
+    if conversation is None:
+        runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
+    else:
+        runner_client = await _get_runner_client(
+            session_id, runner_router, conversation=conversation, for_control=True
+        )
+    if runner_client is None and conversation is None:
         runner_client = cast("httpx.AsyncClient | None", get_runner_client())
     if runner_client is None:
         return False
@@ -10112,6 +10204,7 @@ async def _dispatch_skill_slash_command_to_runner(
     created_by: str | None,
     legacy_skill_names: Mapping[str, str] | None = None,
     startup_input: StartupInputContext | None = None,
+    runs_genie: bool = False,
 ) -> str:
     """
     Persist a skill slash command and forward hidden skill context.
@@ -10256,6 +10349,7 @@ async def _dispatch_skill_slash_command_to_runner(
     # time and never forwarded verbatim.
     if conv.harness_override is not None and conv.harness_override != "auto":
         runner_body["harness_override"] = conv.harness_override
+    runner_body.update(genie_permission_turn_fields(conv, runs_genie=runs_genie))
 
     try:
         await runner_client.post(
@@ -12378,34 +12472,51 @@ def _session_model_and_context_window(
     return model, window
 
 
-def _session_live_permission_mode(conv: Conversation) -> tuple[str, str] | None:
+def _session_live_permission_mode(
+    conv: Conversation, *, agent: Agent | None = None
+) -> tuple[str, str] | None:
     """
-    The harness and permission mode a Claude Code session is running in now.
+    The harness and permission mode a Claude Code, Codex or Genie session reports.
 
-    The mode label tracks switches made after launch, so it wins over the launch
-    flags it may have replaced. Other harnesses, Codex included, report nothing:
-    their recorded mode can go stale or be left to config, so it isn't passed on.
+    Claude Code's reported mode wins over launch flags, while Codex's preset counts
+    only when launch settings agree. Genie names its mode in its launch flags.
 
     :param conv: The session row, e.g. a sub-agent's parent.
+    :param agent: The session's already-loaded agent, when available.
     :returns: ``(harness, mode)``, e.g. ``("claude-native", "auto")``, or ``None``
-        when the session isn't a Claude Code session with a known mode.
+        when the session has no supported, known mode.
     """
     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
+    from omnigent.native.permission_modes import genie_permission_mode_from_launch_args
+    from omnigent.server.scheduled.harness_settings import codex_confirmed_permission_mode
 
-    mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
-    if mode == "unknown":
-        mode = "default"
-    mode = mode or claude_launch_permission_mode(list(conv.terminal_launch_args or []))
-    if not mode:
+    claude_mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+    if claude_mode == "unknown":
+        claude_mode = "default"
+    claude_mode = claude_mode or claude_launch_permission_mode(
+        list(conv.terminal_launch_args or [])
+    )
+    codex_mode = codex_confirmed_permission_mode(conv)
+    genie_mode = genie_permission_mode_from_launch_args(conv.terminal_launch_args)
+    if not claude_mode and not codex_mode and genie_mode is None:
         return None
-    native_agent = _native_coding_agent_for_session(conv)
-    if native_agent is None or native_agent.harness != _CLAUDE_NATIVE_HARNESS:
-        return None
-    return _CLAUDE_NATIVE_HARNESS, mode
+    native_agent = _native_coding_agent_for_session(conv, agent=agent)
+    if native_agent is None:
+        # Genie isn't a native CLI; its flag names the harness, as only Genie reads it.
+        return ("genie", genie_mode) if genie_mode is not None else None
+    if native_agent.harness == _CODEX_NATIVE_HARNESS and codex_mode:
+        return _CODEX_NATIVE_HARNESS, codex_mode
+    if native_agent.harness == _CLAUDE_NATIVE_HARNESS and claude_mode:
+        return _CLAUDE_NATIVE_HARNESS, claude_mode
+    return None
 
 
 def _inherited_parent_permission_launch_args(
-    parent: Conversation | None, harness: str | None, spec: AgentSpec | None
+    parent: Conversation | None,
+    harness: str | None,
+    spec: AgentSpec | None,
+    *,
+    parent_agent: Agent | None = None,
 ) -> list[str] | None:
     """
     Launch args that start a sub-agent in the closest match to its parent's mode.
@@ -12416,6 +12527,7 @@ def _inherited_parent_permission_launch_args(
     :param parent: The child's parent session, or ``None``.
     :param harness: The child's canonical harness, e.g. ``"codex-native"``.
     :param spec: The child's own agent spec, when it loaded.
+    :param parent_agent: The parent's already-loaded agent, when available.
     :returns: The CLI args, or ``None`` to keep the harness default.
     """
     if parent is None or harness is None:
@@ -12423,7 +12535,7 @@ def _inherited_parent_permission_launch_args(
     if spec is not None and _spec_harness(spec) == harness:
         if any(spec.executor.config.get(key) is not None for key in SPEC_PERMISSION_MODE_KEYS):
             return None
-    live = _session_live_permission_mode(parent)
+    live = _session_live_permission_mode(parent, agent=parent_agent)
     if live is None:
         return None
     mode = inherited_permission_mode(live[0], live[1], harness)
@@ -12714,8 +12826,7 @@ def _reject_server_reserved_label_seed(
         AUTO_COMPACT_WINDOW_LABEL_KEY,
         FACTORY_STARTED_BY_LABEL_KEY,
         FACTORY_STOPPED_BY_LABEL_KEY,
-        PROJECT_IDENTITY_PENDING_LABEL_KEY,
-        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+        PROJECT_IDENTITY_LABEL_KEYS,
     )
 
     for key in (FACTORY_STARTED_BY_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY):
@@ -12726,14 +12837,7 @@ def _reject_server_reserved_label_seed(
                     code=ErrorCode.INVALID_INPUT,
                 )
             del labels[key]
-    if any(
-        key in labels
-        for key in (
-            PROJECT_IDENTITY_LABEL_KEY,
-            PROJECT_IDENTITY_PENDING_LABEL_KEY,
-            ROLE_APPROVAL_REQUIRED_LABEL_KEY,
-        )
-    ):
+    if any(key.casefold() in PROJECT_IDENTITY_LABEL_KEYS for key in labels):
         raise OmnigentError(
             "The project identity label is server-owned", code=ErrorCode.INVALID_INPUT
         )
@@ -12804,7 +12908,14 @@ def _reject_server_reserved_label_seed(
         )
     # Permission state is server-owned: a copied value on create grants nothing,
     # and a client may not set it on an existing session.
+    from omnigent.factory.role_launch import (
+        ROLE_PERMISSION_CONFIG_LABEL_KEY,
+        ROLE_PERMISSION_MODE_LABEL_KEY,
+    )
+
     server_permission_keys = (
+        ROLE_PERMISSION_CONFIG_LABEL_KEY,
+        ROLE_PERMISSION_MODE_LABEL_KEY,
         _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
         _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY,
     )
@@ -14811,6 +14922,7 @@ __all__ = [
     "_scope_muted_label_seed",
     "_seed_missing_title",
     "_seed_missing_title_from_user_message",
+    "_session_change_runner_resolvable",
     "_session_status_from_cache",
     "_session_status_with_child_rollup",
     "_set_background_tasks",

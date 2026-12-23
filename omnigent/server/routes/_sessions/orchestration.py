@@ -112,6 +112,7 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_wrapper_label,
 )
 from omnigent.native.permission_modes import (
+    PERMISSION_LAUNCH_ARGS,
     SPEC_PERMISSION_MODE_KEYS,
     automatic_review_launch_args,
     manual_review_launch_args,
@@ -137,6 +138,7 @@ from omnigent.runner.subagent_routing import (
     harness_family,
     subagent_routing_enabled,
 )
+from omnigent.runner.transports.ws_tunnel.frames import CAP_NATIVE_STREAM_RECOVERY
 from omnigent.runner.transports.ws_tunnel.registry import (
     TunnelRegistry,
     tenant_scope_workspace_id,
@@ -164,7 +166,7 @@ from omnigent.runtime.policies.builder import (
 from omnigent.runtime.policies.engine import PATHS_NEEDING_APPROVAL_PREFIX, PolicyEngine
 from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.scheduled_context import scheduled_run_scope
-from omnigent.server import session_live_state, shutdown_state
+from omnigent.server import session_live_state, session_pull_requests, shutdown_state
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -278,6 +280,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _deferred_elicitation_clear_tasks,
     _intentional_runner_stop_locks,
     _intentional_stop_sessions,
+    _interrupt_fence_runners,
     _interrupt_fenced_sessions,
     _llm_response_denied_turns,
     _logger,
@@ -317,6 +320,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_terminal_pending_cache,
     _session_turn_end_notifications,
     _unbound_managed_launch_tasks,
+    genie_permission_turn_fields,
     get_caps,
     get_server_runner_router,
     session_stream,
@@ -567,6 +571,7 @@ from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_PREFIX, public_profile
+from omnigent.stores.session_pull_request_store import SessionSummary
 from omnigent.telemetry import emit as _tel_emit
 from omnigent.telemetry.anon import anon_user_id as _tel_anon_user_id
 from omnigent.telemetry.anon import current_anon_user_id as _tel_current_anon
@@ -1648,8 +1653,7 @@ def _build_session_list_item(
     child_session_ids: list[str],
     comments_fingerprint: CommentsFingerprint | None,
     harness: str | None = None,
-    pull_request: SessionPullRequestSummary | None = None,
-    pull_requests_synced: bool | None = None,
+    pull_requests: SessionSummary | None = None,
     project_level: int | None = None,
     pending_revision: int = 0,
 ) -> SessionListItem:
@@ -1698,10 +1702,8 @@ def _build_session_list_item(
         ``comments_updated_at=None`` so the two states look identical
         on the wire.
     :param harness: Resolved session harness from the batch's cached agent specs.
-    :param pull_request: The conversation's first linked pull request,
-        from the server's PR store; ``None`` when it has none.
-    :param pull_requests_synced: Whether the server has imported the
-        conversation's PRs, or ``None`` without PR storage.
+    :param pull_requests: The conversation's stored PR summary, or ``None``
+        when PR storage is unavailable.
     :param project_level: The level the session's project gives *user_id*, if any.
     :returns: The assembled :class:`SessionListItem`.
     """
@@ -1783,8 +1785,19 @@ def _build_session_list_item(
         search_snippet=conv.search_snippet,
         parent_session_id=conv.parent_conversation_id,
         project_id=conv.project_id,
-        pull_request=pull_request,
-        pull_requests_synced=pull_requests_synced,
+        pull_request=(
+            SessionPullRequestSummary(
+                **session_pull_requests.primary_summary(pull_requests.primary)
+            )
+            if pull_requests and pull_requests.primary
+            else None
+        ),
+        additional_pull_request_numbers=(
+            pull_requests.additional_numbers
+            if pull_requests and pull_requests.additional_numbers
+            else None
+        ),
+        pull_requests_synced=pull_requests.synced if pull_requests else None,
     )
 
 
@@ -7220,6 +7233,11 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     host-store liveness row is stale, trust it over those in-memory objects,
     drop the stale entries, and route through the normal managed wake path.
 
+    A local tunnel silent for ``_MANAGED_RESUMABLE_TUNNEL_STALE_S`` counts as
+    stale too. For the host tunnel the wait is at least its ping gap
+    (:attr:`HostConnection.ping_gap_s`), so a healthy host pinged less often than
+    that still reads as connected between its pongs.
+
     :param session_id: Session/conversation identifier.
     :param conv: Current conversation row.
     :param app_state: ``request.app.state`` — supplies stores and registries.
@@ -7245,9 +7263,15 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     host_registry = cast(HostRegistry | None, getattr(app_state, "host_registry", None))
     tunnel_registry = cast(TunnelRegistry | None, getattr(app_state, "tunnel_registry", None))
     host_conn = host_registry.get(conv.host_id) if host_registry is not None else None
+    # A healthy host is quiet between its answers to pings, so its tunnel counts as
+    # stale only once silent past its ping gap. Runner tunnels ping every 30 s.
+    ping_gap_s = getattr(host_conn, "ping_gap_s", None)
+    host_tunnel_stale_s = max(
+        _MANAGED_RESUMABLE_TUNNEL_STALE_S,
+        ping_gap_s if isinstance(ping_gap_s, (int, float)) else 0.0,
+    )
     host_tunnel_stale = (
-        host_conn is not None
-        and time.time() - host_conn.last_frame_at >= _MANAGED_RESUMABLE_TUNNEL_STALE_S
+        host_conn is not None and time.time() - host_conn.last_frame_at >= host_tunnel_stale_s
     )
     runner_session = (
         tunnel_registry.get(conv.runner_id)
@@ -8975,9 +8999,12 @@ async def _forward_native_terminal_message(
     agent_revision: str | None = None,
     native_shell_authorized: bool = False,
     factory_capped_input: bool = False,
+    factory: FactoryRuntime | None = None,
+    waiting_inputs: Sequence[ConversationItem] = (),
     name_sender: bool = False,
     sender: str | None = None,
     user_authored: bool = False,
+    native_stream_recovery_supported: bool = False,
 ) -> str | None:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -9007,6 +9034,7 @@ async def _forward_native_terminal_message(
     :param name_sender: Add the sender beside the typed text, for Claude Code only.
     :param sender: Stored author of the message, e.g. ``"alice@example.com"``.
     :param user_authored: Trusted dispatch provenance, independent of the stored sender.
+    :param native_stream_recovery_supported: Native streams with context receipts can recover.
     :returns: The original delivery attempt when the runner acknowledges a duplicate.
     :raises HTTPException: 502 when the runner or harness rejects
         the injection request.
@@ -9071,7 +9099,21 @@ async def _forward_native_terminal_message(
                 exc_info=True,
                 extra={"session_id": session_id},
             )
+    backlog_note_pending = False
+    if (
+        native_stream_recovery_supported
+        and factory is not None
+        and isinstance(event.get("content"), list)
+    ):
+        original_content = event["content"]
+        event["content"] = await factory.backlog.content(
+            conv, original_content, waiting_inputs, harness
+        )
+        backlog_note_pending = event["content"] is not original_content
     forward_options: dict[str, Any] = {}
+    if backlog_note_pending:
+        # Native turns finish after injection; wait for its explicit context receipt.
+        forward_options["params"] = {"stream": "true"}
     if native_shell_authorized:
         from omnigent.harnesses.codex_native.shell_input import CODEX_SHELL_AUTHORIZED_HEADER
 
@@ -9091,6 +9133,38 @@ async def _forward_native_terminal_message(
             resp.text[:500],
             extra={"session_id": session_id},
         )
+        failure = _extract_claude_native_runner_failure(resp)
+        if backlog_note_pending and factory is not None and 200 <= resp.status_code < 300:
+            context_acknowledged = False
+            delivery_acknowledged = False
+            context_injected = False
+            for line in resp.text.splitlines():
+                if not line.startswith("data:"):
+                    continue
+                try:
+                    receipt = json.loads(line[5:])
+                except ValueError:
+                    continue
+                if not isinstance(receipt, dict):
+                    continue
+                if receipt.get("framework_context_injected") is True:
+                    context_acknowledged = True
+                if receipt.get("type") == "response.completed" and failure is None:
+                    delivery_acknowledged = True
+                    context_injected = context_acknowledged
+            try:
+                acknowledgement = resp.json()
+            except ValueError:
+                acknowledgement = None
+            if isinstance(acknowledgement, dict):
+                delivery_acknowledged = (
+                    acknowledgement.get("status") in ("accepted", "duplicate", "buffered")
+                    or acknowledgement.get("queued") is True
+                )
+            if context_acknowledged or delivery_acknowledged:
+                factory.backlog.delivered(
+                    conv, event.get("content", []), context_injected=context_injected
+                )
     except (httpx.HTTPError, ConnectionError) as exc:
         # WSTunnelTransport raises bare ConnectionError on tunnel close;
         # map it to the same 502 as an httpx transport failure so a
@@ -9106,6 +9180,9 @@ async def _forward_native_terminal_message(
             status_code=502,
             detail=f"{display_name} terminal message delivery failed",
         ) from exc
+    finally:
+        if backlog_note_pending and factory is not None:
+            factory.backlog.release(conv, event.get("content", []))
     if resp.status_code >= 400:
         _logger.warning(
             "%s terminal message forward rejected for session=%s status=%s body=%s",
@@ -9119,7 +9196,6 @@ async def _forward_native_terminal_message(
             status_code=502,
             detail=f"{display_name} terminal message delivery failed ({resp.status_code})",
         )
-    failure = _extract_claude_native_runner_failure(resp)
     if failure is not None:
         _logger.warning(
             "%s terminal message forward failed in runner SSE for session=%s: %s",
@@ -9706,11 +9782,13 @@ async def _forward_event_to_runner(
     host_store: HostStore | None = None,
     agent_revision: str | None = None,
     startup_input_id: str | None = None,
+    waiting_inputs: Sequence[ConversationItem] = (),
     sender_context: bool = False,
     *,
     user_authored: bool,
     factory: FactoryRuntime | None,
     factory_live: bool | None = None,
+    runs_genie: bool = False,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -10196,6 +10274,7 @@ async def _forward_event_to_runner(
     # raw dict (extra keys ignored) and the value never changes after create.
     if conv.reasoning_effort is not None:
         runner_body["reasoning"] = {"effort": conv.reasoning_effort}
+    runner_body.update(genie_permission_turn_fields(conv, runs_genie=runs_genie))
     # Per-session brain-harness override — create-time only, so no
     # per-event value exists; the persisted column is the source.
     # _routed_harness is non-None when the child routing path resolved one
@@ -10215,12 +10294,24 @@ async def _forward_event_to_runner(
     # The runner's sessions-native POST returns 202 immediately
     # and starts the turn as a background task. No streaming
     # response to drain — events flow through GET /stream.
-    if sender_context and body.type == "message" and isinstance(runner_body.get("content"), list):
-        from omnigent.server.message_sender import runner_message_content
-
-        runner_body["content"] = runner_message_content(
-            runner_body["content"], created_by, _effective_harness or _resolve_harness(conv)
+    if body.type == "message" and isinstance(runner_body.get("content"), list):
+        role_backlog = (
+            factory.backlog
+            if factory_live and factory is not None and conv.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+            else None
         )
+        if sender_context or role_backlog is not None:
+            context_harness = _effective_harness or await asyncio.to_thread(_resolve_harness, conv)
+            if sender_context:
+                from omnigent.server.message_sender import runner_message_content
+
+                runner_body["content"] = runner_message_content(
+                    runner_body["content"], created_by, context_harness
+                )
+            if role_backlog is not None:
+                runner_body["content"] = await role_backlog.content(
+                    conv, runner_body["content"], waiting_inputs, context_harness
+                )
     forwarded_ids = _session_forwarded_input_ids.setdefault(session_id, deque(maxlen=16))
     if persisted_items[0].id not in forwarded_ids:
         forwarded_ids.append(persisted_items[0].id)
@@ -10282,6 +10373,8 @@ async def _forward_event_to_runner(
             )
         # Publish input.consumed AFTER the forward succeeds —
         # the runner has the message and will start the turn.
+        if factory_live and factory is not None:
+            factory.backlog.delivered(conv, runner_body.get("content", []), context_injected=False)
         _publish_input_consumed(session_id, persisted_items[0])
         _logger.info(
             "turn dispatched to runner for session=%s",
@@ -10392,6 +10485,9 @@ async def _forward_event_to_runner(
             "The runner may be restarting — retry or spawn a new session.",
             code=ErrorCode.RUNNER_UNAVAILABLE,
         ) from exc
+    finally:
+        if factory_live and factory is not None:
+            factory.backlog.release(conv, runner_body.get("content", []))
 
     return persisted_items[0].id
 
@@ -10686,6 +10782,7 @@ async def _dispatch_session_event_to_runner_impl(
     user_authored: bool = False,
     factory_live: bool | None = None,
     factory_project: Project | None = None,
+    runs_genie: bool = False,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -11096,10 +11193,20 @@ async def _dispatch_session_event_to_runner_impl(
                 ),
                 input_delivery=input_delivery,
                 agent_revision=agent_revision,
+                factory=factory if factory_live else None,
+                waiting_inputs=startup_input.waiting_inputs if startup_input else (),
                 name_sender=sender_context and native_harness == "claude-native",
                 sender=created_by,
                 user_authored=user_authored,
                 native_shell_authorized=native_shell_authorized,
+                native_stream_recovery_supported=bool(
+                    factory_live
+                    and runner_router is not None
+                    and conv.runner_id is not None
+                    and runner_router.runner_has_capability(
+                        conv.runner_id, CAP_NATIVE_STREAM_RECOVERY
+                    )
+                ),
                 factory_capped_input=(
                     startup_input is not None
                     and await startup_input.factory_cap_enabled(
@@ -11195,7 +11302,9 @@ async def _dispatch_session_event_to_runner_impl(
         host_store=host_store,
         agent_revision=agent_revision,
         startup_input_id=startup_input.input_id if startup_input is not None else None,
+        waiting_inputs=startup_input.waiting_inputs if startup_input else (),
         sender_context=sender_context,
+        runs_genie=runs_genie,
         user_authored=user_authored and (startup_input is None or startup_input.user_authored),
         factory=factory,
         factory_live=factory_live,
@@ -12327,7 +12436,10 @@ async def _relay_runner_stream_once(
                     # Stopped turn: drop its trailing response.* output (no
                     # forward, no persist) but keep the buffered text — the pre-stop
                     # narration the user watched persists at the terminal flush.
-                    if session_id in _interrupt_fenced_sessions:
+                    fenced_runner = _interrupt_fence_runners.get(session_id)
+                    if session_id in _interrupt_fenced_sessions and (
+                        fenced_runner is None or runner_id is None or fenced_runner == runner_id
+                    ):
                         if evt_type == "session.status" and event.get("status") == "running":
                             _interrupt_fenced_sessions.discard(session_id)
                         elif evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
@@ -15688,6 +15800,11 @@ async def _create_session_from_existing_agent(
             _parent_for_routing,
             selected_harness,
             own_spec,
+            parent_agent=(
+                agent
+                if _parent_for_routing is not None and _parent_for_routing.agent_id == agent.id
+                else None
+            ),
         )
         inherited_mode = _claude_native_owner_mode_from_args(validated_launch_args)
         inherited_launch_choice = bool(
@@ -15788,6 +15905,17 @@ async def _create_session_from_existing_agent(
             selected_harness=selected_harness,
             spec=own_spec,
         )
+
+    # An unflagged Genie session runs with full access, which only a person picks, so a
+    # Genie session another session or an automation starts asks unless it names a mode.
+    if selected_harness == "genie" and (
+        body.parent_session_id is not None
+        or created_by is not None
+        or created_by_scheduled_task_id is not None
+    ):
+        from omnigent.native.permission_modes import genie_agent_created_launch_args
+
+        validated_launch_args = genie_agent_created_launch_args(validated_launch_args)
 
     # No Factory role's session, the Lead's included, and no Factory child that inherits
     # its creator's mode runs in a mode that skips approval, even when the owner asks for
@@ -15942,6 +16070,46 @@ async def _create_session_from_existing_agent(
     # Server-set after the reserved-label check: the HTTP resolution's and a role's launch window.
     initial_labels.update(project_resolution.launch_labels)
     initial_labels.update(getattr(request.state, "role_launch_labels", None) or {})
+    from omnigent.factory.role_launch import (
+        ROLE_PERMISSION_CONFIG_LABEL_KEY,
+        ROLE_PERMISSION_MODE_LABEL_KEY,
+        ROLE_PERMISSION_MODE_LABELS,
+        role_permission_config_labels,
+    )
+
+    permission_record = initial_labels.pop(ROLE_PERMISSION_CONFIG_LABEL_KEY, None)
+    if continuation is not None:
+        for key in (ROLE_PERMISSION_CONFIG_LABEL_KEY, ROLE_PERMISSION_MODE_LABEL_KEY):
+            if key in continuation.labels:
+                initial_labels[key] = continuation.labels[key]
+    if (
+        project_identity_id is not None
+        and selected_harness in ROLE_PERMISSION_MODE_LABELS
+        and permission_record is not None
+    ):
+        from omnigent.factory.role_launch import factory_default_launch_args, role_permission_args
+
+        role_spec = sub_spec if sub_spec is not None else own_spec
+        default_mode = (
+            role_spec.executor.config.get("permission_mode")
+            if role_spec is not None and _spec_harness(role_spec) == selected_harness
+            else None
+        )
+        default_args = (
+            role_permission_args(selected_harness, default_mode)
+            if default_mode is not None
+            else factory_default_launch_args(selected_harness)
+        )
+        initial_labels.update(
+            role_permission_config_labels(
+                selected_harness, json.loads(permission_record)["configured_mode"], default_args
+            )
+        )
+        initial_labels[ROLE_PERMISSION_MODE_LABEL_KEY] = next(
+            mode
+            for mode, flags in PERMISSION_LAUNCH_ARGS[selected_harness].items()
+            if flags == validated_launch_args
+        )
     # A client's ACP label was dropped by _reject_server_reserved_label_seed; the mode is
     # the validated permission_mode or the parent's.
     from omnigent.native.permission_modes import (
@@ -16667,8 +16835,13 @@ def _create_session_from_bundle(
             ) from exc
         if terminal_launch_args is None:
             terminal_launch_args = _inherited_parent_permission_launch_args(
-                parent, _spec_harness(spec), spec
+                parent, _spec_harness(spec), spec, parent_agent=parent_agent
             )
+        if _spec_harness(spec) == "genie":
+            from omnigent.native.permission_modes import genie_agent_created_launch_args
+
+            # A child never runs Genie unflagged, which means full access.
+            terminal_launch_args = genie_agent_created_launch_args(terminal_launch_args)
         metadata = metadata.model_copy(update={"terminal_launch_args": terminal_launch_args})
         acp_permission_mode = (
             _inherited_parent_acp_permission_mode(
@@ -18308,12 +18481,14 @@ async def _get_session_snapshot(
         routed_client: httpx.AsyncClient | None = None
         if runner_router is not None:
             try:
-                # Pass the authorized row: the router's own point read would be a
-                # second read of the conversation this snapshot already holds, and
-                # on a split-DB deployment that is one round trip per backend.
-                routed_client = runner_router.client_for_session_resources(
-                    session_id, conversation=conv
-                ).client
+                # Snapshots fall back on any miss. Older routers only expose
+                # the resource lookup, which also finds a host to retry on.
+                resolve = getattr(
+                    runner_router,
+                    "client_for_session_snapshot",
+                    runner_router.client_for_session_resources,
+                )
+                routed_client = resolve(session_id, conversation=conv).client
             except (LookupError, httpx.HTTPError, OmnigentError):
                 _logger.debug(
                     "No runner bound for session=%s on snapshot build",

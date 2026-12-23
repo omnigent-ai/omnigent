@@ -233,6 +233,8 @@ class TurnComplete(ExecutorEvent):
     continue_turn: bool = False
     usage: ExecutorUsage | None = None
     native_acceptance: NativeTurnAcceptance | None = None
+    framework_context_injected: bool | None = None
+    framework_context_ids: list[str] | None = None
     runtime_connection: ExecutorRuntimeConnection | None = None
 
 
@@ -422,6 +424,8 @@ class ExecutorError(ExecutorEvent):
         prompt that never rendered), so the message never reached the
         transcript and its sender's queued copy is the only record of it.
         ``False`` (default) once the harness may have accepted it.
+    :param framework_context_injected: Acknowledged context insertion before a
+        later input failure. This does not confirm a successful model turn.
     """
 
     message: str
@@ -433,6 +437,7 @@ class ExecutorError(ExecutorEvent):
     remediation: str | None = None
     undelivered: bool = False
     runtime_connection: ExecutorRuntimeConnection | None = None
+    framework_context_injected: bool | None = None
 
 
 def _close_stream_quietly(stream: Iterator[ProviderStreamItem]) -> None:
