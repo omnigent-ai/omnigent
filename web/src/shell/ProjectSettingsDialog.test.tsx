@@ -6,6 +6,7 @@ import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
 import type { Project, ProjectConfig } from "@/lib/projectsApi";
 import { MAX_SANDBOX_WORKSPACE_LENGTH } from "@/lib/sandboxRepositories";
 import {
+  clearProjectLaunchDefaults,
   readProjectLaunchDefaults,
   writeProjectLaunchDefaults,
 } from "@/lib/projectLaunchPreferences";
@@ -16,6 +17,8 @@ const { factoryEnabledMock, serverInfoMock } = vi.hoisted(() => ({
     value: false as boolean | null,
     openLead: null as (() => boolean) | null,
     report: null as ((enabled: boolean) => void) | null,
+    pending: null as ((pending: boolean) => void) | null,
+    prepare: null as (() => Promise<ProjectConfig | undefined>) | null,
   },
   serverInfoMock: {
     value: {
@@ -33,10 +36,22 @@ vi.mock("@/projectHome/FactoryOptInField", async () => {
     FactoryOptInField: ({
       onEnabledChange,
       onOpenLead,
+      onPendingChange,
+      prepareEnable,
     }: {
+      onPendingChange?: (pending: boolean) => void;
+      prepareEnable?: () => Promise<ProjectConfig | undefined>;
       onEnabledChange?: (enabled: boolean) => void;
       onOpenLead: () => boolean;
     }) => {
+      useEffect(() => {
+        factoryEnabledMock.pending = onPendingChange ?? null;
+        factoryEnabledMock.prepare = prepareEnable ?? null;
+        return () => {
+          factoryEnabledMock.pending = null;
+          factoryEnabledMock.prepare = null;
+        };
+      }, [onPendingChange, prepareEnable]);
       useEffect(() => {
         factoryEnabledMock.openLead = onOpenLead;
         factoryEnabledMock.report = onEnabledChange ?? null;
@@ -104,7 +119,7 @@ const projectGet = vi.fn<() => Promise<Project>>();
 const projectPatch = vi.fn<(id: string, config: ProjectConfig) => Promise<Project>>();
 const projectPost = vi.fn<(name: string) => Promise<Project>>();
 
-function renderDialog(projectId: string | null = "p_1") {
+function renderDialog(projectId = "p_1") {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const onOpenChange = vi.fn();
   const view = render(
@@ -119,7 +134,7 @@ function renderDialog(projectId: string | null = "p_1") {
       </TooltipProvider>
     </QueryClientProvider>,
   );
-  return { ...view, onOpenChange };
+  return { ...view, onOpenChange, client };
 }
 
 function chooseHost(name: string) {
@@ -194,6 +209,110 @@ afterEach(() => {
 });
 
 describe("ProjectSettingsDialog", () => {
+  it.each(["Factory setup", "config refetch"])(
+    "disables all shared agent fields and Clear during %s",
+    async (pending) => {
+      factoryEnabledMock.value = true;
+      availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
+      const project = {
+        id: "p_1",
+        name: "Work",
+        config: {
+          agent_id: "ag_claude",
+          harness: "claude-native",
+          model: "opus",
+          effort: "high",
+          permission_mode: "plan",
+        },
+      };
+      projectGet.mockResolvedValue(project);
+      const { client } = renderDialog();
+      const fields = [
+        "new-chat-landing-agent-select",
+        "project-settings-model",
+        "project-settings-effort",
+        "project-settings-permission-mode",
+      ];
+      await waitFor(() => fields.forEach((id) => expect(screen.getByTestId(id)).toBeEnabled()));
+      let resolveRead!: (project: Project) => void;
+      if (pending === "Factory setup") {
+        act(() => factoryEnabledMock.pending?.(true));
+      } else {
+        projectGet.mockReturnValueOnce(
+          new Promise((resolve) => {
+            resolveRead = resolve;
+          }),
+        );
+        act(() => {
+          void client.invalidateQueries({ queryKey: ["project-config", "p_1"] });
+        });
+      }
+      await waitFor(() => fields.forEach((id) => expect(screen.getByTestId(id)).toBeDisabled()));
+      expect(screen.getByRole("button", { name: /^Clear$/ })).toBeDisabled();
+      await act(async () => {
+        if (pending === "Factory setup") factoryEnabledMock.pending?.(false);
+        else resolveRead(project);
+      });
+      await waitFor(() => fields.forEach((id) => expect(screen.getByTestId(id)).toBeEnabled()));
+      expect(screen.getByRole("button", { name: /^Clear$/ })).toBeEnabled();
+    },
+  );
+
+  it("refreshes open agent defaults when the remembered launch is cleared", async () => {
+    const config = { agent_id: "ag_claude", model: "sonnet" };
+    availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
+    writeProjectLaunchDefaults(
+      "p_1",
+      {
+        agentId: "ag_claude",
+        harnessOptions: { model: "opus", effort: "high" },
+      },
+      config,
+    );
+    renderDialog();
+    await waitFor(() =>
+      expect(screen.getByTestId("project-settings-model")).toHaveTextContent(/opus/i),
+    );
+    const reads = projectGet.mock.calls.length;
+    act(() => clearProjectLaunchDefaults("p_1"));
+    await waitFor(() =>
+      expect(screen.getByTestId("project-settings-model")).toHaveTextContent(/sonnet/i),
+    );
+    expect(screen.getByTestId("project-settings-effort")).toHaveTextContent("No default");
+    expect(projectGet).toHaveBeenCalledTimes(reads);
+  });
+
+  it("saves current agent defaults before enabling Factory without closing settings", async () => {
+    availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
+    const config = { host_id: "h1", workspace: "/repo", agent_id: "ag_claude" };
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
+    writeProjectLaunchDefaults(
+      "p_1",
+      {
+        agentId: "ag_claude",
+        harnessOptions: { model: "opus", effort: "high" },
+      },
+      config,
+    );
+    projectPatch.mockImplementation(async (_id, saved) => {
+      const project = { id: "p_1", name: "Work", config: saved };
+      projectGet.mockResolvedValue(project);
+      return project;
+    });
+    const { onOpenChange } = renderDialog();
+    await waitFor(() => expect(screen.getByTestId("project-settings-save")).toBeEnabled());
+    let prepared: ProjectConfig | undefined;
+    await act(async () => {
+      prepared = await factoryEnabledMock.prepare?.();
+    });
+    expect(prepared).toMatchObject({ ...config, model: "opus", effort: "high" });
+    expect(projectPatch).toHaveBeenCalledWith("p_1", prepared);
+    expect(readProjectLaunchDefaults("p_1", prepared ?? {})).toBeNull();
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(factoryEnabledMock.openLead?.()).toBe(true);
+  });
+
   it("validates a cleared draft host when Factory enables against a saved host", async () => {
     projectGet.mockResolvedValue({
       id: "p_1",
@@ -440,19 +559,6 @@ describe("ProjectSettingsDialog", () => {
     // The online host is offered, but no "Sandbox" option (managed sandboxes off).
     expect(screen.getAllByText("Laptop").length).toBeGreaterThan(0);
     expect(screen.queryByText(/Sandbox/)).not.toBeInTheDocument();
-  });
-
-  it("promotes a label-only folder (id=null) on save via createProject", async () => {
-    projectPost.mockResolvedValue({ id: "p_new", name: "Work" });
-    renderDialog(null);
-    // No fetch for a label-only folder (nothing to read).
-    expect(projectGet).not.toHaveBeenCalled();
-
-    fireEvent.click(screen.getByTestId("project-settings-worktree"));
-    fireEvent.click(screen.getByTestId("project-settings-save"));
-
-    await waitFor(() => expect(projectPost).toHaveBeenCalledWith("Work"));
-    expect(projectPatch).toHaveBeenCalledWith("p_new", { use_worktree: true });
   });
 
   it("persists host, workspace, and agent from a seeded config on save", async () => {
@@ -974,33 +1080,43 @@ describe("ProjectSettingsDialog", () => {
   });
 
   it.each([
-    ["claude-native", ["Manual", "Plan", "Accept edits", "Auto"], "plan"],
-    ["codex-native", ["Read Only", "Ask for approval", "Approve for me"], "ask-for-approval"],
-  ] as const)("keeps %s modes across agent changes", async (harness, options, mode) => {
-    factoryEnabledMock.value = true;
-    availableAgentsMock.mockReturnValue({ data: [claudeAgent(), codexAgent()] });
-    const config = { agent_id: "ag_claude", harness };
-    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
-    writeProjectLaunchDefaults("p_1", { agentId: "ag_codex" }, config);
-    renderDialog();
+    ["claude-native", ["Manual", "Plan", "Accept edits", "Auto"], "Plan", "plan"],
+    [
+      "codex-native",
+      ["Read Only", "Ask for approval", "Approve for me"],
+      "Ask for approval",
+      "ask-for-approval",
+    ],
+  ] as const)(
+    "keeps %s modes across agent changes",
+    async (harness, options, selectedLabel, mode) => {
+      factoryEnabledMock.value = true;
+      availableAgentsMock.mockReturnValue({ data: [claudeAgent(), codexAgent()] });
+      const config = { agent_id: "ag_claude", harness };
+      projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
+      writeProjectLaunchDefaults("p_1", { agentId: "ag_codex" }, config);
+      renderDialog();
 
-    const field = await screen.findByTestId("project-settings-permission-mode");
-    fireEvent.pointerDown(field, { button: 0, pointerType: "mouse" });
-    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
-      "Agent / harness default",
-      ...options,
-    ]);
-    fireEvent.click(screen.getByRole("option", { name: options[1] }));
-    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
-    expect(screen.getByTestId("project-settings-permission-mode")).toHaveTextContent(options[1]);
-    fireEvent.click(screen.getByTestId("project-settings-save"));
-    await waitFor(() =>
-      expect(projectPatch).toHaveBeenCalledWith("p_1", {
-        harness,
-        permission_mode: mode,
-      }),
-    );
-  });
+      const field = await screen.findByTestId("project-settings-permission-mode");
+      fireEvent.pointerDown(field, { button: 0, pointerType: "mouse" });
+      expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+        "Agent / harness default",
+        ...options,
+      ]);
+      fireEvent.click(screen.getByRole("option", { name: selectedLabel }));
+      fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+      expect(screen.getByTestId("project-settings-permission-mode")).toHaveTextContent(
+        selectedLabel,
+      );
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          harness,
+          permission_mode: mode,
+        }),
+      );
+    },
+  );
 
   it.each([
     ["Factory is off", false, true],
@@ -1401,17 +1517,27 @@ describe("ProjectSettingsDialog", () => {
       );
     });
 
-    it("saves a typed repository URL without adding a selection", async () => {
+    it.each([
+      { pendingUrl: repoUrl, pick: false },
+      { pendingUrl: " https://github.com/EXAMPLE-ORG/OTHER-REPO.git/ ", pick: true },
+      { pendingUrl: " \t ", pick: true },
+    ])("saves repository input $pendingUrl (GitHub pick: $pick)", async ({ pendingUrl, pick }) => {
       factoryEnabledMock.value = true;
+      if (pick) serverInfoMock.value = { ...serverInfoMock.value, enabled_connections: ["github"] };
       await openSettings({ host_id: "__sandbox__" });
 
-      fireEvent.change(screen.getByLabelText("Repository URL"), { target: { value: repoUrl } });
+      fireEvent.change(screen.getByLabelText("Repository URL"), { target: { value: pendingUrl } });
+      if (pick) {
+        fireEvent.click(await screen.findByRole("combobox", { name: "GitHub repository" }));
+        fireEvent.click(screen.getByRole("option", { name: "example-org/other-repo" }));
+        if (pendingUrl.trim()) expect(screen.queryByLabelText("Repository URL")).toBeNull();
+      }
       fireEvent.click(screen.getByTestId("project-settings-save"));
 
       await waitFor(() =>
         expect(projectPatch).toHaveBeenCalledWith("p_1", {
           host_id: "__sandbox__",
-          repository: { url: repoUrl },
+          repository: { url: pick ? "https://github.com/example-org/other-repo" : repoUrl },
         }),
       );
     });
@@ -1440,7 +1566,7 @@ describe("ProjectSettingsDialog", () => {
       fireEvent.change(screen.getByLabelText("Repository URL"), { target: { value: repoUrl } });
       fireEvent.click(screen.getByTestId("project-settings-save"));
       expect(screen.getByRole("alert")).toHaveTextContent(
-        "Finish or clear the repository URL before saving.",
+        "Add or clear the repository URL before saving.",
       );
       expect(screen.getByRole("dialog")).toBeVisible();
       expect(onOpenChange).not.toHaveBeenCalled();
@@ -1543,24 +1669,36 @@ describe("ProjectSettingsDialog", () => {
       );
     });
 
-    it.each([true, false])(
-      "preserves an unedited saved branch (supported repository: %s)",
-      async (supported) => {
+    it.each([catalog[0].url, "https://github.com/Example-Org/Universe.git", repoUrl])(
+      "preserves the saved branch when returning to repository %s",
+      async (url) => {
+        const supported = url !== repoUrl;
         factoryEnabledMock.value = true;
         serverInfoMock.value = {
           ...serverInfoMock.value,
           sandbox_provider: "modal",
           sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
         };
-        const repository = { url: supported ? catalog[0].url : repoUrl, branch: "dev" };
+        const repository = { url, branch: "dev" };
         await openSettings({ host_id: "__sandbox__", repository });
+        if (supported) {
+          expect(screen.getByRole("combobox", { name: "Repository" })).toHaveTextContent(
+            "universe",
+          );
+          fireEvent.click(screen.getByRole("combobox", { name: "Repository" }));
+          expect(screen.queryByRole("option", { name: url })).toBeNull();
+          fireEvent.click(screen.getByRole("option", { name: "runtime" }));
+          expect(screen.queryByText(/can't start roles on a saved branch/)).toBeNull();
+          fireEvent.click(screen.getByRole("combobox", { name: "Repository" }));
+          fireEvent.click(screen.getByRole("option", { name: "universe" }));
+        }
         const branchNote =
           "Modal Sandbox can't start roles on a saved branch yet, so roles won't start while dev is saved.";
         expect(screen.getByText(branchNote)).toBeVisible();
         expect(screen.getByRole("combobox", { name: "Repository" })).toHaveAccessibleDescription(
           supported
-            ? `${branchNote} Clear branch`
-            : `Modal Sandbox can't open this repository. Pick one above, or choose your own laptop or devbox under Host. ${branchNote} Clear branch`,
+            ? branchNote
+            : `Modal Sandbox can't open this repository. Pick one above, or choose your own laptop or devbox under Host. ${branchNote}`,
         );
         fireEvent.click(screen.getByTestId("project-settings-worktree"));
         fireEvent.click(screen.getByTestId("project-settings-save"));
@@ -1601,6 +1739,7 @@ describe("ProjectSettingsDialog", () => {
           );
         }
         expect(projectPatch).not.toHaveBeenCalled();
+        expect(factoryEnabledMock.openLead?.()).toBe(false);
         fireEvent.click(screen.getByTestId("project-settings-save"));
         await waitFor(() =>
           expect(projectPatch).toHaveBeenCalledWith("p_1", {
@@ -1650,38 +1789,38 @@ describe("ProjectSettingsDialog", () => {
       );
     });
 
-    it("keeps an unsupported saved repository while saving an unrelated change", async () => {
-      factoryEnabledMock.value = true;
-      serverInfoMock.value = {
-        ...serverInfoMock.value,
-        sandbox_provider: "modal",
-        sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
-      };
-      await openSettings({ host_id: "__sandbox__", repository: { url: repoUrl } });
-      expect(screen.getByRole("combobox", { name: "Repository" })).toHaveTextContent(repoUrl);
-      expect(screen.getByTestId("project-settings-repo-note")).toHaveTextContent(
-        "Modal Sandbox can't open this repository. Pick one above, or choose your own laptop or devbox under Host.",
-      );
-      fireEvent.click(screen.getByTestId("project-settings-worktree"));
-      fireEvent.click(screen.getByTestId("project-settings-save"));
-      await waitFor(() =>
-        expect(projectPatch).toHaveBeenCalledWith("p_1", {
-          host_id: "__sandbox__",
-          repository: { url: repoUrl },
-          use_worktree: true,
-        }),
-      );
-    });
+    it.each([{ url: repoUrl }, { url: "", branch: "dev" }])(
+      "keeps saved repository %j while saving an unrelated change",
+      async (repository) => {
+        factoryEnabledMock.value = true;
+        serverInfoMock.value = {
+          ...serverInfoMock.value,
+          sandbox_provider: "modal",
+          sandbox_provider_capabilities: { modal: { repo_catalog: catalog } },
+        };
+        await openSettings({ host_id: "__sandbox__", repository });
+        expect(screen.getByRole("combobox", { name: "Repository" })).toHaveTextContent(
+          repository.url || "Provider default",
+        );
+        if (repository.url)
+          expect(screen.getByTestId("project-settings-repo-note")).toHaveTextContent(
+            "Modal Sandbox can't open this repository. Pick one above, or choose your own laptop or devbox under Host.",
+          );
+        fireEvent.click(screen.getByTestId("project-settings-worktree"));
+        fireEvent.click(screen.getByTestId("project-settings-save"));
+        await waitFor(() =>
+          expect(projectPatch).toHaveBeenCalledWith("p_1", {
+            host_id: "__sandbox__",
+            repository,
+            use_worktree: true,
+          }),
+        );
+      },
+    );
 
     it.each([
       {
-        scenario: "without a provider list",
-        providers: undefined,
-        saved: "modal",
-        defaultProvider: "daytona",
-      },
-      {
-        scenario: "with an empty provider list",
+        scenario: "without a nonempty provider list",
         providers: [],
         saved: "modal",
         defaultProvider: "daytona",

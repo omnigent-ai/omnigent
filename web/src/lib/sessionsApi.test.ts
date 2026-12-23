@@ -1540,17 +1540,21 @@ describe("getSession", () => {
     expect(session.sideChatAllowed).toBe(false);
   });
 
-  // The server keeps a background-agent wait at "running" for released headless
-  // clients and names the agents beside it; the web reads that pair as waiting.
+  // The server keeps a waiting turn at "running" for released headless clients and marks
+  // it beside the status (claude-native also names its agents); the web reads it as waiting.
+  // An older server sends no `waiting` field, which leaves today's reading.
   it.each([
-    ["running", [{ id: "a1", type: "subagent", description: "Audit" }], "waiting"],
-    ["running", [], "running"],
-    ["running", undefined, "running"],
-    ["idle", [{ id: "a1" }], "idle"],
-    ["waiting", undefined, "waiting"],
+    ["running", [{ id: "a1", type: "subagent", description: "Audit" }], undefined, "waiting"],
+    ["running", [], undefined, "running"],
+    ["running", undefined, undefined, "running"],
+    ["running", undefined, true, "waiting"],
+    ["running", undefined, false, "running"],
+    ["idle", [{ id: "a1" }], undefined, "idle"],
+    ["idle", undefined, true, "idle"],
+    ["waiting", undefined, undefined, "waiting"],
   ] as const)(
-    "reads status %s with background agents %j as %s",
-    async (status, backgroundAgents, expected) => {
+    "reads status %s with background agents %j and waiting %s as %s",
+    async (status, backgroundAgents, waiting, expected) => {
       fetchMock.mockResolvedValueOnce(
         mockJsonResponse({
           id: "conv_abc",
@@ -1558,6 +1562,7 @@ describe("getSession", () => {
           status,
           created_at: 0,
           background_agents: backgroundAgents,
+          ...(waiting !== undefined ? { waiting } : {}),
         }),
       );
       const session = await getSession("conv_abc");

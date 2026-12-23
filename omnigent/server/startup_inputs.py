@@ -11,7 +11,7 @@ import re
 import time
 import weakref
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, Literal, NamedTuple
@@ -33,6 +33,7 @@ from omnigent.entities.conversation import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runtime import pending_inputs
 from omnigent.server.feature_flags import Feature, factory_may_be_enabled, resolve_feature_flags
 from omnigent.server.host_registry import HostConnection, HostRegistry
@@ -63,6 +64,9 @@ from omnigent.stores.conversation_store import (
     LabelChange,
     StartupAttemptSuperseded,
     runner_seen_is_fresh,
+)
+from omnigent.stores.conversation_store import (
+    failed_managed_launch_reason as failed_managed_launch_reason,
 )
 from omnigent.stores.factory_delivery import (
     FactoryDeliveryCollision,
@@ -176,22 +180,6 @@ def _persisted_send_time(raw_time: str) -> float | None:
     return min(sent_at, now)
 
 
-def failed_managed_launch_reason(conv: Conversation) -> str | None:
-    """Read a hostless launch's durable failure; an empty string means legacy detail is absent."""
-    if (
-        conv.host_id is not None
-        or conv.runner_id is not None
-        or conv.labels.get(STARTUP_LABEL) != "failed"
-    ):
-        return None
-    if conv.labels.get(STARTUP_FAILURE_SETTLED_BY_LABEL, "") != conv.labels.get(
-        STARTUP_SETTLED_BY_LABEL, ""
-    ):
-        # An older replica settled a later launch without replacing these detail labels.
-        return ""
-    return "".join(conv.labels.get(key, "") for key in STARTUP_FAILURE_LABEL_KEYS)
-
-
 def _settled_startup(conv: Conversation) -> str | None:
     """
     The terminal state a message saved now must settle with, if any.
@@ -300,6 +288,9 @@ class StartupInputContext:
     factory_source_session_id: str | None = None
     #: Set when a native continuation had closed the session's queue at the claim.
     deferred: bool = False
+    # Automation can record a sender without being a person's input.
+    user_authored: bool = False
+    waiting_inputs: Sequence[ConversationItem] = ()
 
     async def is_disconnected(self) -> bool:
         return False
@@ -452,6 +443,13 @@ class StartupInputContext:
             status="in_progress",
             created_at=self.input_created_at,
         )
+
+
+@dataclass(kw_only=True)
+class InterruptContext(StartupInputContext):
+    """Rows loaded while checking project membership for this interrupt."""
+
+    ancestry: dict[str, Conversation | None]
 
 
 StartupDispatch = Callable[
@@ -645,6 +643,7 @@ async def deliver_turn_result(
             headers=Headers(),
             first=False,
             automatic=automatic,
+            user_authored=False,
             # A held turn isn't delivered yet, so its caller's claim stays retryable.
             delivery_claim=(
                 replace(delivery_claim, complete=False)
@@ -805,6 +804,7 @@ class ManagedStartupInputs:
         headers: Headers,
         first: bool = True,
         automatic: str | None = None,
+        user_authored: bool = False,
         factory_level_cap: int | None = None,
         factory_source_session_id: str | None = None,
         delivery_claim: DeliveryClaim | None = None,
@@ -851,6 +851,13 @@ class ManagedStartupInputs:
                     background_titles_enabled=background_session_titles_enabled(headers),
                     scheduled_run=current_scheduled_run(),
                     automatic=automatic,
+                    user_authored=user_authored
+                    and not (
+                        factory_delivery
+                        or headers.get(ORCHESTRATION_SOURCE_HEADER)
+                        or headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
+                        or event.workflow_run_id is not None
+                    ),
                     factory_level_cap=factory_level_cap,
                     factory_source_session_id=factory_source_session_id,
                     factory_delivery=factory_delivery,
@@ -1227,6 +1234,7 @@ class ManagedStartupInputs:
             after = None
             idle_delay = 0.25
             scan_busy = False
+            retried_failed_page = False
             while self.hosts.get(host_id) is connection:
                 if not _feature_enabled(app, Feature.HOST_SAVED_INPUT_SCAN):
                     return
@@ -1244,8 +1252,15 @@ class ManagedStartupInputs:
                             app, session_id, connection, housekeeping_enabled=housekeeping_enabled
                         )
                     after = next_after
+                    if after is None:
+                        retried_failed_page = False
                 except Exception:
                     _logger.exception("Unable to recover startup messages on host %s", host_id)
+                    # A scan that failed past its first page left sessions unscanned: retry it
+                    # soon, but only once, so a page that keeps failing backs off as usual.
+                    if after is not None and not retried_failed_page:
+                        scan_busy = True
+                        retried_failed_page = True
                     after = None
                 if after is None:
                     # Full pages alone must not reset the backoff for an idle host.
@@ -1542,7 +1557,9 @@ class ManagedStartupInputs:
                     if deliver is not None and (wait := self._closed_retry_wait(key)):
                         delay = wait
                     elif deliver is not None and key not in self._deliveries:
-                        await self._deliver(app, session_id, deliver, label_keys=label_keys)
+                        await self._deliver(
+                            app, session_id, deliver, label_keys=label_keys, waiting_inputs=items
+                        )
                         delay = self._closed_retry_wait(key) or None
                         # The next input may go out when this submission's hold ends.
                         if _feature_enabled(
@@ -1611,7 +1628,8 @@ class ManagedStartupInputs:
                 return False
             if head.status == "in_progress" and key not in self._deliveries:
                 task = asyncio.create_task(
-                    self._deliver(app, session_id, head), name=f"startup-input-{session_id}"
+                    self._deliver(app, session_id, head, waiting_inputs=items),
+                    name=f"startup-input-{session_id}",
                 )
                 self._deliveries[key] = task
             elif head.status == "incomplete":
@@ -1649,6 +1667,7 @@ class ManagedStartupInputs:
         item: ConversationItem,
         *,
         label_keys: tuple[str, ...] | None = None,
+        waiting_inputs: Sequence[ConversationItem] = (),
     ) -> None:
         options = (
             item.data.startup_options
@@ -1665,7 +1684,9 @@ class ManagedStartupInputs:
             scheduled_run_scope(options.scheduled_run if options else None, session_id=session_id),
         ):
             start_fire_stage("input_validation", session_id=session_id)
-            await self._deliver_scoped(app, session_id, item, label_keys=label_keys)
+            await self._deliver_scoped(
+                app, session_id, item, label_keys=label_keys, waiting_inputs=waiting_inputs
+            )
 
     async def _deliver_scoped(
         self,
@@ -1674,6 +1695,7 @@ class ManagedStartupInputs:
         item: ConversationItem,
         *,
         label_keys: tuple[str, ...] | None = None,
+        waiting_inputs: Sequence[ConversationItem] = (),
     ) -> None:
         if self.dispatch is None:
             return
@@ -1719,7 +1741,15 @@ class ManagedStartupInputs:
                 item.id,
                 factory_level_cap=options.factory_level_cap if options else None,
                 input_created_at=item.created_at,
+                waiting_inputs=waiting_inputs,
                 factory_source_session_id=options.factory_source_session_id if options else None,
+                user_authored=bool(
+                    options
+                    and options.user_authored
+                    and not (
+                        options.factory_delivery or options.automatic or options.scheduled_run
+                    )
+                ),
             )
             event = SessionEventInput(
                 type=item.type,
@@ -1990,6 +2020,7 @@ class ManagedStartupInputs:
                         user_id=user_id,
                         headers=Headers(),
                         first=False,
+                        user_authored=False,
                         delivery_claim=DeliveryClaim(
                             session_id, EXPIRED_AUTOMATIC_LABEL, raw, input_id
                         ),
