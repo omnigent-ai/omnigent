@@ -24,6 +24,7 @@ from __future__ import annotations
 import os
 import re
 import signal
+import time
 from collections.abc import Callable
 
 import httpx
@@ -33,6 +34,8 @@ from tests.e2e_ui.conftest import _server_state
 
 # Well under the 60 s stream-covered poll, so only a push-driven refresh passes.
 OFFLINE_BANNER_BOUND_MS = 15_000
+# A /health gap longer than the 10 s fallback shows the stream-covered poll is in effect.
+SLOW_POLL_QUIET_S = 12.0
 
 
 def test_stopped_session_shows_reconnect_affordance(
@@ -79,6 +82,18 @@ def test_stopped_session_shows_reconnect_affordance(
     assert health.get("session", {}).get("runner_online") is True, (
         f"runner should be online before the kill, got: {health}"
     )
+
+    health_polls: list[float] = [time.monotonic()]
+    page.on(
+        "request",
+        lambda request: "/health" in request.url and health_polls.append(time.monotonic()),
+    )
+    deadline = time.monotonic() + 45
+    while time.monotonic() - health_polls[-1] < SLOW_POLL_QUIET_S:
+        assert time.monotonic() < deadline, (
+            "the /health poll never slowed to the stream-covered pace"
+        )
+        page.wait_for_timeout(500)
 
     os.kill(int(_server_state["runner_pid"]), signal.SIGKILL)
     try:

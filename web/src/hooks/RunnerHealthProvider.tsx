@@ -8,7 +8,7 @@ import { useLoadedConversations } from "@/hooks/useSidebarData";
 // conversation rows in the cache. The OPEN session (plus any sessions a
 // transient view registered) additionally gets a direct `GET /health` poll
 // (`useRunnerHealth`) — never the whole sidebar list. The poll slows down
-// while the stream reports every polled session, and refreshes at once when
+// while the stream watches every polled session, and refreshes at once when
 // the stream changes one of them.
 //
 // Two maps are exposed:
@@ -40,7 +40,9 @@ import {
   useRunnerHealth,
 } from "@/hooks/useRunnerHealth";
 import { useSessionUpdatesConnected } from "@/hooks/useSessionUpdatesConnected";
-import { reducedUiPollingEnabled } from "@/lib/capabilities";
+import { StreamedSessionIdsContext } from "@/hooks/SessionUpdatesProvider";
+import { useReducedUiPolling } from "@/hooks/useReducedUiPolling";
+import { useSandboxStarting } from "@/hooks/useSessionReconnect";
 import { useSession } from "@/hooks/useSession";
 
 const RunnerHealthContext = createContext<Map<string, boolean>>(new Map());
@@ -155,22 +157,26 @@ export function RunnerHealthProvider({ children }: { children: ReactNode }) {
   }, [sidebarSessions]);
 
   // The updates socket re-reads the same tunnel liveness as `/health` on every
-  // rescan, so while it is connected and carries a row for every polled
-  // session the poll only backstops it. A change in those streamed values
-  // re-polls at once, so the poll (which wins the merge below) never holds
-  // a stale value against a fresher stream report.
+  // rescan, so while it watches every polled session the poll only backstops it.
+  // A sandbox wake counts polls to give up, so it keeps the fast cadence.
   const streamConnected = useSessionUpdatesConnected();
+  const streamedIds = useContext(StreamedSessionIdsContext);
+  const reducedPolling = useReducedUiPolling();
+  const activeSandboxStarting = useSandboxStarting(activeId);
   const streamCovered =
     streamConnected &&
-    reducedUiPollingEnabled() &&
-    fallbackSet.every(({ id }) => streamRunner.has(id));
-  const streamedRunnerKey = fallbackSet
-    .map(({ id }) => `${id}:${String(streamRunner.get(id))}`)
+    reducedPolling === true &&
+    !activeSandboxStarting &&
+    fallbackSet.every(({ id }) => streamedIds.has(id) && streamRunner.has(id));
+  // A streamed liveness change re-polls at once, so the poll (which wins the
+  // merge below) never holds a value older than the stream's.
+  const streamedLivenessKey = fallbackSet
+    .map(({ id }) => `${id}:${String(streamRunner.get(id))}:${String(streamHost.get(id))}`)
     .join(",");
   const polledHealth = useRunnerHealth(
     fallbackSet,
     streamCovered ? STREAM_COVERED_POLL_INTERVAL_MS : POLL_INTERVAL_MS,
-    streamedRunnerKey,
+    streamedLivenessKey,
   );
 
   // Merge stream + poll, with the POLL winning for the rows it covers (the
