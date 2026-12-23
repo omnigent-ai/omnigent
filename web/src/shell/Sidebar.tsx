@@ -2734,12 +2734,13 @@ function ProjectFolder({
         indent
       />
     );
-  } else if (display.hasMore) {
+  } else if (display.hasMore || display.canShowLess) {
     footer = (
       <ProjectShowMoreRow
         loading={!shared && query.isFetchingNextPage}
         marker={hiddenMarker}
-        onShowMore={showMore}
+        onShowMore={display.hasMore ? showMore : undefined}
+        onShowLess={display.canShowLess ? display.showLess : undefined}
         alignTitleWithFamilies={collapsedFamilies !== EVERY_SESSION_FAMILY_COLLAPSED}
       />
     );
@@ -3063,57 +3064,81 @@ function slideOpenAppendedRows(list: HTMLElement, fromHeight: number, fromCount:
 }
 
 /**
- * A project folder's "Show more" row, aligned with the folder's session rows.
- * `marker` is the badge of the sessions it hides.
+ * A project folder's "Show more" and "Show less" rows, aligned with the folder's
+ * session rows. `marker` is the badge of the sessions Show more hides.
  */
 function ProjectShowMoreRow({
   loading,
   marker,
   onShowMore,
+  onShowLess,
   alignTitleWithFamilies = false,
 }: {
   loading: boolean;
   marker: SessionState | null;
-  onShowMore: () => unknown;
+  /** Unset once every session is listed. */
+  onShowMore?: () => unknown;
+  /** Unset while the folder lists only its first page. */
+  onShowLess?: () => void;
   /** Start the label at the session titles' edge past the family icon gutter. */
   alignTitleWithFamilies?: boolean;
 }) {
+  const showMoreRef = useRef<HTMLButtonElement>(null);
+  const rowClassName = cn(
+    SIDEBAR_ROW,
+    "relative flex w-full cursor-pointer items-center text-left text-muted-foreground transition-colors aria-disabled:cursor-default",
+    SIDEBAR_HOVER_HIGHLIGHT,
+    alignTitleWithFamilies && "pl-8",
+  );
   return (
     <div className="pl-6">
-      {/* aria-disabled, not disabled, so keyboard focus survives a page load. */}
-      <button
-        type="button"
-        data-testid="project-show-more"
-        aria-disabled={loading || undefined}
-        onClick={() => {
-          if (!loading) void onShowMore();
-        }}
-        className={cn(
-          SIDEBAR_ROW,
-          "relative flex w-full cursor-pointer items-center text-left text-muted-foreground transition-colors aria-disabled:cursor-default",
-          SIDEBAR_HOVER_HIGHLIGHT,
-          alignTitleWithFamilies && "pl-8",
-        )}
-      >
-        {loading ? (
-          <>
-            <Loader2Icon aria-hidden className="size-3 animate-spin" />
-            Loading…
-          </>
-        ) : (
-          "Show more"
-        )}
-        {marker && !loading && (
-          <span
-            className={cn(
-              "-translate-y-1/2 pointer-events-none absolute top-1/2 right-1 flex h-5 items-center",
-              isDotMarker(marker) && SESSION_STATE_DOT_SLOT_CLASS,
-            )}
-          >
-            <SessionStateBadge state={marker} inSidebar />
-          </span>
-        )}
-      </button>
+      {onShowMore && (
+        // aria-disabled, not disabled, so keyboard focus survives a page load.
+        <button
+          ref={showMoreRef}
+          type="button"
+          data-testid="project-show-more"
+          aria-disabled={loading || undefined}
+          onClick={() => {
+            if (!loading) void onShowMore();
+          }}
+          className={rowClassName}
+        >
+          {loading ? (
+            <>
+              <Loader2Icon aria-hidden className="size-3 animate-spin" />
+              Loading…
+            </>
+          ) : (
+            "Show more"
+          )}
+          {marker && !loading && (
+            <span
+              className={cn(
+                "-translate-y-1/2 pointer-events-none absolute top-1/2 right-1 flex h-5 items-center",
+                isDotMarker(marker) && SESSION_STATE_DOT_SLOT_CLASS,
+              )}
+            >
+              <SessionStateBadge state={marker} inSidebar />
+            </span>
+          )}
+        </button>
+      )}
+      {onShowLess && (
+        <button
+          type="button"
+          data-testid="project-show-less"
+          onClick={(event) => {
+            // Show less unmounts once the folder is back to one page; keep focus in the footer.
+            const hadFocus = event.currentTarget === document.activeElement;
+            onShowLess();
+            if (hadFocus) requestAnimationFrame(() => showMoreRef.current?.focus());
+          }}
+          className={rowClassName}
+        >
+          Show less
+        </button>
+      )}
     </div>
   );
 }

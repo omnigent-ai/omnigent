@@ -132,3 +132,37 @@ it.each([undefined, false, 0, -1, 1.5, Infinity] as const)(
     expect(fetch).toHaveBeenCalledTimes(1);
   },
 );
+
+it("shows less back to the fewest pages that list the reveal row", () => {
+  const fetch = vi.fn();
+  const { result, rerender } = renderHook(
+    ({ reveal }) => useSidebarDisplayPagination(rows, "project", 5, false, fetch, reveal),
+    { initialProps: { reveal: -1 } },
+  );
+  expect(result.current.canShowLess).toBe(false);
+  act(() => result.current.loadMore());
+  act(() => result.current.loadMore());
+  expect(result.current.rows).toHaveLength(15);
+  expect(result.current.canShowLess).toBe(true);
+  act(() => result.current.showLess());
+  expect(result.current.rows).toHaveLength(5);
+  expect(result.current.canShowLess).toBe(false);
+  expect(result.current.hasMore).toBe(true);
+
+  // With the reveal row on the second page, the second page is as far as it goes.
+  rerender({ reveal: 7 });
+  act(() => result.current.loadMore());
+  expect(result.current.rows).toHaveLength(15);
+  act(() => result.current.showLess());
+  expect(result.current.rows).toHaveLength(10);
+  expect(result.current.canShowLess).toBe(false);
+});
+
+it("offers no Show less when every row is listed", () => {
+  const fetch = vi.fn();
+  const { result } = renderHook(() =>
+    useSidebarDisplayPagination(rows, "project", undefined, false, fetch),
+  );
+  expect(result.current.rows).toHaveLength(100);
+  expect(result.current.canShowLess).toBe(false);
+});
