@@ -1356,6 +1356,8 @@ function WorkspaceTabsPanelImpl({
     if (!tool || tool.disabled) return;
     const candidates = stripToolTabs(id).filter((tab) => {
       if (id !== "shell") return true;
+      // Shell's only new-tab page is its chooser, which comes back instead of opening another.
+      if (tab.place.kind === "new") return true;
       const binding = tab.binding;
       return (
         binding?.kind === "terminal" &&

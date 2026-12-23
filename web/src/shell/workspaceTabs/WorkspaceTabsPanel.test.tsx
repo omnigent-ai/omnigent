@@ -583,6 +583,14 @@ describe("WorkspaceTabsPanel session tools", () => {
         await userEvent.click(strip.getByRole("button", { name: "Shell" }));
         expect(store.selectedTab()?.place).toEqual({ kind: "new", app: "terminal" });
         expect(store.findTab(rememberedTabId)).toBeDefined();
+
+        // Returning to Shell shows the unsubmitted chooser again instead of opening another.
+        const chooserTabId = store.selectedTabId();
+        const tabCount = store.tabs().length;
+        await userEvent.click(strip.getByRole("button", { name: "Files" }));
+        await userEvent.click(strip.getByRole("button", { name: "Shell" }));
+        expect(store.selectedTabId()).toBe(chooserTabId);
+        expect(store.tabs()).toHaveLength(tabCount);
       }
     },
   );
