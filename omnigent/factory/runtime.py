@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import json
 import logging
 import math
 import os
@@ -286,6 +287,28 @@ def _tell_activity(runtime: Any, hint: TicketActivityHint) -> None:
 
 
 @dataclass(frozen=True)
+class SettingsHint:
+    """Post-commit hint that a project's Factory settings were written on this server.
+
+    :param workspace_id: The workspace the write ran in.
+    :param project_id: The project whose settings may have changed.
+    """
+
+    workspace_id: int
+    project_id: str
+
+
+def _tell_settings(runtime: Any, hint: SettingsHint) -> None:
+    with runtime._lock:
+        listeners = tuple(runtime._settings_listeners)
+    for listener in listeners:
+        try:
+            listener(hint)
+        except Exception:
+            _logger.exception("A Factory settings listener failed")
+
+
+@dataclass(frozen=True)
 class IdentityStart:
     """What starting a session as an identity needs.
 
@@ -501,6 +524,9 @@ class FactoryRuntime:
         self._enabled_for = enabled_for
         self._may_be_enabled = may_be_enabled
         self._background_enabled = background_enabled
+        from omnigent.factory.backlog import RoleBacklog
+
+        self.backlog = RoleBacklog()
         self.project_ownership = ProjectOwnership()
         self._access_provider = access_provider
         self._sessions = conversation_store
@@ -518,6 +544,7 @@ class FactoryRuntime:
         self._turn_callbacks: list[_SessionCallback[SessionTurnEnd]] = []
         self._ticket_listeners: list[Callable[[TicketActivityChange], None]] = []
         self._activity_listeners: list[Callable[[TicketActivityHint], None]] = []
+        self._settings_listeners: list[Callable[[SettingsHint], None]] = []
         # (workspace, project) -> the project-scoped listeners watching it, in insertion order.
         self._activity_by_project: dict[
             tuple[int, str], dict[Callable[[TicketActivityHint], None], None]
@@ -1270,6 +1297,27 @@ class FactoryRuntime:
             return
         _tell_activity(self, TicketActivityHint(current_workspace_id(), project_id, ids))
 
+    def on_settings_changed(self, listener: Callable[[SettingsHint], None]) -> Callable[[], None]:
+        """Call *listener* with a hint after each committed settings write on this server.
+
+        It runs on the writer's thread, so it must be quick. Writes on other servers are
+        not reported; the board's timed re-read covers them only while no Home space is
+        linked, and otherwise they show on its next settings read.
+        """
+        with self._lock:
+            self._settings_listeners.append(listener)
+
+        def remove() -> None:
+            with self._lock:
+                if listener in self._settings_listeners:
+                    self._settings_listeners.remove(listener)
+
+        return remove
+
+    def settings_hinted(self, project_id: str) -> None:
+        """Tell settings listeners *project_id*'s settings were written. Runs no query."""
+        _tell_settings(self, SettingsHint(current_workspace_id(), project_id))
+
     def ticket_activity_received(
         self, workspace_id: int, project_id: str, ticket_ids: Iterable[str] | None = None
     ) -> None:
@@ -1346,7 +1394,11 @@ class FactoryRuntime:
                 _logger.exception("A Factory session hook failed")
 
     def live_router_session(
-        self, project: Project, *, conversation: Conversation | None = None
+        self,
+        project: Project,
+        *,
+        conversation: Conversation | None = None,
+        label_keys: tuple[str, ...] = LIVE_IDENTITY_LABEL_KEYS,
     ) -> Conversation | None:
         """Resolve manager placement through keyed identity/session reads, without writes.
 
@@ -1369,7 +1421,38 @@ class FactoryRuntime:
         known = (
             conversation if conversation and conversation.id == router.active_session_id else None
         )
-        return self.live_identity_session(project, router, read_only=True, conversation=known)
+        return self.read_live_identity_session(
+            project, router, conversation=known, label_keys=label_keys
+        )
+
+    def read_live_identity_session(
+        self,
+        project: Project,
+        identity: ProjectIdentity,
+        *,
+        conversation: Conversation | None = None,
+        label_keys: tuple[str, ...] = LIVE_IDENTITY_LABEL_KEYS,
+    ) -> Conversation | None:
+        """Read a live role binding without repairing labels or archiving stalled starts."""
+        session = self._active_identity_session(identity, conversation, label_keys)
+        return (
+            session
+            if session and _live_for(project.id, identity.id, session, now_epoch())
+            else None
+        )
+
+    def _active_identity_session(
+        self,
+        identity: ProjectIdentity,
+        conversation: Conversation | None,
+        label_keys: tuple[str, ...] = LIVE_IDENTITY_LABEL_KEYS,
+    ) -> Conversation | None:
+        if identity.active_session_id is None or self._sessions is None:
+            return None
+        session = conversation or self._sessions.get_conversation(
+            identity.active_session_id, label_keys=label_keys
+        )
+        return session if session and session.id == identity.active_session_id else None
 
     def live_identity_session(
         self,
@@ -1385,21 +1468,15 @@ class FactoryRuntime:
         A supplied conversation must include at least :data:`LIVE_IDENTITY_LABEL_KEYS`.
         Otherwise, read only those labels; other labels need a separate read.
         """
-        if identity.active_session_id is None or self._sessions is None:
-            return None
-        session = conversation or self._sessions.get_conversation(
-            identity.active_session_id, label_keys=LIVE_IDENTITY_LABEL_KEYS
-        )
-        if session is None or session.id != identity.active_session_id:
+        if read_only:
+            return self.read_live_identity_session(project, identity, conversation=conversation)
+        session = self._active_identity_session(identity, conversation)
+        if session is None or self._sessions is None:
             return None
         pending = session.labels.get(PROJECT_IDENTITY_PENDING_LABEL_KEY)
         if _session_ended(project.id, identity.id, session):
-            if (
-                not read_only
-                and pending == "1"
-                and not self._sessions.replace_label_if(
-                    session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
-                )
+            if pending == "1" and not self._sessions.replace_label_if(
+                session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
             ):
                 raise OmnigentError(
                     "The identity start changed; retry using its current session",
@@ -1407,8 +1484,6 @@ class FactoryRuntime:
                 )
             return None
         if _start_lapsed(session, now_epoch()):
-            if read_only:
-                return None
             if pending == "abandoned" or self._sessions.replace_label_if(
                 session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
             ):
@@ -1748,6 +1823,11 @@ class FactoryRuntime:
         launch_settings = identity_launch_settings(project, identity, managed=managed)
         fields = identity_create_fields(launch_settings, explicit=explicit)
         fields["labels"] = identity_launch_labels(launch_settings)
+        from omnigent.factory.role_launch import ROLE_PERMISSION_CONFIG_LABEL_KEY
+
+        fields["labels"][ROLE_PERMISSION_CONFIG_LABEL_KEY] = json.dumps(
+            {"configured_mode": launch_settings.get("permission_mode")}
+        )
         agent = None
         if "agent_id" not in explicit:
             agent = resolved_agent(self, project, identity.agent_id)
@@ -1830,9 +1910,13 @@ class FactoryRuntime:
             )
         return levels
 
+    def session_input_project(self, user_id: str, session: Conversation) -> Project | None:
+        """The active project whose shares can add input to this top-level session."""
+        return self._session_projects(user_id, [session]).get(session.id)
+
     def shares_input(self, user_id: str, session: Conversation) -> bool:
         """Whether *session*'s Factory project lets anyone but *user_id* add input to it."""
-        project = self._session_projects(user_id, [session]).get(session.id)
+        project = self.session_input_project(user_id, session)
         if project is None:
             return False
         if project.user_id != user_id:
@@ -2112,6 +2196,7 @@ class FactoryRuntime:
                 self._storage_location,
                 session_ids=self._session_ids(),
                 uses_sql_sharing=self.uses_sql_sharing,
+                on_committed=self.settings_hinted,
             ),
         )
 

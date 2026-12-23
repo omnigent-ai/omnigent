@@ -141,6 +141,7 @@ class HarnessCapabilities:
     :param instruction_delivery: Whether and how ``AgentSpec.instructions``
         reach the vendor agent. Defaults to ``UNKNOWN`` for undeclared/
         third-party harnesses.
+    :param factory_backlog_notes: Receives transient Factory backlog recovery context.
     :param automatic_task_changes: Supports routine scheduled changes without
         another approval in a trusted automatic mode. Independent policies still apply.
     :param workspace_file_mentions: Whether the agent opens a workspace-relative
@@ -178,6 +179,7 @@ class HarnessCapabilities:
     automatic_task_changes: bool | None = None
     workspace_trust_preanswered: bool | None = None
     factory_role_mode: str | None = None
+    factory_backlog_notes: bool = False
 
     def as_dict(self) -> dict[str, str | bool | None]:
         """Return a JSON-serializable view for the ``/v1/harnesses`` catalog."""
@@ -203,4 +205,5 @@ class HarnessCapabilities:
             **({"automatic_task_changes": True} if self.automatic_task_changes else {}),
             **({"workspace_trust_preanswered": True} if self.workspace_trust_preanswered else {}),
             "factory_role_mode": self.factory_role_mode,
+            **({"factory_backlog_notes": True} if self.factory_backlog_notes else {}),
         }

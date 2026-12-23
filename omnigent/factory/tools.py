@@ -914,6 +914,7 @@ TOOLS: tuple[_Tool, ...] = (
         TicketCreate,
         _receipted(tickets.create_ticket, TicketCreateRequest),
     ),
+    # Factory isn't deployed yet, so accepting and advertising ship together.
     _Tool(
         "ticket_update",
         "Edit, move, label and comment on a ticket at once, and list the pull requests its "
@@ -922,6 +923,7 @@ TOOLS: tuple[_Tool, ...] = (
         "owner or a current project Reviewer using its own uncapped Manager authority. "
         "To ask a person, add needs-human with the exact question in comment and an "
         "@mention of who decides; a plain comment raises no ask. "
+        "Pass one-line choices without @ in ask_options; keep them readable in the question too. "
         "The asker is recorded for audit. Returns a receipt: the ticket's id, number, "
         "title, stage_id, labels and last_position, plus ask (reason and responders, or null). "
         "ticket_get reads the whole ticket." + _SCOPE,
@@ -1056,9 +1058,11 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "home_space_set",
         "Link a Space to the project's Home tab, or replace the one linked with another. "
-        "Only the Lead's own session may call, for a project its owner works in alone, and "
+        "Only the Lead's own session may call, including on a shared project, and "
         "the Space must be one of the owner's, published and not a template. It can't "
-        "unlink one." + _SCOPE,
+        "unlink one. On a shared project, keep the current Home or link a new candidate "
+        "created by this Lead session for this project. Other existing Spaces are the "
+        "owner's to choose." + _SCOPE,
         _HomeSpaceSet,
         _set_home_space,
     ),

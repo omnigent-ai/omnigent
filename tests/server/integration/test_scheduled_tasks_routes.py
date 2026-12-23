@@ -9817,6 +9817,10 @@ async def test_each_run_lists_the_prs_it_created_or_worked_on(
     app = client._transport.app
     app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory,workflows"})
     base = f"/v1/scheduled-tasks/{task_id}"
+    for suffix in ("runs", "run-steps", "run-pull-requests"):
+        assert (await client.get(f"{base}/{suffix}", headers=headers)).status_code == 200
+
+    _turn_factory_on(db_uri, project)
     # The current task is unbound; historical sessions still determine content access.
     for suffix in ("runs", "run-steps", "run-pull-requests"):
         assert (await client.get(f"{base}/{suffix}", headers=headers)).status_code == 404
