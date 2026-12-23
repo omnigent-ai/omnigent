@@ -472,7 +472,7 @@ describe("a role's session settings", () => {
     fireEvent.pointerDown(trigger, { button: 0, pointerType: "mouse" });
     await screen.findAllByRole("option");
     for (const [name, harness] of [
-      ["Project default", "claude"],
+      ["Project default (Claude Code)", "claude"],
       ["Claude Code", "claude"],
       ["Codex", "codex"],
       ["Cursor", "cursor"],
@@ -580,7 +580,7 @@ describe("a role's session settings", () => {
 
     await act(async () => answerCatalog());
     expect(await optionsOf(settings, "Permission mode")).toEqual([
-      "Project / agent default",
+      "Project default (Ask before Pi’s changes)",
       "Ask before Pi’s changes",
     ]);
     expect(within(settings).queryByRole("alert")).toBeNull();
@@ -731,7 +731,7 @@ describe("a role's session settings", () => {
     });
   });
 
-  const codexModes = ["Project / agent default", "Read Only", "Ask for approval", "Approve for me"];
+  const codexModes = ["Project default", "Read Only", "Ask for approval", "Approve for me"];
 
   it("warns when removing the harness makes the owner's permission mode incompatible", async () => {
     const writer = identity({
@@ -786,7 +786,7 @@ describe("a role's session settings", () => {
     await pickOption(dialog, "Agent", "Codex");
     expect(dialog).not.toHaveTextContent("Harness: Unavailable");
     expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toHaveTextContent(
-      "Project / agent default",
+      "Project default",
     );
     expect(await optionsOf(dialog, "Permission mode")).toEqual(codexModes);
     expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
@@ -823,16 +823,17 @@ describe("a role's session settings", () => {
     const permissionRow = within(dialog)
       .getByRole("combobox", { name: "Permission mode" })
       .closest("label")!;
-    expect(within(permissionRow).getByText("Set for this role", { exact: true })).toBeVisible();
+    expect(permissionRow).not.toHaveTextContent("Set for this role");
+    expect(permissionRow.querySelectorAll(":scope > span")).toHaveLength(1);
 
     // Moving to Claude Code drops the Codex mode, and its list ends at Auto.
     await pickOption(dialog, "Agent", "Claude Code");
     expect(dialog).not.toHaveTextContent("Harness: codex-native");
     expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toHaveTextContent(
-      "Project / agent default",
+      "Project default",
     );
     expect(await optionsOf(dialog, "Permission mode")).toEqual([
-      "Project / agent default",
+      "Project default",
       "Manual",
       "Plan",
       "Accept edits",
@@ -986,7 +987,7 @@ describe("a role's session settings", () => {
       pick(dialog, "Designer");
       expect(within(dialog).getByText(/This permission mode is not offered/)).toBeInTheDocument();
       expect(await optionsOf(dialog, "Permission mode")).toEqual([
-        "Project / agent default",
+        "Project default",
         "Plan",
         "Accept edits",
       ]);
@@ -1000,7 +1001,7 @@ describe("a role's session settings", () => {
       });
       await within(dialog).findByTestId("factory-team-saved");
 
-      await pickOption(dialog, "Permission mode", "Project / agent default");
+      await pickOption(dialog, "Permission mode", "Project default");
       fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
       await waitFor(() => expect(writes(recorded)).toHaveLength(2));
       expect(JSON.parse(writes(recorded)[1].body!)).toEqual({
@@ -1020,7 +1021,7 @@ describe("a role's session settings", () => {
         within(dialog).queryByRole("button", { name: "Remove permission_mode" }),
       ).not.toBeInTheDocument();
       expect(await optionsOf(dialog, "Permission mode")).toEqual([
-        "Project / agent default",
+        "Project default",
         "Read Only",
         "Approve for me",
       ]);
@@ -1067,7 +1068,7 @@ describe("a role's session settings", () => {
     const dialog = await openTeam();
     pick(dialog, "Designer");
     expect(await optionsOf(dialog, "Permission mode")).toEqual([
-      "Project / agent default",
+      "Project default",
       "Manual",
       "Plan",
       "Accept edits",
@@ -1128,7 +1129,7 @@ describe("a role's session settings", () => {
       expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).not.toBeDisabled(),
     );
     expect(await optionsOf(dialog, "Permission mode")).toEqual([
-      "Project / agent default",
+      "Project default",
       "Read Only",
       "Ask for approval",
       "Approve for me",
@@ -1136,9 +1137,9 @@ describe("a role's session settings", () => {
   });
 
   it.each([
-    ["own agent", "ag_claude", {}, "Agent / harness default"],
-    ["same harness", null, { harness: "claude-native" }, "Agent / harness default"],
-    ["project settings", null, {}, "Project default · Plan"],
+    ["own agent", "ag_claude", {}, "Project default"],
+    ["same harness", null, { harness: "claude-native" }, "Project default"],
+    ["project settings", null, {}, "Project default (Plan)"],
     ["own mode", null, { permission_mode: "acceptEdits" }, "Accept edits"],
   ] as const)("shows the mode for %s", async (_, agentId, overrides, label) => {
     serve({ owned: true, projectConfig: { harness: "claude-native", permission_mode: "plan" } });
@@ -3280,7 +3281,17 @@ describe("the Team's layout", () => {
     expect(card.querySelector("legend")).toBeNull();
     expect(card).not.toHaveTextContent("Harness:");
     expect(card).not.toHaveTextContent("Effective permission mode:");
-    expect(card).toHaveTextContent("Only you can change these settings");
+    expect(card).not.toHaveTextContent("Only you can change these settings");
+    expect(card).not.toHaveTextContent("Leave a setting empty");
+    expect(agent.closest("label")!.querySelectorAll(":scope > span")).toHaveLength(1);
+    expect(within(card).getByRole("textbox", { name: "Model" })).toHaveAttribute(
+      "placeholder",
+      "Project default",
+    );
+    expect(within(card).getByRole("textbox", { name: "Effort" })).toHaveAttribute(
+      "placeholder",
+      "Project default",
+    );
     fireEvent.click(toggle);
     expect(content).toHaveAttribute("hidden");
     expect(within(card).queryByRole("textbox", { name: "Model" })).toBeNull();
@@ -3486,44 +3497,50 @@ describe("the Team's layout", () => {
     { owner: false, explicit: true },
     { owner: true, explicit: false },
     { owner: true, explicit: true },
-  ])("labels inherited and role-specific permission hints: %j", async ({ owner, explicit }) => {
-    serve({
-      owned: owner,
-      level: MANAGER,
-      projectConfig: { harness: "codex-native", permission_mode: "read-only" },
-      identities: [
-        {
-          ...DESIGNER,
-          agent_id: null,
-          saved_permission_mode: explicit ? "approve-for-me" : null,
-          effective_harness: "codex-native",
-          effective_permission_mode: explicit ? "approve-for-me" : "read-only",
-          available_permission_modes: ["read-only", "approve-for-me"],
-          session_overrides: explicit ? { permission_mode: "approve-for-me" } : {},
-        },
-      ],
-    });
-    renderHome();
-    const dialog = await openTeam();
-    pick(dialog, "Designer");
-    if (owner) await enabledSelect(dialog, "Permission mode");
-    expect(dialog).toHaveTextContent(
-      explicit ? "Set for this role" : "Project default (Codex, Read Only)",
-    );
-    if (explicit && !owner)
-      expect(within(dialog).getByText("Set for this role", { exact: true })).toBeVisible();
-    if (owner) {
-      const mode = await enabledSelect(dialog, "Permission mode");
-      expect(mode).toBeEnabled();
-      if (explicit) {
-        await pickOption(dialog, "Permission mode", "Project default · Read Only");
-        expect(mode.closest("label")).toHaveTextContent("Project default (Codex, Read Only)");
+  ])(
+    "shows inherited defaults in owner selects and preserves Manager read-only values: %j",
+    async ({ owner, explicit }) => {
+      serve({
+        owned: owner,
+        level: MANAGER,
+        projectConfig: { harness: "codex-native", permission_mode: "read-only" },
+        identities: [
+          {
+            ...DESIGNER,
+            agent_id: null,
+            saved_permission_mode: explicit ? "approve-for-me" : null,
+            effective_harness: "codex-native",
+            effective_permission_mode: explicit ? "approve-for-me" : "read-only",
+            available_permission_modes: ["read-only", "approve-for-me"],
+            session_overrides: explicit ? { permission_mode: "approve-for-me" } : {},
+          },
+        ],
+      });
+      renderHome();
+      const dialog = await openTeam();
+      pick(dialog, "Designer");
+      if (owner) await enabledSelect(dialog, "Permission mode");
+      if (!owner) {
+        expect(dialog).toHaveTextContent(
+          explicit ? "Set for this role" : "Project default (Codex, Read Only)",
+        );
       }
-    } else {
-      expect(dialog).toHaveTextContent("Available modes: Read Only, Approve for me");
-      expect(within(dialog).queryByRole("combobox", { name: "Permission mode" })).toBeNull();
-    }
-  });
+      if (owner) {
+        const mode = await enabledSelect(dialog, "Permission mode");
+        expect(mode).toHaveTextContent(explicit ? "Approve for me" : "Project default (Read Only)");
+        expect(mode.closest("label")!.querySelectorAll(":scope > span")).toHaveLength(1);
+        expect(dialog).not.toHaveTextContent("Set for this role");
+        expect(await enabledSelect(dialog, "Agent")).toHaveTextContent("Project default (Codex)");
+        if (explicit) {
+          await pickOption(dialog, "Permission mode", "Project default (Read Only)");
+          expect(mode).toHaveTextContent("Project default (Read Only)");
+        }
+      } else {
+        expect(dialog).toHaveTextContent("Available modes: Read Only, Approve for me");
+        expect(within(dialog).queryByRole("combobox", { name: "Permission mode" })).toBeNull();
+      }
+    },
+  );
 
   it.each([null, "auto", "codex-native"])(
     "explains an empty permission vocabulary for harness %s",
@@ -3742,12 +3759,10 @@ describe("the Team's layout", () => {
     expect(fold).toHaveTextContent("Project defaults");
     unfoldSettings(dialog);
     expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent(
-      "Project default · Plan",
+      "Project default (Plan)",
     );
     await pickOption(dialog, "Agent", "Codex");
-    expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent(
-      "Agent / harness default",
-    );
+    expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent("Project default");
     expect(fold).toHaveTextContent("Custom");
   });
 

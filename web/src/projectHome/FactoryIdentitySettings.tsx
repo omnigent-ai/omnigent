@@ -161,6 +161,10 @@ function permissionModeLabel(harness: string | null | undefined, mode: string | 
   return options.find((option) => option.value === value)?.label;
 }
 
+function projectDefaultLabel(detail: string | undefined) {
+  return detail ? `Project default (${detail})` : "Project default";
+}
+
 function effectiveHint(
   harness: string | null | undefined,
   mode: string | null | undefined,
@@ -171,8 +175,7 @@ function effectiveHint(
     nativeCodingAgentForHarness(harness)?.displayName ?? BRAIN_HARNESS_LABELS[harness ?? ""];
   const modeName = permissionModeLabel(harness, mode);
   const details = [harnessName, modeName].filter(Boolean).join(", ");
-  const source = "Project default";
-  return details ? `${source} (${details})` : source;
+  return projectDefaultLabel(details);
 }
 
 /** Managers edit open settings; hidden owner settings pass through unchanged. */
@@ -280,7 +283,6 @@ export function IdentitySessionSettings({
         className,
       )}
     >
-      <p className="text-muted-foreground">Leave a setting empty to use the project’s default.</p>
       {!owner && (
         <p className="text-muted-foreground">
           Project defaults are hidden.{" "}
@@ -533,12 +535,12 @@ function OwnerSettings({
     identityPermissionModes(projectConfig?.harness, roleModes).find(
       (option) => option.value === projectConfig?.permission_mode,
     );
-  const defaultLabel =
-    !ownAgent && projectMode
-      ? `Project default · ${projectMode.label}`
-      : projectConfig?.permission_mode
-        ? "Agent / harness default"
-        : "Project / agent default";
+  const defaultLabel = projectDefaultLabel(
+    permissionModeLabel(
+      harness,
+      (!ownAgent && projectMode ? projectMode.value : undefined) ?? roleModes?.[harness],
+    ),
+  );
   const needsExplicitMode = (target: string, roleAgent: string) =>
     (target === "cursor-native" || target === "devin-native") &&
     (Boolean(roleAgent) || !projectMode);
@@ -552,10 +554,16 @@ function OwnerSettings({
       ? !permission.available_permission_modes.includes(displayedMode)
       : resolved && Boolean(harness) && !modes.some((option) => option.value === displayedMode));
   const defaultAgent = agentFor(projectConfig?.agent_id || "");
+  const defaultHarness = canonicalNativeHarness(
+    projectConfig?.harness || harnessOf(projectConfig?.agent_id || "") || "",
+  );
   const agentOptions = [
     {
       value: INHERIT,
-      label: "Project default",
+      label: projectDefaultLabel(
+        nativeCodingAgentForHarness(defaultHarness)?.displayName ??
+          BRAIN_HARNESS_LABELS[defaultHarness],
+      ),
       icon: defaultAgent ? <ComposerAgentIcon agent={defaultAgent} /> : undefined,
     },
     ...selectableSessionAgents(agents).map((agent) => ({
@@ -593,9 +601,6 @@ function OwnerSettings({
   }
   return (
     <div className="flex flex-col gap-3">
-      <p className="text-muted-foreground">
-        Only you can change these settings: they choose what runs as you, and where.
-      </p>
       <div className="grid gap-3 sm:grid-cols-2">
         <SettingSelect
           label="Agent"
@@ -603,7 +608,6 @@ function OwnerSettings({
           disabled={!canEdit || !resolved || !agentSelectionSupported}
           onChange={chooseAgent}
           options={agentOptions}
-          hint={effectiveHint(harness, undefined, !ownAgent && !overrides.harness)}
         />
         {modelFields}
         <SettingSelect
@@ -612,11 +616,6 @@ function OwnerSettings({
           disabled={!canEdit || !resolved || modes.length === 0}
           onChange={(next) => onChange(withOverride(overrides, "permission_mode", next))}
           options={modeOptions}
-          hint={effectiveHint(
-            effectiveHarness(agentId) || harness,
-            (!ownAgent && projectMode ? projectMode.value : undefined) ?? roleModes?.[harness],
-            !ownAgent && !overrides.harness && !mode,
-          )}
         />
         {routingFields(harness)}
       </div>
