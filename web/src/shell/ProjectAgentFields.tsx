@@ -12,7 +12,8 @@ import {
 } from "@/components/ui/select";
 import { identityPermissionModes } from "@/projectHome/FactoryIdentitySettings";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
-import { isNativeCodingAgent } from "@/lib/nativeCodingAgents";
+import { canonicalNativeHarness } from "@/lib/nativeHarnessModes";
+import { isNativeCodingAgent, nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
 import { normalizeEffortLabel } from "@/lib/composerModelLabel";
 import { AgentHarnessPicker } from "./NewChatDialog";
 
@@ -53,6 +54,7 @@ interface ProjectAgentFieldsProps {
   agents: AvailableAgent[];
   choices: ReturnType<typeof useAgentModelChoices>;
   permissionHarness: string | null | undefined;
+  onHarnessChange?: (harness: string | null) => void;
   supportsProjectModes: boolean;
   roleModes: Readonly<Record<string, string>> | undefined;
   host: Host | null | undefined;
@@ -79,6 +81,7 @@ export function ProjectAgentFields({
   choices,
   permissionHarness,
   supportsProjectModes,
+  onHarnessChange,
   roleModes,
   host: warningHost,
   sandboxSelected,
@@ -123,6 +126,18 @@ export function ProjectAgentFields({
     // Keep only the shown level, and only if the new model's ladder can run it.
     if (choices.effortClearsOnModel(pinned(effortValue), pinned(next))) setEffort(NONE);
   };
+  const selectAgent = (agent: AvailableAgent | null) => {
+    const nextHarness =
+      nativeCodingAgentForAvailableAgent(agent)?.harness ?? agent?.harness ?? null;
+    const currentHarness = permissionHarness || selectedAgent?.harness || "";
+    if (canonicalNativeHarness(nextHarness ?? "") !== canonicalNativeHarness(currentHarness)) {
+      setModel(NONE);
+      setEffort(NONE);
+      setPermissionMode(NONE);
+      onHarnessChange?.(nextHarness);
+    }
+    setAgentId(agent?.id ?? null);
+  };
   return (
     <>
       <ProjectSettingsField label="Agent" hint="Default agent / harness for new sessions">
@@ -137,15 +152,7 @@ export function ProjectAgentFields({
             entriesFailed={entriesFailed}
             disabled={disabled}
             host={warningHost}
-            onSelectAgent={(a) => {
-              // A model default belongs to the picked harness's vocab —
-              // don't carry an alias onto a different agent.
-              if (a.id !== agentId) {
-                setModel(NONE);
-                setEffort(NONE);
-              }
-              setAgentId(a.id);
-            }}
+            onSelectAgent={selectAgent}
             pendingAgent={null}
             pendingAgentId="__unused_pending_agent__"
             onSelectPending={() => {}}
@@ -183,11 +190,7 @@ export function ProjectAgentFields({
               variant="ghost"
               size="sm"
               className="h-auto p-0 text-muted-foreground text-sm hover:bg-transparent"
-              onClick={() => {
-                setAgentId(null);
-                setModel(NONE);
-                setEffort(NONE);
-              }}
+              onClick={() => selectAgent(null)}
             >
               Clear
             </Button>
@@ -225,20 +228,6 @@ export function ProjectAgentFields({
           </Select>
         </ProjectSettingsField>
       )}
-
-      {supportsProjectModes &&
-        roleModes !== undefined &&
-        permissionModes.length === 0 &&
-        permissionMode !== NONE && (
-          <Button
-            type="button"
-            disabled={disabled}
-            variant="outline"
-            onClick={() => setPermissionMode(NONE)}
-          >
-            Clear saved permission mode
-          </Button>
-        )}
 
       {supportsModelDefault && (
         <ProjectSettingsField

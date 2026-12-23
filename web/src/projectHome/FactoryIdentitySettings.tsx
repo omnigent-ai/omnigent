@@ -616,22 +616,14 @@ function OwnerSettings({
     );
     onAgentChange(next || null);
     const offered = identityPermissionModes(nextHarness, roleModes);
-    const comparableMode =
-      harness === "codex-native" && nextHarness === "codex-native" && mode === "default"
-        ? "approve-for-me"
-        : mode;
-    const inheritedMode =
-      !next && projectConfig?.harness ? projectConfig.permission_mode : undefined;
-    if (
-      !offered.some((option) => option.value === comparableMode) &&
-      offered.some((option) => option.value === inheritedMode)
-    ) {
-      changed = withOverride(changed, "permission_mode", undefined);
-    } else if (
-      (mode || needsExplicitMode(nextHarness, next)) &&
-      !offered.some((option) => option.value === comparableMode)
-    ) {
-      changed = withOverride(changed, "permission_mode", offered[0]?.value);
+    if (nextHarness !== canonicalNativeHarness(harness)) {
+      changed = withOverride(changed, "model", undefined);
+      changed = withOverride(changed, "effort", undefined);
+      changed = withOverride(
+        changed,
+        "permission_mode",
+        needsExplicitMode(nextHarness, next) ? offered[0]?.value : undefined,
+      );
     }
     onChange(changed);
   }

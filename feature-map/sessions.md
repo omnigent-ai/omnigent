@@ -587,10 +587,14 @@ the header menu), and each place is a separate entry point.
   session starts. Older servers keep the folder-only dialog. With the `factory`
   feature on, the dialog also offers Factory, on by default, and turns it on after
   creating the project. Factory projects save the chosen agent and supported
-  model, effort and permission defaults before starting the Lead. The controls
+  model, effort and permission defaults before starting the first Lead. The owner’s
+  **Agent** picker saves an agent / harness default; **Clear** removes that choice.
+  Picking a different effective harness resets Model, Effort and Permission mode
+  to their defaults; another agent on the same harness keeps the current values
+  (see [role-placement](factory-rules.md#sub-features)). The controls
   match Project settings; empty model catalogs show a disabled picker with a
   host hint. Create waits for role-mode discovery, explains unsupported Lead
-  choices, and blocks an incompatible explicit permission mode until repaired.
+  choices, and keeps submission blocked while the permission catalog loads.
   Agent / harness default saves no permission override; Cursor and Devin need
   an explicit supported mode unless the server declares their role default.
   Pi offers Ask only when the server declares it. A Factory sandbox with a

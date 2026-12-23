@@ -1,5 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter } from "react-router-dom";
+import type * as FactoryOptInModule from "@/projectHome/FactoryOptInField";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
@@ -18,7 +20,7 @@ const { factoryEnabledMock, serverInfoMock } = vi.hoisted(() => ({
     openLead: null as (() => boolean) | null,
     report: null as ((enabled: boolean) => void) | null,
     pending: null as ((pending: boolean) => void) | null,
-    prepare: null as (() => Promise<ProjectConfig | undefined>) | null,
+    real: false,
   },
   serverInfoMock: {
     value: {
@@ -30,9 +32,11 @@ const { factoryEnabledMock, serverInfoMock } = vi.hoisted(() => ({
   },
 }));
 
-vi.mock("@/projectHome/FactoryOptInField", async () => {
+vi.mock("@/projectHome/FactoryOptInField", async (importOriginal) => {
+  const original = await importOriginal<typeof FactoryOptInModule>();
   const { createElement, useEffect } = await import("react");
   return {
+    ...original,
     FactoryOptInField: ({
       onEnabledChange,
       onOpenLead,
@@ -46,12 +50,10 @@ vi.mock("@/projectHome/FactoryOptInField", async () => {
     }) => {
       useEffect(() => {
         factoryEnabledMock.pending = onPendingChange ?? null;
-        factoryEnabledMock.prepare = prepareEnable ?? null;
         return () => {
           factoryEnabledMock.pending = null;
-          factoryEnabledMock.prepare = null;
         };
-      }, [onPendingChange, prepareEnable]);
+      }, [onPendingChange]);
       useEffect(() => {
         factoryEnabledMock.openLead = onOpenLead;
         factoryEnabledMock.report = onEnabledChange ?? null;
@@ -60,7 +62,15 @@ vi.mock("@/projectHome/FactoryOptInField", async () => {
           if (factoryEnabledMock.report === onEnabledChange) factoryEnabledMock.report = null;
         };
       }, [onEnabledChange, onOpenLead]);
-      return createElement("div", { "data-testid": "factory-opt-in" });
+      return factoryEnabledMock.real
+        ? createElement(original.FactoryOptInField, {
+            onEnabledChange,
+            onOpenLead,
+            onPendingChange,
+            prepareEnable,
+            projectId: "p_1",
+          })
+        : createElement("div", { "data-testid": "factory-opt-in" });
     },
   };
 });
@@ -124,14 +134,16 @@ function renderDialog(projectId = "p_1") {
   const onOpenChange = vi.fn();
   const view = render(
     <QueryClientProvider client={client}>
-      <TooltipProvider>
-        <ProjectSettingsDialog
-          open
-          onOpenChange={onOpenChange}
-          projectId={projectId}
-          projectName="Work"
-        />
-      </TooltipProvider>
+      <MemoryRouter>
+        <TooltipProvider>
+          <ProjectSettingsDialog
+            open
+            onOpenChange={onOpenChange}
+            projectId={projectId}
+            projectName="Work"
+          />
+        </TooltipProvider>
+      </MemoryRouter>
     </QueryClientProvider>,
   );
   return { ...view, onOpenChange, client };
@@ -185,6 +197,7 @@ beforeEach(() => {
     throw new Error(`Unexpected request: ${method} ${path}`);
   });
   factoryEnabledMock.value = false;
+  factoryEnabledMock.real = false;
   factoryEnabledMock.report = null;
   serverInfoMock.value = {
     managed_sandboxes_enabled: false,
@@ -284,6 +297,42 @@ describe("ProjectSettingsDialog", () => {
   });
 
   it("saves current agent defaults before enabling Factory without closing settings", async () => {
+    factoryEnabledMock.real = true;
+    factoryEnabledMock.value = null;
+    const requests: string[] = [];
+    let finishSave!: () => void;
+    let finishOptIn!: () => void;
+    const saveFinished = new Promise<void>((resolve) => {
+      finishSave = resolve;
+    });
+    const enabled = new Promise<void>((resolve) => {
+      finishOptIn = resolve;
+    });
+    const fallback = globalThis.fetch;
+    let optedIn = false;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      const method = init?.method ?? "GET";
+      if (method === "PATCH") {
+        requests.push("PATCH");
+        await saveFinished;
+      }
+      if (path === "/v1/sessions/projects") return Response.json([{ id: "p_1", name: "Work" }]);
+      if (path === "/v1/harnesses") return Response.json({ data: [], factory_role_modes: {} });
+      if (path === "/v1/projects/p_1/factory") {
+        if (method === "PUT") {
+          requests.push("PUT");
+          await enabled;
+          optedIn = true;
+        }
+        return Response.json({ enabled: optedIn });
+      }
+      if (path.endsWith("/identities/orchestrator/session")) {
+        requests.push("POST");
+        return Response.json({ session_id: "lead-session" });
+      }
+      return fallback(input, init);
+    });
     availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
     const config = { host_id: "h1", workspace: "/repo", agent_id: "ag_claude" };
     projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
@@ -302,15 +351,21 @@ describe("ProjectSettingsDialog", () => {
     });
     const { onOpenChange } = renderDialog();
     await waitFor(() => expect(screen.getByTestId("project-settings-save")).toBeEnabled());
-    let prepared: ProjectConfig | undefined;
-    await act(async () => {
-      prepared = await factoryEnabledMock.prepare?.();
-    });
-    expect(prepared).toMatchObject({ ...config, model: "opus", effort: "high" });
+    const toggle = await screen.findByRole("switch", { name: "Factory" });
+    await waitFor(() => expect(toggle).toBeEnabled());
+    fireEvent.click(toggle);
+    await waitFor(() => expect(requests).toEqual(["PATCH"]));
+    expect(toggle).toBeDisabled();
+    expect(screen.getByTestId("project-settings-model")).toBeDisabled();
+    await act(async () => finishSave());
+    await waitFor(() => expect(requests).toEqual(["PATCH", "PUT"]));
+    expect(requests).not.toContain("POST");
+    await act(async () => finishOptIn());
+    await waitFor(() => expect(requests).toEqual(["PATCH", "PUT", "POST"]));
+    const prepared = { ...config, model: "opus", effort: "high" };
     expect(projectPatch).toHaveBeenCalledWith("p_1", prepared);
-    expect(readProjectLaunchDefaults("p_1", prepared ?? {})).toBeNull();
+    expect(readProjectLaunchDefaults("p_1", prepared)).toBeNull();
     expect(onOpenChange).not.toHaveBeenCalled();
-    expect(factoryEnabledMock.openLead?.()).toBe(true);
   });
 
   it("validates a cleared draft host when Factory enables against a saved host", async () => {
@@ -879,25 +934,28 @@ describe("ProjectSettingsDialog", () => {
       harness: "claude-native",
     });
 
-  it("offers a model default only when the default agent has a model choice", async () => {
-    availableAgentsMock.mockReturnValue({ data: [pickerAgent(), claudeAgent()] });
-    projectGet.mockResolvedValue({
-      id: "p_1",
-      name: "Work",
-      config: { agent_id: "ag_claude" },
-    });
-    renderDialog();
-    await waitFor(() => expect(screen.getByTestId("project-settings-model")).toBeInTheDocument());
-
-    // Switch the default to a plain bundle agent (under "Other...") → the
-    // model field goes away.
-    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
-    fireEvent.click(screen.getByTestId("new-chat-landing-custom-agents"));
-    fireEvent.click(screen.getByTestId("new-chat-landing-agent-ag_1"));
-    await waitFor(() =>
-      expect(screen.queryByTestId("project-settings-model")).not.toBeInTheDocument(),
-    );
-  });
+  it.each([
+    ["claude-native", true, true, true],
+    ["devin-native", false, false, true],
+    ["kiro-native", false, false, false],
+    ["claude-sdk", false, false, false],
+  ] as const)(
+    "offers supported project fields for %s",
+    async (harness, model, effort, permission) => {
+      factoryEnabledMock.value = true;
+      availableAgentsMock.mockReturnValue({ data: [pickerAgent({ harness })] });
+      projectGet.mockResolvedValue({
+        id: "p_1",
+        name: "Work",
+        config: { agent_id: "ag_1", harness },
+      });
+      renderDialog();
+      await waitFor(() => expect(screen.getByTestId("project-settings-save")).toBeEnabled());
+      expect(Boolean(screen.queryByTestId("project-settings-model"))).toBe(model);
+      expect(Boolean(screen.queryByTestId("project-settings-effort"))).toBe(effort);
+      expect(Boolean(screen.queryByTestId("project-settings-permission-mode"))).toBe(permission);
+    },
+  );
 
   it("shows the default agent's harness icon in the closed picker", async () => {
     availableAgentsMock.mockReturnValue({ data: [pickerAgent(), claudeAgent()] });
@@ -1038,23 +1096,56 @@ describe("ProjectSettingsDialog", () => {
   const ladder = (...efforts: string[]) => efforts.map((reasoningEffort) => ({ reasoningEffort }));
 
   it.each([undefined, "auto"])(
-    "lets the owner clear a stored mode without a picker for harness %s",
+    "resets defaults when replacing a stored harness %s",
     async (harness) => {
       factoryEnabledMock.value = true;
-      availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
-      const config = { agent_id: "ag_claude", harness };
+      availableAgentsMock.mockReturnValue({
+        data: [
+          claudeAgent(),
+          codexAgent(),
+          pickerAgent({
+            id: "ag_custom",
+            name: "custom",
+            display_name: "Custom",
+            harness: "claude-native",
+            builtin: true,
+          }),
+        ],
+      });
       projectGet.mockResolvedValue({
         id: "p_1",
         name: "Work",
-        config: { ...config, permission_mode: "plan" },
+        config: {
+          agent_id: "ag_claude",
+          harness,
+          model: "opus",
+          effort: "high",
+          permission_mode: "plan",
+        },
       });
       renderDialog();
-
-      const clear = await screen.findByRole("button", { name: "Clear saved permission mode" });
-      expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
-      fireEvent.click(clear);
+      await waitFor(() => expect(screen.getByTestId("project-settings-save")).toBeEnabled());
+      if (harness === undefined) {
+        fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+        fireEvent.click(screen.getByTestId("new-chat-landing-agent-ag_custom"));
+        expect(screen.getByTestId("project-settings-model")).toHaveTextContent("Opus");
+        expect(screen.getByTestId("project-settings-effort")).toHaveTextContent("High");
+      }
+      fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+      fireEvent.click(screen.getByTestId("new-chat-landing-agent-ag_codex"));
+      expect(screen.getByTestId("project-settings-permission-mode")).toHaveTextContent(
+        "Agent / harness default",
+      );
+      expect(screen.getByTestId("project-settings-model")).toHaveTextContent("No default");
+      expect(screen.getByTestId("project-settings-effort")).toHaveTextContent("No default");
+      expect(screen.queryByRole("button", { name: /Clear saved/ })).toBeNull();
       fireEvent.click(screen.getByTestId("project-settings-save"));
-      await waitFor(() => expect(projectPatch).toHaveBeenCalledWith("p_1", config));
+      await waitFor(() =>
+        expect(projectPatch).toHaveBeenCalledWith("p_1", {
+          agent_id: "ag_codex",
+          ...(harness ? { harness: "codex-native" } : {}),
+        }),
+      );
     },
   );
 
@@ -1080,43 +1171,28 @@ describe("ProjectSettingsDialog", () => {
   });
 
   it.each([
-    ["claude-native", ["Manual", "Plan", "Accept edits", "Auto"], "Plan", "plan"],
-    [
-      "codex-native",
-      ["Read Only", "Ask for approval", "Approve for me"],
-      "Ask for approval",
-      "ask-for-approval",
-    ],
-  ] as const)(
-    "keeps %s modes across agent changes",
-    async (harness, options, selectedLabel, mode) => {
-      factoryEnabledMock.value = true;
-      availableAgentsMock.mockReturnValue({ data: [claudeAgent(), codexAgent()] });
-      const config = { agent_id: "ag_claude", harness };
-      projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
-      writeProjectLaunchDefaults("p_1", { agentId: "ag_codex" }, config);
-      renderDialog();
+    ["claude-native", ["Manual", "Plan", "Accept edits", "Auto"], "Plan"],
+    ["codex-native", ["Read Only", "Ask for approval", "Approve for me"], "Ask for approval"],
+  ] as const)("clears %s modes with the agent default", async (harness, options, selectedLabel) => {
+    factoryEnabledMock.value = true;
+    availableAgentsMock.mockReturnValue({ data: [claudeAgent(), codexAgent()] });
+    const config = { agent_id: "ag_claude", harness };
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
+    writeProjectLaunchDefaults("p_1", { agentId: "ag_codex" }, config);
+    renderDialog();
 
-      const field = await screen.findByTestId("project-settings-permission-mode");
-      fireEvent.pointerDown(field, { button: 0, pointerType: "mouse" });
-      expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
-        "Agent / harness default",
-        ...options,
-      ]);
-      fireEvent.click(screen.getByRole("option", { name: selectedLabel }));
-      fireEvent.click(screen.getByRole("button", { name: "Clear" }));
-      expect(screen.getByTestId("project-settings-permission-mode")).toHaveTextContent(
-        selectedLabel,
-      );
-      fireEvent.click(screen.getByTestId("project-settings-save"));
-      await waitFor(() =>
-        expect(projectPatch).toHaveBeenCalledWith("p_1", {
-          harness,
-          permission_mode: mode,
-        }),
-      );
-    },
-  );
+    const field = await screen.findByTestId("project-settings-permission-mode");
+    fireEvent.pointerDown(field, { button: 0, pointerType: "mouse" });
+    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+      "Agent / harness default",
+      ...options,
+    ]);
+    fireEvent.click(screen.getByRole("option", { name: selectedLabel }));
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() => expect(projectPatch).toHaveBeenCalledWith("p_1", {}));
+  });
 
   it.each([
     ["Factory is off", false, true],
@@ -1135,7 +1211,6 @@ describe("ProjectSettingsDialog", () => {
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
       expect(projectPatch).toHaveBeenCalledWith("p_1", {
-        harness: "claude-native",
         permission_mode: "plan",
       }),
     );
