@@ -296,6 +296,122 @@ describe("SessionActionHost", () => {
     expect(writes.move).toHaveBeenCalledWith({ id: "c1", project: "Payments" });
   });
 
+  it.each([false, true])(
+    "double submit creates or finds a project and moves once (conflict=%s)",
+    async (conflict) => {
+      const errorToast = vi.spyOn(toast, "error");
+      onTestFinished(() => errorToast.mockRestore());
+      writes.realMoves = true;
+      const creation = deferred();
+      const requests: { method: string; path: string; body: unknown }[] = [];
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+        const path = new URL(
+          input instanceof Request ? input.url : String(input),
+          window.location.origin,
+        ).pathname;
+        const method = init?.method ?? "GET";
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        requests.push({ method, path, body });
+        if (path === "/v1/projects" && method === "POST")
+          return creation.promise.then(() =>
+            conflict
+              ? Response.json({ error: { message: "Project already exists" } }, { status: 409 })
+              : Response.json({ id: "p_new", name: "Roadmap" }),
+          );
+        if (path === "/v1/projects" && method === "GET")
+          return Promise.resolve(Response.json({ data: [{ id: "p_new", name: "Roadmap" }] }));
+        if (path === "/v1/sessions/c1" && method === "PATCH")
+          return Promise.resolve(Response.json({ ...SESSION, project_id: "p_new" }));
+        throw new Error(`Unexpected request: ${method} ${path}`);
+      });
+      onTestFinished(() => fetchSpy.mockRestore());
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+      renderHost(client);
+      act(() => requestSessionAction(SESSION, "move-to-project"));
+      const input = await screen.findByRole("combobox", { name: "Add session to a project" });
+      fireEvent.change(input, { target: { value: "Roadmap" } });
+      await screen.findByRole("option", { name: /Create Roadmap/ });
+      fireEvent.keyDown(input, { key: "Enter" });
+      fireEvent.keyDown(input, { key: "Enter" });
+      await waitFor(() => expect(requests).toHaveLength(1));
+      await act(async () => creation.resolve());
+      await waitFor(() =>
+        expect(requests).toEqual([
+          { method: "POST", path: "/v1/projects", body: { name: "Roadmap" } },
+          ...(conflict ? [{ method: "GET", path: "/v1/projects", body: null }] : []),
+          {
+            method: "PATCH",
+            path: "/v1/sessions/c1",
+            body: { project_id: "p_new", labels: { omni_project: "" } },
+          },
+        ]),
+      );
+      await waitFor(() => expect(screen.queryByRole("combobox")).toBeNull());
+      await waitFor(() =>
+        expect(
+          invalidate.mock.calls.filter(([filters]) => filters?.queryKey?.[0] === "projects"),
+        ).toHaveLength(2),
+      );
+      expect(ui.toast).not.toHaveBeenCalled();
+      expect(errorToast).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([false, true])(
+    "moves to the last newly picked name regardless of response order (last resolves first=%s)",
+    async (lastFirst) => {
+      const errorToast = vi.spyOn(toast, "error");
+      onTestFinished(() => errorToast.mockRestore());
+      writes.realMoves = true;
+      const first = deferred();
+      const last = deferred();
+      const creates: string[] = [];
+      const patches: unknown[] = [];
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+        const path = new URL(
+          input instanceof Request ? input.url : String(input),
+          window.location.origin,
+        ).pathname;
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (path === "/v1/projects" && init?.method === "POST") {
+          const name = (body as { name: string }).name;
+          creates.push(name);
+          return (name === "First" ? first : last).promise.then(() =>
+            Response.json({ id: `p_${name}`, name }),
+          );
+        }
+        if (path === "/v1/sessions/c1" && init?.method === "PATCH") {
+          patches.push(body);
+          return Promise.resolve(Response.json({ ...SESSION, project_id: "p_Last" }));
+        }
+        throw new Error(`Unexpected request: ${path}`);
+      });
+      onTestFinished(() => fetchSpy.mockRestore());
+      renderHost(new QueryClient({ defaultOptions: { queries: { retry: false } } }));
+      act(() => requestSessionAction(SESSION, "move-to-project"));
+      const input = await screen.findByRole("combobox", { name: "Add session to a project" });
+      const pickNewProject = async (name: string) => {
+        fireEvent.change(input, { target: { value: name } });
+        await screen.findByRole("option", { name: `Create ${name}` });
+        fireEvent.keyDown(input, { key: "Enter" });
+        await waitFor(() => expect(creates).toContain(name));
+      };
+      await pickNewProject("First");
+      await pickNewProject("Last");
+      expect(creates).toEqual(["First", "Last"]);
+      await act(async () => (lastFirst ? last : first).resolve());
+      if (!lastFirst) expect(patches).toEqual([]);
+      await act(async () => (lastFirst ? first : last).resolve());
+      await waitFor(() =>
+        expect(patches).toEqual([{ project_id: "p_Last", labels: { omni_project: "" } }]),
+      );
+      await waitFor(() => expect(screen.queryByRole("combobox")).toBeNull());
+      expect(ui.toast).not.toHaveBeenCalled();
+      expect(errorToast).not.toHaveBeenCalled();
+    },
+  );
+
   it.each(
     (["project", "join", "remove"] as const).flatMap((action) =>
       [false, true].map((activateFactory) => ({ action, activateFactory })),

@@ -101,98 +101,111 @@ def test_the_chat_sits_edge_to_edge_with_sharp_corners(
     assert geometry["sidebarBorder"] == ("1px" if scheme == "dark" else "0px")
 
 
-def test_one_collapse_right_icon_in_the_corner_opens_and_closes_the_workspace_sidebar(
-    page: Page, seeded_session: tuple[str, str]
-) -> None:
-    """The open sidebar collapses from its own collapse-right icon, the header shows no second
-    toggle, and the header's Expand right panel opens it again while it's collapsed."""
-    base_url, session_id = seeded_session
-    _open(page, base_url, session_id, scheme="light")
-    open_right_rail(page)
-    header_toggles = page.locator(
-        'header.chat-header button[aria-label="Collapse right panel"], '
-        'header.chat-header button[aria-label="Expand right panel"]'
-    )
-    collapse = page.locator(_WORKSPACE).get_by_role("button", name="Collapse right panel")
-    expect(collapse).to_be_visible()
-    expect(header_toggles).to_have_count(0)
-    expect(collapse.locator("svg.lucide-panel-right-close")).to_have_count(1)
-    expect(collapse.locator("svg.lucide-x")).to_have_count(0)
-    if target := os.environ.get("OMNIGENT_E2E_CAPTURES"):
-        clip = {"x": _VIEWPORT["width"] - 420, "y": 0, "width": 420, "height": 90}
-        for scheme in ("light", "dark"):
-            page.emulate_media(color_scheme=scheme)
-            page.wait_for_timeout(200)  # custom-lint: disable=sleep-then-assert -- theme repaint
-            page.screenshot(
-                path=str(Path(target, f"sidebar-collapse-open-{scheme}.png")),
-                clip=clip,
-                animations="disabled",
-            )
-        page.emulate_media(color_scheme="light")
-    collapse.click()
-    expand = page.locator("header.chat-header").get_by_role("button", name="Expand right panel")
-    expect(expand).to_be_visible()
-    expect(header_toggles).to_have_count(1)
-    expect(collapse).not_to_be_visible()
-    if target := os.environ.get("OMNIGENT_E2E_CAPTURES"):
-        clip = {"x": _VIEWPORT["width"] - 420, "y": 0, "width": 420, "height": 90}
-        page.screenshot(
-            path=str(Path(target, "sidebar-collapse-closed-light.png")),
-            clip=clip,
-            animations="disabled",
-        )
-
-    expand.click()
-    expect(collapse).to_be_visible()
-    expect(header_toggles).to_have_count(0)
-
-
-_CORNER_CONTROLS_JS = """(sidebar) => {
-  const header = document.querySelectorAll(
-    'header.chat-header button[aria-label$="right panel"]');
-  const collapse = document.querySelector(
-    `${sidebar} button[aria-label="Collapse right panel"]`);
-  const rail = document.querySelector(sidebar)?.getBoundingClientRect();
-  let shown = false;
-  if (collapse && rail) {
-    const box = collapse.getBoundingClientRect();
-    const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
-    shown = box.width > 0 && box.left >= rail.left && box.right <= rail.right + 0.5
-      && box.right <= window.innerWidth && !!hit && collapse.contains(hit);
-  }
-  return { header: header.length, collapseShown: shown, rail: rail ? rail.width : 0 };
+_TOGGLE_SPOT_JS = """() => {
+  const header = document.querySelector('header.chat-header');
+  const toggle = header?.querySelector('button[aria-label$="right panel"]');
+  if (!header || !toggle) return null;
+  const headerBox = header.getBoundingClientRect();
+  const box = toggle.getBoundingClientRect();
+  return {
+    fromHeaderEnd: headerBox.right - box.right,
+    top: box.top,
+    width: box.width,
+    height: box.height,
+    before: toggle.previousElementSibling?.getAttribute('aria-label') ?? null,
+  };
 }"""
 
 
-def test_a_narrow_desktop_window_always_shows_one_way_to_collapse_the_sidebar(
+def _toggle_spot(page: Page) -> dict[str, Any]:
+    """Where the header's right-panel toggle sits in the header, once transitions end."""
+    _settle(page)
+    spot = page.evaluate(_TOGGLE_SPOT_JS)
+    assert spot is not None, "the header shows no right-panel toggle"
+    return spot
+
+
+def test_the_header_toggle_beside_share_opens_and_closes_the_sidebar_from_one_spot(
+    page: Page, seeded_session: tuple[str, str]
+) -> None:
+    """The header's toggle stays right after Share, open or collapsed, and the open sidebar's
+    corner holds a separate X that closes it too."""
+    base_url, session_id = seeded_session
+    _open(page, base_url, session_id, scheme="light")
+    open_right_rail(page)
+    header = page.locator("header.chat-header")
+    sidebar = page.locator(_WORKSPACE)
+    collapse = header.get_by_role("button", name="Collapse right panel", exact=True)
+    expand = header.get_by_role("button", name="Expand right panel", exact=True)
+    close = sidebar.get_by_role("button", name="Close right panel", exact=True)
+    expect(collapse).to_be_visible()
+    expect(collapse.locator("svg.lucide-panel-right-close")).to_have_count(1)
+    expect(close).to_be_visible()
+    expect(close.locator("svg.lucide-x")).to_have_count(1)
+    expect(sidebar.get_by_role("button", name="Collapse right panel")).to_have_count(0)
+    open_spot = _toggle_spot(page)
+    if target := os.environ.get("OMNIGENT_E2E_CAPTURES"):
+        page.screenshot(path=str(Path(target, "sidebar-open-light.png")), animations="disabled")
+
+    collapse.click()
+    expect(sidebar).to_have_attribute("data-rail-state", "closed")
+    expect(expand).to_be_visible()
+    collapsed_spot = _toggle_spot(page)
+    if target := os.environ.get("OMNIGENT_E2E_CAPTURES"):
+        page.screenshot(
+            path=str(Path(target, "sidebar-collapsed-light.png")), animations="disabled"
+        )
+    # Single-user mode hides Share, so the menu that precedes it is the toggle's neighbour.
+    # Same neighbour, same end of the header, same row and size: the toggle never jumps.
+    assert open_spot["before"] == collapsed_spot["before"] == "Session actions", (
+        open_spot,
+        collapsed_spot,
+    )
+    for key in ("fromHeaderEnd", "top", "width", "height"):
+        assert abs(open_spot[key] - collapsed_spot[key]) <= 0.5, (key, open_spot, collapsed_spot)
+
+    expand.click()
+    expect(close).to_be_visible()
+    close.click()
+    expect(sidebar).to_have_attribute("data-rail-state", "closed")
+    expect(expand).to_be_visible()
+
+
+_HEADER_TOGGLE_JS = """() => {
+  const toggle = document.querySelector(
+    'header.chat-header button[aria-label="Collapse right panel"]'
+  );
+  if (!toggle) return false;
+  const box = toggle.getBoundingClientRect();
+  const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+  return box.width > 0 && box.right <= window.innerWidth && !!hit && toggle.contains(hit);
+}"""
+
+
+def test_a_narrow_desktop_window_keeps_the_header_toggle_reachable(
     page: Page, seeded_session: tuple[str, str]
 ) -> None:
     """The desktop app keeps both sidebars open in a narrow window, which squeezes the workspace
-    sidebar. At every width either its own Collapse shows whole or the header keeps its toggle."""
+    sidebar. At every width the header's Collapse right panel shows whole and takes clicks, and
+    the sidebar's own X shows only while the sidebar is at least 240px wide."""
     base_url, session_id = seeded_session
     page.add_init_script(MAC_SHELL_INIT_SCRIPT)
     _open(page, base_url, session_id, scheme="light")
     open_right_rail(page)
     _workspace_width(page)
-    readings: dict[int, dict[str, Any]] = {}
-
-    def read(width: int) -> dict[str, Any]:
+    close = page.locator(_WORKSPACE).get_by_role("button", name="Close right panel", exact=True)
+    shown_by_sidebar_width: dict[int, bool] = {}
+    for width in range(800, 1201, 40):
         page.set_viewport_size({"width": width, "height": 900})
         page.wait_for_timeout(120)  # custom-lint: disable=sleep-then-assert -- a resize's layout
-        reading = page.evaluate(_CORNER_CONTROLS_JS, _WORKSPACE)
-        readings[width] = reading
-        assert reading["header"] == 1 or reading["collapseShown"], (width, reading)
-        return reading
-
-    handed_off = [width for width in range(800, 1201, 4) if read(width)["header"] == 0]
-    assert handed_off, readings
-    # The narrowest windows squeeze the sidebar past its button, so the header's toggle is needed.
-    assert readings[800]["header"] == 1, readings[800]
-    # Around the first width the sidebar takes over, pixel by pixel.
-    for width in range(handed_off[0] - 6, handed_off[0] + 2):
-        read(width)
-    # Tolerated: up to 4px below the handoff both may show, as the measured need runs 1px high.
-    band = range(handed_off[0] - 4, handed_off[0])
-    for width, reading in readings.items():
-        if width not in band:
-            assert (reading["header"] == 1) != reading["collapseShown"], (width, reading)
+        assert page.evaluate(_HEADER_TOGGLE_JS), width
+        _settle(page)
+        # The X's container query measures the sidebar's content box, inside its border.
+        sidebar_width = page.locator(_WORKSPACE).evaluate("(el) => el.clientWidth")
+        shown_by_sidebar_width[sidebar_width] = close.is_visible()
+        assert shown_by_sidebar_width[sidebar_width] == (sidebar_width >= 240), (
+            width,
+            shown_by_sidebar_width,
+        )
+    # The sweep crosses the 240px boundary, so both sides of it were checked.
+    assert set(shown_by_sidebar_width.values()) == {True, False}, shown_by_sidebar_width

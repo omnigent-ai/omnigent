@@ -690,6 +690,22 @@ class ManagedLaunch:
     # Keep the exact sandbox generation for handoff or rollback during shutdown.
     handoff_host: ManagedHostLaunch | None = None
     started_sandbox_id: str | None = None
+    # A move owns startup under this claim even after it releases the runner slot.
+    move_claim: str | None = None
+    # A failed tracker wakes waiters before the launch task writes its outcome.
+    settlement_pending: bool = False
+
+    def owns_startup_failure(self, conv: Conversation) -> bool:
+        """Whether the local error still describes an unbound launch without a stored result."""
+        from omnigent.stores.conversation_store import STARTUP_LABEL, STARTUP_SETTLED_BY_LABEL
+
+        state = conv.labels.get(STARTUP_LABEL)
+        return (
+            conv.host_id is None
+            and conv.runner_id in (None, self.move_claim)
+            and conv.labels.get(STARTUP_SETTLED_BY_LABEL) == self.move_claim
+            and (state is None or (state == "pending" and self.settlement_pending))
+        )
 
 
 @dataclass(eq=False)
