@@ -1675,82 +1675,147 @@ def test_interrupt_stops_a_steer_still_being_typed(
     assert isinstance(events[0], TurnCancelled)
 
 
-# ---------------------------------------------------------------------------
-# run_turn — submit-then-cancel for a Stop that lands after the paste
-# ---------------------------------------------------------------------------
-
-
-def test_interrupt_after_paste_submits_our_draft_then_cancels(
-    tmp_path: Path,
-    agy_status: _AgyStatusScript,
-    cancel_key: list[Path],
-    monkeypatch: pytest.MonkeyPatch,
+def test_cancelled_turn_waits_for_inflight_steer_before_releasing_ownership(
+    tmp_path: Path, agy_status: _AgyStatusScript, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A Stop after the paste submits the draft it left, then cancels the turn it starts.
-
-    On an initiating message whose composer holds exactly Omnigent's own pasted draft,
-    with no menu drawn, the stop path must not strand the draft: exactly one submit key
-    goes out, the resulting running cascade is cancelled over the existing RPC stop
-    path, and the turn is reported interrupted — so the next web message delivers
-    without any terminal intervention.
-    """
+    """A disconnect cannot release the turn while a steer still owns the terminal."""
     _seed_state(tmp_path)
-    write_tmux_target(tmp_path, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
-    typed: list[list[str]] = []
-    entered = threading.Event()
-
-    def _tmux(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
-        if "capture-pane" in cmd:
-            return SimpleNamespace(
-                returncode=0, stdout="> delete the build dir\n? for shortcuts", stderr=""
-            )
-        if "send-keys" in cmd:
-            typed.append(cmd)
-            entered.set()
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr("subprocess.run", _tmux)
-    injects: list[str] = []
-    fenced = threading.Event()
+    agy_status.entries = [_summary("RUNNING", _FRESH_INPUT_AT)]
+    steering = threading.Event()
+    release = threading.Event()
+    writes: list[str] = []
 
     def _inject(_bridge_dir: Path, *, content: str, **kw: object) -> None:
-        injects.append(content)
-        if len(injects) == 1:
-            # The bridge pastes the message, then the stop lands before any submit.
-            stop = kw.get("stop")
-            assert isinstance(stop, threading.Event)
-            fenced.set()
-            if stop.wait(timeout=5):
-                raise executor_mod.AgyDeliveryStoppedWithDraftError("left in the input box")
-        # The second message delivers normally: agy took it and finished the turn.
+        if content != "also check docs":
+            return
+        stop = kw["stop"]
+        assert isinstance(stop, threading.Event)
+        steering.set()
+        assert release.wait(timeout=10)
+        if stop.is_set():
+            raise executor_mod.AgyDeliveryStoppedWithDraftError("left in the input box")
+        writes.append("submit")
 
     monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
     executor = _executor(tmp_path)
 
-    async def _drive() -> tuple[bool, list[ExecutorEvent], list[ExecutorEvent]]:
+    async def _drive() -> None:
+        turn = asyncio.create_task(_run(executor, "refactor the module"))
+        steer: asyncio.Task[bool] | None = None
+        try:
+            await poll_until_async(lambda: agy_status.reads > 0, timeout_s=5)
+            steer = asyncio.create_task(
+                executor.enqueue_session_message("main", "also check docs")
+            )
+            assert await asyncio.to_thread(steering.wait, 5)
+            turn.cancel()
+            await asyncio.sleep(0)
+            turn.cancel()
+            await asyncio.sleep(0)
+            assert not turn.done()
+            assert executor._turn_interrupt is not None
+            assert executor._send_lock.locked()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(turn, timeout=5)
+            with pytest.raises(InjectionDeliveryAmbiguous):
+                await asyncio.wait_for(steer, timeout=5)
+            assert executor._turn_interrupt is None
+            assert not executor._send_lock.locked()
+        finally:
+            release.set()
+
+    asyncio.run(_drive())
+    assert writes == []
+
+
+# ---------------------------------------------------------------------------
+# run_turn — a Stop after the paste leaves the draft in agy's composer
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("disconnect", [False, True], ids=["connected", "disconnect"])
+def test_interrupt_after_paste_leaves_draft_without_submitting(
+    tmp_path: Path,
+    agy_status: _AgyStatusScript,
+    cancel_key: list[Path],
+    monkeypatch: pytest.MonkeyPatch,
+    disconnect: bool,
+) -> None:
+    """A slow pane probe cannot cause a late submit or escape delivery serialization."""
+    _seed_state(tmp_path)
+    write_tmux_target(tmp_path, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    monkeypatch.setattr(executor_mod, "_INTERRUPT_CONFIRM_TIMEOUT_S", 0.1)
+    pasted = threading.Event()
+    probing = threading.Event()
+    release_probe = threading.Event()
+    writes: list[list[str]] = []
+
+    def _tmux(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+        if "paste-buffer" in cmd:
+            writes.append(cmd)
+            pasted.set()
+        elif "send-keys" in cmd:
+            writes.append(cmd)
+        if "capture-pane" in cmd:
+            if pasted.is_set():
+                probing.set()
+                assert release_probe.wait(timeout=10)
+                pane = "> delete the build dir\n? for shortcuts"
+            else:
+                pane = "> \n? for shortcuts"
+            return SimpleNamespace(returncode=0, stdout=pane, stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _tmux)
+    executor = _executor(tmp_path)
+
+    async def _drive() -> list[ExecutorEvent]:
         turn = asyncio.create_task(_run(executor, "delete the build dir"))
-        assert await asyncio.to_thread(fenced.wait, 10)
-        stopped = await executor.interrupt_session("main")
-        events = await asyncio.wait_for(turn, timeout=10)
-        followup = await asyncio.wait_for(
-            asyncio.create_task(_run(executor, "next message")), timeout=10
+        try:
+            assert await asyncio.to_thread(probing.wait, 5)
+            assert await executor.interrupt_session_outcome("main") is InterruptOutcome.FAILED
+            assert not turn.done()
+            assert executor._send_lock.locked()
+            assert executor._turn_interrupt is not None
+            if disconnect:
+                turn.cancel()
+                await asyncio.sleep(0)
+                turn.cancel()
+                await asyncio.sleep(0)
+                assert not turn.done()
+                assert executor._send_lock.locked()
+                assert executor._turn_interrupt is not None
+            release_probe.set()
+            if disconnect:
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(turn, timeout=5)
+                events: list[ExecutorEvent] = []
+            else:
+                events = await asyncio.wait_for(turn, timeout=5)
+            assert not executor._send_lock.locked()
+            assert executor._turn_interrupt is None
+            count = len(writes)
+            await asyncio.sleep(0.05)
+            assert len(writes) == count
+            return events
+        finally:
+            release_probe.set()
+
+    events = asyncio.run(_drive())
+    assert len(writes) == 1 and "paste-buffer" in writes[0]
+    assert cancel_key == []
+    assert agy_status.reads == 0
+    if not disconnect:
+        assert len(events) == 1
+        assert isinstance(events[0], ExecutorError)
+        assert events[0].message == (
+            "Antigravity native turn did not finish: Stopped before sending. Your message "
+            "is still in agy's input box; open the Terminal and clear it (or press Enter "
+            "there to send it) before sending another message."
         )
-        return stopped, events, followup
-
-    stopped, events, followup = asyncio.run(_drive())
-
-    assert injects == ["delete the build dir", "next message"]
-    # Exactly one submit key: the rescued draft's, typed by the real bridge guard.
-    assert [cmd[-1] for cmd in typed] == ["Enter"]
-    # The turn it started was cancelled over the RPC stop path and reported interrupted.
-    assert stopped is True
-    assert cancel_key == [tmp_path]
-    assert len(events) == 1
-    assert isinstance(events[0], TurnCancelled)
-    # The composer was left empty, so the next web message delivered with no
-    # further terminal intervention.
-    assert len(followup) == 1
-    assert isinstance(followup[0], TurnComplete)
+        assert events[0].undelivered is False
+        assert events[0].preserve_session is True
 
 
 def test_interrupt_after_paste_with_a_menu_leaves_the_draft(
@@ -1803,32 +1868,28 @@ def test_interrupt_after_paste_with_a_menu_leaves_the_draft(
     assert isinstance(events[0], ExecutorError)
 
 
-def test_steer_stopped_with_draft_never_runs_the_rescue(
+def test_steer_stopped_with_draft_is_not_submitted(
     tmp_path: Path,
     agy_status: _AgyStatusScript,
     cancel_key: list[Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A steer stopped after its paste keeps its draft-left handling: no rescue submit."""
+    """A steer stopped after its paste keeps its draft without submitting it."""
     _seed_state(tmp_path)
     # The turn keeps running until the stop, so the steer rides on its interrupt.
     agy_status.entries = [_summary("RUNNING", _FRESH_INPUT_AT)]
-    rescued: list[str] = []
-
-    def _fake_rescue(_bridge_dir: Path, *, content: str) -> bool:
-        rescued.append(content)
-        return True
-
-    monkeypatch.setattr(executor_mod, "submit_stopped_draft_via_tui", _fake_rescue)
+    steering = threading.Event()
+    submitted: list[str] = []
 
     def _inject(_bridge_dir: Path, *, content: str, **kw: object) -> None:
         if content != "also check docs":
             return  # the initiating turn delivers normally
         stop = kw.get("stop")
         assert isinstance(stop, threading.Event)
+        steering.set()
         if stop.wait(timeout=5):
             raise executor_mod.AgyDeliveryStoppedWithDraftError("left in the input box")
-        raise AssertionError("the fenced steer should not have submitted")
+        submitted.append(content)
 
     monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
     executor = _executor(tmp_path)
@@ -1837,6 +1898,7 @@ def test_steer_stopped_with_draft_never_runs_the_rescue(
         turn = asyncio.create_task(_run(executor, "refactor the module"))
         await poll_until_async(lambda: agy_status.reads > 0, timeout_s=5)
         steer = asyncio.create_task(executor.enqueue_session_message("main", "also check docs"))
+        assert await asyncio.to_thread(steering.wait, 5)
         outcome, _ = await asyncio.gather(
             steer,
             executor.interrupt_session("main"),
@@ -1847,9 +1909,9 @@ def test_steer_stopped_with_draft_never_runs_the_rescue(
 
     outcome = asyncio.run(_drive())
 
-    assert rescued == []
+    assert submitted == []
     assert isinstance(outcome, InjectionDeliveryAmbiguous)
-    # Only the steered turn's own cancellation RPC ran; no rescue submit happened.
+    # Only the steered turn's own cancellation RPC ran.
     assert len(cancel_key) == 1
 
 
