@@ -2482,6 +2482,7 @@ def test_engine_seeds_the_new_tree_when_a_child_is_recreated_elsewhere(
 
 
 @pytest.mark.parametrize("read", ["light", "full-rows"])
+@pytest.mark.parametrize("id_order", ["child-first", "child-last"])
 @pytest.mark.parametrize("preload", [True, False], ids=["preloaded", "no-preload"])
 @pytest.mark.parametrize("mutation", ["switch", "delete"])
 def test_engine_refuses_a_tree_assembled_across_a_change(
@@ -2489,6 +2490,7 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
     preload: bool,
     mutation: str,
     read: str,
+    id_order: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
@@ -2507,15 +2509,19 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
     from omnigent.errors import OmnigentError
     from omnigent.runtime.policies import builder as builder_mod
 
-    root = conversation_store.create_conversation(title="paged-root")
-    # The child must be the first page so deleting it invalidates the next cursor.
+    child_id, root_id = ("0" * 32, "f" * 32) if id_order == "child-first" else ("f" * 32, "0" * 32)
+    root = conversation_store.create_conversation(conversation_id=root_id, title="paged-root")
+    # The full-row read sorts the child first by creation time; the light read sorts by ID.
     with monkeypatch.context() as clock:
         clock.setattr(
             "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch",
             lambda: root.created_at + 1,
         )
         child = conversation_store.create_conversation(
-            kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
+            conversation_id=child_id,
+            kind="sub_agent",
+            parent_conversation_id=root.id,
+            title=_sub_agent_title(),
         )
     row = conversation_store.get_conversation(child.id)
 
@@ -2553,16 +2559,11 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
         def __getattr__(self, name: str):
             return getattr(self._inner, name)
 
-    # One row per page, so the tree genuinely pages. A switch survives the
-    # walk and is caught by the paged-tree guard ("moved"). Listing full rows, a
-    # delete of the evaluated row invalidates the page cursor, so the walk
-    # restarts and the clean re-read observes the row is genuinely gone
-    # ("disappeared"). The light read pages by id, so its cursor never goes
-    # stale: the walk finishes and the paged-tree guard's confirming read finds
-    # the row gone ("moved"). Different guards, the same fail-closed refusal.
+    # A switch is caught by the paged-tree guard. A delete restarts the walk
+    # when it invalidates the cursor; otherwise the confirming read catches it.
     expected = (
         "moved while its spawn tree"
-        if mutation == "switch" or read == "light"
+        if mutation == "switch" or (read == "light" and id_order == "child-last")
         else "disappeared while building its policy engine"
     )
     original_page_size = builder_mod._SUBTREE_USAGE_PAGE_SIZE
