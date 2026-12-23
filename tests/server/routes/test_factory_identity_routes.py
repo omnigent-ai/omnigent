@@ -1440,7 +1440,7 @@ async def test_listing_roles_reads_agents_once(
     assert len([statement for statement in captured if "FROM agents" in statement]) == 1
     assert not any("conversations.agent_id =" in sql for sql in captured)
     assert all(role["effective_harness"] == "claude-native" for role in roles)
-    # The Lead's project agent resolves to its native harness even while its spec is cold.
+    # The Lead follows the same project default as the roles.
     assert lead["effective_harness"] == "claude-native"
 
 

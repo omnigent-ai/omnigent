@@ -203,7 +203,9 @@ def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
     project_agent_id = _agent(
         agents,
         artifacts,
-        "project-native-agent",
+        CLAUDE_NATIVE_AGENT_NAME
+        if selection in {"default", "default-copy"} and saved_project_harness is False
+        else "project-native-agent",
         spec=_SPEC.replace(b"claude-native", project_agent_harness.encode()),
     )
     projects.update(
@@ -263,10 +265,30 @@ def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
     if identity.agent_id is not None:
         factory.agent_cache.evict(identity.agent_id)
     start = factory.identity_session_fields(project, identity.id, explicit=set())
+    if (
+        selection == "default"
+        and saved_project_harness is False
+        and project_harness == "codex-native"
+        and not role_overrides
+    ):
+        assert start.fields.get("model_override") == "project-model"
+        assert start.fields.get("reasoning_effort") == "high"
     if selection == "own" and saved_project_harness is False:
         factory.agent_cache.evict(project_agent_id)
+    cold_prepared_copy = (
+        selection == "default-copy"
+        and saved_project_harness is False
+        and project_harness == "codex-native"
+        and not role_overrides
+    )
+    if cold_prepared_copy:
+        factory.agent_cache.evict(identity.agent_id)
     settings, agent = factory.identity_session_settings(
-        project, identity.id, explicit=set(), prepared=start
+        project,
+        identity.id,
+        explicit=set(),
+        prepared=start,
+        validate_own_agent=cold_prepared_copy,
     )
     assert start.fields == settings.fields
     assert agent is not None
@@ -432,7 +454,7 @@ def test_reset_to_project_keeps_its_saved_harness_permission_mode(board: Any, db
         actor_user_id=OWNER,
         name="Reviewer",
         agent_id=own,
-        session_overrides={"permission_mode": "read-only"},
+        session_overrides={"harness": "codex-native", "permission_mode": "read-only"},
     )
     project = SqlAlchemyProjectStore(db_uri).update(
         project_id,
@@ -453,13 +475,18 @@ def test_reset_to_project_keeps_its_saved_harness_permission_mode(board: Any, db
         )
     )
     assert changes["agent_id"] is None
-    factory.identities.update_identity(
+    overrides = {
+        **identity.session_overrides,
+        **{key: value for key, value in changes.items() if key != "agent_id"},
+    }
+    reset = factory.identities.update_identity(
         project_id,
         identity.id,
         actor_user_id=OWNER,
-        agent_id=None,
-        session_overrides={"permission_mode": "read-only"},
+        agent_id=changes["agent_id"],
+        session_overrides={key: value for key, value in overrides.items() if value is not None},
     )
+    assert reset is not None and "harness" not in reset.session_overrides
     start = factory.identity_session_fields(project, identity.id, explicit=set())
     assert start.fields["harness_override"] == "codex-native"
     assert start.fields["permission_mode"] == "read-only"

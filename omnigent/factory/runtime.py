@@ -1862,15 +1862,20 @@ class FactoryRuntime:
             and not agent_is_role_copy(project, identity)
         ):
             require_agent_keeps_approval(self, agent, identity.name)
-        spec = (
-            self.agent_cache.peek_spec(agent.id, agent.bundle_location)
-            if agent is not None and self.agent_cache is not None
-            else None
-        )
         if prepared is not None:
             project_agent_harness = prepared.project_agent_harness
         else:
             project_agent_harness = role_agents.project_harness(memory_only=not validate_own_agent)
+        spec = role_agents.specs.get(agent.id) if agent is not None else None
+        if spec is None and agent is not None:
+            if validate_own_agent:
+                try:
+                    spec = role_agents.spec(agent, quiet=True)
+                except OmnigentError:
+                    # An unreadable bundle keeps the name-based harness.
+                    spec = None
+            elif self.agent_cache is not None:
+                spec = self.agent_cache.peek_spec(agent.id, agent.bundle_location)
         project_agents = (
             {configured: role_agents.agents[configured]}
             if configured is not None and configured in role_agents.agents
