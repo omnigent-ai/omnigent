@@ -244,6 +244,14 @@ export function TicketCard({
   return (
     <div
       data-slot="ticket-card"
+      onMouseEnter={() => onHover?.(relationOf(ticket))}
+      onMouseLeave={() => onHover?.(releasing(ticket.id))}
+      onFocus={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) onFocus?.(relationOf(ticket));
+      }}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) onFocus?.(releasing(ticket.id));
+      }}
       className={cn(
         "pointer-events-none relative isolate flex flex-col gap-2 rounded-xl border bg-card p-3 text-left shadow-xs transition-colors",
         "[&_button]:pointer-events-auto [&_button]:relative [&_button]:z-10",
@@ -282,10 +290,6 @@ export function TicketCard({
         data-ticket-id={ticket.id}
         data-cancelled={cancelled ? "" : undefined}
         data-related-highlight={related || undefined}
-        onMouseEnter={() => onHover?.(relationOf(ticket))}
-        onMouseLeave={() => onHover?.(releasing(ticket.id))}
-        onFocus={() => onFocus?.(relationOf(ticket))}
-        onBlur={() => onFocus?.(releasing(ticket.id))}
         className="pointer-events-auto absolute inset-0 rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-ring"
       />
       <span className="flex items-center justify-between gap-2" data-slot="ticket-card-header">
@@ -631,7 +635,6 @@ function TicketCardLabels({ labels }: { labels: TicketLabel[] }) {
         onMouseLeave={leave}
         onOpenAutoFocus={(event) => event.preventDefault()}
         onCloseAutoFocus={(event) => event.preventDefault()}
-        onKeyDown={(event) => event.stopPropagation()}
         className="max-h-64 overflow-y-auto text-xs"
       >
         <ul className="space-y-1">

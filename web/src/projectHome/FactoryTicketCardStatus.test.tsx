@@ -8,7 +8,9 @@ import { Profiler } from "react";
 import type { Ticket, TicketCardStatus } from "@/lib/factoryApi";
 import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
 import { CardStatusProvider, TicketCardStatusLine } from "./FactoryTicketCardStatus";
-import { TicketCard } from "./FactoryTicketCards";
+import { TicketCard, TicketCards } from "./FactoryTicketCards";
+import { useNewSessionHotkey } from "@/hooks/useNewSessionHotkey";
+import { useSettingsHotkey } from "@/hooks/useSettingsHotkey";
 import { fitTicketLabels } from "./factoryTicketLabelFit";
 import { installResizableWidth } from "@/test/resizableWidth";
 import type { ComponentProps } from "react";
@@ -99,6 +101,12 @@ function CardLocation() {
   );
 }
 
+function CardHotkeys() {
+  useNewSessionHotkey(true, false);
+  useSettingsHotkey(true, false);
+  return null;
+}
+
 function renderCard(
   ticket: Ticket | Ticket[],
   {
@@ -109,6 +117,7 @@ function renderCard(
     client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
     linkProps,
     onRender,
+    hotkeys = false,
   }: {
     canEdit?: boolean;
     enabled?: boolean;
@@ -117,11 +126,13 @@ function renderCard(
     client?: QueryClient;
     linkProps?: ComponentProps<typeof TicketCard>["linkProps"];
     onRender?: ComponentProps<typeof Profiler>["onRender"];
+    hotkeys?: boolean;
   } = {},
 ) {
   const card = (
     <QueryClientProvider client={client}>
       <MemoryRouter>
+        {hotkeys && <CardHotkeys />}
         <CardStatusProvider projectId="project" enabled={enabled} visible canEdit={canEdit}>
           <ul>
             {(Array.isArray(ticket) ? ticket : [ticket]).map((item) => (
@@ -464,6 +475,7 @@ describe("ticket card metadata", () => {
           },
         ],
         {
+          hotkeys: input === "focus",
           linkProps: {
             onPointerDown: presses,
             onMouseDown: presses,
@@ -510,6 +522,15 @@ describe("ticket card metadata", () => {
         await user.unhover(trigger);
         await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       } else if (input === "focus") {
+        for (const target of [trigger, list]) {
+          act(() => target.focus());
+          expect(target).toHaveFocus();
+          fireEvent.keyDown(target, { key: ",", code: "Comma", ctrlKey: true, altKey: true });
+          expect(screen.getByTestId("card-location")).toHaveTextContent(/^\/settings$/);
+          fireEvent.keyDown(target, { key: "O", code: "KeyO", ctrlKey: true, shiftKey: true });
+          expect(screen.getByTestId("card-location")).toHaveTextContent(/^\/$/);
+        }
+        act(() => trigger.focus());
         await user.click(trigger);
         expect(list).toBeVisible();
         await user.click(trigger);
@@ -521,6 +542,10 @@ describe("ticket card metadata", () => {
         await user.keyboard("{Enter}");
         expect(screen.getByRole("dialog")).toBeVisible();
         await user.keyboard(" ");
+        expect(screen.queryByRole("dialog")).toBeNull();
+        await user.keyboard("{Enter}");
+        act(() => screen.getByRole("dialog").focus());
+        await user.keyboard("{Escape}");
         expect(screen.queryByRole("dialog")).toBeNull();
       } else {
         await user.pointer({ target: trigger, keys: "[TouchA]" });
@@ -700,6 +725,64 @@ describe("ticket card metadata", () => {
     fireEvent.mouseLeave(reopened, { relatedTarget: document.body });
     expect(screen.queryByRole("dialog")).toBeNull();
   });
+});
+
+describe("ticket card relations", () => {
+  it.each(["hover", "focus"])(
+    "keeps related cards highlighted across card actions by %s",
+    async (input) => {
+      installLabelWidths();
+      stubNetwork();
+      const user = userEvent.setup();
+      const ticket = {
+        ...cardWith({ idle_since: nowSeconds() - 2 * 3600, after_s: 1800 }),
+        related_ids: ["related-ticket"],
+        labels: [
+          { key: "kind", value: "bug" },
+          { key: "context", value: "Details" },
+          { key: "note", value: "More details" },
+        ],
+      };
+      render(
+        <QueryClientProvider
+          client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+        >
+          <MemoryRouter>
+            <CardStatusProvider projectId="project" enabled visible canEdit>
+              <TicketCards
+                tickets={[
+                  ticket,
+                  { ...cardWith(null), id: "related-ticket", title: "Related ticket" },
+                ]}
+                unread={[]}
+                selectedTicketId={null}
+                emptyLabel="No tickets"
+              />
+            </CardStatusProvider>
+            <button type="button">Outside the card</button>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      const link = screen.getByRole("link", { name: ticket.title });
+      const related = screen.getByRole("link", { name: "Related ticket" });
+      const labels = screen.getByRole("button", { name: "+2 labels" });
+      const wake = await screen.findByRole("button", { name: "Wake the Lead" });
+      const outside = screen.getByRole("button", { name: "Outside the card" });
+      const moveTo = async (target: HTMLElement) => {
+        if (input === "hover") await user.hover(target);
+        else act(() => target.focus());
+        expect(related).toHaveAttribute("data-related-highlight", "true");
+        expect(related.parentElement).toHaveClass("bg-muted/30");
+      };
+      await moveTo(link);
+      await moveTo(labels);
+      await moveTo(wake);
+      if (input === "hover") await user.hover(outside);
+      else act(() => outside.focus());
+      expect(related).not.toHaveAttribute("data-related-highlight");
+      expect(related.parentElement).not.toHaveClass("bg-muted/30");
+    },
+  );
 });
 
 describe("ticket card stall note", () => {
