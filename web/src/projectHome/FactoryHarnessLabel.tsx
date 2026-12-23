@@ -4,7 +4,9 @@ import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import type { Conversation } from "@/hooks/useConversations";
 import { liveSessionDetail } from "@/hooks/useOpenSessionRow";
 import { harnessDisplayName } from "@/lib/agentLabels";
+import { agentRootName } from "@/lib/forkHarness";
 import {
+  nativeCodingAgentForAgentName,
   nativeCodingAgentForAvailableAgent,
   nativeCodingAgentForSession,
 } from "@/lib/nativeCodingAgents";
@@ -124,6 +126,16 @@ export function FactoryHarnessLabel({
       />
       <span className="truncate">{label}</span>
     </span>
+  );
+}
+
+/** Agent settings keep custom names, even when their harness is a native product. */
+export function FactoryAgentLabel({ name }: { name: string }) {
+  const native = nativeCodingAgentForAgentName(agentRootName(name));
+  return native ? (
+    <FactoryHarnessLabel agent={{ name: native.agentName, harness: native.harness }} />
+  ) : (
+    <span>{name}</span>
   );
 }
 
