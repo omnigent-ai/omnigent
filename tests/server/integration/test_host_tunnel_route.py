@@ -1579,19 +1579,25 @@ async def test_host_tunnel_rejects_duplicate_name_without_retry(
 
 
 @pytest.mark.parametrize(
-    ("name_held_elsewhere", "registered_name"),
-    [(False, "ip-10-90-37-46"), (True, "ip-10-90-45-193")],
-    ids=["renamed", "name-held"],
+    ("name_before", "other_host_name", "registered_name"),
+    [
+        ("ip-10-90-45-193", None, "ip-10-90-37-46"),
+        ("ip-10-90-45-193", "ip-10-90-37-46", "ip-10-90-45-193"),
+        ("ip-10-90-37-46", "ip-10-90-45-193", "ip-10-90-37-46"),
+    ],
+    ids=["renamed", "name-held", "rename-reply-lost"],
 )
 async def test_host_tunnel_replies_with_the_name_a_refreshed_host_registered_under(
     host_app: tuple[FastAPI, HostRegistry, HostStore],
-    name_held_elsewhere: bool,
+    name_before: str,
+    other_host_name: str | None,
     registered_name: str,
 ) -> None:
     app, registry, store = host_app
-    store.upsert_on_connect(_HOST_ID, "ip-10-90-45-193", "local")
-    if name_held_elsewhere:
-        store.upsert_on_connect("a" * 32, "ip-10-90-37-46", "local")
+    other_host_id = "a" * 32
+    store.upsert_on_connect(_HOST_ID, name_before, "local")
+    if other_host_name is not None:
+        store.upsert_on_connect(other_host_id, other_host_name, "local")
     hello = HostHelloFrame(
         version="0.1.0-test",
         frame_protocol_version=1,
@@ -1605,6 +1611,8 @@ async def test_host_tunnel_replies_with_the_name_a_refreshed_host_registered_und
         sent = await comm.receive_output(timeout=budget(2.0))
         assert decode_host_frame(sent["text"]) == HostRegisteredFrame(name=registered_name)
         assert store.get_host(_HOST_ID).name == registered_name
+        if other_host_name is not None:
+            assert store.get_host(other_host_id).name == other_host_name
     finally:
         await comm.send_input({"type": "websocket.disconnect", "code": 1000})
         await asyncio.wait_for(_wait_deregistered(registry, _HOST_ID), timeout=budget(2.0))

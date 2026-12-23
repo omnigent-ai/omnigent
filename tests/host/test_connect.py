@@ -5436,18 +5436,18 @@ async def test_host_adopts_its_current_hostname_once_the_server_registers_it(
     assert isinstance(hello, HostHelloFrame)
     assert (hello.name, hello.refreshed_name) == ("ip-10-90-45-193", "ip-10-90-37-46")
 
-    from omnigent.host import connect as connect_module
-
-    record = connect_module.record_registered_host_name
-
-    def record_between_settings_saves(*args: Any, **kwargs: Any) -> bool:
-        assert host._host_config_save_lock.locked()
-        return record(*args, **kwargs)
-
-    monkeypatch.setattr(
-        connect_module, "record_registered_host_name", record_between_settings_saves
-    )
-    await host._dispatch_host_frame(None, HostRegisteredFrame(name=registered_name))  # type: ignore[arg-type]
+    # Holding the lock stands in for a Chrome setting save already rewriting config.yaml.
+    async with host._host_config_save_lock:
+        dispatch = asyncio.create_task(
+            host._dispatch_host_frame(None, HostRegisteredFrame(name=registered_name))  # type: ignore[arg-type]
+        )
+        done, _ = await asyncio.wait({dispatch}, timeout=budget(0.5))
+        assert (dispatch in done) is not renamed
+        assert yaml.safe_load(config_path.read_text())["host"] == {
+            "host_id": "a" * 32,
+            "name": "ip-10-90-45-193",
+        }
+    await dispatch
 
     assert yaml.safe_load(config_path.read_text())["host"] == {"host_id": "a" * 32, **saved_host}
     assert ("Renamed this host to 'ip-10-90-37-46'" in capsys.readouterr().out) is renamed

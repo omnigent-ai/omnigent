@@ -478,9 +478,13 @@ def test_reset_host_id_mints_fresh_id_and_keeps_name(tmp_path: Path) -> None:
     )
 
 
-def test_reset_host_id_without_existing_identity_creates_one(tmp_path: Path) -> None:
+@pytest.mark.usefixtures("config_identity")
+def test_reset_host_id_without_existing_identity_creates_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Resetting on a machine with no persisted identity still yields a valid one."""
     config_path = tmp_path / "config.yaml"
+    _set_hostname(monkeypatch, "build-box")
 
     old_id, new_id = reset_host_id(config_path)
 
@@ -488,8 +492,9 @@ def test_reset_host_id_without_existing_identity_creates_one(tmp_path: Path) -> 
     assert len(new_id) == 32
     cfg = yaml.safe_load(config_path.read_text())
     assert cfg["host"]["host_id"] == new_id
-    assert cfg["host"]["name"] == socket.gethostname()
-    assert cfg["host"]["name_from_hostname"] == socket.gethostname()
+    assert cfg["host"]["name"] == "build-box"
+    _set_hostname(monkeypatch, "build-box-2")
+    assert load_or_create_host_identity(config_path).refreshed_name == "build-box-2"
 
 
 def test_reset_host_id_next_load_returns_the_new_identity(

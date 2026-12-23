@@ -132,20 +132,29 @@ def _raise_if_name_held(session: Session, *, host_id: str, user_id: str, name: s
     )
 
 
+def _available_refreshed_name(
+    session: Session, *, host_id: str, user_id: str, refreshed_name: str | None
+) -> str | None:
+    """Return the host's current hostname unless it is too long or another host holds it."""
+    if (
+        not refreshed_name
+        or len(refreshed_name) > _HOST_NAME_MAX_CHARS
+        or _name_holder(session, host_id=host_id, user_id=user_id, name=refreshed_name) is not None
+    ):
+        return None
+    return refreshed_name
+
+
 def _apply_refreshed_name(session: Session, row: SqlHost, refreshed_name: str | None) -> None:
     """Rename *row* to the host's current hostname unless another host holds it.
 
     A refused rename keeps the registered name, so the host still connects.
     """
-    if (
-        not refreshed_name
-        or refreshed_name == row.name
-        or len(refreshed_name) > _HOST_NAME_MAX_CHARS
-        or _name_holder(session, host_id=row.host_id, user_id=row.user_id, name=refreshed_name)
-        is not None
-    ):
-        return
-    row.name = refreshed_name
+    available = _available_refreshed_name(
+        session, host_id=row.host_id, user_id=row.user_id, refreshed_name=refreshed_name
+    )
+    if available is not None:
+        row.name = available
 
 
 @dataclass
@@ -532,17 +541,21 @@ class HostStore:
                         params={"host_id": host_id, "user_id": user_id},
                         orig=Exception("UNIQUE constraint failed: hosts.host_id"),
                     )
-                # Known host_id (same user_id, or reown opted in): update
-                # user_id/name in case they changed, then refresh status and timestamp.
-                if row.user_id != user_id or row.name != name:
-                    _raise_if_name_held(session, host_id=host_id, user_id=user_id, name=name)
+                # Known host_id (same user_id, or reown opted in). The current hostname wins
+                # over the config name, which stays stale if the host missed a rename reply.
+                registered_name = _available_refreshed_name(
+                    session, host_id=host_id, user_id=user_id, refreshed_name=refreshed_name
+                )
+                if registered_name is None:
+                    registered_name = name
+                    if row.user_id != user_id or row.name != name:
+                        _raise_if_name_held(session, host_id=host_id, user_id=user_id, name=name)
                 row.user_id = user_id
                 row.account_generation = generation
-                row.name = name
+                row.name = registered_name
                 row.status = encode_host_status("online")
                 row.updated_at = now
                 row.configured_harnesses = harnesses_json
-                _apply_refreshed_name(session, row, refreshed_name)
                 return _row_to_host(row)
 
             # host_id is new — check whether (workspace_id, user_id, name)
