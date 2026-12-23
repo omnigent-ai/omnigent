@@ -76,6 +76,19 @@ _SETTINGS_WARNING = f"""\
 """
 
 
+def _short_trust_prompt(subject: str) -> str:
+    """Claude Code 2.1.353 asks about the repository when started in a subdirectory."""
+    return f"""\
+{_RULE}
+ Trust this {subject}?
+ /home/someone/project
+ Files here can run code without asking. Learn more
+ ❯ No, exit
+   Yes, I trust this {subject}
+ enter to confirm · esc to cancel
+"""
+
+
 class _Clock:
     def __init__(self) -> None:
         self.now = 0.0
@@ -146,8 +159,13 @@ def test_a_settings_warning_is_still_dismissed(
 
 @pytest.mark.parametrize(
     "pane",
-    [_SETTINGS_ERROR, _FOLDER_TRUST, _ADDED_DIRECTORY_TRUST],
-    ids=["settings-error", "folder-trust", "added-directory-trust"],
+    [
+        pytest.param(_SETTINGS_ERROR, id="settings-error"),
+        pytest.param(_FOLDER_TRUST, id="folder-trust"),
+        pytest.param(_ADDED_DIRECTORY_TRUST, id="added-directory-trust"),
+        pytest.param(_short_trust_prompt("folder"), id="short-folder-trust"),
+        pytest.param(_short_trust_prompt("repository"), id="repository-trust"),
+    ],
 )
 def test_a_message_behind_such_a_dialog_is_reported_not_escaped(
     bridge_dir: Path, monkeypatch: pytest.MonkeyPatch, pane: str

@@ -7042,7 +7042,9 @@ async def _get_runner_client_impl(
     *,
     conversation: Conversation | None = None,
     for_control: bool = False,
+    label_keys: tuple[str, ...] | None = None,
     raise_wrong_replica: bool = False,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> httpx.AsyncClient | None:
     """
     Get an HTTP client for the runner bound to a session.
@@ -7056,7 +7058,8 @@ async def _get_runner_client_impl(
         ``None`` for in-process setups.
     :param conversation: An already-loaded conversation to reuse for routing.
     :param for_control: Route stop, interrupt, and teardown without admitting execution.
-    :param raise_wrong_replica: Re-raise wrong-replica errors; bound control ancestor labels.
+    :param label_keys: Labels for control routing, including ancestor lookups.
+    :param raise_wrong_replica: Re-raise wrong-replica errors and default to routing labels.
     :returns: An ``httpx.AsyncClient`` pointed at the runner,
         or ``None`` if no runner is available.
     """
@@ -7070,8 +7073,13 @@ async def _get_runner_client_impl(
                 if for_control
                 else runner_router.client_for_session_resources
             )
-            if for_control and raise_wrong_replica:
-                resolve = partial(resolve, label_keys=ROUTING_LABEL_KEYS)
+            if for_control:
+                if ancestry is not None:
+                    resolve = partial(resolve, ancestry=ancestry)
+                if label_keys is None and raise_wrong_replica:
+                    label_keys = ROUTING_LABEL_KEYS
+                if label_keys is not None:
+                    resolve = partial(resolve, label_keys=label_keys)
             if conversation is None:
                 routed = await asyncio.to_thread(resolve, session_id)
             else:
@@ -9589,6 +9597,27 @@ async def _forward_session_change_to_runner_impl(
     return _RunnerForwardResult(status_code=resp.status_code, body=resp.text)
 
 
+async def _session_change_runner_resolvable(
+    session_id: str,
+    runner_router: Any,
+) -> bool:
+    """
+    Whether :func:`_forward_session_change_to_runner` would find a runner.
+
+    Separates "no runner bound yet" (e.g. the sandbox is still starting, so the
+    next spawn reads the persisted value) from a forward that failed in transit.
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+    :param runner_router: The session's ``RunnerRouter``, or ``None``.
+    :returns: ``True`` when a runner client resolves for the session.
+    """
+    from omnigent.runtime import get_runner_client
+
+    if await _get_runner_client(session_id, runner_router) is not None:
+        return True
+    return get_runner_client() is not None
+
+
 async def _stop_session_via_runner(*args: Any, **kwargs: Any) -> bool:
     """Call-time proxy so a facade patch of this symbol is honored here."""
     from omnigent.server.routes import sessions as _facade
@@ -11034,8 +11063,14 @@ def _filesystem_attachment_in_history(
     retained = up_to_response_id is None and before_item_id is None
     items_after: str | None = None
     while True:
+        # A fork cutoff can land on any item. Once inside the retained
+        # history, only messages can reference the files we check here.
         page = conversation_store.list_items(
-            session_id, limit=1000, after=items_after, order="desc"
+            session_id,
+            limit=1000,
+            after=items_after,
+            order="desc",
+            type="message" if retained else None,
         )
         for item in page.data:
             if item.response_id == up_to_response_id:
@@ -14729,6 +14764,7 @@ __all__ = [
     "_scope_muted_label_seed",
     "_seed_missing_title",
     "_seed_missing_title_from_user_message",
+    "_session_change_runner_resolvable",
     "_session_status_from_cache",
     "_session_status_with_child_rollup",
     "_set_background_tasks",
