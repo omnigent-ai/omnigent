@@ -3798,6 +3798,7 @@ def create_app(
             session_triggers.configure(None)
             await pull_request_refresher.aclose()
             await stop_factory_retention()
+            await runner_session_initializer.shutdown()
             if app.state.factory is not None:
                 await app.state.factory.stop_role_starts()
             await app.state.role_session_create.aclose()

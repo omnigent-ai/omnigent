@@ -472,7 +472,7 @@ from omnigent.server.routes._sessions.helpers import (
     deferred_wake_actor_enforced,
     reconcile_orphaned_running_status,
 )
-from omnigent.server.runner_session_init import RunnerSessionInitializer
+from omnigent.server.runner_session_init import RunnerSessionInitializer, complete_session_init
 from omnigent.server.sandbox_profile_launch import (
     default_profile_for_unrecorded_host,
     prepare_profile,
@@ -505,7 +505,7 @@ from omnigent.server.schemas import (
     SessionUsageEvent,
 )
 from omnigent.server.session_hooks import notify_stored_turn_end
-from omnigent.server.session_instructions import session_init_payload_with_window
+from omnigent.server.session_instructions import read_session_init_payload
 from omnigent.server.session_level_cap import (
     continuation_level_cap,
     has_level_cap,
@@ -8363,20 +8363,22 @@ async def _ensure_runner_session_initialized(
         else:
             from omnigent.version import VERSION
 
-            resp = await runner_client.post(
-                "/v1/sessions",
-                json=await with_execution_source(
-                    await session_init_payload_with_window(
-                        build_runner_session_init_payload(
-                            conv,
-                            server_version=VERSION,
-                            suppress_recovery_turn=suppress_recovery_turn,
-                        ),
-                        conv,
-                    ),
+            init_body, instructions_read = await read_session_init_payload(
+                build_runner_session_init_payload(
                     conv,
+                    server_version=VERSION,
+                    suppress_recovery_turn=suppress_recovery_turn,
                 ),
-                timeout=_RUNNER_SESSION_INIT_TIMEOUT_S,
+                conv,
+            )
+            resp = await complete_session_init(
+                conv.id,
+                runner_client.post(
+                    "/v1/sessions",
+                    json=await with_execution_source(init_body, conv),
+                    timeout=_RUNNER_SESSION_INIT_TIMEOUT_S,
+                ),
+                instructions_read,
             )
         from omnigent.server.runner_session_init import (
             is_session_agent_removed,

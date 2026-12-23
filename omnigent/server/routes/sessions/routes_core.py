@@ -311,6 +311,7 @@ from omnigent.server.routes._sessions.orchestration import (
     ensure_runner_connected,
 )
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
+from omnigent.server.runner_session_init import complete_session_init
 from omnigent.server.sandbox_profile_launch import prepare_profile, record_profile
 from omnigent.server.scheduled import session_triggers
 from omnigent.server.schemas import (
@@ -340,7 +341,7 @@ from omnigent.server.schemas import (
     SupersessionReason,
     UpdateSessionRequest,
 )
-from omnigent.server.session_instructions import session_init_payload_with_window
+from omnigent.server.session_instructions import SessionInstructionsRead, read_session_init_payload
 from omnigent.server.session_journal import titled_for_workflow_run
 from omnigent.server.session_level_cap import continuation_level_cap, has_level_cap
 from omnigent.server.session_orchestration import (
@@ -2654,22 +2655,21 @@ def register_core_routes(
                         "sub_agent_name": conv.sub_agent_name,
                     }
                     enveloped = False
+                    instructions_read = SessionInstructionsRead()
                     if conv.agent_id is not None:
                         try:
                             # ``initial_items`` are already persisted and forwarded by
                             # now, so suppress the runner's recovery turn or they run
                             # twice.
-                            init_body = await with_execution_source(
-                                await session_init_payload_with_window(
-                                    build_runner_session_init_payload(
-                                        conv,
-                                        server_version=VERSION,
-                                        suppress_recovery_turn=True,
-                                    ),
+                            init_body, instructions_read = await read_session_init_payload(
+                                build_runner_session_init_payload(
                                     conv,
+                                    server_version=VERSION,
+                                    suppress_recovery_turn=True,
                                 ),
                                 conv,
                             )
+                            init_body = await with_execution_source(init_body, conv)
                             enveloped = True
                         except Exception:
                             # Must not fail the create, but the degradation loses the
@@ -2689,7 +2689,11 @@ def register_core_routes(
                         if initializer is not None and enveloped:
                             # Recorded for the runner's tunnel, so recovering the parent's tree
                             # joins this setup instead of resuming the session's first turn again.
-                            send = initializer.record(conv, _rc, send)
+                            send = initializer.record(conv, _rc, send, read=instructions_read)
+                        else:
+                            send = complete_session_init(
+                                resp.id, send, instructions_read, initializer
+                            )
                         # A tunnel-backed runner client ignores httpx timeouts, so the
                         # deadline is enforced here. A slow init goes on in the runner.
                         await asyncio.wait_for(send, 10.0)
@@ -5697,23 +5701,26 @@ def register_core_routes(
                     # The versioned snapshot keeps harness_override on rebind.
                     # Recovery runs the pending kickoff, except a side chat's copied turn.
                     try:
-                        runner_init_resp = await _runner_client.post(
-                            "/v1/sessions",
-                            json=await with_execution_source(
-                                await session_init_payload_with_window(
-                                    build_runner_session_init_payload(
-                                        conv,
-                                        server_version=VERSION,
-                                        suppress_recovery_turn=(
-                                            suppress_recovery_turn
-                                            or conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
-                                        ),
-                                    ),
-                                    conv,
-                                ),
+                        init_body, instructions_read = await read_session_init_payload(
+                            build_runner_session_init_payload(
                                 conv,
+                                server_version=VERSION,
+                                suppress_recovery_turn=(
+                                    suppress_recovery_turn
+                                    or conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
+                                ),
                             ),
-                            timeout=10.0,
+                            conv,
+                        )
+                        runner_init_resp = await complete_session_init(
+                            conv.id,
+                            _runner_client.post(
+                                "/v1/sessions",
+                                json=await with_execution_source(init_body, conv),
+                                timeout=10.0,
+                            ),
+                            instructions_read,
+                            getattr(request.app.state, "runner_session_initializer", None),
                         )
                     except (httpx.HTTPError, ConnectionError):
                         # ConnectionError covers a tunnel close mid-POST
