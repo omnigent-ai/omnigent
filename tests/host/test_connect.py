@@ -5396,10 +5396,26 @@ async def test_incomplete_startup_discovery_is_reused_across_reconnects(
     assert gateway_calls == 1
 
 
+@pytest.mark.parametrize(
+    ("registered_name", "saved_host"),
+    [
+        pytest.param(
+            "ip-10-90-37-46",
+            {"name": "ip-10-90-37-46", "name_from_hostname": "ip-10-90-37-46"},
+            id="renamed",
+        ),
+        pytest.param("ip-10-90-45-193", {"name": "ip-10-90-45-193"}, id="name-kept"),
+    ],
+)
 async def test_host_adopts_its_current_hostname_once_the_server_registers_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    registered_name: str,
+    saved_host: dict[str, str],
 ) -> None:
     """The hello asks for the current hostname; only the server's confirmation saves it."""
+    renamed = registered_name == "ip-10-90-37-46"
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         yaml.safe_dump({"host": {"host_id": "a" * 32, "name": "ip-10-90-45-193"}})
@@ -5420,23 +5436,27 @@ async def test_host_adopts_its_current_hostname_once_the_server_registers_it(
     assert isinstance(hello, HostHelloFrame)
     assert (hello.name, hello.refreshed_name) == ("ip-10-90-45-193", "ip-10-90-37-46")
 
-    # A server that kept the old name (another host holds the new one) changes nothing.
-    await host._dispatch_host_frame(None, HostRegisteredFrame(name="ip-10-90-45-193"))  # type: ignore[arg-type]
-    assert yaml.safe_load(config_path.read_text())["host"]["name"] == "ip-10-90-45-193"
+    from omnigent.host import connect as connect_module
 
-    await host._dispatch_host_frame(None, HostRegisteredFrame(name="ip-10-90-37-46"))  # type: ignore[arg-type]
-    assert yaml.safe_load(config_path.read_text())["host"] == {
-        "host_id": "a" * 32,
-        "name": "ip-10-90-37-46",
-        "name_from_hostname": "ip-10-90-37-46",
-    }
-    assert "Renamed this host to 'ip-10-90-37-46'" in capsys.readouterr().out
+    record = connect_module.record_registered_host_name
+
+    def record_between_settings_saves(*args: Any, **kwargs: Any) -> bool:
+        assert host._host_config_save_lock.locked()
+        return record(*args, **kwargs)
+
+    monkeypatch.setattr(
+        connect_module, "record_registered_host_name", record_between_settings_saves
+    )
+    await host._dispatch_host_frame(None, HostRegisteredFrame(name=registered_name))  # type: ignore[arg-type]
+
+    assert yaml.safe_load(config_path.read_text())["host"] == {"host_id": "a" * 32, **saved_host}
+    assert ("Renamed this host to 'ip-10-90-37-46'" in capsys.readouterr().out) is renamed
     second = _FakeTunnel()
     with pytest.raises(ConnectionError, match="test disconnect"):
         await host._serve_frames(second)  # type: ignore[arg-type]
     reconnect = decode_host_frame(second.sent[0])
     assert isinstance(reconnect, HostHelloFrame)
-    assert (reconnect.name, reconnect.refreshed_name) == ("ip-10-90-37-46", None)
+    assert (reconnect.name, reconnect.refreshed_name) == (registered_name, None)
     _cleanup_host(host)
 
 

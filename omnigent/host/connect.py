@@ -7447,17 +7447,22 @@ class HostProcess:
     async def _handle_registered(self, frame: HostRegisteredFrame) -> None:
         """Adopt and save the current hostname once the server registers this host under it."""
         identity = self._identity
-        if identity.refreshed_name is None or frame.name != identity.refreshed_name:
+        if identity.refreshed_name is None:
             return
-        try:
-            await asyncio.to_thread(
-                record_registered_host_name,
-                frame.name,
-                loaded_name=identity.name,
-                path=self._config_path,
-            )
-        except (OSError, yaml.YAMLError) as exc:
-            _logger.warning("Could not save host name %r to config.yaml: %s", frame.name, exc)
+        if frame.name != identity.refreshed_name:
+            # The server kept the old name; don't ask again until this host restarts.
+            self._identity = HostIdentity(host_id=identity.host_id, name=identity.name)
+            return
+        async with self._host_config_save_lock:
+            try:
+                await asyncio.to_thread(
+                    record_registered_host_name,
+                    frame.name,
+                    loaded_name=identity.name,
+                    path=self._config_path,
+                )
+            except (OSError, yaml.YAMLError) as exc:
+                _logger.warning("Could not save host name %r to config.yaml: %s", frame.name, exc)
         self._identity = HostIdentity(host_id=identity.host_id, name=frame.name)
         _print_host_status(f"Renamed this host to {frame.name!r}, its current hostname.")
 

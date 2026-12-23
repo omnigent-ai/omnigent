@@ -8,6 +8,7 @@ if the section does not exist.
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import os
 import re
 import socket
@@ -46,7 +47,10 @@ NAME_FROM_HOSTNAME_KEY = "name_from_hostname"
 
 # Configs written before NAME_FROM_HOSTNAME_KEY: an EC2 private-IP hostname such
 # as "ip-10-90-45-193" is taken to be generated, so a re-provisioned box can rename.
-_EC2_HOSTNAME_PATTERN = re.compile(r"ip(?:-(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){4}(?:\..+)?")
+_EC2_HOSTNAME_PATTERN = re.compile(r"ip((?:-[0-9]{1,3}){4})(?:\..+)?")
+_PRIVATE_IPV4_NETWORKS = tuple(
+    ipaddress.IPv4Network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+)
 
 
 @dataclass
@@ -130,13 +134,23 @@ def _host_section(cfg: dict[str, object]) -> dict[str, Any]:
     return host_section if isinstance(host_section, dict) else {}
 
 
+def _is_generated_name(host_section: dict[str, Any], name: str) -> bool:
+    """Whether *name* was generated from a hostname rather than chosen."""
+    if NAME_FROM_HOSTNAME_KEY in host_section:
+        return host_section[NAME_FROM_HOSTNAME_KEY] == name
+    match = _EC2_HOSTNAME_PATTERN.fullmatch(name) if isinstance(name, str) else None
+    if match is None:
+        return False
+    try:
+        address = ipaddress.IPv4Address(match.group(1)[1:].replace("-", "."))
+    except ipaddress.AddressValueError:
+        return False
+    return any(address in network for network in _PRIVATE_IPV4_NETWORKS)
+
+
 def _refreshed_name(host_section: dict[str, Any], name: str) -> str | None:
     """Return the current hostname when *name* was generated from an earlier one."""
-    if NAME_FROM_HOSTNAME_KEY in host_section:
-        generated = host_section[NAME_FROM_HOSTNAME_KEY] == name
-    else:
-        generated = isinstance(name, str) and _EC2_HOSTNAME_PATTERN.fullmatch(name) is not None
-    if not generated:
+    if not _is_generated_name(host_section, name):
         return None
     hostname = socket.gethostname()
     return hostname if hostname and hostname != name else None
@@ -307,8 +321,9 @@ def reset_host_id(path: Path | None = None) -> tuple[str | None, str]:
 def record_registered_host_name(name: str, *, loaded_name: str, path: Path | None = None) -> bool:
     """Save the hostname-derived *name* the server registered this host under.
 
-    The write is skipped when ``host.name`` no longer holds *loaded_name*, the
-    name this host process loaded, so a rename made meanwhile is kept.
+    The write is skipped unless ``host.name`` still holds *loaded_name*, the
+    name this host process loaded, as a generated name. A rename or an explicit
+    name set meanwhile is kept.
 
     :param name: The registered name, e.g. ``"ip-10-90-37-46"``.
     :param loaded_name: The name the running host loaded, e.g. ``"ip-10-90-45-193"``.
@@ -319,7 +334,8 @@ def record_registered_host_name(name: str, *, loaded_name: str, path: Path | Non
     path = host_config_path(path)
     cfg = _read_config(path)
     host_section = _host_section(cfg)
-    if host_section.get("name") != loaded_name:
+    unchanged = host_section.get("name") == loaded_name
+    if not unchanged or not _is_generated_name(host_section, loaded_name):
         return False
     host_section["name"] = host_section[NAME_FROM_HOSTNAME_KEY] = name
     cfg["host"] = host_section

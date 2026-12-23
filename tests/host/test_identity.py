@@ -368,11 +368,12 @@ def test_generated_name_follows_a_hostname_change_once_registered(
     ("host_section", "refreshed_name"),
     [
         ({"name": "ip-10-90-45-193"}, "ip-10-90-37-46"),
-        ({"name": "ip-10-90-45-193.ec2.internal"}, "ip-10-90-37-46"),
+        ({"name": "ip-172-31-5-9.ec2.internal"}, "ip-10-90-37-46"),
         ({"name": "ip-10-90-37-46"}, None),
         ({"name": "my-laptop"}, None),
         ({"name": "ip-10-90-45-193-dev"}, None),
         ({"name": "ip-999-90-45-193"}, None),
+        ({"name": "ip-8-8-8-8"}, None),
         ({"name": "ip-10-90-45-193", "name_from_hostname": None}, None),
         ({"name": "build-box", "name_from_hostname": "ip-10-90-45-193"}, None),
     ],
@@ -383,6 +384,7 @@ def test_generated_name_follows_a_hostname_change_once_registered(
         "chosen-name",
         "ec2-like-suffix",
         "invalid-octet",
+        "public-address",
         "explicit-ec2-shaped",
         "edited-after-generation",
     ],
@@ -404,10 +406,17 @@ def test_only_hostname_derived_names_request_a_refresh(
     assert identity.refreshed_name == refreshed_name
 
 
-def test_record_registered_host_name_keeps_a_rename_made_meanwhile(tmp_path: Path) -> None:
-    """The save is skipped when config.yaml no longer holds the name the host loaded."""
+@pytest.mark.parametrize(
+    "host_section",
+    [{"name": "build-box"}, {"name": "ip-10-90-45-193", "name_from_hostname": None}],
+    ids=["renamed", "made-explicit"],
+)
+def test_record_registered_host_name_keeps_a_change_made_meanwhile(
+    tmp_path: Path, host_section: dict[str, object]
+) -> None:
+    """The save is skipped once config.yaml no longer holds the generated name the host loaded."""
     config_path = tmp_path / "config.yaml"
-    edited = yaml.safe_dump({"host": {"host_id": "a" * 32, "name": "build-box"}})
+    edited = yaml.safe_dump({"host": {"host_id": "a" * 32, **host_section}})
     config_path.write_text(edited)
 
     assert not record_registered_host_name(
@@ -422,18 +431,18 @@ def test_record_registered_host_name_writes_through_a_symlink(tmp_path: Path) ->
     target.parent.mkdir()
     target.write_text(
         yaml.safe_dump(
-            {"server": "https://example.com", "host": {"host_id": "a" * 32, "name": "ip-1-2-3-4"}}
+            {"server": "https://example.com", "host": {"host_id": "a" * 32, "name": "ip-10-1-2-3"}}
         )
     )
     config_path = tmp_path / "config.yaml"
     config_path.symlink_to(target)
 
-    assert record_registered_host_name("ip-1-2-3-5", loaded_name="ip-1-2-3-4", path=config_path)
+    assert record_registered_host_name("ip-10-1-2-4", loaded_name="ip-10-1-2-3", path=config_path)
 
     assert config_path.is_symlink()
     assert yaml.safe_load(target.read_text()) == {
         "server": "https://example.com",
-        "host": {"host_id": "a" * 32, "name": "ip-1-2-3-5", "name_from_hostname": "ip-1-2-3-5"},
+        "host": {"host_id": "a" * 32, "name": "ip-10-1-2-4", "name_from_hostname": "ip-10-1-2-4"},
     }
 
 
