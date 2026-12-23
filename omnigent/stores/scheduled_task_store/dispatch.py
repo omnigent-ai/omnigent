@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Protocol, runtime_checkable
 
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
@@ -22,7 +22,10 @@ class ScheduledTaskDispatchStore(Protocol):
         """Select persisted cursor maintenance before serving requests."""
         ...
 
-    def configure_trigger_polling(self, seconds: int | None) -> None:
+    def configure_trigger_polling(
+        self,
+        seconds: int | Callable[[ScheduledTask], int] | None,
+    ) -> None:
         """Set how soon a saved trigger automation first polls; ``None`` keeps its schedule."""
         ...
 
@@ -39,7 +42,11 @@ class ScheduledTaskDispatchStore(Protocol):
     ) -> list[ScheduledTask]: ...
 
     def purge_deleted_tasks(
-        self, *, after: DeletedTaskCursor | None = None, limit: int = 100
+        self,
+        *,
+        after: DeletedTaskCursor | None = None,
+        limit: int = 100,
+        on_purged: Callable[[ScheduledTask], None] | None = None,
     ) -> DeletedTaskCursor | None:
         """Clean bounded run pages, returning progress within and across deleted tasks."""
         ...
@@ -126,18 +133,19 @@ class ScheduledTaskDispatchStore(Protocol):
         next_run_at: int,
         host_id: str | None,
         running_since: int | None,
+        error_code: str = "previous_run_active",
     ) -> ScheduledTaskRun | None:
         """Advance an unchanged task past its due occurrence, recording it as ``skipped``.
 
         For a task whose ``overlap_mode`` is ``skip`` while its previous run is still
-        going: the run gets ``error_code`` ``previous_run_active``, and a retry still
-        waiting is superseded as a claim would. With *running_since*, the write first
-        checks again, under the task lock, that :meth:`has_unfinished_run` still
-        holds. It records nothing if that run ended meanwhile, or if only stale
-        runs it cannot read past are in the way, which it fails. Pass ``None`` when
-        the session the task continues is what is busy. Returns None then, and if
-        the task changed since it was listed; an occurrence that already has a run
-        only advances.
+        going: the run gets ``error_code`` ``previous_run_active``, or *error_code* when
+        another reason to skip applies, and a retry still waiting is superseded as a
+        claim would. With *running_since*, the write first checks again, under the task
+        lock, that :meth:`has_unfinished_run` still holds. It records nothing if that run
+        ended meanwhile, or if only stale runs it cannot read past are in the way, which
+        it fails. Pass ``None`` when the session the task continues is what is busy.
+        Returns None then, and if the task changed since it was listed; an occurrence
+        that already has a run only advances.
         """
         ...
 
@@ -207,6 +215,29 @@ class ScheduledTaskDispatchStore(Protocol):
         """
         ...
 
+    def claim_pending_event_runs(
+        self,
+        run: ScheduledTaskRun,
+        *,
+        now: int,
+        lease_seconds: int,
+        limit: int,
+    ) -> tuple[ScheduledTask, ScheduledTaskRun, list[ScheduledTaskRun]] | None:
+        """Claim the event run *run* as :meth:`claim_pending_run` does, with its task's
+        other pending events, so one prompt delivers them all.
+
+        Up to ``limit - 1`` more of the task's pending first tries of events recorded for
+        the same host join it, oldest first, under its lease: they are ``starting`` with
+        its ``lease_expires_at``. The caller passes their ids as ``followers`` to
+        :meth:`renew_starting_run` and :meth:`transition_starting_run`, which give them
+        the claimed run's lease and outcome. An event's first try stays pending, and this
+        returns None, while a retry of another of the task's events waits for that host:
+        the retry delivers it.
+
+        :returns: The task snapshot, the claimed run and the runs claimed with it.
+        """
+        ...
+
     def renew_starting_run(
         self,
         run_id: str,
@@ -214,6 +245,7 @@ class ScheduledTaskDispatchStore(Protocol):
         now: Callable[[], float],
         lease_seconds: int,
         dispatching: bool = False,
+        followers: Sequence[str] = (),
     ) -> ScheduledTaskRun | None:
         """Renew only an unexpired startup, reading now after locking.
 
@@ -223,7 +255,9 @@ class ScheduledTaskDispatchStore(Protocol):
         With *dispatching*, a renewed run's ``prompt_dispatch`` becomes ``"started"``:
         its prompt is about to leave the executor. Every claim records
         ``"not_started"``, which is the only proof recovery accepts that a run
-        without a session never sent its prompt.
+        without a session never sent its prompt. A renewal gives the same lease and
+        dispatch state to *followers*, the runs claimed with this one that still
+        share its lease.
         """
         ...
 
@@ -242,6 +276,7 @@ class ScheduledTaskDispatchStore(Protocol):
         error: str | None = None,
         error_code: str | None = None,
         retryable: bool = False,
+        followers: Sequence[str] = (),
     ) -> ScheduledTaskRun | None:
         """Finish startup conditionally on its lease still matching this snapshot.
 
@@ -258,6 +293,14 @@ class ScheduledTaskDispatchStore(Protocol):
 
         Deleting a task prevents future claims; it does not cancel an existing
         claim. Startup and recovery may still record progress for that run.
+
+        *followers*, the runs claimed with this one that still share its lease, get its
+        outcome in the same write when it finishes: its status, error and session, except
+        that a prompt that started a session leaves them ``succeeded``. While it stays
+        ``starting`` they get nothing, not even its session, so recovery takes each of them
+        as undelivered on any release. After a *retryable* failure, if a retry now waits,
+        they are pending again instead, for that retry to deliver; without one they fail
+        with it.
         """
         ...
 
@@ -275,5 +318,36 @@ class ScheduledTaskDispatchStore(Protocol):
         :param now: The clock the commit reads, e.g. ``time.time``.
         :param host_id: The host the timer's session moved to, e.g. ``"host_2"``.
         :returns: The finished run, or ``None`` when the run's lease no longer matches.
+        """
+        ...
+
+    def defer_timer_firing(
+        self,
+        run: ScheduledTaskRun,
+        *,
+        now: Callable[[], float],
+        retry_at: int,
+        deadline: int,
+        error: str,
+        error_code: str,
+    ) -> ScheduledTaskRun | None:
+        """Return a claimed timer firing unsent, due again at *retry_at* on the same host.
+
+        Under the task lock and the run's live startup lease, as ``hand_back_timer_firing``,
+        but the timer keeps its host. A one-shot that its claim completed is active again.
+        The run records ``skipped`` with *error* and *error_code*, or ``timer_cancelled``
+        when the timer was deleted first.
+
+        :param run: The claimed firing, e.g. a ``StartupLease``'s run.
+        :param now: The clock the commit reads, e.g. ``time.time``.
+        :param retry_at: When the timer is due again, as a Unix time; at least a second
+            after the commit, so the next claim gets its own trigger key.
+        :param deadline: The latest the timer may be due again, as a Unix time. If the
+            commit would make it due later, nothing is written.
+        :param error: Why the firing went unsent, e.g. ``"Could not act as the timer's owner."``.
+        :param error_code: Its code, e.g. ``"owner_identity_unavailable"``.
+        :returns: The finished run; the run still ``starting``, for the caller to finish,
+            when the timer would be due after *deadline*; or ``None`` when the run's lease
+            no longer matches.
         """
         ...

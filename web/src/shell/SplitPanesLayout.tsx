@@ -4,16 +4,18 @@
 import {
   Fragment,
   type ReactNode,
+  type RefCallback,
   type RefObject,
-  useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
 
 import { useTerminalSurfaceColors } from "@/components/theme/useTerminalIsDark";
+import { composeRefs } from "@/lib/composeRefs";
 import { APP_PANE_HOST, CHAT_PANE_BODY, TERMINAL_SURFACE } from "@/lib/paneSurfaces";
-import { terminalSurfaceStyle } from "@/lib/terminalPalette";
+import { terminalSurfaceProps } from "@/lib/terminalPalette";
 import {
   resizeTerminalSplit,
   type TerminalLayout,
@@ -37,6 +39,7 @@ import {
   followCorner,
   holdsItsDividers,
 } from "./paneDividerCorners";
+import { HIDDEN_LAYER } from "./hiddenLayer";
 import { PaneSplitDivider } from "./PaneSplitDivider";
 import {
   type LayoutDragEnd,
@@ -88,7 +91,7 @@ export interface SplitPanesLayoutProps {
    * The pane whose body is a slot over its terminal: the chat pane's, where the web chat renders
    * while the session shows Chat beside other panes. Its terminal stays attached beneath.
    */
-  bodySlot?: { paneKey: string; ref: (element: HTMLElement | null) => void };
+  bodySlot?: { paneKey: string; ref: RefCallback<HTMLElement> };
   /**
    * Moves a pane dropped beside another, dragged by its strip row. Without it (or a row), panes
    * can't be dragged.
@@ -99,20 +102,10 @@ export interface SplitPanesLayoutProps {
   /** Where a pane dragged by its row may go off the split. */
   paneDragOutside?: PaneDragOutside;
   /**
-   * Rowed panes float as rounded cards with a gap between them, over the container's own
-   * background; the focused card's edge brightens instead of its row carrying an accent line.
-   */
-  cards?: boolean;
-  /**
    * Whether a workspace tab dragged over the session's panes lands here, so this view marks itself
-   * for that drop and shows where the tab would open. Floating panes leave it to the main split.
+   * for that drop and shows where the tab would open.
    */
   tabDropTarget?: boolean;
-  /**
-   * Whether this view draws the tab drop's preview itself; off while it waits hidden under a chat
-   * shown alone, which draws the preview over itself instead.
-   */
-  tabDropPreview?: boolean;
   className?: string;
 }
 
@@ -123,10 +116,6 @@ const handleOf = (dragged: DividerDragSession) => (dragged.corner ? "corner" : "
 // A pane's content is keyed in both its shown and hidden shapes, so the strip row and pill around
 // it in one shape never shift it to another position and remount it.
 const PANE_CONTENT_KEY = "pane-content";
-
-/** Half the gap between two cards, on each card's every side. */
-const PANE_CARD_GAP_PX = 3;
-const PANE_CARD_GAP_CLASS = "p-[3px]";
 
 export function SplitPanesLayout({
   conversationId,
@@ -146,9 +135,7 @@ export function SplitPanesLayout({
   onMovePane,
   refocusPane,
   paneDragOutside,
-  cards = false,
   tabDropTarget = false,
-  tabDropPreview = true,
   className,
 }: SplitPanesLayoutProps) {
   // The pointer drag on a divider or corner, from press to release: its sizes show over the latest
@@ -244,9 +231,8 @@ export function SplitPanesLayout({
   });
   // The row and card take the terminal's colors, in the terminal's appearance of the theme.
   const terminalSurface = useTerminalSurfaceColors();
-  const surfaceStyle = terminalSurfaceStyle(terminalSurface.colors, terminalSurface.isDark);
+  const surfaceProps = terminalSurfaceProps(terminalSurface.colors, terminalSurface.isDark);
   const rowed = strip !== undefined;
-  const carded = rowed && cards;
   const splitShown = split !== undefined && geometry.panes.length > 1;
   // Panes move by their rows while a split shows whole: not maximized, nor mid divider drag.
   const movable = rowed && splitShown && liveSession === null && !!onMovePane;
@@ -279,7 +265,7 @@ export function SplitPanesLayout({
   });
 
   // A sidebar tab dragged over the panes shows where it would open, as a dragged pane does.
-  const tabDrop = usePendingAppPaneDrop(tabDropTarget && tabDropPreview ? conversationId : null);
+  const tabDrop = usePendingAppPaneDrop(tabDropTarget ? conversationId : null);
   const shownDrop = paneDrag.drop ?? tabDrop;
 
   return (
@@ -298,26 +284,12 @@ export function SplitPanesLayout({
               data-terminal-pane={key}
               data-pane-hidden=""
               aria-hidden
-              className={cn(
-                "invisible absolute inset-0 flex flex-col",
-                carded && PANE_CARD_GAP_CLASS,
-              )}
-              // Kept at the size it has when it shows alone: below its row, inside its card.
-              style={
-                rowed
-                  ? {
-                      paddingTop: `calc(${paneRowHeight(atWindowTop)} + ${carded ? PANE_CARD_GAP_PX : 0}px)`,
-                    }
-                  : undefined
-              }
+              className={`${HIDDEN_LAYER} absolute inset-0 flex flex-col`}
+              // Kept at the size it has when it shows alone: below its row.
+              style={rowed ? { paddingTop: paneRowHeight(atWindowTop) } : undefined}
             >
               {/* The shown pane's shape, so showing it never remounts its terminal. */}
-              <div
-                className={cn(
-                  "relative flex min-h-0 min-w-0 flex-1 flex-col",
-                  carded && "border border-transparent",
-                )}
-              >
+              <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
                 <Fragment key={PANE_CONTENT_KEY}>{renderPane(key, false, false)}</Fragment>
               </div>
             </div>
@@ -330,14 +302,13 @@ export function SplitPanesLayout({
         const area = isZoomed ? { left: 0, top: 0, width: 100, height: 100 } : pane;
         const paneStrip = stripOf(pane.key);
         const content = renderPane(pane.key, focused, !zoomedAway);
-        // Only a split's focused, unmaximized pane shows focus: its card's border, or its row's
-        // accent line. A lone or maximized pane has none to show.
+        // Only a split's focused, unmaximized pane shows focus: its row's accent line. A lone or
+        // maximized pane has none to show.
         const focusShown = rowed && splitShown && !isZoomed && focused;
         // Held by its row, to move: the pane lifts from the press until the drag ends.
         const held = paneDrag.heldKey === pane.key;
-        // As a floating card, the pane showing the web chat keeps the app's theme, as a lone chat
-        // card does; the others take the terminal's.
-        const chatSurface = carded && bodySlot?.paneKey === pane.key;
+        // The pane showing the web chat keeps the app's theme, as a lone chat does.
+        const chatPane = bodySlot?.paneKey === pane.key;
         return (
           <div
             key={`${conversationId}:${paneIdOf(pane.key)}`}
@@ -353,9 +324,7 @@ export function SplitPanesLayout({
             }}
             className={cn(
               "absolute flex flex-col",
-              // Half the gap on every side: neighbours sit a full gap apart.
-              carded && PANE_CARD_GAP_CLASS,
-              zoomedAway && "invisible",
+              zoomedAway && HIDDEN_LAYER,
               // Above its neighbours, so its lift's shadow falls over them.
               held && "z-[5]",
               !rowed && split && focused && !isZoomed && "ring-1 ring-ring ring-inset",
@@ -370,23 +339,14 @@ export function SplitPanesLayout({
             }
           >
             <div
-              style={rowed && !chatSurface ? surfaceStyle : undefined}
-              data-chat-pane-surface={chatSurface ? "" : undefined}
+              {...(rowed && !chatPane ? surfaceProps : {})}
               className={cn(
                 "relative flex min-h-0 min-w-0 flex-1 flex-col",
                 rowed && "overflow-hidden bg-background",
                 rowed && "transition-[box-shadow,translate] duration-150 ease-out",
-                carded && "rounded-lg border",
-                carded &&
-                  (focusShown
-                    ? "border-[color:var(--pane-active-border,var(--ring))]"
-                    : "border-border/60"),
                 held && "-translate-y-px shadow-lg ring-2 ring-primary/70",
               )}
               data-pane-held={held ? "" : undefined}
-              // The card showing the active border; the shell's CSS hands it on while another
-              // region, such as the workspace sidebar, has the keyboard.
-              data-pane-focus-shown={carded && focusShown ? "" : undefined}
               // A split's other panes, which the shell's CSS darkens beside the focused one.
               data-pane-unfocused={
                 rowed && splitShown && !isZoomed && !zoomedAway && !focused ? "" : undefined
@@ -404,7 +364,6 @@ export function SplitPanesLayout({
                   }
                   layout={paneStrip.layout}
                   focused={focusShown}
-                  focusLine={!carded}
                   actionsShown={paneStrip.actionsShown && !zoomedAway}
                   zoomed={paneStrip.zoomed}
                   windowCorner={paneStrip.windowCorner && !zoomedAway}
@@ -438,7 +397,6 @@ export function SplitPanesLayout({
             key={divider.path.join(".")}
             divider={divider}
             containerRef={panesRef}
-            inGap={carded}
             dragging={
               liveSession !== null &&
               liveSession.corner === null &&
@@ -462,7 +420,6 @@ export function SplitPanesLayout({
             key={corner.key}
             corner={corner}
             containerRef={panesRef}
-            inGap={carded}
             dragging={heldCorner !== null && heldCorner.key === corner.key}
             onStart={(taken) => startDrag(taken, split.layout)}
             // Each way moves from where the drag has it, so one stopped at a minimum stays put.
@@ -546,7 +503,7 @@ function ChatPaneBodyHost({
   top,
   onChatClick,
 }: {
-  hostRef: (element: HTMLElement | null) => void;
+  hostRef: RefCallback<HTMLElement>;
   /** Below the pane's row: its height in pixels, or the window-top row's CSS height. */
   top: number | string;
   onChatClick: (event: MouseEvent) => void;
@@ -560,13 +517,7 @@ function ChatPaneBodyHost({
     host.addEventListener("click", onClick);
     return () => host.removeEventListener("click", onClick);
   }, [host]);
-  const setHostRef = useCallback(
-    (element: HTMLElement | null) => {
-      hostRef(element);
-      setHost(element);
-    },
-    [hostRef],
-  );
+  const setHostRef = useMemo(() => composeRefs(hostRef, setHost), [hostRef]);
   return (
     <div
       ref={setHostRef}

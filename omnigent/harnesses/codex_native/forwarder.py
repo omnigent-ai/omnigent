@@ -10,13 +10,14 @@ import json
 import logging
 import re
 import shlex
+import textwrap
 import urllib.error
 import urllib.request
 import weakref
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
@@ -38,6 +39,8 @@ from omnigent.harnesses.codex_native.app_server import (
     CodexMessage,
     client_for_transport,
     codex_rejects_request_method,
+    is_stale_active_turn_error,
+    read_turn_user_message_client_ids,
 )
 from omnigent.harnesses.codex_native.bridge import (
     CODEX_NATIVE_BRIDGE_ID_LABEL_KEY,
@@ -45,6 +48,7 @@ from omnigent.harnesses.codex_native.bridge import (
     MCP_STARTUP_STARTING,
     MCP_STARTUP_STATES,
     CodexNativeBridgeState,
+    CodexSteeredInput,
     DeveloperInstructionsReadState,
     clear_active_turn_id_if_matches,
     clear_certificate_failure,
@@ -59,8 +63,11 @@ from omnigent.harnesses.codex_native.bridge import (
     read_codex_config_effort,
     read_codex_config_model,
     read_mcp_startup,
+    record_acknowledged_turn_id,
     record_child_usage_baseline,
+    record_steered_input,
     settle_pending_mcp_startup,
+    take_steered_inputs,
     update_active_turn_id,
     update_mcp_server_startup,
     update_thread_id,
@@ -94,12 +101,14 @@ from omnigent.process_logging import log_info_once
 from omnigent.runner.launch_failure import is_codex_provider_auth_failure
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
-from omnigent.util.http_retry import RateLimitGate, retry_wait_seconds
+from omnigent.util.http_retry import RateLimitGate, retry_wait_seconds, wait_out_rate_limits
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
 
 _AGENT_NAME = "codex-native-ui"
+# Call id prefix of the end-of-turn diff summary, which the model never sees.
+_TURN_DIFF_CALL_ID_PREFIX = "codex_turn_diff_"
 _SUBSCRIBE_RETRY_DELAY_SECONDS = 0.2
 # Bounds the first ``thread/resume`` attempt, which holds the session's delivery
 # scope: an unanswered resume would otherwise block every live post. Each timed-out
@@ -122,6 +131,9 @@ _UNLOADED_SUBAGENT_FRAGMENT = "cannot resume an unloaded multi-agent v2 sub-agen
 _POST_MAX_ATTEMPTS = 3
 _POST_RETRY_DELAY_SECONDS = 0.1
 _POST_RETRY_MAX_DELAY_SECONDS = 30.0
+# Each timed-out attempt doubles the next deadline up to this cap; a fixed
+# deadline below the server's latency would never be acknowledged.
+_POST_RETRY_MAX_TIMEOUT_SECONDS = 60.0
 _POST_RETRY_STATUS_CODES = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
 _DURABLE_ITEM_POST_TIMEOUT_SECONDS = 5.0
 _SOURCE_ID_MAX_CHARS = 256
@@ -368,6 +380,7 @@ _CODEX_ERROR_KIND_SAFETY = "safety"
 # Codex reports provider safety refusals only as message text.
 _CODEX_SAFETY_BLOCK_FRAGMENT = "blocked by our safety systems"
 _CODEX_SAFETY_DROP_TIMEOUT_SECONDS = 10.0
+_STEER_REDELIVERY_TIMEOUT_SECONDS = 10.0
 _CODEX_REAUTH_HINT = "If this looks like an auth issue, running `codex login` may help."
 _CODEX_OUTPUT_LIMIT_ERROR = "Incomplete response returned, reason: max_output_tokens"
 _CODEX_OUTPUT_LIMIT_HINT = (
@@ -5895,6 +5908,178 @@ async def _handle_terminal_turn_boundary_inner(
         )
     if handled:
         await usage_coalescer.flush()
+    if bridge_dir is not None and codex_client is not None:
+        await _redeliver_interrupted_steers(
+            client, session_id, codex_client, bridge_dir=bridge_dir, params=params
+        )
+
+
+async def _redeliver_interrupted_steers(
+    client: httpx.AsyncClient,
+    session_id: str,
+    codex_client: CodexAppServerClient,
+    *,
+    bridge_dir: Path,
+    params: _JsonObject,
+) -> None:
+    """
+    Re-send steers an interrupted turn dropped before Codex read them.
+
+    Codex discards accepted ``turn/steer`` input it has not consumed when its turn
+    is interrupted. Each such steer starts the next turn, or joins the one already
+    running, with its original client id, so the message is processed rather than
+    lost. A steer that may not have been delivered gets a visible notice instead.
+
+    :param client: HTTP client for Omnigent event posts.
+    :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
+    :param codex_client: Connected Codex app-server client.
+    :param bridge_dir: Native Codex bridge directory.
+    :param params: Codex terminal turn params.
+    :returns: None.
+    """
+    turn_id = _terminal_turn_id_from_params(params)
+    if turn_id is None:
+        return
+    interrupted = _turn_status_is_interrupted(_turn_status_from_params(params))
+    steers = take_steered_inputs(bridge_dir, turn_id, interrupted=interrupted)
+    if not steers or not interrupted:
+        return
+    thread_id = _thread_id_from_params(params)
+    steers = [steer for steer in steers if steer.turn_start_params.get("threadId") == thread_id]
+    state = read_bridge_state(bridge_dir)
+    read_client_ids: set[str] | None = None
+    if thread_id is not None and state is not None and state.thread_id == thread_id:
+        try:
+            async with asyncio.timeout(_STEER_REDELIVERY_TIMEOUT_SECONDS):
+                read_client_ids = await read_turn_user_message_client_ids(
+                    codex_client, thread_id=thread_id, turn_id=turn_id
+                )
+        except Exception:  # the interrupted turn's outcome is already published.
+            _logger.warning(
+                "Codex forwarder could not read interrupted turn %s", turn_id, exc_info=True
+            )
+    for steer in steers:
+        if read_client_ids is not None and steer.client_message_id in read_client_ids:
+            continue
+        # Without the turn's items a re-send could duplicate a message Codex read.
+        if (
+            thread_id is None
+            or read_client_ids is None
+            or not await _redeliver_steer(codex_client, bridge_dir, steer, thread_id=thread_id)
+        ):
+            await _post_undelivered_steer_notice(client, session_id, steer)
+
+
+async def _redeliver_steer(
+    codex_client: CodexAppServerClient,
+    bridge_dir: Path,
+    steer: CodexSteeredInput,
+    *,
+    thread_id: str,
+) -> bool:
+    """
+    Deliver one dropped steer again and record it for the turn that receives it.
+
+    A steer rejected because the bridge's active turn just ended is retried once.
+
+    :param codex_client: Connected Codex app-server client.
+    :param bridge_dir: Native Codex bridge directory.
+    :param steer: The steer to deliver.
+    :param thread_id: Thread the steer belongs to, e.g. ``"thread_abc123"``.
+    :returns: Whether Codex acknowledged the steer.
+    """
+    for _attempt in range(2):
+        sent_state = read_bridge_state(bridge_dir)
+        if sent_state is None or sent_state.thread_id != thread_id:
+            return False
+        try:
+            async with asyncio.timeout(_STEER_REDELIVERY_TIMEOUT_SECONDS):
+                acknowledged_turn_id = await _resend_steer(codex_client, steer, sent_state)
+        except CodexAppServerResponseError as error:
+            if sent_state.active_turn_id is not None and is_stale_active_turn_error(error):
+                clear_active_turn_id_if_matches(bridge_dir, sent_state.active_turn_id)
+                continue
+            _logger.warning("Codex rejected a re-sent steer", exc_info=True)
+            return False
+        except Exception:  # a lost reply may have delivered it, so it is not sent again.
+            _logger.warning("Codex forwarder could not re-send a steer", exc_info=True)
+            return False
+        if acknowledged_turn_id is None:
+            return False
+        owner_turn_id = acknowledged_turn_id
+        if not record_acknowledged_turn_id(bridge_dir, sent_state, acknowledged_turn_id):
+            # A turn/start that raced another turn may return an id that never starts.
+            current_state = read_bridge_state(bridge_dir)
+            if current_state is not None and current_state.active_turn_id is not None:
+                owner_turn_id = current_state.active_turn_id
+        # A later turn may be interrupted before reading this input too.
+        record_steered_input(bridge_dir, replace(steer, turn_id=owner_turn_id))
+        _logger.info("Codex forwarder re-sent a dropped steer: turn_id=%s", owner_turn_id)
+        return True
+    return False
+
+
+async def _post_undelivered_steer_notice(
+    client: httpx.AsyncClient, session_id: str, steer: CodexSteeredInput
+) -> None:
+    """
+    Tell the user a steer dropped by an interrupted turn may not have reached Codex.
+
+    :param client: HTTP client for Omnigent event posts.
+    :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
+    :param steer: The steer that was not delivered again.
+    :returns: None.
+    """
+    input_items = steer.turn_start_params.get("input")
+    texts = [
+        item["text"]
+        for item in (input_items if isinstance(input_items, list) else [])
+        if isinstance(item, dict) and isinstance(item.get("text"), str)
+    ]
+    preview = textwrap.shorten(" ".join(texts), width=80, placeholder="…")
+    message = f'Your message "{preview}"' if preview else "A message you sent"
+    await _post_assistant_notice(
+        client,
+        session_id,
+        marker=f"steer-undelivered-{steer.client_message_id}",
+        text=f"{message} may not have reached Codex after the turn was stopped. "
+        "Send it again if it isn't answered.",
+    )
+
+
+async def _resend_steer(
+    codex_client: CodexAppServerClient,
+    steer: CodexSteeredInput,
+    state: CodexNativeBridgeState,
+) -> str | None:
+    """
+    Deliver a dropped steer again, as a new turn or into the turn already running.
+
+    :param codex_client: Connected Codex app-server client.
+    :param steer: The steer to deliver.
+    :param state: Current bridge state; its active turn receives the steer.
+    :returns: The turn id Codex acknowledged, or ``None`` when the response had none.
+    """
+    if state.active_turn_id is None:
+        response = await codex_client.request("turn/start", steer.turn_start_params)
+        result = response.get("result")
+        turn = result.get("turn") if isinstance(result, dict) else None
+        acknowledged_turn_id = turn.get("id") if isinstance(turn, dict) else None
+    else:
+        response = await codex_client.request(
+            "turn/steer",
+            {
+                "threadId": state.thread_id,
+                "expectedTurnId": state.active_turn_id,
+                "input": steer.turn_start_params.get("input"),
+                "clientUserMessageId": steer.client_message_id,
+            },
+        )
+        result = response.get("result")
+        acknowledged_turn_id = result.get("turnId") if isinstance(result, dict) else None
+    if isinstance(acknowledged_turn_id, str) and acknowledged_turn_id:
+        return acknowledged_turn_id
+    return None
 
 
 async def _maybe_drop_safety_blocked_turn(
@@ -6571,15 +6756,18 @@ async def _post_codex_elicitation_request(
     server-side (keeping the approval card alive) and can collect a
     verdict that landed between attempts via the server's pre-resolved
     tombstone. Retries transport errors and 5xx responses within the
-    ``_CODEX_ELICITATION_REQUEST_TIMEOUT_SECONDS`` budget; 2xx and 4xx
+    ``_CODEX_ELICITATION_REQUEST_TIMEOUT_SECONDS`` budget. A 429 means a
+    rate limiter refused the request before the server took it, so it is
+    waited out inside the same budget (``Retry-After`` as a floor, then a
+    jittered backoff that grows) and sent again. Other 2xx and 4xx
     responses are final.
 
     :param client: HTTP client for Omnigent hook posts.
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
     :param event: Codex JSON-RPC request envelope.
     :returns: The final hook response, or ``None`` when the retry budget
-        ran out — the caller leaves the native request unanswered, as
-        before.
+        ran out, a rate limit included — the caller leaves the native
+        request unanswered rather than answer for the user.
     """
     url = f"/v1/sessions/{url_component(session_id)}/hooks/codex-elicitation-request"
     timeout = httpx.Timeout(
@@ -6593,7 +6781,10 @@ async def _post_codex_elicitation_request(
         response: httpx.Response | None = None
         attempt_started = loop.time()
         try:
-            response = await client.post(url, json=event, timeout=timeout)
+            response = await wait_out_rate_limits(
+                lambda: client.post(url, json=event, timeout=timeout),
+                budget_s=max(0.0, deadline - loop.time()),
+            )
         except httpx.HTTPError:
             _logger.warning(
                 "Codex elicitation hook POST failed; retrying: method=%s",
@@ -6601,6 +6792,16 @@ async def _post_codex_elicitation_request(
                 exc_info=True,
             )
         held_s = loop.time() - attempt_started
+        if response is not None and response.status_code == 429:
+            # Still limited when the budget ran out: the request never reached the user,
+            # so nobody may be answered for. A decline would reach Codex as "rejected
+            # by user".
+            _logger.warning(
+                "Codex elicitation hook still rate limited after waiting; the request did "
+                "not reach the user: method=%s",
+                event.get("method"),
+            )
+            return None
         if response is not None and response.status_code < 500:
             return response
         if response is not None:
@@ -7851,7 +8052,7 @@ async def _flush_turn_diff(
     if not diff:
         return
     response_id = _response_id(_params_with_turn_id(params, turn_id))
-    call_id = f"codex_turn_diff_{turn_id}"
+    call_id = f"{_TURN_DIFF_CALL_ID_PREFIX}{turn_id}"
     thread_id = _thread_id_from_params(params) or "thread"
     source_id = f"{thread_id}:{turn_id}:turn-diff"
     async with _conversation_item_delivery_scope(session_id):
@@ -10874,6 +11075,8 @@ async def _post_session_event_inner(
     :param timeout: Optional per-request timeout in seconds overriding the
         client default, e.g. ``5.0``. Replay passes a short value so a hung
         server fails fast instead of stalling resume on the 30s client default.
+        A retry after a timed-out attempt doubles it, up to
+        :data:`_POST_RETRY_MAX_TIMEOUT_SECONDS`.
     :returns: A :class:`_PostResult` carrying the final response, or — for a
         legacy conversation item without ``source_id`` — whether the POST was
         abandoned after an ambiguous transport failure versus a proven-
@@ -10926,6 +11129,13 @@ async def _post_session_event_inner(
                 response = await client.post(url, json=payload)
             else:
                 response = await client.post(url, json=payload, timeout=timeout)
+        except DatabricksAuthError as exc:
+            if max_attempts is not None:
+                raise
+            # Keep the durable item's exact source id while credential lookup recovers.
+            _log_unbounded_post_retry(event_type, session_id, attempt, exc=exc)
+            await _sleep(_post_retry_delay(attempt))
+            continue
         except httpx.HTTPError as exc:
             # Legacy conversation items without a source id are not
             # idempotent, so an ambiguous response-loss failure must not be
@@ -10951,6 +11161,8 @@ async def _post_session_event_inner(
             if _is_final_post_attempt(attempt, max_attempts):
                 _log_post_transport_failure(event_type, exc, max_attempts)
                 return _PostResult(response=None, transport_error=type(exc).__name__)
+            if timeout is not None and isinstance(exc, httpx.TimeoutException):
+                timeout = max(timeout, min(timeout * 2, _POST_RETRY_MAX_TIMEOUT_SECONDS))
             _log_unbounded_post_retry(event_type, session_id, attempt, exc=exc)
             await _sleep(_post_retry_delay(attempt))
             continue
@@ -11105,7 +11317,7 @@ def _log_unbounded_post_retry(
     session_id: str,
     attempt: int,
     *,
-    exc: httpx.HTTPError | None = None,
+    exc: httpx.HTTPError | DatabricksAuthError | None = None,
     response: httpx.Response | None = None,
 ) -> None:
     """Log sparse progress for a durable event retrying until recovery."""

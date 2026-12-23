@@ -56,7 +56,6 @@ from typing import Literal
 from omnigent.cli_invocation import cli_invocation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness
-from omnigent.spec.parser import check_unresolved_env_vars
 from omnigent.util.env_credentials import (
     _ENV_REF_RE,
     env_names_with_omnigent_prefix,
@@ -575,6 +574,9 @@ def resolve_secret(ref: str) -> str:
         # newline (e.g. ``export KEY=$(cat file)``) must not be forwarded
         # verbatim to a harness/SDK, where the padding fails auth.
         return value.strip()
+    # Local import: the spec parser stack is heavy and `omnigent --help` never reaches it.
+    from omnigent.spec.parser import check_unresolved_env_vars
+
     # Bare inline reference, e.g. "$ANTHROPIC_API_KEY" or a literal value.
     expanded = expand_envvars_with_omnigent_prefix(ref)
     check_unresolved_env_vars(ref, expanded)
@@ -657,6 +659,8 @@ def _expand(key: str, value: str) -> str:
     :returns: The expanded value, e.g. ``"sk-or-..."``.
     :raises OmnigentError: If a referenced variable is unset.
     """
+    from omnigent.spec.parser import check_unresolved_env_vars
+
     expanded = expand_envvars_with_omnigent_prefix(value)
     check_unresolved_env_vars(key, expanded)
     return expanded
@@ -1566,7 +1570,9 @@ def harness_owns_its_credential(harness: str) -> bool:
     True for ACP-backed harnesses whose spawn wires no Omnigent provider
     (``acp``/``acp:<slug>``, goose, and unmapped community ACP plugins):
     the external agent authenticates itself, so describing an Omnigent
-    provider for one would name a credential the session never uses.
+    provider for one would name a credential the session never uses. Also
+    true for ``genie``, which runs on the workspace and model its own
+    onboarding configured.
 
     A harness mapped in :data:`_HARNESS_FAMILY` is provider-routed at spawn
     (e.g. qwen consumes the openai family via its gateway env) even when its
@@ -1582,6 +1588,9 @@ def harness_owns_its_credential(harness: str) -> bool:
     canonical = canonicalize_harness(harness) or harness
     if canonical in _HARNESS_FAMILY:
         return False
+    if canonical == "genie":
+        # Genie Code CLI reads its workspace credential and model from its own config.
+        return True
     caps = harness_capabilities().get(canonical)
     if caps is None:
         return False

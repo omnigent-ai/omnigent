@@ -458,6 +458,12 @@ Fields:
     show the session as waiting, with its composer free. Each entry has
     the same shape as a `background_tasks` entry. Omitted otherwise.
 
+  waiting (boolean, optional)
+    `true` while the session's turn has ended but it waits on background
+    work, such as sub-agents or workers it started. `status` still reads
+    `"running"` then; clients that know this field treat the turn as
+    finished, so the composer is free. `false` otherwise.
+
   created_at (integer, required)
     Unix timestamp (seconds) when the session was created.
 
@@ -683,8 +689,14 @@ already uploaded or registered an agent. The response is the full
     immediately with `host_id` / `workspace` null, and they appear
     on `GET /v1/sessions/{id}` once the sandbox host registers. A
     message POSTed before the launch settles waits for it (and
-    reports the launch failure as 503 if it failed) instead of
-    failing with "no runner bound". 400 when the server has no
+    reports a settled launch failure as 409 `managed_launch_failed`,
+    including its recorded cause) instead of
+    failing with "no runner bound". A message that waits out a launch
+    still running (at create, or when a stopped sandbox is woken) gets
+    503 `sandbox_starting` if it sent
+    `x-omnigent-hold-when-host-offline: on`, otherwise 503
+    `runner_unavailable`. Neither case records the message, so it can
+    be sent again. 400 when the server has no
     `sandbox:` config or the configured provider lacks managed
     support. Deleting a managed session terminates its sandbox
     (best-effort), including a session deleted mid-provision.
@@ -1239,7 +1251,24 @@ also settles the web messages still queued at that moment: they leave
 drains it without persisting a `native_prompt_not_recorded` error (an
 exact mirror of it still drains it normally, since the agent did record
 it). A message sent after the Stop, or an interrupt the runner did not
-accept, leaves the queue as it was. The internal terminal-observed
+accept, leaves the queue as it was. An interrupt the runner answers with
+an error status returns 503 `runner_unavailable` and emits no
+`session.interrupted`, since the turn is still running. When the runner
+cannot be reached at all, the route still emits `session.interrupted` so
+a client stuck on a gone runner can clear. `session.interrupted` names
+the turn the Stop targeted as `data.response_id` when the server knew
+it (the session's active response when the Stop arrived). When another
+turn is active by the time the runner answers (its response id differs
+from the stopped one), the server omits `session.interrupted` on both
+the accepted and the unreachable path, and does not settle the queued
+messages the Stop captured, since the newer turn may own them. The
+fence is left as it is on that path: the newer turn's running edge has
+already lifted it. Clients also ignore a `session.interrupted` whose
+`response_id` names a different, known active response, so an event
+from an older server or from a path the server cannot scope still does
+not finalize the wrong turn. A client with no active id, an event
+without `response_id` (a turn that had no id when stopped), or a
+matching id treats the event as the stop of its active turn. The internal terminal-observed
 envelopes also bypass the queue: `external_conversation_item`
 appends/broadcasts an already-observed item and returns its stored
 `item_id`, while `external_output_text_delta` publishes a transient
@@ -1315,6 +1344,18 @@ Request body matches `SessionForkRequest`:
     its transcript from the truncated items instead of resuming the
     source's full native transcript. When null or omitted, the full
     history is copied.
+
+  side_chat (boolean, default false)
+    Creates the fork as a side chat: hidden from the session list,
+    listed by `GET /v1/sessions/{source_id}/side_chats`, and allowed
+    only for the owner of the source's root session (403 otherwise).
+    The fork records the source response it branched from in the
+    `omnigent.side_chat.source_response_id` label only when
+    `up_to_response_id` is given (a side chat from that response, copying
+    history only up to it). The list endpoint returns it as
+    `source_response_id` on each entry (null when the side chat was not
+    started from a response), so clients can link a response to its side
+    chats. Only the owner gets any entries.
 
   host_type (string, "external" | "managed", default "external")
     How the fork's host is obtained. `"external"` (the default, and
@@ -1621,7 +1662,7 @@ stream and surface queue/interrupt semantics.
 | `session.codex_approval_mode` | `SessionCodexApprovalModeEvent` | `{type, conversation_id, approval_mode: "ask-for-approval" \| "approve-for-me" \| "full-access" \| "read-only"}` |
 | `session.background_tasks` | `SessionBackgroundTasksEvent` | `{type, conversation_id, background_task_count: int, background_tasks: BackgroundTaskInfo[]}` |
 | `session.input.consumed` | `SessionInputConsumedEvent` | `{type, data: {queued_item_id, type, data, position}}` (nested envelope) |
-| `session.interrupted` | `SessionInterruptedEvent` | `{type, data: {requested_at, queued_item_id?: null}}` (nested envelope) |
+| `session.interrupted` | `SessionInterruptedEvent` | `{type, data: {requested_at, response_id?: string, queued_item_id?: null}}` (nested envelope; `response_id` is the Stopped turn, see above) |
 | `session.created` | `SessionCreatedEvent` | `{type, conversation_id: <parent>, child_conversation_id, agent_id, ...}` — emitted on the PARENT session's stream when a sub-agent is spawned. |
 
 > **Note on `session.input.consumed`:** This event name and payload

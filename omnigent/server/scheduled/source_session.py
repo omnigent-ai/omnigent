@@ -18,7 +18,7 @@ from __future__ import annotations
 from contextvars import ContextVar
 from typing import Any
 
-from omnigent.entities import NON_CONTENT_ITEM_TYPES, Agent, Conversation, ScheduledTask
+from omnigent.entities import NON_CONTENT_ITEM_TYPES, Conversation, ScheduledTask
 from omnigent.factory.slack_trigger import MANAGER_SENDER_FACTS_NOTE, factory_target
 from omnigent.stores.conversation_store import (
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
@@ -99,27 +99,24 @@ def source_copy_title(source_title: str | None, name: str) -> str:
     return source_title or name
 
 
-def carries_native_history(agent: Agent) -> bool:
-    """Whether a copy bound to *agent* needs the native carry-history marker.
+def carries_native_history(harness: str | None) -> bool:
+    """Whether the selected harness needs the native carry-history marker.
 
-    Blocking: loads the agent's bundle, so call it off the event loop.
-
-    :param agent: The agent the copy runs.
     :returns: ``True`` for native harnesses that rebuild or replay a copied
         history, ``False`` for SDK agents, which replay the Omnigent
         transcript themselves.
     :raises SourceHistoryUnsupportedError: For a native harness that cannot
         carry a copied history at all.
     """
-    from omnigent.server.routes._sessions.helpers import (
-        _agent_carries_cursor_fork_history,
-        _agent_carries_native_fork_history,
-        _agent_is_native,
+    from omnigent.harness_aliases import is_native_harness
+    from omnigent.server.routes._sessions.common import (
+        _CURSOR_FORK_HISTORY_HARNESSES,
+        _FORK_HISTORY_NATIVE_HARNESSES,
     )
 
-    if _agent_carries_native_fork_history(agent) or _agent_carries_cursor_fork_history(agent):
+    if harness in _FORK_HISTORY_NATIVE_HARNESSES or harness in _CURSOR_FORK_HISTORY_HARNESSES:
         return True
-    if _agent_is_native(agent):
+    if is_native_harness(harness):
         raise SourceHistoryUnsupportedError(
             "This agent can't start a session from a copy of another session's history"
         )
@@ -221,6 +218,9 @@ def copy_session(
     :raises SourceCopyIncompleteError: When a file row could not be created.
     """
     from omnigent.db.utils import generate_file_id
+    from omnigent.server.routes._sessions.common import (  # noqa: FlagLocalImports
+        _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
+    )
 
     file_id_map: dict[str, str] = {}
     source_files: list[Any] = []
@@ -245,7 +245,11 @@ def copy_session(
         copy_journal=copy_journal,
         override_terminal_launch_args=terminal_launch_args,
         override_terminal_launch_args_set=override_terminal_launch_args,
-        dropped_label_keys=_NEVER_COPIED_LABEL_KEYS | dropped_label_keys,
+        dropped_label_keys=(
+            _NEVER_COPIED_LABEL_KEYS
+            | dropped_label_keys
+            | {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY}
+        ),
         extra_labels=labels,
         carry_history_into_native=carry_history_into_native,
         resume_source_native_session=False,
@@ -307,6 +311,7 @@ def run_copy_dropped_label_keys(
     from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, WRAPPER_LABEL_KEY
     from omnigent.mcp_selection import MCP_SELECTION_PREFIX
     from omnigent.server.routes._sessions.common import (
+        _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
         _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
         _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
     )
@@ -314,6 +319,7 @@ def run_copy_dropped_label_keys(
     dropped = {
         FORK_SOURCE_LABEL_KEY,
         # A run launches with the task's permission mode; its runtime reports the mode.
+        _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
         _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
         _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
         UI_MODE_LABEL_KEY,
