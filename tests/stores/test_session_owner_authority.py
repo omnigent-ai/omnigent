@@ -11,6 +11,7 @@ public grantees.
 from __future__ import annotations
 
 import random
+import re
 import uuid
 from typing import Any
 
@@ -412,8 +413,9 @@ def test_each_owner_read_seeks_the_level_index(
     # deleted first manager. So only the manager level is paged, from after
     # that grant: a full page of deleted managers, then the page with the answer.
     assert len(reads) == 3, reads
-    cursor = "session_permissions.user_id >"
-    assert [cursor in statement for statement, _ in reads] == [False, True, True], reads
+    # keyset_after writes the cursor as `(session_permissions.user_id) > (?)`, bare on MySQL.
+    cursor = re.compile(r"\(?session_permissions\.user_id\)? >")
+    assert [bool(cursor.search(statement)) for statement, _ in reads] == [False, True, True], reads
     # The first page starts after the first read's manager.
     first_page = reads[1][1]
     cursors = first_page.values() if isinstance(first_page, dict) else first_page

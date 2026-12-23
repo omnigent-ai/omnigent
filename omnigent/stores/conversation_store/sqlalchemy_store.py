@@ -4500,7 +4500,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                     page_size = min(_SESSION_OWNER_PAGE_SIZE, budget)
                     page = grants_at(level).limit(page_size)
                     if after is not None:
-                        page = page.where(SqlSessionPermission.user_id > after)
+                        page = page.where(
+                            keyset_after(
+                                self._engine.dialect.name,
+                                (SqlSessionPermission.user_id,),
+                                (after,),
+                            )
+                        )
                     rows = session.execute(page).all()
                     budget -= len(rows)
                     for row in rows:
