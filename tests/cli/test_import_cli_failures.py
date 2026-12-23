@@ -341,6 +341,16 @@ class ImportCliStaleHostHintTest(ImportCliTestCase):
                 assert suppresses_recovery_hint(raised)
                 assert "Check which profile or workspace minted it" in str(raised)
 
+    def test_rejected_credential_hint_omits_url_userinfo(self) -> None:
+        from omnigent.cli import _rejected_import_credential_hint
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}, clear=False):
+            os.environ.pop("OMNIGENT_REMOTE_AUTH_TOKEN", None)
+            os.environ["OMNIGENT_CONFIG_HOME"] = str(self.home / ".omnigent")
+            hint = _rejected_import_credential_hint("http://alice:s3cr%40t@127.0.0.1:6767")
+        assert "s3cr" not in hint and "alice" not in hint, hint
+        assert "login http://127.0.0.1:6767`" in hint, hint
+
 
 class ImportCliAlreadyImportedTest(ImportCliTestCase):
     def test_single_session_duplicate_exits_zero_with_its_link(self) -> None:
