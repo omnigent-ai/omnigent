@@ -102,7 +102,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
     staleTime: 30_000,
   });
   if (slackOpen && (!available || !slackVisible || !props.slackAvailable)) setSlackOpen(false);
-  if (source !== null && !sourcesAvailable) setSource(null);
+  if (source !== null && !sourcesVisible) setSource(null);
   if (!available) return null;
   return (
     <>
