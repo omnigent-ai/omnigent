@@ -9,15 +9,17 @@ import sqlalchemy as sa
 from alembic import command
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from sqlalchemy.dialects import mysql
+from sqlalchemy.dialects import mysql, postgresql
 from sqlalchemy.exc import IntegrityError
 
-from omnigent.db.db_models import SqlProjectSessionCleanupIntent
+from omnigent.db.db_models import SqlHost, SqlProjectSessionCleanupIntent
 from omnigent.db.utils import _build_alembic_config, get_or_create_engine
 
 _TABLE = "project_session_cleanup_intents"
 _DOWN_REVISION = "4ba762d9ce13"
 _REVISION = "f8b7d6a5c4e3"
+_HOST_REVISION = "ce62b7af4801"
+_GENERATION = "project_session_cleanup_generation"
 _COLUMN_COMMENTS = {
     "owner_user_id": "NULL when the project has no account owner.",
     "created_at": "Unix epoch seconds when cleanup was requested.",
@@ -127,3 +129,66 @@ def test_project_cleanup_intent_migration_matches_model_and_records_ledger(
             _DOWN_REVISION
         )
     assert _TABLE not in sa.inspect(engine).get_table_names()
+
+
+def test_host_cleanup_signal_preserves_existing_hosts_and_round_trips(tmp_path: Path) -> None:
+    uri = f"sqlite:///{tmp_path / 'host-cleanup.db'}"
+    engine = get_or_create_engine(uri)
+    config = _build_alembic_config(uri)
+    host_id = "a" * 32
+    generation = "b" * 32
+    hosts = SqlHost.__table__
+    host = (hosts.c.workspace_id == 0) & (hosts.c.host_id == host_id)
+
+    with engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.downgrade(config, _REVISION)
+        assert _GENERATION not in {c["name"] for c in sa.inspect(connection).get_columns("hosts")}
+        connection.execute(
+            hosts.insert().values(
+                workspace_id=0,
+                host_id=host_id,
+                user_id="owner",
+                name="local",
+                status=1,
+                created_at=1,
+                updated_at=2,
+            )
+        )
+        command.upgrade(config, _HOST_REVISION)
+        assert (
+            connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == _HOST_REVISION
+        )
+        assert connection.execute(sa.select(hosts.c[_GENERATION]).where(host)).one() == (None,)
+        connection.execute(hosts.update().where(host).values({_GENERATION: generation}))
+        assert connection.scalar(sa.select(hosts.c[_GENERATION]).where(host)) == generation
+        with pytest.raises(IntegrityError):
+            connection.execute(
+                sa.text("UPDATE hosts SET project_session_cleanup_generation = x'FF'")
+            )
+        command.downgrade(config, _REVISION)
+        assert _GENERATION not in {c["name"] for c in sa.inspect(connection).get_columns("hosts")}
+        assert connection.execute(
+            sa.select(hosts.c.name, hosts.c.updated_at).where(host)
+        ).one() == ("local", 2)
+
+
+@pytest.mark.parametrize(
+    "dialect", [mysql.dialect(), postgresql.dialect()], ids=["mysql", "postgresql"]
+)
+def test_host_cleanup_signal_uses_native_ddl(dialect: sa.engine.Dialect) -> None:
+    migration = import_module(
+        "omnigent.db.migrations.versions.ce62b7af4801_signal_project_session_cleanup_on_hosts"
+    )
+    output = StringIO()
+    context = MigrationContext.configure(
+        dialect=dialect, opts={"as_sql": True, "output_buffer": output}
+    )
+    with Operations.context(context):
+        migration.upgrade()
+    column = SqlHost.__table__.c[_GENERATION]
+    assert f"{_GENERATION} {column.type.compile(dialect=dialect)}" in output.getvalue()
+    assert column.comment and column.comment in output.getvalue()
+    assert column.nullable and "NOT NULL" not in output.getvalue()
+    assert "AS BLOB" not in output.getvalue()
+    assert "AS BLOB" not in str(sa.schema.CreateTable(SqlHost.__table__).compile(dialect=dialect))
