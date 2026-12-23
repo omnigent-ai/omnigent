@@ -98,6 +98,7 @@ class FactorySettingsChange(BaseModel):
     board_readers: list[str] | None = Field(default=None, max_length=MAX_LEVELS_BATCH)
     review_stage: str | None = Field(default=None, max_length=64)
     home_space_id: str | None = Field(default=None, max_length=64)
+    expected_home_space_id: str | None = Field(default=None, max_length=64)
     work_rules: WorkRules | KindEdit | None = None
     # The settings store checks its range.
     max_concurrent_helpers: StrictInt | None = None
@@ -335,10 +336,11 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         """Managers may edit kinds, the mandate and helper limit. Approval edits are owner-only."""
         changes = body.model_dump(exclude_unset=True)
+        expected_home_space_id = changes.pop("expected_home_space_id", None)
         if isinstance(body.work_rules, KindEdit):
             changes["work_rules"] = body.work_rules
         factory = factory_for(request, caller.project.user_id)
-        if not changes:
+        if not changes and expected_home_space_id is None:
             return await asyncio.to_thread(_settings_response, factory, caller.project, caller)
 
         def check_manager(project: Project, session: Session) -> None:
@@ -354,6 +356,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             actor_level=caller.level,
             changes=changes,
             expected_config=request.headers.get("if-match"),
+            expected_home_space_id=expected_home_space_id,
             authorize=check_manager if "work_rules" in changes and not caller.is_owner else None,
         )
         if project is None:
@@ -493,8 +496,11 @@ def register(app: FastAPI, access: FactoryAccess) -> None:
     from omnigent.factory.project_agents import create_project_agent_router
     from omnigent.factory.session_defaults import create_session_defaults_router
     from omnigent.factory.ticket_routes import create_ticket_router
-    from omnigent.factory.ticket_updates import create_updates_router
+    from omnigent.factory.ticket_updates import create_updates_router, install_settings_dispatch
 
+    if app.state.factory is not None:
+        # The process's one settings listener, registered once here rather than per socket.
+        install_settings_dispatch(app.state)
     if app.state.factory is not None and app.state.factory.may_be_enabled():
         app.include_router(create_updates_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_factory_router(access), prefix="/v1", tags=["factory"])

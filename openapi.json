@@ -9136,6 +9136,11 @@
             "title": "Factory Project Runtime Validation",
             "type": "boolean"
           },
+          "factory_project_settings_changes": {
+            "default": false,
+            "title": "Factory Project Settings Changes",
+            "type": "boolean"
+          },
           "factory_project_updates": {
             "default": false,
             "title": "Factory Project Updates",
@@ -9467,6 +9472,11 @@
             },
             "title": "Session Event Types",
             "type": "array"
+          },
+          "session_fork_continuation": {
+            "default": false,
+            "title": "Session Fork Continuation",
+            "type": "boolean"
           },
           "session_fork_workspaces": {
             "default": true,
@@ -11377,6 +11387,18 @@
             "title": "Codex Bypass Sandbox",
             "type": "boolean"
           },
+          "continuation": {
+            "default": false,
+            "description": "The fork carries the source's conversation on rather than starting a new one, as a rewind does. It is shared as the source is (the source's grants, and its public access only where still allowed) instead of with the creation defaults, and only the source's owner may ask. A history of more than `FORK_CONTINUATION_MAX_ITEMS` items, or a source with more than `CONTINUATION_MAX_GRANTS` grants, is refused with a 400 rather than copied in part, and so is the field while `GET /v1/info` does not report `session_fork_continuation`. Mutually exclusive with `side_chat`.",
+            "title": "Continuation",
+            "type": "boolean"
+          },
+          "empty": {
+            "default": false,
+            "description": "With `continuation`, the fork copies none of the source's items, as a rewind to before the first prompt does; it is still shared as the source is. Mutually exclusive with `up_to_response_id`.",
+            "title": "Empty",
+            "type": "boolean"
+          },
           "host_id": {
             "anyOf": [
               {
@@ -12426,6 +12448,22 @@
       "SessionListItem": {
         "description": "Lightweight session summary for `GET /v1/sessions` list responses.\n\nSame shape as `SessionResponse` minus `items`.",
         "properties": {
+          "additional_pull_request_numbers": {
+            "anyOf": [
+              {
+                "items": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Numbers of the other linked pull requests, in display order, for finding sessions by PR number.",
+            "title": "Additional Pull Request Numbers"
+          },
           "agent_id": {
             "description": "Durable identifier of the bound agent.",
             "title": "Agent Id",
@@ -32170,7 +32208,7 @@
         ]
       },
       "post": {
-        "description": "Create a private space from `{\"name\", \"description\"?, \"as_template\"?}`; answers the\nspace with 201.\n\nA `description` is the build the viewer means to start: the space is an unbuilt\ndraft, listed as one until a session builds it (see `draft` on the space). With\n`as_template` true, the space is a template from the start, and stays one.",
+        "description": "Create a private space from `{\"name\", \"description\"?, \"as_template\"?}`; answers the\nspace with 201.\n\nA `description` is the build the viewer means to start: the space is an unbuilt\ndraft, listed as one until a session builds it (see `draft` on the space). With\n`as_template` true, the space is a template from the start, and stays one.\nEvery non-template create by a shared project's Lead is marked as a Home candidate.",
         "operationId": "create_space_v1_spaces_post",
         "requestBody": {
           "content": {

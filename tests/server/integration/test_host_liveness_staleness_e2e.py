@@ -30,6 +30,7 @@ anti-flap direction: a host seen within the window still reads
 
 from __future__ import annotations
 
+import math
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,7 @@ from omnigent.db.utils import get_or_create_engine, now_epoch
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.routes import _host_launch
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
@@ -79,8 +81,20 @@ async def host_aware_client(
     :param tmp_path: Per-test scratch dir for artifact/cache stores.
     :returns: An ``httpx.AsyncClient`` bound to the host-aware app.
     """
+    async with _client(_host_aware_app(db_uri, tmp_path)) as client:
+        yield client
+
+
+def _host_aware_app(db_uri: str, tmp_path: Path, **overrides: Any) -> Any:
+    """``create_app`` with DB-backed stores, including ``host_store``.
+
+    :param db_uri: SQLite URI shared with the test's stores.
+    :param tmp_path: Per-test scratch dir for artifact/cache stores.
+    :param overrides: Extra ``create_app`` keyword arguments.
+    :returns: The app.
+    """
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
-    app = create_app(
+    return create_app(
         agent_store=SqlAlchemyAgentStore(db_uri),
         file_store=SqlAlchemyFileStore(db_uri),
         conversation_store=SqlAlchemyConversationStore(db_uri),
@@ -91,12 +105,12 @@ async def host_aware_client(
         ),
         comment_store=SqlAlchemyCommentStore(db_uri),
         host_store=HostStore(db_uri),
+        **overrides,
     )
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
-        base_url="http://test",
-    ) as client:
-        yield client
+
+
+def _client(app: Any) -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
 
 
 _HOST_ID = "9b2ec6de30f5e014c7056afe505510c3"
@@ -232,3 +246,62 @@ async def test_recently_seen_host_reads_host_online(
         "a host seen within the freshness window must stay host_online: true — "
         "the TTL gate is flapping a healthy host offline"
     )
+
+
+@pytest.mark.parametrize(
+    ("ttl", "expected_window_s", "expected_status"),
+    [(None, None, "offline"), (180, 180, "online"), ("callable", 180, "online")],
+    ids=["default", "scalar", "callable"],
+)
+async def test_hosts_list_and_get_apply_the_configured_window(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ttl: int | str | None,
+    expected_window_s: int | None,
+    expected_status: str,
+) -> None:
+    """A host last seen 120 s ago is offline under the 90 s default and online under a
+    configured 180 s window, in both the host list and the host read.
+
+    A callable window is read on each request, so a change applies without a
+    restart, and a value that isn't a positive number falls back to the default
+    rather than failing the request.
+    """
+    window_s: list[float] = [180.0]
+    hook = (lambda: window_s[0]) if ttl == "callable" else ttl
+    monkeypatch.setattr(_host_launch, "_host_liveness_ttl_resolver", None)
+    app = _host_aware_app(db_uri, tmp_path, host_liveness_ttl_s=hook)
+    assert _host_launch.host_liveness_ttl_s() == expected_window_s
+    HostStore(db_uri).upsert_on_connect(
+        host_id=_HOST_ID, name="alice-laptop", user_id=RESERVED_USER_LOCAL
+    )
+    _age_host_last_seen(db_uri, _HOST_ID, 120)
+
+    async def statuses(client: httpx.AsyncClient) -> tuple[list[str], str]:
+        listed = await client.get("/v1/hosts")
+        got = await client.get(f"/v1/hosts/{_HOST_ID}")
+        assert listed.status_code == 200, listed.text
+        assert got.status_code == 200, got.text
+        return [h["status"] for h in listed.json()["hosts"]], got.json()["status"]
+
+    async with _client(app) as client:
+        assert await statuses(client) == ([expected_status], expected_status)
+        if ttl == "callable":
+            window_s[0] = 90.0
+            assert await statuses(client) == (["offline"], "offline")
+            window_s[0] = 150.0
+            assert await statuses(client) == (["online"], "online")
+            window_s[0] = math.nan
+            assert await statuses(client) == (["offline"], "offline")
+
+
+async def test_create_app_without_a_window_clears_the_last_one(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_host_launch, "_host_liveness_ttl_resolver", None)
+    _host_aware_app(db_uri, tmp_path, host_liveness_ttl_s=180)
+    assert _host_launch.host_liveness_ttl_s() == 180
+    _host_aware_app(db_uri, tmp_path)
+    assert _host_launch.host_liveness_ttl_s() is None
