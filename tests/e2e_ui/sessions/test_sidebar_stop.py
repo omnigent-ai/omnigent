@@ -38,6 +38,21 @@ OFFLINE_BANNER_BOUND_MS = 15_000
 SLOW_POLL_QUIET_S = 12.0
 
 
+def _expects_stream_covered_poll(base_url: str) -> bool:
+    """Whether this UI and server pair slows the /health poll.
+
+    Backcompat cells serve an older bundle (``OMNIGENT_WEB_UI_DIST``) or run an
+    older server without ``reduced_ui_polling``; both keep the 10 s poll.
+
+    :param base_url: The server under test.
+    :returns: ``True`` when the current UI runs against a server with the flag on.
+    """
+    if os.environ.get("OMNIGENT_WEB_UI_DIST"):
+        return False
+    info = httpx.get(f"{base_url}/v1/info", timeout=5).json()
+    return (info.get("features") or {}).get("reduced_ui_polling") is True
+
+
 def test_stopped_session_shows_reconnect_affordance(
     page: Page,
     seeded_session: tuple[str, str],
@@ -83,22 +98,23 @@ def test_stopped_session_shows_reconnect_affordance(
         f"runner should be online before the kill, got: {health}"
     )
 
-    health_polls: list[float] = [time.monotonic()]
-    page.on(
-        "request",
-        lambda request: "/health" in request.url and health_polls.append(time.monotonic()),
-    )
-    deadline = time.monotonic() + 45
-    while time.monotonic() - health_polls[-1] < SLOW_POLL_QUIET_S:
-        assert time.monotonic() < deadline, (
-            "the /health poll never slowed to the stream-covered pace"
+    if _expects_stream_covered_poll(base_url):
+        health_polls: list[float] = [time.monotonic()]
+        page.on(
+            "request",
+            lambda request: "/health" in request.url and health_polls.append(time.monotonic()),
         )
-        page.wait_for_timeout(500)
+        deadline = time.monotonic() + 45
+        while time.monotonic() - health_polls[-1] < SLOW_POLL_QUIET_S:
+            assert time.monotonic() < deadline, (
+                "the /health poll never slowed to the stream-covered pace"
+            )
+            page.wait_for_timeout(500)
 
     os.kill(int(_server_state["runner_pid"]), signal.SIGKILL)
     try:
-        # With the updates socket connected the /health poll slows to 60 s, so
-        # the banner must come from the socket's 4 s rescan, which re-polls.
+        # A slowed 60 s poll leaves the socket's 4 s rescan, which re-polls, to
+        # show the banner in time; the 10 s fallback also fits the bound.
         indicator = page.get_by_test_id("disconnected-indicator")
         expect(indicator).to_be_visible(timeout=OFFLINE_BANNER_BOUND_MS)
         expect(indicator).to_contain_text(re.compile("disconnected", re.IGNORECASE))

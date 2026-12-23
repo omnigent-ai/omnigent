@@ -141,6 +141,8 @@ export function useRunnerHealth(
     // Self-rescheduling poll: backs off on error so we don't hammer
     // /health when it's already returning 5xx.
     let nextDelayMs = pollIntervalMs;
+    // Failures back off from the fast cadence, so a failed refresh retries soon.
+    let failureDelayMs = POLL_INTERVAL_MS;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
     async function poll(scheduled: boolean) {
@@ -177,9 +179,11 @@ export function useRunnerHealth(
       inFlight = false;
       if (cancelled) return;
       if (success) {
+        failureDelayMs = POLL_INTERVAL_MS;
         nextDelayMs = pollIntervalMs;
       } else {
-        nextDelayMs = Math.max(pollIntervalMs, Math.min(nextDelayMs * 2, POLL_MAX_INTERVAL_MS));
+        failureDelayMs = Math.min(failureDelayMs * 2, POLL_MAX_INTERVAL_MS);
+        nextDelayMs = failureDelayMs;
       }
       if (isVisible()) {
         timer = setTimeout(() => void poll(true), nextDelayMs);

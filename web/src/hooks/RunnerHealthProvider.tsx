@@ -168,8 +168,7 @@ export function RunnerHealthProvider({ children }: { children: ReactNode }) {
     reducedPolling === true &&
     !activeSandboxStarting &&
     fallbackSet.every(({ id }) => streamedIds.has(id) && streamRunner.has(id));
-  // A streamed liveness change re-polls at once, so the poll (which wins the
-  // merge below) never holds a value older than the stream's.
+  // A streamed liveness change re-polls at once, since the poll wins the merge below.
   const streamedLivenessKey = fallbackSet
     .map(({ id }) => `${id}:${String(streamRunner.get(id))}:${String(streamHost.get(id))}`)
     .join(",");
@@ -182,8 +181,7 @@ export function RunnerHealthProvider({ children }: { children: ReactNode }) {
   // Merge stream + poll, with the POLL winning for the rows it covers (the
   // open + registered sessions): `/health` is the freshest, tunnel-accurate
   // source for those, while the stream is the only source for the rest of the
-  // sidebar. A stream change for a polled session re-polls at once, so the
-  // poll is never older than the stream report it overrides.
+  // sidebar. A stream change for a polled session re-polls at once.
   const runnerHealth = useStableMap(
     useMemo(() => {
       const merged = new Map<string, boolean>();
