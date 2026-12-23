@@ -1,6 +1,8 @@
 // When a pull request's details read its review threads: only while something shown lists
 // them, since each read asks the host for every thread and its first replies.
 
+import { githubPollFocus } from "@/lib/githubPollFocus";
+import { githubPollIdle } from "@/lib/githubPollIdle";
 import {
   pacedPollInterval,
   SELECTED_PULL_REQUEST_BUDGET_POLL_MS,
@@ -47,6 +49,11 @@ export function reviewThreadsPollInterval(
   budgetMs: number = SELECTED_PULL_REQUEST_BUDGET_POLL_MS,
   pacing: Parameters<typeof pacedPollInterval>[3] = {},
 ): number | false {
-  if (!readBudget) return REVIEW_THREADS_POLL_MS;
+  if (!readBudget) {
+    // A hold made while the budget was on must not read after it turns off.
+    (pacing.focus ?? githubPollFocus).forget(query);
+    (pacing.idle ?? githubPollIdle).forget(query);
+    return REVIEW_THREADS_POLL_MS;
+  }
   return pacedPollInterval(query, budgetMs, null, { ...pacing, idlePaced: true });
 }

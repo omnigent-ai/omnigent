@@ -44,16 +44,22 @@ describe("reviewThreadsPollInterval", () => {
   });
 
   /** A real observer polling threads as the hook does, in a window the test focuses and uses. */
-  function pollThreads(readBudget: boolean, budgetMs?: number) {
+  function pollThreads(readBudget: boolean | (() => boolean), budgetMs?: number) {
     vi.useFakeTimers();
+    const budgetOn = typeof readBudget === "function" ? readBudget : () => readBudget;
     let hasFocus = true;
     let blur = () => {};
+    let refocus = () => {};
     const focus = createGitHubPollFocus({
       focused: () => hasFocus,
-      listen: (_onFocus, onBlur) => {
+      listen: (onFocus, onBlur) => {
         blur = () => {
           hasFocus = false;
           onBlur();
+        };
+        refocus = () => {
+          hasFocus = true;
+          onFocus();
         };
       },
     });
@@ -73,7 +79,7 @@ describe("reviewThreadsPollInterval", () => {
         return { data: [] };
       },
       refetchInterval: (query) =>
-        reviewThreadsPollInterval(query, readBudget, budgetMs, {
+        reviewThreadsPollInterval(query, budgetOn(), budgetMs, {
           focus,
           idle,
           budgets: createGitHubReadBudgets(),
@@ -82,7 +88,16 @@ describe("reviewThreadsPollInterval", () => {
         }),
     });
     const unsubscribe = observer.subscribe(() => {});
-    return { readsAt, blur: () => blur(), input: () => input(), stop: unsubscribe };
+    return {
+      readsAt,
+      blur: () => blur(),
+      focus: () => refocus(),
+      input: () => input(),
+      // A render after the flag changed works out the poll's interval again.
+      rerender: () => observer.setOptions(observer.options),
+      elapsed: () => (Date.now() - started) / 1000,
+      stop: unsubscribe,
+    };
   }
 
   it("with the read budget off, reads every 10 s, unfocused or idle", async () => {
@@ -125,5 +140,36 @@ describe("reviewThreadsPollInterval", () => {
     poll.stop();
 
     expect(poll.readsAt).toEqual([0, 300]);
+  });
+
+  it("turned off live while paused, polls every 10 s and reads nothing extra on focus", async () => {
+    let budget = true;
+    const poll = pollThreads(() => budget);
+    await vi.advanceTimersByTimeAsync(10_000);
+    poll.input();
+    poll.blur();
+    // Paused 2 minutes after the blur, with the last read at 120 s.
+    await vi.advanceTimersByTimeAsync(UNFOCUSED_POLL_PAUSE_MS + 5 * 60_000);
+    expect(poll.readsAt).toEqual([0, 30, 60, 90, 120]);
+
+    budget = false;
+    poll.rerender();
+    // Reads at 10, 20 and 30 s after the render, as the flag off always has.
+    await vi.advanceTimersByTimeAsync(35_000);
+    const offGaps = poll.readsAt
+      .slice(5)
+      .map((at, index, reads) => (index ? at - reads[index - 1]! : 0));
+    expect(offGaps.slice(1)).toEqual([10, 10]);
+    // Focused 5 s after a read: as with the flag off from the start, the next read waits its 10 s.
+    const lastRead = poll.readsAt.at(-1)!;
+    const sinceRead = poll.elapsed() - lastRead;
+    await vi.advanceTimersByTimeAsync(((sinceRead <= 5 ? 5 : 15) - sinceRead) * 1000);
+    const beforeFocus = poll.readsAt.length;
+    poll.focus();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(poll.readsAt).toHaveLength(beforeFocus);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(poll.readsAt).toHaveLength(beforeFocus + 1);
+    poll.stop();
   });
 });

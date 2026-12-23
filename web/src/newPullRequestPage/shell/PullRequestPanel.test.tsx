@@ -53,7 +53,8 @@ import {
   sessionPullRequestsKey,
   startSessionUnlinkRun,
 } from "@/newPullRequestPage/hooks/useSessionPullRequests";
-import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type * as UseWorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import type {
   PullRequest,
@@ -710,6 +711,8 @@ function renderPanel(
   prepare?: (client: QueryClient) => void,
   /** A session-free view around the panel, whose scope is the panel's session. */
   sessionFree?: SessionFreePullRequestScope,
+  /** The server's answer the panel reads features from; loading when left out. */
+  serverInfo?: ServerInfo,
 ) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   prepare?.(client);
@@ -723,19 +726,21 @@ function renderPanel(
     client,
     ...render(<PullRequestPanel conversationId="conv_1" active={active} />, {
       wrapper: ({ children }) => (
-        <QueryClientProvider client={client}>
-          <SessionFreePullRequestScopeContext.Provider value={sessionFree ?? null}>
-            {mobile ? (
-              <MobilePanelDrawer open title="Pull Requests" onClose={() => {}}>
-                {children}
-              </MobilePanelDrawer>
-            ) : (
-              children
-            )}
-          </SessionFreePullRequestScopeContext.Provider>
-          {/* Every "Link a PR" entry point opens the one shared picker. */}
-          <AttachPullRequestDialog />
-        </QueryClientProvider>
+        <CapabilitiesProvider info={serverInfo ?? "loading"}>
+          <QueryClientProvider client={client}>
+            <SessionFreePullRequestScopeContext.Provider value={sessionFree ?? null}>
+              {mobile ? (
+                <MobilePanelDrawer open title="Pull Requests" onClose={() => {}}>
+                  {children}
+                </MobilePanelDrawer>
+              ) : (
+                children
+              )}
+            </SessionFreePullRequestScopeContext.Provider>
+            {/* Every "Link a PR" entry point opens the one shared picker. */}
+            <AttachPullRequestDialog />
+          </QueryClientProvider>
+        </CapabilitiesProvider>
       ),
     }),
   };
@@ -3909,6 +3914,23 @@ describe("on the new pull request page", () => {
     ).toHaveTextContent("Threads1");
     expect(within(activity).getByText("Line 273")).toBeVisible();
     expect(reads.length).toBeGreaterThan(0);
+  });
+
+  it("reads review threads again when the details show the PR's updated_at moved", async () => {
+    const reads = serveReviewThreads();
+    state.info!.data!.pr!.updated_at = "2026-01-01T00:00:00Z";
+    const budget = { ...FALLBACK_SERVER_INFO, features: { github_read_budget: true } };
+    const { rerender } = renderPanel(false, undefined, undefined, undefined, budget);
+    await waitFor(() => expect(reads.length).toBeGreaterThan(0));
+    const before = reads.length;
+    rerender(<PullRequestPanel conversationId="conv_1" />);
+    await act(async () => {});
+    expect(reads).toHaveLength(before);
+
+    // A review lands: the next details read names a newer updated_at.
+    state.info!.data!.pr = { ...state.info!.data!.pr!, updated_at: "2026-01-01T00:05:00Z" };
+    rerender(<PullRequestPanel conversationId="conv_1" />);
+    await waitFor(() => expect(reads).toHaveLength(before + 1));
   });
 
   it("starts a conversation on the latest push's lines", async () => {

@@ -7,6 +7,7 @@ import { usePullRequestReviewThreads } from "./usePullRequestReviewThreads";
 import { usePullRequestReviewThreadComposer } from "./usePullRequests";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
 import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/localReviewContext";
 import type { Comment } from "../../hooks/useComments";
 
@@ -400,6 +401,53 @@ it.each([
     client.clear();
   },
 );
+
+it("with the read budget on, reads hidden threads once when shown after the PR's updatedAt moved", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  // The app's own defaults: a read stays fresh for 30 s, so only a known change reads it sooner.
+  const client = new QueryClient({
+    defaultOptions: { queries: { ...APP_QUERY_DEFAULTS, retry: false } },
+  });
+  const fetch = vi.fn(async () => new Response(JSON.stringify(first)));
+  vi.stubGlobal("fetch", fetch);
+  const wrapper = ({ children }: PropsWithChildren) => (
+    <CapabilitiesProvider
+      info={{ ...FALLBACK_SERVER_INFO, features: { github_read_budget: true } }}
+    >
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    </CapabilitiesProvider>
+  );
+  const { rerender } = renderHook(
+    ({ enabled, updatedAt }: { enabled: boolean; updatedAt: string }) =>
+      usePullRequestReviewThreads("session", "pr", "account", "base:head", enabled, updatedAt),
+    { wrapper, initialProps: { enabled: true, updatedAt: "2026-01-01T00:00:00Z" } },
+  );
+  const settle = () => act(() => vi.advanceTimersByTimeAsync(1));
+  await settle();
+  expect(fetch).toHaveBeenCalledTimes(1);
+
+  // Another tab shows: a review lands meanwhile, and nothing reads while threads are hidden.
+  rerender({ enabled: false, updatedAt: "2026-01-01T00:00:00Z" });
+  await settle();
+  rerender({ enabled: false, updatedAt: "2026-01-01T00:05:00Z" });
+  await settle();
+  expect(fetch).toHaveBeenCalledTimes(1);
+
+  // Shown again within the 30 s their read stays fresh: they read the change, once.
+  rerender({ enabled: true, updatedAt: "2026-01-01T00:05:00Z" });
+  await settle();
+  await settle();
+  expect(fetch).toHaveBeenCalledTimes(2);
+
+  // Hidden and shown again with nothing new: no read.
+  rerender({ enabled: false, updatedAt: "2026-01-01T00:05:00Z" });
+  await settle();
+  rerender({ enabled: true, updatedAt: "2026-01-01T00:05:00Z" });
+  await settle();
+  expect(fetch).toHaveBeenCalledTimes(2);
+  client.clear();
+});
 
 it("with the read budget on, reads threads again on a 5 minute backstop", async () => {
   const { fetch, client } = renderPolledThreads(true);

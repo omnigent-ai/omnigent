@@ -189,6 +189,13 @@ export function createGitHubPollFocus({
     return isPaused();
   }
 
+  /** Stop holding `poll`, as when it no longer follows the pause: focus won't read it. */
+  function forget(poll: HeldPoll): void {
+    stopped.release(poll);
+    polling.release(poll);
+    readable.delete(poll);
+  }
+
   /** Restore a fresh page's state for tests that share this module. */
   function resetForTests() {
     lifecycle += 1;
@@ -208,7 +215,7 @@ export function createGitHubPollFocus({
     pauseReached = false;
   }
 
-  return { pollPaused, paused, subscribe, resetForTests };
+  return { pollPaused, paused, subscribe, forget, resetForTests };
 }
 
 export type GitHubPollFocus = ReturnType<typeof createGitHubPollFocus>;

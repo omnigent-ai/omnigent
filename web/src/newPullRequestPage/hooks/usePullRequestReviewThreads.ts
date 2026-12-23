@@ -127,17 +127,18 @@ export function usePullRequestReviewThreads(
   latestKey.current = key;
   const seen = useRef<{ keyHash: string; updatedAt: string } | null>(null);
   useEffect(() => {
-    // Threads not read now start over: their next read is the one they make when shown.
-    if (!readBudget || !enabled || !prUrl) {
+    // Without the read budget, threads poll on their own and follow nothing.
+    if (!readBudget || !prUrl) {
       seen.current = null;
       return;
     }
     const previous = seen.current;
     seen.current = prUpdatedAt ? { keyHash, updatedAt: prUpdatedAt } : previous;
     if (!prUpdatedAt || !previous) return;
+    // Shown, they read now; hidden, they're marked stale, so showing them reads once.
     if (previous.keyHash === keyHash && previous.updatedAt !== prUpdatedAt)
       void queryClient.invalidateQueries({ queryKey: latestKey.current, exact: true });
-  }, [prUpdatedAt, readBudget, enabled, prUrl, keyHash, queryClient]);
+  }, [prUpdatedAt, readBudget, prUrl, keyHash, queryClient]);
   const page = query.data;
   const moreThreads = useMutation({
     retry: false,

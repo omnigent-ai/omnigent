@@ -1,5 +1,5 @@
 // With `github_read_budget` on, the open PR's own poll in a session that tracks its PRs reads
-// every 30 s rather than 10 s, or every 10 s where the user chose Faster, and slows further
+// every 2 minutes rather than 10 s, or every 10 s where the user chose Faster, and slows further
 // while nobody uses the window.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
