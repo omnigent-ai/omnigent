@@ -515,13 +515,29 @@ def _build_branding_app(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("async_resolver", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("resolver_failure", ["valid", "raises", "none", "string", "mixed"])
+@pytest.mark.parametrize(
+    ("resolver_failure", "async_resolver"),
+    [
+        pytest.param(
+            failure, async_resolver, id=f"{failure}-{'async' if async_resolver else 'sync'}"
+        )
+        for failure in ("valid", "raises", "none", "string", "mixed", "tuple")
+        for async_resolver in (False, True)
+    ]
+    + [pytest.param("hang", True, id="hang-async")],
+)
 async def test_info_resolves_factory_connection_providers_per_request(
-    db_uri: str, runtime_init: None, tmp_path: Path, resolver_failure: str, async_resolver: bool
+    db_uri: str,
+    runtime_init: None,
+    tmp_path: Path,
+    resolver_failure: str,
+    async_resolver: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     default_providers = ["slack", "jira", "linear", "github", "pagerduty"]
     visible = {"first": ["slack", "jira"], "second": ["github"]}
+    if resolver_failure == "hang":
+        monkeypatch.setattr(server_app, "_FACTORY_CONNECTION_PROVIDERS_TIMEOUT_SECONDS", 0.01)
 
     def providers(request: Request) -> Any:
         if resolver_failure == "raises":
@@ -532,9 +548,13 @@ async def test_info_resolves_factory_connection_providers_per_request(
             return "slack"
         if resolver_failure == "mixed":
             return ["slack", None]
+        if resolver_failure == "tuple":
+            return ("jira",)
         return visible.get(request.headers.get("x-example-workspace", ""), default_providers)
 
     async def async_providers(request: Request) -> Any:
+        if resolver_failure == "hang":
+            await asyncio.Event().wait()
         return providers(request)
 
     default_app = _build_branding_app(db_uri, tmp_path, "connection-defaults")
@@ -553,7 +573,10 @@ async def test_info_resolves_factory_connection_providers_per_request(
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        response = await client.get("/v1/info")
+        if resolver_failure == "hang":
+            response = await asyncio.wait_for(client.get("/v1/info"), timeout=0.5)
+        else:
+            response = await client.get("/v1/info")
         assert response.status_code == 200
         assert response.json()["factory_connection_providers"] == default_providers
         resolver_failure = "valid"

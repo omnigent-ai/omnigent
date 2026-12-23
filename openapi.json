@@ -9126,6 +9126,13 @@
             "title": "Factory Available",
             "type": "boolean"
           },
+          "factory_connection_providers": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Factory Connection Providers",
+            "type": "array"
+          },
           "factory_project_permission_modes": {
             "default": true,
             "title": "Factory Project Permission Modes",
@@ -9657,6 +9664,7 @@
           }
         },
         "required": [
+          "factory_connection_providers",
           "accounts_enabled",
           "single_user",
           "login_url",

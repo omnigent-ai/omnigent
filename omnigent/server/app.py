@@ -293,6 +293,7 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 _DEFAULT_FACTORY_CONNECTION_PROVIDERS = ("slack", "jira", "linear", "github", "pagerduty")
+_FACTORY_CONNECTION_PROVIDERS_TIMEOUT_SECONDS = 2.0
 
 _RECONNECT_BINDING_BATCH_SIZE = 128
 _HOST_HOLD_SNAPSHOT_BATCH_SIZE = 128
@@ -2955,7 +2956,9 @@ def create_app(
         the event loop (use an async resolver for I/O). Deployments can read live,
         workspace-scoped flags here. Must tolerate unauthenticated pre-login probes
         without identity/workspace context.
-        Failures or invalid results fall back to Slack, Jira, Linear, GitHub and PagerDuty.
+        Async resolvers have a two-second timeout. Failure, timeout or an invalid result
+        reports the full default list (Slack, Jira, Linear, GitHub and PagerDuty), so every
+        provider's create controls show again: a failing resolver cannot hide providers.
         Existing connections remain manageable regardless of the list.
     :param sidebar_owner_filter_all_default: Optional override for the sidebar owner
         default. A callable is evaluated on each /v1/info request. If omitted, use
@@ -5569,16 +5572,20 @@ def create_app(
         try:
             factory_connection_providers = app.state.factory_connection_providers(request)
             if inspect.isawaitable(factory_connection_providers):
-                factory_connection_providers = await factory_connection_providers
+                factory_connection_providers = await asyncio.wait_for(
+                    factory_connection_providers,
+                    timeout=_FACTORY_CONNECTION_PROVIDERS_TIMEOUT_SECONDS,
+                )
             if not isinstance(factory_connection_providers, list) or not all(
                 isinstance(provider, str) for provider in factory_connection_providers
             ):
                 raise TypeError("factory_connection_providers must return list[str]")
-        except Exception:  # noqa: BLE001 — a failing resolver must not fail /v1/info
+        except Exception as exc:  # noqa: BLE001 — a failing resolver must not fail /v1/info
             log_once(
                 _logger,
                 logging.WARNING,
-                "factory_connection_providers resolver failed; using defaults",
+                "factory_connection_providers resolver failed (%s); using defaults",
+                type(exc).__name__,
                 exc_info=True,
             )
             factory_connection_providers = list(_DEFAULT_FACTORY_CONNECTION_PROVIDERS)
