@@ -678,6 +678,7 @@ def test_label_reads_use_exact_projection(
 
 # ── Sub-agent child lookup by label ────────────────────
 
+
 _WINDOW = "omnigent.stores.conversation_store.sqlalchemy_store._CHILD_LABEL_WINDOW"
 
 

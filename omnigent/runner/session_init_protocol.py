@@ -109,6 +109,8 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # The server's live ``chrome_browser`` answer, which gates the owner's Mac Chrome;
     # older servers leave it out, and the runner then keeps what it knew.
     chrome_browser: bool | None = None
+    # The server's informational child-question gate; absence means off.
+    child_questions_to_parent: bool | None = None
     # Extra instructions from registered features, for native launches. The server sends
     # the text, or "" to clear it. It leaves the field out when a provider read fails, and
     # older servers never send it; either way, the runner keeps the text it already has.
@@ -216,6 +218,7 @@ def build_runner_session_init_payload(
     agent_revision: str | None = None,
     chrome_browser_agent_tools: bool | None = None,
     chrome_browser: bool | None = None,
+    child_questions_to_parent: bool | None = None,
 ) -> dict[str, object]:
     """Build the versioned initialization fields appended to the legacy body.
 
@@ -246,6 +249,10 @@ def build_runner_session_init_payload(
         from omnigent.server.feature_flags import chrome_browser_stamp
 
         chrome_browser = chrome_browser_stamp()
+    if child_questions_to_parent is None:
+        from omnigent.server.feature_flags import child_questions_to_parent_stamp
+
+        child_questions_to_parent = child_questions_to_parent_stamp()
     envelope = RunnerSessionInitEnvelope(
         protocol_version=SESSION_INIT_PROTOCOL_VERSION,
         server_version=server_version,
@@ -263,6 +270,7 @@ def build_runner_session_init_payload(
         agent_revision=agent_revision,
         chrome_browser_agent_tools=chrome_browser_agent_tools,
         chrome_browser=chrome_browser,
+        child_questions_to_parent=child_questions_to_parent,
         snapshot=RunnerSessionInitSnapshot(
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,
