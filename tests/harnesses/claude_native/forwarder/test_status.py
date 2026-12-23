@@ -7,6 +7,7 @@ import json
 import logging
 from pathlib import Path
 from typing import Any
+from unittest.mock import ANY
 
 import httpx
 import pytest
@@ -226,6 +227,7 @@ async def test_forwarder_posts_idle_on_stop_and_ignores_user_prompt_submit(
             "background_task_count": 0,
             "turn_completed": True,
             "turn_prompted": True,
+            "completion_id": ANY,
         },
     }
 
@@ -550,6 +552,7 @@ async def test_forwarder_posts_idle_with_count_when_stop_has_background_tasks(
             "status": "idle",
             "turn_completed": True,
             "turn_prompted": True,
+            "completion_id": ANY,
             "background_task_count": 1,
             # Per-shell detail rides alongside the count so the UI can name the
             # running shells (see BackgroundTaskInfo / _normalize_background_task).
@@ -664,6 +667,7 @@ async def test_forward_status_events_stamps_response_id_on_idle(tmp_path: Path) 
                 "status": "idle",
                 "turn_completed": True,
                 "turn_prompted": True,
+                "completion_id": ANY,
                 "background_task_count": 0,
                 "response_id": "resp_turn_1",
             },
@@ -675,7 +679,7 @@ async def test_forward_status_events_stamps_response_id_on_idle(tmp_path: Path) 
 async def test_forward_status_events_reports_whether_input_started_each_turn(
     tmp_path: Path,
 ) -> None:
-    """A turn Claude resumes on its own or for its own task notification is unprompted."""
+    """Each Stop reports whether input started its turn and its own completion id."""
     bridge_dir = tmp_path / "bridge"
     notification = (
         "<task-notification>\n<task-id>bg-agent</task-id>\n"
@@ -718,6 +722,8 @@ async def test_forward_status_events_reports_whether_input_started_each_turn(
         )
 
     assert [body["data"]["turn_prompted"] for body in bodies] == [True, False, False, True]
+    assert {body["data"]["response_id"] for body in bodies} == {"resp_turn"}
+    assert len({body["data"]["completion_id"] for body in bodies}) == 4
 
 
 @pytest.mark.asyncio

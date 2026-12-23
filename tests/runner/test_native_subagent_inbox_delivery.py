@@ -682,91 +682,6 @@ async def test_replayed_idle_after_drain_does_not_redeliver(
     assert inbox.qsize() == 0, "replayed idle re-delivered a duplicate to the parent inbox"
 
 
-@pytest.mark.asyncio
-async def test_self_resumed_native_turn_after_drain_reaches_parent(
-    _clean_subagent_registry: None,
-) -> None:
-    """A worker turn Claude resumes on its own after the parent drained a result still delivers."""
-    from omnigent.runner.tool_dispatch import _cleanup_drained_subagent_work
-
-    child_body = _child_snapshot(sub_agent_name="claude_code", parent_session_id=PARENT_SESSION_ID)
-
-    class WakeClient(_SnapshotServerClient):
-        def __init__(self) -> None:
-            super().__init__(child_body)
-            self.wakes: list[dict[str, Any]] = []
-
-        async def post(self, url: str, **kwargs: Any) -> Any:
-            if url == f"/v1/sessions/{PARENT_SESSION_ID}/events":
-                self.wakes.append(kwargs["json"])
-            return await super().post(url, **kwargs)
-
-    async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
-        del session_id
-        harness = "claude-sdk" if agent_id == "ag_orchestrator" else "claude-native"
-        return AgentSpec(
-            spec_version=1,
-            name=agent_id,
-            executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
-        )
-
-    server = WakeClient()
-    app = create_runner_app(
-        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
-        spec_resolver=resolver,
-        server_client=server,  # type: ignore[arg-type]
-    )
-    async with _runner_client(app) as client:
-        created = await client.post(
-            "/v1/sessions", json={"session_id": PARENT_SESSION_ID, "agent_id": "ag_orchestrator"}
-        )
-        assert created.status_code == 201, created.text
-        subagent_work.register_subagent_work(
-            parent_session_id=PARENT_SESSION_ID,
-            child_session_id=CHILD_SESSION_ID,
-            agent="claude_code",
-            title="critique-loop",
-        )
-        inbox = subagent_work._session_inboxes_ref[PARENT_SESSION_ID]
-
-        async def post_stop(response_id: str, output: str, *, turn_prompted: bool) -> None:
-            response = await client.post(
-                f"/v1/sessions/{CHILD_SESSION_ID}/events",
-                json={
-                    "type": "external_session_status",
-                    "data": {
-                        "status": "idle",
-                        "output": output,
-                        "response_id": response_id,
-                        "turn_completed": True,
-                        "turn_prompted": turn_prompted,
-                    },
-                },
-            )
-            assert response.status_code == 204, response.text
-            await asyncio.sleep(0)
-
-        await post_stop(
-            "resp_round_one",
-            "ROUND ONE: a background critique is still running.",
-            turn_prompted=True,
-        )
-        assert len(server.wakes) == 1
-        first = inbox.get_nowait()
-        assert first["output"] == "ROUND ONE: a background critique is still running."
-        await _cleanup_drained_subagent_work(first, server_client=None)
-
-        await post_stop(
-            "resp_round_two", "ROUND TWO: open the PR at ba891ef?", turn_prompted=False
-        )
-
-    delivered = [inbox.get_nowait() for _ in range(inbox.qsize())]
-    assert [item.get("output") for item in delivered] == ["ROUND TWO: open the PR at ba891ef?"], (
-        f"the worker's self-resumed turn never reached the parent inbox; inbox={delivered!r}"
-    )
-    assert len(server.wakes) == 2, f"parent was not woken for the resumed turn: {server.wakes!r}"
-
-
 class _WakeRecordingClient(_SnapshotServerClient):
     """Snapshot client that records the parent wake POSTs."""
 
@@ -784,12 +699,13 @@ async def _drive_child_stops(
     stops: list[dict[str, Any]],
     *,
     drain_after_first: bool = True,
-    child_harness: str | None = None,
+    child_harness: str | None = "claude-native",
 ) -> tuple[list[str | None], list[dict[str, Any]]]:
     """Post confirmed child turn ends and return the parent's undrained outputs and wakes.
 
     ``stops`` are ``external_session_status`` data overrides; the first ends the
-    dispatched turn. ``child_harness`` creates the child on the runner with that harness.
+    dispatched turn. ``child_harness`` creates the child on the runner with that
+    harness; ``None`` leaves its harness unresolved.
     """
     from omnigent.runner.tool_dispatch import _cleanup_drained_subagent_work
 
@@ -842,22 +758,27 @@ async def _drive_child_stops(
     return outputs, server.wakes
 
 
-_ROUND_ONE = {"response_id": "resp_round_one", "output": "ONE", "turn_prompted": True}
+_ROUND_ONE = {
+    "completion_id": "hook:1:100",
+    "response_id": "resp_round_one",
+    "output": "ONE",
+    "turn_prompted": True,
+}
+_ROUND_TWO = {"completion_id": "hook:3:300", "output": "TWO", "turn_prompted": False}
 
 
 @pytest.mark.asyncio
 async def test_unprompted_turn_after_drain_wakes_parent_with_new_identity(
     _clean_subagent_registry: None,
 ) -> None:
-    """Each resumed turn is delivered with a wake the server cannot dedupe as the first one."""
-    outputs, wakes = await _drive_child_stops(
-        [
-            _ROUND_ONE,
-            {"response_id": "resp_round_two", "output": "TWO", "turn_prompted": False},
-        ]
-    )
+    """A worker turn Claude resumes on its own after the parent drained a result still delivers.
 
-    assert outputs == ["TWO"]
+    Its wake must differ from the first one, which the server already deduplicated.
+    """
+    outputs, wakes = await _drive_child_stops([_ROUND_ONE, _ROUND_TWO])
+
+    assert outputs == ["TWO"], "the worker's self-resumed turn never reached the parent inbox"
+    assert len(wakes) == 2
     assert len({wake["data"]["stable_id"] for wake in wakes}) == 2
 
 
@@ -867,56 +788,57 @@ async def test_unprompted_turn_after_drain_wakes_parent_with_new_identity(
     [
         pytest.param(
             [
-                {"response_id": "resp_round_two", "output": "TWO", "turn_prompted": True},
-                {"response_id": "resp_round_three", "output": "THREE", "turn_prompted": False},
+                {**_ROUND_TWO, "turn_prompted": True},
+                {"completion_id": "hook:5:500", "output": "THREE", "turn_prompted": False},
             ],
             True,
-            None,
+            "claude-native",
             [],
             id="prompted-turn-ends-the-dispatch",
         ),
         pytest.param(
-            [{"response_id": "resp_round_one", "output": "ONE", "turn_prompted": False}],
+            [{**_ROUND_ONE, "turn_prompted": False}],
             True,
-            None,
+            "claude-native",
             [],
             id="replayed-turn-end",
         ),
         pytest.param(
-            [{"output": "TWO", "turn_prompted": False}],
+            [
+                _ROUND_TWO,
+                _ROUND_ONE,
+                {"completion_id": "hook:5:500", "output": "THREE", "turn_prompted": False},
+                _ROUND_TWO,
+            ],
             True,
-            None,
-            [],
-            id="turn-without-response-id",
+            "claude-native",
+            ["TWO", "THREE"],
+            id="delayed-replays-of-earlier-turns",
         ),
         pytest.param(
-            [{"response_id": "resp_round_two", "output": "TWO"}],
+            [{**_ROUND_TWO, "response_id": "resp_round_one"}],
             True,
-            None,
-            [],
-            id="unknown-harness-without-prompt-signal",
+            "claude-native",
+            ["TWO"],
+            id="turns-sharing-a-response-id",
         ),
         pytest.param(
-            [{"response_id": "resp_round_two", "output": "TWO"}],
+            [{"response_id": "resp_round_two", "output": "TWO", "turn_prompted": False}],
+            True,
+            "claude-native",
+            [],
+            id="turn-without-completion-id",
+        ),
+        pytest.param(
+            [{key: value for key, value in _ROUND_TWO.items() if key != "turn_prompted"}],
             True,
             "claude-native",
             [],
             id="forwarder-without-prompt-signal",
         ),
-        pytest.param(
-            [{"response_id": "resp_round_two", "output": "TWO", "turn_prompted": False}],
-            True,
-            "qwen-native",
-            [],
-            id="non-claude-harness",
-        ),
-        pytest.param(
-            [{"response_id": "resp_round_two", "output": "TWO", "turn_prompted": False}],
-            False,
-            "claude-native",
-            ["ONE", "TWO"],
-            id="undrained-result",
-        ),
+        pytest.param([_ROUND_TWO], True, None, [], id="unresolved-harness"),
+        pytest.param([_ROUND_TWO], True, "qwen-native", [], id="non-claude-harness"),
+        pytest.param([_ROUND_TWO], False, "claude-native", ["ONE", "TWO"], id="undrained-result"),
     ],
 )
 async def test_later_child_turn_delivery(

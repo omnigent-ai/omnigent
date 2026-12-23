@@ -5411,6 +5411,12 @@ async def _forward_available_status_events(
                 # turn completion, unlike quiescence-derived idles.
                 turn_completed=True if status == "idle" else None,
                 turn_prompted=dedupe.turn_prompted if status == "idle" else None,
+                # Stops forwarded in one pass share ``response_id``; the record does not.
+                completion_id=(
+                    f"hook:{record.event_cursor}:{record.byte_offset}"
+                    if status == "idle"
+                    else None
+                ),
                 # Only the ``Stop`` (idle) edge carries an authoritative
                 # background-shell count — ``0`` clears the tally, ``N`` sets it.
                 # This is the one thing the status file cannot report: its

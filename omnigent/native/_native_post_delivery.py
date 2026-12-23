@@ -181,6 +181,7 @@ async def post_external_session_status(
     failure_context: object = None,
     turn_completed: bool | None = None,
     turn_prompted: bool | None = None,
+    completion_id: str | None = None,
 ) -> None:
     """Post one ``external_session_status`` event to the Sessions API.
 
@@ -223,6 +224,9 @@ async def post_external_session_status(
         of display text. Older servers ignore this additive field.
     :param turn_prompted: Whether the finished turn began with input sent to the
         harness, as opposed to a turn it resumed on its own. ``None`` omits it.
+    :param completion_id: Stable id of the record that ended the turn, e.g.
+        ``"hook:12:3456"``; it differs per finished turn even when ``response_id``
+        does not. ``None`` omits it.
     :raises httpx.HTTPError: If the Omnigent request fails or is rejected.
     """
     data: dict[str, object] = {"status": status}
@@ -242,6 +246,8 @@ async def post_external_session_status(
         data["turn_completed"] = turn_completed
     if turn_prompted is not None:
         data["turn_prompted"] = turn_prompted
+    if completion_id is not None:
+        data["completion_id"] = completion_id
     resp = await client.post(
         f"/v1/sessions/{session_id}/events",
         json={"type": "external_session_status", "data": data},
