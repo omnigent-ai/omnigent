@@ -357,10 +357,17 @@ from an Omnigent checkout to build and upload its wheels through the native
 sandbox Files API, then install them with the image's `uv` into a user-owned
 tool environment. This requires `databricks-sdk[sandbox]>=0.159`. The CLI uses
 your local Databricks SDK authentication (including `DATABRICKS_CONFIG_PROFILE`);
-when the server identifies a Databricks workspace, calls are pinned to it.
+when the server identifies a Databricks workspace, it must match the workspace
+in your local SDK configuration. The CLI refuses a mismatch rather than
+redirecting your credentials to a different workspace.
 `--sandbox-id <id>` attaches to an existing sandbox and resumes it if stopped.
 Then run `omnigent sandbox connect --provider databricks --sandbox-id <id>
 --server https://server.example.com` to start its host.
+
+Offline tests exercise CLI creation and native HTTP upload against a simulated
+Sandbox API, and run the installation shell command with a stand-in for `uv`.
+They do not verify live provisioning, package installation in a sandbox, or a
+host connection to a running server.
 
 Local SDK authentication is restricted to the CLI launcher: server-managed
 sessions still require their owner's connected credential and never fall back

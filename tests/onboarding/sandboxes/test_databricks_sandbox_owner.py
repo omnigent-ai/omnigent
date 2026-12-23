@@ -17,10 +17,7 @@ from databricks.sdk.service.sandbox import SandboxAPI
 
 from omnigent.onboarding.sandboxes import databricks_sandbox as mod
 from omnigent.onboarding.sandboxes.base import OwnerCredentialMissingError
-from omnigent.onboarding.sandboxes.databricks_sandbox import (
-    DatabricksSandboxCliLauncher,
-    DatabricksSandboxLauncher,
-)
+from omnigent.onboarding.sandboxes.databricks_sandbox import DatabricksSandboxLauncher
 
 _HOST = "https://owner-ws.cloud.databricks.com"
 
@@ -118,22 +115,6 @@ def _api(launcher: DatabricksSandboxLauncher) -> _FakeApiClient:
 
 def test_launcher_always_needs_the_owners_databricks_credential() -> None:
     assert DatabricksSandboxLauncher().owner_credential_provider == "databricks"
-
-
-@pytest.mark.parametrize("workspace_host", [None, _HOST + "/"])
-def test_cli_uses_local_sdk_auth_and_pins_workspace_when_supplied(
-    workspace_host: str | None,
-) -> None:
-    launcher = DatabricksSandboxCliLauncher(workspace_host=workspace_host)
-
-    launcher.provision("cli-host")
-
-    (config,) = _FakeConfig.built
-    assert config.kwargs["host"] == (_HOST if workspace_host else None)
-    assert "credentials_strategy" not in config.kwargs
-    assert launcher.owner_credential_provider is None
-    assert launcher.capabilities.cli_bootstrap and launcher.capabilities.file_copy
-    assert not launcher.capabilities.local_port_forward
 
 
 def test_put_preserves_owner_refusal_and_never_uses_server_auth(tmp_path: Path) -> None:

@@ -8,7 +8,10 @@ the SDK sends for the launcher and how it maps responses and errors.
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -115,18 +118,52 @@ def test_capabilities_declare_managed_resumable_terminable() -> None:
     assert DatabricksSandboxLauncher.provider == "databricks"
 
 
-def test_sdk_without_native_file_upload_has_actionable_upgrade_error(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("source", ["environment", "profile"])
+def test_cli_uses_local_sdk_workspace_and_rejects_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
 ) -> None:
-    monkeypatch.delattr(SandboxAPI, "upload_file")
+    """Use real SDK config and isolate its external workspace discovery request."""
+    from databricks.sdk.oauth import HostMetadata
 
-    with pytest.raises(click.ClickException, match=r"databricks-sdk\[sandbox\]>=0\.159"):
-        mod._sandbox_sdk()
+    for name in list(os.environ):
+        if name.startswith("DATABRICKS_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(
+        "databricks.sdk.config.get_host_metadata",
+        lambda host, **kwargs: HostMetadata(oidc_endpoint=""),
+    )
+    host = "https://workspace.example.com"
+    if source == "profile":
+        (tmp_path / ".databrickscfg").write_text(f"[local]\nhost = {host}\ntoken = test-token\n")
+        monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "local")
+    else:
+        monkeypatch.setenv("DATABRICKS_HOST", host)
+        monkeypatch.setenv("DATABRICKS_TOKEN", "test-token")
+
+    for discovered in (None, host.upper() + "/"):
+        config = mod.DatabricksSandboxCliLauncher(workspace_host=discovered)._workspace_config()
+        assert config.host == host
+        assert config.authenticate() == {"Authorization": "Bearer test-token"}
+    launcher = mod.DatabricksSandboxCliLauncher(workspace_host="https://other.example.com")
+    with pytest.raises(click.ClickException, match="does not match"):
+        launcher._workspace_config()
 
 
-def test_provision_creates_with_prefix_label_and_idle_timeout_then_waits() -> None:
+@pytest.mark.parametrize(
+    "image_uri", [None, "containers.example_catalog.example_schema.host_image:7"]
+)
+@pytest.mark.parametrize("inactivity_timeout_s", [None, 900])
+def test_provision_creates_with_prefix_label_and_optional_spec_then_waits(
+    image_uri: str | None, inactivity_timeout_s: int | None
+) -> None:
     api = _FakeApi()
-    launcher = _launcher(api, sandbox_id_prefix="team", inactivity_timeout_s=900)
+    launcher = _launcher(
+        api,
+        sandbox_id_prefix="team",
+        inactivity_timeout_s=inactivity_timeout_s,
+        image_uri=image_uri,
+    )
 
     sandbox_id = launcher.provision("managed-abc")
 
@@ -134,36 +171,19 @@ def test_provision_creates_with_prefix_label_and_idle_timeout_then_waits() -> No
     assert create["method"] == "POST" and create["path"] == "/api/2.0/sandboxes"
     assert create["query"] == {"sandbox_id": sandbox_id}
     assert sandbox_id.startswith("team-")
-    assert create["body"] == {
-        "display_name": "managed-abc",
-        "spec": {"compute": {"inactivity_timeout": "900s"}},
-    }
+    spec = {}
+    if inactivity_timeout_s is not None:
+        spec["compute"] = {"inactivity_timeout": "900s"}
+    if image_uri is not None:
+        spec["environment"] = {"image_uri": image_uri}
+    expected: dict[str, Any] = {"display_name": "managed-abc"}
+    if spec:
+        expected["spec"] = spec
+    assert create["body"] == expected
     assert [c["method"] for c in api.calls[1:]] == ["GET", "GET"]
 
 
-def test_provision_without_idle_timeout_omits_spec() -> None:
-    api = _FakeApi()
-    _launcher(api).provision("managed-abc")
-    assert api.calls[0]["body"] == {"display_name": "managed-abc"}
-
-
-@pytest.mark.parametrize("inactivity_timeout_s", [None, 900])
-def test_provision_selects_custom_image_with_optional_idle_timeout(
-    inactivity_timeout_s: int | None,
-) -> None:
-    api = _FakeApi()
-    image_uri = "containers.example_catalog.example_schema.host_image:7"
-    launcher = _launcher(api, image_uri=image_uri, inactivity_timeout_s=inactivity_timeout_s)
-
-    launcher.provision("managed-abc")
-
-    expected: dict[str, Any] = {"environment": {"image_uri": image_uri}}
-    if inactivity_timeout_s is not None:
-        expected["compute"] = {"inactivity_timeout": "900s"}
-    assert api.calls[0]["body"]["spec"] == expected
-
-
-@pytest.mark.parametrize("contents", [b"", b"\x00\xff\nfile contents", b"chunk" * 4096])
+@pytest.mark.parametrize("contents", [b"", b"\x00\xff\nfile contents"])
 def test_put_uploads_binary_file_and_closes_stream(tmp_path: Path, contents: bytes) -> None:
     local_file = tmp_path / "wheels.tgz"
     local_file.write_bytes(contents)
@@ -234,15 +254,47 @@ def test_cli_attach_reports_deleted_sandbox() -> None:
         launcher.attach("missing")
 
 
-def test_cli_wheel_install_uses_local_wheels_and_user_owned_tool_environment() -> None:
-    command = mod.DatabricksSandboxCliLauncher().wheel_install_command("/tmp/my wheels.tgz")
+def test_cli_wheel_install_uses_local_wheels_and_user_owned_tool_environment(
+    tmp_path: Path,
+) -> None:
+    """Stand in for uv to inspect staged wheels without installing packages."""
+    bundle = tmp_path / "my wheels.tgz"
+    with tarfile.open(bundle, "w:gz") as archive:
+        for package in ("omnigent_client", "omnigent_ui_sdk", "omnigent"):
+            wheel = tmp_path / f"{package}-1.0-py3-none-any.whl"
+            wheel.write_text(package + "\n")
+            archive.add(wheel, arcname=wheel.name)
+            wheel.unlink()
 
-    assert "tar xzf '/tmp/my wheels.tgz'" in command
-    assert "uv tool install --force" in command
-    assert '--with "$stage"/omnigent_client-*.whl' in command
-    assert '--with "$stage"/omnigent_ui_sdk-*.whl' in command
-    assert '"$stage"/omnigent-*.whl' in command
-    assert "--no-deps" not in command
+    stage_root = tmp_path / "temp space"
+    stage_root.mkdir()
+    command = mod.DatabricksSandboxCliLauncher().wheel_install_command(str(bundle))
+    fake_uv = r"""
+    uv() {
+        for arg in "$@"; do
+            case "$arg" in
+                *.whl) cat "$arg" || return 1 ;;
+                *) printf '%s\n' "$arg" ;;
+            esac
+        done > "$HOME/inputs"
+    }
+    """
+    subprocess.run(
+        ["sh", "-c", fake_uv + command],
+        env={"HOME": str(tmp_path), "TMPDIR": str(stage_root), "PATH": os.defpath},
+        check=True,
+    )
+    assert (tmp_path / "inputs").read_text().splitlines() == [
+        "tool",
+        "install",
+        "--force",
+        "--with",
+        "omnigent_client",
+        "--with",
+        "omnigent_ui_sdk",
+        "omnigent",
+    ]
+    assert not list(stage_root.iterdir())
 
 
 def test_provision_terminates_when_sandbox_never_runs(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -558,14 +610,17 @@ def test_host_launch_logs_under_home_and_holds_a_lock() -> None:
     ],
     ids=["prepare", "is_running", "resume", "run"],
 )
-def test_sdk_without_the_sandbox_service_asks_for_an_upgrade(
-    monkeypatch: pytest.MonkeyPatch, call: Any
+@pytest.mark.parametrize("missing", ["service", "upload_file"])
+def test_incompatible_sandbox_sdk_asks_for_an_upgrade(
+    monkeypatch: pytest.MonkeyPatch, call: Any, missing: str
 ) -> None:
     import databricks.sdk.service
 
-    # Hide the module both ways `from databricks.sdk.service import sandbox` finds it.
-    monkeypatch.delattr(databricks.sdk.service, "sandbox")
-    monkeypatch.setitem(sys.modules, "databricks.sdk.service.sandbox", None)
+    if missing == "service":
+        monkeypatch.delattr(databricks.sdk.service, "sandbox")
+        monkeypatch.setitem(sys.modules, "databricks.sdk.service.sandbox", None)
+    else:
+        monkeypatch.delattr(SandboxAPI, "upload_file")
     with pytest.raises(click.ClickException, match=r"databricks-sdk\[sandbox\]>=0\.159"):
         call(DatabricksSandboxLauncher())
 

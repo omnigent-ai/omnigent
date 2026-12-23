@@ -747,7 +747,13 @@ class DatabricksSandboxCliLauncher(DatabricksSandboxLauncher):
     def _workspace_config(self) -> Any:
         from databricks.sdk.config import Config
 
-        return Config(host=self._workspace_host, http_timeout_seconds=_EXEC_HTTP_TIMEOUT_S)
+        config = Config(http_timeout_seconds=_EXEC_HTTP_TIMEOUT_S)
+        if self._workspace_host and _normalize_host(config.host or "") != self._workspace_host:
+            raise click.ClickException(
+                "The local Databricks workspace does not match the server's workspace. "
+                "Select a matching Databricks profile or check --server."
+            )
+        return config
 
     def attach(self, sandbox_id: str) -> None:
         """Validate an existing sandbox and resume it when stopped."""
