@@ -294,12 +294,14 @@ the header menu), and each place is a separate entry point.
   or **Unpin from sidebar**. Pins belong to the viewer and project in this browser,
   including for Viewers; toggling a pin does not open the session. The Lead is pinned
   by default, and unpinning it is remembered. A role with no session says **No session** and opens
-  in the Team dialog, where it starts. The
-  tool's **List / Overview** toggle switches between session links and an overview
-  of each role's harness, model, environment and status, with retired roles last.
-  Select an overview row to open that role in **Edit team**; Viewers get read-only
-  details. Narrow panels stack the overview fields. **Agent default** means the
-  session inherits a default whose value is not cached on this server.
+  in the Team dialog, where it starts. Roles with a session show a small line below
+  their name with harness and environment icons, matching the sidebar session metadata.
+  Hover or focus each icon to see its tooltip: the harness product name and the local
+  machine, sandbox provider or connected host name. Starting or failed sandboxes show
+  that state; unavailable host details fall back to **Sandbox** or **Remote host**.
+  The row's accessible description includes the harness, environment and live status.
+  **Agent default** means the session inherits a default whose value is not cached on
+  this server. Roles without a session have no metadata line.
   On desktop the
   rail and its open tool run the window's full height, beside the project header.
   **Edit team**, in the tool's header beside close, opens the roles and role-session controls,

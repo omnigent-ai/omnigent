@@ -5,7 +5,7 @@ import {
   QueryObserver,
   type QueryKey,
 } from "@tanstack/react-query";
-import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState, type MouseEventHandler } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -199,6 +199,7 @@ it("shows no pin controls or pin preference reads while Factory is off", async (
   });
   expect(getCurrentUserId()).toBe("viewer@example.test");
   expect(reviewer()).toBeVisible();
+  expect(within(reviewer()).queryByTestId("session-row-meta")).toBeNull();
   expect(reviewer()).not.toHaveClass("pointer-coarse:pr-9");
   expect(screen.getByText("No session").closest("button")).not.toHaveClass("pointer-coarse:pr-9");
   expect(screen.queryByRole("button", { name: /pin Reviewer/i })).toBeNull();
@@ -261,6 +262,8 @@ it("keeps focus on the same role pin after keyboard moves into and out of Pinned
   await userEvent.unhover(pin);
   act(() => reviewer().focus());
   await userEvent.tab();
+  await userEvent.tab();
+  await userEvent.tab();
   expect(pin).toHaveFocus();
   await userEvent.keyboard("{Enter}");
   expect(synchronousMoves).toEqual([{ pressed: "true", focused: true, pinned: true }]);
@@ -289,7 +292,7 @@ it("keeps focus on the same role pin after keyboard moves into and out of Pinned
   ).toContainElement(pin);
   await userEvent.click(leadPin);
   expect(screen.queryByRole("heading", { name: "Pinned" })).toBeNull();
-  expect(reviewer()).toHaveAccessibleDescription("Idle");
+  expect(reviewer()).toHaveAccessibleDescription("Harness: Unknown. Environment: Unknown. Idle");
   expect(screen.queryByRole("complementary", { name: "Role session" })).toBeNull();
   act(() => reviewer().focus());
   await userEvent.keyboard("{Enter}");
@@ -298,45 +301,45 @@ it("keeps focus on the same role pin after keyboard moves into and out of Pinned
   );
   expect(screen.getByRole("list", { name: "Team members" })).toBeVisible();
   await userEvent.click(pin);
-  await userEvent.click(screen.getByRole("button", { name: "Overview" }));
-  expect(screen.getByRole("button", { name: "Reviewer" })).toHaveAccessibleDescription(
-    /Status: Idle$/,
-  );
-  expect(screen.queryByRole("list", { name: "Team members" })).not.toBeInTheDocument();
-  await userEvent.click(screen.getByRole("button", { name: "List" }));
   const restoredPin = screen.getByRole("button", { name: "Pin Reviewer" });
   expect(restoredPin).toHaveAttribute("aria-pressed", "true");
   expect(
     screen.getByRole("heading", { name: "Pinned" }).closest("li")!.nextElementSibling,
   ).toContainElement(restoredPin);
-  expect(reviewer()).toHaveAccessibleDescription("Idle");
+  expect(reviewer()).toHaveAccessibleDescription("Harness: Unknown. Environment: Unknown. Idle");
 });
 
 it("follows a listed role session through its states without any request", () => {
   setSession({ status: "running" });
   renderTeam(true);
-  expect(reviewer()).toHaveAccessibleDescription("Running");
+  expect(reviewer()).toHaveAccessibleDescription("Harness: Unknown. Environment: Unknown. Running");
   expect(screen.getByText("Running")).not.toHaveAttribute("data-slot", "badge");
   expect(screen.getByText("Running")).toHaveClass("text-xs", "text-muted-foreground");
   expect(reviewer()).toHaveAttribute("title", "Open session");
 
   act(() => setSession({ status: "running", pending_elicitations_count: 1 }));
-  expect(reviewer()).toHaveAccessibleDescription("Needs response");
+  expect(reviewer()).toHaveAccessibleDescription(
+    "Harness: Unknown. Environment: Unknown. Needs response",
+  );
   expect(screen.getByText("Needs response")).toHaveAttribute("data-slot", "badge");
   expect(screen.getByText("Needs response")).toHaveClass(
     "pointer-fine:group-hover/team-member:opacity-0",
     "pointer-fine:group-has-[:focus-visible]/team-member:opacity-0",
   );
   act(() => setSession({ status: "idle", pending_elicitations_count: 0 }));
-  expect(reviewer()).toHaveAccessibleDescription("Idle");
+  expect(reviewer()).toHaveAccessibleDescription("Harness: Unknown. Environment: Unknown. Idle");
   expect(screen.getByText("Idle")).not.toHaveAttribute("data-slot", "badge");
   act(() => setSession({ status: "running", blocked_on: "private permission prompt" }));
-  expect(reviewer()).toHaveAccessibleDescription("Needs response");
+  expect(reviewer()).toHaveAccessibleDescription(
+    "Harness: Unknown. Environment: Unknown. Needs response",
+  );
   expect(screen.queryByText(/private permission prompt/)).not.toBeInTheDocument();
   act(() => setSession({ status: "idle", background_work_running: true }));
-  expect(reviewer()).toHaveAccessibleDescription("Running in background");
+  expect(reviewer()).toHaveAccessibleDescription(
+    "Harness: Unknown. Environment: Unknown. Running in background",
+  );
   act(() => setSession({ status: "failed" }));
-  expect(reviewer()).toHaveAccessibleDescription("Failed");
+  expect(reviewer()).toHaveAccessibleDescription("Harness: Unknown. Environment: Unknown. Failed");
   expect(screen.getByText("Failed")).toHaveAttribute("data-slot", "badge");
   expect(screen.getByText("Failed")).toHaveAttribute("data-variant", "destructive");
   expect(screen.getByText("Failed")).toHaveClass("shrink-0");
@@ -345,12 +348,14 @@ it("follows a listed role session through its states without any request", () =>
     "pointer-fine:group-has-[:focus-visible]/team-member:opacity-0",
   );
   act(() => setSession({ status: "idle", labels: { "omnigent.latest_activity_error": "error" } }));
-  expect(reviewer()).toHaveAccessibleDescription("Failed");
+  expect(reviewer()).toHaveAccessibleDescription("Harness: Unknown. Environment: Unknown. Failed");
   expect(screen.getByText("Failed")).toHaveAttribute("data-variant", "destructive");
   act(() =>
     setSession({ status: "idle", labels: { "omnigent.latest_activity_error": "disconnected" } }),
   );
-  expect(reviewer()).toHaveAccessibleDescription("Disconnected");
+  expect(reviewer()).toHaveAccessibleDescription(
+    "Harness: Unknown. Environment: Unknown. Disconnected",
+  );
   expect(sessionReads).toEqual([]);
 });
 
@@ -435,14 +440,9 @@ it("reads a role session that no loaded list holds, then follows live updates wi
   }
   await emit({ status: "running", blocked_on: null }, "snapshot");
   expect(reviewer()).toHaveAccessibleDescription("Running");
-  await userEvent.click(screen.getByRole("button", { name: "Overview" }));
-  const overview = screen.getByRole("button", { name: "Reviewer" });
-  expect(overview).toHaveAccessibleDescription(/Status: Running$/);
   await emit({ status: "idle", background_work_running: true });
-  expect(overview).toHaveAccessibleDescription(/Status: Running in background$/);
+  expect(reviewer()).toHaveAccessibleDescription("Running in background");
   await emit({ status: "idle" });
-  expect(overview).toHaveAccessibleDescription(/Status: Idle$/);
-  await userEvent.click(screen.getByRole("button", { name: "List" }));
   expect(reviewer()).toHaveAccessibleDescription("Idle");
 
   await act(async () => {
@@ -468,9 +468,9 @@ it("shows Unknown when the session's own read finds no session", async () => {
 });
 
 it.each(["codex", null])(
-  "keeps Overview harness %s normalized with the sidebar expanded, then stays live when collapsed",
+  "keeps row harness %s normalized with the sidebar expanded, then stays live when collapsed",
   async (harness) => {
-    const harnessLabel = harness ?? "Unknown";
+    const harnessLabel = harness ? "Codex" : "Unknown";
     setMembers([
       {
         ...REVIEWER,
@@ -505,14 +505,11 @@ it.each(["codex", null])(
         ),
       },
     );
-    renderTeam();
-    expect(screen.getByRole("button", { name: "List", pressed: true })).toBeInTheDocument();
-    expect(reviewer()).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Overview" }));
-    expect(screen.getByRole("button", { name: "Overview", pressed: true })).toBeInTheDocument();
-    const overviewRole = () => screen.getByRole("button", { name: "Reviewer" });
-    expect(overviewRole()).toHaveAccessibleDescription(
-      `Harness: ${harnessLabel}. Model: review-model. Environment: Sandbox (starting). Status: Idle`,
+    renderTeam(true);
+    expect(screen.queryByRole("group", { name: "Team view" })).not.toBeInTheDocument();
+    const roleRow = reviewer;
+    expect(roleRow()).toHaveAccessibleDescription(
+      `Harness: ${harnessLabel}. Environment: Sandbox (starting). Idle`,
     );
     await waitFor(() => expect(TeamSocket.instances.length).toBeGreaterThan(0));
     act(() => TeamSocket.instances.at(-1)!.open());
@@ -542,10 +539,10 @@ it.each(["codex", null])(
         data: [{ active_session: { updated_at: 2 } }],
       }),
     );
-    expect(overviewRole()).toHaveTextContent(harnessLabel);
-    expect(overviewRole()).not.toHaveTextContent("auto");
-    expect(overviewRole()).toHaveAccessibleDescription(
-      `Harness: ${harnessLabel}. Model: review-model. Environment: Sandbox (starting). Status: Idle`,
+    expect(roleRow()).toHaveTextContent(harnessLabel);
+    expect(roleRow()).not.toHaveTextContent("auto");
+    expect(roleRow()).toHaveAccessibleDescription(
+      `Harness: ${harnessLabel}. Environment: Sandbox (starting). Idle`,
     );
     expect(client.getQueryData(factoryKeys.identities(PROJECT_ID))).toMatchObject({
       data: [{ active_session: { harness } }],
@@ -558,8 +555,8 @@ it.each(["codex", null])(
       updated_at: 3,
     });
     await waitFor(() =>
-      expect(overviewRole()).toHaveAccessibleDescription(
-        `Harness: ${harness === null ? "Unknown" : "Agent default"}. Model: review-model. Environment: Sandbox (starting). Status: Idle`,
+      expect(roleRow()).toHaveAccessibleDescription(
+        `Harness: ${harness === null ? "Unknown" : "Agent default"}. Environment: Sandbox (starting). Idle`,
       ),
     );
     expect(client.getQueryData(factoryKeys.identities(PROJECT_ID))).toMatchObject({
@@ -567,41 +564,38 @@ it.each(["codex", null])(
     });
     await applyStatusFrame("changed", { status: "idle", harness, host_id: null, updated_at: 4 });
     await waitFor(() =>
-      expect(overviewRole()).toHaveAccessibleDescription(
-        `Harness: ${harnessLabel}. Model: review-model. Environment: Sandbox (starting). Status: Idle`,
+      expect(roleRow()).toHaveAccessibleDescription(
+        `Harness: ${harnessLabel}. Environment: Sandbox (starting). Idle`,
       ),
     );
     // A collapsed shared folder has no roster watcher and this reader owns no role sessions.
     sidebar.rerender({ expanded: false });
     await applyStatusFrame("snapshot", { status: "running" });
     await waitFor(() =>
-      expect(overviewRole()).toHaveAccessibleDescription(
-        `Harness: ${harnessLabel}. Model: review-model. Environment: Sandbox. Status: Running`,
+      expect(roleRow()).toHaveAccessibleDescription(
+        `Harness: ${harnessLabel}. Environment: Sandbox. Running`,
       ),
     );
-    expect(overviewRole()).not.toHaveTextContent("Sandbox (starting)");
+    expect(roleRow()).not.toHaveTextContent("Sandbox (starting)");
     await applyStatusFrame("changed", { status: "idle", background_work_running: true });
     await waitFor(() =>
-      expect(overviewRole()).toHaveAccessibleDescription(
-        `Harness: ${harnessLabel}. Model: review-model. Environment: Sandbox. Status: Running in background`,
+      expect(roleRow()).toHaveAccessibleDescription(
+        `Harness: ${harnessLabel}. Environment: Sandbox. Running in background`,
       ),
     );
-    await userEvent.click(screen.getByRole("button", { name: "List" }));
-    expect(reviewer()).toHaveAccessibleDescription("Running in background");
-    await userEvent.click(screen.getByRole("button", { name: "Overview" }));
+    expect(reviewer()).toHaveAccessibleDescription(/Running in background$/);
     await applyStatusFrame("changed", { status: "idle" });
     await waitFor(() =>
-      expect(overviewRole()).toHaveAccessibleDescription(
-        `Harness: ${harnessLabel}. Model: review-model. Environment: Sandbox. Status: Idle`,
+      expect(roleRow()).toHaveAccessibleDescription(
+        `Harness: ${harnessLabel}. Environment: Sandbox. Idle`,
       ),
     );
     // The unchanged roster proves live status does not depend on its projection.
     expect(client.getQueryData(factoryKeys.identities(PROJECT_ID))).toMatchObject({
       data: [{ active_session: { state: "idle", host_id: null, sandbox_status: "starting" } }],
     });
-    expect(screen.queryByRole("list", { name: "Team members" })).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "List" }));
-    expect(reviewer()).toHaveAccessibleDescription("Idle");
+    expect(screen.getByRole("list", { name: "Team members" })).toBeInTheDocument();
+    expect(reviewer()).toHaveAccessibleDescription(/Idle$/);
     expect(screen.queryByRole("list", { name: "Team overview" })).not.toBeInTheDocument();
     expect(sessionReads).toEqual([]);
     sidebar.unmount();
@@ -618,3 +612,191 @@ it("rebinds the status and session link when a role gets a replacement session, 
   await waitFor(() => expect(reviewer()).toHaveAccessibleDescription("Idle"));
   expect(sessionReads).toEqual(["reviewer-2"]);
 });
+
+it("shows accessible harness and environment icons on role rows, with no line for absent sessions", async () => {
+  client.setQueryData(
+    ["hosts", { includeSandbox: true }],
+    [
+      { host_id: "sandbox", name: "Build box", sandbox_provider: "modal", status: "online" },
+      { host_id: "laptop", name: "Developer laptop", sandbox_provider: null, status: "online" },
+      { host_id: "test-box", name: "Work box", sandbox_provider: "test-sandbox", status: "online" },
+    ],
+  );
+  const summary: NonNullable<ProjectIdentity["active_session"]> = {
+    id: "session",
+    title: null,
+    state: "idle",
+    updated_at: 1,
+    pending_elicitations_count: 0,
+    blocked_on: null,
+    harness: "codex",
+    host_id: null,
+  };
+  const cases: {
+    name: string;
+    fields: Partial<typeof summary>;
+    harness?: string;
+    environment: string;
+  }[] = [
+    {
+      name: "Lead",
+      fields: { host_id: "laptop", harness: "claude-native" },
+      harness: "Claude Code",
+      environment: "Developer laptop",
+    },
+    { name: "Builder", fields: { host_id: "sandbox" }, environment: "Modal Sandbox" },
+    { name: "Reviewer", fields: { host_id: "test-box" }, environment: "Test-sandbox Sandbox" },
+    { name: "Local role", fields: {}, environment: "Local machine" },
+    {
+      name: "Unknown role",
+      fields: { harness: "auto" },
+      harness: "Unknown",
+      environment: "Local machine",
+    },
+    {
+      name: "Older server role",
+      fields: { harness: undefined, host_id: undefined },
+      harness: "Unknown",
+      environment: "Unknown",
+    },
+    {
+      name: "Starting role",
+      fields: { is_sandbox: true, sandbox_status: "starting" },
+      environment: "Sandbox (starting)",
+    },
+    {
+      name: "Failed sandbox role",
+      fields: { is_sandbox: true, sandbox_status: "failed" },
+      environment: "Sandbox (failed)",
+    },
+    {
+      name: "Default role",
+      fields: { harness: "auto", harness_uses_agent_default: true },
+      harness: "Agent default",
+      environment: "Local machine",
+    },
+    { name: "Remote role", fields: { host_id: "unlisted-host" }, environment: "Remote host" },
+    {
+      name: "Shared sandbox role",
+      fields: { host_id: "unlisted-sandbox", is_sandbox: true },
+      environment: "Sandbox",
+    },
+  ];
+  const roles = cases.map(({ name, fields }, index) => ({
+    ...REVIEWER,
+    id: `role-${index}`,
+    name,
+    is_lead: index === 0,
+    active_session_id: `session-${index}`,
+    session_overrides: { harness: "hidden-saved-harness", host_id: "hidden-saved-host" },
+    active_session: { ...summary, ...fields, id: `session-${index}` },
+  }));
+  setMembers([
+    ...roles,
+    WRITER,
+    {
+      ...REVIEWER,
+      id: "retired",
+      name: "Former role",
+      retired: { retired_at: 1, reason: "Finished" },
+    },
+  ]);
+  client.setQueryData(LIST_KEY, {
+    pages: [
+      sessionRowsPage(
+        roles.map((role) => wireListRow(role.active_session_id!, { status: "idle" })),
+      ),
+    ],
+    pageParams: [undefined],
+  });
+  watch(LIST_KEY);
+  renderTeam(true);
+  for (const { name, harness = "Codex", environment } of cases) {
+    const row = screen.getByRole("link", { name });
+    expect(row).toHaveAccessibleDescription(
+      `Harness: ${harness}. Environment: ${environment}. Idle`,
+    );
+    expect(within(row).getByRole("img", { name: `Harness: ${harness}` })).toHaveAttribute(
+      "tabindex",
+      "0",
+    );
+    expect(within(row).getByRole("img", { name: `Environment: ${environment}` })).toHaveAttribute(
+      "tabindex",
+      "0",
+    );
+  }
+  expect(
+    within(screen.getByRole("button", { name: "Writer" })).queryByTestId("session-row-meta"),
+  ).toBeNull();
+  expect(screen.queryByRole("link", { name: "Former role" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Overview" })).toBeNull();
+  expect(screen.queryByText(/hidden-saved/)).toBeNull();
+  const lead = screen.getByRole("link", { name: "Lead" });
+  const harnessIcon = within(lead).getByRole("img", { name: "Harness: Claude Code" });
+  await userEvent.hover(harnessIcon);
+  expect(await screen.findByRole("tooltip")).toHaveTextContent("Claude Code");
+  await userEvent.unhover(harnessIcon);
+  act(() => lead.focus());
+  await userEvent.tab();
+  expect(harnessIcon).toHaveFocus();
+  expect(await screen.findByRole("tooltip")).toHaveTextContent("Claude Code");
+  await userEvent.tab();
+  expect(within(lead).getByRole("img", { name: "Environment: Developer laptop" })).toHaveFocus();
+  expect(await screen.findByRole("tooltip")).toHaveTextContent("Developer laptop");
+  expect(screen.queryByRole("complementary", { name: "Role session" })).toBeNull();
+  expect(sessionReads).toEqual([]);
+});
+
+it.each([true, false])(
+  "labels row environments after the hosts read settles, succeeds: %s",
+  async (succeeds) => {
+    let finish!: (response: Response) => void;
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", (input: string | Request) => {
+      const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
+      return url.pathname === "/v1/hosts"
+        ? new Promise<Response>((resolve) => {
+            finish = resolve;
+          })
+        : originalFetch(input);
+    });
+    setMembers(
+      [false, true].map((sandbox) => ({
+        ...REVIEWER,
+        id: sandbox ? "sandbox" : "remote",
+        name: sandbox ? "Sandbox role" : "Remote role",
+        active_session: {
+          id: "reviewer-1",
+          title: null,
+          state: "idle",
+          updated_at: 1,
+          pending_elicitations_count: 0,
+          blocked_on: null,
+          host_id: sandbox ? "sandbox-host" : "remote-host",
+          is_sandbox: sandbox,
+        },
+      })),
+    );
+    setSession({ status: "idle" });
+    renderTeam(true);
+    const remote = screen.getByRole("link", { name: "Remote role" });
+    const sandbox = screen.getByRole("link", { name: "Sandbox role" });
+    expect(remote).toHaveAccessibleDescription("Harness: Unknown. Environment: remote-host. Idle");
+    expect(sandbox).toHaveAccessibleDescription(
+      "Harness: Unknown. Environment: sandbox-host. Idle",
+    );
+    await act(async () => {
+      finish(
+        succeeds ? Response.json({ hosts: [] }) : new Response("Unavailable", { status: 503 }),
+      );
+    });
+    await waitFor(() => {
+      expect(remote).toHaveAccessibleDescription(
+        "Harness: Unknown. Environment: Remote host. Idle",
+      );
+      expect(sandbox).toHaveAccessibleDescription("Harness: Unknown. Environment: Sandbox. Idle");
+    });
+    expect(remote).not.toHaveTextContent("remote-host");
+    expect(sandbox).not.toHaveTextContent("sandbox-host");
+  },
+);
