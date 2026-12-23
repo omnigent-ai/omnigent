@@ -530,7 +530,7 @@ class SocketTickets:
         wait for a write.
         """
         try:
-            caller = project_access(self._runtime, project_id, self._user_id)
+            caller = project_access(self._runtime, project_id, self._user_id, board=True)
         except OmnigentError as error:
             if error.code != ErrorCode.NOT_FOUND:
                 raise

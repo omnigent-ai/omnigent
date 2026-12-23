@@ -94,6 +94,8 @@ export interface FactorySettings {
   /** Completion identity from the same normalized stage settings as the final-result read. */
   stage_settings_fingerprint?: string;
   enabled: boolean;
+  /** A board link gives access to tickets without making the reader a project member. */
+  board_only?: boolean;
   /** Older servers omit this: beta views must wait for explicit availability. */
   beta_available?: boolean;
   /** Explicit deployment opt-in after all ticket writers preserve independent owners. */
@@ -1274,9 +1276,18 @@ export interface FactoryShare {
   factory_enabled: boolean;
 }
 
+export type BoardLinkLevel = "viewer" | "editor";
+
+export interface FactoryBoardLink {
+  level: BoardLinkLevel | null;
+  grantable_levels: BoardLinkLevel[];
+}
+
 export interface FactorySharesPage extends Page<FactoryShare> {
   /** Live deployment policy; older servers omit this and offer all three levels. */
   grantable_levels?: FactoryShareLevel[];
+  /** Omitted unless the server supports board links. A null level means restricted. */
+  board_link?: FactoryBoardLink;
 }
 
 /** Only a Manager, the owner included, may list, grant or revoke a project's shares. */
@@ -1303,6 +1314,13 @@ export function listFactoryShares(
   after: string | null,
 ): Promise<FactorySharesPage> {
   return request(`${sharePath(projectId)}${query({ after, limit: SHARE_PAGE })}`);
+}
+
+export function setFactoryBoardLink(
+  projectId: string,
+  level: BoardLinkLevel | null,
+): Promise<FactoryBoardLink> {
+  return send(projectPath(projectId, "/factory/board-link"), "PUT", { level });
 }
 
 /** Share the project with a person at *level*, replacing their earlier level (Manager). */

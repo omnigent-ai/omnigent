@@ -64,6 +64,11 @@ Only project owners can edit **Approvals**.
   No session entry. See the Team entry points in [Sessions](sessions.md).
 - `access`: Own access comes from settings. Only Managers/owners request shares;
   only owners see board readers when returned. These are not product-approver roles.
+- `board-link`: Owners and Managers can give signed-in workspace users **Viewer**
+  or **Editor** access to tickets by link. Individual roles take precedence. The
+  link grants no access to project files, sessions, approvals or configuration.
+  Choosing **Off** removes link access. The address is stable, so enabling
+  sharing again also reactivates earlier links to the board.
 - `copy-url`: Copy URL in Ownership & access copies a shareable project link with
   `tab=rules&rules_section=people`, not an open ticket or chat. A successful copy
   shows "Link copied"; a failed copy shows "Couldn't copy the link" with the URL
@@ -113,6 +118,10 @@ Only project owners can edit **Approvals**.
   replacement-navigation and folder behavior.
 
 ## How to get to it (user POV)
+
+To share the board, open **⋯ → Share** or **Config → Ownership & access → Share**.
+Under **Anyone in your workspace with the link**, choose an access level and
+select **Copy link**. Editors can file, edit, move and comment on tickets.
 
 Open an enabled Factory project and select Config. Choose a section in Config's
 navigation, or use Copy URL in Ownership & access to share that section. A row of
@@ -188,6 +197,12 @@ The Lead builds a Home page unique to the project's mandate, not another Board v
 
 Preconditions: A Factory-enabled server, beta availability and a project shared
 with a Viewer and Manager.
+
+For board links, enable `factory_board_links` on a multi-user server that allows
+public sharing. Open the copied link as a signed-in user without an individual
+grant. Check that Viewer can read a ticket, Editor can move it where allowed,
+and Off prevents opening it again. `tests/e2e/test_factory_board_links.py`
+covers editing and revocation on a real server.
 
 Open `?tab=rules` as each caller. Check their readable sections and permitted Edit
 links. Load another roles page, open Edit mandate as Manager, save in its dedicated

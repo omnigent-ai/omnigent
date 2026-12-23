@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Sequence
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -15,8 +16,12 @@ from omnigent.errors import OmnigentError
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.sharing_policy import SharingPolicyProvider
+from omnigent.factory.ticket_updates import SocketTickets
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server import session_sharing
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, SharingMode
+from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.sharing_settings import PublicSharingMaxLevel
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider, Page
@@ -102,6 +107,117 @@ def test_a_deployment_s_wider_read_only_set_is_the_cap(
     with shares._session_immediate("check_locked_project_access") as session:
         assert policy.level_in_transaction(project, BOB, session=session) == LEVEL_EDIT
     assert _granted(policy, project, LEVEL_EDIT) and not _granted(policy, project, LEVEL_MANAGE)
+
+
+@pytest.mark.asyncio
+async def test_board_link_access_follows_live_policy_without_granting_project_access(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Link access stays scoped to tickets and revocable as policy changes."""
+    monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER", raising=False)
+    app, _ = _app(db_uri, tmp_path, "factory,factory_board_links")
+    async with _client(app) as client:
+        session, project = await _seed(db_uri, client, opted_in=True, level=None)
+        root = f"/v1/projects/{project}"
+        (
+            await client.patch(
+                root + "/factory/settings",
+                json={"mandate": "Private instructions"},
+                headers=AS_ALICE,
+            )
+        ).raise_for_status()
+        shares = root + "/factory/shares"
+        link = root + "/factory/board-link"
+        tickets = root + "/tickets"
+        assert (await client.get(tickets)).status_code == 401
+        listing = (await client.get(shares, headers=AS_ALICE)).json()
+        assert listing["board_link"] == {"level": None, "grantable_levels": ["viewer"]}
+        assert (await client.get(tickets, headers=AS_BOB)).status_code == 404
+        edit = {"level": "editor"}
+        assert (await client.put(link, headers=AS_ALICE, json=edit)).status_code == 403
+        app.state.public_sharing_max_level = lambda: PublicSharingMaxLevel.EDIT
+        app.state.factory_sharing_allowed = lambda owner: False
+        assert (await client.put(link, headers=AS_ALICE, json=edit)).status_code == 403
+        app.state.factory_sharing_allowed = None
+        assert (
+            await client.put(link, headers=AS_ALICE, json={"level": "manager"})
+        ).status_code == 422
+        agent = {**AS_ALICE, ORCHESTRATION_SOURCE_HEADER: session}
+        assert (await client.put(link, headers=agent, json=edit)).status_code == 403
+        assert (
+            await client.put(link, headers=AS_ALICE, json={"level": "viewer"})
+        ).status_code == 200
+        assert not app.state.factory.project_has_other_editors(app.state.factory.project(project))
+        assert (await client.get(root, headers=AS_BOB)).json()["config"] == {}
+        assert (await client.get(tickets, headers=AS_BOB)).status_code == 200
+        create = {"title": "Via link"}
+        assert (await client.post(tickets, headers=AS_BOB, json=create)).status_code == 403
+        assert (await client.put(link, headers=AS_ALICE, json=edit)).status_code == 200
+        assert app.state.factory.project_has_other_editors(app.state.factory.project(project))
+        ticket = (await client.post(tickets, headers=AS_BOB, json=create)).json()
+        detail = f"{tickets}/{ticket['id']}"
+        comment = detail + "/comments"
+        moved = await client.patch(
+            detail, headers=AS_BOB, json={"title": "Updated", "stage_id": "in_progress"}
+        )
+        assert moved.json()["stage_id"] == "in_progress"
+        assert (
+            await client.post(comment, headers=AS_BOB, json={"text": "Hello"})
+        ).status_code == 200
+        settings = (await client.get(root + "/factory", headers=AS_BOB)).json()
+        assert settings["permission_level"] == LEVEL_EDIT and settings["board_only"]
+        assert settings["mandate"] == "" and "approvals" not in settings["work_rules"]
+        for path in (
+            shares,
+            root + "/files",
+            root + "/identities",
+            detail + "/sessions",
+            detail + "/sign-offs",
+        ):
+            assert (await client.get(path, headers=AS_BOB)).status_code == 404
+        assert (await client.put(link, headers=AS_BOB, json=edit)).status_code == 404
+        assert await _level(client, session) is None
+        assert (await client.get(shares, headers=AS_ALICE)).json()["data"] == []
+        assert (await client.get("/v1/factory/shared-projects", headers=AS_BOB)).json()[
+            "data"
+        ] == []
+
+        carol = {"X-Forwarded-Email": CAROL}
+        named = f"{shares}/{CAROL}"
+        # A named Viewer keeps that role even while the board has an Editor link.
+        (await client.put(named, headers=AS_ALICE, json={"level": "viewer"})).raise_for_status()
+        assert (await client.post(tickets, headers=carol, json=create)).status_code == 403
+        (await client.put(named, headers=AS_ALICE, json={"level": "manager"})).raise_for_status()
+        assert (await client.put(link, headers=carol, json=edit)).status_code == 200
+        app.state.public_sharing_max_level = lambda: PublicSharingMaxLevel.READ
+        assert (await client.get(root + "/factory", headers=AS_BOB)).json()[
+            "permission_level"
+        ] == LEVEL_READ
+        app.state.public_sharing_max_level = lambda: PublicSharingMaxLevel.EDIT
+        app.state.factory_sharing_mode = MODES["read_only"]
+        assert (await client.post(comment, headers=AS_BOB, json={"text": "No"})).status_code == 403
+        app.state.factory_sharing_mode = MODES["off"]
+        assert (await client.get(tickets, headers=AS_BOB)).status_code == 404
+        app.state.factory_sharing_mode = MODES["on"]
+        flags = app.state.feature_flags
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        assert (await client.get(tickets, headers=AS_BOB)).status_code == 404
+        assert (await client.put(link, headers=AS_ALICE, json=edit)).status_code == 404
+        assert "board_link" not in (await client.get(shares, headers=AS_ALICE)).json()
+        app.state.feature_flags = flags
+        assert (await client.get(tickets, headers=AS_BOB)).json()["data"][0]["id"] == ticket["id"]
+        with closing(SocketTickets(app.state.factory, BOB)) as watcher:
+            watcher.watch({"tickets": [{"project_id": project, "ticket_id": ticket["id"]}]})
+            assert [frame["type"] async for frame in watcher.frames()] == ["ticket_activity"]
+            app.state.public_sharing = lambda: False
+            assert (await client.get(tickets, headers=AS_BOB)).status_code == 404
+            assert (
+                await client.put(link, headers=AS_ALICE, json={"level": None})
+            ).status_code == 200
+            assert [frame["type"] async for frame in watcher.frames()] == ["ticket_removed"]
+        app.state.public_sharing = lambda: True
+        assert (await client.get(tickets, headers=AS_BOB)).status_code == 404
+        assert (await client.get(shares, headers=carol)).status_code == 200
 
 
 @pytest.mark.asyncio

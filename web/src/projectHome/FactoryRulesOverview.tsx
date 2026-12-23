@@ -151,6 +151,7 @@ export function FactoryRulesOverview({
       <p role="status">Config is unavailable. Reload the page to check access again.</p>
     ) : null;
   const sharedPeople = shares.data?.pages.flatMap((page) => page.data) ?? [];
+  const boardLink = shares.data?.pages[0]?.board_link;
   const work = settings.work_rules?.format === 2 ? settings.work_rules : undefined;
   const approvals = work?.approvals;
   function copyProjectUrl() {
@@ -353,6 +354,16 @@ export function FactoryRulesOverview({
             <p role="status">Loading shared access…</p>
           ) : (
             <>
+              {boardLink?.level && (
+                <p>
+                  Board link access:{" "}
+                  {boardLink.grantable_levels.length === 0
+                    ? "Paused"
+                    : boardLink.grantable_levels.includes(boardLink.level)
+                      ? FACTORY_SHARE_LEVEL_LABELS[boardLink.level]
+                      : "Viewer"}
+                </p>
+              )}
               {sharedPeople.length > 0 ? (
                 <ul
                   aria-label="People with access"
@@ -375,7 +386,9 @@ export function FactoryRulesOverview({
                 <p>
                   {shares.hasNextPage
                     ? "Sharing details are incomplete."
-                    : "Not shared with anyone."}
+                    : boardLink?.level
+                      ? "No individual shares."
+                      : "Not shared with anyone."}
                 </p>
               )}
               {shares.hasNextPage && (

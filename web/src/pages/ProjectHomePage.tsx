@@ -43,7 +43,8 @@ const SESSION_PANEL_MIN_WIDTH_PX = 360;
 export function ProjectHomePage() {
   const { projectName = "" } = useParams<{ projectName: string }>();
   const isMobile = useIsMobileViewport();
-  const { projectId, canCreateSession, permissionLevel, owner } = useFactoryProject(projectName);
+  const { projectId, canCreateSession, permissionLevel, owner, boardOnly } =
+    useFactoryProject(projectName);
   // Share the open project's display record with navigation, including its owner.
   useQuery({
     queryKey: projectByIdKey(projectId),
@@ -120,7 +121,7 @@ export function ProjectHomePage() {
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
-      <ProjectFileViewerHost projectId={projectId} level={permissionLevel} />
+      {!boardOnly && <ProjectFileViewerHost projectId={projectId} level={permissionLevel} />}
       {/* Only the lanes and the panel scroll; the page stays put. */}
       <PageScroll
         className="overflow-hidden"

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useContext, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useMutation, useMutationState, useQueryClient } from "@tanstack/react-query";
 import { PaperclipIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -25,6 +25,7 @@ import {
 } from "./factoryTicketMediaFormat";
 import { FactoryTicketFileLink } from "./FactoryTicketFileLink";
 import { FactoryTicketMedia } from "./FactoryTicketMedia";
+import { BoardOnlyContext } from "./useFactoryProject";
 import { refreshProjectFileLists } from "./ProjectFiles";
 
 type UpdateText = (update: (current: string) => string) => void;
@@ -212,13 +213,21 @@ export function FactoryTicketMediaEditor({
 }) {
   const input = useRef<HTMLInputElement>(null);
   const [target, setTarget] = useState<HTMLDivElement | null>(null);
+  const boardOnly = useContext(BoardOnlyContext);
   const dragging = useFileDropTarget(
-    target,
+    boardOnly ? null : target,
     (files) => {
       if (!disabled) media.attach(files);
     },
     { exclusive: true },
   );
+  if (boardOnly)
+    return (
+      <>
+        {children}
+        {toolbarEnd && <div className="ml-auto">{toolbarEnd}</div>}
+      </>
+    );
   const references = ticketMediaReferences(text, projectId);
   return (
     <div

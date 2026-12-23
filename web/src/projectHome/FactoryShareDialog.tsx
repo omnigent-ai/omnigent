@@ -10,7 +10,7 @@ import {
   useMutation,
   useQueryClient,
 } from "@tanstack/react-query";
-import { InfoIcon, Trash2Icon } from "lucide-react";
+import { InfoIcon, LinkIcon, Trash2Icon } from "lucide-react";
 import { UserSuggestionCombobox } from "@/components/PermissionsModal";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -31,18 +31,24 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { useUserSearch } from "@/hooks/useUserSearch";
 import {
+  type BoardLinkLevel,
   FACTORY_SHARE_LEVELS,
   type FactoryShareLevel,
   factoryKeys,
   factorySharesKey,
   listFactoryShares,
   revokeFactoryShare,
+  setFactoryBoardLink,
   shareFactoryProject,
   writeErrorMessage,
 } from "@/lib/factoryApi";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import type { UserSuggestion } from "@/lib/host";
 import { ApiError } from "@/lib/sessionsApi";
+import { useRebasePath } from "@/lib/routing";
+import { getShareableAppLink } from "@/lib/shareLink";
+import { copyLinkWithToast } from "@/shell/copyLinkWithToast";
+import { PROJECT_ID_PARAM, projectHomePath } from "./projectHomeNavigation";
 import { FACTORY_SHARED_PROJECT_KEY } from "./useFactoryProject";
 import { FactoryAccessRow } from "./FactoryAccessRow";
 
@@ -82,6 +88,7 @@ export function FactoryShareDialog({
   onClose: () => void;
 }) {
   const queryClient = useQueryClient();
+  const rebasePath = useRebasePath();
   const userFieldId = useId();
   const viewerId = useSyncExternalStore(subscribeIdentity, getCurrentUserId, () => null);
   // The caller's own level decides the whole board, so re-read it after losing access.
@@ -134,6 +141,7 @@ export function FactoryShareDialog({
   const grantableLevels = shares.data?.pages[0]?.grantable_levels ?? FACTORY_SHARE_LEVELS;
   const selectedNewLevel = grantableLevels.includes(newLevel) ? newLevel : grantableLevels[0];
   const sharingUnavailable = grantableLevels.length === 0;
+  const boardLink = shares.data?.pages[0]?.board_link;
   const [error, setError] = useState<string | null>(null);
   // A change that may end the caller's own Manager access waits for them to confirm it.
   const [selfChange, setSelfChange] = useState<ShareChange | null>(null);
@@ -156,6 +164,12 @@ export function FactoryShareDialog({
   const writeKey = [...factorySharesKey(projectId), "write"];
   const writeFilter = { mutationKey: writeKey, exact: true };
   const busy = useIsMutating(writeFilter) > 0;
+  const changeLink = useMutation({
+    mutationKey: writeKey,
+    mutationFn: (level: BoardLinkLevel | null) => setFactoryBoardLink(projectId, level),
+    onError: recheckAccess,
+    onSettled: () => queryClient.invalidateQueries({ queryKey: factorySharesKey(projectId) }),
+  });
   const grant = useMutation({
     mutationKey: writeKey,
     mutationFn: (change: { userId: string; level: FactoryShareLevel; mayBeCaller: boolean }) =>
@@ -331,6 +345,58 @@ export function FactoryShareDialog({
         )}
         {/* Only the list scrolls, so the user field's suggestions aren't clipped. */}
         <div className="-mx-1 flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-1">
+          {boardLink && (boardLink.level || boardLink.grantable_levels.length > 0) && (
+            <div className="space-y-1.5 border-b pb-3">
+              <p className="text-sm font-medium">Anyone in your workspace with the link</p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <Select
+                  value={boardLink.level ?? "off"}
+                  disabled={busy || shares.isError}
+                  onValueChange={(level) => {
+                    if (queryClient.isMutating(writeFilter) > 0) return;
+                    setError(null);
+                    changeLink.mutate(level === "off" ? null : (level as BoardLinkLevel), {
+                      onError: failed,
+                    });
+                  }}
+                >
+                  <SelectTrigger size="sm" className="w-28" aria-label="Board link access">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <LevelOptions
+                    levels={boardLink.grantable_levels}
+                    current={boardLink.level ?? undefined}
+                    allowOff
+                  />
+                </Select>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={
+                    busy || shares.isError || !boardLink.level || !boardLink.grantable_levels.length
+                  }
+                  onClick={() =>
+                    copyLinkWithToast(
+                      getShareableAppLink(
+                        projectHomePath(projectName),
+                        rebasePath,
+                        new URLSearchParams({ [PROJECT_ID_PARAM]: projectId }),
+                      ),
+                    )
+                  }
+                >
+                  <LinkIcon /> Copy link
+                </Button>
+              </div>
+              <p className="text-sm text-muted-foreground">
+                {boardLink.grantable_levels.length === 0
+                  ? "Link access is paused on this server. You can still turn it off."
+                  : boardLink.level === "editor" && !boardLink.grantable_levels.includes("editor")
+                    ? "This server currently limits the link to viewing."
+                    : "The link covers tickets and comments only. Anyone listed below keeps their individual role."}
+              </p>
+            </div>
+          )}
           <ul aria-label="People with access" className="flex flex-col gap-2">
             {listed.map((share) => (
               <li key={share.user_id}>
@@ -400,7 +466,9 @@ export function FactoryShareDialog({
               </li>
             ))}
             {shares.isSuccess && listed.length === 0 && (
-              <li className="text-sm text-muted-foreground">Not shared with anyone yet.</li>
+              <li className="text-sm text-muted-foreground">
+                {boardLink?.level ? "No individual shares." : "Not shared with anyone yet."}
+              </li>
             )}
           </ul>
           {shares.isPending && (
@@ -495,13 +563,16 @@ function SelfChangeAlert({
 function LevelOptions({
   levels,
   current,
+  allowOff,
 }: {
   levels: readonly FactoryShareLevel[];
   current?: FactoryShareLevel;
+  allowOff?: boolean;
 }) {
   const shown = current !== undefined && !levels.includes(current) ? [...levels, current] : levels;
   return (
     <SelectContent>
+      {allowOff && <SelectItem value="off">Off</SelectItem>}
       {shown.map((level) => (
         <SelectItem key={level} value={level} disabled={!levels.includes(level)}>
           {FACTORY_SHARE_LEVEL_LABELS[level]}

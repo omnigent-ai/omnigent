@@ -815,6 +815,7 @@ def test_manager_settings_need_manage_from_anyone_but_the_owner(
     projects.create(project_id, "Board", OWNER)
     settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
     assert NON_OWNER_SETTINGS == {
+        "board_link": LEVEL_MANAGE,
         "work_rules": LEVEL_MANAGE,
         "stages": LEVEL_EDIT,
         "mandate": LEVEL_MANAGE,
@@ -831,6 +832,7 @@ def test_manager_settings_need_manage_from_anyone_but_the_owner(
         project_id, actor_user_id=OWNER, name="Extra reviewer"
     )
     for change in (
+        {"board_link": "viewer"},
         {"mandate": "Ship it."},
         {"router_identity": LEAD_IDENTITY_UUID},
         {REVIEWER_SETTING: LEAD_IDENTITY_UUID},

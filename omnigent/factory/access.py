@@ -66,6 +66,7 @@ class FactoryCaller:
     source_session_id: str | None = None
     level_cap: int | None = None
     authority: FactoryAuthority | None = None
+    board_only: bool = False
 
     @property
     def principal_id(self) -> str | None:
@@ -215,6 +216,7 @@ async def require_project(
     owner_only: bool = False,
     active: bool = True,
     cleanup: bool = False,
+    board: bool = False,
 ) -> FactoryCaller:
     """Pass the Factory gate for *project_id*, or raise.
 
@@ -228,6 +230,7 @@ async def require_project(
     :param active: Require the project to have turned Factory on; only the opt-in
         itself is reachable without it.
     :param cleanup: Allow human Manager cleanup even when feature flags are disabled.
+    :param board: Allow a person to use a board link for this operation.
     :raises OmnigentError: ``NOT_FOUND`` while Factory is off for the project owner or the
         project, or without access; ``FORBIDDEN`` for a caller who can see the
         project but lacks the level, or an agent on a route for people, or a source
@@ -244,6 +247,7 @@ async def require_project(
         raise not_found()
 
     def resolve() -> FactoryCaller:
+        from_agent = request_from_agent(request)
         caller = project_access(
             factory,
             project_id,
@@ -252,8 +256,8 @@ async def require_project(
             owner_only=owner_only,
             active=active,
             cleanup=cleanup,
+            board=board and not from_agent,
         )
-        from_agent = request_from_agent(request)
         if human_only and from_agent:
             raise OmnigentError(
                 "Only a person can do this, not an agent", code=ErrorCode.FORBIDDEN
@@ -339,7 +343,7 @@ async def require_project(
                     code=ErrorCode.FORBIDDEN,
                 )
             return resolved
-        return FactoryCaller(user_id, caller.project, level)
+        return caller
 
     return await asyncio.to_thread(resolve)
 
@@ -377,8 +381,10 @@ def gated_project(
 def may_read_project(
     factory: FactoryRuntime, project: Project, is_active: bool, user_id: str | None
 ) -> bool:
-    """Whether *user_id* may read *project*, given :func:`gated_project`'s answer."""
+    """Whether *user_id* may watch tickets, given :func:`gated_project`'s answer."""
     level = factory.project_level(project, user_id, known_active=is_active)
+    if level is None and is_active:
+        level = factory.board_link_level(project, user_id)
     return level is not None and level >= LEVEL_READ
 
 
@@ -391,6 +397,7 @@ def project_access(
     owner_only: bool = False,
     active: bool = True,
     cleanup: bool = False,
+    board: bool = False,
     project: Project | None = None,
 ) -> FactoryCaller:
     """Resolve project access for HTTP and browser updates, without caching grants."""
@@ -405,6 +412,9 @@ def project_access(
             if cleanup
             else factory.project_level(project, user_id, known_active=active and is_active)
         )
+    board_only = level is None and board and is_active and not owner_only and not cleanup
+    if board_only:
+        level = factory.board_link_level(project, user_id)
     if level is None:
         raise not_found()
     if level < min_level:
@@ -412,4 +422,4 @@ def project_access(
             f"This needs {LEVEL_NAMES[min_level]} access to the project",
             code=ErrorCode.FORBIDDEN,
         )
-    return FactoryCaller(user_id, project, level)
+    return FactoryCaller(user_id, project, level, board_only=board_only)

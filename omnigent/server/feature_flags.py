@@ -102,6 +102,7 @@ class Feature(StrEnum):
     PULL_REQUEST_OPEN_IN_OMNIGENT = "pull_request_open_in_omnigent"
     PULL_REQUEST_METADATA_SDK = "pull_request_metadata_sdk"
     FACTORY = "factory"
+    FACTORY_BOARD_LINKS = "factory_board_links"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
     FACTORY_OUTBOX_ELECTION = "factory_outbox_election"
     FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
@@ -807,6 +808,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.30.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_BOARD_LINKS,
+        description="Let signed-in users view or edit Factory tickets by board link",
+        owner="server",
+        review_by_release="0.33.0",
         frontend_visible=False,
     ),
     FeatureDefinition(

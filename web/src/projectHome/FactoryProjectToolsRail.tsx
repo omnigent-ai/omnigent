@@ -149,8 +149,12 @@ export function FactoryProjectToolsRail({
     resolvedSharedProjectId(shared);
   // Wider screens open the Lead from here, so the board view reads the roster; phones use
   // the header's button instead.
+  const tools = FACTORY_PROJECT_TOOLS.filter(
+    (tool) => tool.available && !unavailableTools.has(tool.id),
+  );
+  const hideRail = phone || tools.length === 0;
   const leadToggle = useProjectLeadToggle(projectId ?? "", {
-    enabled: Boolean(projectId) && !phone && !search.has("tab"),
+    enabled: Boolean(projectId) && !hideRail && !search.has("tab"),
     onOpen: onLeadOpen,
   });
   const { lead } = leadToggle;
@@ -165,9 +169,6 @@ export function FactoryProjectToolsRail({
     enabled: false,
   });
   const panelId = useId();
-  const tools = FACTORY_PROJECT_TOOLS.filter(
-    (tool) => tool.available && !unavailableTools.has(tool.id),
-  );
   const activeTool = tools.find((tool) => tool.id === selectedTool);
   // The roving tab stop follows focus; until a tab is focused, it's the open tool's tab.
   const [focusedTab, setFocusedTab] = useState<number | null>(null);
@@ -186,7 +187,7 @@ export function FactoryProjectToolsRail({
       label: "Resize project tools panel",
     },
   );
-  const columnWidth = phone ? null : `calc(${resize.panelWidth ?? 0}px + ${TABS_WIDTH})`;
+  const columnWidth = hideRail ? null : `calc(${resize.panelWidth ?? 0}px + ${TABS_WIDTH})`;
   const setColumnWidth = useProjectToolsColumnStore((state) => state.setWidth);
   useLayoutEffect(() => setColumnWidth(columnWidth), [columnWidth, setColumnWidth]);
   useLayoutEffect(() => () => setColumnWidth(null), [setColumnWidth]);
@@ -207,7 +208,7 @@ export function FactoryProjectToolsRail({
     buttons?.[next]?.focus();
   }
 
-  const tabs = phone ? null : (
+  const tabs = hideRail ? null : (
     <div
       ref={tabsRef}
       // Collapsed, the tabs carry the sidebar's left edge; an open panel carries it otherwise.

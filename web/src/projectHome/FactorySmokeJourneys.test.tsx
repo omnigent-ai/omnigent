@@ -19,6 +19,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, resolveServerInfo, type ServerInfo } from "@/lib/capabilities";
 import {
   factoryKeys,
+  type FactoryBoardLink,
   type FactoryShare,
   type FactoryShareLevel,
   type FactoryStage,
@@ -211,6 +212,7 @@ function serve({
     outputs: [] as { url: string }[],
     statuses: null as TicketPullRequestRead[] | null,
     shares: [] as FactoryShare[],
+    boardLink: undefined as FactoryBoardLink | undefined,
     grantableLevels: undefined as FactoryShareLevel[] | undefined,
     links: [...links],
     connections: {
@@ -501,7 +503,15 @@ function serve({
     )
       return json(page([]));
     if (path === `${PROJECT}/factory/shares`)
-      return json({ ...page(state.shares), grantable_levels: state.grantableLevels });
+      return json({
+        ...page(state.shares),
+        grantable_levels: state.grantableLevels,
+        board_link: state.boardLink,
+      });
+    if (path === `${PROJECT}/factory/board-link` && method === "PUT" && state.boardLink) {
+      state.boardLink = { ...state.boardLink, level: body.level };
+      return json(state.boardLink);
+    }
     if (path.startsWith(`${PROJECT}/factory/shares/`)) {
       await state.shareGate;
       if (state.refuseShare)
@@ -3310,6 +3320,55 @@ it("keeps ticket search through permission changes and a phone header remount", 
   expect(phoneControls.getByRole("button", { name: "Search tickets" })).toHaveFocus();
 });
 
+it("shares the board by link without selecting people and keeps named grants when disabled", async () => {
+  const server = serve();
+  server.boardLink = { level: null, grantable_levels: ["viewer", "editor"] };
+  server.shares = [{ user_id: PERSON, level: "manager", factory_enabled: true }];
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  setOmnigentHostConfig({ transformShareLink: (path) => `https://host.example/app?o=42#${path}` });
+  await resolveIdentity();
+  mount(<ShareOpener />, "/projects/Payments?tab=rules&rules_section=people");
+  fireEvent.click(screen.getByRole("button", { name: "Share" }));
+  const selector = await screen.findByRole("combobox", { name: "Board link access" });
+  const copy = screen.getByRole("button", { name: "Copy link" });
+  expect(copy).toBeDisabled();
+  fireEvent.click(selector);
+  expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+    "Off",
+    "Viewer",
+    "Editor",
+  ]);
+  fireEvent.click(screen.getByRole("option", { name: "Editor" }));
+  await waitFor(() => expect(copy).toBeEnabled());
+  fireEvent.click(copy);
+  expect(writeText).toHaveBeenCalledWith(
+    `https://host.example/app?o=42#/projects/Payments?projectId=${PROJECT_ID}`,
+  );
+  expect(server.boardLink.level).toBe("editor");
+  fireEvent.click(selector);
+  fireEvent.click(screen.getByRole("option", { name: "Off" }));
+  await waitFor(() => expect(selector).toHaveTextContent("Off"));
+  expect(copy).toBeDisabled();
+  expect(server.boardLink.level).toBeNull();
+  expect(server.shares).toEqual([{ user_id: PERSON, level: "manager", factory_enabled: true }]);
+});
+
+it("lets a manager revoke a stored link when the server stops allowing new links", async () => {
+  const server = serve();
+  server.boardLink = { level: "editor", grantable_levels: [] };
+  await resolveIdentity();
+  mount(<ShareOpener owner={false} />);
+  fireEvent.click(screen.getByRole("button", { name: "Share" }));
+  const selector = await screen.findByRole("combobox", { name: "Board link access" });
+  expect(screen.getByRole("button", { name: "Copy link" })).toBeDisabled();
+  fireEvent.click(selector);
+  expect(screen.getByRole("option", { name: "Editor" })).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(screen.getByRole("option", { name: "Off" }));
+  await waitFor(() => expect(selector).not.toBeInTheDocument());
+  expect(server.boardLink.level).toBeNull();
+});
+
 it.each<{ levels?: FactoryShareLevel[]; owner: boolean; checkLayout?: boolean }>([
   { owner: true, checkLayout: true },
   { levels: ["viewer"], owner: true },
@@ -3335,6 +3394,8 @@ it.each<{ levels?: FactoryShareLevel[]; owner: boolean; checkLayout?: boolean }>
     await within(dialog).findByText(PERSON);
     expect(within(dialog).queryByText(/^(The project owner|You|Owner)$/)).toBeNull();
     if (checkLayout) {
+      // A server that predates link support offers only individual grants.
+      expect(within(dialog).queryByLabelText("Board link access")).toBeNull();
       expect(dialog).toHaveClass("flex", "flex-col", "max-h-[min(85dvh,40rem)]");
       expect(dialog).not.toHaveClass("grid");
       expect(dialog).not.toHaveClass("overflow-hidden");

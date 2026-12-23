@@ -1,3 +1,4 @@
+import { createContext } from "react";
 import { queryOptions, useQuery } from "@tanstack/react-query";
 import { useProjects, useProjectNameResolution } from "@/hooks/useConversations";
 import { isFeatureEnabled } from "@/lib/capabilities";
@@ -88,10 +89,13 @@ export async function readFactorySettings(projectId: string) {
   }
 }
 
+export const BoardOnlyContext = createContext(false);
+
 /** Resolve the name-based project route, then let the server decide its Factory opt-in. */
 export function useFactoryProject(projectName: string): {
   projectId: string | null;
   canEdit: boolean;
+  boardOnly: boolean;
   /** Beta availability from the existing Factory settings read. */
   betaAvailable?: boolean;
   /** Whether the server reports `home_space_id` on owner Factory settings. */
@@ -146,6 +150,7 @@ export function useFactoryProject(projectName: string): {
   const denied = isLastingRefusal(settings.error);
   return {
     owner: ownProject !== undefined,
+    boardOnly: settings.data?.board_only === true,
     betaAvailable: featureOn && !denied && settings.data?.beta_available === true,
     homeSpaceSupported:
       featureOn && !denied && settings.data !== undefined && "home_space_id" in settings.data,

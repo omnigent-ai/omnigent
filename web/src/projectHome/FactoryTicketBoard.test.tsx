@@ -4213,6 +4213,33 @@ describe("Factory board cursor and draft handling", () => {
     },
   );
 
+  it.each([LEVEL_READ, LEVEL_EDIT])(
+    "opens an unlisted board by link at level %s without project controls",
+    async (level) => {
+      const requests = serve({
+        owned: false,
+        level,
+        betaAvailable: false,
+        extraSettings: () => ({ board_only: true }),
+      });
+      renderHome(false, `/projects/Payments?projectId=${PROJECT_ID}&lead=open`, {
+        factoryAvailable: true,
+      });
+      fireEvent.click(await screen.findByRole("link", { name: /Fix the login redirect/ }));
+      await screen.findByText("Seen on staging too.");
+      expect(screen.getByTestId("location")).toHaveTextContent(`projectId=${PROJECT_ID}`);
+      expect(screen.queryByRole("tablist", { name: "Project tools" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Attach media" })).toBeNull();
+      expect(!!screen.queryByRole("textbox", { name: "Comment" })).toBe(level === LEVEL_EDIT);
+      expect(!!screen.queryByRole("button", { name: "New ticket" })).toBe(level === LEVEL_EDIT);
+      expect(
+        requests.filter(({ path }) =>
+          /\/(shared-projects|identities|attachments|sign-offs)$/.test(path),
+        ),
+      ).toEqual([]);
+    },
+  );
+
   it("allows personal filing only after a shared-name lookup confirms no match", async () => {
     let finish!: (reply: Reply) => void;
     const response = new Promise<Reply>((resolve) => {
