@@ -1368,6 +1368,30 @@ it("board push discovers a new ticket without a detail GET", async () => {
   expect(detailReads() - details).toBe(0);
 });
 
+it("board push treats a deleted ticket as a full refresh", async () => {
+  const { server, sockets, boardReads, detailReads, client } = await mountPushBoard(true, false);
+  const before = boardReads();
+  const details = detailReads();
+  const groupKey = [...factoryKeys.boardView(PROJECT_ID, null, {}), "group", "kind"];
+  client.setQueryData(groupKey, { groups: [] });
+  server.lanePages.set(`${server.ticket.stage_id}:`, { data: [], next_cursor: null });
+  act(() =>
+    sockets[0].frame({
+      type: "board_ticket_changed",
+      project_id: PROJECT_ID,
+      tickets: [{ id: server.ticket.id, stage_id: null }],
+    }),
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(2100);
+  });
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(screen.queryAllByTestId("factory-ticket-card")).toHaveLength(0);
+  expect(boardReads() - before).toBe(7);
+  expect(detailReads() - details).toBe(0);
+  expect(client.getQueryState(groupKey)?.isInvalidated).toBe(true);
+});
+
 it.each([5, 6, 50])("board push refreshes a %s-id frame without ticket lookups", async (count) => {
   const { sockets, server, boardReads, detailReads, client } = await mountPushBoard(true, false);
   const before = boardReads();
@@ -1411,6 +1435,7 @@ it.each([1, 50])("board push refreshes %s changed IDs across 20 paginated lanes"
     id: `changed-${index}`,
     stage_id: String(lanes[(index + 1) % lanes.length].queryKey[kindIndex + 1]),
   }));
+  const expectedByStage = new Map<string, Ticket[]>();
   for (const [laneIndex, lane] of lanes.entries()) {
     const original = lane.state.data as {
       pages: { tickets: Ticket[]; next_cursor: string | null }[];
@@ -1437,6 +1462,42 @@ it.each([1, 50])("board push refreshes %s changed IDs across 20 paginated lanes"
       }),
     );
     client.setQueryData(lane.queryKey, { pages, pageParams });
+    expectedByStage.set(
+      stage,
+      pages.flatMap((lanePage) => lanePage.tickets),
+    );
+  }
+  // Shift membership across page boundaries. Old cursor responses stay in the fake so
+  // reusing them would duplicate the moved card and lose the newly shifted cards.
+  for (const change of changes.slice(0, count)) {
+    for (const [stage, tickets] of expectedByStage) {
+      expectedByStage.set(
+        stage,
+        tickets.filter((ticket) => ticket.id !== change.id),
+      );
+    }
+    expectedByStage.get(change.stage_id)!.unshift({
+      ...server.ticket,
+      id: change.id,
+      stage_id: change.stage_id,
+    });
+  }
+  const affected = new Set(
+    changes
+      .slice(0, count)
+      .flatMap((change, index) => [
+        change.stage_id,
+        String(lanes[index % lanes.length].queryKey[kindIndex + 1]),
+      ]),
+  );
+  for (const [stage, tickets] of expectedByStage) {
+    if (count <= 5 && !affected.has(stage)) continue;
+    tickets.forEach((ticket, index) => {
+      server.lanePages.set(`${stage}:${index === 0 ? "" : `fresh-${stage}-${index}`}`, {
+        data: [ticket],
+        next_cursor: index + 1 < tickets.length ? `fresh-${stage}-${index + 1}` : null,
+      });
+    });
   }
   const before = boardReads();
   const details = detailReads();
@@ -1461,18 +1522,32 @@ it.each([1, 50])("board push refreshes %s changed IDs across 20 paginated lanes"
     await vi.advanceTimersByTimeAsync(2100);
   });
   await waitFor(() => expect(client.isFetching()).toBe(0));
-  expect(boardReads() - before).toBe(count === 50 ? 181 : 7);
+  const expectedPages = [...expectedByStage]
+    .filter(([stage]) => count === 50 || affected.has(stage))
+    .reduce((total, [, tickets]) => total + tickets.length, 0);
+  expect(boardReads() - before).toBe(1 + 2 * expectedPages);
   expect(detailReads() - details).toBe(0);
   const fetched = server.ticketQueries.slice(queries);
-  expect(fetched).toHaveLength(count === 50 ? 90 : 3);
-  expect(fetched.filter((query) => query.get("after")?.startsWith("untouched-"))).toHaveLength(
-    count === 50 ? 20 : 0,
-  );
+  expect(fetched).toHaveLength(expectedPages);
+  expect(fetched.filter((query) => query.get("after")?.startsWith("untouched-"))).toHaveLength(0);
   expect(otherQueries.map((query) => query.state.dataUpdatedAt)).toEqual(updates);
   expect(client.getQueryState(groupKey)?.isInvalidated).toBe(count === 50);
-  for (const [index, lane] of lanes.entries()) {
+  const expectedIds = [...expectedByStage.values()].flatMap((tickets) =>
+    tickets.map((ticket) => ticket.id),
+  );
+  const renderedIds = screen
+    .getAllByTestId("factory-ticket-card")
+    .map((card) =>
+      new URL(card.getAttribute("href")!, "http://example.test").searchParams.get("ticket"),
+    );
+  expect(renderedIds.sort()).toEqual(expectedIds.sort());
+  expect(new Set(renderedIds).size).toBe(renderedIds.length);
+  for (const lane of lanes) {
+    const stage = String(lane.queryKey[kindIndex + 1]);
     const data = client.getQueryData(lane.queryKey) as { pages: { tickets: Ticket[] }[] };
-    expect(data.pages.at(-1)?.tickets[0].id).toBe(`untouched-${index}`);
+    expect(data.pages.flatMap((lanePage) => lanePage.tickets.map((ticket) => ticket.id))).toEqual(
+      expectedByStage.get(stage)!.map((ticket) => ticket.id),
+    );
   }
 });
 

@@ -1,12 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import {
-  useQueryClient,
-  type QueryClient,
-  type QueryFilters,
-  type Query,
-  type QueryFunction,
-  type InfiniteData,
-} from "@tanstack/react-query";
+import { useQueryClient, type QueryClient, type QueryFilters } from "@tanstack/react-query";
 import { factoryKeys, type Ticket, type TicketSignOffs } from "@/lib/factoryApi";
 import {
   factoryUpdatesSocket,
@@ -37,51 +30,9 @@ export function refreshApprovalDecisions(
   void client.cancelQueries(filter).then(() => client.invalidateQueries(filter));
 }
 
-interface BoardPage {
-  tickets: Ticket[];
-}
 interface BoardChange {
   id: string;
   stage_id: string | null;
-}
-
-/** Preserve loaded cursors and refetch only pages a hint can affect. */
-async function refreshLane(
-  client: QueryClient,
-  query: Query,
-  ids: ReadonlySet<string>,
-  signal: AbortSignal,
-) {
-  const data = query.state.data as InfiniteData<BoardPage> | undefined;
-  const queryFn = query.options.queryFn;
-  if (!data || typeof queryFn !== "function") return;
-  const fetchPage = queryFn as QueryFunction<BoardPage, readonly unknown[], unknown>;
-  const pages = await Promise.all(
-    data.pages.map((page, index) =>
-      index === 0 || page.tickets.some((ticket) => ids.has(ticket.id))
-        ? fetchPage({
-            client,
-            queryKey: query.queryKey,
-            signal,
-            meta: query.meta,
-            pageParam: data.pageParams[index],
-            direction: "forward",
-          })
-        : page,
-    ),
-  );
-  if (signal.aborted) return;
-  client.setQueryData<InfiniteData<BoardPage>>(query.queryKey, (current) => {
-    if (!current) return current;
-    return {
-      ...current,
-      pages: current.pages.map((page, index) => {
-        // A concurrent pagination or normal refetch keeps its newer result.
-        const original = data.pageParams.indexOf(current.pageParams[index]);
-        return original >= 0 && page === data.pages[original] ? pages[original] : page;
-      }),
-    };
-  });
 }
 
 /** Keep the displayed board's route and optional push subscription together. */
@@ -118,7 +69,6 @@ export function useFactoryUpdatesProject(
     let pending: Map<string, string | null> | null | undefined;
     let flushing = false;
     let disposed = false;
-    const refreshController = new AbortController();
     const sessionFacts = new Map<string, string>();
     const pages = (data: unknown): Ticket[] =>
       (data as { pages?: { tickets?: Ticket[] }[] } | undefined)?.pages?.flatMap(
@@ -129,7 +79,12 @@ export function useFactoryUpdatesProject(
     };
     const schedule = (tickets: BoardChange[] | null, authoritative = true) => {
       if (document.visibilityState === "hidden") return;
-      if (tickets === null || tickets.length > 5) pending = null;
+      if (
+        tickets === null ||
+        tickets.length > 5 ||
+        tickets.some((ticket) => ticket.stage_id === null)
+      )
+        pending = null;
       else if (pending !== null) {
         pending ??= new Map();
         for (const ticket of tickets) {
@@ -168,18 +123,8 @@ export function useFactoryUpdatesProject(
         };
         await client.cancelQueries(filter);
         if (disposed) return;
-        await client.invalidateQueries({ ...filter, refetchType: "none" });
-        await Promise.allSettled(
-          client
-            .getQueryCache()
-            .findAll(filter)
-            .filter((query) => query.isActive())
-            .map((query) =>
-              query.queryKey[kindIndex] === "lane"
-                ? refreshLane(client, query, ids, refreshController.signal)
-                : query.fetch(),
-            ),
-        );
+        // Infinite queries rebuild every loaded page with fresh cursors after membership shifts.
+        await client.invalidateQueries(filter, { cancelRefetch: false });
       } finally {
         flushing = false;
         if (!disposed && pending !== undefined) arm();
@@ -281,7 +226,6 @@ export function useFactoryUpdatesProject(
     const stop = showFactoryProject(projectId, onFrame);
     return () => {
       disposed = true;
-      refreshController.abort();
       clearTimeout(timer);
       stopSessions();
       stopStatus();

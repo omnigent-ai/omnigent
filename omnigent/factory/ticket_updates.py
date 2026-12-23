@@ -30,6 +30,7 @@ from omnigent.debug_logging import current_user_id_scope, set_current_user_id
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import (
     FactoryAccess,
+    FactoryCaller,
     gated_project,
     may_read_project,
     project_access,
@@ -37,6 +38,7 @@ from omnigent.factory.access import (
 from omnigent.factory.board_scan import seconds_or_off
 from omnigent.factory.runtime import FactoryRuntime, TicketActivityHint, factory_background_context
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, parse_id
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server.feature_flags import Feature, deployment_gate_enabled
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.stores.project_store import APPROVAL_MEMBERSHIP
@@ -95,42 +97,51 @@ class SocketBoard:
         self._active = False
         self._owner: str | None = None
         self._ids: dict[str, str | None] | None = {}
-        self._reauthorize = False
         self._wake = asyncio.Event()
         self._timer: asyncio.TimerHandle | None = None
+        self._lifecycle = asyncio.Lock()
 
     def _allowed(self) -> bool:
         return deployment_gate_enabled(self._enabled, "factory_board_push") and (
             not self._active or self._runtime.enabled_for(self._owner)
         )
 
-    def _authorize(self) -> tuple[bool, str | None]:
-        if self._project_id is None:
-            return False, None
+    def _authorize(self) -> FactoryCaller | None:
+        if self._project_id is None or not self._allowed():
+            return None
         try:
             caller = project_access(self._runtime, self._project_id, self._user_id)
+            return caller if self._allowed() else None
         except OmnigentError:
-            return False, None
-        return True, caller.project.user_id
+            return None
 
-    async def watch(self, message: dict[str, Any]) -> bool:
+    async def watch(
+        self, message: dict[str, Any], authorizations: dict[str, FactoryCaller | None]
+    ) -> bool:
         if "board" not in message:
             return False
-        if message["board"] is not True or self._project_id is None:
-            self.close()
-            return False
-        if not await asyncio.to_thread(self._allowed):
-            self.close()
-            return False
-        if self._active:
+        async with self._lifecycle:
+            if message["board"] is not True or self._project_id is None:
+                await self._close()
+                return False
+            if not await asyncio.to_thread(self._allowed):
+                await self._close()
+                return False
+            caller = await asyncio.to_thread(self._authorize)
+            authorizations[self._project_id] = caller
+            if caller is None:
+                await self._close()
+                return False
+            self._owner = caller.project.user_id
+            if not self._active:
+                self._active = True
+                # Join registration before cancellation lets teardown remove the listener.
+                await to_thread_joined(
+                    self._runtime.watch_ticket_activity,
+                    self._hinted,
+                    {(self._workspace, self._project_id)},
+                )
             return True
-        authorized, owner = await asyncio.to_thread(self._authorize)
-        if not authorized or not await asyncio.to_thread(self._allowed):
-            return False
-        self._owner = owner
-        self._active = True
-        self._runtime.watch_ticket_activity(self._hinted, {(self._workspace, self._project_id)})
-        return True
 
     def _hinted(self, hint: TicketActivityHint) -> None:
         if hint.workspace_id == self._workspace:
@@ -144,7 +155,6 @@ class SocketBoard:
             return
         if hint.ticket_ids is None or hint.ticket_stages is None:
             self._ids = None
-            self._reauthorize = True
         elif self._ids is not None:
             for ticket_id in islice(hint.ticket_ids, BOARD_TICKET_IDS_MAX + 1):
                 if ticket_id not in hint.ticket_stages:
@@ -166,22 +176,14 @@ class SocketBoard:
         return self._wake.is_set()
 
     async def frame(self) -> dict[str, Any] | None:
-        # Access hints arriving while authorization runs must be checked too.
-        while True:
-            allowed = await asyncio.to_thread(self._allowed)
-            if not self._active or not allowed:
-                self.close()
-                return None
-            if not self._reauthorize:
-                break
-            self._reauthorize = False
-            authorized, owner = await asyncio.to_thread(self._authorize)
-            if not authorized:
-                self.close()
-                return None
-            self._owner = owner
+        # Capture one batch before the read; hints arriving during it form the next batch.
         ids, self._ids = self._ids, {}
         self._wake.clear()
+        caller = await asyncio.to_thread(self._authorize)
+        if not self._active or caller is None:
+            await self.close()
+            return None
+        self._owner = caller.project.user_id
         return {
             "type": "board_ticket_changed",
             "project_id": self._project_id,
@@ -194,19 +196,22 @@ class SocketBoard:
 
     async def check_gate(self) -> bool:
         if self._active and not await asyncio.to_thread(self._allowed):
-            self.close()
+            await self.close()
             return True
         return False
 
-    def close(self) -> None:
+    async def close(self) -> None:
+        async with self._lifecycle:
+            await self._close()
+
+    async def _close(self) -> None:
         if self._active:
-            self._runtime.watch_ticket_activity(self._hinted, ())
-        self._active = False
+            self._active = False
+            await to_thread_joined(self._runtime.watch_ticket_activity, self._hinted, ())
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
         self._ids = {}
-        self._reauthorize = False
         self._wake.clear()
 
 
@@ -368,7 +373,11 @@ class SocketTickets:
         return projects
 
     async def frames(
-        self, *, snapshot: bool = False, read: bool = True
+        self,
+        *,
+        snapshot: bool = False,
+        read: bool = True,
+        authorizations: dict[str, FactoryCaller | None] | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Frames for watched tickets whose position moved or that went away.
 
@@ -383,7 +392,7 @@ class SocketTickets:
                 if read:
                     try:
                         positions, owner, membership = await asyncio.to_thread(
-                            self._read_positions, project_id, ticket_ids
+                            self._read_positions, project_id, ticket_ids, authorizations
                         )
                     except Exception as error:
                         if self.sweep_mode and project_id not in self._owners:
@@ -435,7 +444,10 @@ class SocketTickets:
                 self._swept = {}
 
     def _read_positions(
-        self, project_id: str, ticket_ids: list[str]
+        self,
+        project_id: str,
+        ticket_ids: list[str],
+        authorizations: dict[str, FactoryCaller | None] | None = None,
     ) -> tuple[dict[str, int], str | _Unknown | None, str | None]:
         """Positions of *ticket_ids*, and the owner the access check saw.
 
@@ -445,7 +457,12 @@ class SocketTickets:
         wait for a write.
         """
         try:
-            caller = project_access(self._runtime, project_id, self._user_id)
+            if authorizations is not None and project_id in authorizations:
+                caller = authorizations[project_id]
+                if caller is None:
+                    return {}, UNKNOWN_OWNER, None
+            else:
+                caller = project_access(self._runtime, project_id, self._user_id)
         except OmnigentError as error:
             if error.code != ErrorCode.NOT_FOUND:
                 raise
@@ -890,8 +907,15 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
             await websocket.send_text(json.dumps(frame))
             last_sent = time.monotonic()
 
-        async def emit(*, snapshot: bool = False, read: bool = True) -> None:
-            async with contextlib.aclosing(tickets.frames(snapshot=snapshot, read=read)) as frames:
+        async def emit(
+            *,
+            snapshot: bool = False,
+            read: bool = True,
+            authorizations: dict[str, FactoryCaller | None] | None = None,
+        ) -> None:
+            async with contextlib.aclosing(
+                tickets.frames(snapshot=snapshot, read=read, authorizations=authorizations)
+            ) as frames:
                 async for frame in frames:
                     await send(frame)
 
@@ -904,7 +928,8 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                 if not isinstance(message, dict) or message.get("type") != "watch":
                     continue
                 async with emit_lock:
-                    board_active = await board.watch(message)
+                    authorizations: dict[str, FactoryCaller | None] = {}
+                    board_active = await board.watch(message, authorizations)
                     if "board" in message:
                         await send(
                             {
@@ -916,7 +941,7 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                     # Acknowledge the watch before its ticket watermarks, as on the session socket.
                     await send({"type": "snapshot", "items": []})
                     if tickets.watch(message):
-                        await emit(snapshot=True)
+                        await emit(snapshot=True, authorizations=authorizations)
                 await rejoin()
 
         sweep = _sweep_for(websocket.app.state)
@@ -1023,12 +1048,12 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                 elif error is not None and not isinstance(error, WebSocketDisconnect):
                     _logger.warning("Factory updates task failed", exc_info=error)
         finally:
-            board.close()
-            sweep.leave(tickets)
-            tickets.close()
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            await board.close()
+            sweep.leave(tickets)
+            tickets.close()
             with contextlib.suppress(RuntimeError):
                 await websocket.close(code=close_code)
 

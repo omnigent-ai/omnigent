@@ -160,15 +160,21 @@ on its existing 30 s clock (owners with Spaces on only), so the Home tab appears
 30 seconds without a reload. A shared project gets no Home space guidance from the Lead.
 The default-off `factory_board_push` flag lets a visible board subscribe to
 coalesced project ticket changes, including changes outside its loaded pages.
-The server checks project access before subscribing and on access hints; revoked
-subscriptions stop. Hints carry stages from the completed write without reading tickets.
+The server checks project access before subscribing and before each coalesced batch; revoked
+subscriptions stop even if an access hint is lost. Each batch performs one bounded access
+check off the event loop (with SQL sharing, three reads for a shared viewer, two for the owner).
+The existing
+30-second heartbeat checks live flags off the event loop without SQL and stops disabled
+subscriptions. Hints carry stages from the completed write without reading tickets.
 The client debounces changes for one second and finishes each batch before starting another.
-For up to five distinct IDs, it refreshes the stage summary and the first and containing
-pages of source/destination lanes. Each ordinary lane page reads tickets and read-state;
-a comment typically costs three HTTP requests and a stage move five. Small hints leave
+For up to five distinct IDs, it refreshes the stage summary and every loaded page of affected
+source/destination lanes, rebuilding cursors sequentially to keep page boundaries coherent.
+Each ordinary lane page reads tickets and read-state; a single-page comment typically costs
+three HTTP requests and a single-page stage move five. Small hints leave
 search and grouped views unchanged until another reconciliation.
 More than five IDs in a frame or accumulated batch, overflow, project-wide or stage-unknown
-hints cause one full active-board refresh. That reads all loaded pages, including active
+hints, including deletion hints with a null stage, cause one full active-board refresh.
+That reads all loaded pages, including active
 search and grouped queries; its cost grows with loaded pages and groups, with no fixed
 request ceiling. It performs no per-ticket GETs. Cross-replica delivery depends on the
 existing ticket-activity forwarding configuration (`factory_ticket_activity_forward` and
