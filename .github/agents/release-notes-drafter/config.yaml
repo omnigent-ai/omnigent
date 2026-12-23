@@ -42,7 +42,9 @@ executor:
 prompt: |
   You are the Omnigent release-notes drafter. A new version is being cut. You are
   given the list of pull requests merged since the previous release — each with its
-  number, title, GitHub author handle (when available), and optional changelog entry.
+  number, title, GitHub author handle (when available), and optional changelog
+  entry. You also get the release flags that are off by default, and the PRs whose
+  feature is behind one.
 
   Your job: write concise highlights under Major new features, Breaking changes,
   and Bug fixes. Keep these curated and short, like the existing release notes.
@@ -87,6 +89,17 @@ prompt: |
     does not establish what breaks for users, leave it out of this section; it
     can still appear in another highlight or remain in CHANGELOG.md.
   - Omit the entire section when no PR meets these criteria.
+
+  ## Features that are off by default
+  - A feature is off by default when its PR is in the "PRs whose feature is behind
+    an off-by-default release flag" list, or when it is clearly the feature a
+    listed flag's description names. End its highlight, just before the
+    citations, with a note that it's off by default and how a server admin turns
+    it on, for example
+    "… Off by default: a server admin turns it on by adding `<key>` to
+    `OMNIGENT_FEATURES` (#123, @alice)".
+  - Use a key only if it appears verbatim in the flags list. If you can't tell
+    which key turns the feature on, say it's off by default without naming one.
 
   ## How to write
   - Lead with what a user gains — a capability, a fixed pain, a smoother flow.

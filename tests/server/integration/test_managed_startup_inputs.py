@@ -19,11 +19,13 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
+from sqlalchemy import event
 from starlette.datastructures import Headers
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.entities.conversation import ErrorData, MessageData, NewConversationItem
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
+from omnigent.errors import OmnigentError
 from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT, CODEX_NATIVE_CODING_AGENT
 from omnigent.host.frames import HostHelloFrame
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
@@ -32,7 +34,7 @@ from omnigent.runtime import pending_inputs
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.feature_flags import resolve_feature_flags
-from omnigent.server.managed_hosts import parse_sandbox_config
+from omnigent.server.managed_hosts import new_move_claim, parse_sandbox_config
 from omnigent.server.routes._sessions.helpers import _HostLaunchAttempt
 from omnigent.server.routes.sessions import routes_core
 from omnigent.server.scheduled.telemetry import scheduled_run_scope
@@ -48,12 +50,14 @@ from omnigent.server.startup_inputs import (
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
-from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+from omnigent.stores.conversation_store import MAX_PENDING_INPUTS, PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.polling import poll_until_async
+from tests._helpers.saved_inputs import seed_saved_inputs
+from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
 from tests.server.helpers import (
     RecordingRunner,
@@ -162,6 +166,181 @@ async def _create(env: _Env, *, name: str = "startup-probe", **options: Any) -> 
     )
     assert response.status_code == 201, response.text
     return response.json()["id"]
+
+
+@pytest.mark.parametrize(
+    "case", ["failed", "cancelled", "settle", "retry", "ceiling", "snapshot", "flag_off"]
+)
+async def test_saved_queue_admission_matches_visible_waiting_inputs(
+    teardown_env: _Env, case: str
+) -> None:
+    # This real-store journey guards hidden leftovers filling admission while the view is empty.
+    env = teardown_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "" if case == "flag_off" else "saved_message_delivery"}
+    )
+    cancelled = case in {"cancelled", "settle"}
+    agent = await create_test_agent(env.client)
+    session_id = env.conv_store.create_conversation(
+        agent_id=agent["id"],
+        runner_id=new_move_claim(),
+        labels={STARTUP_LABEL: "cancelled" if cancelled else "pending"},
+    ).id
+
+    def saved(status: str) -> NewConversationItem:
+        return NewConversationItem(
+            type="message",
+            response_id=PENDING_INPUT_RESPONSE_ID,
+            status=status,
+            stable_id=uuid4().hex,
+            data=MessageData(**_INPUT["data"]),
+        )
+
+    startup = env.app.state.startup_inputs
+    if case == "flag_off":
+        with recorded_statements(engines=[env.conv_store._conv_engine]) as statements:
+            accepted = env.conv_store.append(session_id, [saved("in_progress")])[0]
+        appends = [
+            sql
+            for sql in statements
+            if sql.lstrip().upper().startswith(("SELECT", "INSERT", "UPDATE", "DELETE"))
+        ]
+        assert len(appends) == 7, statements
+        assert env.conv_store.transition_pending_input(
+            session_id, accepted.id, expected="in_progress", status="failed"
+        )
+        failures = env.conv_store.list_pending_inputs(session_id)
+        failures.extend(
+            env.conv_store.append(
+                session_id, [saved("failed") for _ in range(MAX_PENDING_INPUTS - 1)]
+            )
+        )
+        with recorded_statements(engines=[env.conv_store._conv_engine]) as statements:
+            with pytest.raises(OmnigentError, match="Undelivered messages are piling up"):
+                env.conv_store.append(session_id, [saved("in_progress")])
+        counts = [sql for sql in statements if "count(" in sql and "conversation_items" in sql]
+        assert len(counts) == 1, statements
+        assert not any(sql.lstrip().upper().startswith("INSERT") for sql in statements)
+        assert env.conv_store.list_pending_inputs(session_id) == failures
+        env.app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "saved_message_delivery"}
+        )
+        with pytest.raises(OmnigentError, match="Undelivered messages are piling up"):
+            env.conv_store.append(session_id, [saved("in_progress")])
+        assert len(env.conv_store.list_pending_inputs(session_id)) == MAX_PENDING_INPUTS
+        return
+    if case == "retry":
+        # Concurrent retries must not overfill admission or strand settlement after failures.
+        failures = seed_saved_inputs(
+            env.conv_store, session_id, [saved("failed") for _ in range(101)]
+        )
+        seed_saved_inputs(
+            env.conv_store,
+            session_id,
+            [saved("in_progress") for _ in range(MAX_PENDING_INPUTS - 1)],
+        )
+        await asyncio.gather(startup.retry(session_id), startup.retry(session_id))
+        items = env.conv_store.list_pending_inputs(session_id)
+        assert sum(item.status == "in_progress" for item in items) == MAX_PENDING_INPUTS
+        assert env.conv_store.get_item(session_id, failures[0].id).status == "in_progress"
+        assert sum(item.status == "failed" for item in items) == 100
+        assert env.conv_store.settle_pending_inputs(session_id) == []
+        return
+    if case == "ceiling":
+        # A separate storage ceiling must refuse a send without losing failed user messages.
+        failures = env.conv_store.append(
+            session_id, [saved("failed") for _ in range(MAX_PENDING_INPUTS)]
+        )
+        response = await env.client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
+        assert response.status_code == 409, response.text
+        assert "Undelivered messages are piling up" in response.text
+        assert env.conv_store.list_pending_inputs(session_id) == failures
+        return
+    if case == "snapshot":
+        waiting = env.conv_store.append(session_id, [saved("in_progress")])
+        failures = []
+        budgets = []
+        divider_ids = []
+        for count in (0, 1, 3, 5, 6, 7, 199, 200):
+            if count == 200:
+                first = waiting.pop()
+                assert env.conv_store.transition_pending_input(
+                    session_id, first.id, expected="in_progress", status="failed"
+                )
+                failures.insert(0, first)
+            elif count:
+                failures.extend(
+                    seed_saved_inputs(
+                        env.conv_store,
+                        session_id,
+                        [saved("failed") for _ in range(count - len(failures))],
+                    )
+                )
+            if count == 5:
+                # A transcript item separates the first neighbor batch from the next.
+                divider = env.conv_store.append(
+                    session_id, [saved("completed").model_copy(update={"response_id": "history"})]
+                )[0]
+                divider_ids.append(divider.id)
+            assert pending_inputs.snapshot_for(session_id) == []
+            for enabled in (False, True) if count == 7 else (True,):
+                env.app.state.feature_flags = resolve_feature_flags(
+                    {"OMNIGENT_FEATURES": "saved_message_delivery" if enabled else ""}
+                )
+                with recorded_statements(engines=[env.conv_store._conv_engine]) as statements:
+                    response = await env.client.get(f"/v1/sessions/{session_id}")
+                assert response.status_code == 200, response.text
+                shown = response.json()["failed_inputs"]
+                assert len(shown) == count
+                assert [entry["pending_id"] for entry in shown] == [
+                    pending_inputs.make_pending_id(session_id, item.id) for item in failures
+                ]
+                if count == 7:
+                    for index, entry in enumerate(shown):
+                        assert entry["preceding_item_ids"] == (divider_ids if index >= 5 else [])
+                        assert entry["following_item_ids"] == (divider_ids if index < 5 else [])
+                assert [entry["pending_id"] for entry in response.json()["pending_inputs"]] == [
+                    pending_inputs.make_pending_id(session_id, item.id) for item in waiting
+                ]
+                if enabled:
+                    reads = sum(sql.lstrip().upper().startswith("SELECT") for sql in statements)
+                    snapshot_reads = 1 + int(count >= 100) + 2 * ((count + 4) // 5)
+                    budgets.append(reads - snapshot_reads)
+        assert len(set(budgets)) == 1, budgets
+        return
+
+    leftovers = env.conv_store.append(
+        session_id,
+        [saved("incomplete" if cancelled and index % 2 else "failed") for index in range(3)],
+    )
+    snapshot = await env.client.get(f"/v1/sessions/{session_id}")
+    assert snapshot.status_code == 200, snapshot.text
+    assert snapshot.json()["pending_inputs"] == []
+    accepted = await env.client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
+    assert accepted.status_code == 202, accepted.text
+    env.conv_store.append(
+        session_id,
+        [saved("in_progress") for _ in range(MAX_PENDING_INPUTS - len(leftovers) - 1)],
+    )
+    snapshot = await env.client.get(f"/v1/sessions/{session_id}")
+    assert snapshot.status_code == 200, snapshot.text
+    assert len(snapshot.json()["pending_inputs"]) == MAX_PENDING_INPUTS - len(leftovers)
+    refused = await env.client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
+    assert refused.status_code == 409, refused.text
+    assert "Undelivered messages are piling up" in refused.text
+    assert len(env.conv_store.list_pending_inputs(session_id)) == MAX_PENDING_INPUTS
+    if case == "settle":
+        # Cancellation covers the bounded saved set under one conversation lock.
+        with recorded_statements(engines=[env.conv_store._conv_engine]) as statements:
+            submitted = env.conv_store.settle_pending_inputs(session_id, cancel=True)
+        assert set(submitted) == {item.id for item in leftovers if item.status == "incomplete"}
+        reads = [
+            sql
+            for sql in statements
+            if sql.lstrip().upper().startswith("SELECT") and "FROM conversation_items" in sql
+        ]
+        assert reads and all("LIMIT" in sql.upper() for sql in reads)
+        assert (await env.client.get(f"/v1/sessions/{session_id}")).json()["pending_inputs"] == []
 
 
 @pytest.mark.parametrize("restart_after_save", [False, True])
@@ -1502,10 +1681,16 @@ async def test_queued_input_preserves_identity_and_rechecks_access(
     assert entry.created_by == user_id
 
 
-@pytest.mark.parametrize("with_first", [True, False])
+@pytest.mark.parametrize(
+    "with_first,question_wake",
+    [(True, False), (False, False), (True, True)],
+    ids=["True", "False", "question_wake_disabled"],
+)
 async def test_accepts_followups_before_provisioning_and_delivers_in_order(
-    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, with_first: bool
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, with_first: bool, question_wake: bool
 ) -> None:
+    from omnigent.errors import OmnigentError
+
     env = startup_env
     session_id = await _create(env, initial_input=_INPUT if with_first else None)
     texts = [_TEXT] if with_first else []
@@ -1524,8 +1709,42 @@ async def test_accepts_followups_before_provisioning_and_delivers_in_order(
         retry = await env.client.post(f"/v1/sessions/{session_id}/events", json=event)
         assert retry.json() == response.json()
         texts.append(text)
-    from starlette.datastructures import Headers
+    queued_texts = list(texts)
+    wake_rejection: OmnigentError | None = None
+    if question_wake:
+        from omnigent.server import feature_flags
+        from omnigent.server.schemas import ChildQuestionWake
 
+        enabled = env.app.state.feature_flags.enabled_features
+        env.app.state.feature_flags = feature_flags.FeatureFlags(
+            enabled_features=enabled | {feature_flags.Feature.CHILD_QUESTIONS_TO_PARENT}
+        )
+        feature_flags.serve_feature_flags(lambda: env.app.state.feature_flags)
+        wake_text = "A child question needs a parent answer."
+        try:
+            await env.app.state.startup_inputs.enqueue(
+                session_id,
+                SessionEventInput(
+                    type="message",
+                    data={"role": "user", "content": [{"type": "input_text", "text": wake_text}]},
+                    question_wake=ChildQuestionWake(
+                        conversation_id="question-child",
+                        elicitation_id="question",
+                        generation=uuid4().hex,
+                        expires_at=time.time() + 60,
+                    ),
+                ),
+                user_id="local",
+                headers=Headers(),
+                first=False,
+            )
+        except OmnigentError as error:
+            wake_rejection = error
+        else:
+            queued_texts.append(wake_text)
+        env.app.state.feature_flags = feature_flags.FeatureFlags(
+            enabled_features=enabled - {feature_flags.Feature.CHILD_QUESTIONS_TO_PARENT}
+        )
     stable_id = "a" * 32
     automatic_text = "Automatic ticket activity"
     automatic = SessionEventInput(
@@ -1546,13 +1765,14 @@ async def test_accepts_followups_before_provisioning_and_delivers_in_order(
             automatic="ticket_update",
         )
     texts.append(automatic_text)
+    queued_texts.append(automatic_text)
     pending = env.conv_store.list_pending_inputs(session_id)
-    assert len(pending) == len(texts)
+    assert len(pending) == len(queued_texts)
     assert pending[-1].id == stable_id and pending[-1].created_by == "local"
     assert pending[-1].data.startup_options.automatic == "ticket_update"
     snapshot = (await env.client.get(f"/v1/sessions/{session_id}")).json()
     assert snapshot["host_id"] is None and snapshot["runner_id"] is None
-    assert [item["content"][-1]["text"] for item in snapshot["pending_inputs"]] == texts
+    assert [item["content"][-1]["text"] for item in snapshot["pending_inputs"]] == queued_texts
     _bind(env, session_id)
     forwarded: list[dict[str, Any]] = []
     runner = _stub_runner(monkeypatch, forwarded)
@@ -1564,6 +1784,10 @@ async def test_accepts_followups_before_provisioning_and_delivers_in_order(
     turns = [event for event in forwarded if event.get("type") == "message"]
     assert [turn["content"][-1]["text"] for turn in turns] == texts
     assert env.conv_store.list_pending_inputs(session_id) == []
+    if question_wake:
+        assert wake_rejection is not None
+        assert wake_rejection.http_status == 409
+        assert wake_rejection.fields["question_wake_not_run"] is True
 
 
 async def test_native_mirror_retry_does_not_consume_next_identical_input(
@@ -1890,6 +2114,7 @@ async def test_finished_startup_skips_pending_input_reads(
     )
     reads = AsyncMock()
     monkeypatch.setattr(env.conv_store, "list_pending_inputs", reads)
+    monkeypatch.setattr(env.conv_store, "list_pending_inputs_by_status", reads)
     conv = env.conv_store.get_conversation(session_id)
     assert conv is not None
     assert not await startup.accepts(conv, env.app)
@@ -1956,7 +2181,7 @@ async def test_input_saved_while_startup_finishes_is_still_delivered(
     assert conv is not None and conv.labels[STARTUP_LABEL] == "ready"
     delivered: list[str] = []
 
-    async def deliver(_app: Any, _session_id: str, item: Any) -> None:
+    async def deliver(_app: Any, _session_id: str, item: Any, **_: Any) -> None:
         delivered.append(item.id)
 
     monkeypatch.setattr(startup, "_deliver", deliver)
@@ -2004,11 +2229,19 @@ async def test_failed_create_launch_is_visible_to_every_replica(
     )
 
 
+@pytest.mark.parametrize("delivery_enabled", [False, True])
 async def test_undelivered_inputs_name_the_transcript_items_around_them(
-    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+    startup_env: _Env, db_uri: str, delivery_enabled: bool
 ) -> None:
     """Clients place each undelivered message next to the items saved around it, not last."""
     env = startup_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {
+            "OMNIGENT_FEATURES": "workflows,saved_message_delivery"
+            if delivery_enabled
+            else "workflows"
+        }
+    )
     session_id = await _create(env)
     startup = env.app.state.startup_inputs
 
@@ -2054,19 +2287,34 @@ async def test_undelivered_inputs_name_the_transcript_items_around_them(
 
     # An input resolved while its neighbors are read drops out; the read still succeeds.
     first_input, _ = env.conv_store.list_pending_inputs(session_id)
-    list_items = env.conv_store.list_items
+    observer = SqlAlchemyConversationStore(db_uri)
     resolved: list[str] = []
 
-    def resolve_before_neighbor_lookup(conversation_id: str, *args: Any, **kwargs: Any) -> Any:
-        if kwargs.get("after") == first_input.id and not resolved:
-            assert env.conv_store.transition_pending_input(
-                conversation_id, first_input.id, expected="failed", status=None
+    def resolve_before_neighbor_lookup(
+        _connection: Any, _cursor: Any, statement: str, *_args: Any
+    ) -> None:
+        if (
+            statement.startswith(
+                "SELECT conversation_items.id, conversation_items.position"
+                if delivery_enabled
+                else "SELECT conversation_items.position"
             )
+            and not resolved
+        ):
             resolved.append(first_input.id)
-        return list_items(conversation_id, *args, **kwargs)
+            assert observer.transition_pending_input(
+                session_id, first_input.id, expected="failed", status=None
+            )
 
-    monkeypatch.setattr(env.conv_store, "list_items", resolve_before_neighbor_lookup)
-    response = await env.client.get(f"/v1/sessions/{session_id}")
+    event.listen(
+        env.conv_store._conv_engine, "before_cursor_execute", resolve_before_neighbor_lookup
+    )
+    try:
+        response = await env.client.get(f"/v1/sessions/{session_id}")
+    finally:
+        event.remove(
+            env.conv_store._conv_engine, "before_cursor_execute", resolve_before_neighbor_lookup
+        )
     assert response.status_code == 200, response.text
     assert resolved == [first_input.id]
     assert response.json()["failed_inputs"] == [second]
@@ -2330,11 +2578,13 @@ async def test_refused_input_does_not_hold_back_the_next_one(
 
 
 @pytest.mark.parametrize("same_item_id", [False, True])
+@pytest.mark.parametrize("delivery_enabled", [False, True])
 async def test_restore_does_not_requeue_an_input_received_after_listing(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, same_item_id: bool
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, same_item_id: bool, delivery_enabled: bool
 ) -> None:
     """A receipt that commits before restore records its list result stays settled."""
     store = SqlAlchemyConversationStore(db_uri)
+    store.saved_message_delivery_enabled = lambda: delivery_enabled
     session_id = store.create_conversation(agent_id=uuid4().hex).id
     stable_id = uuid4().hex
     data = MessageData(role="user", content=_INPUT["data"]["content"])
@@ -2351,10 +2601,11 @@ async def test_restore_does_not_requeue_an_input_received_after_listing(
         ],
     )
     pending_id = pending_inputs.record(session_id, _INPUT["data"]["content"], stable_id=stable_id)
-    list_pending = store.list_pending_inputs
+    reader = "list_pending_inputs_by_status" if delivery_enabled else "list_pending_inputs"
+    list_pending = getattr(store, reader)
 
-    def receipt_after_listing(session_id: str):
-        items = list_pending(session_id)
+    def receipt_after_listing(session_id: str, **kwargs: Any):
+        items = list_pending(session_id, **kwargs)
         assert len(items) == 1 and items[0].status == "incomplete"
         drained = pending_inputs.resolve_oldest(session_id, hold=True)
         assert drained is not None
@@ -2375,7 +2626,7 @@ async def test_restore_does_not_requeue_an_input_received_after_listing(
         assert pending_inputs.snapshot_for(session_id) == []
         return items
 
-    monkeypatch.setattr(store, "list_pending_inputs", receipt_after_listing)
+    monkeypatch.setattr(store, reader, receipt_after_listing)
     try:
         await restore_pending_inputs(store, session_id)
         assert list_pending(session_id) == []

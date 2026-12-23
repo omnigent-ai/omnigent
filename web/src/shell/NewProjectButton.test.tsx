@@ -26,6 +26,11 @@ const mocks = vi.hoisted(() => ({
   serverInfo: "loading" as unknown,
 }));
 
+vi.mock("@/hooks/useAvailableAgents", () => ({
+  useAvailableAgents: () => ({ data: [], isPending: false, isError: false }),
+  prefetchAvailableAgentDetails: vi.fn(),
+}));
+
 vi.mock("@/lib/CapabilitiesContext", async (importOriginal) => ({
   ...(await importOriginal<typeof CapabilitiesModule>()),
   useServerInfo: () => mocks.serverInfo,
@@ -1081,6 +1086,35 @@ describe("Factory during project creation", () => {
       screen.getByText("A ticket board where a team of agents collaborate on your tickets."),
     ).toBeVisible();
     expect(mocks.getFactorySettings).not.toHaveBeenCalled();
+    expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
+  });
+
+  it("lets a newly picked host enable Factory before anything is saved", async () => {
+    mocks.serverInfo = {
+      ...projectServerInfo,
+      features: { ...projectServerInfo.features, factory: true },
+    };
+    render(projectButton(null, [laptop, desktop]));
+    fireEvent.click(screen.getByRole("button", { name: "New project" }));
+    const factory = screen.getByRole("switch", { name: "Factory" });
+    fireEvent.click(factory);
+    expect(factory).not.toBeChecked();
+
+    fireEvent.pointerDown(screen.getByRole("combobox", { name: "Run on" }), {
+      button: 0,
+      pointerType: "mouse",
+    });
+    fireEvent.click(screen.getByRole("option", { name: "Desktop" }));
+
+    expect(screen.getByRole("combobox", { name: "Run on" })).toHaveTextContent("Desktop");
+    expect(factory).toBeEnabled();
+    fireEvent.click(factory);
+    expect(factory).toBeChecked();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Working directory (required)" })).toBeVisible(),
+    );
+    expect(mocks.createProject).not.toHaveBeenCalled();
+    expect(mocks.createDirectory).not.toHaveBeenCalled();
     expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
   });
 
