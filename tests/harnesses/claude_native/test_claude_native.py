@@ -2106,7 +2106,9 @@ def test_local_run_persists_launch_state_on_fresh_session(
         return True
 
     monkeypatch.chdir(workspace)
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 12345)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (12345, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -2217,7 +2219,9 @@ def test_run_with_local_server_threads_raw_instructions_to_prepare_terminal_fres
         return True
 
     monkeypatch.chdir(workspace)
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 12346)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (12346, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -2304,7 +2308,9 @@ def test_run_with_local_server_threads_raw_instructions_to_prepare_terminal_cold
         return True
 
     monkeypatch.chdir(workspace)
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 12347)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (12347, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -2401,7 +2407,9 @@ def test_local_resume_does_not_print_redundant_resume_hint(
         del attach_url, headers, terminal_gone_probe
         return True
 
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 12346)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (12346, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -6794,6 +6802,101 @@ async def test_resolve_cold_resume_args_replaces_existing_local_claude_transcrip
     assert [record["message"]["content"] for record in records] == ["fresh Omnigent text"]
 
 
+_CLI_SIDE_CHAT_SESSION_ID = "5cdbea97a2fb0c659bc09605401e2bb2"
+
+
+@pytest.mark.parametrize("is_side_chat", [True, False], ids=["side-chat", "main-chat"])
+@pytest.mark.asyncio
+async def test_resolve_cold_resume_args_fences_side_chat_history_on_the_cli_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    is_side_chat: bool,
+) -> None:
+    """
+    A side chat resumed through the CLI gets the same reference-only boundary as the runner path.
+
+    The copied parent item sits before the side question. The rebuilt transcript
+    must place one hidden boundary record between them. A main chat gets none.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param tmp_path: Temporary directory isolating Claude project state.
+    :param is_side_chat: Whether the conversation carries the side-chat label.
+    """
+    from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS
+    from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    projects = tmp_path / "claude-projects"
+    session_id = _CLI_SIDE_CHAT_SESSION_ID
+    labels = {"omnigent.wrapper": "claude-code-native-ui"}
+    if is_side_chat:
+        labels[SIDE_CHAT_LABEL_KEY] = "1"
+    history = [
+        {
+            "id": "5cdbea97a2fb0000",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Run the migration next."}],
+        },
+        {
+            "id": "fb499e6b60525e56af49eff99a44dedf",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Side question"}],
+        },
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        """
+        Serve the conversation snapshot and its item history.
+
+        :param request: Incoming mock HTTP request.
+        :returns: Mock Omnigent response.
+        """
+        if request.url.path == f"/v1/sessions/{session_id}":
+            return httpx.Response(
+                200,
+                json=_conversation_response_body(
+                    labels=labels,
+                    external_session_id="claude-uuid-abc",
+                ),
+            )
+        if request.url.path == f"/v1/sessions/{session_id}/items":
+            return httpx.Response(200, json=_items_response_body(history))
+        raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+    monkeypatch.chdir(workspace)
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", projects)
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        args = await claude_native._resolve_cold_resume_args(client, session_id)
+
+    assert args == ("--resume", "claude-uuid-abc")
+    transcript_path = (
+        projects
+        / claude_native._sanitize_claude_project_name(str(workspace.resolve()))
+        / "claude-uuid-abc.jsonl"
+    )
+    records = [
+        json.loads(line)
+        for line in transcript_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    expected = [
+        ("Run the migration next.", False),
+        *([(SIDE_REFERENCE_ONLY_INSTRUCTIONS, True)] if is_side_chat else []),
+        ("Side question", False),
+    ]
+    assert [
+        (record["message"]["content"], record.get("isMeta") is True) for record in records
+    ] == expected
+    assert [record["parentUuid"] for record in records] == [
+        None,
+        *(record["uuid"] for record in records[:-1]),
+    ]
+
+
 @pytest.mark.parametrize("resume_cost_usd", [1.25, None], ids=["cost", "no-cost"])
 @pytest.mark.asyncio
 async def test_ensure_local_claude_resume_transcript_restores_the_session_cost(
@@ -7067,6 +7170,41 @@ def test_resume_copy_id_is_fresh_while_a_live_claude_has_the_copy_open(
         holder.wait()
 
     assert fresh_copy not in {stable_copy, "claude-uuid-abc"}
+
+
+def test_resume_copy_id_is_distinct_while_an_interactive_pane_holds_the_session(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A pane that has the native id open, as a rewind's continuation does, keeps its file.
+
+    Rewind leaves the source and the continuation on one native id. Resuming the source
+    then has to rebuild into another id, and an id no live Claude holds resumes in place.
+    """
+    config_dir = tmp_path / "claude-config"
+    sessions = config_dir / "sessions"
+    sessions.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
+    assert (
+        claude_native._claude_resume_session_id("claude-uuid-abc", session_id="conv_abc")
+        == "claude-uuid-abc"
+    )
+    pane = subprocess.Popen(["sleep", "30"])
+    try:
+        (sessions / f"{pane.pid}.json").write_text(
+            json.dumps({"sessionId": "claude-uuid-abc", "kind": "interactive"}), encoding="utf-8"
+        )
+        resumed = claude_native._claude_resume_session_id("claude-uuid-abc", session_id="conv_abc")
+    finally:
+        pane.kill()
+        pane.wait()
+
+    assert resumed not in {"", "claude-uuid-abc"}
+    assert (
+        claude_native._claude_resume_session_id("claude-uuid-abc", session_id="conv_abc")
+        == "claude-uuid-abc"
+    )
 
 
 @pytest.mark.asyncio

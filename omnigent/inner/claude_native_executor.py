@@ -499,7 +499,7 @@ class ClaudeNativeExecutor(Executor):
             message = describe_exception(exc)
             if cleanup_error is not None:
                 message = f"{message} Cleanup also failed: {cleanup_error}"
-            yield ExecutorError(message=message, undelivered=True)
+            yield ExecutorError(message=message, code=exc.code, undelivered=True)
             return
         except ClaudePromptTimeout as exc:
             _logger.exception(
@@ -508,7 +508,7 @@ class ClaudeNativeExecutor(Executor):
             )
             # Missing composer evidence does not prove the terminal died. A
             # follow-up must not kill an existing turn or its queued inputs.
-            yield ExecutorError(message=describe_exception(exc), undelivered=True)
+            yield ExecutorError(message=describe_exception(exc), code=exc.code, undelivered=True)
             return
         except ClaudeSignInPending as exc:
             # The pane is parked on a launcher sign-in the person finishes from
@@ -535,7 +535,7 @@ class ClaudeNativeExecutor(Executor):
                 "claude-native: terminal surface blocks delivery; message not delivered",
                 extra={"session_id": self._request_session_id},
             )
-            yield ExecutorError(message=describe_exception(exc), undelivered=True)
+            yield ExecutorError(message=describe_exception(exc), code=exc.code, undelivered=True)
             return
         except ClaudeUserPromptPending as exc:
             # A question or permission prompt held the message before its submit
@@ -545,7 +545,7 @@ class ClaudeNativeExecutor(Executor):
                 "claude-native: pending Claude prompt blocks delivery; message not delivered",
                 extra={"session_id": self._request_session_id},
             )
-            yield ExecutorError(message=describe_exception(exc), undelivered=True)
+            yield ExecutorError(message=describe_exception(exc), code=exc.code, undelivered=True)
             return
         except (TmuxSessionNotAdvertised, ClaudeMessageNotAccepted) as exc:
             # The terminal may still launch, or its unsent draft may be recoverable.
@@ -553,7 +553,7 @@ class ClaudeNativeExecutor(Executor):
                 "claude-native: terminal refused delivery; message not delivered",
                 extra={"session_id": self._request_session_id},
             )
-            yield ExecutorError(message=describe_exception(exc), undelivered=True)
+            yield ExecutorError(message=describe_exception(exc), code=exc.code, undelivered=True)
             return
         except RuntimeError as exc:
             _logger.exception(
@@ -562,6 +562,7 @@ class ClaudeNativeExecutor(Executor):
             )
             yield ExecutorError(message=describe_exception(exc))
             return
+        # Terminal submission does not acknowledge consumption of the prompt-hook output.
         yield TurnComplete(response=None)
 
     async def _inject(self, operation: Callable[[], None]) -> None:
