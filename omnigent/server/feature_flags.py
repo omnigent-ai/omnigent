@@ -65,7 +65,9 @@ class Feature(StrEnum):
     AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
     AUTOMATION_POLICIES = "automation_policies"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
+    AUTOMATION_RANDOM_MINUTE = "automation_random_minute"
     SESSION_TIMERS = "session_timers"
+    TIMER_IDENTITY_RETRIES = "timer_identity_retries"
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
     SIDEBAR_WINDOWED_ROWS = "sidebar_windowed_rows"
@@ -123,6 +125,7 @@ class Feature(StrEnum):
     IMPORT_SKIP_KNOWN = "import_skip_known"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
     BOUNDED_STORE_READS = "bounded_store_reads"
+    TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
 
 
 class FeatureIntent(StrEnum):
@@ -376,6 +379,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.27.0",
     ),
     FeatureDefinition(
+        feature=Feature.AUTOMATION_RANDOM_MINUTE,
+        description=(
+            "A new automation's default schedule runs at a random minute past 9:00, drawn "
+            "once per draft, so automations left at the default don't all start at once; "
+            "off, it runs at 9:00"
+        ),
+        owner="web",
+        review_by_release="0.34.0",
+        default_enabled=True,
+    ),
+    FeatureDefinition(
         feature=Feature.SESSION_LOOPS,
         description="Create repeating composer prompts after all schedulers support loop timers",
         owner="server",
@@ -392,6 +406,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.26.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.TIMER_IDENTITY_RETRIES,
+        description=(
+            "Fire a one-time timer again after a jittered, growing wait, for up to 30 minutes "
+            "after it was due, when the database scheduler couldn't act as its owner for a "
+            "reason other than revocation. Off, such a firing fails as before. Safe beside "
+            "older database schedulers: one fires a waiting retry as it does any due timer"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
         frontend_visible=False,
     ),
     FeatureDefinition(
@@ -906,6 +932,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "Use bounded, index-ordered SQL statements for conversation-store reads so each "
             "statement scans O(limit) rows"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.TERMINAL_REWIND_CONTINUATION,
+        description=(
+            "Let Claude Code's own /rewind in a native terminal move the session to a fork "
+            "that continues it: the fork copies the source's grants (at most 100) and at "
+            "most 10000 history items; the runner asks /v1/info before it forks"
         ),
         owner="server",
         review_by_release="0.34.0",

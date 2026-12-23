@@ -548,6 +548,7 @@ class ExecutorAdapter(HarnessApp):
                         clean_exit = True
                         return
                     if isinstance(event, ExecutorError):
+                        ctx.framework_context_injected = event.framework_context_injected
                         _turn_outcome = "error"
                         log_input_event(
                             _logger,
@@ -1469,6 +1470,8 @@ class ExecutorAdapter(HarnessApp):
             # Capture provider-reported usage for the response.completed payload.
             _keep_turn_usage(event, ctx)
             ctx.native_acceptance = event.native_acceptance
+            ctx.framework_context_injected = event.framework_context_injected
+            ctx.framework_context_ids = event.framework_context_ids
         elif isinstance(event, TurnRetrying):
             ctx.emit(
                 RetryEvent(
