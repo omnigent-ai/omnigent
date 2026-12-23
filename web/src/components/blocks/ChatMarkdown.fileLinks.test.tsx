@@ -1601,9 +1601,10 @@ describe("file path menus across chat output", () => {
   it("keeps the native menu when the pointer is outside the text", () => {
     renderMarkdown("Created docs/notes.md");
     const output = screen.getByText("Created docs/notes.md");
+    const { node } = textUnderPointer(output, "notes");
     Object.defineProperty(document, "caretPositionFromPoint", {
       configurable: true,
-      value: () => ({ offsetNode: output.firstChild!, offset: 15 }),
+      value: () => ({ offsetNode: node, offset: node.textContent!.indexOf("notes") + 2 }),
     });
     try {
       expect(fireEvent.contextMenu(output, { clientX: 500, clientY: 40 })).toBe(true);
