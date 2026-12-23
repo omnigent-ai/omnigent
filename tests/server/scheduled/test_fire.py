@@ -2118,8 +2118,13 @@ async def test_failed_legacy_fire_stops_counting_its_session_as_the_run(
 ) -> None:
     """A legacy fire notes its session until the run row exists; a failed fire
     must drop that note, whether it records a failed run or never records one."""
+    from omnigent.db.workspace_cache import WorkspaceScopedCache
     from omnigent.server.scheduled import harness_settings
 
+    # Other tests in this worker may leave unfinished runs noted; count only this fire's.
+    monkeypatch.setattr(
+        harness_settings, "_UNRECORDED_LEGACY_RUN_SESSIONS", WorkspaceScopedCache()
+    )
     store = FakeScheduledTaskStore(rows={"task_1": _task()})
     noted: list[list[str]] = []
 
