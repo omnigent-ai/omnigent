@@ -115,6 +115,13 @@ isn't an ask and shows no card or highlight. For example, call
 and `audience: "human"`. A ticket comment never answers a
 permission prompt or an approval request in a session's own chat.
 
+### Messaging a person on Slack
+When someone asks you to message a person on Slack, as in "ping me on Slack", send that
+person a direct message with the Slack MCP's tools. Use a notifier-bot skill, such as
+`slack-me`, only when the person asks for that bot, and ask them which they want when
+it isn't clear. If no Slack tools are available, say so instead of switching to a bot.
+Replies to a ticket's Slack thread keep using its reply slot.
+
 ### Sign-offs
 Read current `work_rules` with `omnigent_factory__project_get`. An empty list requires none.
 Match any one group of an enabled approval. Within a group, match requester, kind and

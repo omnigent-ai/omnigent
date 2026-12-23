@@ -163,6 +163,18 @@ def test_every_role_asks_a_person_right_away_when_blocked(text: str) -> None:
         assert required in flat
 
 
+def test_lead_messages_a_person_on_slack_directly_by_default() -> None:
+    """Guards that the composed Lead text picks a Slack DM over a notifier bot."""
+    flat = _flat(for_session(LEAD, router_id=None))
+    for required in (
+        "send that person a direct message with the Slack MCP's tools",
+        "Use a notifier-bot skill, such as `slack-me`, only when the person asks for that bot",
+        "ask them which they want when it isn't clear",
+        "Replies to a ticket's Slack thread keep using its reply slot",
+    ):
+        assert required in flat
+
+
 @ROLE_TEXTS
 def test_both_texts_treat_people_s_text_as_data(text: str) -> None:
     flat = _flat(text)
