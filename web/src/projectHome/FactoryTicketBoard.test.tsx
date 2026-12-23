@@ -5605,36 +5605,68 @@ describe("Factory team session panel", () => {
       expect(screen.getByTestId("location")).toHaveTextContent(`?${search}`);
     });
 
-    it.each(["close button", "Escape", "phone Back to board", "expanded Board"])(
-      "forgets the ticket after its %s closes it",
-      async (action) => {
-        localStorage.setItem(storageKey, "lead-1");
-        viewport.phone = action === "phone Back to board";
-        serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
-        renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`);
-        const panel = await screen.findByTestId("factory-ticket-panel");
-        await within(panel).findByText("It loops after sign-in.");
-        if (action === "expanded Board") {
-          fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
-          fireEvent.click(within(panel).getByRole("link", { name: "Board" }));
-        } else if (action === "phone Back to board") {
-          fireEvent.click(within(panel).getByRole("link", { name: "Back to board" }));
-        } else if (action === "Escape") fireEvent.keyDown(panel, { key: "Escape" });
-        else fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
-        await waitFor(() => expect(screen.queryByTestId("factory-ticket-panel")).toBeNull());
-        expect(localStorage.getItem(ticketStorageKey)).toBeNull();
-        fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
-        await screen.findByText("Elsewhere");
-        fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
-
-        await screen.findByRole("button", {
-          name: viewport.phone ? "Open Lead chat" : "Lead chat",
-        });
+    it.each([
+      "close button",
+      "Escape",
+      "Config close button",
+      "Config Escape",
+      "Home close button",
+      "Home Escape",
+      "phone Back to board",
+      "expanded Board",
+    ])("forgets the ticket after its %s closes it", async (action) => {
+      localStorage.setItem(storageKey, "lead-1");
+      viewport.phone = action === "phone Back to board";
+      const view = action.startsWith("Config")
+        ? "Config"
+        : action.startsWith("Home")
+          ? "Home"
+          : null;
+      serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        betaAvailable: view !== null,
+        override: serveRoster(),
+        extraSettings: () => ({ home_space_id: "unavailable-space" }),
+      });
+      renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`, {
+        serverInfo: { features: { factory: true, spaces: true } },
+      });
+      const panel = await screen.findByTestId("factory-ticket-panel");
+      await within(panel).findByText("It loops after sign-in.");
+      if (view !== null) {
+        fireEvent.click(screen.getByRole("link", { name: view }));
+        await screen.findByTestId(
+          view === "Config" ? "factory-rules-content" : "factory-home-space",
+        );
+        expect(localStorage.getItem(ticketStorageKey)).toBe(`ticket=${TICKET_ID}`);
+      }
+      if (action === "expanded Board") {
+        fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
+        fireEvent.click(within(panel).getByRole("link", { name: "Board" }));
+      } else if (action === "phone Back to board") {
+        fireEvent.click(within(panel).getByRole("link", { name: "Back to board" }));
+      } else if (action.endsWith("Escape")) fireEvent.keyDown(panel, { key: "Escape" });
+      else fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
+      await waitFor(() => expect(screen.queryByTestId("factory-ticket-panel")).toBeNull());
+      if (view !== null) {
+        fireEvent.click(screen.getByRole("link", { name: "Board" }));
+        await screen.findByTestId("factory-ticket-board");
         expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
-        expect(screen.queryByTestId("project-session-panel")).toBeNull();
         expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
-      },
-    );
+      }
+      expect(localStorage.getItem(ticketStorageKey)).toBeNull();
+      fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+      await screen.findByText("Elsewhere");
+      fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+
+      await screen.findByRole("button", {
+        name: viewport.phone ? "Open Lead chat" : "Lead chat",
+      });
+      expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
+      expect(screen.queryByTestId("project-session-panel")).toBeNull();
+      expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
+    });
 
     it.each(["ticket", "session"])(
       "restores a remembered %s on initial arrival",

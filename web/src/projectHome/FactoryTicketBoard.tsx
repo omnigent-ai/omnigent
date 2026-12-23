@@ -319,7 +319,7 @@ function FactoryProjectHome({
     next.delete("section");
     replaceSearchParams(next);
   }, [searchParams, replaceSearchParams]);
-  const otherView = searchParams.has("tab");
+  const tab = searchParams.get("tab");
   const ticketId = searchParams.get(PROJECT_PANEL_TICKET_PARAM);
   const requestedSessionId = searchParams.get(PROJECT_PANEL_SESSION_PARAM);
   // The rail’s Lead toggle loads the roster on a fresh board, even with Team closed.
@@ -401,6 +401,7 @@ function FactoryProjectHome({
   const panelLocation = useRef({
     preference: sessionPreference,
     key: location.key,
+    tab,
     ticketId,
     requestedSessionId,
     canRestore: navigationType === "PUSH" || initialNavigation,
@@ -412,6 +413,7 @@ function FactoryProjectHome({
     panelLocation.current = {
       preference: sessionPreference,
       key: location.key,
+      tab,
       ticketId,
       requestedSessionId,
       canRestore: newArrival ? navigationType === "PUSH" : previous.canRestore,
@@ -419,8 +421,8 @@ function FactoryProjectHome({
     if (!sameScope) return;
     if (newArrival) panelRestore.current.handled = false;
     // Switching views hides panels without forgetting them.
-    if (otherView) return;
-    // A removed parameter on the board closes that panel.
+    if (previous.tab !== tab) return;
+    // A removed parameter on the same view closes that panel.
     if (previous.ticketId !== null && ticketId === null) {
       ticketPreference?.write("");
       panelRestore.current.restoredTicket = null;
@@ -437,7 +439,7 @@ function FactoryProjectHome({
     navigationType,
     ticketId,
     requestedSessionId,
-    otherView,
+    tab,
   ]);
   const restorePanels = useCallback(() => {
     if (panelRestore.current.preference !== sessionPreference) {
