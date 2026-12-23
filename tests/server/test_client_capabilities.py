@@ -8,11 +8,15 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
+from starlette.types import Message, Receive, Scope, Send
 
 from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.client_capabilities import (
+    _MAX_CAPABILITY_QUERY_BYTES,
     PERMISSION_LEVELS_HEADER,
+    PERMISSION_LEVELS_QUERY_PARAM,
     ClientCapabilitiesMiddleware,
+    client_permission_level,
 )
 from omnigent.server.schemas import PermissionObject, SessionListItem, SessionResponse
 
@@ -110,3 +114,54 @@ async def test_grant_objects_follow_the_capability_header(
         transport=httpx.ASGITransport(app=_grant_app(level)), base_url="http://test"
     ) as client:
         assert (await client.get("/permission", headers=header)).json()["level"] == expected
+
+
+_ADVERTISED = f"{PERMISSION_LEVELS_QUERY_PARAM}=comment".encode()
+
+
+async def _handshake_level(scope_type: str, query: bytes) -> int:
+    """The comment level an app behind the middleware serializes for this request."""
+    seen: list[int] = []
+
+    async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
+        seen.append(client_permission_level(LEVEL_COMMENT))
+
+    async def receive() -> Message:
+        raise AssertionError("the middleware reads no messages")
+
+    async def send(_message: Message) -> None:
+        raise AssertionError("the middleware sends no messages")
+
+    scope = {
+        "type": scope_type,
+        "path": "/v1/sessions/updates",
+        "headers": [],
+        "query_string": query,
+    }
+    await ClientCapabilitiesMiddleware(app)(scope, receive, send)
+    return seen[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scope_type, query, expected",
+    [
+        ("websocket", _ADVERTISED, LEVEL_COMMENT),
+        (
+            "websocket",
+            b"x="
+            + b"a" * (_MAX_CAPABILITY_QUERY_BYTES - len(_ADVERTISED) - 3)
+            + b"&"
+            + _ADVERTISED,
+            LEVEL_COMMENT,
+        ),
+        ("websocket", b"x=" + b"a" * _MAX_CAPABILITY_QUERY_BYTES + b"&" + _ADVERTISED, LEVEL_READ),
+        ("http", _ADVERTISED, LEVEL_READ),
+    ],
+    ids=["handshake", "handshake-at-the-cap", "handshake-past-the-cap", "http"],
+)
+async def test_only_a_bounded_handshake_query_advertises_the_comment_level(
+    scope_type: str, query: bytes, expected: int
+) -> None:
+    """HTTP clients advertise with the header; a query past the cap is never parsed."""
+    assert await _handshake_level(scope_type, query) == expected

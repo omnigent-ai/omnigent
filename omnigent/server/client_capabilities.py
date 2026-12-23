@@ -23,6 +23,10 @@ PERMISSION_LEVELS_HEADER = "X-Omnigent-Permission-Levels"
 _PERMISSION_LEVELS_HEADER_BYTES = PERMISSION_LEVELS_HEADER.lower().encode("latin-1")
 PERMISSION_LEVELS_QUERY_PARAM = "omnigent_permission_levels"
 
+# Only a WebSocket handshake reads the query parameter, since it can't set
+# headers, and only up to this size: a longer query advertises nothing.
+_MAX_CAPABILITY_QUERY_BYTES = 4096
+
 _understands_comment_level: ContextVar[bool] = ContextVar(
     "omnigent_client_understands_comment_level", default=False
 )
@@ -47,6 +51,18 @@ def client_permission_level(level: int | None) -> int | None:
     return level
 
 
+def _query_levels(scope: Scope) -> list[str]:
+    """Return the capability parameter's values on a small WebSocket handshake query."""
+    query: bytes = scope.get("query_string", b"")
+    if scope["type"] != "websocket" or len(query) > _MAX_CAPABILITY_QUERY_BYTES:
+        return []
+    return [
+        value
+        for key, value in parse_qsl(query.decode("latin-1"))
+        if key == PERMISSION_LEVELS_QUERY_PARAM
+    ]
+
+
 class ClientCapabilitiesMiddleware:
     """Record the request's advertised capabilities for response serialization."""
 
@@ -62,11 +78,7 @@ class ClientCapabilitiesMiddleware:
             for name, value in scope.get("headers", [])
             if name == _PERMISSION_LEVELS_HEADER_BYTES
         ]
-        raw += [
-            value
-            for key, value in parse_qsl(scope.get("query_string", b"").decode("latin-1"))
-            if key == PERMISSION_LEVELS_QUERY_PARAM
-        ]
+        raw += _query_levels(scope)
         levels = {part.strip().lower() for value in raw for part in value.split(",")}
         token = _understands_comment_level.set("comment" in levels)
         try:
