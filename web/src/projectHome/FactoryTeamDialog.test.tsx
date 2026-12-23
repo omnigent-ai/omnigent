@@ -895,7 +895,17 @@ describe("a role's session settings", () => {
     expect(
       within(dialog).queryByRole("button", { name: "Remove permission_mode" }),
     ).not.toBeInTheDocument();
-    await pickOption(dialog, "Permission mode", "Read Only");
+    fireEvent.pointerDown(await enabledSelect(dialog, "Permission mode"), {
+      button: 0,
+      pointerType: "mouse",
+    });
+    const readOnlyOption = await screen.findByRole("option", { name: "Read Only" });
+    expect(readOnlyOption.closest('[data-slot="select-viewport"]')).toHaveAttribute(
+      "data-position",
+      "popper",
+    );
+    expect(screen.getByRole("listbox")).toHaveAttribute("data-side", "bottom");
+    fireEvent.click(readOnlyOption);
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(writes(recorded)).toHaveLength(1));
     expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
@@ -1681,6 +1691,11 @@ describe("the Factory Team", () => {
         pointerType: "mouse",
       });
       const builtinOption = await screen.findByRole("option", { name: "Claude Code" });
+      expect(builtinOption.closest('[data-slot="select-viewport"]')).toHaveAttribute(
+        "data-position",
+        "popper",
+      );
+      expect(screen.getByRole("listbox")).toHaveAttribute("data-side", "bottom");
       expect(builtinOption.querySelector("[data-harness-icon='claude']")).not.toBeNull();
       expect(builtinOption).not.toHaveTextContent("fork");
       fireEvent.keyDown(builtinOption, { key: "Escape" });
