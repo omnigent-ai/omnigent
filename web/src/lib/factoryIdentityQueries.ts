@@ -16,33 +16,49 @@ export function factoryIdentitiesOptions(projectId: string) {
   });
 }
 
-/** Update only existing rosters; model changes never fetch a team's membership. */
-export function updateFactorySessionModel(
-  client: QueryClient,
-  sessionId: string,
-  model: string | null,
-  usesAgentDefault = false,
-) {
-  const [prefix, , roster] = factoryKeys.identities("");
-  client.setQueriesData<IdentityPage>(
-    { queryKey: [prefix], predicate: ({ queryKey }) => queryKey[2] === roster },
-    (previous) => {
-      if (!previous?.data.some((role) => role.active_session?.id === sessionId)) return previous;
-      return {
-        ...previous,
-        data: previous.data.map((role) =>
-          role.active_session?.id === sessionId
-            ? {
-                ...role,
-                active_session: {
-                  ...role.active_session,
-                  model,
-                  model_uses_agent_default: usesAgentDefault,
-                },
-              }
-            : role,
-        ),
-      };
-    },
-  );
+interface RosterQuery {
+  queryKey: readonly unknown[];
+}
+
+/** Only the canonical ``[factory, project, identities]`` roster, not the keys extended from it. */
+function isRoster({ queryKey }: RosterQuery) {
+  const [, , roster] = factoryKeys.identities("");
+  return queryKey.length === 3 && queryKey[2] === roster;
+}
+
+function holdsSession(page: IdentityPage | undefined, sessionId: string) {
+  return Boolean(page?.data.some((role) => role.active_session?.id === sessionId));
+}
+
+/** Writes a harness's model report into cached rosters only; it never fetches a team. */
+export function updateFactorySessionModel(client: QueryClient, sessionId: string, model: string) {
+  const [prefix] = factoryKeys.identities("");
+  client.setQueriesData<IdentityPage>({ queryKey: [prefix], predicate: isRoster }, (previous) => {
+    if (!previous || !holdsSession(previous, sessionId)) return previous;
+    return {
+      ...previous,
+      data: previous.data.map((role) =>
+        role.active_session?.id === sessionId
+          ? {
+              ...role,
+              active_session: { ...role.active_session, model, model_uses_agent_default: false },
+            }
+          : role,
+      ),
+    };
+  });
+}
+
+/**
+ * After a requested model changes, marks the rosters holding that session stale so the
+ * server, which knows whether the harness has reported a model, decides what the row shows.
+ * Only a mounted Team panel refetches; other cached rosters wait for their next use.
+ */
+export function refreshFactorySessionRoster(client: QueryClient, sessionId: string) {
+  const [prefix] = factoryKeys.identities("");
+  void client.invalidateQueries({
+    queryKey: [prefix],
+    predicate: (query) =>
+      isRoster(query) && holdsSession(query.state.data as IdentityPage | undefined, sessionId),
+  });
 }

@@ -429,6 +429,18 @@ function environmentLabel(
   return sessionLocationLabel(session, hostsById);
 }
 
+/** An unbound sandbox's live startup label wins over the roster's, both on failure and on retry. */
+function liveSandboxStatus(
+  rosterStatus: "starting" | "failed" | null | undefined,
+  row: { host_id?: string | null; labels?: Record<string, string> | null } | null | undefined,
+) {
+  if (!rosterStatus || !row || row.host_id) return rosterStatus;
+  const startup = row.labels?.["omnigent.startup"];
+  if (startup === "failed") return "failed" as const;
+  if (startup === "pending") return "starting" as const;
+  return rosterStatus;
+}
+
 function TeamMemberRow({
   identity,
   hasPinButton,
@@ -455,13 +467,7 @@ function TeamMemberRow({
     ? {
         ...summary,
         ...(row?.host_id !== undefined ? { host_id: row.host_id } : {}),
-        sandbox_status:
-          summary.sandbox_status === "starting" &&
-          row &&
-          !row.host_id &&
-          row.labels?.["omnigent.startup"] === "failed"
-            ? ("failed" as const)
-            : summary.sandbox_status,
+        sandbox_status: liveSandboxStatus(summary.sandbox_status, row),
       }
     : row;
   const liveHarness = factorySessionHarness(row);

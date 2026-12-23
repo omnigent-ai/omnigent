@@ -629,6 +629,26 @@ it.each(["codex", null])(
     expect(
       within(roleRow()).getByRole("img", { name: "Environment: Sandbox (failed)" }),
     ).toBeInTheDocument();
+    // A retry resets the startup label, and the live row wins over a roster that saw the failure.
+    setMembers(
+      members.map((member) =>
+        member.active_session
+          ? { ...member, active_session: { ...member.active_session, sandbox_status: "failed" } }
+          : member,
+      ),
+    );
+    await applyStatusFrame("changed", {
+      status: "idle",
+      harness,
+      host_id: null,
+      labels: { "omnigent.startup": "pending" },
+      updated_at: 6,
+    });
+    await waitFor(() =>
+      expect(roleRow()).toHaveAccessibleDescription(
+        `Harness: ${harnessLabel} · review-model. Environment: Sandbox (starting). Idle`,
+      ),
+    );
     // A collapsed shared folder has no roster watcher and this reader owns no role sessions.
     sidebar.rerender({ expanded: false });
     await applyStatusFrame("changed", {
@@ -636,7 +656,7 @@ it.each(["codex", null])(
       harness,
       host_id: null,
       labels: { "omnigent.startup": "failed" },
-      updated_at: 6,
+      updated_at: 7,
     });
     await waitFor(() =>
       expect(roleRow()).toHaveAccessibleDescription(
@@ -666,9 +686,9 @@ it.each(["codex", null])(
         `Harness: Codex · review-model. Environment: Sandbox. Idle`,
       ),
     );
-    // The frozen roster proves live status does not depend on its projection.
+    // The frozen roster, unbound and failed, proves the bound row doesn't depend on its projection.
     expect(client.getQueryData(factoryKeys.identities(PROJECT_ID))).toMatchObject({
-      data: [{ active_session: { state: "error", host_id: null, sandbox_status: "starting" } }],
+      data: [{ active_session: { host_id: null, sandbox_status: "failed" } }],
     });
     expect(screen.getByRole("list", { name: "Team members" })).toBeInTheDocument();
     expect(reviewer()).toHaveAccessibleDescription(/Idle$/);
@@ -1000,25 +1020,44 @@ it("names the live harness in its icon and tooltip without another read", async 
   await userEvent.unhover(liveIcon);
   await act(async () => useChatStore.getState().switchTo("reviewer-1"));
   const mountedRow = reviewer();
-  const rosterRequests = [...rosterReads];
+  const rosterRequests = rosterReads.length;
   const hostRequests = [...hostReads];
+  const [listed] = members;
+  // What the server's roster reports: a harness report outranks the requested model.
+  const serverModel = (model: string | null) => {
+    members = [
+      {
+        ...listed,
+        active_session: { ...listed.active_session!, model, model_uses_agent_default: !model },
+      },
+    ];
+  };
+  const description = (model: string) =>
+    `Harness: Future Harness · ${model}. Environment: Unknown. Running`;
+  serverModel("canonical-model");
   await act(async () => {
     await useChatStore.getState().setModel("requested-model");
   });
   await waitFor(() =>
-    expect(mountedRow).toHaveAccessibleDescription(
-      "Harness: Future Harness · canonical-model. Environment: Unknown. Running",
-    ),
+    expect(mountedRow).toHaveAccessibleDescription(description("canonical-model")),
   );
-  canonicalModel = null;
+  // A report the page didn't see live, e.g. from before a reload, still wins over a new pick.
+  serverModel("reported-before-reload");
   await act(async () => {
-    await useChatStore.getState().setModel(null);
+    await useChatStore.getState().setModel("another-model");
   });
   await waitFor(() =>
-    expect(mountedRow).toHaveAccessibleDescription(
-      "Harness: Future Harness · Agent default. Environment: Unknown. Running",
-    ),
+    expect(mountedRow).toHaveAccessibleDescription(description("reported-before-reload")),
   );
+  // Turning Smart Routing on clears the picked model in the same PATCH.
+  canonicalModel = null;
+  serverModel(null);
+  await act(async () => {
+    await useChatStore.getState().setCostControlMode("on");
+  });
+  await waitFor(() => expect(mountedRow).toHaveAccessibleDescription(description("Agent default")));
+  const afterPatches = rosterReads.length;
+  // A live report updates the row in place, with no roster read.
   await act(async () => {
     streamController.enqueue(
       new TextEncoder().encode(
@@ -1027,23 +1066,16 @@ it("names the live harness in its icon and tooltip without another read", async 
     );
   });
   await waitFor(() =>
-    expect(mountedRow).toHaveAccessibleDescription(
-      "Harness: Future Harness · reported-model. Environment: Unknown. Running",
-    ),
-  );
-  canonicalModel = "later-model";
-  await act(async () => {
-    await useChatStore.getState().setModel("later-model");
-  });
-  expect(mountedRow).toHaveAccessibleDescription(
-    "Harness: Future Harness · reported-model. Environment: Unknown. Running",
+    expect(mountedRow).toHaveAccessibleDescription(description("reported-model")),
   );
   expect(reviewer()).toBe(mountedRow);
   expect(patches).toEqual([
     { model_override: "requested-model" },
-    { model_override: "default" },
-    { model_override: "later-model" },
+    { model_override: "another-model" },
+    { cost_control_mode_override: "on", model_override: "default" },
   ]);
-  expect(rosterReads).toEqual(rosterRequests);
+  // One roster read per model-changing PATCH, none for the report, and no host reads.
+  expect(afterPatches - rosterRequests).toBe(3);
+  expect(rosterReads).toHaveLength(afterPatches);
   expect(hostReads).toEqual(hostRequests);
 });

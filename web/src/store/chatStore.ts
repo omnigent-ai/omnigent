@@ -128,7 +128,10 @@ import {
 } from "@/lib/rateLimitedRetry";
 import { isRetryableRequestError, queryRetryDelay } from "@/lib/queryRetry";
 import { conversationRegistry, type ConversationEntry } from "./conversationRegistry";
-import { updateFactorySessionModel } from "@/lib/factoryIdentityQueries";
+import {
+  refreshFactorySessionRoster,
+  updateFactorySessionModel,
+} from "@/lib/factoryIdentityQueries";
 import type { LaunchNote } from "./launchNotes";
 import {
   createInitialConversationState,
@@ -1736,8 +1739,6 @@ function sideChatSettingsPending(conversationId: string): boolean {
 const streamEventRevisions = new Map<string, number>();
 // Live turn edges only: a reopened stream's connect replay carries none.
 const streamTurnEdgeRevisions = new Map<string, number>();
-// Unlike llmModel, this contains reports only, never the agent spec's fallback model.
-const reportedSessionModels = new WeakMap<ConversationEntry, string>();
 conversationRegistry.subscribeDisposed((id) => {
   streamEventRevisions.delete(id);
   streamTurnEdgeRevisions.delete(id);
@@ -5007,16 +5008,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // The override belongs to the session that was PATCHed, so apply it there
       // even if the user has since switched away.
       setterFor(conversationId)({ sessionModelOverride: canonical });
-      if (queryClient !== null) {
-        const entry = conversationRegistry.peek(conversationId);
-        const reportedModel = entry && reportedSessionModels.get(entry);
-        updateFactorySessionModel(
-          queryClient,
-          conversationId,
-          reportedModel ?? canonical ?? session.llmModel ?? null,
-          reportedModel == null && canonical === null,
-        );
-      }
+      if (queryClient !== null) refreshFactorySessionRoster(queryClient, conversationId);
     }
     return true;
   },
@@ -5055,6 +5047,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         costControlModeOverride: session.costControlModeOverride ?? null,
         ...(clearModel ? { sessionModelOverride: session.modelOverride ?? null } : {}),
       });
+      if (clearModel && queryClient !== null)
+        refreshFactorySessionRoster(queryClient, conversationId);
     } catch (err) {
       // The server holds whatever landed: this change (a retry in flight can land after a
       // newer write replaced it), a newer write, or neither. Show its routing, and the model
@@ -11029,12 +11023,8 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         sessionModelSeeded: false,
         pendingModelChange: null,
       });
-      if (event.conversationId === sourceConversationId) {
-        const entry = conversationRegistry.peek(event.conversationId);
-        if (entry) reportedSessionModels.set(entry, event.model);
-        if (queryClient !== null) {
-          updateFactorySessionModel(queryClient, event.conversationId, event.model);
-        }
+      if (event.conversationId === sourceConversationId && queryClient !== null) {
+        updateFactorySessionModel(queryClient, event.conversationId, event.model);
       }
       return;
     }
