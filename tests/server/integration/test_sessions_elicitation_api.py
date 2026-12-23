@@ -369,6 +369,8 @@ async def test_question_wake_checks_live_server_admission(
         (False, True, "none", None, False),
         (False, True, "small_empty", None, False),
         (False, True, "large_empty", None, False),
+        (False, True, "many_unrelated", None, False),
+        (False, True, "selection_overflow", None, False),
         (False, False, "registered", 503, False),
         (False, False, "registered", 200, False),
         (False, False, "registered", 200, True),
@@ -381,6 +383,8 @@ async def test_question_wake_checks_live_server_admission(
         "registry_none",
         "empty_selection_small_catalogue",
         "empty_selection_large_catalogue",
+        "bounded_selection_with_unrelated_labels",
+        "selection_overflow_human_fallback",
         "hook_retry_forward_failed",
         "hook_retry_forward_committed",
         "hook_replaced_during_forward",
@@ -402,6 +406,7 @@ async def test_parent_native_answer_reports_committed_outcome_on_older_runner(
     from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
     from omnigent.runtime import get_agent_cache, get_agent_store, get_runner_client
     from omnigent.server.mcp_registry import McpRegistry, McpRegistryConfig, McpService
+    from omnigent.server.session_mcp_selection import MAX_SESSION_MCP_SERVICES
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
     from tests._helpers.polling import poll_until_async
     from tests._helpers.session import bundle_files
@@ -473,7 +478,8 @@ tools:
                         for index in range(1001 if catalog == "large_empty" else 0)
                     ),
                 ]
-                if catalog == "registered" or empty_selection
+                if catalog in ("registered", "many_unrelated", "selection_overflow")
+                or empty_selection
                 else []
             ),
             None,
@@ -497,7 +503,16 @@ tools:
             family.child_id,
             {
                 MCP_SELECTION_PREFIX + "tracker": "1" if service_enabled else "0",
-                **{f"extra_{index}": "value" for index in range(128)},
+                **{
+                    f"extra_{index}": "value"
+                    for index in range(600 if catalog == "many_unrelated" else 128)
+                },
+                **{
+                    MCP_SELECTION_PREFIX + f"extra_service_{index}": "0"
+                    for index in range(
+                        MAX_SESSION_MCP_SERVICES if catalog == "selection_overflow" else 0
+                    )
+                },
             }
             if not empty_selection
             else {},
@@ -565,6 +580,17 @@ tools:
                         assert family.deliveries[-1]["generation"] != old_generation
                     answer_gate.set()
                     result = await asyncio.wait_for(answering, 5)
+            if retry_status is None:
+                label_reads = [
+                    sql.translate(str.maketrans("", "", '"`[]'))
+                    for sql in statements
+                    if "FROM conversation_labels" in sql
+                ]
+                selection_reads = [sql for sql in label_reads if "key IN" not in sql]
+                assert len(selection_reads) == 1, label_reads
+                assert all(token in selection_reads[0] for token in ("LIMIT", "LIKE", "ESCAPE")), (
+                    selection_reads
+                )
             if replace_question:
                 assert result == {"error": "stale"}
                 assert retry_hook is not None and not retry_hook.done()
@@ -608,8 +634,10 @@ tools:
                         is None
                     )
                 return
-            if not live_waiter:
+            if not live_waiter or catalog == "selection_overflow":
                 assert result == {"error": "delivery_failed"}
+                if live_waiter:
+                    assert not hook.done()
                 assert _handoffs[(family.child_id, event["elicitation_id"])].state == "unavailable"
                 pending = pending_elicitations.lookup(
                     event["elicitation_id"], conversation_id=family.child_id
@@ -624,7 +652,9 @@ tools:
                 )
                 assert response.status_code == 202, response.text
                 reparked = await asyncio.wait_for(
-                    retry_hook
+                    hook
+                    if live_waiter
+                    else retry_hook
                     if retry_hook is not None
                     else family.client.post(
                         f"/v1/sessions/{family.child_id}/hooks/permission-request",
@@ -668,17 +698,17 @@ tools:
             agent_reads = [sql for sql in statements if "FROM agents" in sql]
             assert len(label_reads) == 2, label_reads
             if empty_selection:
-                assert sum(sql.lstrip().upper().startswith("SELECT") for sql in statements) == 9, (
+                assert sum(sql.lstrip().upper().startswith("SELECT") for sql in statements) == 7, (
                     statements
                 )
             assert len(agent_reads) == 1, agent_reads
-            assert len(conversation_reads) == 3, conversation_reads
+            assert len(conversation_reads) == 2, conversation_reads
             assert (
                 sum(
                     "conversations.id =" in sql.translate(str.maketrans("", "", '"`[]'))
                     for sql in conversation_reads
                 )
-                == 3
+                == 2
             ), conversation_reads
             assert (
                 sum(

@@ -2133,6 +2133,16 @@ class ConversationStore(ABC):
             return {}
         return {key: conversation.labels[key] for key in keys if key in conversation.labels}
 
+    def get_labels_with_prefix(
+        self, conversation_id: str, prefix: str, *, limit: int
+    ) -> dict[str, str]:
+        """Read at most *limit* ordinary labels with the literal, nonempty prefix.
+
+        Read in key order without loading the conversation or unrelated labels.
+        Callers that need to detect overflow must request their accepted count plus one.
+        """
+        raise NotImplementedError
+
     def replace_label_if(
         self,
         conversation_id: str,

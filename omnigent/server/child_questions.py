@@ -865,25 +865,26 @@ async def answer_child_question(
     if action == "answer" and runner_router is not None and child.runner_id:
         from omnigent.host.frames import CAP_MCP_REGISTRY
         from omnigent.mcp_selection import MCP_SELECTION_PREFIX
+        from omnigent.server.session_mcp_selection import MAX_SESSION_MCP_SERVICES
 
         if not runner_router.runner_has_capability(child.runner_id, CAP_MCP_REGISTRY):
             child_agent_id = child.agent_id
 
             def runtime_selection_labels() -> tuple[dict[str, str], Mapping[str, Agent] | None]:
-                saved_child = store.get_conversation(child_id)
-                labels = {
-                    key: value
-                    for key, value in (
-                        saved_child.labels.items() if saved_child is not None else ()
-                    )
-                    if key.startswith(MCP_SELECTION_PREFIX)
-                }
+                labels = store.get_labels_with_prefix(
+                    child_id, MCP_SELECTION_PREFIX, limit=MAX_SESSION_MCP_SERVICES + 1
+                )
                 agents = agents_by_id
                 if agents is None and agent_store is not None and child_agent_id:
                     agents = agent_store.get_many([child_agent_id])
                 return labels, agents
 
             labels, agents_by_id = await asyncio.to_thread(runtime_selection_labels)
+            if len(labels) > MAX_SESSION_MCP_SERVICES:
+                if _handoffs.get((child_id, elicitation_id)) is handoff:
+                    handoff.state = "unavailable"
+                    await _publish_assignment(child_id, elicitation_id, handoff)
+                return {"error": "delivery_failed"}
             child = replace(child, labels={**child.labels, **labels})
     if _handoffs.get((child_id, elicitation_id)) is not handoff or not _matches_question(
         child_id, elicitation_id, handoff

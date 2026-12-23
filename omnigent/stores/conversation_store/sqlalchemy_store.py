@@ -6033,6 +6033,28 @@ class SqlAlchemyConversationStore(ConversationStore):
                 labels.update(_fetch_labels(session, conversation_id, keys=batch))
             return labels
 
+    def get_labels_with_prefix(
+        self, conversation_id: str, prefix: str, *, limit: int
+    ) -> dict[str, str]:
+        """Read a capped prefix within the conversation-label primary key."""
+        if not prefix or limit < 1:
+            raise ValueError("A nonempty label prefix and positive limit are required")
+        labels = _CONVERSATION_LABELS.c
+        statement = _SELECT_LABELS.where(
+            labels.key.startswith(prefix, autoescape=True),
+            ~labels.key.startswith(RECOVERY_LABEL_PREFIX, autoescape=True),
+        )
+        statement = statement.order_by(labels.key).limit(limit)
+        with self._conv_session("read_labels_with_prefix") as session:
+            return dict(
+                session.execute(
+                    statement,
+                    {"workspace_id": current_workspace_id(), "conversation_id": conversation_id},
+                )
+                .tuples()
+                .all()
+            )
+
     def arm_loop(self, conversation_id: str, timer_id: str) -> str | None:
         key = LOOP_TIMER_LABEL_KEY
 
