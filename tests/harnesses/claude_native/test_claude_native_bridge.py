@@ -20004,6 +20004,7 @@ def test_disabled_mcp_settings_launch_hook(
         "discover_inherited": not deferred,
         "setting_sources": [] if skills_filter == "none" else None,
         "claude_args": ("--model", "test-model"),
+        "extra_entries": (),
     }
     if deferred:
         assert hook.call_args_list[1].kwargs == {
@@ -20014,6 +20015,7 @@ def test_disabled_mcp_settings_launch_hook(
             "discover_inherited": True,
             "setting_sources": [] if skills_filter == "none" else None,
             "claude_args": args,
+            "extra_entries": (),
         }
     assert hook.call_count == 1 + deferred
     assert args == original_args

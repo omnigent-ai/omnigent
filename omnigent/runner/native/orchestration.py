@@ -1301,10 +1301,14 @@ async def fetch_session_mcp_project_disabled(
     if server_client is None:
         return ()
     try:
-        response = await server_client.get(
-            f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-            params=_NATIVE_LAUNCH_METADATA_PARAMS,
-            timeout=_LAUNCH_CONFIG_FETCH_TIMEOUT_S,
+        response = await wait_out_rate_limits(
+            functools.partial(
+                server_client.get,
+                f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                params=_NATIVE_LAUNCH_METADATA_PARAMS,
+                timeout=_LAUNCH_CONFIG_FETCH_TIMEOUT_S,
+            ),
+            budget_s=_LAUNCH_CONFIG_RATE_LIMIT_BUDGET_S,
         )
         snapshot = response.json() if response.status_code == 200 else None
     except (httpx.HTTPError, ValueError):
