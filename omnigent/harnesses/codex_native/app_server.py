@@ -339,7 +339,7 @@ def _format_codex_version(version: tuple[int, int, int] | None) -> str:
 
 
 #: Pre-approve self-compaction and the unprompted Omnigent tools. Automation creates and
-# updates still require Omnigent's server-side human approval.
+# updates still pass through Omnigent's server-side approval policies.
 _FRAMEWORK_APPROVED_TOOLS: tuple[str, ...] = (
     "sys_session_compact",
     "sys_scheduled_task_create",
@@ -1700,6 +1700,49 @@ def codex_rejects_request_method(exc: CodexAppServerResponseError, method: str) 
     )
 
 
+# Newer turns may follow the turn a caller looks up.
+_RECENT_TURN_LOOKUP_LIMIT = 4
+
+
+async def read_turn_user_message_client_ids(
+    client: CodexAppServerClient, *, thread_id: str, turn_id: str
+) -> set[str] | None:
+    """
+    Read the client ids of the user messages Codex recorded in one recent turn.
+
+    :param client: Connected app-server client.
+    :param thread_id: Thread holding the turn, e.g. ``"thread_abc123"``.
+    :param turn_id: Turn to inspect, e.g. ``"turn_abc123"``.
+    :returns: Its ``userMessage.clientId`` values, or ``None`` when the turn or
+        its items are not among the thread's latest turns.
+    """
+    response = await client.request(
+        "thread/turns/list",
+        {
+            "threadId": thread_id,
+            "limit": _RECENT_TURN_LOOKUP_LIMIT,
+            "sortDirection": "desc",
+            "itemsView": "full",
+        },
+    )
+    result = response.get("result")
+    turns = result.get("data") if isinstance(result, dict) else None
+    for turn in turns if isinstance(turns, list) else []:
+        if not isinstance(turn, dict) or turn.get("id") != turn_id:
+            continue
+        items = turn.get("items")
+        if not isinstance(items, list):
+            return None
+        return {
+            item["clientId"]
+            for item in items
+            if isinstance(item, dict)
+            and item.get("type") == "userMessage"
+            and isinstance(item.get("clientId"), str)
+        }
+    return None
+
+
 async def list_codex_model_options(
     client: CodexAppServerClient, *, include_hidden: bool = False
 ) -> list[_JsonObject]:
@@ -2937,22 +2980,7 @@ class CodexNativeAppServer:
             client_surface=self.env.get(CLIENT_SURFACE_ENV_VAR),
             app_server_command=self.app_server_command,
         )
-        if effective_model:
-            launch_catalog = await asyncio.to_thread(
-                write_launch_model_catalog,
-                self.codex_home,
-                effective_model,
-                command=[
-                    *(self.app_server_command or (self.codex_path,)),
-                    *(arg for override in self.config_overrides for arg in ("-c", override)),
-                ],
-                env=self.env,
-                cwd=self.cwd,
-            )
-            if launch_catalog is not None:
-                self.config_overrides.append(
-                    f"model_catalog_json={json.dumps(str(launch_catalog))}"
-                )
+        await self._prepare_launch_model_catalog(effective_model)
         policy_hook_registered = False
         if codex_version is not None and not policy_hooks_supported:
             self._disable_policy_hook(
@@ -3213,6 +3241,28 @@ class CodexNativeAppServer:
                 "Codex app-server startup failed before cleanup",
                 extra=self._startup_snapshot_event("codex_app_server_start_failed", exc),
             )
+
+    async def _prepare_launch_model_catalog(self, model: str | None) -> None:
+        # Codex binary, not the launcher: a wrapper may be slow or lack `debug models`.
+        # But with a configured launcher, skip the probe entirely: a wrapper injects
+        # its own launch-only `model_catalog_json` with live models, and our later
+        # `-c` override would replace (not merge) it with a persisted-config-derived
+        # catalog, dropping those live-only models.
+        if not model or self.app_server_command:
+            return
+        launch_catalog = await asyncio.to_thread(
+            write_launch_model_catalog,
+            self.codex_home,
+            model,
+            command=[
+                self.codex_path,
+                *(arg for override in self.config_overrides for arg in ("-c", override)),
+            ],
+            env=self.env,
+            cwd=self.cwd,
+        )
+        if launch_catalog is not None:
+            self.config_overrides.append(f"model_catalog_json={json.dumps(str(launch_catalog))}")
 
     async def _pin_effective_model_provider(self, client: CodexAppServerClient) -> None:
         """

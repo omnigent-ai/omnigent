@@ -26,6 +26,7 @@ from omnigent.native.native_coding_agents import (
     ANTIGRAVITY_NATIVE_AGENT_NAME,
     QWEN_NATIVE_AGENT_NAME,
 )
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import app as server_app
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME
@@ -1126,8 +1127,10 @@ def test_generic_credentials_route_does_not_shadow_detected(
     )
 
     def endpoint_for(path: str) -> str | None:
+        # Flatten fastapi 0.162's included-router markers so registration order
+        # across routers still decides which endpoint a literal path resolves to.
         scope = {"type": "http", "method": "GET", "path": path}
-        for route in app.router.routes:
+        for route in iter_effective_routes(app.router.routes):
             match, _ = route.matches(scope)
             if match == Match.FULL:
                 return getattr(getattr(route, "endpoint", None), "__name__", None)

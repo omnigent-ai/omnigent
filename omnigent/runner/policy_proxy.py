@@ -14,7 +14,7 @@ from typing import Any
 import httpcore
 import httpx
 
-from omnigent.policies.types import FAIL_CLOSED_PHASES
+from omnigent.policies.types import FAIL_CLOSED_PHASES, fails_closed
 from omnigent.util.http_retry import wait_out_rate_limits
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -112,7 +112,7 @@ async def _evaluate_policy_via_omnigent(
     # connector-native tools), while advisory LLM phases and TOOL_RESULT
     # (the tool already ran) fail OPEN so a transient outage never hangs
     # the turn.
-    _fail_closed = phase in FAIL_CLOSED_PHASES
+    _fail_closed = fails_closed(phase, data, FAIL_CLOSED_PHASES)
     _default_action = "POLICY_ACTION_DENY" if _fail_closed else "POLICY_ACTION_ALLOW"
     verdict_action = _default_action
     verdict_reason: str | None = (
@@ -122,15 +122,16 @@ async def _evaluate_policy_via_omnigent(
     )
     verdict_data: _JsonObject | None = None
 
+    event: dict[str, Any] = {"type": phase, "data": data}
+    if phase == "PHASE_TOOL_RESULT" and isinstance(data.get("request_data"), dict):
+        # The result phase names its tool on the event, beside the output.
+        event["request_data"] = data["request_data"]
+        event["data"] = {key: value for key, value in data.items() if key != "request_data"}
+
     def _send() -> Awaitable[httpx.Response]:
         return server_client.post(
             f"/v1/sessions/{conversation_id}/policies/evaluate",
-            json={
-                "event": {
-                    "type": phase,
-                    "data": data,
-                },
-            },
+            json={"event": event},
             # A TOOL_CALL/LLM_REQUEST/REQUEST ASK parks server-side in
             # ``_hold_native_ask_gate`` until a human resolves it (up to the
             # deciding policy's ``ask_timeout``, default one day). A 30s read

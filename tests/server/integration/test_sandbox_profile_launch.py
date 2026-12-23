@@ -644,7 +644,7 @@ async def test_shutdown_hands_a_profiled_launch_to_the_host_it_started(
     await asyncio.wait_for(cancel_managed_launch_tasks(), timeout=10)
 
     assert launch.handoff_host is not None
-    host_id, _ = launch.handoff_host
+    host_id = launch.handoff_host.host_id
     conversation = env.conversations.get_conversation(session_id)
     assert conversation is not None and conversation.host_id == host_id
     assert conversation.labels.get(STARTUP_LABEL) != "failed"
