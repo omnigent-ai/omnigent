@@ -208,6 +208,10 @@ the header menu), and each place is a separate entry point.
 - `factory-project-home`: when the server advertises `factory_available` and
   the project has opted in, project home shows stage lanes and ticket search in
   place of session Kanban.
+  Cards keep the owner beside the updated time. Text label chips show the kind first,
+  then other labels in order, across at most two rows. Extra labels collapse into
+  **+N labels**; hover, focus or tap opens a popover listing only the hidden labels,
+  and a second press closes it. The needs-human cue stays separate.
   Removing its Home space checks that Home is still the one shown. If it changed,
   removal leaves it linked and shows the current Home instead; see
   [Home space controls](factory-rules.md#how-to-get-to-it-user-pov).
