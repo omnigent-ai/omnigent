@@ -141,13 +141,14 @@ it.each([1, 2])("gates workspace PDF annotations with HTTP permission level=%s",
 });
 
 it.each([
-  { oversized: false, overlap: false, elementBoundary: false },
-  { oversized: true, overlap: false, elementBoundary: false },
-  { oversized: false, overlap: true, elementBoundary: false },
-  { oversized: false, overlap: false, elementBoundary: true },
+  { oversized: false, overlap: false, elementBoundary: false, reopen: false },
+  { oversized: true, overlap: false, elementBoundary: false, reopen: false },
+  { oversized: false, overlap: true, elementBoundary: false, reopen: false },
+  { oversized: false, overlap: false, elementBoundary: true, reopen: false },
+  { oversized: false, overlap: false, elementBoundary: false, reopen: true },
 ])(
-  "posts PDF selections through the project modal (oversized=$oversized, overlap=$overlap, elementBoundary=$elementBoundary)",
-  async ({ oversized, overlap, elementBoundary }) => {
+  "posts PDF selections through the project modal (oversized=$oversized, overlap=$overlap, elementBoundary=$elementBoundary, reopen=$reopen)",
+  async ({ oversized, overlap, elementBoundary, reopen }) => {
     const sourceText = overlap ? "banana" : "Selected PDF text";
     pdfText.value = sourceText;
     pdfText.elementBoundary = elementBoundary;
@@ -221,19 +222,43 @@ it.each([
     expect(expected.anchor_content.length > 2000).toBe(oversized);
     selectPdfRange(text, rects);
     const add = screen.getByRole("button", { name: "Add comment" });
+    expect(add).toHaveClass("absolute");
+    expect(add.style.left).toBe("498px");
+    expect(add.style.top).toBe("305px");
     fireEvent.click(add);
     fireEvent.change(screen.getByLabelText("File comment"), {
       target: { value: "Review this selection" },
     });
-    if (!oversized) {
-      expect(dialog.querySelectorAll(".pdf-comment")).toHaveLength(elementBoundary ? 3 : 2);
+    if (reopen) {
+      cleanup();
+      pdfText.value = "Replacement document text";
+      state.content = new Uint8Array([37, 80, 68, 72]);
+      const freshClient = mount();
+      await screen.findByText(pdfText.value);
+      await waitFor(() => expect(freshClient.isFetching()).toBe(0));
+      expect
+        .soft({
+          body: (screen.getByLabelText("File comment") as HTMLTextAreaElement).value,
+          selection: screen.queryByRole("button", { name: "Clear selection" }) !== null,
+        })
+        .toEqual({ body: "Review this selection", selection: false });
+    }
+    if (!oversized && !reopen) {
+      await waitFor(() =>
+        expect(dialog.querySelectorAll(".pdf-comment")).toHaveLength(elementBoundary ? 3 : 2),
+      );
       state.content = new Uint8Array([37, 80, 68, 71]);
       await client.invalidateQueries({ queryKey: factoryKeys.file("project", "file") });
       await waitFor(() => expect(dialog.querySelector(".pdf-comment")).toBeNull());
       expect(screen.getByLabelText("File comment")).toHaveValue("Review this selection");
       expect(screen.getByText("Selection:").parentElement).toHaveTextContent(sourceText);
       expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
-      selectPdfRange(dialog.querySelector<HTMLElement>("[data-page-number] span")!, rects);
+      const replacementText = await waitFor(() => {
+        const element = dialog.querySelector<HTMLElement>("[data-pdf-selection]");
+        expect(element).not.toBeNull();
+        return element!;
+      });
+      selectPdfRange(replacementText, rects);
       fireEvent.click(screen.getByRole("button", { name: "Add comment" }));
     }
     if (oversized) {
@@ -251,9 +276,9 @@ it.each([
     await waitFor(() => expect(state.posted).toHaveLength(1));
     expect(state.posted[0]).toEqual({
       body: "Review this selection",
-      ...(oversized ? { start_index: 0, end_index: 0, anchor_content: null } : expected),
+      ...(oversized || reopen ? { start_index: 0, end_index: 0, anchor_content: null } : expected),
     });
-    if (!oversized) {
+    if (!oversized && !reopen) {
       // A fresh viewer must re-check saved quotes, rather than trust a new mount's baseline.
       cleanup();
       pdfText.value = "Replacement document text";

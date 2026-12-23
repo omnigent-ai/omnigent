@@ -290,6 +290,7 @@ async def _start(
     profile_setup: ChromeBrowserProfileSetup | None = None,
     state_file: Path | None = None,
     viewer: _FakeViewer | None = None,
+    grant_loopback: bool = False,
 ) -> tuple[_FakeViewer, asyncio.Task[None]]:
     viewer = viewer or _FakeViewer()
     cdp = CdpConnection(chrome)
@@ -300,6 +301,7 @@ async def _start(
         ownership=ownership,
         profile_setup=profile_setup,
         profile_state=ProfileStateReader(state_file),
+        grant_loopback=grant_loopback,
     )
 
     async def run_then_close() -> None:
@@ -2159,6 +2161,90 @@ async def test_confirm_dialogs_are_dismissed_and_reported() -> None:
         "The page opened a dialog (confirm), which was dismissed.",
         "The page opened a dialog (alert), which was accepted.",
     ]
+    await _finish(viewer, task)
+
+
+async def test_only_an_okta_verify_link_goes_to_the_viewer_and_not_too_often() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+    link = "com-okta-authenticator:/deviceChallenge?challengeRequest=abc"
+
+    for url in (link, link, "zoommtg://zoom.us/join", "https://example.com/next", "file:///x"):
+        chrome.emit(
+            "Page.frameRequestedNavigation", {"url": url, "reason": "initialFrameNavigation"}
+        )
+    await _settle()
+
+    # The page asked twice in a row: the viewer hears it once. Other schemes stay Chrome's.
+    assert viewer.of_type("okta_verify") == [{"type": "okta_verify", "url": link}]
+    await _finish(viewer, task)
+
+
+async def test_a_loopback_grant_that_times_out_is_tried_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_COMMAND_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(chrome_browser, "LOOPBACK_RENEW_S", 0.01)
+    chrome = _FakeChrome()
+    # Chrome doesn't answer the first grants, then recovers.
+    chrome.unanswered.add("Browser.setPermission")
+    viewer, task = await _start(chrome, grant_loopback=True)
+    await poll_until_async(lambda: len(chrome.sent("Browser.setPermission")) >= 2, timeout_s=5)
+    chrome.unanswered.discard("Browser.setPermission")
+
+    await poll_until_async(lambda: chrome.accepted("Browser.setPermission"), timeout_s=5)
+    assert chrome.accepted("Browser.setPermission")[0] == {
+        "permission": {"name": "loopback-network"},
+        "setting": "granted",
+    }
+    await _finish(viewer, task)
+
+
+async def test_a_view_only_viewer_never_gets_an_app_link() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome, read_only=True)
+    chrome.emit(
+        "Page.frameRequestedNavigation", {"url": "com-okta-authenticator:/deviceChallenge?x=1"}
+    )
+    await _settle()
+    assert viewer.of_type("okta_verify") == []
+    await _finish(viewer, task)
+
+
+async def test_a_managed_profile_wall_on_an_okta_page_is_told_and_then_cleared(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_SIGN_IN_WALL_POLL_S", 0.01)
+    chrome = _FakeChrome()
+    chrome.history = {
+        "currentIndex": 0,
+        "entries": [
+            {"id": 1, "url": "https://example.okta.com/oauth2/v1/authorize?x", "title": ""}
+        ],
+    }
+    shows: list[str | None] = ["managed_profile"]
+    chrome.evaluate = lambda _params: {"result": {"value": shows[0]}}
+    viewer, task = await _start(chrome)
+
+    await poll_until_async(lambda: viewer.of_type("sign_in_wall"), timeout_s=5)
+    shows[0] = None
+    await poll_until_async(lambda: len(viewer.of_type("sign_in_wall")) == 2, timeout_s=5)
+
+    assert [wall["reason"] for wall in viewer.of_type("sign_in_wall")] == ["managed_profile", None]
+    # Only the reason comes back from the page, never its text.
+    [expression] = {call["expression"] for call in chrome.sent("Runtime.evaluate")}
+    assert "You must be on a Managed Chrome Profile" in expression
+    assert all(call["returnByValue"] for call in chrome.sent("Runtime.evaluate"))
+    await _finish(viewer, task)
+
+
+async def test_pages_off_the_walls_sites_are_never_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(chrome_browser, "_SIGN_IN_WALL_POLL_S", 0.01)
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+    await asyncio.sleep(0.1)
+    assert chrome.sent("Runtime.evaluate") == []
+    assert viewer.of_type("sign_in_wall") == []
     await _finish(viewer, task)
 
 
