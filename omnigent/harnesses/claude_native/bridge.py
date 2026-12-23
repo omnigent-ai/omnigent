@@ -9584,7 +9584,8 @@ def start_tool_relay(
         loop,
         closed=closed,
         memory_permission=lambda payload: _claude_memory_permission(
-            payload, relay._managed_memory_tools
+            payload,
+            relay._managed_memory_tools,
         ),
         policy_client=policy_client,
         session_id=session_id,
@@ -10393,7 +10394,11 @@ def _tool_relay_handler_factory(
             except ValueError:
                 return None
             if (
-                self.path in ("/hook/observe-tool", "/hook/claude/memory-permission")
+                self.path
+                in (
+                    "/hook/observe-tool",
+                    "/hook/claude/memory-permission",
+                )
                 and not 0 <= length <= 1_048_576
             ):
                 return None

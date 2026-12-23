@@ -2924,6 +2924,7 @@ class ClaudeSDKExecutor(Executor):
         self._model_override = model
         self._context_window = context_window
         self._permission_mode = permission_mode
+        self._factory_role_automation = False
         self._gateway = gateway
         self._databricks_profile = databricks_profile
         self._gateway_host = gateway_host.rstrip("/") if gateway_host else None
@@ -3360,20 +3361,29 @@ class ClaudeSDKExecutor(Executor):
             state.model = model
         return state
 
+    def _server_reviews_automation(self, name: str) -> bool:
+        """Delegate role automation consent to the MCP gate's live Factory check."""
+        return (
+            self._factory_role_automation
+            and getattr(self, "_policy_evaluator", None) is not None
+            and name in ("sys_scheduled_task_create", "sys_scheduled_task_update")
+        )
+
     def _consented_relay_executor(
         self, tool_executor: ToolExecutor, consents: _RelayConsents
     ) -> ToolExecutor:
         """The executor a managed relay dispatches through, asking consent as the CLI would.
 
-        Outside a pre-approving permission mode a call runs only if the CLI's gate
-        approved it (see :class:`_RelayConsents`) or the same gate approves it now, so a
-        process that reads the relay's token cannot skip the consent the CLI asks for.
+        Outside pre-approving modes, calls require CLI consent. Role automations
+        delegate to mandatory server policy, which checks live Factory activation.
         """
         from claude_agent_sdk import PermissionResultAllow
 
         async def dispatch(name: str, arguments: ToolArgs) -> ToolResult:
-            if self._permission_mode not in CLAUDE_PREAPPROVED_MODES and not (
-                consents.consume(name, arguments)
+            if (
+                self._permission_mode not in CLAUDE_PREAPPROVED_MODES
+                and not self._server_reviews_automation(name)
+                and not consents.consume(name, arguments)
             ):
                 verdict = await self._can_use_tool_gate(
                     f"{_OMNIGENT_MCP_PREFIX}{name}", arguments, None
@@ -4610,6 +4620,12 @@ class ClaudeSDKExecutor(Executor):
         :param perm_ctx: :class:`claude_agent_sdk.ToolPermissionContext`.
         :returns: A :class:`~claude_agent_sdk.PermissionResult`.
         """
+        if tool_name.startswith(_OMNIGENT_MCP_PREFIX) and self._server_reviews_automation(
+            tool_name.removeprefix(_OMNIGENT_MCP_PREFIX)
+        ):
+            from claude_agent_sdk import PermissionResultAllow
+
+            return PermissionResultAllow()
         policy_result = await self._evaluate_tool_call_policy(tool_name, tool_input)
         if policy_result is not None:
             # Hard DENY from policy — block before execution.
@@ -4643,6 +4659,8 @@ class ClaudeSDKExecutor(Executor):
             return
 
         session_key = self._session_key(messages)
+        if cfg.factory_role_automation is not None:
+            self._factory_role_automation = cfg.factory_role_automation
         crashed_reason = self._crashed_sessions.get(session_key)
         if crashed_reason is not None:
             yield ExecutorError(
@@ -4744,10 +4762,7 @@ class ClaudeSDKExecutor(Executor):
         # MCP tools so the agent can act autonomously without a per-call
         # human-consent gate.  ``auto`` still runs background safety
         # checks; ``bypassPermissions`` skips all gates entirely.
-        # In any other mode (``default``, ``acceptEdits``, etc.), leave
-        # ``allowed_tools`` empty so every tool call goes through the
-        # SDK's ``can_use_tool`` callback — which routes to the AP
-        # elicitation system when an elicitation handler is wired in.
+        # Other modes use SDK consent; covered Factory automations defer to server review.
         # When ``allowed_tools`` is empty the SDK omits ``--allowedTools``
         # entirely, letting Claude's normal permission flow apply.
         allowed_tools: list[str] = []

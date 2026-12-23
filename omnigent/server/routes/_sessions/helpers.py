@@ -11300,6 +11300,11 @@ def _build_policy_engine_from_spec_impl(
     session_id: str,
     conversation_store: ConversationStore,
     conversation: Conversation | None = None,
+    *,
+    automation_factory: Any = None,
+    automation_owner: str | None = None,
+    automation_task: Any = None,
+    automation_delete_review: bool = False,
 ) -> PolicyEngine:
     """Build an engine for *spec*, reusing a conversation row when held.
 
@@ -11326,6 +11331,10 @@ def _build_policy_engine_from_spec_impl(
         policy_store=get_policy_store(),
         server_llm=caps.llm,
         host_connection=host_connection,
+        automation_factory=automation_factory,
+        automation_owner=automation_owner,
+        automation_task=automation_task,
+        automation_delete_review=automation_delete_review,
     )
 
 

@@ -5430,6 +5430,103 @@ def _deploy_managed_mcp(
 
 @_POSIX_ONLY
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "permission_mode,factory_role_automation",
+    [("default", True), ("default", False), ("acceptEdits", True)],
+)
+async def test_server_reviewed_automation_relay_avoids_duplicate_sdk_consent(
+    permission_mode, factory_role_automation
+) -> None:
+    from omnigent.inner.claude_sdk_executor import _RelayConsents
+
+    executor = ClaudeSDKExecutor(permission_mode=permission_mode)
+    executor._factory_role_automation = factory_role_automation
+    prompts, dispatched = [], []
+
+    async def policy(*_args):
+        pytest.fail("The MCP dispatch owns policy evaluation")
+
+    async def consent(name, arguments):
+        prompts.append(name)
+        return True
+
+    async def tool_executor(name, arguments):
+        dispatched.append(name)
+        return {"result": "accepted"}
+
+    executor._policy_evaluator = policy
+    executor._elicitation_handler = consent
+    relay = executor._consented_relay_executor(tool_executor, _RelayConsents())
+    try:
+        for name in ("sys_scheduled_task_create", "sys_scheduled_task_update"):
+            assert await relay(name, {}) == {"result": "accepted"}
+        assert dispatched == ["sys_scheduled_task_create", "sys_scheduled_task_update"]
+        assert prompts == (
+            [] if factory_role_automation else [f"mcp__omnigent__{name}" for name in dispatched]
+        )
+    finally:
+        await executor.close()
+
+
+@_POSIX_ONLY
+@pytest.mark.asyncio
+@pytest.mark.parametrize("own", [True, False], ids=["own", "peer"])
+@pytest.mark.parametrize("factory_on", [True, False], ids=["factory-on", "factory-off"])
+async def test_scheduled_delete_keeps_sdk_consent(db_uri, tmp_path, own, factory_on) -> None:
+    from omnigent.inner.claude_sdk_executor import _RelayConsents
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+    from tests._helpers.automation_review import automation_delete_review
+
+    executor = ClaudeSDKExecutor(permission_mode="default")
+    # A stale turn signal must not waive consent after rollback or live disablement.
+    executor._factory_role_automation = True
+    prompts, mutations = [], []
+    approved = False
+
+    async def policy(*_args):
+        pytest.fail("The MCP dispatch owns policy evaluation")
+
+    async def consent(name, arguments):
+        prompts.append((name, arguments))
+        return approved
+
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+
+    async def tool_executor(name, arguments):
+        mutations.append((name, arguments))
+        return {"deleted": tasks.delete(arguments["scheduled_task_id"])}
+
+    executor._policy_evaluator = policy
+    executor._elicitation_handler = consent
+    relay = executor._consented_relay_executor(tool_executor, _RelayConsents())
+    try:
+        with automation_delete_review(
+            db_uri,
+            tmp_path,
+            harness="claude-sdk",
+            lead=False,
+            role=True,
+            own=own,
+            factory_on=factory_on,
+        ) as (_engine, task):
+            arguments = {"scheduled_task_id": task.id}
+            for approved in (False, True):
+                result = await relay("sys_scheduled_task_delete", arguments)
+                if approved:
+                    assert result == {"deleted": True}
+                    assert tasks.get(task.id) is None
+                else:
+                    assert result["blocked"] is True
+                    assert tasks.get(task.id) == task
+                    assert mutations == []
+            assert prompts == [("mcp__omnigent__sys_scheduled_task_delete", arguments)] * 2
+            assert mutations == [("sys_scheduled_task_delete", arguments)]
+    finally:
+        await executor.close()
+
+
+@_POSIX_ONLY
+@pytest.mark.asyncio
 async def test_managed_mcp_config_serves_omnigent_tools_through_its_relay_entry(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -6275,16 +6372,21 @@ def test_default_cli_process_rejects_resolution_failure_when_backend_exists(monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("permission_mode", ["auto", "bypassPermissions", "default"])
+@pytest.mark.parametrize(
+    "permission_mode", ["auto", "bypassPermissions", "default", "acceptEdits"]
+)
+@pytest.mark.parametrize("factory_role_automation", [False, True])
 async def test_sandboxed_sdk_exposes_bash_for_skill_expansion(
-    monkeypatch, permission_mode
+    monkeypatch, permission_mode, factory_role_automation
 ) -> None:
     from claude_agent_sdk import HookMatcher as SdkHookMatcher
+    from claude_agent_sdk import PermissionResultAllow
 
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor, PreparedClaudeCli
     from omnigent.inner.datamodel import OSEnvSpec
 
     captured_options = {}
+    clients = []
 
     class _ResultMessage:
         session_id = "sandboxed-skill"
@@ -6296,12 +6398,21 @@ async def test_sandboxed_sdk_exposes_bash_for_skill_expansion(
 
         class ClaudeSDKClient(_SDKClient):
             def __init__(self, options, transport=None):
+                self.options = options
+                self.prompts = []
+                self.closed = False
+                clients.append(self)
                 captured_options["tools"] = options.tools
                 captured_options["allowed_tools"] = options.allowed_tools
                 captured_options["hooks"] = options.hooks
 
             async def query(self, prompt, session_id="default"):
-                pass
+                self.prompts.append(
+                    prompt if isinstance(prompt, str) else [item async for item in prompt]
+                )
+
+            async def disconnect(self):
+                self.closed = True
 
             async def receive_response(self):
                 yield _ResultMessage()
@@ -6314,23 +6425,52 @@ async def test_sandboxed_sdk_exposes_bash_for_skill_expansion(
         lambda *args, **kwargs: PreparedClaudeCli("/bin/wrapped", True, sandboxed=True),
     )
     executor = ClaudeSDKExecutor(os_env=OSEnvSpec(), permission_mode=permission_mode)
+    executor._policy_evaluator = AsyncMock()
+    executor._elicitation_handler = AsyncMock(return_value=True)
     monkeypatch.setattr("omnigent.inner.claude_sdk_executor._ensure_sdk", lambda: _FakeSDK)
     try:
-        events = [
-            event
-            async for event in executor.run_turn(
-                [{"role": "user", "content": "hi", "session_id": "sandboxed-skill"}],
-                [{"name": "sys_ping", "description": "Ping", "parameters": {"type": "object"}}],
-                "",
-            )
+        tools = [
+            {"name": name, "description": "Tool", "parameters": {"type": "object"}}
+            for name in ("sys_ping", "sys_scheduled_task_create", "sys_scheduled_task_update")
         ]
+        messages = []
+        for text, signal, delegates in (
+            ("initial user request", factory_role_automation, factory_role_automation),
+            ("scheduled fire", None, factory_role_automation),
+            ("next user request", factory_role_automation, factory_role_automation),
+            ("activation changed", not factory_role_automation, not factory_role_automation),
+        ):
+            messages.append({"role": "user", "content": text, "session_id": "sandboxed-skill"})
+            events = [
+                event
+                async for event in executor.run_turn(
+                    messages, tools, "", config=ExecutorConfig(factory_role_automation=signal)
+                )
+            ]
+            assert isinstance(events[-1], TurnComplete)
+            assert len(clients) == 1
+            assert not clients[0].closed
+            if permission_mode in ("default", "acceptEdits"):
+                before = executor._elicitation_handler.await_count
+                for tool in tools[1:]:
+                    verdict = await clients[0].options.can_use_tool(
+                        f"mcp__omnigent__{tool['name']}", {}, None
+                    )
+                    assert isinstance(verdict, PermissionResultAllow)
+                assert executor._elicitation_handler.await_count - before == (
+                    0 if delegates else 2
+                )
+            messages.append({"role": "assistant", "content": "done"})
         assert captured_options["tools"] == ["Skill", "ToolSearch", "Bash"]
         expected_allowed = (
-            ["mcp__omnigent__sys_ping"] if permission_mode in ("auto", "bypassPermissions") else []
+            [f"mcp__omnigent__{tool['name']}" for tool in tools]
+            if permission_mode in ("auto", "bypassPermissions")
+            else []
         )
         assert captured_options["allowed_tools"] == expected_allowed
         assert any(m.matcher == "Bash" for m in captured_options["hooks"]["PreToolUse"])
-        assert isinstance(events[-1], TurnComplete)
+        assert "initial user request" not in json.dumps(clients[0].prompts[1])
+        assert "scheduled fire" not in json.dumps(clients[0].prompts[2])
     finally:
         await executor.close()
 
