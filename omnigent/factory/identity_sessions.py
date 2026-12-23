@@ -56,6 +56,7 @@ from omnigent.factory.session_overlay import (
     uses_sandbox_placement,
     with_project_defaults,
 )
+from omnigent.factory.ticket_store import parse_id
 from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
 from omnigent.planes.api import (
     RoleSessionAuthority,
@@ -829,6 +830,8 @@ async def _start_identity_session(
         # host's native default, and a project that names one gives the role its copy of it.
         # A copy of the named default is checked first: its id can equal a native default's.
         configured = project.config.get("agent_id")
+        if isinstance(configured, str):
+            configured = parse_id(configured) or configured
         follows_native_copy = identity.agent_id is not None and (
             native_role_copy_source(project, identity.id, identity.agent_id) is not None
         )
@@ -901,7 +904,7 @@ async def _start_identity_session(
             )
         )
 
-    def resolve_settings() -> _RoleSettings | None:
+    def resolve_settings(prepared: IdentityStart | None = None) -> _RoleSettings | None:
         existing = (
             factory._sessions.get_conversation(snapshot.active_session_id)
             if factory._sessions is not None and snapshot.active_session_id is not None
@@ -909,7 +912,7 @@ async def _start_identity_session(
         )
         if existing is not None and resumable(existing, snapshot.id):
             return None
-        settings = settings_for(snapshot, validate_own_agent=True)
+        settings = settings_for(snapshot, validate_own_agent=True, prepared=prepared)
         if settings.agent is not None:
             require_agent_keeps_approval(factory, settings.agent, snapshot.name)
         return settings
@@ -949,7 +952,7 @@ async def _start_identity_session(
             copy_failed = True
             break
         snapshot = claimed
-        validated = await asyncio.to_thread(resolve_settings)
+        validated = await asyncio.to_thread(resolve_settings, validated.start)
     if validated is not None and validated.claim is not None and not copy_failed:
         # The host moved while copies were made, and each round's claim left another to make.
         raise OmnigentError(

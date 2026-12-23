@@ -40,9 +40,9 @@ from omnigent.entities import Agent, Conversation, Project, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.agent_rules import (
     agent_owner,
-    find_agent,
     require_agent_keeps_approval,
     resolved_agent,
+    usable_by_identities,
 )
 from omnigent.factory.background import OwnedProjects, ProjectFilter, ProjectOwnership
 from omnigent.factory.identity_store import (
@@ -1804,7 +1804,7 @@ class FactoryRuntime:
             checks it while holding its own lock.
         :param validate_own_agent: Run the start's approval check before merging an own
             agent's launch defaults. Locked revalidation uses only the warmed cache.
-        :param prepared: Reuse the project harness resolved before the role lock.
+        :param prepared: Reuse project metadata from earlier unlocked preparation.
         :raises OmnigentError: ``INVALID_INPUT`` when the project hasn't turned Factory
             on, the identity is retired, or the overrides can't apply;
             ``FORBIDDEN`` for a start the
@@ -1833,12 +1833,28 @@ class FactoryRuntime:
             agent_is_role_copy,
             identity_launch_settings,
         )
+        from omnigent.factory.role_agents import native_role_copy_source
 
+        role_agents = _RoleAgents(self, project, None)
+        if prepared is not None and validate_own_agent:
+            # Copy claims reuse the source; locked validation rereads the launch agent.
+            role_agents.agents.update(prepared.project_agents)
+        configured = project.config.get("agent_id")
+        configured = parse_id(configured) if isinstance(configured, str) else None
         agent = None
         if "agent_id" not in explicit:
             agent = resolved_agent(self, project, identity.agent_id)
-            if agent is None and isinstance(project_agent := project.config.get("agent_id"), str):
-                agent = find_agent(self, project_agent)
+            if agent is not None:
+                role_agents.agents[agent.id] = agent
+            if configured is not None and (
+                agent is None
+                or native_role_copy_source(project, identity.id, identity.agent_id) is not None
+            ):
+                default = role_agents.get(configured)
+                if agent is None or (
+                    default is not None and usable_by_identities(default, project)
+                ):
+                    agent = default
         if (
             validate_own_agent
             and agent is not None
@@ -1853,19 +1869,13 @@ class FactoryRuntime:
         )
         if prepared is not None:
             project_agent_harness = prepared.project_agent_harness
-            # Copy replacement must revalidate the agent row it will launch.
-            project_agents: dict[str, Agent | None] = {}
         else:
-            role_agents = _RoleAgents(self, project, None)
-            if agent is not None:
-                role_agents.agents[agent.id] = agent
             project_agent_harness = role_agents.project_harness(memory_only=not validate_own_agent)
-            configured = project.config.get("agent_id")
-            project_agents = (
-                {configured: role_agents.agents[configured]}
-                if isinstance(configured, str) and configured in role_agents.agents
-                else {}
-            )
+        project_agents = (
+            {configured: role_agents.agents[configured]}
+            if configured is not None and configured in role_agents.agents
+            else {}
+        )
         launch_settings = identity_launch_settings(
             project,
             identity,

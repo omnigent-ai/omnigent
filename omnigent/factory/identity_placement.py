@@ -446,10 +446,16 @@ class PlacementChoices:
                 ) from exc
             role_agents = _RoleAgents(self.factory, self.project, self.request)
             agent_harness = resolve_launch_harness(agent, None, role_agents.spec(agent))
+            has_own_agent = (
+                changes["agent_id"] is not None
+                if agent_changed
+                else self.identity.agent_id is not None
+                and not agent_is_role_copy(self.project, self.identity)
+            )
             effective = self.effective(
                 overrides,
                 agent_harness=agent_harness,
-                has_own_agent=changes["agent_id"] is not None if agent_changed else None,
+                has_own_agent=has_own_agent,
             )
             if agent_changed and changes["agent_id"] is not None:
                 native = native_coding_agent_for_harness(agent_harness)
@@ -473,7 +479,9 @@ class PlacementChoices:
             except OmnigentError as exc:
                 raise HTTPException(status_code=422, detail=exc.message) from exc
             if agent_changed and (mode := overrides.get("permission_mode")) is not None:
-                harness, _ = role_agents.launch(agent.id, overrides, self.identity.name)
+                harness, _ = role_agents.launch(
+                    agent.id, overrides, self.identity.name, has_own_agent=has_own_agent
+                )
                 if harness is not None:
                     try:
                         role_create_permission_args(harness, mode)

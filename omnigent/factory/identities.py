@@ -132,7 +132,7 @@ class _RoleAgents:
         agent_ids = {agent_id for agent_id in canonical.values() if agent_id}
         agents = store.get_many(list(agent_ids), include_project=True)
         for key, agent_id in canonical.items():
-            self.agents[key] = agents.get(agent_id) if agent_id else None
+            self.agents[agent_id or key] = agents.get(agent_id) if agent_id else None
         for agent in agents.values():
             if agent.operator_authored:
                 self.by_name[agent.name] = agent
@@ -156,6 +156,7 @@ class _RoleAgents:
         return settings
 
     def get(self, agent_id: str) -> Agent | None:
+        agent_id = parse_id(agent_id) or agent_id
         if agent_id not in self.agents:
             agent = find_agent(self.factory, agent_id)
             self.agents[agent_id] = agent
@@ -572,6 +573,9 @@ def agent_is_role_copy(project: Project, identity: ProjectIdentity) -> bool:
         return True
     configured = project.config.get("agent_id")
     if not isinstance(configured, str):
+        return False
+    configured = parse_id(configured)
+    if configured is None:
         return False
     return identity.agent_id == role_agent_id(
         current_workspace_id(), project.id, identity.id, configured

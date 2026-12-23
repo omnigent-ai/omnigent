@@ -41,6 +41,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.session import bundle_files
+from tests._helpers.statements import recorded_statements
 
 OWNER, MANAGER = "owner@example.com", "manager@example.com"
 
@@ -310,8 +311,9 @@ def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
         assert permission["effective_permission_mode"] == project.config["permission_mode"]
 
 
+@pytest.mark.parametrize("dashed", [False, True])
 def test_project_harness_reads_use_cached_specs_or_native_agent_names(
-    board: Any, db_uri: str
+    board: Any, db_uri: str, dashed: bool
 ) -> None:
     """Reading defaults never opens a cold project spec, including custom native agents."""
     from omnigent.native.native_coding_agents import CODEX_NATIVE_AGENT_NAME
@@ -325,15 +327,19 @@ def test_project_harness_reads_use_cached_specs_or_native_agent_names(
             spec=_SPEC.replace(b"claude-native", b"codex-native"),
         )
         project = SqlAlchemyProjectStore(db_uri).update(
-            project_id, user_id=OWNER, config={"agent_id": agent_id}
+            project_id,
+            user_id=OWNER,
+            config={"agent_id": str(uuid.UUID(agent_id)) if dashed else agent_id},
         )
         assert project is not None
         role_agents = identities._RoleAgents(factory, project, None)
         agent = agents.get(agent_id)
         assert agent is not None
-        assert role_agents.project_harness() == (
-            "codex-native" if name == CODEX_NATIVE_AGENT_NAME else None
-        )
+        with recorded_statements(db_uri) as statements:
+            assert role_agents.get(agent_id) is not None
+            harness = role_agents.project_harness()
+        assert sum("FROM agents" in sql for sql in statements) == 1
+        assert harness == ("codex-native" if name == CODEX_NATIVE_AGENT_NAME else None)
         assert factory.agent_cache.peek_spec(agent.id, agent.bundle_location) is None
         factory.agent_cache.load_spec(agent.id, agent.bundle_location, expand_env=True)
         role_agents = identities._RoleAgents(factory, project, None)
@@ -405,6 +411,58 @@ def test_broken_placement_specs_report_unavailable_without_tracebacks(
         assert "model" in view["unavailable"]
     warnings = [record for record in caplog.records if "spec failed to load" in record.message]
     assert warnings and all(record.exc_info is None for record in warnings)
+
+
+def test_reset_to_project_keeps_its_saved_harness_permission_mode(board: Any, db_uri: str) -> None:
+    """Resetting to a Claude agent follows the project's Codex harness and permission mode."""
+    from starlette.requests import Request
+
+    from omnigent.factory.identity_placement import (
+        ExpectedPlacement,
+        PlacementChange,
+        PlacementChoices,
+    )
+
+    factory, project_id, agents, artifacts, default = board
+    own = _agent(
+        agents, artifacts, "own-codex", spec=_SPEC.replace(b"claude-native", b"codex-native")
+    )
+    identity = factory.identities.create_identity(
+        project_id,
+        actor_user_id=OWNER,
+        name="Reviewer",
+        agent_id=own,
+        session_overrides={"permission_mode": "read-only"},
+    )
+    project = SqlAlchemyProjectStore(db_uri).update(
+        project_id,
+        user_id=OWNER,
+        config={"agent_id": default, "harness": "codex-native", "host_type": "managed"},
+    )
+    assert project is not None
+    request = Request({"type": "http", "app": SimpleNamespace(state=SimpleNamespace())})
+    choices = PlacementChoices(
+        request, factory, project, _caller(factory, project_id), identity, [identity]
+    )
+    changes = choices.resolve(
+        PlacementChange(
+            agent={"from": "project"},
+            expected=ExpectedPlacement(
+                host_id=None, workspace=None, use_worktree=None, base_branch=None, agent_id=own
+            ),
+        )
+    )
+    assert changes["agent_id"] is None
+    factory.identities.update_identity(
+        project_id,
+        identity.id,
+        actor_user_id=OWNER,
+        agent_id=None,
+        session_overrides={"permission_mode": "read-only"},
+    )
+    start = factory.identity_session_fields(project, identity.id, explicit=set())
+    assert start.fields["harness_override"] == "codex-native"
+    assert start.fields["permission_mode"] == "read-only"
 
 
 def test_a_chosen_agent_stays_by_reference(board: Any) -> None:
@@ -548,7 +606,7 @@ def test_an_operator_default_with_settings_of_its_own_is_not_copied(
             {
                 "config.yaml": (
                     b"spec_version: 1\nname: secrets-default\n"
-                    b"executor:\n  config:\n    harness: claude-native\n"
+                    b"executor:\n  config:\n    harness: codex-native\n"
                     b"llm:\n  model: openai/gpt-4o\n"
                     b"  connection:\n    api_key: ${ROLE_AGENT_TEST_KEY}\n"
                 )
@@ -587,6 +645,49 @@ def test_an_operator_default_with_settings_of_its_own_is_not_copied(
         start, agent = factory.identity_session_settings(project, role["id"], explicit=set())
         assert "agent_id" not in start.fields
         assert agent is not None and agent.id == default
+
+    inherited = factory.identities.create_identity(
+        project_id, actor_user_id=OWNER, name="Inherited"
+    )
+    source = agents.get(_default)
+    assert source is not None
+    old_copy = mint_role_copy(
+        factory,
+        project,
+        source,
+        native_copy_id(project_id, inherited.id, CLAUDE_NATIVE_AGENT_NAME),
+    )
+    assert old_copy is not None
+    factory.identities.update_identity(
+        project_id, inherited.id, actor_user_id=OWNER, agent_id=old_copy.id
+    )
+    updated = projects.update(
+        project_id,
+        user_id=OWNER,
+        config={"agent_id": interpolating, "model": "project-model", "effort": "high"},
+    )
+    assert updated is not None
+    start, agent = factory.identity_session_settings(
+        updated, inherited.id, explicit=set(), validate_own_agent=True
+    )
+    assert agent is not None and agent.id == interpolating
+    assert start.fields["model_override"] == "project-model"
+    assert start.fields["reasoning_effort"] == "high"
+    assert start.project_agent_harness == "codex-native"
+    shared_copy = mint_role_copy(
+        factory,
+        updated,
+        agent,
+        role_agent_id(current_workspace_id(), project_id, inherited.id, agent.id),
+    )
+    assert shared_copy is None
+    with recorded_statements(db_uri) as statements:
+        repeated, again = factory.identity_session_settings(
+            updated, inherited.id, explicit=set(), validate_own_agent=True, prepared=start
+        )
+    assert sum("FROM agents" in sql for sql in statements) == 1
+    assert again is not None and again.id == interpolating
+    assert repeated.fields == start.fields
 
 
 def test_a_fork_of_a_role_agent_is_the_owners_own_once_promoted(board: Any) -> None:

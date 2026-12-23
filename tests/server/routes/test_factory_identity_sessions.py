@@ -7275,8 +7275,10 @@ async def test_a_sandbox_role_without_a_default_agent_requests_agent_selection(
     assert app.state.factory.conversation_store.list_conversations().data == []
 
 
+@pytest.mark.parametrize("copyable", [True, False], ids=["copied", "shared"])
+@pytest.mark.parametrize("dashed", [False, True], ids=["hex", "dashed"])
 async def test_a_reset_follows_the_current_default_not_the_old_copy(
-    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, copyable: bool, dashed: bool
 ) -> None:
     """ "Project default" inherits what the project runs NOW: a reset after the
     default changed gives the role its own copy of the new default, and a reset
@@ -7387,24 +7389,39 @@ async def test_a_reset_follows_the_current_default_not_the_old_copy(
     assert await app.state.factory.conversation_store.delete_conversation(
         started_again.json()["session_id"]
     )
+    named_agent_id = IDENTITY_AGENT_ID
+    if not copyable:
+        named_agent_id = uuid.uuid4().hex
+        monkeypatch.setenv("EXAMPLE_FACTORY_KEY", "example-value")
+        app.state.factory.artifact_store.put(
+            f"{named_agent_id}/bundle",
+            bundle_files(
+                {
+                    "config.yaml": _spec("shared-default", "harness: codex-native")
+                    + b"llm:\n  model: openai/gpt-4o\n  connection:\n"
+                    b"    api_key: ${EXAMPLE_FACTORY_KEY}\n"
+                }
+            ),
+        )
+        app.state.agent_store.create(named_agent_id, "shared-default", f"{named_agent_id}/bundle")
     named = await client.patch(
         f"/v1/projects/{pid}",
         json={
             "config": {
                 "host_type": "managed",
-                "agent_id": IDENTITY_AGENT_ID,
+                "agent_id": str(uuid.UUID(named_agent_id)) if dashed else named_agent_id,
                 "workspace": "/work/p",
+                "model": "project-model",
+                "effort": "high",
             }
         },
         headers=HEADERS,
     )
     assert named.status_code == 200, named.text
-    named_copy = role_agent_id(current_workspace_id(), pid, role.json()["id"], IDENTITY_AGENT_ID)
+    named_copy = role_agent_id(current_workspace_id(), pid, role.json()["id"], named_agent_id)
     project_agent_reads = []
-    claim_started = False
 
-    def record_preflight_agent_reads(_conn, _cursor, statement, parameters, *_args):
-        nonlocal claim_started
+    def record_project_agent_reads(_conn, _cursor, statement, parameters, *_args):
         if "FROM agents" not in statement:
             return
         values = parameters.values() if isinstance(parameters, dict) else parameters
@@ -7414,27 +7431,33 @@ async def test_a_reset_follows_the_current_default_not_the_old_copy(
             else str(value).replace("-", "")
             for value in values
         }
-        if named_copy in identifiers:
-            claim_started = True
-        elif not claim_started and IDENTITY_AGENT_ID in identifiers:
+        if named_agent_id in identifiers:
             project_agent_reads.append(statement)
 
     engine = get_or_create_engine(db_uri)
-    sa.event.listen(engine, "before_cursor_execute", record_preflight_agent_reads)
+    sa.event.listen(engine, "before_cursor_execute", record_project_agent_reads)
     try:
         started_named = await _start(client, pid, role.json()["id"])
     finally:
-        sa.event.remove(engine, "before_cursor_execute", record_preflight_agent_reads)
+        sa.event.remove(engine, "before_cursor_execute", record_project_agent_reads)
     assert started_named.status_code == 200, started_named.text
-    assert claim_started and len(project_agent_reads) == 1
+    if copyable:
+        assert len(project_agent_reads) == 1
     session_named = app.state.factory.conversation_store.get_conversation(
         started_named.json()["session_id"]
     )
     assert session_named is not None
-    assert session_named.agent_id == named_copy
+    assert session_named.agent_id == (named_copy if copyable else named_agent_id)
+    assert session_named.model_override == "project-model"
+    assert session_named.reasoning_effort == "high"
+    if not copyable:
+        launched = await client.get(f"/v1/sessions/{session_named.id}", headers=HEADERS)
+        assert launched.status_code == 200, launched.text
+        assert launched.json()["harness"] == "codex-native"
     listed_named = await client.get(f"/v1/projects/{pid}/identities", headers=HEADERS)
     pm_named = next(item for item in listed_named.json()["data"] if item["name"] == "PM")
-    assert pm_named["agent_id"] == named_copy and pm_named["agent_is_role_copy"] is True
+    assert pm_named["agent_id"] == (named_copy if copyable else native_copy)
+    assert pm_named["agent_is_role_copy"] is True
     assert app.state.factory.agent_store.get_for_factory(native_copy) is not None
 
 
