@@ -12090,6 +12090,57 @@ describe("NewChatLandingScreen custom-agent sandbox gating", () => {
     ).toBeVisible();
     expect(authenticatedFetchMock).not.toHaveBeenCalled();
   });
+
+  // Agents whose bundle names its harness only through executor.type report that spelling.
+  it.each([
+    ["claude_sdk", "claude-sdk"],
+    ["agents_sdk", "openai-agents"],
+  ])("lets an agent reporting %s through on a profile that ships %s", async (reported, shipped) => {
+    vi.mocked(fetchSandboxProfiles).mockResolvedValue({
+      profiles: [
+        {
+          id: "build",
+          name: "Build image",
+          description: "",
+          provider: "agent_sandbox",
+          revision: "rev-1",
+          harnesses: [shipped],
+        },
+      ],
+      managed_providers: ["agent_sandbox"],
+      default_profile_ids: { agent_sandbox: "build" },
+      next_cursor: null,
+    });
+    mockAgents([
+      ...DEFAULT_LANDING_AGENTS,
+      testAgent("a4", "researcher", {
+        display_name: "Researcher",
+        harness: reported,
+        builtin: false,
+        mine: true,
+      }),
+    ]);
+    renderLanding({
+      features: { sandbox_profiles: true },
+      managed_sandboxes_enabled: true,
+      sandbox_provider: "agent_sandbox",
+      sandbox_providers: ["agent_sandbox"],
+    });
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-custom-agents"));
+    fireEvent.click(await screen.findByTestId("new-chat-landing-agent-a4"));
+    closeMenu();
+    await selectSandbox();
+    expect(
+      await screen.findByRole("button", { name: "Sandbox profile: Build image" }),
+    ).toBeVisible();
+
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "research it" },
+    });
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
+    expect(screen.queryByText(/isn't installed on the Build image sandbox profile/)).toBeNull();
+  });
 });
 
 // ---------------------------------------------------------------------------

@@ -378,7 +378,7 @@ import {
   SMART_ROUTING_MANUAL,
   type SmartRoutingApproval,
 } from "@/lib/nativeHarnessModes";
-import { canonicalHarness } from "@/lib/harnessAliases";
+import { profileHarnessId } from "@/lib/harnessAliases";
 import { CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY } from "@/lib/codexPlanMode";
 import {
   fetchHostsNow,
@@ -4254,7 +4254,7 @@ function NewChatLandingContent({
   // Harnesses the selected profile declares; null when it doesn't say, so nothing is gated.
   const sandboxProfileHarnesses = useMemo(() => {
     const declared = sandboxSelected ? currentSandboxProfile?.harnesses : null;
-    return declared ? new Set(declared.map(canonicalHarness)) : null;
+    return declared ? new Set(declared.map(profileHarnessId)) : null;
   }, [sandboxSelected, currentSandboxProfile]);
   const sandboxProfileName = currentSandboxProfile?.name;
   // Gates only harnesses the client can name: native-registry rows, in-process SDK
@@ -4263,7 +4263,7 @@ function NewChatLandingContent({
   const profileGatedHarness = useCallback(
     (harness: string | null | undefined): string | null => {
       if (!harness || harness === AUTO_HARNESS_ID) return null;
-      const canonical = canonicalHarness(harness);
+      const canonical = profileHarnessId(harness);
       return nativeCodingAgentForHarness(canonical) ||
         isSdkHarness(canonical) ||
         Object.hasOwn(brainHarnessLabelsAll, canonical)

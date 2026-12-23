@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import io
+import json
+import tarfile
 import threading
 import uuid
 from types import SimpleNamespace
@@ -12,6 +15,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+import yaml
 from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient, Response
 
@@ -255,6 +259,64 @@ async def test_create_refuses_a_harness_the_profile_does_not_ship(env, transport
     env.recording.provider_profile = _PROVIDER_PROFILE.model_copy(update={"harnesses": ("codex",)})
     response = await env.create(transport, **selection)
     assert response.status_code == 201, response.text
+
+
+def _executor_type_bundle(executor_type: str) -> bytes:
+    # The shared bundle helper always writes config.harness; this agent names its
+    # harness only through executor.type, as SDK agent bundles do.
+    config = yaml.dump(
+        {"spec_version": 1, "name": f"{executor_type}-agent", "executor": {"type": executor_type}}
+    ).encode()
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        info = tarfile.TarInfo(name="config.yaml")
+        info.size = len(config)
+        archive.addfile(info, io.BytesIO(config))
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("executor_type", "shipped", "other"),
+    [("claude_sdk", "claude-sdk", "openai-agents"), ("agents_sdk", "openai-agents", "claude-sdk")],
+)
+async def test_profile_check_matches_executor_type_spellings(env, executor_type, shipped, other):
+    selection = {
+        "host_type": "managed",
+        "sandbox_provider": env.provider,
+        "sandbox_profile_id": "build",
+        "sandbox_profile_revision": _PROVIDER_PROFILE.revision,
+    }
+
+    def upload() -> Any:
+        return env.client.post(
+            "/v1/sessions",
+            data={"metadata": json.dumps(selection)},
+            files={
+                "bundle": (
+                    "agent.tar.gz",
+                    _executor_type_bundle(executor_type),
+                    "application/gzip",
+                )
+            },
+        )
+
+    env.recording.provider_profile = _PROVIDER_PROFILE.model_copy(update={"harnesses": (other,)})
+    refused = await upload()
+    assert refused.status_code == 412, refused.text
+    assert refused.json()["error"]["code"] == "harness_not_configured"
+
+    env.recording.provider_profile = _PROVIDER_PROFILE.model_copy(update={"harnesses": (shipped,)})
+    accepted = await upload()
+    assert accepted.status_code == 201, accepted.text
+    agent_id = accepted.json()["agent_id"]
+
+    # The saved agent goes through the existing-agent create path.
+    for harnesses, status in (((other,), 412), ((shipped,), 201)):
+        env.recording.provider_profile = _PROVIDER_PROFILE.model_copy(
+            update={"harnesses": harnesses}
+        )
+        response = await env.client.post("/v1/sessions", json={"agent_id": agent_id, **selection})
+        assert response.status_code == status, response.text
 
 
 async def _hostless_session(env: _Env) -> str:

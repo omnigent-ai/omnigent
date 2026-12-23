@@ -43,3 +43,22 @@ export function canonicalHarness(harness: string): string {
   if (harness.startsWith("acp:")) return "acp";
   return HARNESS_ALIASES[harness] ?? harness;
 }
+
+// Executor-type spellings agent metadata carries for SDK harnesses, mirroring
+// `_EXECUTOR_TYPE_HARNESS_ALIASES` in `omnigent/onboarding/provider_config.py`.
+const EXECUTOR_TYPE_HARNESS_ALIASES: Readonly<Record<string, string>> = {
+  claude_sdk: "claude-sdk",
+  agents_sdk: "openai-agents",
+};
+
+/**
+ * The id the server compares with a sandbox profile's declared harnesses: the
+ * canonical id with executor-type spellings folded too.
+ *
+ * @param harness - A harness id or executor type, e.g. `"agents_sdk"`.
+ * @returns The comparable id, e.g. `"openai-agents"`.
+ */
+export function profileHarnessId(harness: string): string {
+  const canonical = canonicalHarness(harness);
+  return EXECUTOR_TYPE_HARNESS_ALIASES[canonical] ?? canonical;
+}
