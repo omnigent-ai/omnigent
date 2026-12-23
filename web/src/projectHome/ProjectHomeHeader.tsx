@@ -651,7 +651,7 @@ function ProjectHomeActionsMenu({
   const teamNeeds = useReviewerSetupNeeded(
     isMobile ? factory.projectId : null,
     factory.owner,
-    factory.workRules,
+    factory.reviewStage,
   )
     ? REVIEWER_SETUP_ATTENTION
     : null;

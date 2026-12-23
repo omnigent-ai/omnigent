@@ -757,7 +757,7 @@ function FactoryProjectHome({
     sessionPanelId,
     closeSessionPanel,
   ]);
-  const reviewerSetupNeeded = useReviewerSetupNeeded(projectId, owner, settings.data?.work_rules);
+  const reviewerSetupNeeded = useReviewerSetupNeeded(projectId, owner, settings.data?.review_stage);
   const canManageMandate =
     settings.data !== undefined && teamAccess(owner, settings.data.permission_level).canManage;
   const mandateProposals = usePendingMandateProposalsState(

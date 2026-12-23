@@ -45,20 +45,6 @@ const AGENTS = [
   { id: "ag_devin", name: "devin-native-ui", display_name: "Devin", harness: "devin-native" },
 ].map((agent) => ({ description: null, skills: [], ...agent }));
 
-const REQUIRED_REVIEW_RULES: FactoryWorkRules = {
-  format: 2,
-  kinds: [],
-  approvals: [
-    {
-      key: "approved",
-      name: "Technical review",
-      enabled: true,
-      required: true,
-      when: [{ kinds: [], risk: null, requester: "any" }],
-    },
-  ],
-};
-
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const REVIEWER_ID = "11111111111111111111111111111111";
 const DESIGNER_ID = "22222222222222222222222222222222";
@@ -2519,7 +2505,6 @@ describe("Factory routing and opt-in", () => {
           ? { reviewerIds: [] }
           : { identities: [LEAD, { ...REVIEWER, reviewer: false }, DESIGNER] }),
         reviewStage: "open",
-        workRules: REQUIRED_REVIEW_RULES,
       });
       renderHome();
       fireEvent.click(await screen.findByRole("tab", { name: "Team: Reviewer not set" }));

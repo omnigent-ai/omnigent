@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import type { FactoryWorkRules, IdentityPage } from "@/lib/factoryApi";
+import type { IdentityPage } from "@/lib/factoryApi";
 import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import { reviewerAssignmentSupported } from "./FactoryTeamDialog";
 
@@ -10,30 +10,22 @@ function configuredReviewerIds(page: IdentityPage): string[] {
   return page.reviewer_identity_id ? [page.reviewer_identity_id] : [];
 }
 
-/** Whether the owner needs to choose how required technical review will be handled. */
+/** Whether the owner needs to choose a reviewer for the project’s review stage. */
 export function useReviewerSetupNeeded(
   projectId: string | null,
   owner: boolean,
-  workRules: FactoryWorkRules | null | undefined,
+  reviewStage: string | null | undefined,
 ): boolean {
   const enabled = projectId !== null && owner;
-  const technicalReviewRequired =
-    workRules?.approvals?.some(
-      (rule) =>
-        rule.key === "approved" &&
-        rule.enabled &&
-        rule.required &&
-        !rule.approvers?.members.length &&
-        !rule.approvers?.roles.length,
-    ) === true;
+  const hasReviewStage = typeof reviewStage === "string" && reviewStage !== "";
   const identities = useQuery({
     ...factoryIdentitiesOptions(projectId ?? ""),
-    enabled: enabled && technicalReviewRequired,
+    enabled: enabled && hasReviewStage,
   });
   const page = identities.data;
   return (
     enabled &&
-    technicalReviewRequired &&
+    hasReviewStage &&
     page !== undefined &&
     reviewerAssignmentSupported(page) &&
     configuredReviewerIds(page).length === 0

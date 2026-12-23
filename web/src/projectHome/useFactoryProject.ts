@@ -8,7 +8,6 @@ import {
   getFactorySettings,
   listSharedFactoryProjects,
   type FactoryStage,
-  type FactoryWorkRules,
 } from "@/lib/factoryApi";
 import { useSearchParams } from "@/lib/routing";
 import { PROJECT_ID_PARAM } from "./projectHomeNavigation";
@@ -101,8 +100,8 @@ export function useFactoryProject(projectName: string): {
   initialStage?: FactoryStage;
   /** The caller's level on the project, as its Factory settings report it, once read. */
   permissionLevel: number | null;
-  /** Work rules from the existing settings observer, withheld when access is refused. */
-  workRules?: FactoryWorkRules | null;
+  /** Review stage from the existing settings observer, withheld when access is refused. */
+  reviewStage?: string | null;
   canCreateSession: boolean;
   owner: boolean;
   pending: boolean;
@@ -169,7 +168,7 @@ export function useFactoryProject(projectName: string): {
       canEditBoard(settings.data.permission_level),
     permissionLevel:
       featureOn && !denied && settings.data !== undefined ? settings.data.permission_level : null,
-    workRules: featureOn && !denied ? settings.data?.work_rules : undefined,
+    reviewStage: featureOn && !denied ? settings.data?.review_stage : undefined,
     pending:
       serverInfo === "loading" ||
       (featureOn &&

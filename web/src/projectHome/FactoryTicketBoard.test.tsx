@@ -7236,20 +7236,6 @@ describe("Factory project tools", () => {
     expect(await screen.findByRole("complementary", { name: "Designer chat" })).toHaveFocus();
   });
 
-  const REQUIRED_REVIEW_RULES: FactoryWorkRules = {
-    format: 2,
-    kinds: [],
-    approvals: [
-      {
-        key: "approved",
-        name: "Technical review",
-        enabled: true,
-        required: true,
-        when: [{ kinds: [], risk: null, requester: "any" }],
-      },
-    ],
-  };
-
   /** The roster with *initial* as the ordered reviewers (none for an older server), and writes. */
   function serveReviewers(initial: string[] | undefined) {
     const roster = serveRoster(rosterIdentity({ id: "reviewer", name: "Reviewer" }));
@@ -7402,13 +7388,13 @@ describe("Factory project tools", () => {
   });
 
   // Choosing through the standard menu must clear the board’s missing-reviewer warning.
-  it("marks Team when technical review is required, focuses its Reviewer section, and clears once chosen", async () => {
+  it("marks Team when a review stage exists, focuses its Reviewer section, and clears once chosen", async () => {
     const reviewers = serveReviewers([]);
     serve({
       owned: true,
       level: LEVEL_EDIT,
       betaAvailable: true,
-      extraSettings: () => ({ review_stage: "open", work_rules: REQUIRED_REVIEW_RULES }),
+      extraSettings: () => ({ review_stage: "open" }),
       override: reviewers.override,
     });
     renderHome(true);
@@ -7449,76 +7435,25 @@ describe("Factory project tools", () => {
       marked: false,
     },
     {
-      viewer: "the owner, with no review stage but required review",
+      viewer: "the owner, with no review stage",
       owned: true,
       stage: null,
       ids: [],
-      marked: true,
+      marked: false,
     },
     {
-      viewer: "the owner, with a review stage but no approvals",
+      viewer: "the owner, on a server without review_stage",
       owned: true,
-      stage: "open",
+      stage: undefined,
       ids: [],
       marked: false,
-      approvals: [],
     },
     {
-      viewer: "the owner, with informational technical review",
+      viewer: "the owner, with an empty review stage",
       owned: true,
-      stage: "open",
+      stage: "",
       ids: [],
       marked: false,
-      approvals: [{ ...REQUIRED_REVIEW_RULES.approvals![0], required: false }],
-    },
-    {
-      viewer: "the owner, with paused technical review",
-      owned: true,
-      stage: "open",
-      ids: [],
-      marked: false,
-      approvals: [{ ...REQUIRED_REVIEW_RULES.approvals![0], enabled: false }],
-    },
-    {
-      viewer: "the owner, with technical review delegated to a person",
-      owned: true,
-      stage: "open",
-      ids: [],
-      marked: false,
-      approvals: [
-        {
-          ...REQUIRED_REVIEW_RULES.approvals![0],
-          approvers: { roles: [], members: ["reviewer@example.com"] },
-        },
-      ],
-    },
-    {
-      viewer: "the owner, with technical review delegated to a human access role",
-      owned: true,
-      stage: "open",
-      ids: [],
-      marked: false,
-      approvals: [
-        { ...REQUIRED_REVIEW_RULES.approvals![0], approvers: { roles: ["manager"], members: [] } },
-      ],
-    },
-    {
-      viewer: "the owner, with an empty technical-review approvers list",
-      owned: true,
-      stage: "open",
-      ids: [],
-      marked: true,
-      approvals: [
-        { ...REQUIRED_REVIEW_RULES.approvals![0], approvers: { roles: [], members: [] } },
-      ],
-    },
-    {
-      viewer: "the owner, with only required product approval",
-      owned: true,
-      stage: "open",
-      ids: [],
-      marked: false,
-      approvals: [{ ...REQUIRED_REVIEW_RULES.approvals![0], key: "product-ok" }],
     },
     {
       viewer: "a Manager (no setup notice)",
@@ -7534,36 +7469,30 @@ describe("Factory project tools", () => {
       ids: undefined,
       marked: false,
     },
-  ])(
-    "marks Team for $viewer: $marked",
-    async ({ owned, stage, ids, marked, approvals = REQUIRED_REVIEW_RULES.approvals }) => {
-      const recorded = serve({
-        owned,
-        level: LEVEL_MANAGE,
-        extraSettings: () => ({
-          review_stage: stage,
-          work_rules: { ...REQUIRED_REVIEW_RULES, approvals },
-        }),
-        override: serveReviewers(ids).override,
-      });
-      renderHome(true);
-      const rail = await screen.findByRole("tablist", { name: "Project tools" });
-      await screen.findByTestId("factory-ticket-board");
-      // Lead discovery and reviewer setup share one current roster read.
-      await waitFor(() =>
-        expect(recorded.filter(({ path }) => path.includes("/identities"))).toHaveLength(1),
-      );
-      fireEvent.click(within(rail).getByRole("tab", { name: /^Team/ }));
-      const panel = await screen.findByRole("tabpanel", { name: "Team" });
-      await within(panel).findByRole("list", { name: "Team members" });
-      const name = marked ? "Team: Reviewer not set" : "Team";
-      expect(within(rail).getByRole("tab", { name })).toBeInTheDocument();
-      expect(within(rail).queryAllByTestId("attention-dot")).toHaveLength(marked ? 1 : 0);
-      expect(within(panel).queryByRole("region", { name: "Needs attention" }) !== null).toBe(
-        marked,
-      );
-    },
-  );
+  ])("marks Team for $viewer: $marked", async ({ owned, stage, ids, marked }) => {
+    const recorded = serve({
+      owned,
+      level: LEVEL_MANAGE,
+      extraSettings: () => ({
+        ...(stage !== undefined && { review_stage: stage }),
+      }),
+      override: serveReviewers(ids).override,
+    });
+    renderHome(true);
+    const rail = await screen.findByRole("tablist", { name: "Project tools" });
+    await screen.findByTestId("factory-ticket-board");
+    // Lead discovery and reviewer setup share one current roster read.
+    await waitFor(() =>
+      expect(recorded.filter(({ path }) => path.includes("/identities"))).toHaveLength(1),
+    );
+    fireEvent.click(within(rail).getByRole("tab", { name: /^Team/ }));
+    const panel = await screen.findByRole("tabpanel", { name: "Team" });
+    await within(panel).findByRole("list", { name: "Team members" });
+    const name = marked ? "Team: Reviewer not set" : "Team";
+    expect(within(rail).getByRole("tab", { name })).toBeInTheDocument();
+    expect(within(rail).queryAllByTestId("attention-dot")).toHaveLength(marked ? 1 : 0);
+    expect(within(panel).queryByRole("region", { name: "Needs attention" }) !== null).toBe(marked);
+  });
 
   it("opens Team from a phone header button until a reviewer is chosen, keeping the menu unmarked", async () => {
     viewport.phone = true;
@@ -7572,7 +7501,7 @@ describe("Factory project tools", () => {
       owned: true,
       level: LEVEL_EDIT,
       betaAvailable: true,
-      extraSettings: () => ({ review_stage: "open", work_rules: REQUIRED_REVIEW_RULES }),
+      extraSettings: () => ({ review_stage: "open" }),
       override: reviewers.override,
     });
     renderHome(true, undefined, { title: true });
