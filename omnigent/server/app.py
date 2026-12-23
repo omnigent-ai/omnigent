@@ -6730,6 +6730,13 @@ def create_app(
 
         if app.state.factory is None or not app.state.factory.may_be_enabled():
             return
+        if (
+            event.get("type") == "response.completed"
+            and event.get("framework_context_injected") is True
+        ):
+            for attempt_id in event.get("framework_context_ids") or ():
+                if isinstance(attempt_id, str):
+                    app.state.factory.backlog.confirmed(session_id, attempt_id)
         owner = runner_router.runner_owner(runner_id) if runner_router and runner_id else None
         if enabled(app, owner):
             from omnigent.server.routes._sessions.helpers import _resolve_harness

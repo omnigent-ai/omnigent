@@ -650,6 +650,7 @@ function ProjectDocumentBody({
   const text = isProjectTextFile(mime, file.filename);
   // Only explicit preview types select a renderer. Extension fallbacks stay plain text.
   const textExtension: Record<string, string> = {
+    "text/html": "html",
     "text/markdown": "md",
     "text/x-markdown": "md",
     "text/csv": "csv",
