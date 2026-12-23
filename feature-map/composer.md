@@ -119,7 +119,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   repository into a sandbox pick, and a managed create without those fields takes
   them from the project. A malformed saved repository (for example a legacy bare
   string) is ignored. The Fork dialog and CLI, API, and scheduled creates don't apply model
-  or effort. States: no default, a Codex
+  or effort. Factory settings show **Repository** on a sandbox and **Working directory**
+  on a local host. A sandbox catalog offers its repositories and **Provider default**;
+  without a catalog, use the free-form URL/GitHub picker and optional branch.
+  **Clear branch** removes a saved branch only after Save. States: no default, a Codex
   effort the pinned model lacks (or, with no project model, the remembered
   model lacks), an explicit composer pick, remembered Smart Routing, another
   agent chosen, and a configured agent that picker curation
@@ -127,7 +130,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   New Chat reports as unavailable until the user picks an offered agent while
   project settings keeps storing it.
 - `project-factory-slack-links`: Connections → **Manage channel links** shows
-  **Slack channels · Beta** only to the project owner when Factory and beta storage
+  **Slack channels** only to the project owner when Factory and beta storage
   are available. The owner can page through linked channels and link or unlink
   one immediately. Conflicts and other failures retain the
   current list and form draft; unavailable or older servers make no Slack-link
@@ -156,6 +159,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   rather than whatever the CLI's own settings default to. The pick is
   remembered under `smart-routing`; servers without the choice show the locked
   Default row and receive no field.
+  For Genie, New Chat offers Genie's own rows: Ask for approval, Approve for me,
+  and Full Access (the default, matching a session that names no mode), on hosts
+  and sandboxes alike. An unsaved custom agent starts only in Full Access. A
+  running Genie session keeps its mode and shows no chip.
 - `permissions-command`: in Codex native sessions, `/permissions` opens the
   composer's approval-mode menu instead of Codex's own popup. Other sessions,
   including Claude Code (whose `/permissions` edits tool rules) and Devin, don't
@@ -197,6 +204,18 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   offered, a bare `/side` opens an empty side-chat tab at once on every harness,
   and its first question creates the side chat; `/side <question>` creates it
   before the tab opens. A native terminal side chat shows no menu and sends slash text to the vendor TUI.
+  With reply quotes attached, the menu still opens in the main composer's last
+  text field (not yet in the CodeMirror editor, whose one document holds the
+  quote cards). Built-ins handled locally leave the quotes in the draft, except
+  `/side`, which creates the side chat with the quotes as its question. A skill
+  or other command sent to the harness leads the message, followed by the quotes
+  and the text around them. A skill that can't be sent yet, such as while the
+  host reconnects, stays in the composer. If a quoted skill fails before it is
+  posted, a policy denies it, or the server refuses it before forwarding it, its
+  draft returns with the quotes; after a lost runner or an unanswered post it may
+  have run, so it doesn't. Unknown slash text, or a command in a draft
+  that also carries attachments, mentions or review comments, keeps its place
+  after the quotes.
   Claude Code and Codex native sessions offer `/clear` only when `/v1/info`
   lists `clear` in `session_event_types`; claude-sdk sessions only when it
   reports `session_claude_sdk_clear`. Otherwise a typed `/clear` goes to the
@@ -244,9 +263,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Drafts with attachments are sent as ordinary messages and do not set a goal.
   Leading `/goal` takes precedence over a same-named slash skill; inline goal
   skills and Codex native `$goal` skills remain available. For plain-text drafts
-  without quotes, mentions or review comments, mixed-case and newline-separated
-  goal commands use the same canonical message path. Drafts carrying that
-  context retain their existing handling.
+  without mentions or review comments, including a goal typed after reply quotes,
+  mixed-case and newline-separated goal commands use the same canonical message
+  path. Drafts carrying that context retain their existing handling.
   In Codex native Chat, the goal indicator follows commands and native goal
   changes without reopening the dialog. Sending an objective or resuming native
   activity promptly retries the goal while setup finishes. Automatic refresh
@@ -349,6 +368,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   auto-discovery and list only bundled skills. When Pi discovery is unavailable
   or a Pi settings/skill source cannot be read, the menu reports a warning with
   Retry rather than showing a complete empty catalog.
+  On `pi-native`, a sent message that starts with `/skill:<name>` runs that
+  skill with the rest of the message, every line of it, as its arguments. Other
+  text, slash commands included, reaches Pi as typed.
 - `new-command`: `/new` opens a blank new-session composer in the same project;
   working-directory selection follows the project's defaults, not the old session.
 - `attachments`: attach button, paste, and drop onto the transcript; chips can
@@ -431,7 +453,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Without it, the button starts macOS Dictation in the message box on a Mac,
   which then uses its own Dictation controls, and is absent elsewhere.
 - `send-shortcut`: Enter or Mod+Enter, chosen in settings; only one gesture sends.
-  Shift+Enter and Alt/Option+Enter insert a newline in both composers.
+  Shift+Enter and Alt/Option+Enter insert a newline in both composers. On touch
+  and narrow layouts (the mobile apps, and windows under the mobile breakpoint)
+  plain Enter is a newline and an attached keyboard uses the Mod+Enter mapping
+  whatever the setting: Mod+Enter sends, Mod+Shift+Enter sends with the queue,
+  and Mod+Alt+Enter interrupts and sends. The Factory ticket comment box follows
+  the same rule.
 - `blocked-start`: hovering or focusing disabled Start explains the missing
   setup. Clicking, tapping, or trying to submit pins that explanation until
   dismissed or the missing setup is completed.
@@ -591,7 +618,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   While a space fills the screen beside a session, **Reply** keeps it there:
   the session's own composer opens in a popover next to the selection (a sheet
   along the bottom on a phone) with the quote added, and each later Reply moves
-  it to the new selection and adds a quote card. It is the session page's
+  it to the new selection and adds a quote card. On a desktop a drag anywhere
+  on its top row (or the arrow keys, from a Move control that shows on keyboard
+  focus) moves it inside the space, to read what's under it; it stays there
+  when reopened, and a double-click on that row or a new Reply puts it back by
+  the selection. It is the session page's
   composer shown through a portal, so draft, sending, queueing and recovery are
   the session's. Its host, permission and harness controls show in the Open
   session menu (in the sheet itself on a phone); `/permissions` and
@@ -746,9 +777,31 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 **New-session composer** (landing page, or New session):
 
 - Open the full-page New session with no project: the brand logo sits above a
-  time-of-day greeting. With Factory available, choose an idea card under
-  **Build your Agent Factory**: it replaces the draft and focuses the composer
-  without sending (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`).
+  time-of-day greeting. With Factory on for you and `factory_home_ideas` on
+  (off by default), choose an idea card under **Build your Agent Factory**: it
+  replaces the draft and focuses the composer without sending
+  (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`). The composer is then in
+  project mode: Send reads **Create project**, and a bar above the prompt names
+  the project and its folder. Click the name to rename it (Enter keeps, Escape
+  discards), or open the folder to choose a new folder, the current one, or
+  another. Modes that skip approval (Don't ask, Bypass) are disabled with their
+  reason. A selected one is swapped, in this composer only, for the harness's
+  automatic-review mode (Auto on Claude, Approve for me on Codex), or its default
+  where Factory offers none, and the note says so. An agent whose Lead can't
+  start (Pi on a server that declares no Pi role mode, or Cursor without Ask,
+  Plan or Auto-review) gets a note and a disabled Create. In a sandbox, the profile picker shows and keeps the
+  provider's default profile, which the project's sandboxes use; a provider
+  without a default, or whose default it no longer lists, is refused the same
+  way; if it lists profiles, the picker reads **No default profile**. File tags
+  work only when the project uses the current folder. Create makes the folder
+  and project, then
+  opens its Lead with the prompt and tags. A failed create keeps the prompt and
+  offers **Try again**; once the project is saved, its settings, card and ✕ stay
+  locked until the retry. If Factory turns off for you mid-create, the saved
+  project's notice and locks stay, and Try again returns once Factory is back
+  on. ✕ leaves project mode, keeps the prompt and restores the replaced mode,
+  as does Factory or `factory_home_ideas` turning off before Create
+  (`starter card project mode` in `web/src/shell/NewChatDialog.test.tsx`).
 - **Add nested agent** opens this composer scoped to the source session, with
   that session's sandbox preselected. See [sibling entry points](sessions.md#how-to-get-to-it-user-pov).
   If creation is rejected, the same composer restores the prompt and attachments.
@@ -902,7 +955,10 @@ side-chat message loads it into that side chat's composer, not the main one.
 **Grid cell** (desktop session grids, see [Sessions](sessions.md)): each cell's
 one-row composer shares its session's draft with the full-screen composer, sends
 its tags and review comments as the full-screen composer does, and shows the
-review comments as chips. Sending while the session works queues the message on
+review comments as chips. When a Lead's newest reply ends on a question, the cell
+shows the question tray with the suggested answer and **Use this**, which sends it,
+while the reply's card is a stub. The cell isn't pre-filled with it, since its draft
+is the session's (`web/src/components/chat/SideChatPane.test.tsx`). Sending while the session works queues the message on
 that session, as the full-screen composer does: it waits in the cell's queue strip
 (edit, steer, remove) and sends when the turn ends. With Always steer on it steers
 into the running turn instead, and Mod+Enter queues it; with it off, Mod+Enter
@@ -1081,6 +1137,16 @@ composer with its prompt`).
   (real host and Codex CLI; custom, bundled, and hidden defaults on desktop and mobile),
   `tests/e2e_ui/start_session/test_codex_catalog_availability.py::test_codex_prelaunch_label_reflects_catalog_availability`
   (desktop and mobile; populated catalogs without a default, empty catalogs, and probe failures),
+  `tests/e2e_ui/start_session/test_cursor_native_prelaunch_picker.py::test_new_chat_offers_the_hosts_cursor_models_before_launch`
+  (real host with a signed-in `cursor-agent` double: choosing Cursor on a selected host offers
+  Edit → Models from that host's `cursor-agent models` before the first message),
+  the Cursor cases in `web/src/shell/NewChatDialog.test.tsx` (the pick rides the create as
+  `model_override` next to the mode's launch args; a failed host lookup shows its reason and sends
+  no override),
+  `web/src/shell/ProjectSettingsDialog.test.tsx` (Cursor cases: a project's sidebar menu →
+  Project settings → Default agent → Model offers the same host-resolved catalog for a
+  model-picker harness; with no catalog the field stays visible but disabled with an explanatory
+  hint, and Save stores no default),
   `tests/e2e_ui/start_session/test_composer_transition.py::test_selected_model_survives_delayed_create`
 - **`effort-picker`, new-session composer:**
   `tests/e2e_ui/start_session/test_codex_effort_prelaunch.py::test_new_codex_session_gear_offers_reasoning_effort`
@@ -1180,7 +1246,7 @@ composer with its prompt`).
 - **`new-command`:**
   `tests/browser_ui/chat/test_slash_menu.py::test_new_command_opens_landing_in_current_project`
   covers Enter, Tab then Enter, and clicking the command, with first-class,
-  legacy-label, off-sidebar, partial-sidebar, and no-project sessions.
+  off-sidebar, partial-sidebar, and no-project sessions.
   `tests/browser_ui/chat/test_slash_menu.py::test_new_command_respects_unfiled_sidebar_row`
   covers explicit removal from a project;
   `tests/browser_ui/chat/test_slash_menu.py::test_new_command_project_lookup_error_is_visible_and_retryable`
@@ -1372,7 +1438,13 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   a side chat to see its stacked quote inputs, which this doesn't change.
 - **`send-shortcut`:**
   `tests/e2e_ui/chat/test_composer_submit_shortcut.py::test_submit_with_mod_enter_persists_and_is_the_only_send_gesture`,
-  `tests/e2e_ui/chat/test_composer_submit_shortcut.py::test_alt_enter_inserts_newline_in_both_composers`
+  `tests/e2e_ui/chat/test_composer_submit_shortcut.py::test_alt_enter_inserts_newline_in_both_composers`.
+  Touch and narrow layouts have no browser-level coverage; the hardware Mod+Enter
+  mapping is covered by `web/src/lib/composerSendShortcutPreferences.test.ts`,
+  `web/src/components/composer/ChatComposer.test.tsx` and the mobile cases in
+  `web/src/projectHome/FactorySmokeJourneys.test.tsx` (`pnpm --dir web test`).
+  Manually: at a phone-width window, type two lines with Enter, then press
+  Ctrl+Enter (⌘↵ on a Mac) and expect the message to send.
 - **`list-formatting`, both composers:** no browser-level coverage; the list
   cases in `web/src/components/composer/ChatComposer.test.tsx`
   (`pnpm --dir web test`). Manually: type `1.` then Space and expect ` 1.`;

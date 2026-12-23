@@ -149,7 +149,9 @@ async def check_private_manager_host(
     # attach a sandbox continuation, and must not disturb the working manager.
     if lead_host is not None and lead_host.sandbox_provider is not None:
         # The marked watcher's first fire provisions a sandbox for this Lead.
-        return ManagerPlacement(execution_target="managed_sandbox")
+        return ManagerPlacement(
+            execution_target="managed_sandbox", configured_harnesses=lead_host.configured_harnesses
+        )
     if execution_target == "managed_sandbox":
         raise OmnigentError(
             "The Slack manager can't run in a managed sandbox yet", code=ErrorCode.CONFLICT
@@ -182,7 +184,7 @@ async def check_private_manager_host(
             ) from error
         raise OmnigentError(str(error), code=ErrorCode.CONFLICT) from error
     if deps.host_registry is not None and deps.host_registry.get(host_id) is not None:
-        return ManagerPlacement(host_id=host_id)
+        return ManagerPlacement(host_id=host_id, configured_harnesses=host.configured_harnesses)
     if _deployment_is_sharded() and host_is_live(host):
         raise WrongReplicaError("The Lead's host is connected to another replica", host_id=host_id)
     raise OmnigentError(

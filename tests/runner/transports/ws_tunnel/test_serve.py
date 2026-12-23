@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import os
+import socket
 import ssl
 import threading
 import time
@@ -13,6 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace, TracebackType
 from typing import Any, TypedDict, Unpack
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from websockets.datastructures import Headers
@@ -33,6 +35,7 @@ from omnigent.runner.identity import (
 from omnigent.runner.transports.ws_tunnel import serve as serve_module
 from omnigent.runner.transports.ws_tunnel.diagnostics import TunnelDiagnostics
 from omnigent.runner.transports.ws_tunnel.frames import (
+    CAP_NATIVE_STREAM_RECOVERY,
     RUNNER_IDLE_SHUTDOWN_CLOSE_REASON,
     PingFrame,
     PongFrame,
@@ -53,6 +56,7 @@ from omnigent.runner.transports.ws_tunnel.serve import (
     serve_tunnel,
 )
 from omnigent.telemetry.request_headers import client_user_agent
+from tests.budgets import budget
 
 
 @dataclass
@@ -1352,6 +1356,7 @@ async def test_serve_tunnel_once_sends_bearer_header(
         max_size: int
         ping_interval: float
         ping_timeout: float
+        sock: socket.socket | None
 
     captured: dict[str, str | _ConnectKwargs] = {}
 
@@ -1487,6 +1492,7 @@ async def test_serve_tunnel_once_sends_bearer_header(
         "max_size": serve_module.RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
         "ping_interval": serve_module.TUNNEL_KEEPALIVE_PING_INTERVAL_S,
         "ping_timeout": serve_module.TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
+        "sock": None,
     }
     assert isinstance(captured["sent"], str)
     from omnigent.inner.native_attachments import CAP_FILESYSTEM_ATTACHMENTS
@@ -1494,6 +1500,7 @@ async def test_serve_tunnel_once_sends_bearer_header(
 
     hello = decode_frame(captured["sent"])
     assert isinstance(hello, HelloFrame)
+    assert CAP_NATIVE_STREAM_RECOVERY in hello.capabilities
     # The server learns the same startup time the runner's own row reports.
     assert hello.process_age_ms == attributes["process_age_ms"]
     assert CAP_FILESYSTEM_ATTACHMENTS in hello.capabilities
@@ -3090,6 +3097,99 @@ async def test_serve_tunnel_no_ssl_context_for_ws(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("no_proxy", ["", "server.sandbox.test"])
+async def test_serve_tunnel_proxy_socket(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    no_proxy: str,
+) -> None:
+    import logging
+
+    caplog.set_level(logging.INFO, logger=serve_module.__name__)
+    proxy_url = "http://proxyuser:proxysecret@127.0.0.1:3128"
+    tunnel_url = "ws://server.sandbox.test:8000/v1/runners/runner_test/tunnel"
+    monkeypatch.setenv("http_proxy", proxy_url)
+    monkeypatch.setenv("no_proxy", no_proxy)
+
+    with socket.socket() as proxy_sock:
+        dial = AsyncMock(return_value=proxy_sock)
+        monkeypatch.setattr(serve_module, "open_proxy_connect_socket", dial)
+        captured = await _capture_connect_kwargs(monkeypatch, tunnel_url)
+        proxied = not no_proxy
+        assert captured["url"] == tunnel_url
+        assert captured["kwargs"]["sock"] is (proxy_sock if proxied else None)
+        if proxied:
+            dial.assert_awaited_once_with(
+                proxy_url, tunnel_url, timeout=serve_module._PROXY_CONNECT_TIMEOUT_S
+            )
+            assert "via CONNECT proxy http://127.0.0.1:3128" in caplog.text
+        else:
+            dial.assert_not_awaited()
+        assert "proxysecret" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_serve_tunnel_dials_direct_when_proxy_fails(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A proxy that cannot open the tunnel leaves the runner on its old direct route."""
+    monkeypatch.setenv("http_proxy", "http://proxyuser:proxysecret@127.0.0.1:3128")
+    monkeypatch.setattr(
+        serve_module,
+        "open_proxy_connect_socket",
+        AsyncMock(side_effect=OSError("proxy refused CONNECT with status 403")),
+    )
+    captured = await _capture_connect_kwargs(
+        monkeypatch, "ws://server.sandbox.test:8000/v1/runners/runner_test/tunnel"
+    )
+    assert captured["kwargs"]["sock"] is None
+    assert "status 403" in caplog.text
+    assert "proxysecret" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "error"),
+    [
+        ("constructor", ConnectionError("test rejection")),
+        ("enter", ConnectionError("test rejection")),
+        ("enter", asyncio.CancelledError()),
+    ],
+    ids=["constructor", "enter", "enter-cancelled"],
+)
+async def test_serve_tunnel_closes_proxy_socket_when_connect_fails(
+    monkeypatch: pytest.MonkeyPatch, failure: str, error: BaseException
+) -> None:
+    """A connect failure before the loop adopts the proxied socket must not leak it."""
+    import websockets
+
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:3128")
+    monkeypatch.setattr("omnigent.cli_auth.databricks_request_headers", lambda *_a, **_k: {})
+    connect = Mock(return_value=AsyncMock())
+    if failure == "constructor":
+        connect.side_effect = error
+    else:
+        connect.return_value.__aenter__.side_effect = error
+    monkeypatch.setattr(websockets, "connect", connect)
+
+    with socket.socket() as proxy_sock:
+        monkeypatch.setattr(
+            serve_module, "open_proxy_connect_socket", AsyncMock(return_value=proxy_sock)
+        )
+        with pytest.raises(type(error)) as raised:
+            await _serve_tunnel_once(
+                None,  # type: ignore[arg-type]
+                tunnel_url="ws://server.sandbox.test:8000/v1/runners/runner_test/tunnel",
+                server_url="https://server.example.test",
+                runner_id="runner_test",
+                runner_version="0.1.0",
+            )
+        assert raised.value is error
+        assert connect.call_args.kwargs["sock"] is proxy_sock
+        assert proxy_sock.fileno() == -1
+
+
+@pytest.mark.asyncio
 async def test_serve_tunnel_403_refreshes_rejected_host_bootstrap_token(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3426,7 +3526,7 @@ async def test_server_silence_reconnects_despite_protocol_pongs(
     from websockets.asyncio.server import ServerConnection
 
     protocol_pong = asyncio.Event()
-    timeout_s = 0.4 if application_traffic else 0.1
+    timeout_s = 1.0 if application_traffic else 0.5
     monkeypatch.setattr(serve_module, "RUNNER_TUNNEL_SILENCE_TIMEOUT_S", timeout_s, raising=False)
     monkeypatch.setattr("omnigent.cli_auth.load_databricks_org_id", lambda _url: None)
 
@@ -3435,8 +3535,8 @@ async def test_server_silence_reconnects_despite_protocol_pongs(
         await (await ws.ping())
         protocol_pong.set()
         if application_traffic:
-            for n in range(4):
-                await asyncio.sleep(timeout_s * 0.5)
+            for n in range(8):
+                await asyncio.sleep(timeout_s * 0.25)
                 await ws.send(encode_frame(PingFrame(ts=n)))
                 pong = json.loads(await ws.recv())
                 assert pong == {"kind": "pong", "ts": n}
@@ -3454,7 +3554,7 @@ async def test_server_silence_reconnects_despite_protocol_pongs(
             runner_version="0.1.0",
             shutdown_event=asyncio.Event() if with_shutdown else None,
         )
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(budget(10)):
             if application_traffic:
                 await call
             else:
@@ -4180,8 +4280,9 @@ async def test_application_silence_preserves_connection_owned_requests(
     import websockets
     from websockets.asyncio.client import ClientConnection
 
-    monkeypatch.setattr(serve_module, "RUNNER_TUNNEL_SILENCE_TIMEOUT_S", 0.15)
-    monkeypatch.setattr(serve_module, "_RUNNER_TUNNEL_REQUEST_SILENCE_TIMEOUT_S", 1.0)
+    # The peer's pauses keep their ratio to these windows: late < silence < sleep < request.
+    monkeypatch.setattr(serve_module, "RUNNER_TUNNEL_SILENCE_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(serve_module, "_RUNNER_TUNNEL_REQUEST_SILENCE_TIMEOUT_S", 2.0)
     started = asyncio.Event()
     cancelled = asyncio.Event()
     finish = asyncio.Event()
@@ -4224,26 +4325,28 @@ async def test_application_silence_preserves_connection_owned_requests(
     async def peer(ws):
         await ws.recv()
         if late_request:
-            await asyncio.sleep(0.075)
+            await asyncio.sleep(0.25)
         frame = (
             WSOpenFrame(ch_id="work", path=path)
             if method == "WS"
             else RequestFrame(id="work", method=method, path=path, headers={})
         )
         await ws.send(encode_frame(frame))
-        await asyncio.wait_for(started.wait(), timeout=2)
+        await asyncio.wait_for(started.wait(), timeout=budget(10))
         if blocked_pong:
             await ws.send(encode_frame(PingFrame(ts=122)))
-            await asyncio.wait_for(pong_started.wait(), timeout=2)
-            await asyncio.wait_for(await ws.ping(), timeout=2)
+            await asyncio.wait_for(pong_started.wait(), timeout=budget(10))
+            await asyncio.wait_for(await ws.ping(), timeout=budget(10))
         if quick_request:
             finish.set()
             while json.loads(await ws.recv())["kind"] not in {"response.end", "ws.close"}:
                 pass
-            await asyncio.wait_for(ws.wait_closed(), timeout=0.6)
+            # Once the request is done, the plain silence window closes the tunnel, well before the
+            # request window would.
+            await asyncio.wait_for(ws.wait_closed(), timeout=1.5)
             checked.set()
             return
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(1.0)
         if protected:
             assert not cancelled.is_set()
             assert not pong_cancelled.is_set()
@@ -4254,7 +4357,7 @@ async def test_application_silence_preserves_connection_owned_requests(
             while json.loads(await ws.recv())["kind"] not in {"response.end", "ws.close"}:
                 pass
         else:
-            await asyncio.wait_for(cancelled.wait(), timeout=2)
+            await asyncio.wait_for(cancelled.wait(), timeout=budget(10))
         checked.set()
         await ws.close()
 
@@ -4271,9 +4374,9 @@ async def test_application_silence_preserves_connection_owned_requests(
             )
         )
         try:
-            await asyncio.wait_for(checked.wait(), timeout=3)
+            await asyncio.wait_for(checked.wait(), timeout=budget(10))
             if finishes:
-                await asyncio.wait_for(task, timeout=2)
+                await asyncio.wait_for(task, timeout=budget(10))
             else:
                 with pytest.raises(ConnectionError, match="application ping timeout"):
                     await task
