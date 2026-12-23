@@ -2877,6 +2877,10 @@ def register_events_routes(
             )
             if before_stop is not None:
                 await before_stop()
+            if require_confirmed_stop and await _owns_host_runner(conv, conversation_store):
+                await _raise_if_runner_on_another_replica(
+                    conv, request.app.state, conversation_store
+                )
         codex_child = conv.kind == "sub_agent" and _is_codex_native_subagent(conv)
         runner_client = None
         resolved_early = False

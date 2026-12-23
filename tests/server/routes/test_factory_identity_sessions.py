@@ -1256,6 +1256,7 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
         from omnigent.host.frames import (
             HostLaunchRunnerFrame,
             HostRunnerStatusFrame,
+            HostStopRunnerFrame,
             decode_host_frame,
         )
         from tests.server.helpers import register_test_runner
@@ -1332,9 +1333,12 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                 monkeypatch.setattr(_host_launch, "_host_sharded", True)
                 assert app.state.runner_router.host_is_on_another_replica(host_id)
         launches = []
+        stops = []
 
         def answer(connection, payload):
             frame = decode_host_frame(payload)
+            if isinstance(frame, HostStopRunnerFrame):
+                stops.append(frame)
             if isinstance(frame, HostRunnerStatusFrame):
                 connection.pending_runner_status[frame.request_id].set_result({"status": "alive"})
                 return
@@ -1363,6 +1367,38 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
             assert hosts.get_host(host_id).sandbox_id != "sb-stopped-role"
             assert session.host_id == host_id
         assert identities.get_identity(project_id, identity_id).active_session_id == session_id
+        if state == "placed-lead-other-replica":
+            from omnigent.entities import NewConversationItem
+            from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+
+            [queued] = store.append(
+                session_id,
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id=PENDING_INPUT_RESPONSE_ID,
+                        status="in_progress",
+                        stable_id=uuid.uuid4().hex,
+                        data=MessageData(
+                            role="user",
+                            content=[{"type": "input_text", "text": "Keep this queued message"}],
+                        ),
+                    )
+                ],
+            )
+            assert store.list_pending_inputs(session_id) == [queued]
+            runner = remote.state.tunnel_registry.get(session.runner_id)
+            assert runner is not None and runner.outbound_queue.empty()
+            stopped = await first.post(
+                f"/v1/projects/{project_id}/identities/orchestrator/session/stop", headers=HEADERS
+            )
+            assert stopped.status_code == 400, stopped.text
+            assert stopped.json()["error"]["code"] == ErrorCode.WRONG_REPLICA
+            assert store.get_item(session_id, queued.id) == queued
+            assert store.list_pending_inputs(session_id) == [queued]
+            assert identities.get_identity(project_id, identity_id).active_session_id == session_id
+            assert stops == []
+            assert runner.outbound_queue.empty()
         return
     if state.startswith("deadline-"):
         # A delayed host reply must still end in adoption or safe disposal without another start.
