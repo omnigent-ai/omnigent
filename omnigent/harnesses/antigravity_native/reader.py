@@ -1411,23 +1411,18 @@ async def supervise_reader(
             and confirmed[:2] == (completion_cascade_id, user_input_at)
         )
         state.turn_active = False
+        # The reader body may open a newer turn while the idle event is posted.
+        state.active_turn_cascade_id = None
+        state.active_turn_input_at = None
         _logger.info(
             "agy reader closing a turn agy reports finished but Omnigent still had "
             "open (step-based close was missed): session=%s cascade=%s",
             session_id,
             cascade_id,
         )
+        # Idle alone does not establish whether the terminal planner failed, so the
+        # backstop records no completion; the idle marker still says whether it was cancelled.
         await _post_event(client, session_id, _status_event(_STATUS_IDLE, cancelled=cancelled))
-        if (
-            not cancelled
-            and user_input_at is not None
-            and state.turn_completion_recorder is not None
-        ):
-            await asyncio.to_thread(
-                state.turn_completion_recorder, completion_cascade_id, user_input_at
-            )
-        state.active_turn_cascade_id = None
-        state.active_turn_input_at = None
         state.planner_seen_for_turn = False
         state.cancelled_tool_for_turn = False
 
@@ -1897,10 +1892,16 @@ async def _process_committed_step(
     if key not in state.seen:
         was_turn_active = state.turn_active
         if _is_user_turn_step(step):
+            # Every user input starts its own planner and interrupt state, steers included.
             state.planner_seen_for_turn = False
             state.cancelled_tool_for_turn = False
-            state.active_turn_cascade_id = cascade_id
-            state.active_turn_input_at = _user_input_step_created_at(step)
+            input_at = _user_input_step_created_at(step)
+            if not was_turn_active:
+                state.active_turn_cascade_id = cascade_id
+                state.active_turn_input_at = input_at
+            elif input_at is not None:
+                # A steer into the open turn: the turn now finishes its latest input.
+                state.active_turn_input_at = input_at
         if _is_settled(step):
             state.seen.add(key)
         # Close any live block for this step BEFORE its committed item. Done

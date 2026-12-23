@@ -25,7 +25,11 @@ from sqlalchemy.orm import Session
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities.scheduled_task import ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server.scheduled.schedule import next_scheduled_time, timer_rule
+from omnigent.server.scheduled.schedule import (
+    DEFERRED_START_DEADLINE_S,
+    next_scheduled_time,
+    timer_rule,
+)
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
     SqlAlchemyScheduledTaskStore,
@@ -4982,6 +4986,85 @@ def test_a_timer_firing_is_handed_back_only_under_its_live_lease(
         new_host,
         _TIMER_FIRST_RUN + 1,
     )
+
+
+def test_a_timer_firing_is_deferred_only_under_its_live_lease(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    task = _timer(store, "unreachable-owner")
+    run = _claim_timer(store, task)
+    assert run is not None and run.lease_expires_at is not None
+    claimed = store.get(task.id)
+    retry_at = _TIMER_FIRST_RUN + 120
+    deferral = {
+        "retry_at": retry_at,
+        "deadline": _TIMER_FIRST_RUN + DEFERRED_START_DEADLINE_S,
+        "error": "Could not act as the timer's owner.",
+        "error_code": "owner_identity_unavailable",
+    }
+    # Once the lease ran out, recovery owns the run, so a late deferral changes nothing.
+    expired = run.lease_expires_at
+    assert store.defer_timer_firing(run, now=lambda: expired, **deferral) is None
+    assert store.get(task.id) == claimed
+    assert [stored.status for stored in store.list_runs(task.id)[0]] == ["starting"]
+    deferred = store.defer_timer_firing(run, now=lambda: _TIMER_FIRST_RUN, **deferral)
+    assert deferred is not None
+    assert (deferred.status, deferred.error_code) == ("skipped", "owner_identity_unavailable")
+    # The one-shot keeps its host and is due again at the retry time.
+    reopened = store.get(task.id)
+    assert (reopened.state, reopened.host_id, reopened.next_run_at) == (
+        "active",
+        claimed.host_id,
+        retry_at,
+    )
+    # The firing is already deferred, so a second deferral finds nothing to change.
+    assert store.defer_timer_firing(run, now=lambda: _TIMER_FIRST_RUN, **deferral) is None
+
+
+def test_a_deferred_timer_is_due_at_least_a_second_after_the_commit(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    task = _timer(store, "past-retry")
+    run = _claim_timer(store, task)
+    assert run is not None
+    claimed = store.get(task.id)
+    deferral = {
+        "retry_at": _TIMER_FIRST_RUN + 30,
+        "deadline": _TIMER_FIRST_RUN + 60,
+        "error": "Could not act as the timer's owner.",
+        "error_code": "owner_identity_unavailable",
+    }
+    # The retry was chosen within the deadline, but by the commit the clock reached it, and
+    # a second later is past it: nothing is written, and the run is left to fail.
+    kept = store.defer_timer_firing(run, now=lambda: _TIMER_FIRST_RUN + 60, **deferral)
+    assert kept is not None and kept.status == "starting"
+    assert store.get(task.id) == claimed
+    assert [stored.status for stored in store.list_runs(task.id)[0]] == ["starting"]
+    # Committed sooner, a retry time already past still gets its own trigger key, a second
+    # after the commit.
+    deferred = store.defer_timer_firing(run, now=lambda: _TIMER_FIRST_RUN + 45, **deferral)
+    assert deferred is not None and deferred.status == "skipped"
+    assert store.get(task.id).next_run_at == _TIMER_FIRST_RUN + 46
+
+
+def test_a_timer_cancelled_before_its_deferred_firing_stays_removed(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    task = _timer(store, "cancelled-owner")
+    run = _claim_timer(store, task)
+    assert run is not None
+    store.delete(task.id)
+    deferred = store.defer_timer_firing(
+        run,
+        now=lambda: _TIMER_FIRST_RUN,
+        retry_at=_TIMER_FIRST_RUN + 120,
+        deadline=_TIMER_FIRST_RUN + DEFERRED_START_DEADLINE_S,
+        error="Could not act as the timer's owner.",
+        error_code="owner_identity_unavailable",
+    )
+    assert deferred is not None
+    assert (deferred.status, deferred.error_code) == ("skipped", "timer_cancelled")
+    assert store.get(task.id) is None
 
 
 def test_a_timer_claims_one_firing_at_a_time(store: SqlAlchemyScheduledTaskStore) -> None:

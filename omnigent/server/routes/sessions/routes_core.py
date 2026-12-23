@@ -260,6 +260,7 @@ from omnigent.server.routes._sessions.helpers import (
     _RunnerForwardResult,
     _same_provider_family,
     _scope_muted_label_seed,
+    _session_change_runner_resolvable,
     _session_status_cache,
     _session_status_from_cache,
     _set_read_state,
@@ -328,7 +329,6 @@ from omnigent.server.schemas import (
     SessionListItem,
     SessionManagedHostRequest,
     SessionProjectSummary,
-    SessionPullRequestSummary,
     SessionResponse,
     SessionRewindAttachment,
     SessionRewindRequest,
@@ -527,16 +527,33 @@ def _validate_session_approval_edit(
     codex_might_skip = (
         not skips_approval and bool(body.terminal_launch_args) and _update_skips_approval(body)
     )
+    # Genie runs with full access when its args name no mode, so even [] can skip approval.
+    genie_might_skip = (
+        not skips_approval
+        and body.terminal_launch_args is not None
+        and _update_skips_approval(body, harness="genie")
+    )
     role_needs_harness = role_edit and (
         body.permission_mode is not None
         or body.approval_mode is not None
         or body.terminal_launch_args is not None
     )
     harness = None
-    if (agent_scoped and (skips_approval or codex_might_skip)) or role_needs_harness:
+    if (
+        agent_scoped and (skips_approval or codex_might_skip or genie_might_skip)
+    ) or role_needs_harness:
         harness = _resolve_harness(session, agent_store=agent_store, agent_cache=agent_cache)
     if codex_might_skip:
         skips_approval = canonicalize_harness(harness) in (None, "codex-native")
+    if genie_might_skip and not skips_approval:
+        from omnigent.native.permission_modes import genie_permission_mode_from_launch_args
+
+        # An unresolved harness counts as Genie only for a session that carries Genie's flag.
+        skips_approval = canonicalize_harness(harness) == "genie" or (
+            harness is None
+            and session is not None
+            and genie_permission_mode_from_launch_args(session.terminal_launch_args) is not None
+        )
     _validate_factory_role_edit(session, body, harness=harness, skips_approval=skips_approval)
     return skips_approval
 
@@ -4009,9 +4026,7 @@ def register_core_routes(
             pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(
                 conv_ids
             )
-            pull_requests = _pull_requests_from_summaries(
-                batch.pull_request_summaries, batch.conversations
-            )
+            _refresh_pull_requests(batch.pull_request_summaries, batch.conversations)
             # Settle orphaned running/waiting rows only after stale heartbeats
             # and a missing local cache entry justify a cross-replica probe.
             await _settle_orphaned_running_rows(
@@ -4046,8 +4061,7 @@ def register_core_routes(
                         pending_revision=pending_revisions.get(conv.id, 0),
                         child_session_ids=child_ids_by_parent[conv.id],
                         comments_fingerprint=comments_fingerprints.get(conv.id),
-                        pull_request=pull_requests.get(conv.id, (None, None))[0],
-                        pull_requests_synced=pull_requests.get(conv.id, (None, None))[1],
+                        pull_requests=batch.pull_request_summaries.get(conv.id),
                         project_level=batch.project_levels.get(conv.id),
                     )
                     for conv in list_batch
@@ -4058,14 +4072,9 @@ def register_core_routes(
             item.family = family_info.get(item.id)
             if item.family and item.family.pinned and item.family.representative_id == item.id:
                 item.labels[PINNED_LABEL_KEY] = item.family.pinned_at or "1"
-        # Apart from the bounded orphan-suspect probe above, the list does not
-        # compute per-item liveness
-        # (runner_online / host_online). No list consumer reads it: the
-        # sidebar no longer surfaces connection state, and the only live
-        # consumer — the open-session view — sources liveness from the
-        # single-session snapshot, the WS stream, and the /health poll, not
-        # from list rows. Skipping it here removes the session-connectivity
-        # and hosts-table queries from every GET /v1/sessions.
+        # Skip per-item liveness (runner_online / host_online) to keep connectivity
+        # and host queries off GET /v1/sessions; web clients get liveness from WS
+        # /v1/sessions/updates (preserved across HTTP refreshes) and /health.
         if agent_scope_enabled(request):
             # An agent lists only its own project's sessions, ones it started, and unfiled ones.
             listed = [conv for batch in reads.batches for conv in batch.conversations]
@@ -4116,7 +4125,7 @@ def register_core_routes(
 
     def _pull_request_summaries_sync(conv_ids: list[str]) -> dict[str, SessionSummary]:
         """
-        Read each session's first linked pull request in one query.
+        Read each session's linked pull request summary in one query.
 
         Safe inside :func:`shared_read_scope`: a failed read rolls the shared
         session back so the enclosing burst's later reads still run.
@@ -4133,11 +4142,11 @@ def register_core_routes(
             _logger.warning("Could not load session pull requests", exc_info=True)
             return {}
 
-    def _pull_requests_from_summaries(
+    def _refresh_pull_requests(
         summaries: dict[str, SessionSummary],
         conversations: Sequence[Conversation],
-    ) -> dict[str, tuple[SessionPullRequestSummary | None, bool]]:
-        """Shape store summaries for list items, requesting refreshes of stale ones.
+    ) -> None:
+        """Request refreshes of stale PR summaries.
 
         A refresh only reads from the session's runner or host, so one is
         requested only when this replica holds that tunnel. Otherwise the
@@ -4145,8 +4154,6 @@ def register_core_routes(
 
         :param summaries: Output of :func:`_pull_request_summaries_sync`.
         :param conversations: The sessions the summaries describe.
-        :returns: Map from session id to its first PR (or ``None``) and whether
-            it is synced.
         """
         now = time.time()
         if pull_request_refresher is not None:
@@ -4158,15 +4165,6 @@ def register_core_routes(
                     and tunnel_is_local(conv, host_registry)
                 ):
                     pull_request_refresher.request(conv.id)
-        return {
-            conv_id: (
-                SessionPullRequestSummary(**server_prs.primary_summary(summary.primary))
-                if summary.primary is not None
-                else None,
-                summary.synced,
-            )
-            for conv_id, summary in summaries.items()
-        }
 
     # ── WS /sessions/updates ────────────────────────────────────
 
@@ -4283,7 +4281,7 @@ def register_core_routes(
         )
         child_ids_by_parent = rows.child_ids_by_parent
         comments_fingerprints = rows.comments_fingerprints
-        pull_requests = _pull_requests_from_summaries(rows.pull_request_summaries, convs)
+        _refresh_pull_requests(rows.pull_request_summaries, convs)
         conv_ids = [c.id for c in convs]
         pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(conv_ids)
         items = [
@@ -4300,8 +4298,7 @@ def register_core_routes(
                 pending_revision=pending_revisions.get(conv.id, 0),
                 child_session_ids=child_ids_by_parent[conv.id],
                 comments_fingerprint=comments_fingerprints.get(conv.id),
-                pull_request=pull_requests.get(conv.id, (None, None))[0],
-                pull_requests_synced=pull_requests.get(conv.id, (None, None))[1],
+                pull_requests=rows.pull_request_summaries.get(conv.id),
             )
             for conv in convs
         ]
@@ -5412,6 +5409,25 @@ def register_core_routes(
         conv = pre_write_conv
         if conv is None:
             raise _session_not_found()
+        if (
+            terminal_launch_args is not None
+            and PROJECT_IDENTITY_LABEL_KEY in conv.labels
+            and conv.parent_conversation_id is None
+        ):
+            from omnigent.factory.role_launch import ROLE_PERMISSION_MODE_LABEL_KEY
+            from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+
+            selected_mode = next(
+                (
+                    mode
+                    for modes in PERMISSION_LAUNCH_ARGS.values()
+                    for mode, args in modes.items()
+                    if args == terminal_launch_args
+                ),
+                None,
+            )
+            if selected_mode is not None:
+                labels_to_set[ROLE_PERMISSION_MODE_LABEL_KEY] = selected_mode
         # Compared after the update, to report renames and archive transitions.
         title_before, archived_before = conv.title, conv.archived
         confirmation = request.scope.get("agent_runner_confirmation")
@@ -6146,22 +6162,34 @@ def register_core_routes(
                 _runner_result,
             )
         if requested_permission_mode is not None and live_forward:
-            _mode_result = await _forward_session_change_to_runner(
-                session_id,
-                runner_router,
-                {
-                    "type": "permission_mode_change",
-                    "permission_mode": requested_permission_mode,
-                },
-            )
-            # Raises unless the runner confirms the switch, so the label can
-            # never claim a mode Claude isn't in. Stores the mode it reached.
-            _confirmed_permission_mode = _require_permission_mode_forward(
-                session_id,
-                requested_permission_mode,
-                _mode_result,
-            )
+            if await _session_change_runner_resolvable(session_id, runner_router):
+                _mode_result = await _forward_session_change_to_runner(
+                    session_id,
+                    runner_router,
+                    {
+                        "type": "permission_mode_change",
+                        "permission_mode": requested_permission_mode,
+                    },
+                )
+                # Raises unless the runner confirms the switch, so the label can
+                # never claim a mode Claude isn't in. Stores the mode it reached.
+                _confirmed_permission_mode = _require_permission_mode_forward(
+                    session_id,
+                    requested_permission_mode,
+                    _mode_result,
+                )
+            else:
+                # No runner bound yet (sandbox still starting): no pane is
+                # running, and the spawn reads the mode pinned into launch args below.
+                _confirmed_permission_mode = requested_permission_mode
             labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY] = _confirmed_permission_mode
+            if (
+                PROJECT_IDENTITY_LABEL_KEY in updated.labels
+                and updated.parent_conversation_id is None
+            ):
+                from omnigent.factory.role_launch import ROLE_PERMISSION_MODE_LABEL_KEY
+
+                labels_to_set[ROLE_PERMISSION_MODE_LABEL_KEY] = _confirmed_permission_mode
             labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY] = secrets.token_hex(
                 16
             )
@@ -6216,15 +6244,31 @@ def register_core_routes(
                 timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
             )
             # Raises unless the runner drove the /permissions popup, so the label
-            # can never claim a preset the Codex TUI wasn't switched to. Codex owns
-            # the durable approval state (its own session config); the label is the
-            # web read-back only, so there is no terminal_launch_args coupling here.
+            # can never claim a preset the Codex TUI wasn't switched to. Ordinary
+            # sessions rely on Codex's durable config; roles also pin launch args.
             _require_codex_approval_mode_forward(
                 session_id,
                 requested_codex_approval_mode,
                 _approval_result,
             )
             labels_to_set[_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY] = requested_codex_approval_mode
+            if (
+                PROJECT_IDENTITY_LABEL_KEY in updated.labels
+                and updated.parent_conversation_id is None
+            ):
+                from omnigent.factory.role_launch import (
+                    ROLE_PERMISSION_MODE_LABEL_KEY,
+                    role_permission_args,
+                )
+
+                labels_to_set[ROLE_PERMISSION_MODE_LABEL_KEY] = requested_codex_approval_mode
+                await asyncio.to_thread(
+                    conversation_store.update_conversation_with_changes,
+                    session_id,
+                    terminal_launch_args=role_permission_args(
+                        "codex-native", requested_codex_approval_mode
+                    ),
+                )
         if family_pin_value is not None:
             await asyncio.to_thread(
                 conversation_store.set_family_pin, session_id, family_pin_value, user_id=user_id

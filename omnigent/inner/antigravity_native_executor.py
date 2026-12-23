@@ -18,9 +18,10 @@ directions. The prior headless RPC path delivered onto a separate
 turns (#1156) and TUI-typed turns never mirrored to the web (#1158). agy records
 a TUI-typed turn as a real ``CORTEX_STEP_TYPE_USER_INPUT`` step (what the read
 driver keys on); the careful inject (empty-box check + bracketed paste +
-footer-verified submit) handles the attended-TUI race. RPC carries reads,
-interactions, and interrupt control. The same path serves mid-turn steering;
-interrupts use ``CancelCascadeInvocation`` and require an explicit IDLE result.
+footer-verified submit) handles the attended-TUI race. RPC remains the
+read/control transport only (``StreamAgentStateUpdates`` /
+``GetAllCascadeTrajectories`` / ``CancelCascadeSteps`` /
+``HandleCascadeUserInteraction``). The same path serves mid-turn steering.
 
 Because agy owns its own model loop and emits output via the read path, this
 executor:
@@ -28,8 +29,10 @@ executor:
 * does NOT stream (``supports_streaming() -> False``) — the read driver posts the
   assistant message;
 * yields a single :class:`TurnComplete` with ``response=None`` once agy's own run
-  status shows the turn finished, or at the wait budget, not when the text is typed
-  (fabricating text here would double the read driver's mirrored message);
+  status shows the turn finished, not when the text is typed (fabricating text
+  here would double the read driver's mirrored message). A turn that ended in
+  ERROR, or is unconfirmed at the wait budget, yields a session-preserving
+  :class:`ExecutorError` instead, and a stopped one :class:`TurnCancelled`;
 * supports a live message queue (``supports_live_message_queue() -> True``) — a
   mid-turn web message is delivered over the same RPC, which is how web steering
   works.
@@ -56,26 +59,22 @@ mirroring cursor-native. Any prose the user typed is sent alongside the marker.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
 import os
 import threading
 import time
-from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TypeVar
 
 import httpx
 
 from omnigent.harnesses.antigravity_native.bridge import (
     ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR,
     ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
-    AgyDeliveryStoppedAfterSubmitError,
-    AgyDeliveryStoppedError,
-    AgyDeliveryStoppedWithDraftError,
-    AgyExistingDraftError,
     AgyMessageNotSentError,
     agy_no_turn_command,
     agy_terminal_alive,
@@ -85,19 +84,20 @@ from omnigent.harnesses.antigravity_native.bridge import (
     read_bridge_state,
     read_completed_agy_turn,
 )
-from omnigent.harnesses.antigravity_native.interrupt import stop_running_agy_turn
 from omnigent.harnesses.antigravity_native.reader import (
     _QUIESCENT_TICKS_TO_CLOSE,
     _cascade_is_idle,
+    _is_user_turn_step,
     _parse_activity_timestamp,
-    _running_root_cascade_id,
+    _step_is_error_planner,
     _typed_root_cascade,
 )
 from omnigent.harnesses.antigravity_native.rpc import (
+    cancel_cascade_steps,
     get_all_cascade_trajectories,
+    get_trajectory_steps,
     resolve_language_server_port,
 )
-from omnigent.inner._subprocess_lifecycle import await_cleanup_task, await_joined
 from omnigent.inner.executor import (
     EnqueuedContent,
     Executor,
@@ -105,7 +105,6 @@ from omnigent.inner.executor import (
     ExecutorError,
     ExecutorEvent,
     InjectionDeliveryAmbiguous,
-    InterruptOutcome,
     Message,
     ToolSpec,
     TurnCancelled,
@@ -120,6 +119,8 @@ _logger = logging.getLogger(__name__)
 # agy step type for a committed user turn; its ``userConfig`` carries the model
 # the user was on for that turn (the tier-1 model-echo source, design §10.4).
 _USER_INPUT_STEP_TYPE = "CORTEX_STEP_TYPE_USER_INPUT"
+# agy step type for the model's response; ERROR status means the turn failed.
+_PLANNER_RESPONSE_STEP_TYPE = "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
 
 # Seconds between reads of agy's run status while a delivered turn runs.
 _TURN_POLL_INTERVAL_S = 1.0
@@ -133,39 +134,10 @@ _TURN_UNREADABLE_TIMEOUT_S = 60.0
 _TURN_COMPLETION_TIMEOUT_S = 3000.0
 # The idle watchdog would replay a turn that emitted nothing, re-typing it into agy.
 _IDLE_WATCHDOG_MARGIN_S = 60.0
-# Confirm the RPC stop before the runner's nested interrupt request expires.
-_INTERRUPT_CONFIRM_TIMEOUT_S = 2.5
-# How long a status read may take once a stop is requested.
-_STOP_STATUS_READ_TIMEOUT_S = 0.5
-
-
-@dataclass
-class _TurnInterrupt:
-    """
-    One turn's interrupt, so an overlapping later turn never takes it over.
-
-    :param requested: Set by :meth:`AntigravityNativeExecutor.interrupt_session`.
-    :param outcome: Resolved when the turn stops, completes, or fails.
-    :param typing_stop: Set with *requested*, so a delivery still typing never submits.
-    :param deadline: Stop confirmation deadline, on :func:`time.monotonic`.
-    :param interrupted_at: UTC time at which Stop was requested.
-    :param running_observed: Whether agy explicitly reported this turn RUNNING.
-    :param cascade_id: Cascade id observed for this turn.
-    :param rpc_port: Connect-RPC port already discovered for this turn.
-    """
-
-    requested: asyncio.Event = field(default_factory=asyncio.Event)
-    typing_stop: threading.Event = field(default_factory=threading.Event)
-    outcome: asyncio.Future[InterruptOutcome] = field(
-        default_factory=lambda: asyncio.get_running_loop().create_future()
-    )
-    deadline: float | None = None
-    interrupted_at: str | None = None
-    running_observed: bool = False
-    cascade_id: str | None = None
-    rpc_port: int | None = None
-    user_input_at: datetime | None = None
-    typed_at: datetime | None = None
+# A short watchdog keeps this share of itself as its margin, leaving the turn a window.
+_IDLE_WATCHDOG_MARGIN_FRACTION = 0.25
+# How long the turn may still look at agy once when delivery spent its whole budget.
+_TURN_READ_GRACE_S = 0.5
 
 
 @dataclass(frozen=True)
@@ -175,25 +147,92 @@ class _AgyRunStatus:
 
     :param running: ``False`` only when agy reports the cascade idle.
     :param user_input_at: When agy last recorded user input on the cascade.
+    :param cascade_id: The cascade the status was read for.
     """
 
     running: bool
     user_input_at: datetime | None
-    cascade_id: str
+    cascade_id: str = ""
+
+
+def _turn_error(steps: list[dict[str, object]]) -> str | None:
+    """
+    Return why agy's latest turn failed, from the steps of its cascade.
+
+    The latest turn runs from the last user input. It failed when its last planner
+    step ended in ERROR, the same failure the reader reports for the turn.
+
+    :param steps: The cascade's steps, as ``GetCascadeTrajectorySteps`` returns them.
+    :returns: The failure, or ``None`` when the latest turn did not end in ERROR.
+    """
+    turn_steps = steps
+    for index in range(len(steps) - 1, -1, -1):
+        if _is_user_turn_step(steps[index]):
+            turn_steps = steps[index + 1 :]
+            break
+    planners = [step for step in turn_steps if step.get("type") == _PLANNER_RESPONSE_STEP_TYPE]
+    if not planners or not _step_is_error_planner(planners[-1]):
+        return None
+    planner = planners[-1].get("plannerResponse")
+    detail = (
+        planner.get("error") or planner.get("errorMessage") if isinstance(planner, dict) else None
+    )
+    if isinstance(detail, str) and detail.strip():
+        return f"agy's model ended the turn with an error: {detail.strip()}"
+    return "agy's model ended the turn with an error"
+
+
+_T = TypeVar("_T")
+
+
+class _ReadOutlastedBudget(Exception):
+    """A read of agy was still outstanding when the turn's wait budget ran out."""
+
+
+async def _read_within(deadline: float, read: Callable[..., _T], *args: object) -> _T:
+    """
+    Run a blocking read of agy in a thread, giving up on it at *deadline*.
+
+    An abandoned read finishes in its thread and its result is dropped.
+
+    :param deadline: When to give up, on :func:`time.monotonic`.
+    :param read: Blocking function, e.g. ``agy_terminal_alive``.
+    :param args: Its positional arguments.
+    :returns: What *read* returned.
+    :raises _ReadOutlastedBudget: When *read* is still running at the deadline.
+    """
+    remaining_s = deadline - time.monotonic()
+    if remaining_s <= 0:
+        raise _ReadOutlastedBudget
+    task = asyncio.ensure_future(asyncio.to_thread(read, *args))
+    try:
+        done, _ = await asyncio.wait({task}, timeout=remaining_s)
+    except asyncio.CancelledError:
+        task.cancel()
+        raise
+    if not done:
+        task.cancel()
+        raise _ReadOutlastedBudget
+    return task.result()
 
 
 def _turn_wait_budget_s() -> float:
     """
     Return how long a turn may wait for agy, staying under the harness idle watchdog.
 
-    :returns: Seconds, e.g. ``3000.0`` under the default one-hour watchdog.
+    The margin is :data:`_IDLE_WATCHDOG_MARGIN_S`, or a quarter of a watchdog
+    shorter than four margins, so a short watchdog still leaves a turn time to finish.
+
+    :returns: Seconds, e.g. ``3000.0`` under the default one-hour watchdog, or
+        ``22.5`` under a 30-second one.
     """
     from omnigent.runtime.harnesses import _scaffold
 
     watchdog_s = _scaffold._TURN_IDLE_TIMEOUT_S
     if watchdog_s <= 0:
         return _TURN_COMPLETION_TIMEOUT_S
-    return max(0.0, min(_TURN_COMPLETION_TIMEOUT_S, watchdog_s - _IDLE_WATCHDOG_MARGIN_S))
+    margin_s = min(_IDLE_WATCHDOG_MARGIN_S, watchdog_s * _IDLE_WATCHDOG_MARGIN_FRACTION)
+    return min(_TURN_COMPLETION_TIMEOUT_S, watchdog_s - margin_s)
 
 
 class AntigravityNativeExecutor(Executor):
@@ -218,9 +257,13 @@ class AntigravityNativeExecutor(Executor):
         # Conversation id used to discover the agy connect-RPC port.
         self._status_target: tuple[str, int] | None = None
         self._status_target_lock = threading.Lock()
-        self._status_read_generation = 0
-        # The latest running turn's interrupt; None while no turn runs.
-        self._turn_interrupt: _TurnInterrupt | None = None
+        # How many deliveries began, and when the latest began typing, so a turn's
+        # wait can tell that a steer followed the input it is waiting on.
+        self._deliveries = 0
+        self._last_delivery_typed_at: datetime | None = None
+        self._last_delivery_began = 0.0
+        # Set by interrupt_session, so a stopped turn stops waiting on agy.
+        self._turn_interrupt: asyncio.Event | None = None
 
     def supports_streaming(self) -> bool:
         """:returns: ``False`` — assistant output is emitted by the RPC read driver."""
@@ -228,10 +271,6 @@ class AntigravityNativeExecutor(Executor):
 
     def supports_live_message_queue(self) -> bool:
         """:returns: ``True`` — a mid-turn web message is delivered over the same turn-send RPC."""
-        return True
-
-    def interrupt_requires_confirmation(self) -> bool:
-        """The runner must not publish interruption until agy confirms RPC IDLE."""
         return True
 
     async def enqueue_session_message(self, session_key: str, content: EnqueuedContent) -> bool:
@@ -246,28 +285,15 @@ class AntigravityNativeExecutor(Executor):
             per conversation.
         :param content: User-supplied content (string or content blocks).
         :returns: ``True`` when agy accepted the steering message, ``False``
-            when there was no text to send, agy never got it, or the turn was stopped
-            before its message was pasted into agy.
-        :raises InjectionDeliveryAmbiguous: When delivery failed, or the turn was stopped,
-            after a submit key, so agy may already hold the message and it must not be resent;
-            or the turn was stopped after its message was pasted into agy's input box.
+            when there was no text to send or agy never got it.
+        :raises InjectionDeliveryAmbiguous: When delivery failed after a submit key,
+            so agy may already hold the message and it must not be resent.
         """
         del session_key
         text = _content_to_text(content, self._bridge_dir)
         if not text:
             return False
-        # A steer stops with the turn it steers, so a Stop never lets it reach agy.
-        turn_interrupt = self._turn_interrupt
-        stop = threading.Event() if turn_interrupt is None else turn_interrupt.typing_stop
-        try:
-            failure = await self._deliver(text, stop=stop)
-        except AgyDeliveryStoppedWithDraftError as exc:
-            # A re-run would be refused while this draft is still in agy's input box.
-            raise InjectionDeliveryAmbiguous(str(exc)) from exc
-        except AgyDeliveryStoppedError:
-            return False
-        except AgyDeliveryStoppedAfterSubmitError as exc:
-            raise InjectionDeliveryAmbiguous(str(exc)) from exc
+        failure, _ = await self._deliver(text, records_input=not agy_no_turn_command(text))
         if failure is None:
             return True
         if failure.undelivered:
@@ -275,87 +301,59 @@ class AntigravityNativeExecutor(Executor):
         raise InjectionDeliveryAmbiguous(failure.message)
 
     async def interrupt_session(self, session_key: str) -> bool:
-        """Return whether agy confirmed the turn is no longer running."""
-        return await self.interrupt_session_outcome(session_key) is not InterruptOutcome.FAILED
+        """
+        Interrupt the active native Antigravity turn via ``CancelCascadeSteps``.
 
-    async def interrupt_session_outcome(self, session_key: str) -> InterruptOutcome:
-        """Stop the turn or confirm that it had already finished on its own."""
+        The turn's wait ends first, whatever agy does with the cancel, so a
+        stopped turn settles at once and cannot outlive the Stop.
+
+        Resolves the cascade id from bridge state (the cascade id IS the
+        conversation id), discovers agy's connect-RPC port, and asks agy to
+        cancel the running cascade
+        (:func:`omnigent.harnesses.antigravity_native.rpc.cancel_cascade_steps`).
+
+        .. note:: **Scope — RUNNING cascades only (live-verified, C3).**
+           ``CancelCascadeSteps`` stops an in-flight (generating) cascade — the
+           case this serves: the user hits stop during generation. It is a
+           **NO-OP on a step that is WAITING for a user interaction**
+           (ask-question / command-permission): agy returns HTTP 200 but the
+           WAITING step does not transition. A WAITING step is unblocked by
+           delivering a DENY through the interaction bridge
+           (:mod:`omnigent.harnesses.antigravity_native.interactions`), NOT here — this
+           method deliberately does not attempt to handle that case.
+
+        :param session_key: Adapter session key. Unused; the native bridge is
+            per conversation.
+        :returns: ``True`` when agy accepted the cancel; ``False`` when there is
+            no real conversation yet (placeholder / missing or inactive bridge
+            state), no agy connect-RPC port could be resolved, or the cancel RPC
+            failed.
+        """
         del session_key
-        turn_interrupt = self._turn_interrupt
-        if turn_interrupt is None:
-            return await self._confirm_finished_turn(None)
-        requested_deadline = time.monotonic() + _INTERRUPT_CONFIRM_TIMEOUT_S
-        turn_interrupt.deadline = (
-            requested_deadline
-            if turn_interrupt.deadline is None
-            else min(turn_interrupt.deadline, requested_deadline)
+        if self._turn_interrupt is not None:
+            self._turn_interrupt.set()
+        state = await asyncio.to_thread(read_bridge_state, self._bridge_dir)
+        if state is None or not _session_is_active(state.session_id, self._request_session_id):
+            return False
+        cascade_id = state.conversation_id
+        # No live cascade exists before agy mints its real id, so never RPC the
+        # ``agy_conv_*`` placeholder.
+        if is_placeholder_conversation_id(cascade_id):
+            return False
+        port = await asyncio.to_thread(resolve_language_server_port, cascade_id)
+        if port is None:
+            _logger.warning(
+                "antigravity native interrupt: no connect-RPC port for conversation=%s",
+                cascade_id,
+            )
+            return False
+        cancelled = await asyncio.to_thread(cancel_cascade_steps, port, cascade_id)
+        _logger.info(
+            "antigravity native interrupt via CancelCascadeSteps: conversation=%s accepted=%s",
+            cascade_id,
+            cancelled,
         )
-        if turn_interrupt.interrupted_at is None:
-            turn_interrupt.interrupted_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-        turn_interrupt.requested.set()
-        turn_interrupt.typing_stop.set()
-        remaining = max(0.0, turn_interrupt.deadline - time.monotonic())
-        try:
-            async with asyncio.timeout(remaining):
-                outcome = await asyncio.shield(turn_interrupt.outcome)
-                if outcome is InterruptOutcome.ALREADY_FINISHED:
-                    return await self._confirm_finished_turn(turn_interrupt)
-                return outcome
-        except TimeoutError:
-            if not turn_interrupt.outcome.done():
-                turn_interrupt.outcome.set_result(InterruptOutcome.FAILED)
-            _logger.warning("antigravity native interrupt: RPC did not confirm IDLE in time")
-            return InterruptOutcome.FAILED
-
-    async def _confirm_finished_turn(
-        self, turn_interrupt: _TurnInterrupt | None
-    ) -> InterruptOutcome:
-        """Confirm an ended turn is still idle without stopping a newer turn."""
-        deadline = time.monotonic() + _STOP_STATUS_READ_TIMEOUT_S
-        try:
-            async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
-                status = await asyncio.to_thread(
-                    self._read_agy_run_status, stopping=True, deadline=deadline
-                )
-        except TimeoutError:
-            return InterruptOutcome.FAILED
-        if self._turn_interrupt is not None and self._turn_interrupt is not turn_interrupt:
-            return InterruptOutcome.FAILED
-        if status is None or status.running:
-            return InterruptOutcome.FAILED
-        return InterruptOutcome.ALREADY_FINISHED
-
-    async def _stop_agy_turn(self, turn_interrupt: _TurnInterrupt) -> bool:
-        """Cancel one cascade and wait for its RPC status to become explicitly IDLE."""
-        deadline = turn_interrupt.deadline
-        if deadline is None or time.monotonic() >= deadline:
-            return False
-        try:
-            async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
-                async with self._send_lock:
-                    stopped_cascade_id = await asyncio.to_thread(
-                        stop_running_agy_turn,
-                        self._bridge_dir,
-                        deadline=deadline,
-                        expected_cascade_id=turn_interrupt.cascade_id,
-                        expected_session_id=self._request_session_id,
-                        expected_input_at=turn_interrupt.user_input_at,
-                        not_before=turn_interrupt.typed_at,
-                        should_cancel=lambda: (
-                            self._turn_interrupt is turn_interrupt
-                            and not turn_interrupt.outcome.done()
-                        ),
-                        port=turn_interrupt.rpc_port,
-                        wait_for_running=not turn_interrupt.running_observed,
-                        interrupted_at=turn_interrupt.interrupted_at,
-                    )
-        except TimeoutError:
-            return False
-        if stopped_cascade_id is None:
-            _logger.warning("antigravity native interrupt: RPC did not confirm IDLE")
-            return False
-        _logger.info("antigravity native interrupt: RPC confirmed IDLE")
-        return True
+        return cancelled
 
     async def run_turn(
         self,
@@ -375,7 +373,9 @@ class AntigravityNativeExecutor(Executor):
         back by the RPC read driver, so once agy reports the turn finished
         (:meth:`_await_turn_end`) this yields a single :class:`TurnComplete` with no
         text (never a fabricated reply). On any failure it yields one
-        :class:`ExecutorError`.
+        :class:`ExecutorError`. A Stop (:meth:`interrupt_session`) ends the wait at
+        once with :class:`TurnCancelled`, even while agy keeps running, e.g. at a
+        permission prompt its cancel cannot clear.
 
         :param messages: Conversation history in executor message shape; the
             latest user message is delivered.
@@ -394,107 +394,100 @@ class AntigravityNativeExecutor(Executor):
         del tools, system_prompt
         # The harness idle watchdog runs from here, so a slow delivery spends the wait budget.
         turn_began = time.monotonic()
-        if config is not None:
-            effort = (config.extra or {}).get("reasoning_effort")
-            try:
-                validate_effort_or_llm_error(effort, "antigravity", ANTIGRAVITY_EFFORTS)
-            except PermanentLLMError as exc:
-                yield ExecutorError(message=describe_exception(exc))
-                return
-        text = _latest_user_text(messages, self._bridge_dir)
-        if not text:
-            yield ExecutorError(message="Antigravity native turn had no user text to send")
-            return
-        turn_interrupt = _TurnInterrupt()
-        self._turn_interrupt = turn_interrupt
-        outcome: ExecutorError | None = None
-        failure: str | None = None
-        # Set only when a Stop ended delivery before anything reached agy's input box.
-        stopped_before_paste = False
-        stopped_with_draft = False
+        interrupt = asyncio.Event()
+        self._turn_interrupt = interrupt
         try:
+            if config is not None:
+                effort = (config.extra or {}).get("reasoning_effort")
+                try:
+                    validate_effort_or_llm_error(effort, "antigravity", ANTIGRAVITY_EFFORTS)
+                except PermanentLLMError as exc:
+                    yield ExecutorError(message=describe_exception(exc))
+                    return
+            text = _latest_user_text(messages, self._bridge_dir)
+            if not text:
+                yield ExecutorError(message="Antigravity native turn had no user text to send")
+                return
             typed_at = datetime.now(UTC)
-            turn_interrupt.typed_at = typed_at
-            try:
-                outcome = await self._deliver(text, stop=turn_interrupt.typing_stop)
-            except AgyDeliveryStoppedAfterSubmitError:
-                # agy may hold the message, so the wait cancels it if it starts.
-                outcome = None
-            except AgyDeliveryStoppedWithDraftError:
-                raise
-            except AgyDeliveryStoppedError:
-                stopped_before_paste = True
-                raise
-            if outcome is None:
-                failure = await self._await_turn_end(
-                    typed_at,
-                    turn_interrupt,
-                    turn_began=turn_began,
-                    agy_command=agy_no_turn_command(text),
-                )
-                if failure is None and not turn_interrupt.outcome.done():
-                    turn_interrupt.outcome.set_result(InterruptOutcome.ALREADY_FINISHED)
-        except AgyDeliveryStoppedWithDraftError as exc:
-            stopped_with_draft = True
-            failure = str(exc)
-            if not turn_interrupt.outcome.done():
-                turn_interrupt.outcome.set_result(InterruptOutcome.FAILED)
-        except AgyDeliveryStoppedError:
-            # No running cascade appeared, so the requested stop was not confirmed.
-            failure = "agy did not start the submitted turn before the interrupt deadline"
-            if not turn_interrupt.outcome.done():
-                turn_interrupt.outcome.set_result(InterruptOutcome.FAILED)
-        finally:
-            # A turn cancelled mid-delivery must not leave its message, or a steer, to be sent.
-            turn_interrupt.typing_stop.set()
-            try:
-                # A concurrent steer must finish typing before this turn releases ownership.
-                await await_joined(self._wait_for_delivery())
-            finally:
-                # An overlapping later turn may already have registered its own interrupt.
-                if self._turn_interrupt is turn_interrupt:
-                    self._turn_interrupt = None
-                if not turn_interrupt.outcome.done():
-                    turn_interrupt.outcome.set_result(InterruptOutcome.FAILED)
-        if outcome is not None:
-            yield outcome
-        elif turn_interrupt.outcome.result() is InterruptOutcome.INTERRUPTED:
-            yield TurnCancelled()
-        elif failure is not None:
-            # agy may still be working, so keep the executor and its session.
-            yield ExecutorError(
-                message=f"Antigravity native turn did not finish: {failure}",
-                preserve_session=True,
-                code="antigravity_native_draft_left" if stopped_with_draft else None,
-                title=(
-                    "Draft unsent — open Terminal to clear or send" if stopped_with_draft else None
-                ),
-                # Nothing reached agy, so the server settles the message now.
-                undelivered=stopped_before_paste,
+            outcome, delivery = await self._deliver(text)
+            if outcome is not None:
+                yield outcome
+                return
+            if interrupt.is_set():
+                yield TurnCancelled()
+                return
+            yield await self._await_turn_end_unless_stopped(
+                interrupt,
+                typed_at,
+                delivery=delivery,
+                turn_began=turn_began,
+                agy_command=agy_no_turn_command(text),
             )
-        else:
-            yield TurnComplete(response=None)
+        finally:
+            if self._turn_interrupt is interrupt:
+                self._turn_interrupt = None
 
-    async def _await_turn_end(
+    async def _await_turn_end_unless_stopped(
         self,
+        interrupt: asyncio.Event,
         typed_at: datetime,
-        turn_interrupt: _TurnInterrupt,
         *,
+        delivery: int,
         turn_began: float,
         agy_command: bool,
-    ) -> str | None:
+    ) -> ExecutorEvent:
+        """
+        Wait for agy to finish the turn, as :meth:`_await_turn_end`, until it is stopped.
+
+        :param interrupt: Set when the turn is stopped.
+        :param typed_at: When delivery began typing the turn into agy's TUI.
+        :param delivery: Generation of the initiating delivery.
+        :param turn_began: When ``run_turn`` began, on :func:`time.monotonic`.
+        :param agy_command: Whether the message is one of agy's own commands.
+        :returns: The turn's terminal event; :class:`TurnCancelled` once stopped.
+        """
+        observer = asyncio.ensure_future(
+            self._await_turn_end(
+                typed_at, delivery=delivery, turn_began=turn_began, agy_command=agy_command
+            )
+        )
+        stopped = asyncio.ensure_future(interrupt.wait())
+        try:
+            await asyncio.wait({observer, stopped}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            # Stop observing agy before the executor can be reused.
+            observer.cancel()
+            stopped.cancel()
+        if not observer.done():
+            _logger.info("antigravity native turn stopped; no longer waiting on agy")
+            return TurnCancelled()
+        failure = observer.result()
+        return failure if failure is not None else TurnComplete(response=None)
+
+    async def _await_turn_end(
+        self, typed_at: datetime, *, delivery: int, turn_began: float, agy_command: bool
+    ) -> ExecutorError | None:
         """
         Wait until agy's own run status shows the delivered turn has finished.
 
-        The turn has started once agy reports it running, or records user input
-        after *typed_at* (a turn that ran between two reads). It has finished once
-        agy then reports the cascade idle on consecutive reads, like the reader's
-        idle backstop. If the terminal exits after an idle reading, that observed
-        completion is retained; an exit while the cascade is still running fails.
-        A turn still running when the wait budget ends is unconfirmed and fails.
+        The turn has started once agy records user input at or after *typed_at*,
+        while running or idle (a turn that ran between two reads). A run of earlier
+        input does not start it: the message may be queued behind that work, so the
+        start timeout counts only from when agy is no longer busy with it. The turn
+        has finished once agy then reports the cascade idle on consecutive reads,
+        like the reader's idle backstop, and the turn's last planner step did not
+        end in ERROR; one that did fails the turn. If the terminal exits first,
+        only the reader's clean-completion record for the input confirms the turn.
+        A turn still running when the wait budget ends is unconfirmed and fails,
+        including while a read of agy is still outstanding.
         A permission prompt keeps the cascade running, and a steer being typed holds
-        the turn open. An interrupt waits for a RUNNING cascade before sending its RPC;
-        the same deadline covers delayed start, cancellation, and IDLE confirmation.
+        the turn open. Once typed, a steer keeps holding it until agy's status
+        records input at or after it. A steer agy leaves unrecorded for
+        :data:`_TURN_START_TIMEOUT_S` while idle fails the turn as unconfirmed rather
+        than completing it on the input before it.
+        While the status cannot be read, the reader's completion record confirms
+        the turn only for its own input: not while a steer is being typed, and once
+        a steer was typed, only for input at or after that steer.
 
         One of agy's own commands, such as ``/clear``, never starts a turn. It is done
         after :data:`_NO_TURN_QUIET_READS` reads that show no turn, both in agy's
@@ -502,196 +495,204 @@ class AntigravityNativeExecutor(Executor):
         replace the input box. Any other message keeps the start timeout.
 
         :param typed_at: When delivery began typing the turn into agy's TUI.
-        :param turn_interrupt: This turn's interrupt, whose stop runs at most once.
+        :param delivery: Generation of the initiating delivery.
         :param turn_began: When ``run_turn`` began, on :func:`time.monotonic`.
         :param agy_command: Whether the message is one of agy's own commands.
-        :returns: ``None`` once agy finished the turn or was stopped, or why the wait
-            gave up.
+        :returns: ``None`` once agy finished the turn, or the error to report. It
+            keeps the session, because agy may still be working or can continue.
         """
         began = time.monotonic()
         budget_s = _turn_wait_budget_s()
         last_read = began
         started = False
         expected_input_at: datetime | None = None
+        expected_cascade_id: str | None = None
         idle_reads = 0
         quiet_reads = 0
-        while True:
-            status: _AgyRunStatus | None = None
-            if not turn_interrupt.requested.is_set():
-                read_task = asyncio.create_task(
-                    asyncio.to_thread(
-                        self._read_agy_run_status,
-                        stopping=False,
-                        deadline=turn_interrupt.deadline,
-                    )
-                )
-                stop_task = asyncio.create_task(turn_interrupt.requested.wait())
-                try:
-                    done, _ = await asyncio.wait(
-                        (read_task, stop_task), return_when=asyncio.FIRST_COMPLETED
-                    )
-                    if read_task in done or read_task.done():
-                        status = await read_task
-                    elif stop_task in done or turn_interrupt.requested.is_set():
-                        try:
-                            status = await asyncio.wait_for(
-                                asyncio.shield(read_task), _STOP_STATUS_READ_TIMEOUT_S
-                            )
-                        except TimeoutError:
-                            # Cancelling the await abandons the thread read; the generation
-                            # guard prevents its late result from replacing a newer target.
-                            read_task.cancel()
-                finally:
-                    for task in (read_task, stop_task):
-                        if not task.done():
-                            task.cancel()
-                    await asyncio.gather(read_task, stop_task, return_exceptions=True)
+        start_clock = began
+        # Since when agy, idle, has not recorded the latest delivered steer.
+        steer_clock: float | None = None
+        outcome_unread_since: float | None = None
 
-            now = time.monotonic()
-            if not turn_interrupt.requested.is_set() and status is None:
-                completed_turn = await asyncio.to_thread(read_completed_agy_turn, self._bridge_dir)
-                if completed_turn is not None:
-                    completed_input_at = _parse_activity_timestamp(completed_turn[1])
-                    matches_expected_input = (
-                        completed_input_at == expected_input_at
-                        if expected_input_at is not None
-                        else completed_input_at is not None and completed_input_at >= typed_at
+        def unfinished(reason: str) -> ExecutorError:
+            # agy may still be working, so keep the executor and its session.
+            return ExecutorError(
+                message=f"Antigravity native turn did not finish: {reason}",
+                preserve_session=True,
+            )
+
+        def budget_spent() -> ExecutorError:
+            if not started:
+                return unfinished(f"agy did not start a turn within {budget_s:.0f}s")
+            _logger.warning(
+                "antigravity native turn still running after %.0fs; completion is unconfirmed",
+                budget_s,
+            )
+            return unfinished(f"agy's turn was still running after {budget_s:.0f}s")
+
+        # One deadline bounds every read and sleep, so the wait ends before the watchdog.
+        # A delivery that spent the whole budget still gets one short look at agy.
+        deadline = max(turn_began + budget_s, began + _TURN_READ_GRACE_S)
+        try:
+            while True:
+                status = await _read_within(deadline, self._read_agy_run_status)
+                now = time.monotonic()
+                if status is None:
+                    completed_turn = await _read_within(
+                        deadline, read_completed_agy_turn, self._bridge_dir
                     )
-                    if matches_expected_input:
-                        return None
-                if not await asyncio.to_thread(agy_terminal_alive, self._bridge_dir):
-                    if started and idle_reads:
-                        return None
-                    return "the agy terminal exited before agy finished the turn"
-                if now - last_read >= _TURN_UNREADABLE_TIMEOUT_S:
-                    unreadable_s = _TURN_UNREADABLE_TIMEOUT_S
-                    return f"agy's turn status could not be read for {unreadable_s:.0f}s"
-            elif status is not None:
-                last_read = now
-                if (
-                    expected_input_at is None
-                    and status.user_input_at is not None
-                    and status.user_input_at >= typed_at
-                ):
-                    expected_input_at = status.user_input_at
-                if status.running:
-                    started = True
-                    if status.user_input_at is not None and status.user_input_at >= typed_at:
-                        turn_interrupt.running_observed = True
-                        turn_interrupt.cascade_id = status.cascade_id
-                        turn_interrupt.user_input_at = status.user_input_at
-                    if self._status_target is not None:
-                        turn_interrupt.rpc_port = self._status_target[1]
-                    idle_reads = 0
-                elif self._send_lock.locked():
-                    idle_reads = 0
+                    cascade_id = expected_cascade_id
+                    if completed_turn is not None and cascade_id is None:
+                        state = await _read_within(deadline, read_bridge_state, self._bridge_dir)
+                        cascade_id = state.conversation_id if state is not None else None
+                    # Check delivery after all reads so a steer that began meanwhile counts.
+                    steered_at = (
+                        self._last_delivery_typed_at if self._deliveries != delivery else None
+                    )
+                    if completed_turn is not None and not self._send_lock.locked():
+                        completed_input_at = _parse_activity_timestamp(completed_turn[1])
+                        if (
+                            completed_turn[0] == cascade_id
+                            and completed_input_at is not None
+                            and completed_input_at >= typed_at
+                            and (
+                                expected_input_at is None
+                                or completed_input_at >= expected_input_at
+                            )
+                            and (steered_at is None or completed_input_at >= steered_at)
+                        ):
+                            return None
+                    # Without the reader's clean-completion record, an exit is not a success.
+                    if not await _read_within(deadline, agy_terminal_alive, self._bridge_dir):
+                        return unfinished("the agy terminal exited before agy finished the turn")
+                    if now - last_read >= _TURN_UNREADABLE_TIMEOUT_S:
+                        unreadable_s = _TURN_UNREADABLE_TIMEOUT_S
+                        return unfinished(
+                            f"agy's turn status could not be read for {unreadable_s:.0f}s"
+                        )
                 else:
-                    fresh_input = (
+                    last_read = now
+                    # agy recorded this message, not only the input before it.
+                    acknowledged = (
                         status.user_input_at is not None and status.user_input_at >= typed_at
                     )
-                    started = started or fresh_input
-                    if fresh_input:
-                        turn_interrupt.cascade_id = status.cascade_id
-                        if self._status_target is not None:
-                            turn_interrupt.rpc_port = self._status_target[1]
-                    idle_reads = idle_reads + 1 if started else 0
-                    if turn_interrupt.requested.is_set():
-                        if started:
-                            return None
-                    elif idle_reads >= _QUIESCENT_TICKS_TO_CLOSE:
-                        return None
-            if not turn_interrupt.requested.is_set():
+                    if (
+                        acknowledged
+                        and status.user_input_at is not None
+                        and (
+                            expected_input_at is None or status.user_input_at >= expected_input_at
+                        )
+                    ):
+                        expected_input_at = status.user_input_at
+                        expected_cascade_id = status.cascade_id
+                    # A delivered steer agy has not recorded yet would be lost to an
+                    # idle read of the input before it, so it holds the turn open.
+                    steer_unseen = (
+                        self._deliveries != delivery
+                        and self._last_delivery_typed_at is not None
+                        and (
+                            status.user_input_at is None
+                            or status.user_input_at < self._last_delivery_typed_at
+                        )
+                    )
+                    if not steer_unseen:
+                        steer_clock = None
+                    elif self._send_lock.locked() or status.running:
+                        # Still typing it, or agy is busy and may record it once done.
+                        steer_clock = now
+                    elif steer_clock is None:
+                        steer_clock = self._last_delivery_began
+                    if steer_clock is not None and now - steer_clock >= _TURN_START_TIMEOUT_S:
+                        return unfinished(
+                            "agy did not record the steered message within "
+                            f"{_TURN_START_TIMEOUT_S:.0f}s"
+                        )
+                    started = started or acknowledged
+                    if status.running and not started:
+                        # Still running earlier input; the message may wait behind it.
+                        start_clock = now
+                    if self._send_lock.locked() or status.running:
+                        idle_reads = 0
+                    else:
+                        idle_reads = idle_reads + 1 if started and not steer_unseen else 0
+                    if idle_reads >= _QUIESCENT_TICKS_TO_CLOSE:
+                        candidate_deliveries = self._deliveries
+                        steps = await _read_within(
+                            deadline, self._read_agy_steps, status.cascade_id
+                        )
+                        if self._send_lock.locked() or self._deliveries != candidate_deliveries:
+                            # The outcome may predate a steer delivered during the read.
+                            idle_reads = 0
+                            outcome_unread_since = None
+                        elif steps is not None:
+                            error = _turn_error(steps)
+                            if error is None:
+                                return None
+                            return ExecutorError(
+                                message=f"Antigravity native turn failed: {error}",
+                                preserve_session=True,
+                            )
+                        elif outcome_unread_since is None:
+                            outcome_unread_since = now
+                        elif now - outcome_unread_since >= _TURN_UNREADABLE_TIMEOUT_S:
+                            unreadable_s = _TURN_UNREADABLE_TIMEOUT_S
+                            return unfinished(
+                                f"agy's turn outcome could not be read for {unreadable_s:.0f}s"
+                            )
                 if started or not agy_command or self._send_lock.locked():
                     quiet_reads = 0
-                elif await asyncio.to_thread(agy_turn_on_screen, self._bridge_dir) is False:
+                elif await _read_within(deadline, agy_turn_on_screen, self._bridge_dir) is False:
                     quiet_reads += 1
                     if quiet_reads >= _NO_TURN_QUIET_READS:
                         return None
                 else:
                     quiet_reads = 0
-                if not started and now - began >= _TURN_START_TIMEOUT_S:
-                    return f"agy did not start a turn within {_TURN_START_TIMEOUT_S:.0f}s"
+                if not started and now - start_clock >= _TURN_START_TIMEOUT_S:
+                    return unfinished(
+                        f"agy did not start a turn within {_TURN_START_TIMEOUT_S:.0f}s"
+                    )
                 if now - turn_began >= budget_s:
-                    if not started:
-                        return f"agy did not start a turn within {budget_s:.0f}s"
-                    _logger.warning(
-                        "antigravity native turn still running after %.0fs; "
-                        "completion is unconfirmed",
-                        budget_s,
-                    )
-                    return f"agy's turn was still running after {budget_s:.0f}s"
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(turn_interrupt.requested.wait(), _TURN_POLL_INTERVAL_S)
-            if turn_interrupt.requested.is_set():
-                stopped = await self._stop_agy_turn(turn_interrupt)
-                if not turn_interrupt.outcome.done():
-                    turn_interrupt.outcome.set_result(
-                        InterruptOutcome.INTERRUPTED if stopped else InterruptOutcome.FAILED
-                    )
-                return None if stopped else "agy did not confirm the interrupted turn IDLE"
+                    return budget_spent()
+                await asyncio.sleep(
+                    max(0.0, min(_TURN_POLL_INTERVAL_S, deadline - time.monotonic()))
+                )
+        except _ReadOutlastedBudget:
+            return budget_spent()
 
-    def _read_agy_run_status(
-        self, *, stopping: bool = False, deadline: float | None = None
-    ) -> _AgyRunStatus | None:
+    def _read_agy_run_status(self) -> _AgyRunStatus | None:
         """
         Read agy's run status for the session's cascade over connect-RPC.
 
-        :param stopping: Whether the turn is being stopped, which shortens each RPC read.
-        :param deadline: Optional monotonic deadline shared by discovery and the status read.
         :returns: The status, or ``None`` before agy has minted the cascade or
             when its port or summary cannot be read.
         """
-        with self._status_target_lock:
-            self._status_read_generation += 1
-            read_generation = self._status_read_generation
-            status_target = self._status_target
         state = read_bridge_state(self._bridge_dir)
         if state is None or is_placeholder_conversation_id(state.conversation_id):
             return None
         conversation_id = state.conversation_id
-        if status_target is None or status_target[0] != conversation_id:
-            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
-            if stopping:
-                remaining = (
-                    _STOP_STATUS_READ_TIMEOUT_S
-                    if remaining is None
-                    else min(_STOP_STATUS_READ_TIMEOUT_S, remaining)
-                )
-            if remaining is not None and remaining <= 0:
-                return None
-            port = resolve_language_server_port(conversation_id, timeout_s=remaining)
+        with self._status_target_lock:
+            target = self._status_target
+        if target is None or target[0] != conversation_id:
+            port = resolve_language_server_port(conversation_id)
             if port is None:
                 return None
-            status_target = (conversation_id, port)
+            discovered = (conversation_id, port)
             with self._status_target_lock:
-                if read_generation == self._status_read_generation:
-                    self._status_target = status_target
-        remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
-        timeout_s = _STOP_STATUS_READ_TIMEOUT_S if stopping else None
-        if remaining is not None:
-            timeout_s = remaining if timeout_s is None else min(timeout_s, remaining)
-        if timeout_s is not None and timeout_s <= 0:
-            return None
+                # Discovery can outlive its turn; don't replace a newer target.
+                if self._status_target is target:
+                    self._status_target = discovered
+            target = discovered
         try:
-            summaries = get_all_cascade_trajectories(status_target[1], timeout_s=timeout_s).get(
-                "trajectorySummaries"
-            )
+            summaries = get_all_cascade_trajectories(target[1]).get("trajectorySummaries")
         except (httpx.HTTPError, ValueError):
-            # A late read cannot evict a target discovered by a newer status request.
+            # agy may have restarted, but an old read must not clear a newer target.
             with self._status_target_lock:
-                if (
-                    read_generation == self._status_read_generation
-                    and self._status_target == status_target
-                ):
+                if self._status_target is target:
                     self._status_target = None
             return None
         if not isinstance(summaries, dict):
             return None
-        cascade_id = (
-            _running_root_cascade_id(summaries)
-            or _typed_root_cascade(summaries)
-            or conversation_id
-        )
+        cascade_id = _typed_root_cascade(summaries) or conversation_id
         summary = summaries.get(cascade_id)
         if not isinstance(summary, dict):
             return None
@@ -701,12 +702,25 @@ class AntigravityNativeExecutor(Executor):
             cascade_id=cascade_id,
         )
 
-    async def _wait_for_delivery(self) -> None:
-        """Wait for any in-flight delivery to release its terminal serialization."""
-        async with self._send_lock:
-            pass
+    def _read_agy_steps(self, cascade_id: str) -> list[dict[str, object]] | None:
+        """
+        Read the steps of a cascade from the agy whose status was last read.
 
-    async def _deliver(self, text: str, *, stop: threading.Event) -> ExecutorError | None:
+        :param cascade_id: The cascade to read, from its run status.
+        :returns: The steps, or ``None`` when they cannot be read.
+        """
+        with self._status_target_lock:
+            target = self._status_target
+        if target is None:
+            return None
+        try:
+            return get_trajectory_steps(target[1], cascade_id)
+        except (httpx.HTTPError, ValueError):
+            return None
+
+    async def _deliver(
+        self, text: str, *, records_input: bool = True
+    ) -> tuple[ExecutorError | None, int]:
         """
         Deliver one message to agy by typing it into the agy TUI.
 
@@ -728,7 +742,7 @@ class AntigravityNativeExecutor(Executor):
         (empty-box check + bracketed paste + footer-verified submit) handles the
         attended-TUI race. RPC remains the read/control transport
         (``StreamAgentStateUpdates`` / ``GetAllCascadeTrajectories`` /
-        ``HandleCascadeUserInteraction``).
+        ``CancelCascadeSteps`` / ``HandleCascadeUserInteraction``).
 
         Unlike the RPC path, this needs no cascade id, port, or per-turn model
         resolution up front: the TUI owns its cascade and its selected model, and
@@ -736,81 +750,66 @@ class AntigravityNativeExecutor(Executor):
         discovers/binds — see :mod:`omnigent.harnesses.antigravity_native.reader`).
 
         :param text: User message text to deliver.
-        :param stop: Set when the turn is interrupted, so the message is not submitted. A
-            cancelled delivery sets it too, and waits for the typing to stop.
-        :returns: ``None`` on success, or the error when the turn could not be
-            delivered to the TUI (e.g. the agy pane exited). It is ``undelivered``
-            when nothing was submitted, so the server settles the message now.
-        :raises AgyDeliveryStoppedError: When *stop* is set before the submit.
-        :raises AgyDeliveryStoppedAfterSubmitError: When *stop* is set after it.
+        :param records_input: Whether agy records the message as user input; one of
+            agy's own commands, such as ``/clear``, does not, so a turn's wait does not
+            expect agy to record it.
+        :returns: The delivery error, if any, and its generation. The error is
+            ``undelivered`` when nothing was submitted, so the server settles it now.
         """
         async with self._send_lock:
-            # The runner seeds bridge state before launching the terminal, so a
-            # missing file means broken wiring (not a first turn) and is surfaced
-            # as such.
-            state = await asyncio.to_thread(read_bridge_state, self._bridge_dir)
-            if state is None:
-                return ExecutorError(
-                    message="Antigravity native bridge state is missing", undelivered=True
+            if not records_input:
+                return await self._type_into_agy(text), self._deliveries
+            previous = (self._deliveries, self._last_delivery_typed_at, self._last_delivery_began)
+            self._deliveries += 1
+            self._last_delivery_typed_at = datetime.now(UTC)
+            self._last_delivery_began = time.monotonic()
+            failure = await self._type_into_agy(text)
+            if failure is not None and failure.undelivered:
+                # agy cannot have recorded it, so the input agy may have still identifies the turn.
+                self._deliveries, self._last_delivery_typed_at, self._last_delivery_began = (
+                    previous
                 )
-            if not _session_is_active(state.session_id, self._request_session_id):
-                return ExecutorError(
-                    message="Antigravity native session is no longer active", undelivered=True
-                )
-            if stop.is_set():
-                raise AgyDeliveryStoppedError("the turn was stopped before its message was sent")
-            typing = asyncio.ensure_future(
-                asyncio.to_thread(
-                    inject_user_message_via_tui, self._bridge_dir, content=text, stop=stop
-                )
+            return failure, self._deliveries
+
+    async def _type_into_agy(self, text: str) -> ExecutorError | None:
+        """
+        Type one message into agy's TUI while :meth:`_deliver` holds the send lock.
+
+        :param text: User message text to deliver.
+        :returns: ``None`` on success, or the delivery error; it is ``undelivered``
+            when nothing was submitted.
+        """
+        # The runner seeds bridge state before launching the terminal, so a
+        # missing file means broken wiring (not a first turn) and is surfaced
+        # as such.
+        state = await asyncio.to_thread(read_bridge_state, self._bridge_dir)
+        if state is None:
+            return ExecutorError(
+                message="Antigravity native bridge state is missing", undelivered=True
             )
-            # A shield abandoned by a second cancel drops its retrieval hook, so settle here.
-            typing.add_done_callback(_settle_typing_outcome)
-            try:
-                await asyncio.shield(typing)
-            except asyncio.CancelledError:
-                # Cancelling leaves the thread typing; hold the lock until its stop takes.
-                stop.set()
-                with contextlib.suppress(Exception):
-                    await await_cleanup_task(typing)
-                raise
-            except (AgyDeliveryStoppedError, AgyDeliveryStoppedAfterSubmitError):
-                raise
-            except RuntimeError as exc:
-                # The TUI pane is gone / never advertised / the submit never
-                # started a turn. Surface it so the UI can prompt a restart
-                # rather than reporting a fake success the mirror never fills.
-                existing_draft = isinstance(exc, AgyExistingDraftError)
-                return ExecutorError(
-                    message=f"Could not deliver the turn to the agy TUI: {exc}",
-                    code="antigravity_native_draft_left" if existing_draft else None,
-                    title=(
-                        "Earlier draft — open Terminal to clear or send"
-                        if existing_draft
-                        else None
-                    ),
-                    undelivered=isinstance(exc, AgyMessageNotSentError),
-                )
-            _logger.info(
-                "antigravity native delivered turn via TUI injection (session=%s)",
-                state.session_id,
+        if not _session_is_active(state.session_id, self._request_session_id):
+            return ExecutorError(
+                message="Antigravity native session is no longer active", undelivered=True
             )
-            return None
-
-
-def _settle_typing_outcome(typing: asyncio.Future[None]) -> None:
-    """
-    Retrieve a finished delivery's exception so asyncio never logs it as unretrieved.
-
-    A Stop that fences a delivery makes it raise a stopped error by design; that is logged
-    as the expected "left unsent" outcome. Other errors are returned to the awaiting caller
-    and are only marked retrieved here.
-    """
-    if typing.cancelled():
-        return
-    exc = typing.exception()
-    if isinstance(exc, AgyDeliveryStoppedError | AgyDeliveryStoppedAfterSubmitError):
-        _logger.info("antigravity native delivery stopped by an interrupt: %s", exc)
+        try:
+            await asyncio.to_thread(
+                inject_user_message_via_tui,
+                self._bridge_dir,
+                content=text,
+            )
+        except RuntimeError as exc:
+            # The TUI pane is gone / never advertised / the submit never
+            # started a turn. Surface it so the UI can prompt a restart
+            # rather than reporting a fake success the mirror never fills.
+            return ExecutorError(
+                message=f"Could not deliver the turn to the agy TUI: {exc}",
+                undelivered=isinstance(exc, AgyMessageNotSentError),
+            )
+        _logger.info(
+            "antigravity native delivered turn via TUI injection (session=%s)",
+            state.session_id,
+        )
+        return None
 
 
 def _bridge_dir_from_env() -> Path:
