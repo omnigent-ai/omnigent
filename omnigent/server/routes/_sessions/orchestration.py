@@ -12207,28 +12207,6 @@ def _runner_sse_frames(chunk: str, fragments: list[str]) -> Iterator[str]:
         fragments.append(chunk[start:])
 
 
-async def _turn_edge_lifts_interrupt_fence(
-    conversation_store: ConversationStore,
-    session_id: str,
-    fenced_runner: str | None,
-    runner_id: str | None,
-) -> bool:
-    """Whether a relayed turn edge ends the session's Stop or interrupt fence.
-
-    Another runner's edge counts only once that runner holds the binding, so a
-    stale runner can't lift the fence of the runner that replaced it.
-    """
-    if fenced_runner is None or runner_id is None or fenced_runner == runner_id:
-        return True
-    try:
-        bindings = await asyncio.to_thread(conversation_store.get_runner_ids, [session_id])
-    except Exception:  # noqa: BLE001
-        # Keep the relay alive through a store outage; the fence stays until a provable edge.
-        _logger.warning("Binding read failed for %s; keeping its Stop fence", session_id)
-        return False
-    return bindings.get(session_id) == runner_id
-
-
 async def _relay_runner_stream_once(
     session_id: str,
     runner_client: httpx.AsyncClient,
@@ -12459,11 +12437,10 @@ async def _relay_runner_stream_once(
                         if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES or (
                             evt_type == "session.status" and event.get("status") == "running"
                         ):
-                            # A turn edge proves the stopped turn is over (a terminal
-                            # may mean the stop lost the race); process it normally.
-                            if await _turn_edge_lifts_interrupt_fence(
-                                conversation_store, session_id, fenced_runner, runner_id
-                            ):
+                            # The fenced runner's turn edge proves its stopped turn is over (a
+                            # terminal may mean the stop lost the race). Another runner's edge
+                            # leaves it: output drops and child recovery honor only the pin.
+                            if fenced_runner is None or runner_id in (None, fenced_runner):
                                 _lift_interrupt_fence(session_id)
                         elif (
                             evt_type.startswith("response.")
