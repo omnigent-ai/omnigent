@@ -1905,7 +1905,9 @@ def _board_hit(
         if ask is None:
             return None
         if selected.needs == "you" and (
-            caller.user_id not in ask.responders or caller.user_id == ask.asker
+            not answers(caller, ask)
+            if ask.reason == APPROVED_LABEL
+            else caller.user_id not in ask.responders or caller.user_id == ask.asker
         ):
             return None
     return _query_match(ticket, list(selected.terms), selected.number) if selected.terms else {}

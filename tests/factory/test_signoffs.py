@@ -657,6 +657,7 @@ def test_configured_kind_policy_grid() -> None:
     project = Project(id="a" * 32, name="Review", user_id=OWNER, created_at=0)
     assert not answers(FactoryCaller(EDITOR, project, LEVEL_EDIT), named)
     assert answers(FactoryCaller(OWNER, project, LEVEL_MANAGE), named)
+    assert not answers(FactoryCaller(OWNER, project, LEVEL_MANAGE), replace(named, asker=OWNER))
     choice = route_ask(
         [{"key": "needs-human"}],
         **moving,
