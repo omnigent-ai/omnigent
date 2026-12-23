@@ -208,10 +208,13 @@ class ScheduledTaskScheduler:
 
     def add(self, task: ScheduledTask) -> None:
         """Register a task if it is active. No-op for paused/deleted tasks."""
+        self._add(task, last_fired_epoch=None)
+
+    def _add(self, task: ScheduledTask, *, last_fired_epoch: float | None) -> None:
         if task.state != "active":
             return
         try:
-            self._register(task)
+            self._register(task, last_fired_epoch=last_fired_epoch)
         except RRuleValidationError as exc:
             _logger.warning(
                 "scheduler: cannot add task %s with invalid rrule %r: %s",
@@ -222,8 +225,10 @@ class ScheduledTaskScheduler:
 
     def update(self, task: ScheduledTask) -> None:
         """Re-sync a task after a row change: drop then re-add (if active)."""
+        # An edit keeps the last fire, so it can't bring the next one closer while slowed.
+        previous = self._jobs.get((task.workspace_id, task.id))
         self.remove(task.id)
-        self.add(task)
+        self._add(task, last_fired_epoch=None if previous is None else previous.last_fired_epoch)
 
     def remove(self, task_id: str) -> None:
         """Cancel and forget a task's timer. Idempotent."""
@@ -273,7 +278,7 @@ class ScheduledTaskScheduler:
 
     # ── internals ────────────────────────────────────────────────────────────
 
-    def _register(self, task: ScheduledTask) -> None:
+    def _register(self, task: ScheduledTask, *, last_fired_epoch: float | None = None) -> None:
         """Validate the task's rrule and arm its timer, replacing any existing.
 
         Event-triggered tasks and agent timers need the database scheduler and are skipped.
@@ -289,6 +294,7 @@ class ScheduledTaskScheduler:
             trigger=trigger,
             tz=_resolve_tz(task.timezone),
             snapshot=task,
+            last_fired_epoch=last_fired_epoch,
         )
         self._jobs[(task.workspace_id, task.id)] = job
         self._arm(job)

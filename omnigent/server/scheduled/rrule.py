@@ -77,17 +77,11 @@ def execution_search_start(
     rule_str: str, *, after: int, previous_fire: int | None, five_minute_automations: bool
 ) -> int:
     """
-    The instant after which a scheduler looks for a saved schedule's next fire.
+    The instant to search strictly after for a saved schedule's next fire.
 
-    While ``five_minute_automations`` is off, a rule with gaps under
-    :data:`CREATION_MIN_INTERVAL_SECONDS` fires at most that often, on its own grid,
-    so turning the feature off restores the older load without pausing the task.
-
-    :param rule_str: The saved RRULE, e.g. ``"FREQ=MINUTELY;INTERVAL=5"``.
-    :param after: Epoch seconds the next fire must follow, usually now.
-    :param previous_fire: Epoch seconds of the occurrence just fired, or ``None``.
-    :param five_minute_automations: That feature's current value.
-    :returns: Epoch seconds to search strictly after.
+    While the feature is off, a rule with shorter gaps waits
+    :data:`CREATION_MIN_INTERVAL_SECONDS` after *previous_fire*. With no previous fire
+    (a save or restart), the search starts at *after*.
     """
     if five_minute_automations or previous_fire is None:
         return after

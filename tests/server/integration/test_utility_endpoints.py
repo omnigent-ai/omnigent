@@ -266,16 +266,16 @@ async def test_info_advertises_five_minute_schedules_with_the_flag(
     """The automation form's minimum follows the flag on each request."""
     from omnigent.server.feature_flags import resolve_feature_flags
 
-    monkeypatch.setattr(
-        app.state,
-        "feature_flags",
-        resolve_feature_flags({"OMNIGENT_FEATURES": "five_minute_automations"}),
-    )
+    minimums = []
+    for features in ("", "five_minute_automations", ""):
+        monkeypatch.setattr(
+            app.state, "feature_flags", resolve_feature_flags({"OMNIGENT_FEATURES": features})
+        )
+        response = await client.get("/v1/info")
+        assert response.status_code == 200, response.text
+        minimums.append(response.json()["scheduled_task_min_interval_minutes"])
 
-    response = await client.get("/v1/info")
-
-    assert response.status_code == 200, response.text
-    assert response.json()["scheduled_task_min_interval_minutes"] == 5
+    assert minimums == [10, 5, 10]
 
 
 async def test_info_disables_config_edit_for_unsupported_store(

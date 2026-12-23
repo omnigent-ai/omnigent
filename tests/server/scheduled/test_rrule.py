@@ -485,10 +485,7 @@ def test_schedulers_accept_five_minutes(minutes):
 @pytest.mark.parametrize(
     "rule,enabled,previous_fire,expected",
     [
-        # Off: a saved five-minute rule waits ten minutes after its last fire.
-        ("FREQ=MINUTELY;INTERVAL=5", False, 1000, 1599),
-        ("FREQ=MINUTELY;INTERVAL=5", True, 1000, 1000),
-        # The first fire after a save or restart keeps the saved occurrence.
+        # The scheduler tests cover the five-minute rule; these leave others alone.
         ("FREQ=MINUTELY;INTERVAL=5", False, None, 1000),
         ("FREQ=MINUTELY;INTERVAL=10", False, 1000, 1000),
         ("not a rule", False, 1000, 1000),
