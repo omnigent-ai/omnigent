@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import stat
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -17,15 +18,6 @@ def _script(tmp_path: Path, name: str, body: str) -> Path:
     path.write_text("#!/bin/sh\n" + body)
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
     return path
-
-
-@pytest.fixture(autouse=True)
-def _clear_cache():
-    hi._LOGIN_PROBE_CACHE.clear()
-    hi._WARM_LAUNCHERS.clear()
-    yield
-    hi._LOGIN_PROBE_CACHE.clear()
-    hi._WARM_LAUNCHERS.clear()
 
 
 def test_launcher_with_banner_reports_logged_in(tmp_path, monkeypatch):
@@ -61,7 +53,8 @@ def test_status_json_skips_banner():
     assert hi._status_json("no json here") is None
 
 
-def test_launcher_probe_gets_the_longer_timeout(tmp_path, monkeypatch):
+@pytest.mark.parametrize("times_out", [False, True], ids=["answers", "times-out"])
+def test_only_the_first_launcher_probe_gets_the_longer_timeout(tmp_path, monkeypatch, times_out):
     launcher = _script(tmp_path, "claude-launcher", "echo '{\"loggedIn\": true}'\n")
     monkeypatch.setenv("OMNIGENT_CLAUDE_PATH", str(launcher))
     seen = []
@@ -69,15 +62,16 @@ def test_launcher_probe_gets_the_longer_timeout(tmp_path, monkeypatch):
 
     def spy(cmd, **kwargs):
         seen.append((cmd[0], kwargs.get("timeout")))
+        if times_out:
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
         return real(cmd, **kwargs)
 
     monkeypatch.setattr(hi, "run_isolated", spy)
-    assert hi.harness_cli_logged_in(hi.ANTHROPIC_FAMILY, timeout=10.0, via_launcher=True) is True
-    assert seen[-1] == (str(launcher), hi.LAUNCHER_PROBE_TIMEOUT_S)
-    # Once the launcher has answered, later probes keep the caller's budget.
-    hi._LOGIN_PROBE_CACHE.clear()
-    assert hi.harness_cli_logged_in(hi.ANTHROPIC_FAMILY, timeout=10.0, via_launcher=True) is True
-    assert seen[-1] == (str(launcher), 10.0)
+    for _ in range(2):
+        hi._LOGIN_PROBE_CACHE.clear()
+        logged_in = hi.harness_cli_logged_in(hi.ANTHROPIC_FAMILY, timeout=10.0, via_launcher=True)
+        assert logged_in is not times_out
+    assert seen == [(str(launcher), hi.LAUNCHER_PROBE_TIMEOUT_S), (str(launcher), 10.0)]
 
 
 def test_bare_launcher_name_resolves_on_path(tmp_path, monkeypatch):

@@ -1491,10 +1491,10 @@ def install_harness_cli(key: str) -> bool:
     return try_install_harness_cli(key).installed
 
 
-# Login-probe budget for a launcher's first (cold) answer; see harness_cli_logged_in.
+# Login-probe budget for a launcher's first (cold) attempt; see harness_cli_logged_in.
 LAUNCHER_PROBE_TIMEOUT_S = 30.0
-# Launchers that have answered a status probe once; later probes use the caller's budget.
-_WARM_LAUNCHERS: set[str] = set()
+# Launchers probed once in this process; later probes use the caller's budget.
+_PROBED_LAUNCHERS: set[str] = set()
 
 
 def _claude_launcher_override(key: str) -> str | None:
@@ -1593,11 +1593,9 @@ def harness_cli_logged_in(
     )
     if binary is None:
         return False
-    if launcher is not None and launcher not in _WARM_LAUNCHERS:
-        # A launcher may do its own startup (auth refresh, local proxy) before
-        # Claude answers, so a cold first probe can outlast the plain-CLI budget
-        # and read as "needs-auth" until the next refresh. Only the first answer
-        # gets the longer budget, so a hung launcher cannot stall every refresh.
+    if launcher is not None and launcher not in _PROBED_LAUNCHERS:
+        # A launcher's first run may set itself up (auth refresh, local proxy) before
+        # answering; only that attempt gets the longer budget, even if it times out.
         timeout = max(timeout, LAUNCHER_PROBE_TIMEOUT_S)
     probe_cwd = _cli_probe_cwd()
     if probe_cwd is not None and not os.path.isabs(binary):
@@ -1625,8 +1623,9 @@ def harness_cli_logged_in(
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
-    if launcher is not None:
-        _WARM_LAUNCHERS.add(launcher)
+    finally:
+        if launcher is not None:
+            _PROBED_LAUNCHERS.add(launcher)
     # Dispatch is explicit per spec: a harness that publishes a JSON status
     # object names its boolean field in ``login_status_key`` (Claude
     # ``loggedIn`` / Cursor ``isAuthenticated``). When that key is unset the

@@ -638,6 +638,23 @@ def _claude_code_login_configured() -> bool:
         return False
 
 
+def _claude_launcher_logged_in() -> bool:
+    """Whether the ``OMNIGENT_CLAUDE_PATH`` launcher, which SDK sessions also run, reports a login.
+
+    :returns: ``False`` without a launcher, so no status subprocess runs.
+    """
+    from omnigent.onboarding.harness_install import (
+        _claude_launcher_override,
+        harness_cli_logged_in,
+    )
+
+    if _claude_launcher_override(ANTHROPIC_FAMILY) is None:
+        return False
+    return harness_cli_logged_in(
+        ANTHROPIC_FAMILY, timeout=READINESS_CLI_PROBE_TIMEOUT_S, via_launcher=True
+    )
+
+
 def _databricks_section_usable(section: configparser.SectionProxy) -> bool:
     """Whether one config section names a workspace plus usable auth material."""
     if not section.get("host", "").strip():
@@ -930,6 +947,7 @@ def _sdk_harness_availability(canonical: str) -> HarnessAvailability:
         _claude_token_env_configured()
         or _claude_managed_gateway_configured()
         or _claude_code_login_configured()
+        or _claude_launcher_logged_in()
     ):
         return True
     if _databricks_workspace_configured():
