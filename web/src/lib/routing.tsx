@@ -39,6 +39,8 @@ import {
 import {
   Link as RRLink,
   type NavigateOptions,
+  type Location,
+  type NavigationType,
   Outlet as RROutlet,
   type To,
   useLocation as useRRLocation,
@@ -229,11 +231,34 @@ export const useSearchParams: typeof useRRSearchParams = (defaultInit) =>
 export const useLocation: typeof useRRLocation = () => useRouting().useLocation();
 export const useNavigationType: typeof useRRNavigationType = () => useRouting().useNavigationType();
 
+/** A host may reuse keys, so committed URL changes also identify a new entry. */
+export function isNewNavigation(
+  previous: Location,
+  current: Location,
+  navigationType: NavigationType,
+): boolean {
+  return (
+    navigationType !== "REPLACE" &&
+    (previous.key !== current.key ||
+      previous.pathname !== current.pathname ||
+      previous.search !== current.search ||
+      previous.hash !== current.hash)
+  );
+}
+
 const InitialNavigationContext = createContext(false);
 
 export interface InitialNavigationScope {
-  initialKey?: string;
-  left: boolean;
+  hasMounted: boolean;
+}
+
+function isDocumentHistoryTraversal(): boolean {
+  if (typeof performance === "undefined" || typeof performance.getEntriesByType !== "function") {
+    return false;
+  }
+  const navigation = performance.getEntriesByType("navigation")[0] as
+    PerformanceNavigationTiming | undefined;
+  return navigation?.type === "back_forward";
 }
 
 /** Keep initial page arrival distinct from Back to the router's first history entry. */
@@ -246,18 +271,16 @@ export function InitialNavigationProvider({
 }) {
   const location = useLocation();
   const navigationType = useNavigationType();
-  const [arrival] = useState<InitialNavigationScope>(
-    () => scope ?? { initialKey: location.key, left: false },
-  );
-  const initial =
-    !arrival.left &&
-    (arrival.initialKey === undefined ||
-      arrival.initialKey === location.key ||
-      navigationType === "REPLACE");
+  const [arrival] = useState(() => ({
+    location,
+    left: scope?.hasMounted || isDocumentHistoryTraversal(),
+  }));
+  const initial = !arrival.left && !isNewNavigation(arrival.location, location, navigationType);
   useLayoutEffect(() => {
+    if (scope) scope.hasMounted = true;
     arrival.left = !initial;
-    if (initial) arrival.initialKey = location.key;
-  }, [arrival, initial, location.key]);
+    arrival.location = location;
+  }, [arrival, initial, location, scope]);
   return (
     <InitialNavigationContext.Provider value={initial}>
       {children}

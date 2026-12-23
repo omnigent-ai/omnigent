@@ -56,6 +56,7 @@ import { isKeyOwningOverlayOpen, isTextEntry } from "@/lib/hotkeys";
 import {
   Link,
   useLocation,
+  isNewNavigation,
   useNavigate,
   useNavigationType,
   useIsInitialNavigation,
@@ -183,6 +184,9 @@ import { isProjectSessionPanelOpen, useProjectLeadRequest } from "./ProjectLeadB
 import { usePreviousPanelSession } from "./usePreviousPanelSession";
 
 const SEARCH_DEBOUNCE_MS = 250;
+
+// A close before identity resolves must survive leaving the project.
+const pendingPanelClears = new Map<string, { ticket?: boolean; session?: boolean }>();
 
 /** One loaded page of a lane: its tickets and which of them the caller hasn't read. */
 export interface LanePage {
@@ -386,7 +390,6 @@ function FactoryProjectHome({
     if (chatSessionId !== null) ticketPanelSearch.set(PROJECT_PANEL_CHAT_PARAM, chatSessionId);
   }
   const ticketPanelChoice = ticketPanelSearch.toString();
-  const pendingPanelClear = useRef({ ticket: false, session: false });
   const panelRestore = useRef({
     preference: sessionPreference,
     handled: false,
@@ -395,7 +398,7 @@ function FactoryProjectHome({
   });
   const panelLocation = useRef({
     preference: sessionPreference,
-    key: location.key,
+    location,
     tab,
     ticketId,
     requestedSessionId,
@@ -405,10 +408,10 @@ function FactoryProjectHome({
   useLayoutEffect(() => {
     const previous = panelLocation.current;
     const sameScope = previous.preference === sessionPreference;
-    const newArrival = previous.key !== location.key && navigationType !== "REPLACE";
+    const newArrival = isNewNavigation(previous.location, location, navigationType);
     panelLocation.current = {
       preference: sessionPreference,
-      key: location.key,
+      location,
       tab,
       ticketId,
       requestedSessionId,
@@ -420,20 +423,23 @@ function FactoryProjectHome({
     if (previous.tab !== tab) return;
     // A removed parameter on the same view closes that panel.
     if (previous.ticketId !== null && ticketId === null) {
-      if (ticketPreference === null) pendingPanelClear.current.ticket = true;
+      if (ticketPreference === null)
+        pendingPanelClears.set(projectId, { ...pendingPanelClears.get(projectId), ticket: true });
       else ticketPreference.write("");
       panelRestore.current.restoredTicket = null;
       panelRestore.current.handled = true;
     }
     if (previous.requestedSessionId !== null && requestedSessionId === null) {
-      if (sessionPreference === null) pendingPanelClear.current.session = true;
+      if (sessionPreference === null)
+        pendingPanelClears.set(projectId, { ...pendingPanelClears.get(projectId), session: true });
       else sessionPreference.write("");
       panelRestore.current.handled = true;
     }
   }, [
     sessionPreference,
     ticketPreference,
-    location.key,
+    projectId,
+    location,
     navigationType,
     ticketId,
     requestedSessionId,
@@ -450,10 +456,11 @@ function FactoryProjectHome({
     }
     if (sessionPreference === null || ticketPreference === null) return;
     // A close before identity resolved still forgets the viewer's saved panel.
-    if (pendingPanelClear.current.ticket || pendingPanelClear.current.session) {
-      if (pendingPanelClear.current.ticket) ticketPreference.write("");
-      if (pendingPanelClear.current.session) sessionPreference.write("");
-      pendingPanelClear.current = { ticket: false, session: false };
+    const pendingClear = pendingPanelClears.get(projectId);
+    if (pendingClear) {
+      if (pendingClear.ticket) ticketPreference.write("");
+      if (pendingClear.session) sessionPreference.write("");
+      pendingPanelClears.delete(projectId);
       panelRestore.current.handled = true;
     }
     if (sessionPanelId !== null) {
@@ -522,6 +529,7 @@ function FactoryProjectHome({
   }, [
     sessionPreference,
     ticketPreference,
+    projectId,
     ticketId,
     ticketPanelChoice,
     searchParams,

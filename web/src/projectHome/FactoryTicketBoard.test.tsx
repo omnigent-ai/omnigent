@@ -17,7 +17,12 @@ import { sessionRowsPage } from "@/lib/sidebarData";
 import { wireListRow } from "@/test/sessionListWire";
 import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
-import { InitialNavigationProvider } from "@/lib/routing";
+import {
+  InitialNavigationProvider,
+  reactRouterRouting,
+  RoutingProvider,
+  type RoutingApi,
+} from "@/lib/routing";
 import type * as IdentityModule from "@/lib/identity";
 import type * as NewChatDialogModule from "@/shell/NewChatDialog";
 import * as imageSource from "@/lib/imageSource";
@@ -460,6 +465,11 @@ function openProjectMenu() {
   });
 }
 
+const constantKeyRouting = {
+  ...reactRouterRouting,
+  useLocation: () => ({ ...useLocation(), key: "default", state: null }),
+};
+
 function renderHome(
   factory: boolean,
   entry = "/projects/Payments",
@@ -476,6 +486,7 @@ function renderHome(
     sideChat?: boolean;
     fullSession?: ReactNode;
     reactStrictMode?: boolean;
+    routing?: RoutingApi;
     /** History to start from, ending at the shown entry; replaces *entry*. */
     entries?: (string | { pathname: string; search?: string; state?: unknown })[];
   } = {},
@@ -502,28 +513,30 @@ function renderHome(
         }}
       >
         <TooltipProvider>
-          <MemoryRouter basename={options.basename} initialEntries={options.entries ?? [entry]}>
-            <InitialNavigationProvider>
-              <Routes>
-                <Route
-                  path="/projects/:projectName"
-                  element={
-                    options.sidebar ? (
-                      <SidebarDataProvider identityReady={false}>{page}</SidebarDataProvider>
-                    ) : (
-                      page
-                    )
-                  }
-                />
-                <Route path="/elsewhere" element={<p>Elsewhere</p>} />
-                <Route
-                  path="/c/:sessionId"
-                  element={options.fullSession ?? <p>Full session page</p>}
-                />
-              </Routes>
-              <LocationProbe sideChat={options.sideChat} />
-            </InitialNavigationProvider>
-          </MemoryRouter>
+          <RoutingProvider value={options.routing ?? reactRouterRouting}>
+            <MemoryRouter basename={options.basename} initialEntries={options.entries ?? [entry]}>
+              <InitialNavigationProvider>
+                <Routes>
+                  <Route
+                    path="/projects/:projectName"
+                    element={
+                      options.sidebar ? (
+                        <SidebarDataProvider identityReady={false}>{page}</SidebarDataProvider>
+                      ) : (
+                        page
+                      )
+                    }
+                  />
+                  <Route path="/elsewhere" element={<p>Elsewhere</p>} />
+                  <Route
+                    path="/c/:sessionId"
+                    element={options.fullSession ?? <p>Full session page</p>}
+                  />
+                </Routes>
+                <LocationProbe sideChat={options.sideChat} />
+              </InitialNavigationProvider>
+            </MemoryRouter>
+          </RoutingProvider>
         </TooltipProvider>
       </CapabilitiesProvider>
     </QueryClientProvider>,
@@ -5760,9 +5773,14 @@ describe("Factory team session panel", () => {
       identity.owner = "viewer@example.test";
     });
 
-    it.each(["ticket", "session"])(
-      "forgets an explicit %s closed before identity resolves",
-      async (surface) => {
+    it.each([
+      { surface: "ticket", leave: false },
+      { surface: "session", leave: false },
+      { surface: "ticket", leave: true },
+      { surface: "session", leave: true },
+    ])(
+      "forgets an explicit $surface closed before identity resolves (leave=$leave)",
+      async ({ surface, leave }) => {
         vi.resetModules();
         vi.doUnmock("@/lib/identity");
         const { FactoryProjectGate } = await import("./FactoryTicketBoard");
@@ -5808,6 +5826,7 @@ describe("Factory team session panel", () => {
                           />
                         }
                       />
+                      <Route path="/elsewhere" element={<p>Elsewhere</p>} />
                     </Routes>
                     <LocationProbe />
                   </StartupNavigation>
@@ -5828,10 +5847,20 @@ describe("Factory team session panel", () => {
           expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/),
         );
         expect(localStorage.getItem(rememberedKey)).not.toBeNull();
+        if (leave) {
+          fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+          await screen.findByText("Elsewhere");
+          expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
+        }
         await act(async () => {
           answerIdentity([200, { user_id: "viewer@example.test" }]);
           await resolveIdentity();
         });
+        if (leave) {
+          fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+          await screen.findByTestId("factory-ticket-board");
+          await screen.findByRole("button", { name: "Lead chat" });
+        }
 
         await waitFor(() => expect(localStorage.getItem(rememberedKey)).toBeNull());
         expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
@@ -5911,6 +5940,7 @@ describe("Factory team session panel", () => {
     });
 
     it.each([false, true])("reopens the ticket with its chat overlay (%s)", async (chat) => {
+      sessionPanel.real = chat;
       serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
       const search = `ticket=${TICKET_ID}${chat ? "&chat=lead-1" : ""}`;
       renderHome(true, `/projects/Payments?${search}`);
@@ -5928,6 +5958,7 @@ describe("Factory team session panel", () => {
     });
 
     it.each(["Config", "Home"])("keeps the remembered ticket and chat through %s", async (view) => {
+      sessionPanel.real = true;
       serve({
         owned: true,
         level: LEVEL_EDIT,
@@ -5971,6 +6002,7 @@ describe("Factory team session panel", () => {
       localStorage.setItem(storageKey, "lead-1");
       viewport.phone = action === "phone Back to board";
       if (viewport.phone) {
+        mockProjectFolderMenu();
         viewport.real = true;
         vi.stubGlobal(
           "matchMedia",
@@ -6059,19 +6091,62 @@ describe("Factory team session panel", () => {
       },
     );
 
-    it.each(["ticket", "session"])(
-      "keeps Back to a bare board from restoring a remembered %s",
-      async (surface) => {
+    it.each([
+      { surface: "ticket", departure: "history" },
+      { surface: "session", departure: "history" },
+      { surface: "session", departure: "host page" },
+      { surface: "session", departure: "Config" },
+    ])(
+      "keeps Back to a bare board from restoring a remembered $surface (departure=$departure)",
+      async ({ surface, departure }) => {
         const key = surface === "ticket" ? ticketStorageKey : storageKey;
         const choice = surface === "ticket" ? `ticket=${TICKET_ID}` : "lead-1";
         localStorage.setItem(key, choice);
-        serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
-        renderHome(true, undefined, { entries: ["/projects/Payments", "/elsewhere"] });
+        const host = departure !== "history";
+        let rosterPending = host;
+        let releaseRoster: (() => void) | undefined;
+        const roster = serveRoster();
+        serve({
+          owned: true,
+          level: LEVEL_EDIT,
+          betaAvailable: true,
+          override: (method, path) => {
+            const reply = roster(method, path);
+            if (!rosterPending || !reply) return reply;
+            return new Promise<Reply>((resolve) => {
+              releaseRoster = () => resolve(reply);
+            });
+          },
+        });
+        renderHome(
+          true,
+          undefined,
+          host
+            ? { routing: constantKeyRouting }
+            : { entries: ["/projects/Payments", "/elsewhere"] },
+        );
+        if (host) {
+          await waitFor(() => expect(releaseRoster).toBeTypeOf("function"));
+          await screen.findByTestId("factory-ticket-board");
+          expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
+          fireEvent.click(
+            screen.getByRole("link", {
+              name: departure === "Config" ? "Config" : "Leave project",
+            }),
+          );
+          if (departure === "Config") await screen.findByTestId("factory-rules-content");
+          else await screen.findByText("Elsewhere");
+        }
         fireEvent.click(
           within(screen.getByTestId("history-controls")).getByRole("button", { name: "Back once" }),
         );
         await screen.findByTestId("factory-ticket-board");
         await screen.findByRole("link", { name: /Fix the login redirect/ });
+        if (host)
+          await act(async () => {
+            rosterPending = false;
+            releaseRoster!();
+          });
         await screen.findByRole("button", { name: "Lead chat" });
         // Flush the board arrival effects before checking that no panel was restored.
         await act(async () => {});
@@ -6213,11 +6288,15 @@ describe("Factory team session panel", () => {
       localStorage.setItem(storageKey, "lead-1");
       localStorage.setItem(ticketStorageKey, `ticket=${TICKET_ID}`);
       serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+      const getItem = vi.spyOn(Storage.prototype, "getItem");
       renderHome(false);
 
       await screen.findByTestId("sessions-board");
       expect(screen.queryByTestId("project-session-panel")).toBeNull();
       expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
+      expect(getItem).not.toHaveBeenCalledWith(storageKey);
+      expect(getItem).not.toHaveBeenCalledWith(ticketStorageKey);
+      getItem.mockRestore();
       expect(localStorage.getItem(storageKey)).toBe("lead-1");
       expect(localStorage.getItem(ticketStorageKey)).toBe(`ticket=${TICKET_ID}`);
     });
@@ -7149,6 +7228,16 @@ describe("Factory ticket filters across navigation", () => {
     expect(controls().getByRole("button", { name: "Filter tickets, 1 applied" })).toBeVisible();
     expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull();
     expect(screen.getByTestId("location")).not.toHaveTextContent("session=");
+
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
+    await screen.findByRole("complementary", { name: "Lead chat" });
+    fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+    await screen.findByText("Elsewhere");
+    fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+    expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+    await paymentsBoard().findByRole("link", { name: /Payments mine waiting/ });
+    expect(controls().getByRole("button", { name: "Filter tickets, 1 applied" })).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent("session=lead-1");
   });
 
   it("keeps the saved choice when a filtered link names an owner the viewer can't use", async () => {

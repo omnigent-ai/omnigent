@@ -481,11 +481,10 @@ function AppRoutes({ basename }: AppProps) {
 }
 
 // The managed host may unmount the app while its router keeps the page alive.
-const pageNavigationScope: InitialNavigationScope = { left: false };
+const pageNavigationScope: InitialNavigationScope = { hasMounted: false };
 
 export function resetPageNavigationForTesting() {
-  pageNavigationScope.initialKey = undefined;
-  pageNavigationScope.left = false;
+  pageNavigationScope.hasMounted = false;
 }
 
 export default function App(props: AppProps = {}) {
