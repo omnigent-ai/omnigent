@@ -272,14 +272,12 @@ async def test_link_prepares_an_unfiled_manager_with_automatic_review(make: Any)
 @pytest.mark.parametrize(
     "scenario",
     [
-        "devin-first",
+        "project-over-default",
         "prefer-codex",
         "native-order",
         "unsupported-default",
         "unknown-host",
         "project-outside-picker",
-        "deployment-default",
-        "missing-default",
         "missing-default-native-fallback",
         "private",
         "project-harness-unavailable",
@@ -311,8 +309,7 @@ async def test_link_selects_watcher_agent(make: Any, scenario: str) -> None:
         candidates.append(agents.create(agent_id, native.agent_name, location))
     devin, codex, claude = candidates
     default = {
-        "deployment-default": devin.name,
-        "missing-default": "missing",
+        "project-over-default": devin.name,
         "missing-default-native-fallback": "missing",
         "private": devin.name,
         "prefer-codex": codex.name,
@@ -327,7 +324,8 @@ async def test_link_selects_watcher_agent(make: Any, scenario: str) -> None:
     )
     (host_id,) = app.state.host_registry.online
     readiness = {
-        "devin-native": scenario in ("private", "project-outside-picker", "native-order"),
+        "devin-native": scenario
+        in ("private", "project-outside-picker", "native-order", "project-over-default"),
         "codex-native": scenario in ("prefer-codex", "native-order", "unsupported-default"),
         "claude-native": scenario != "blocked",
     }
@@ -335,9 +333,7 @@ async def test_link_selects_watcher_agent(make: Any, scenario: str) -> None:
         host_id, {} if scenario == "unknown-host" else readiness
     )
     if scenario in (
-        "devin-first",
-        "deployment-default",
-        "missing-default",
+        "project-over-default",
         "private",
         "project-outside-picker",
         "project-harness-unavailable",
