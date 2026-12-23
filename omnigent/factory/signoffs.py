@@ -9,8 +9,8 @@ A sign-off is a label that lets a ticket go ahead:
   for an owner or Manager, naming the commit reviewed.
 
 Adding a sign-off, or changing its value, gives it. Removing one needs only the
-access to edit labels, since it can only hold a ticket back. The labels that decide
-which sign-offs a ticket owes are guarded too: removing or changing ``risk`` needs
+access to edit labels, since it can only hold a ticket back. Approval filters do not change
+label permissions. Removing or changing ``risk`` needs
 what ``risk-ok`` needs, or the reviewer's session, and changing ``kind`` after filing
 needs a Manager in person, or the session of the router or the reviewer.
 """
@@ -82,6 +82,7 @@ def applies(
         )
         and condition.requester in requesters
         and (condition.risk is None or condition.risk == (RISK_LABEL in values))
+        and all(label.matches(values) for label in condition.labels or ())
         for condition in rule.when
     )
 

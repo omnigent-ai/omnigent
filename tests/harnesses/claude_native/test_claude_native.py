@@ -7172,6 +7172,41 @@ def test_resume_copy_id_is_fresh_while_a_live_claude_has_the_copy_open(
     assert fresh_copy not in {stable_copy, "claude-uuid-abc"}
 
 
+def test_resume_copy_id_is_distinct_while_an_interactive_pane_holds_the_session(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A pane that has the native id open, as a rewind's continuation does, keeps its file.
+
+    Rewind leaves the source and the continuation on one native id. Resuming the source
+    then has to rebuild into another id, and an id no live Claude holds resumes in place.
+    """
+    config_dir = tmp_path / "claude-config"
+    sessions = config_dir / "sessions"
+    sessions.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
+    assert (
+        claude_native._claude_resume_session_id("claude-uuid-abc", session_id="conv_abc")
+        == "claude-uuid-abc"
+    )
+    pane = subprocess.Popen(["sleep", "30"])
+    try:
+        (sessions / f"{pane.pid}.json").write_text(
+            json.dumps({"sessionId": "claude-uuid-abc", "kind": "interactive"}), encoding="utf-8"
+        )
+        resumed = claude_native._claude_resume_session_id("claude-uuid-abc", session_id="conv_abc")
+    finally:
+        pane.kill()
+        pane.wait()
+
+    assert resumed not in {"", "claude-uuid-abc"}
+    assert (
+        claude_native._claude_resume_session_id("claude-uuid-abc", session_id="conv_abc")
+        == "claude-uuid-abc"
+    )
+
+
 @pytest.mark.asyncio
 async def test_resolve_cold_resume_args_resumes_in_place_when_the_registry_check_fails(
     monkeypatch: pytest.MonkeyPatch,

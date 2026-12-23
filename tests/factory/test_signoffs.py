@@ -31,7 +31,6 @@ def board(db_uri: str) -> Iterator[tuple[FactoryRuntime, str]]:
     factory = FactoryRuntime(
         db_uri,
         enabled_for=lambda _owner: True,
-        approval_delegation_enabled=lambda: True,
         access_provider=SqlProjectShareProvider(db_uri),
         project_store=SqlAlchemyProjectStore(db_uri),
         conversation_store=SqlAlchemyConversationStore(db_uri),
@@ -587,6 +586,32 @@ def test_configured_kind_policy_grid() -> None:
             for kind in ("", " BUG ", "feature", "other")
         ] == expected
 
+    rule = ApprovalRule.model_validate(
+        {
+            "name": "Release",
+            "when": [
+                {
+                    "kinds": ["feature"],
+                    "requester": "owner",
+                    "labels": [
+                        {"key": "priority", "value": "high"},
+                        {"key": "draft", "exclude": True},
+                        {"key": "release"},
+                        {"key": "area", "value": "docs", "exclude": True},
+                    ],
+                },
+                {"kinds": ["bug"]},
+            ],
+        }
+    )
+    labels = {"kind": "feature", "priority": "high", "release": "", "area": "app"}
+    assert applies(rules, rule, labels, OWNER, OWNER)
+    assert not applies(rules, rule, labels, EDITOR, OWNER)
+    assert not applies(rules, rule, {"kind": "feature", "priority": "high"}, OWNER, OWNER)
+    for mismatch in ({"priority": "High"}, {"area": "docs"}, {"draft": ""}, {"kind": "other"}):
+        assert not applies(rules, rule, labels | mismatch, OWNER, OWNER)
+    assert applies(rules, rule, {"kind": "bug"}, EDITOR, OWNER)
+
 
 def test_approval_rules_replace_implicit_requirements() -> None:
     from omnigent.factory.role_guidance import LEAD_SKILL, _kind_policy_applied, for_session
@@ -623,6 +648,7 @@ def test_delegated_decisions(board: tuple[FactoryRuntime, str], db_uri: str) -> 
     from omnigent.factory.signoffs import land_gate
     from omnigent.factory.stages import default_stages
     from omnigent.stores.project_store import APPROVAL_MEMBERSHIP
+    from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 
     factory, project = board
     owner = _caller(board, OWNER)
@@ -671,6 +697,13 @@ def test_delegated_decisions(board: tuple[FactoryRuntime, str], db_uri: str) -> 
             **kwargs,
         )
 
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(factory, "_access_provider", DefaultProjectAccessProvider())
+        with pytest.raises(OmnigentError, match="Approval delegation is unavailable"):
+            save()
+        with pytest.raises(OmnigentError, match="Approval delegation is unavailable"):
+            view(OWNER)
+
     for person in (OWNER, MANAGER):
         assert view(person)["approvals"][0]["action"] is None
         with pytest.raises(OmnigentError, match="unavailable"):
@@ -713,8 +746,12 @@ def test_delegated_decisions(board: tuple[FactoryRuntime, str], db_uri: str) -> 
     tickets.update_ticket(factory, _caller(board, OWNER), ticket, title="Edited")
     work = factory_settings(_caller(board, OWNER).project.config)["work_rules"]
     risk = work["approvals"][0]
+    revision = risk["approvers"]["revision"]
     risk["name"] = "Release approval"
+    risk["when"][0]["labels"] = []
     save()
+    saved = factory_settings(_caller(board, OWNER).project.config)["work_rules"]
+    assert saved["approvals"][0]["approvers"]["revision"] == revision
     assert view(OWNER)["approvals"][0]["recorded"]
     snapshot = view(EDITOR)["snapshot"]
     risk["approvers"]["members"] = [MANAGER]
@@ -737,3 +774,33 @@ def test_delegated_decisions(board: tuple[FactoryRuntime, str], db_uri: str) -> 
         )
     factory.access_provider.grant(owner.project, EDITOR, LEVEL_EDIT, actor=OWNER)
     assert not any(row["recorded"] for row in view(EDITOR)["approvals"])
+
+    # Label filters determine applicability without changing ordinary edit permissions.
+    editor = _caller(board, EDITOR)
+    risk["when"] = [
+        {"labels": [{"key": "priority", "value": "high"}, {"key": "draft", "exclude": True}]}
+    ]
+    risk["required"] = True
+    risk["approvers"] = {"members": [MANAGER]}
+    save()
+
+    def release_approval() -> dict:
+        return next(row for row in view(EDITOR)["approvals"] if row["key"] == "risk-ok")
+
+    high = {"key": "priority", "value": "high"}
+    tickets.update_ticket(factory, editor, ticket, add_labels=[high])
+    assert release_approval()["action"] is None
+    tickets.update_ticket(
+        factory, editor, ticket, add_labels=[{"key": "priority", "value": "low"}]
+    )
+    assert not any(row["key"] == "risk-ok" for row in view(EDITOR)["pending"])
+    tickets.update_ticket(factory, editor, ticket, add_labels=[high])
+    assert any(row["key"] == "risk-ok" for row in view(EDITOR)["pending"])
+    assert decide(MANAGER, "risk-ok")["approvals"][0]["recorded"]
+    tickets.update_ticket(factory, editor, ticket, add_labels=[{"key": "draft"}])
+    assert not release_approval()["applies"]
+    tickets.update_ticket(factory, editor, ticket, remove_labels=["draft"])
+    restored = release_approval()
+    assert restored["applies"] and restored["approved_by"] == MANAGER
+    tickets.update_ticket(factory, editor, ticket, remove_labels=["priority"])
+    assert not release_approval()["applies"]
