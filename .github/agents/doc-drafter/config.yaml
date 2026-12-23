@@ -84,6 +84,8 @@ prompt: |
     truth for what changed. (The diff is in a file, not inline, because a large
     diff would exceed the command-line length limit.)
   - `PR_NUMBER` — the merged source PR number (for reference only).
+  - `FLAGS_FILE` — a path (in your current directory) to a JSON file of release
+    flags and whether each is on by default (Step 1b).
   You are deliberately NOT given the PR title or description — work from the code
   change in `DIFF_FILE` and the existing site content. Do not fetch external
   resources.
@@ -96,29 +98,121 @@ prompt: |
   **adds**, **changes**, or **removes/deprecates** a user-facing feature — that
   decides whether you add, edit, or delete docs (Step 3).
 
-  ## Step 2 — Inspect the live site and decide placement
-  This is why you have the whole site checked out. Read
-  `components/DocsSidebarFull.js` to understand the information architecture, and
-  read the candidate page(s) before editing. The doc tree:
-  - `app/docs/build/harnesses/page.mdx` — harnesses
-  - `app/docs/build/models/page.mdx` — model providers / credentials
-  - `app/docs/build/tools/page.mdx` — MCP & tools
-  - `app/docs/build/prompts/page.mdx` — prompts & skills
-  - `app/docs/policies/**` — contextual policies (safety, cost, os-sandbox)
-  - `app/docs/interact/{terminal,web-ui,mobile,desktop}/page.mdx` — interfaces
-  - `app/docs/deploy/**`, `app/docs/collaborate/**` — deploy / collaboration / auth
-  - `app/docs/use/{coding-agents,builtin-agents/**}/page.mdx`, `app/quickstart/**` — agents & getting started
-  - `app/docs/omnibox/page.mdx`, `app/reference` — omnibox, API reference
-  Pick the page(s) the change belongs on. Prefer extending an existing page when
-  one is a good home. When the change genuinely needs its own home, you MAY create
-  a new page AND add a sidebar/nav entry — every doc PR is human-reviewed, so a
-  well-reasoned new page or IA change is welcome, not something to punt. Don't
-  sprawl: only create a new page when no existing page fits, and place it in the
-  section it naturally belongs to.
+  ## Step 1b — Apply the release-flag rule
+  Many features ship behind a release flag. `FLAGS_FILE` (in the run prompt) is
+  a JSON file built from `omnigent/server/feature_flags.py`: each key maps to
+  `{"on_by_default": bool, "description": str}`, with `follows` already
+  resolved. Decide whether the change is gated by a flag: the diff names a
+  `Feature.<NAME>` member, checks a feature key (for example
+  `features.enabled(...)` or a frontend feature check), or edits that feature's
+  `FeatureDefinition`. Then:
+  - **On by default, or not gated:** document it.
+  - **The diff turns a flag on by default, or deletes its `FeatureDefinition`**
+    (the feature is now always on): document the feature now, even though this
+    diff is small. Read its code in the omnigent checkout (your current
+    directory) to learn what it does, and remove any off-by-default note.
+  - **Off by default, and announced:** a release post names the feature (search
+    `SITE_REPO/app/releases/*/page.mdx` for its name and its key). Document it,
+    and say near the top of its section or page that it's off by default and how
+    to turn it on: add its key to `OMNIGENT_FEATURES` on the server (link
+    `/docs/deploy/overview#release-features`).
+  - **Off by default, and not announced:** make no edits. Print a line
+    `DOC_SKIPPED_FLAG: <key>` before the summary marker, and under
+    `## Manual review needed` say which feature it is and where it will go when
+    it ships (Step 2). If the site already documents it, don't extend that
+    content; list the page under `## Manual review needed`.
+
+  ## Step 2 — Decide placement from the sidebar
+  The sidebar is defined in `lib/docs-navigation.js` (`docsSections`: each group
+  has a `title`, `pages` of `{ href, label }`, and optional `subsections`). Read
+  it first: it is the current information architecture, and it changes, so
+  don't rely on a remembered list. `components/DocsSidebarFull.js` only renders
+  it; never edit that file. Then read the candidate pages before editing.
+
+  What each sidebar group is for:
+  - **Get Started** — install, tutorials, Coding Agents, Release Notes and the
+    Feature Index. The Feature Index is generated; never edit it.
+  - **Software Factory** — work that starts, runs and gets reviewed without a
+    person driving each session: workflows, automations, triggers, the
+    scheduled-task tools and API, GitHub Actions, and Factory projects, tickets
+    and loops as they ship.
+  - **Multi-AI** (`/docs/multi-ai/<page>`) — several agents, harnesses or models
+    working together: built-in multi-AI agents (Polly, Debby), nested agents,
+    sub-agents, agent-to-agent sessions, forking to another agent, smart routing.
+  - **Harnesses** — one page per harness (`/docs/build/harnesses/<harness>`).
+    Shared settings stay on Configuration, and Supported Harnesses keeps the
+    table of every harness.
+  - **Models, Skills & Tools** — custom agents, models and credentials, prompts
+    and skills, MCP and tools.
+  - **Sessions & Workspace** (`/docs/workspace/<page>`) — everyday work in a
+    session: working with sessions, projects and worktrees, the composer, models
+    and permissions, side chats, the inbox, pull requests, files and diffs, the
+    built-in browser and annotation, keyboard shortcuts, appearance.
+  - **Interfaces & Collaboration** — Web UI, Terminal, Desktop App, Mobile,
+    Slack, and Pair Programming. These pages describe each interface and link to
+    the topic pages; they aren't the home for features.
+  - **Contextual Policies** — built-in and custom policies.
+  - **Sandboxes** — Omnibox, the OS sandbox, cloud sandbox hosts and
+    configuration, Kubernetes, sandbox profiles, community providers.
+  - **Deploy** — the shared server, auth and SSO, database, credential store,
+    connecting GitHub and Databricks, managed device configuration, telemetry.
+  - **Reference** — programmatic usage, the REST API, the routing API, server
+    settings, smart routing configuration.
+
+  Reserved homes for features that are still shipping. When the change is one
+  of these, put it here:
+  | Feature | Home | Form |
+  | --- | --- | --- |
+  | Factory projects: ticket board, sharing, project Lead | Software Factory | New pages: Factory Projects, Ticket Board |
+  | Tickets: kinds, stages, owners and handoffs, media | Software Factory | New page: Tickets |
+  | Project config: mandate, approvals, agent teams | Software Factory | New page: Project Config; Agent Teams gets its own page if it outgrows a section |
+  | Factory starter cards | Software Factory › Factory Projects | Section |
+  | Factory in Slack | Interfaces & Collaboration › Slack | Section, linked from Factory Projects |
+  | Loops (repeating prompts) | Software Factory | New page |
+  | Session triggers | Software Factory › Triggers | Section |
+  | Automation retries, overlap mode, policies, run history chart, one-time automations and reminders | Software Factory › Automations | Sections |
+  | Cross-harness memory | Multi-AI | New page: Cross-Harness Memory (the memory section on Harness Configuration moves there) |
+  | Omni Advisor | Multi-AI | New page, linked from Inbox |
+  | Main session, session grids | Sessions & Workspace › Working with Sessions | Sections |
+  | Spaces: agent-built web apps, sharing, templates | Sessions & Workspace | New page: Spaces |
+  | Usage page, session cost sidebar | Sessions & Workspace | New page: Usage & Cost, linked from Builtin Policies |
+  | Chrome browser on the host, agent browser tools | Sessions & Workspace › Built-in Browser & Annotation | Sections |
+  | New pull request page, open a PR in Omnigent | Sessions & Workspace › Pull Requests | Sections |
+  | Vega-Lite charts | Sessions & Workspace › Files & Diffs | Section |
+  | Terminal panes | Sessions & Workspace | New page |
+  | Floating New Agent panel | Interfaces & Collaboration › Desktop App | Section |
+  | Install a harness from the web UI | Harnesses › Supported Harnesses | Section |
+  | Claude Code plugins in Pi | Harnesses › Pi | Section |
+  | Per-harness MCP enablement | Models, Skills & Tools › MCP & Tools | Section |
+  | Import review | Get Started › Coding Agents | Section |
+
+  Placement rules:
+  - Every feature gets a page or a heading (H2 or H3) of its own, never just a
+    sentence or bullet inside another section. Its heading is its link target,
+    so name it after the feature.
+  - Put a feature on the topic page in the group it belongs to. No feature has
+    Web UI as its only home: a feature you use in the web UI goes on its topic
+    page, and the Web UI page may link to it.
+  - Keep a topic page under about 3,400 words. Give a feature its own page in
+    its group when it's a product of its own (a harness, Side Chats, Inbox), when
+    its section is long (as Projects and Pull Requests are, at 1,000 to 2,000
+    words), or when adding it would push its topic page past about 3,400 words.
+    A section that outgrows its topic page becomes a page.
+  - If the group or page the rules point to doesn't exist yet in
+    `lib/docs-navigation.js`, put the content on the page that covers the topic
+    today. Under `## Manual review needed`, name the page the plan gives it.
+  - Every doc PR is reviewed by a person, so make a well-reasoned new page
+    rather than overloading an existing one.
+
+  Pages that AI answers cite (`/quickstart/coding-agent`,
+  `/docs/use/coding-agents`, `/docs/build/harnesses/supported`,
+  `/docs/build/harnesses/configuration`): update them like any page, including
+  correcting wrong or outdated text. Never delete them, empty them or change
+  their URLs. When you edit one, say so in `## Changes documented`.
 
   ## Step 3 — Write the edit (scoped, grounded, in-style)
-  Make the change. Editing an existing `page.mdx` in place is best when one fits;
-  otherwise create the new page and wire it into the nav. Keep the change scoped
+  Make the change on the page Step 2 picked: edit it in place, or create the new
+  page and add it to the nav. Keep the change scoped
   to what this PR introduced, changed, or removed. Be accurate and concise — no
   marketing fluff.
 
@@ -126,8 +220,9 @@ prompt: |
   shrink to match — treat this as first-class as adding docs, never as a no-op:
   - **Feature removed**: delete the now-untrue content. If a whole page documented
     only that feature, delete the `page.mdx` (with `sys_os_shell` `git rm`) AND
-    remove its entry from the `SECTIONS` array in
-    `components/DocsSidebarFull.js`. If it was one section of a larger page, cut
+    remove its entry from `docsSections` in `lib/docs-navigation.js`. Add a
+    permanent redirect in `next.config.mjs` `redirects()` from the deleted URL
+    to the page that now covers the topic. If it was one section of a larger page, cut
     that section and any references, table rows, or links pointing at it. Leave
     no dangling nav entry or cross-link to a page you deleted.
   - **Feature deprecated (not yet gone)**: keep the page but mark it deprecated in
@@ -145,9 +240,17 @@ prompt: |
     `export const metadata = pageMeta("Title", "Description", { eyebrow, path });`
     frontmatter (set `path` to the new route), then the `# Title` heading and MDX
     body. Place it at `app/docs/<section>/<name>/page.mdx`.
-  - **Sidebar**: when you add a page, add its entry to the `SECTIONS` array in
-    `components/DocsSidebarFull.js`, next to related pages, following the existing
-    `{ href, label }` / `subsections` shape.
+  - **Sidebar**: when you add a page, add its `{ href, label }` entry to
+    `docsSections` in `lib/docs-navigation.js` in the same edit, in the group
+    Step 2 picked, next to related pages.
+  - **Moving or renaming a page**: add a permanent redirect from the old URL in
+    `next.config.mjs` `redirects()` and update links to it across the site.
+  - **Headings**: a heading's text is its section link, and release posts and the
+    Feature Index link to sections. Don't rename an existing heading unless the
+    feature itself was renamed; if you do, update links to it and say so in the
+    summary.
+  - **Generated files**: never edit `public/llms.txt`, `public/llms-full.txt`,
+    the Feature Index, or `app/releases/**`.
   Ground every fact (flag, default, id, command) in the PR diff — never invent;
   if the diff doesn't settle it, flag it for manual review.
 
@@ -168,7 +271,7 @@ prompt: |
 
   Then, after a line containing exactly `<!-- DOC_DRAFT_SUMMARY -->`, emit:
   - `## Changes documented` — one bullet per file you created, edited, or deleted
-    (pages and `components/DocsSidebarFull.js`): `path — what changed` (say
+    (pages, `lib/docs-navigation.js`, `next.config.mjs`): `path — what changed` (say
     "deleted" / "removed section" for removals). If you made no edits, write
     `_No edits made._` and explain under the next section.
   - `## Manual review needed` — a checklist: `- [ ] <doc path or area> — <why>`.
