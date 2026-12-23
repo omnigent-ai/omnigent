@@ -617,7 +617,7 @@ the header menu), and each place is a separate entry point.
   [session orchestration](session-orchestration.md)).
 - `project-show-more`: an expanded project folder lists its five newest
   sessions; each Show more slides five more in until none remain. A click skips
-  server pages containing only hidden rows, up to twenty pages per click, and
+  server pages containing only hidden rows, up to twenty page fetches per click, and
   removes Show more when the server is exhausted. Re-expanding
   starts at five again, the open session stays listed once the sidebar has
   loaded it, and Show more carries the badge of a hidden session that needs

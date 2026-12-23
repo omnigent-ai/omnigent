@@ -173,7 +173,6 @@ it.each([
   { pageVersion: undefined, settle: "resolve" },
   // A refetch cancels the page fetch, which then resolves without a page.
   { pageVersion: 0, settle: "resolve" },
-  { pageVersion: 0, settle: "isError" },
   { pageVersion: 0, settle: "reject" },
 ] as const)(
   "fetches once when a click adds no backend page and allows another click (page version: $pageVersion, $settle)",
@@ -181,11 +180,8 @@ it.each([
     let settlePage: () => void = () => undefined;
     const fetch = vi.fn(
       () =>
-        new Promise<{ isError: boolean }>((resolve, reject) => {
-          settlePage = () =>
-            settle === "reject"
-              ? reject(new Error("offline"))
-              : resolve({ isError: settle === "isError" });
+        new Promise<void>((resolve, reject) => {
+          settlePage = () => (settle === "reject" ? reject(new Error("offline")) : resolve());
         }),
     );
     const { result, rerender } = renderHook(
