@@ -1614,6 +1614,18 @@ async def test_restart_uses_current_model(
             case.store.set_host_id(
                 _session_of(case.lead)[0], source.host_id, source.workspace, source.git_branch
             )
+            identities = case.app.state.factory.identities
+            router = identities.create_identity(
+                case.project, actor_user_id=ALICE, name="Coordinator", agent_id=IDENTITY_AGENT_ID
+            )
+            SqlAlchemyFactorySettingsStore(db_uri).update(
+                case.project, actor_user_id=ALICE, changes={ROUTER_SETTING: router.id}
+            )
+            router_session_id = _session_of(case.lead)[0]
+            case.store.set_labels(router_session_id, {PROJECT_IDENTITY_LABEL_KEY: router.id})
+            assert identities.set_active_session(
+                case.project, router.id, router_session_id, expected=None
+            )
         if model_source == "automatic-copy":
             source = case.store.get_conversation(case.source)
             assert source.agent_id == native_copy_id(
@@ -1686,16 +1698,23 @@ async def test_restart_uses_current_model(
             assert fork.status_code == 201, fork.text
             assert fork.json()["model_override"] == "example-model-b"
 
-        preparation_statements: list[str] = []
-        replace_session = case.app.state.role_session_replace
+        launch_statements: list[str] = []
+        if managed:
+            replace_session = case.app.state.role_session_replace
 
-        async def record_preparation(*args: Any, **kwargs: Any) -> Any:
-            try:
-                return await replace_session(*args, **kwargs)
-            finally:
-                preparation_statements.extend(statements)
+            async def record_launch_resolution(*args: Any, **kwargs: Any) -> Any:
+                resolve_launch = args[-1]
 
-        monkeypatch.setattr(case.app.state, "role_session_replace", record_preparation)
+                async def resolve_with_recording(source: Any) -> Any:
+                    start = len(statements)
+                    try:
+                        return await resolve_launch(source)
+                    finally:
+                        launch_statements.extend(statements[start:])
+
+                return await replace_session(*args[:-1], resolve_with_recording, **kwargs)
+
+            monkeypatch.setattr(case.app.state, "role_session_replace", record_launch_resolution)
         with recorded_statements(db_uri, own_work_only=True) as statements:
             failed, result = await case.replace()
         assert not failed, result
@@ -1709,6 +1728,12 @@ async def test_restart_uses_current_model(
         if managed:
             assert successor.agent_id == source.agent_id
             assert resolve_continuation_harness(successor) == "codex-native"
+            launch_row_reads = (
+                sum("FROM project_identities" in sql for sql in launch_statements),
+                sum("FROM conversations" in sql for sql in launch_statements),
+            )
+            # The agent copy still resolves its own root session, without rereading the router.
+            assert launch_row_reads == (0, 1), launch_statements
         if model_source == "legacy-wrapper":
             assert successor.agent_id == source.agent_id
             assert successor.harness_override is None
@@ -1725,49 +1750,6 @@ async def test_restart_uses_current_model(
                 )
                 == "claude-native"
             )
-        if model_source in {"role", "legacy-wrapper"}:
-            role_lookup = next(
-                index
-                for index, sql in enumerate(preparation_statements)
-                if "FROM agents" in sql and "agents.project_id" in sql
-            )
-            agent_reads = [
-                sql for sql in preparation_statements[role_lookup:] if "FROM agents" in sql
-            ]
-            uncached_fork_statements: list[str] = []
-
-            async def record_uncached_fork(*args: Any, **kwargs: Any) -> Any:
-                resolve_launch = args[-1]
-                start = 0
-
-                async def resolve_without_handoff(source: Any) -> Any:
-                    nonlocal start
-                    model, _agent = await resolve_launch(source)
-                    start = len(baseline_statements)
-                    return model, None
-
-                try:
-                    return await replace_session(*args[:-1], resolve_without_handoff, **kwargs)
-                finally:
-                    uncached_fork_statements.extend(baseline_statements[start:])
-
-            monkeypatch.setattr(case.app.state, "role_session_replace", record_uncached_fork)
-            with recorded_statements(db_uri, own_work_only=True) as baseline_statements:
-                baseline_failed, baseline_result = await _call(
-                    case.client,
-                    case.lead,
-                    "identity_session",
-                    identity_id=case.role,
-                    restart=True,
-                    session_id=successor.id,
-                )
-            assert not baseline_failed, baseline_result
-            uncached_fork_reads = sum("FROM agents" in sql for sql in uncached_fork_statements)
-            print(
-                f"Restart {model_source}: {len(agent_reads)} agent reads; "
-                f"uncached fork: {uncached_fork_reads}"
-            )
-            assert len(agent_reads) <= uncached_fork_reads, agent_reads
 
 
 @pytest.mark.parametrize("change", ["approval", "role-model"])

@@ -34,13 +34,16 @@ from omnigent.factory.agent_rules import require_agent_keeps_approval, usable_by
 from omnigent.factory.agent_selection import resolve_fallback_agent
 from omnigent.factory.identities import _RoleAgents, identity_launch_settings, router_identity
 from omnigent.factory.identity_store import (
+    IDENTITY_PAGE_MAX,
     LEAD_IDENTITY_UUID,
+    ROUTER_SETTING,
     ProjectIdentity,
     api_identity_id,
     identity_key,
 )
 from omnigent.factory.module import gate
 from omnigent.factory.notifications import TurnActor, turn_level
+from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.role_agents import (
     default_role_agent,
     effective_native_copy,
@@ -334,8 +337,9 @@ def default_project_agent(
     project: Project,
     configured_harnesses: Mapping[str, object] | None,
     by_name: dict[str, Agent | None] | None = None,
+    router_session: Conversation | None = None,
 ) -> tuple[Agent | None, list[str]]:
-    """Choose a registered default, sharing name lookups across hosts on one page."""
+    """Choose a registered default, reusing name lookups and a validated router session."""
     suppressed = getattr(request.app.state, "suppressed_agent_names", ()) if request else ()
     cache = by_name if by_name is not None else {}
 
@@ -348,7 +352,9 @@ def default_project_agent(
         # A sibling gets a fresh sandbox; the live router reports the image's harnesses.
         # During the first Lead start there is no sandbox report yet.
         hosts = getattr(request.app.state, "host_store", None)
-        router = factory.live_router_session(project) if hosts is not None else None
+        router = router_session
+        if router is None and hosts is not None:
+            router = factory.live_router_session(project)
         host = hosts.get_host(router.host_id) if hosts and router and router.host_id else None
         configured_harnesses = (
             host.configured_harnesses if host and host.sandbox_provider else None
@@ -476,7 +482,7 @@ async def replace_identity_session(
     )
     actor = TurnActor(caller.user_id, caller.level_cap)
 
-    def current_target() -> tuple[Any, ProjectIdentity, Conversation]:
+    def current_target() -> tuple[Any, ProjectIdentity, Conversation, Conversation | None]:
         if not factory.may_be_enabled() or not factory.enabled_for(caller.project.user_id):
             raise OmnigentError("Factory is no longer enabled", code=ErrorCode.FORBIDDEN)
         project = factory.project(caller.project.id, refresh_gate=False)
@@ -490,7 +496,10 @@ async def replace_identity_session(
                 "The initiating actor's project access changed; retry",
                 code=ErrorCode.FORBIDDEN,
             )
-        lead_id = router_identity(factory, project)
+        router_identities = factory.identities.list_identities(
+            project.id, limit=IDENTITY_PAGE_MAX
+        ).items
+        lead_id = router_identity(factory, project, router_identities)
         lead = (
             factory.identities.get_identity(project.id, lead_id) if lead_id is not None else None
         )
@@ -507,6 +516,16 @@ async def replace_identity_session(
             )
         if target.id == lead.id:
             raise OmnigentError("The Lead cannot restart itself", code=ErrorCode.FORBIDDEN)
+        # live_router_session requires the canonical Lead, even with a selected router.
+        router_session = (
+            source
+            if any(identity.id == LEAD_IDENTITY_UUID for identity in router_identities)
+            and (
+                lead.id == LEAD_IDENTITY_UUID
+                or lead.id == factory_settings(project.config).get(ROUTER_SETTING)
+            )
+            else None
+        )
         factory.check_identity_start(
             project, target, source_session_id=source_session_id, from_agent=True
         )
@@ -551,19 +570,20 @@ async def replace_identity_session(
                 or request.app.state.managed_launches.get(session.id) is not None
             )
         ):
-            return project, target, session
+            return project, target, session, router_session
         if session.host_id is None or session.workspace is None:
             raise OmnigentError(
                 "The teammate has no workspace to preserve", code=ErrorCode.CONFLICT
             )
-        return project, target, session
+        return project, target, session, router_session
 
-    project, target, session = await asyncio.to_thread(current_target)
+    project, target, session, _router_session = await asyncio.to_thread(current_target)
 
     async def replace_bound(
         current_project: Project,
         current_target_identity: ProjectIdentity,
         current_session: Conversation,
+        current_router_session: Conversation | None,
     ) -> tuple[str, bool]:
         lifecycle = _identity_lifecycle_lock(current_project.id, current_target_identity.id)
 
@@ -579,8 +599,10 @@ async def replace_identity_session(
             return True
 
         async def revalidate() -> Conversation:
-            nonlocal current_project, current_target_identity
-            next_project, next_target, next_session = await asyncio.to_thread(current_target)
+            nonlocal current_project, current_target_identity, current_router_session
+            next_project, next_target, next_session, next_router = await asyncio.to_thread(
+                current_target
+            )
             if (
                 next_project.id != current_project.id
                 or next_project.user_id != current_project.user_id
@@ -599,6 +621,7 @@ async def replace_identity_session(
                     permissions.validate_account_authority, current_project.user_id
                 )
             current_project, current_target_identity = next_project, next_target
+            current_router_session = next_router
             return next_session
 
         async def release() -> None:
@@ -613,7 +636,12 @@ async def replace_identity_session(
                     current_project, current_target_identity.id, current_target_identity.agent_id
                 )
                 role_agent = await asyncio.to_thread(
-                    _RoleAgents(factory, current_project, request).resolve,
+                    _RoleAgents(
+                        factory,
+                        current_project,
+                        request,
+                        router_session=current_router_session,
+                    ).resolve,
                     explicit,
                     launch_settings,
                     role_copy=(current_target_identity.id, automatic) if automatic else None,
@@ -676,9 +704,12 @@ async def replace_identity_session(
             if authority is not None:
                 stack.enter_context(target_account_scope(authority.user_id, authority.generation))
             stack.enter_context(scope)
-            current_project, current_target_identity, current_session = await asyncio.to_thread(
-                current_target
-            )
+            (
+                current_project,
+                current_target_identity,
+                current_session,
+                current_router,
+            ) = await asyncio.to_thread(current_target)
             if (
                 current_project.id != project.id
                 or current_project.user_id != project.user_id
@@ -693,7 +724,7 @@ async def replace_identity_session(
                 raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
             if current_session.host_id is not None:
                 return await replace_bound(
-                    current_project, current_target_identity, current_session
+                    current_project, current_target_identity, current_session, current_router
                 )
 
             # Archive only if provisioning hasn't bound a workspace in the meantime.
