@@ -3312,7 +3312,7 @@ async def test_clean_turn_close_records_reader_completion(
         lambda port: {
             "trajectorySummaries": {
                 _CASCADE_ID: {
-                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
                     "lastUserInputTime": summary_user_input_at,
                     "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
                 }
