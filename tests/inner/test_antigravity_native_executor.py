@@ -40,6 +40,8 @@ from omnigent.inner.executor import (
     ExecutorError,
     ExecutorEvent,
     InjectionDeliveryAmbiguous,
+    InterruptOutcome,
+    TurnCancelled,
     TurnComplete,
 )
 from omnigent.inner.native_attachments import attachment_cache_dir
@@ -1961,37 +1963,273 @@ def test_enqueue_session_message_failure_after_submit_is_not_resent(
 
 
 # ---------------------------------------------------------------------------
-# interrupt_session (real interrupt via CancelCascadeSteps)
+# interrupt_session (confirmed RPC interruption)
 # ---------------------------------------------------------------------------
 
 
-def test_interrupt_session_cancels_and_returns_true(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.fixture
+def cancel_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[Path]:
+    """Respond to real RPC calls with RUNNING, then IDLE after cancellation."""
+    from omnigent.harnesses.antigravity_native import interrupt, rpc
+
+    cancels: list[Path] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/CancelCascadeInvocation"):
+            cancels.append(tmp_path)
+            return httpx.Response(200, json={})
+        assert request.url.path.endswith("/GetAllCascadeTrajectories")
+        status = "IDLE" if cancels else "RUNNING"
+        return httpx.Response(
+            200,
+            json={"trajectorySummaries": {_CONVERSATION_ID: _summary(status, _FRESH_INPUT_AT)}},
+        )
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handle))
+    monkeypatch.setattr(rpc, "_csrf_token_for_port", lambda _port: "test-token")
+    monkeypatch.setattr(interrupt, "resolve_language_server_port", lambda *_args, **_kw: _PORT)
+    return cancels
+
+
+def test_interrupt_ends_the_running_turn_as_cancelled(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    cancel_key: list[Path],
 ) -> None:
     """
-    ``interrupt_session`` resolves the port + cascade id and cancels, returning True.
-
-    A successful ``cancel_cascade_steps`` against the discovered agy means the
-    running cascade was asked to stop, so the executor reports the interrupt
-    succeeded.
+    An interrupt presses agy's cancel key once and ends the waiting turn as cancelled.
     """
     _seed_state(tmp_path)
-    seen: dict[str, object] = {}
+    agy_status.entries = [_summary("RUNNING", _FRESH_INPUT_AT)]
+    executor = _executor(tmp_path)
 
-    def _resolve_port(conversation_id: str) -> int | None:
-        seen["resolved_for"] = conversation_id
-        return _PORT
+    async def _drive() -> tuple[list[ExecutorEvent], bool]:
+        turn = asyncio.create_task(_run(executor, "count to a thousand"))
+        await poll_until_async(lambda: agy_status.reads >= 1 or turn.done(), timeout_s=10)
+        assert not turn.done(), "the turn completed while agy was still running"
+        stopped = await executor.interrupt_session("main")
+        return await asyncio.wait_for(turn, timeout=10), stopped
 
-    def _cancel(port: int, cascade_id: str) -> bool:
-        seen["cancel"] = {"port": port, "cascade_id": cascade_id}
-        return True
+    events, stopped = asyncio.run(_drive())
+    assert stopped is True
+    assert cancel_key == [tmp_path]
+    assert len(events) == 1
+    assert isinstance(events[0], TurnCancelled)
 
-    monkeypatch.setattr(executor_mod, "resolve_language_server_port", _resolve_port)
-    monkeypatch.setattr(executor_mod, "cancel_cascade_steps", _cancel)
-    result = asyncio.run(_executor(tmp_path).interrupt_session("main"))
-    assert result is True
-    assert seen["resolved_for"] == _CONVERSATION_ID
-    assert seen["cancel"] == {"port": _PORT, "cascade_id": _CONVERSATION_ID}
+
+def test_interrupt_after_turn_finishes_naturally(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    cancel_key: list[Path],
+) -> None:
+    """A completed turn and an idle cascade need no cancellation RPC."""
+    _seed_state(tmp_path)
+    agy_status.entries = [_summary("RUNNING", _FRESH_INPUT_AT), _summary("IDLE", _FRESH_INPUT_AT)]
+    executor = _executor(tmp_path)
+
+    async def drive() -> tuple[list[ExecutorEvent], bool]:
+        events = await _run(executor, "count")
+        assert executor._turn_interrupt is None
+        return events, await executor.interrupt_session("main")
+
+    events, stopped = asyncio.run(drive())
+    assert isinstance(events[0], TurnComplete)
+    assert stopped is True
+    assert cancel_key == []
+
+
+@pytest.mark.parametrize("status", ["idle", "running", "unreadable"])
+def test_interrupt_after_turn_registration_cleared_checks_rpc(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    cancel_key: list[Path],
+    status: str,
+) -> None:
+    """A cleared turn succeeds only on a readable idle status."""
+    _seed_state(tmp_path)
+    agy_status.entries = [
+        httpx.ConnectError("unavailable") if status == "unreadable" else _summary(status.upper())
+    ]
+    executor = _executor(tmp_path)
+    assert asyncio.run(executor.interrupt_session("main")) is (status == "idle")
+    assert agy_status.reads == 1
+    assert cancel_key == []
+
+
+@pytest.mark.parametrize("status", ["idle", "running", "unreadable"])
+def test_interrupt_after_registered_turn_completed_checks_rpc(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    cancel_key: list[Path],
+    status: str,
+) -> None:
+    """An explicit natural-completion outcome still requires readable idle status."""
+    _seed_state(tmp_path)
+    agy_status.entries = [
+        httpx.ConnectError("unavailable") if status == "unreadable" else _summary(status.upper())
+    ]
+    executor = _executor(tmp_path)
+
+    async def drive() -> bool:
+        turn = executor_mod._TurnInterrupt()
+        turn.outcome.set_result(InterruptOutcome.ALREADY_FINISHED)
+        executor._turn_interrupt = turn
+        return await executor.interrupt_session("main")
+
+    assert asyncio.run(drive()) is (status == "idle")
+    assert agy_status.reads == 1
+    assert cancel_key == []
+
+
+def test_interrupt_of_finished_turn_rejects_another_running_root(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    cancel_key: list[Path],
+) -> None:
+    """The session's idle cascade cannot hide a different running root."""
+    _seed_state(tmp_path)
+    agy_status.entries = [_summary("IDLE", _FRESH_INPUT_AT)]
+    agy_status.other_summaries = {_NEXT_CASCADE_ID: _summary("RUNNING", _FRESH_INPUT_AT)}
+    assert asyncio.run(_executor(tmp_path).interrupt_session("main")) is False
+    assert agy_status.reads == 1
+    assert cancel_key == []
+
+
+def test_interrupt_of_finished_turn_rejects_a_newly_registered_turn(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    cancel_key: list[Path],
+) -> None:
+    """An idle read must not confirm a different turn that arrived during the read."""
+    _seed_state(tmp_path)
+    agy_status.entries = [_summary("IDLE", _FRESH_INPUT_AT)]
+    reading, release = threading.Event(), threading.Event()
+
+    def before_read(index: int) -> None:
+        reading.set()
+        assert release.wait(timeout=5)
+
+    agy_status.before_read = before_read
+    executor = _executor(tmp_path)
+
+    async def drive() -> bool:
+        interrupt = asyncio.create_task(executor.interrupt_session("main"))
+        assert await asyncio.to_thread(reading.wait, 5)
+        executor._turn_interrupt = executor_mod._TurnInterrupt()
+        release.set()
+        return await asyncio.wait_for(interrupt, 5)
+
+    assert asyncio.run(drive()) is False
+    assert cancel_key == []
+
+
+@pytest.mark.parametrize("outcome", ["still-running", "rpc-error"])
+def test_interrupt_reports_a_turn_agy_did_not_stop(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    """An unconfirmed RPC stop fails the turn without destroying the session."""
+    from omnigent.harnesses.antigravity_native import interrupt, rpc
+
+    _seed_state(tmp_path)
+    monkeypatch.setattr(interrupt, "resolve_language_server_port", lambda *_args, **_kw: _PORT)
+    agy_status.entries = [_summary("RUNNING", _FRESH_INPUT_AT)]
+    presses: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/CancelCascadeInvocation"):
+            presses.append("cancel")
+            return httpx.Response(503 if outcome == "rpc-error" else 200, json={})
+        assert request.url.path.endswith("/GetAllCascadeTrajectories")
+        return httpx.Response(
+            200,
+            json={"trajectorySummaries": {_CONVERSATION_ID: _summary("RUNNING", _FRESH_INPUT_AT)}},
+        )
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handle))
+    monkeypatch.setattr(rpc, "_csrf_token_for_port", lambda _port: "test-token")
+    monkeypatch.setattr(executor_mod, "_INTERRUPT_CONFIRM_TIMEOUT_S", 0.3)
+    executor = _executor(tmp_path)
+
+    async def _drive() -> tuple[list[ExecutorEvent], bool]:
+        turn = asyncio.create_task(_run(executor, "count to a thousand"))
+        await poll_until_async(lambda: agy_status.reads >= 1 or turn.done(), timeout_s=10)
+        stopped = await executor.interrupt_session("main")
+        return await asyncio.wait_for(turn, timeout=2), stopped
+
+    events, stopped = asyncio.run(_drive())
+    assert stopped is False
+    assert presses == ["cancel"]
+    assert len(events) == 1
+    assert isinstance(events[0], ExecutorError)
+    assert "confirm" in events[0].message
+    assert events[0].preserve_session is True
+
+
+@pytest.mark.parametrize("starts", [True, False], ids=["turn-appears", "bound-reached"])
+@pytest.mark.parametrize(
+    "input_at", [_STALE_INPUT_AT, _FRESH_INPUT_AT], ids=["old-input", "new-input"]
+)
+def test_interrupt_waits_for_agy_to_show_the_turn_before_pressing(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    monkeypatch: pytest.MonkeyPatch,
+    starts: bool,
+    input_at: str,
+) -> None:
+    """An idle snapshot does not prove a delayed turn has finished."""
+    from omnigent.harnesses.antigravity_native import interrupt, rpc
+
+    _seed_state(tmp_path)
+    agy_status.entries = [_summary("IDLE", input_at)]
+    monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 1.0)
+    calls: list[str] = []
+    reads = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal reads
+        method = request.url.path.rsplit("/", 1)[-1]
+        calls.append(method)
+        if method == "CancelCascadeInvocation":
+            return httpx.Response(200, json={})
+        assert method == "GetAllCascadeTrajectories"
+        reads += 1
+        status = (
+            "RUNNING"
+            if starts and reads > 1 and "CancelCascadeInvocation" not in calls
+            else "IDLE"
+        )
+        return httpx.Response(
+            200,
+            json={"trajectorySummaries": {_CONVERSATION_ID: _summary(status, _FRESH_INPUT_AT)}},
+        )
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handle))
+    monkeypatch.setattr(rpc, "_csrf_token_for_port", lambda _port: "test-token")
+    monkeypatch.setattr(interrupt, "resolve_language_server_port", lambda *_args, **_kw: _PORT)
+    monkeypatch.setattr(executor_mod, "_INTERRUPT_CONFIRM_TIMEOUT_S", 0.4)
+    executor = _executor(tmp_path)
+
+    async def _drive() -> tuple[list[ExecutorEvent], bool]:
+        turn = asyncio.create_task(_run(executor, "long task"))
+        await poll_until_async(lambda: agy_status.reads >= 1 or turn.done(), timeout_s=10)
+        stopped = await executor.interrupt_session("main")
+        return await asyncio.wait_for(turn, timeout=5), stopped
+
+    events, stopped = asyncio.run(_drive())
+    assert stopped is starts
+    assert calls.count("CancelCascadeInvocation") == int(starts)
+    assert isinstance(events[0], TurnCancelled if starts else ExecutorError)
 
 
 def test_stop_settles_a_turn_parked_on_a_permission_prompt(
@@ -2000,32 +2238,18 @@ def test_stop_settles_a_turn_parked_on_a_permission_prompt(
     agy_status: _AgyStatusScript,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """
-    Stop ends a turn whose request is still held open, though agy keeps running.
-
-    ``CancelCascadeSteps`` cannot clear a permission prompt, so agy keeps reporting
-    the cascade running. The request that holds the turn is not cancelled for it, as
-    a retained ``events?stream=true`` request is not, so the turn must end its own
-    wait on the Stop and stop reading agy before the executor runs another turn.
-    """
+    """An unconfirmed stop settles the request but does not publish cancellation."""
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
     from omnigent.runtime.harnesses._scaffold import TurnContext
     from omnigent.server.schemas import CreateResponseRequest
 
     _seed_state(tmp_path)
     agy_status.entries = [_summary("RUNNING")]
-    cancels: list[str] = []
-
-    def _cancel(port: int, cascade_id: str) -> bool:
-        assert port == _PORT
-        cancels.append(cascade_id)
-        return True  # agy accepts the cancel, but the prompt keeps waiting
-
-    monkeypatch.setattr(executor_mod, "cancel_cascade_steps", _cancel)
+    monkeypatch.setattr(executor_mod, "stop_running_agy_turn", lambda *_args, **_kwargs: None)
     executor = _executor(tmp_path)
     adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk")
 
-    async def _drive() -> tuple[int, TurnContext, int, int]:
+    async def drive() -> tuple[int, TurnContext, int, int]:
         ctx = TurnContext(
             response_id="resp_1", event_queue=asyncio.Queue(), cancelled=asyncio.Event()
         )
@@ -2034,109 +2258,41 @@ def test_stop_settles_a_turn_parked_on_a_permission_prompt(
             adapter.run_turn(CreateResponseRequest(model="test-agent", input="run the tests"), ctx)
         )
         await poll_until_async(lambda: agy_status.reads >= 2 or request.done(), timeout_s=10)
-        assert not request.done(), "the turn ended before Stop"
+        assert not request.done()
         response = await asyncio.wait_for(adapter._handle_interrupt_event(), timeout=5)
-        await asyncio.wait_for(request, timeout=5)
+        with pytest.raises(RuntimeError, match="did not confirm"):
+            await asyncio.wait_for(request, timeout=5)
         reads_at_settle = agy_status.reads
         await asyncio.sleep(0.05)
         return response.status_code, ctx, reads_at_settle, agy_status.reads
 
-    status_code, ctx, reads_at_settle, reads_later = asyncio.run(_drive())
-    assert status_code == 204
-    assert ctx.cancelled.is_set()
-    assert cancels and set(cancels) == {_CONVERSATION_ID}
+    status_code, ctx, reads_at_settle, reads_later = asyncio.run(drive())
+    assert status_code == 503
+    assert not ctx.cancelled.is_set()
     assert len(_injected(injected)) == 1
-    # The stopped turn no longer reads agy, so it cannot settle a later turn.
     assert reads_later == reads_at_settle
     assert executor._turn_interrupt is None
 
 
-def test_interrupt_session_rpc_failure_returns_false(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("kind", ["missing", "placeholder", "no-port"])
+def test_interrupt_unreachable_agy_returns_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
-    """
-    A failed ``cancel_cascade_steps`` makes ``interrupt_session`` return False.
+    """Missing state, placeholder and missing port never claim an interrupt."""
+    if kind != "missing":
+        _seed_state(
+            tmp_path,
+            conversation_id=_PLACEHOLDER_ID if kind == "placeholder" else _CONVERSATION_ID,
+        )
+    calls: list[str] = []
 
-    ``cancel_cascade_steps`` fails open (returns False) on any RPC/transport
-    error, and the executor must honestly relay that the interrupt did not land
-    rather than claiming success.
-    """
-    _seed_state(tmp_path)
-    monkeypatch.setattr(executor_mod, "resolve_language_server_port", lambda _conv: _PORT)
-    monkeypatch.setattr(executor_mod, "cancel_cascade_steps", lambda _port, _cid: False)
-    result = asyncio.run(_executor(tmp_path).interrupt_session("main"))
-    assert result is False
+    def resolve(conversation_id: str) -> int | None:
+        calls.append(conversation_id)
+        return None
 
-
-def test_interrupt_session_no_port_returns_false(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """
-    With no resolvable agy port, ``interrupt_session`` returns False without cancelling.
-
-    A turn cannot be interrupted on an agy that cannot be located, so the
-    executor reports failure and never calls cancel.
-    """
-    _seed_state(tmp_path)
-    called = {"cancel": False}
-
-    def _cancel(_port: int, _cid: str) -> bool:
-        called["cancel"] = True
-        return True
-
-    monkeypatch.setattr(executor_mod, "resolve_language_server_port", lambda _conv: None)
-    monkeypatch.setattr(executor_mod, "cancel_cascade_steps", _cancel)
-    result = asyncio.run(_executor(tmp_path).interrupt_session("main"))
-    assert result is False
-    assert called["cancel"] is False
-
-
-def test_interrupt_session_placeholder_returns_false(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """
-    On a placeholder (no real conversation yet), interrupt returns False, no cancel.
-
-    There is no live cascade to cancel before agy has minted its real id, so the
-    executor must not RPC against the ``agy_conv_*`` placeholder.
-    """
-    _seed_state(tmp_path, conversation_id=_PLACEHOLDER_ID)
-    called = {"resolve": False, "cancel": False}
-
-    def _resolve_port(_conv: str) -> int | None:
-        called["resolve"] = True
-        return _PORT
-
-    def _cancel(_port: int, _cid: str) -> bool:
-        called["cancel"] = True
-        return True
-
-    monkeypatch.setattr(executor_mod, "resolve_language_server_port", _resolve_port)
-    monkeypatch.setattr(executor_mod, "cancel_cascade_steps", _cancel)
-    result = asyncio.run(_executor(tmp_path).interrupt_session("main"))
-    assert result is False
-    assert called["cancel"] is False
-
-
-def test_interrupt_session_missing_state_returns_false(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """
-    With no bridge state, ``interrupt_session`` returns False without cancelling.
-
-    No bridge state means no cascade id to address, so the interrupt is a no-op
-    reported as failure.
-    """
-    called = {"cancel": False}
-
-    def _cancel(_port: int, _cid: str) -> bool:
-        called["cancel"] = True
-        return True
-
-    monkeypatch.setattr(executor_mod, "cancel_cascade_steps", _cancel)
-    result = asyncio.run(_executor(tmp_path).interrupt_session("main"))
-    assert result is False
-    assert called["cancel"] is False
+    monkeypatch.setattr(executor_mod, "resolve_language_server_port", resolve)
+    assert asyncio.run(_executor(tmp_path).interrupt_session("main")) is False
+    assert calls == ([_CONVERSATION_ID] if kind == "no-port" else [])
 
 
 # ---------------------------------------------------------------------------
