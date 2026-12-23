@@ -6853,19 +6853,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                     tiebreaker_col=self._tiebreaker_col,
                     forward=False,
                 )
-            # A backwards page must select the nearest preceding rows first.
-            backwards = before is not None and after is None
-            page_sort = (asc if is_desc else desc) if backwards else sort_fn
             stmt = stmt.order_by(
-                page_sort(sort_col),
-                page_sort(self._tiebreaker_col),  # insertion-order tiebreaker for timestamp ties
+                sort_fn(sort_col),
+                sort_fn(self._tiebreaker_col),  # insertion-order tiebreaker for timestamp ties
             ).limit(limit + 1)
             rows = list(session.execute(stmt).all())
             has_more = len(rows) > limit
             if has_more:
                 rows = rows[:limit]
-            if backwards:
-                rows.reverse()
             row_ids = [r.id for r in rows]
             # Fetch labels for all returned conversations in a single IN-clause
             # query so the list-path is O(1) queries regardless of page size.
@@ -7012,8 +7007,28 @@ class SqlAlchemyConversationStore(ConversationStore):
                 SqlConversation.root_conversation_id == stored_root_id,
             )
             if after is not None:
+                cursor = SqlConversation.__table__.alias("tree_cursor")
+                cursor_exists = (
+                    select(cursor.c.id)
+                    .where(
+                        cursor.c.workspace_id == current_workspace_id(),
+                        cursor.c.id == self._conversation_storage_id(after),
+                        cursor.c.root_conversation_id == stored_root_id,
+                    )
+                    .exists()
+                )
+                stmt = stmt.add_columns(cursor_exists.label("cursor_exists"))
                 stmt = stmt.where(SqlConversation.id > self._conversation_storage_id(after))
-            members = session.execute(stmt.order_by(SqlConversation.id).limit(limit + 1)).all()
+                members = session.execute(stmt.order_by(SqlConversation.id).limit(limit + 1)).all()
+                cursor_is_current = (
+                    bool(members[0].cursor_exists)
+                    if members
+                    else bool(session.scalar(select(cursor_exists)))
+                )
+                if not cursor_is_current:
+                    raise StaleCursorError(after)
+            else:
+                members = session.execute(stmt.order_by(SqlConversation.id).limit(limit + 1)).all()
         has_more = len(members) > limit
         members = members[:limit]
         tree = [

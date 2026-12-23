@@ -4094,11 +4094,18 @@ def register_core_routes(
             include_archived_param = include_archived
             archived_only_param = False
 
+        policy_can_filter = (
+            permission_store is not None
+            and user_id is not None
+            and factory_session_policy_enabled()
+        ) or agent_scope_enabled(request)
+        backwards = policy_can_filter and before is not None and after is None
+
         def _list_store_page(page_limit: int) -> PagedList[Conversation]:
-            return conversation_store.list_conversations(
+            page = conversation_store.list_conversations(
                 limit=page_limit,
-                after=after,
-                before=before,
+                after=before if backwards else after,
+                before=None if backwards else before,
                 agent_id=agent_id,
                 agent_name=agent_name,
                 accessible_by=accessible_by_param,
@@ -4109,7 +4116,7 @@ def register_core_routes(
                 # spells that ``kind=any`` to keep the param required-ish
                 # and pattern-validated.
                 kind=None if kind == "any" else kind,
-                order=order,
+                order=("asc" if order == "desc" else "desc") if backwards else order,
                 sort_by=sort_by,
                 search_query=normalized_query,
                 search_scope=search_scope,
@@ -4120,6 +4127,10 @@ def register_core_routes(
                 # Pins are per-user: filter to the caller's own pin key.
                 pinned_owner=user_id,
             )
+            if backwards:
+                page.data.reverse()
+                page.first_id, page.last_id = page.last_id, page.first_id
+            return page
 
         @project_policy_read_scope()
         def _read_page() -> _SessionPageReads:
@@ -4298,11 +4309,6 @@ def register_core_routes(
             )
             items = [item for item in items if item.id not in hidden]
         visible_ids = {item.id for item in items}
-        policy_can_filter = (
-            permission_store is not None
-            and user_id is not None
-            and factory_session_policy_enabled()
-        ) or agent_scope_enabled(request)
         hidden_first = (
             page.first_id if policy_can_filter and page.first_id not in visible_ids else None
         )

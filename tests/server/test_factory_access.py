@@ -360,8 +360,10 @@ async def test_revoke_and_opt_out_apply_on_the_next_request_despite_the_cache(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["asc", "desc"])
+@pytest.mark.parametrize("sort_by", ["created_at", "updated_at"])
 async def test_session_list_private_cursor_crosses_revoked_page(
-    runtime_init: None, db_uri: str, tmp_path: Path
+    runtime_init: None, db_uri: str, tmp_path: Path, order: str, sort_by: str
 ) -> None:
     app, _ = _app(db_uri, tmp_path, "factory")
     permissions = SqlAlchemyPermissionStore(db_uri)
@@ -374,13 +376,14 @@ async def test_session_list_private_cursor_crosses_revoked_page(
         _shares(db_uri, project_id, None)
         # Give the three generated sessions distinct sort positions.
         with get_or_create_engine(db_uri).begin() as conn:
-            for created, session_id in enumerate((first, hidden, last), 1):
+            for index, session_id in enumerate((first, hidden, last), 1):
+                created = index if order == "asc" else 4 - index
                 conn.execute(
                     sa.update(SqlConversation)
                     .where(SqlConversation.id == session_id)
                     .values(created_at=created, updated_at=created)
                 )
-        params = {"visibility": "shared", "order": "asc", "limit": 1}
+        params = {"visibility": "shared", "order": order, "sort_by": sort_by, "limit": 1}
         page = (await client.get("/v1/sessions", params=params, headers=AS_BOB)).json()
         assert [row["id"] for row in page["data"]] == [first]
         params["after"] = page["last_id"]
@@ -396,9 +399,19 @@ async def test_session_list_private_cursor_crosses_revoked_page(
             await client.get("/v1/sessions", params=params, headers=AS_ALICE)
         ).status_code == 400
         assert (
-            await client.get("/v1/sessions", params={**params, "order": "desc"}, headers=AS_BOB)
+            await client.get(
+                "/v1/sessions",
+                params={**params, "order": "desc" if order == "asc" else "asc"},
+                headers=AS_BOB,
+            )
         ).status_code == 400
-        backward = {"visibility": "shared", "order": "asc", "limit": 1, "before": last}
+        backward = {
+            "visibility": "shared",
+            "order": order,
+            "sort_by": sort_by,
+            "limit": 1,
+            "before": last,
+        }
         denied = (await client.get("/v1/sessions", params=backward, headers=AS_BOB)).json()
         assert denied["data"] == [] and hidden not in str(denied)
         backward["before"] = denied["first_id"]
@@ -407,6 +420,39 @@ async def test_session_list_private_cursor_crosses_revoked_page(
         permissions.revoke(BOB, hidden)
         stale = await client.get("/v1/sessions", params=params, headers=AS_BOB)
         assert stale.status_code == 400 and hidden not in stale.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["asc", "desc"])
+@pytest.mark.parametrize("sort_by", ["created_at", "updated_at"])
+async def test_session_list_before_preserves_order_with_tied_times(
+    runtime_init: None, db_uri: str, tmp_path: Path, order: str, sort_by: str
+) -> None:
+    app, _ = _app(db_uri, tmp_path, "factory")
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    session_ids = [_seed_session(db_uri, ALICE) for _ in range(6)]
+    for session_id in session_ids:
+        permissions.grant(BOB, session_id, LEVEL_READ)
+    with get_or_create_engine(db_uri).begin() as conn:
+        conn.execute(
+            sa.update(SqlConversation)
+            .where(SqlConversation.id.in_(session_ids))
+            .values(created_at=100, updated_at=100)
+        )
+    async with _client(app) as client:
+        params = {"visibility": "shared", "order": order, "sort_by": sort_by}
+        full = (await client.get("/v1/sessions", params=params, headers=AS_BOB)).json()["data"]
+        assert len(full) == 6
+        previous = (
+            await client.get(
+                "/v1/sessions",
+                params={**params, "limit": 2, "before": full[4]["id"]},
+                headers=AS_BOB,
+            )
+        ).json()
+        assert [row["id"] for row in previous["data"]] == [row["id"] for row in full[2:4]]
+        assert previous["first_id"] == full[2]["id"]
+        assert previous["last_id"] == full[3]["id"]
 
 
 @pytest.mark.asyncio
@@ -1480,12 +1526,13 @@ async def test_project_cleanup_routes_each_family_member_to_its_host(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("schema_available", [False, True])
 async def test_project_cleanup_worker_cold_schema_check_runs_off_event_loop(
-    db_uri: str, schema_available: bool
+    tmp_path: Path, schema_available: bool
 ) -> None:
     from types import SimpleNamespace
 
     from omnigent.server.project_session_cleanup import ProjectSessionCleanupWorker
 
+    db_uri = f"sqlite:///{tmp_path / 'cold-schema.db'}"
     store = SqlAlchemyProjectStore(db_uri)
     engine = get_or_create_engine(db_uri)
     if not schema_available:

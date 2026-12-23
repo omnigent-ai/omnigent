@@ -191,11 +191,24 @@ def test_delete_skips_factory_tables_until_they_are_ready(db_uri: str) -> None:
     assert any("project_shares" in sql for sql in available)
 
 
-def test_delete_ordinary_project_succeeds_without_cleanup_intent_table(db_uri: str) -> None:
-    store = SqlAlchemyProjectStore(db_uri)
+@pytest.fixture
+def store_without_cleanup_intents(
+    store: SqlAlchemyProjectStore,
+) -> Iterator[SqlAlchemyProjectStore]:
+    # Server database workers reuse the schema across tests.
+    table = SqlProjectSessionCleanupIntent.__table__
+    table.drop(store._engine)
+    try:
+        yield store
+    finally:
+        table.create(store._engine)
+
+
+def test_delete_ordinary_project_succeeds_without_cleanup_intent_table(
+    store_without_cleanup_intents: SqlAlchemyProjectStore,
+) -> None:
+    store = store_without_cleanup_intents
     project = store.create(_uid("ordinary-without-intents"), "Ordinary", "owner@example.test")
-    with store._engine.begin() as connection:
-        SqlProjectSessionCleanupIntent.__table__.drop(connection)
 
     with recorded_statements(engines=[store._engine]) as statements:
         assert store.delete(project.id, user_id="owner@example.test")
@@ -203,8 +216,10 @@ def test_delete_ordinary_project_succeeds_without_cleanup_intent_table(db_uri: s
     assert not any("project_session_cleanup_intents" in statement for statement in statements)
 
 
-def test_factory_cleanup_waits_for_cleanup_intent_migration(db_uri: str) -> None:
-    store = SqlAlchemyProjectStore(db_uri)
+def test_factory_cleanup_waits_for_cleanup_intent_migration(
+    store_without_cleanup_intents: SqlAlchemyProjectStore,
+) -> None:
+    store = store_without_cleanup_intents
     project_id = _factory_project(store, "factory-without-intents")
     with store._engine.begin() as connection:
         connection.execute(
@@ -212,7 +227,6 @@ def test_factory_cleanup_waits_for_cleanup_intent_migration(db_uri: str) -> None
             .where(SqlProject.id == project_id)
             .values(config='{"factory":{"enabled":true}}')
         )
-        SqlProjectSessionCleanupIntent.__table__.drop(connection)
 
     with recorded_statements(engines=[store._engine]) as statements:
         with pytest.raises(OmnigentError) as incomplete:

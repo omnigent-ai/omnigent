@@ -957,7 +957,7 @@ class SqlAlchemyProjectStore(ProjectStore):
     def delete(self, project_id: str, *, user_id: str | None) -> bool:
         """Delete an owned project. Idempotent; returns ``False`` if not found."""
 
-        def write(session: Session) -> bool | None:
+        def write(session: Session) -> bool | str:
             row = session.get(
                 SqlProject, (current_workspace_id(), project_id), with_for_update=True
             )
@@ -998,11 +998,11 @@ class SqlAlchemyProjectStore(ProjectStore):
                     self.sql_grants_ready()
                     and delete_project_shares_batch(session, project_id) == SHARE_DELETE_BATCH
                 ):
-                    return None
+                    return "share"
                 cleanup = getattr(self._access_provider, "cleanup_project_grants", None)
                 if cleanup is not None and not cleanup(project_entity(row), session=session):
                     # Commit this batch before asking the caller to retry deletion.
-                    return None
+                    return "share"
                 session.execute(
                     delete(SqlPreference).where(
                         SqlPreference.workspace_id == current_workspace_id(),
@@ -1023,7 +1023,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                 and self.session_cleanup_intents_enabled()
             ):
                 if not self.session_cleanup_intent_tables_ready(session.connection()):
-                    return None
+                    return "session"
                 intent_keys = session.execute(
                     select(
                         SqlProjectSessionCleanupIntent.host_id,
@@ -1051,19 +1051,19 @@ class SqlAlchemyProjectStore(ProjectStore):
                         )
                     )
                 if len(intent_keys) > _PROJECT_CLEANUP_INTENT_DELETE_BATCH_SIZE:
-                    return None
+                    return "session"
             session.delete(row)
             return True
 
         with self.project_deletion_scope():
-            deleted = run_write_transaction(self._session_immediate, "delete_project", write)
-        if deleted is None:
+            outcome = run_write_transaction(self._session_immediate, "delete_project", write)
+        if isinstance(outcome, str):
             raise OmnigentError(
-                "Project cleanup is incomplete; try deleting it again",
+                f"Project {outcome} cleanup is incomplete; try deleting it again",
                 code=ErrorCode.CONFLICT,
                 fields={"retryable": True},
             )
-        return deleted
+        return outcome
 
     def record_session_cleanup_intent(
         self,
