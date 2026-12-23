@@ -1505,7 +1505,9 @@ async def test_restart_preserves_work_and_owner_before_archiving(
 @pytest.mark.parametrize(
     "model_source", ["role", "role-null", "project", "inherit", "harness-change"]
 )
-async def test_restart_uses_current_model(restart_case, model_source: str) -> None:
+async def test_restart_uses_current_model(
+    restart_case, model_source: str, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     async with restart_case(
         model="example-model-b" if model_source.startswith("role") else None,
         harness="claude-native" if model_source == "harness-change" else None,
@@ -1567,8 +1569,28 @@ async def test_restart_uses_current_model(restart_case, model_source: str) -> No
             assert fork.status_code == 201, fork.text
             assert fork.json()["model_override"] == "example-model-b"
 
-        failed, result = await case.replace()
+        preparation_statements: list[str] = []
+        replace_session = case.app.state.role_session_replace
+
+        async def record_preparation(*args: Any, **kwargs: Any) -> Any:
+            preparation_statements.extend(statements)
+            return await replace_session(*args, **kwargs)
+
+        monkeypatch.setattr(case.app.state, "role_session_replace", record_preparation)
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            failed, result = await case.replace()
         assert not failed, result
+        if model_source == "role":
+            # Start at Factory's project-aware role lookup, after Lead authentication.
+            role_lookup = next(
+                index
+                for index, sql in enumerate(preparation_statements)
+                if "FROM agents" in sql and "agents.project_id" in sql
+            )
+            agent_reads = [
+                sql for sql in preparation_statements[role_lookup:] if "FROM agents" in sql
+            ]
+            assert len(agent_reads) == 1, agent_reads
         successor = case.store.get_conversation(result["session_id"])
         expected_model = (
             "example-model-b"

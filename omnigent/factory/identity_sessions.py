@@ -602,12 +602,14 @@ async def replace_identity_session(
                     agent_id=role_agent.id if role_agent is not None else None,
                     harness_override=launch_settings.get("harness"),
                 ),
+                agent=role_agent,
                 agent_store=factory.agent_store,
                 agent_cache=factory.agent_cache,
             )
             source_harness = await asyncio.to_thread(
                 resolve_session_harness,
                 current_session,
+                agent=role_agent,
                 agent_store=factory.agent_store,
                 agent_cache=factory.agent_cache,
             )

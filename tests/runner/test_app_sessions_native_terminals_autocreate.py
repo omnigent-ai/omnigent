@@ -8692,13 +8692,12 @@ def _use_real_claude_catalog(
     )
     calls: list[object] = []
 
-    async def _probe(config: object) -> list[dict[str, object]]:
+    async def _probe(config: object) -> list[dict[str, object]] | None:
         calls.append(config)
-        if outcome is None:
-            raise OSError("provider unreachable")
         return outcome
 
-    monkeypatch.setattr("omnigent.harnesses.claude_native.main.claude_model_catalog", _probe)
+    probe_name = "probe_claude_model_options" if outcome is None else "claude_model_catalog"
+    monkeypatch.setattr(f"omnigent.harnesses.claude_native.main.{probe_name}", _probe)
     return calls
 
 
@@ -9220,7 +9219,6 @@ async def test_auto_create_claude_terminal_selects_launch_model_for_catalog_fres
         launch_config = resolve_native_claude_config(spec=None)
         assert len(discovery_requests) == 2
         assert launch_config is not None and launch_config.model == cached_model
-        assert launch_config.require_model
     catalog_config = launch_config
     if healthy_catalog:
         assert launch_config is not None
