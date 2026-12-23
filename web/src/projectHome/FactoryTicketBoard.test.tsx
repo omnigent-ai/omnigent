@@ -3230,11 +3230,20 @@ describe("Factory ticket board levels", () => {
   );
 
   it.each([
-    ["image/png", "chart.png"],
-    ["image/png", "inline.png"],
-    ["text/plain", "notes.txt"],
-    ["video/mp4", "clip.mp4"],
-  ])("opens activity %s in the project viewer", async (contentType, filename) => {
+    ["image output", "image/png", "chart.png", "output"],
+    ["video output", "video/mp4", "clip.mp4", "output"],
+    ["text output", "text/plain", "notes.txt", "output"],
+    ["Markdown output", "text/markdown", "notes.md", "output"],
+    ["PDF output", "application/pdf", "report.pdf", "output"],
+    ["binary output", "application/zip", "archive.zip", "output"],
+    ["Markdown image", "image/png", "inline.png", "image"],
+    ["Markdown video", "video/mp4", "inline.mp4", "image"],
+    ["text attachment", "text/markdown", "attached.md", "attachment"],
+    ["Markdown image link", "image/png", "linked.png", "link"],
+    ["Markdown text link", "text/plain", "linked.txt", "link"],
+    ["Markdown PDF link", "application/pdf", "linked.pdf", "link"],
+    ["Markdown binary link", "application/zip", "linked.zip", "link"],
+  ])("opens activity %s in the project viewer", async (_kind, contentType, filename, source) => {
     vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:ticket-image");
     vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
     const fileId = "2".repeat(32);
@@ -3247,19 +3256,16 @@ describe("Factory ticket board levels", () => {
       content_type: contentType,
     };
     const preview = `![${filename}](${filePath}/content)`;
+    const text =
+      source === "image"
+        ? `${preview} [![linked](${filePath}/content)](https://example.test/report) [**![file link](${filePath}/content)**](${filePath}/content)`
+        : source === "attachment"
+          ? ticketMediaMarkdown(filename, `${filePath}/content`, true)
+          : `[${filename}](${filePath}/content)`;
     const output =
-      contentType === "video/mp4" || filename === "inline.png"
-        ? {
-            ...events[1],
-            payload: {
-              text:
-                filename === "inline.png"
-                  ? `${preview} [![linked](${filePath}/content)](https://example.test/report)`
-                  : preview,
-              audience: "human",
-            },
-          }
-        : { ...events[1], kind: "output", payload };
+      source === "output"
+        ? { ...events[1], kind: "output", payload }
+        : { ...events[1], payload: { text, audience: "human" } };
     const missing = {
       ...events[1],
       kind: "output",
@@ -3272,7 +3278,7 @@ describe("Factory ticket board levels", () => {
         content_type: "image/png",
       },
     };
-    serve({
+    const recorded = serve({
       owned: true,
       level: LEVEL_READ,
       override: (_, path) => {
@@ -3304,17 +3310,39 @@ describe("Factory ticket board levels", () => {
     expect(
       (await activity.findByText("Attachment unavailable: gone.png")).closest("button"),
     ).toBeNull();
-    if (filename === "inline.png") {
-      const linked = await activity.findByRole("img", { name: "linked" });
+    if (source === "image") {
+      const linked =
+        contentType === "video/mp4"
+          ? await activity.findByLabelText("linked")
+          : await activity.findByRole("img", { name: "linked" });
       expect(linked.closest("a")).toHaveAttribute("href", "https://example.test/report");
       expect(linked.closest("button")).toBeNull();
+      const fileLink =
+        contentType === "video/mp4"
+          ? await activity.findByLabelText("file link")
+          : await activity.findByRole("img", { name: "file link" });
+      expect(fileLink.closest("a")).toHaveAttribute("href", `${filePath}/content`);
+      expect(fileLink.closest("button")).toBeNull();
+      if (contentType === "video/mp4")
+        expect(await activity.findByLabelText(filename, { selector: "video" })).toHaveAttribute(
+          "controls",
+        );
     }
+    if (source === "link" || source === "attachment")
+      expect(recorded.filter(({ path }) => path.startsWith(filePath))).toHaveLength(0);
     fireEvent.click(
       await activity.findByRole("button", {
-        name: contentType === "text/plain" ? filename : `Open ${filename}`,
+        name:
+          source === "image" || (source === "output" && contentType === "image/png")
+            ? `Open ${filename}`
+            : filename,
       }),
     );
-    expect(await screen.findByRole("dialog", { name: filename })).toBeVisible();
+    const viewer = await screen.findByRole("dialog", { name: filename });
+    expect(viewer).toBeVisible();
+    await waitFor(() =>
+      expect(recorded).toContainEqual({ method: "GET", path: filePath, body: undefined }),
+    );
   });
 
   it("shows a pull request an agent links while the ticket is open", async () => {

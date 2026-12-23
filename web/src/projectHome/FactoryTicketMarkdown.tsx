@@ -22,6 +22,7 @@ import { parseMarkdownIntoBlocks } from "streamdown";
 import { unified } from "unified";
 import remarkParse from "remark-parse";
 import remarkGfm from "remark-gfm";
+import type { Element, ElementContent } from "hast";
 import {
   MarkdownLink,
   ProseMarkdown,
@@ -144,7 +145,10 @@ function TicketMarkdownImage({
     <span>{alt || "Attachment unavailable"}</span>
   );
 }
-function TicketMarkdownLink(props: ComponentProps<"a">) {
+function TicketMarkdownLink({
+  openProjectFiles = false,
+  ...props
+}: ComponentProps<"a"> & { openProjectFiles?: boolean }) {
   const projectId = useContext(TicketMediaProjectContext);
   const pullRequests = useContext(TicketPullRequestsContext);
   const reference = pullRequests && parsePullRequestRefHref(props.href);
@@ -167,7 +171,9 @@ function TicketMarkdownLink(props: ComponentProps<"a">) {
   const match = /^\/v1\/projects\/([0-9a-f]{32})\/files\/([0-9a-f]{32})\/content$/.exec(
     typeof marked === "string" ? marked : (props.href ?? ""),
   );
-  return projectId && match?.[1] === projectId && props.title === TEXT_ATTACHMENT_TITLE ? (
+  return projectId &&
+    match?.[1] === projectId &&
+    (props.title === TEXT_ATTACHMENT_TITLE || openProjectFiles) ? (
     <FactoryTicketFileLink projectId={projectId} fileId={match[2]}>
       {props.children}
     </FactoryTicketFileLink>
@@ -178,11 +184,20 @@ function TicketMarkdownLink(props: ComponentProps<"a">) {
     />
   );
 }
+function containsMarkdownImage(node: ElementContent): boolean {
+  return (
+    node.type === "element" && (node.tagName === "img" || node.children.some(containsMarkdownImage))
+  );
+}
 // A linked preview already has an action supplied by its author.
-function TicketMediaLink(props: ComponentProps<"a">) {
+function TicketMediaLink(props: ComponentProps<"a"> & { node?: Element }) {
+  const opensViewer = useContext(ActivityMediaOpensViewer);
   return (
     <ActivityMediaOpensViewer.Provider value={false}>
-      <TicketMarkdownLink {...props} />
+      <TicketMarkdownLink
+        {...props}
+        openProjectFiles={opensViewer && !props.node?.children.some(containsMarkdownImage)}
+      />
     </ActivityMediaOpensViewer.Provider>
   );
 }
