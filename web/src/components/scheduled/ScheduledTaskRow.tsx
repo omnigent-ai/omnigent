@@ -214,7 +214,7 @@ function ScheduledTaskRowContent({
         // inset so the two edges are symmetric. A subtle `hover:bg-muted/40`
         // keeps the full-card hover affordance. Paused rows are NOT dimmed — the
         // title must stay legible (AA); the "Paused" pill is the sole signal.
-        "group relative flex items-center gap-3 rounded-xl border border-border bg-card py-3 pl-4 transition-colors hover:bg-muted/40",
+        "group relative flex flex-wrap items-center gap-3 rounded-xl border border-border bg-card py-3 pl-4 transition-colors hover:bg-muted/40 sm:flex-nowrap",
         !actionsHidden && "pr-12",
       )}
     >
@@ -237,7 +237,7 @@ function ScheduledTaskRowContent({
 
       {watcher.restricted && (
         <div
-          className="relative z-10 max-w-72 text-xs text-muted-foreground"
+          className="relative z-10 basis-full text-xs text-muted-foreground sm:max-w-72 sm:basis-auto"
           onClick={(event) => event.stopPropagation()}
         >
           <FactoryWatcherGuidance />
@@ -430,7 +430,7 @@ function TaskMenuItems({
     <>
       {watcherRestricted && (
         <>
-          <div className="px-2 py-1 text-xs text-muted-foreground">
+          <div className="max-w-72 px-2 py-1 text-xs whitespace-normal text-muted-foreground">
             <FactoryWatcherGuidance />
           </div>
           <Item onSelect={onOpenWatcher}>Open watcher</Item>
