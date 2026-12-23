@@ -4,30 +4,28 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import re
 import threading
 from typing import Any
 
+import httpx
 import pytest
+from PIL import Image
 
 from omnigent.factory import files
-from omnigent.factory import tools as factory_tools
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.tools import FILE_VIEW_MAX_CHARS
 from omnigent.runtime.content_resolver import IMAGE_UNCOMPRESSED_UPLOAD_BYTES
 from omnigent.runtime.mcp_tool_result import mcp_response_from_tool_result
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.routes.sessions import routes_resources
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-from tests._image_fixtures import (
-    _TINY_GIF_BASE64,
-    _TINY_JPEG_BASE64,
-    _TINY_PNG_BASE64,
-    _TINY_WEBP_BASE64,
-)
+from tests._helpers.polling import poll_until_async
 from tests.server.routes.test_factory_identity_sessions import (
     HEADERS,
     _agent_in,
@@ -269,8 +267,14 @@ async def test_file_view_pages_long_text_and_leaves_other_files_unread(
         return original_get(store, key)
 
     monkeypatch.setattr(LocalArtifactStore, "get", recorded_get)
-    failed, first = await _call(client, agent, "file_view", parse_json=False, file_id=saved["id"])
-    assert not failed and f'"next_offset": {FILE_VIEW_MAX_CHARS}' in first, first[:300]
+    page = await _rpc(
+        client, agent, "tools/call", {"name": "file_view", "arguments": {"file_id": saved["id"]}}
+    )
+    assert page.status_code == 200
+    # Ordinary text retains its single buffered response and Content-Length.
+    assert "content-length" in page.headers
+    first = page.json()["result"]["content"][0]["text"]
+    assert f'"next_offset": {FILE_VIEW_MAX_CHARS}' in first, first[:300]
     assert _fenced(first).split("\n\n", 1)[1] == "a" * FILE_VIEW_MAX_CHARS
     failed, rest = await _call(
         client,
@@ -297,46 +301,27 @@ async def test_file_view_pages_long_text_and_leaves_other_files_unread(
     assert binary.json()["id"] not in read_keys
 
 
-@pytest.mark.parametrize(
-    ("media_type", "image_data"),
-    [
-        ("image/png", _TINY_PNG_BASE64),
-        ("image/jpeg", _TINY_JPEG_BASE64),
-        ("image/gif", _TINY_GIF_BASE64),
-        ("image/webp", _TINY_WEBP_BASE64),
-    ],
-)
 async def test_file_view_carries_images_through_the_native_mcp_transport(
     client_for: Any,  # noqa: F811
     db_uri: str,
-    media_type: str,
-    image_data: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The gateway's string output becomes metadata and a visible native MCP image."""
-    gate = asyncio.Semaphore(1)
-    awaiting_admission = asyncio.Event()
-    encoded_threads: list[int] = []
-    original_encode = factory_tools.encode_mcp_image_result
-
-    def admission() -> asyncio.Semaphore:
-        awaiting_admission.set()
-        return gate
-
-    def encode(*args: Any, **kwargs: Any) -> str:
-        encoded_threads.append(threading.get_ident())
-        return original_encode(*args, **kwargs)
-
-    monkeypatch.setattr(factory_tools, "image_admission_gate", admission)
-    monkeypatch.setattr(factory_tools, "encode_mcp_image_result", encode)
+    """Near-limit images reach HTTP clients without a whole-payload loop encode."""
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id = await _project(client, db_uri)
     agent = _agent_in(db_uri, project_id)
-    image_bytes = base64.b64decode(image_data)
+    buffer = io.BytesIO()
+    Image.new("RGB", (1280, 1360)).save(buffer, format="PNG", compress_level=0)
+    image_bytes = buffer.getvalue()
+    assert (
+        0.99 * IMAGE_UNCOMPRESSED_UPLOAD_BYTES
+        < len(image_bytes)
+        <= IMAGE_UNCOMPRESSED_UPLOAD_BYTES
+    )
     uploaded = await client.post(
         f"/v1/projects/{project_id}/files",
-        files={"file": ("capture." + media_type.split("/")[1], image_bytes, media_type)},
+        files={"file": ("capture.png", image_bytes, "image/png")},
         headers=HEADERS,
     )
     assert uploaded.status_code == 201, uploaded.text
@@ -349,15 +334,78 @@ async def test_file_view_carries_images_through_the_native_mcp_transport(
         return original_get(store, key)
 
     monkeypatch.setattr(LocalArtifactStore, "get", recorded_get)
-    async with asyncio.TaskGroup() as tasks:
-        async with gate:
-            pending = tasks.create_task(_call(client, agent, "file_view", file_id=file_id))
-            await asyncio.wait_for(awaiting_admission.wait(), timeout=10)
+    encoded_strings: list[tuple[int, int]] = []
+    original_escape = json.encoder.encode_basestring_ascii
+
+    def escape(text: str) -> str:
+        encoded_strings.append((threading.get_ident(), len(text)))
+        return original_escape(text)
+
+    monkeypatch.setattr(json.encoder, "encode_basestring_ascii", escape)
+    body_sizes: list[int] = []
+    started, finished = asyncio.Event(), asyncio.Event()
+    app = client._transport.app
+
+    async def observe(scope: Any, receive: Any, send: Any) -> None:
+        async def record(message: Any) -> None:
+            if message["type"] == "http.response.body":
+                body_sizes.append(len(message.get("body", b"")))
+                started.set()
+                if not message.get("more_body", False):
+                    finished.set()
+            await send(message)
+
+        await app(scope, receive, record)
+
+    async def probe() -> int:
+        await started.wait()
+        completed = 0
+        while not finished.is_set():
+            health = await client.get("/health")
+            assert health.status_code == 200
+            if not finished.is_set():
+                completed += 1
+            await asyncio.sleep(0)
+        return completed
+
+    # Hold every permit of the session-upload gate, without replacing either helper.
+    # Isolate the lazy gate's loop binding from other tests.
+    monkeypatch.setattr(routes_resources, "_image_compression_gate", None)
+    gate = routes_resources._get_image_compression_gate()
+    permits = 0
+    while not gate.locked():
+        await gate.acquire()
+        permits += 1
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=observe),
+            base_url="http://test",
+            headers={"Accept-Encoding": "identity"},
+        ) as observed,
+        asyncio.TaskGroup() as tasks,
+    ):
+        try:
+            pending = tasks.create_task(
+                _rpc(
+                    observed,
+                    agent,
+                    "tools/call",
+                    {"name": "file_view", "arguments": {"file_id": file_id}},
+                )
+            )
+            await poll_until_async(lambda: bool(gate._waiters))
             assert not pending.done()
-            assert encoded_threads == []
             assert file_id not in read_keys
-        failed, envelope = await asyncio.wait_for(pending, timeout=10)
-    assert not failed, envelope
+            responsiveness = tasks.create_task(probe())
+        finally:
+            for _ in range(permits):
+                gate.release()
+        http_response = await asyncio.wait_for(pending, timeout=30)
+        assert await asyncio.wait_for(responsiveness, timeout=10) > 0
+    assert http_response.status_code == 200
+    result = http_response.json()["result"]
+    assert result["isError"] is False
+    envelope = json.loads(result["content"][0]["text"])
     response = mcp_response_from_tool_result(envelope)
     assert response["isError"] is False
     blocks = response["content"]
@@ -366,11 +414,14 @@ async def test_file_view_carries_images_through_the_native_mcp_transport(
     assert json.loads(_fenced(metadata["text"]))["file"]["id"] == file_id
     assert image == {
         "type": "image",
-        "mimeType": media_type,
-        "data": image_data,
+        "mimeType": "image/png",
+        "data": base64.b64encode(image_bytes).decode("ascii"),
     }
-    assert len(encoded_threads) == 1
-    assert encoded_threads[0] != threading.get_ident()
+    # Observe the actual JSON encoder and ASGI wire, rather than a tool method.
+    loop_thread = threading.get_ident()
+    assert max(size for thread, size in encoded_strings if thread == loop_thread) <= 65_536
+    assert any(thread != loop_thread and size > 6_000_000 for thread, size in encoded_strings)
+    assert len(body_sizes) > 100 and max(body_sizes) <= 100_000
     assert file_id in read_keys
 
     other_project = await _project(client, db_uri)

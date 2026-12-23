@@ -24,7 +24,7 @@ from typing import Any, cast
 
 import httpx
 import pytest
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, StreamingResponse
 
 from omnigent.policies.types import EvaluationContext, PolicyResult
 from omnigent.runtime import _globals, telemetry
@@ -140,7 +140,15 @@ class _Call:
                 agent_store=object(),  # type: ignore[arg-type]
                 runner_router=None,
             )
-        body = bytes(response.body)
+        if isinstance(response, StreamingResponse):
+            body = b"".join(
+                [
+                    chunk.encode() if isinstance(chunk, str) else bytes(chunk)
+                    async for chunk in response.body_iterator
+                ]
+            )
+        else:
+            body = bytes(response.body)
         return body, json.loads(body)
 
 
@@ -203,6 +211,25 @@ async def test_parses_when_a_tool_result_policy_can_see_the_result(
     assert payload["result"]["content"][0]["text"] == _OUTPUT.upper()
     assert call.parses == 1
     assert [content for _, content in call.tool_results] == [{"result": _OUTPUT}]
+
+
+async def test_large_result_streams_after_policy_transformation(
+    monkeypatch: pytest.MonkeyPatch, db_uri: str
+) -> None:
+    """Chunk boundaries preserve escaped Unicode, policy rewrites and tool errors."""
+    output = ("a" * 16_383 + '\U0001f600"\\\n') * 5
+    call = _Call(monkeypatch, db_uri, _spec(_upper_policy([PhaseSelector(Phase.TOOL_RESULT)])))
+    reply = bytes(JSONResponse({"result": {"output": output}, "isError": True}).body)
+
+    _body, payload = await call.run(reply)
+
+    assert payload == {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "result": {"content": [{"type": "text", "text": output.upper()}], "isError": True},
+    }
+    assert call.parses == 1
+    assert [content for _, content in call.tool_results] == [{"result": output}]
 
 
 async def test_parses_when_content_capture_is_on(
