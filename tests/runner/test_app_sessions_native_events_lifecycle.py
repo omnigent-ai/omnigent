@@ -3745,16 +3745,18 @@ async def test_events_interrupt_on_antigravity_native_checks_agy_after_the_turn_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("control", ["interrupt", "stop_session"])
-async def test_antigravity_stop_after_natural_completion_does_not_mark_interrupted(
+async def test_antigravity_stop_with_ambiguous_completion_does_not_mark_interrupted(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, control: str
 ) -> None:
-    """A finished agy turn may still have an open runner stream when Stop arrives."""
+    """Idle alone cannot prove the accepted input has finished while its stream is open."""
     from omnigent.harnesses.antigravity_native import bridge as antigravity_native_bridge
+    from omnigent.runner import app as runner_app_module
     from omnigent.runner.app import _session_histories_ref
     from tests.runner.conftest import _BlockingHarnessClient, _sse
 
     conv_id = uuid.uuid4().hex
     monkeypatch.setattr(antigravity_native_bridge, "_BRIDGE_ROOT", tmp_path / "agy-bridge")
+    monkeypatch.setattr(runner_app_module, "_launch_native_terminal", AsyncMock(return_value=True))
 
     class _FinishedHarness(_BlockingHarnessClient):
         async def post(self, url: str, *, json: dict[str, Any], timeout: Any = None) -> Any:
@@ -3798,7 +3800,7 @@ async def test_antigravity_stop_after_natural_completion_does_not_mark_interrupt
         await asyncio.wait_for(harness.post_seen.wait(), timeout=5)
         turn = app.state.active_turns[conv_id]
         stopped = await client.post(f"/v1/sessions/{conv_id}/events", json={"type": control})
-        assert stopped.status_code == 204, stopped.text
+        assert stopped.status_code == 503, stopped.text
         assert not turn.done()
         assert conv_id not in app.state.interrupted_sessions
         harness._gate.set()
@@ -6860,3 +6862,150 @@ async def test_events_stop_session_during_delivery_cancels_the_turn(
     assert "failed" not in statuses, events
     assert "idle" in statuses
     assert session_id not in app.state.interrupted_sessions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_resync", [False, True])
+async def test_antigravity_stop_during_admitted_unstarted_turn_is_not_acknowledged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, during_resync: bool
+) -> None:
+    """Headers do not prove an admitted input has reached the native executor."""
+    from collections.abc import AsyncIterator
+
+    from omnigent.inner.antigravity_native_executor import AntigravityNativeExecutor, _AgyRunStatus
+    from omnigent.inner.executor import TurnComplete
+    from omnigent.runner import app as runner_app_module
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import MessageEvent
+
+    conv_id = uuid.uuid4().hex
+    confirmation_started, release_confirmation = threading.Event(), threading.Event()
+    resync_started, release_resync = threading.Event(), threading.Event()
+    status_lock = threading.Lock()
+    metadata_started, release_metadata = asyncio.Event(), asyncio.Event()
+    headers_received, release_stream = asyncio.Event(), asyncio.Event()
+    deliveries: list[str] = []
+    executor = AntigravityNativeExecutor(bridge_dir=tmp_path)
+
+    def read_status(**_kwargs: Any) -> _AgyRunStatus:
+        with status_lock:
+            is_resync = confirmation_started.is_set()
+            (resync_started if is_resync else confirmation_started).set()
+        assert (release_resync if is_resync else release_confirmation).wait(5)
+        return _AgyRunStatus(running=False, user_input_at=None)
+
+    async def run_turn(**_kwargs: Any) -> AsyncIterator[Any]:
+        deliveries.append("delivered")
+        yield TurnComplete()
+
+    monkeypatch.setattr(executor, "_read_agy_run_status", read_status)
+    monkeypatch.setattr(executor, "run_turn", run_turn)
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key=conv_id)
+    adapter._executor = executor
+    harness_app = adapter.build()
+    harness_app.state.conversation_id = conv_id
+    harness_app.state.harness_auth_token = "test-token"
+
+    async def labels(**_kwargs: Any) -> dict[str, str]:
+        metadata_started.set()
+        await release_metadata.wait()
+        return {}
+
+    monkeypatch.setattr(runner_app_module, "_session_labels_for_runner_spawn", labels)
+    monkeypatch.setattr(runner_app_module, "_launch_native_terminal", AsyncMock(return_value=True))
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=harness_app),
+        base_url="http://harness",
+        headers={"Authorization": "Bearer test-token"},
+    ) as harness_http:
+
+        class Harness(_ScriptedHarnessClient):
+            def __init__(self) -> None:
+                super().__init__([])
+
+            async def post(self, url: str, *, json: dict[str, Any], timeout: Any = None) -> Any:
+                return await harness_http.post(url, json=json, timeout=timeout)
+
+            @contextlib.asynccontextmanager
+            async def stream(
+                self, method: str, url: str, *, json: dict[str, Any], timeout: Any
+            ) -> AsyncIterator[Any]:
+                del method, url, timeout
+                request = MessageEvent.model_validate(json).to_create_request()
+                response = await adapter._start_or_inject_turn(request, session_id=conv_id)
+                assert response.status_code == 200
+                headers_received.set()
+
+                class Stream:
+                    status_code = 200
+
+                    async def aiter_text(self) -> AsyncIterator[str]:
+                        await release_stream.wait()
+                        async for chunk in response.body_iterator:
+                            yield chunk.decode() if isinstance(chunk, bytes) else chunk
+
+                try:
+                    yield Stream()
+                finally:
+                    await response.body_iterator.aclose()
+
+        harness = Harness()
+        spec = _harness_spec("antigravity-native")
+
+        async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+            return spec
+
+        app = create_runner_app(
+            process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+            spec_resolver=resolver,
+            server_client=NullServerClient(),  # type: ignore[arg-type]
+        )
+        async with _runner_client(app) as client:
+            created = await client.post(
+                "/v1/sessions",
+                json={"session_id": conv_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+            )
+            assert created.status_code == 201
+            sent = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={"type": "message", "role": "user", "content": "hello"},
+            )
+            assert sent.status_code == 202
+            await asyncio.wait_for(metadata_started.wait(), 5)
+            turn = app.state.active_turns[conv_id]
+            stop = asyncio.create_task(
+                client.post(f"/v1/sessions/{conv_id}/events", json={"type": "interrupt"})
+            )
+            resync: asyncio.Task[None] | None = None
+            try:
+                assert await asyncio.to_thread(confirmation_started.wait, 5)
+                release_metadata.set()
+                await asyncio.wait_for(headers_received.wait(), 5)
+                assert adapter._in_flight and not deliveries
+                # Let the runner consume the headers before the interrupt response.
+                await asyncio.sleep(0)
+                if during_resync:
+                    resync = asyncio.create_task(
+                        app.state.resync_turn_state(conv_id, "verdict_delivery_channel_dead")
+                    )
+                    assert await asyncio.to_thread(resync_started.wait, 5)
+                release_confirmation.set()
+                stopped = await asyncio.wait_for(stop, 5)
+                assert stopped.status_code == 503
+                if during_resync:
+                    release_resync.set()
+                    assert resync is not None
+                    await asyncio.wait_for(resync, 5)
+                else:
+                    release_stream.set()
+                    await asyncio.wait_for(turn, 5)
+                    assert deliveries == ["delivered"]
+            finally:
+                release_confirmation.set()
+                release_resync.set()
+                release_metadata.set()
+                release_stream.set()
+                await asyncio.gather(
+                    stop, turn, *([resync] if resync else []), return_exceptions=True
+                )
