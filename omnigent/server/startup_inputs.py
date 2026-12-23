@@ -251,9 +251,7 @@ async def restore_pending_inputs(
     """
     delivery_enabled = store.saved_message_delivery_enabled
     saved_inputs = (
-        await asyncio.to_thread(
-            store.list_pending_inputs_by_status, session_id, statuses=("incomplete",)
-        )
+        await asyncio.to_thread(store.list_pending_inputs_by_status, session_id)
         if delivery_enabled is not None and delivery_enabled()
         else await asyncio.to_thread(store.list_pending_inputs, session_id)
     )

@@ -1436,7 +1436,9 @@ def test_flag_off_settlement_keeps_the_original_statement_budget(db_uri):
         for statement in statements
         if statement.lstrip().upper().startswith(("SELECT", "INSERT", "UPDATE", "DELETE"))
     ]
-    assert len(data_statements) == 5, data_statements
+    # MySQL and MariaDB pre-read labels before the atomic upsert.
+    expected_statements = 6 if store._conv_engine.dialect.name in ("mysql", "mariadb") else 5
+    assert len(data_statements) == expected_statements, data_statements
     assert store.get_item(conversation.id, queued.id) is None
     assert store.list_pending_inputs(conversation.id) == [submitted]
     assert store.get_labels(conversation.id, (STARTUP_LABEL,)) == {STARTUP_LABEL: "cancelled"}
