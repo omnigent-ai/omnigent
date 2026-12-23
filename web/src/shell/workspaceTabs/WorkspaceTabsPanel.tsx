@@ -796,24 +796,17 @@ function WorkspaceTabsPanelImpl({
     };
   };
 
-  /** A recent place as the new-tab page lists it: the open tab's own title, or the place's. */
+  /** A recent (closed) place as the new-tab page lists it, titled from the place. */
   const recentOf = (recent: RecentPlace): NewTabRecent => {
-    const openTab = recent.openTabId === undefined ? undefined : store.findTab(recent.openTabId);
-    const title = openTab
-      ? titleOf(openTab)
-      : (() => {
-          const placed = placeTitle(recent.place, {
-            otherFilePaths: filePaths,
-            agentName:
-              recent.place.kind === "agent"
-                ? agentLabels[subagentTabId(recent.place.id)]
-                : undefined,
-            chatTitle: recent.place.kind === "chat" ? "Side chat" : undefined,
-            spaceName: spaceTabs.nameOf(recent.place),
-            connecting: false,
-          });
-          return { ...placed, icon: PLACE_ICONS[placed.icon] };
-        })();
+    const placed = placeTitle(recent.place, {
+      otherFilePaths: filePaths,
+      agentName:
+        recent.place.kind === "agent" ? agentLabels[subagentTabId(recent.place.id)] : undefined,
+      chatTitle: recent.place.kind === "chat" ? "Side chat" : undefined,
+      spaceName: spaceTabs.nameOf(recent.place),
+      connecting: false,
+    });
+    const title = { ...placed, icon: PLACE_ICONS[placed.icon] };
     const path =
       recent.place.kind === "files" && recent.place.path !== undefined
         ? recent.place.path
