@@ -46,10 +46,12 @@ async def test_default_startup_preserves_other_middleware(
             to_thread.current_default_thread_limiter().total_tokens,
         ) == (
             [
+                "_RejectAgentBrowserMiddleware",
                 "_RejectInternalPathsMiddleware",
                 "ProjectSessionAccessMiddleware",
                 "PublicSharingPolicyMiddleware",
                 "AccountAuthorityMiddleware",
+                "ForeignSessionWriteMiddleware",
                 "_HttpMetricsMiddleware",
                 "WebSocketOriginMiddleware",
                 "_WebSocketMetricsMiddleware",

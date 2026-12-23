@@ -142,6 +142,7 @@ function renderView(
     active = true,
     onCommentOnFile,
     position,
+    commentSelection,
     registerLeaveGuard,
     permissionLevel,
     keyboardTarget,
@@ -153,6 +154,7 @@ function renderView(
       | "active"
       | "onCommentOnFile"
       | "position"
+      | "commentSelection"
       | "registerLeaveGuard"
       | "keyboardTarget"
     > & {
@@ -200,6 +202,7 @@ function renderView(
           },
         }}
         position={position}
+        commentSelection={commentSelection}
         registerLeaveGuard={registerLeaveGuard}
         keyboardTarget={keyboardTarget}
       />
@@ -326,16 +329,25 @@ describe("Files tab", () => {
     );
   });
 
-  it("prefers the tab's own citation and passes its leave guard and linked comment to the viewer", () => {
+  it("prefers the tab's own citation and passes its leave guard, comments and selection to the viewer", () => {
     const citation = { line: 9 };
     const registerLeaveGuard = vi.fn(() => () => {});
+    const commentSelection = {
+      id: "selection-1",
+      path: "a.ts",
+      start_index: 0,
+      end_index: 4,
+      anchor_content: "code",
+      text: "code",
+    };
     renderView(
       { kind: "files", path: "a.ts", line: { start: 3 }, comment: "c1" },
-      { position: citation, registerLeaveGuard },
+      { position: citation, registerLeaveGuard, commentSelection },
     );
     expect(captured.viewer!.position).toBe(citation);
     expect(captured.viewer!.registerLeaveGuard).toBe(registerLeaveGuard);
     expect(captured.viewer!.commentId).toBe("c1");
+    expect(captured.viewer!.commentSelection).toBe(commentSelection);
   });
 
   it("opens a comment's thread in the same tab, as a comment link does", () => {
@@ -362,7 +374,7 @@ describe("Files tab", () => {
     expect(fileTab.onOpen).toHaveBeenCalledWith({ place: { kind: "files" } }, { opener: "user" });
   });
 
-  it("shows every file from the path's /, rooting the tree back only once the list shows", async () => {
+  it("shows every file in the Files tab from the path's root, once the tab leaves the file", async () => {
     rememberBrowseLocation("conv_1", "/work/repo/src");
     const files = renderView({ kind: "files", path: "src/a.ts" });
     // The reader keeps their unsaved edits: the file and the tree's folder stay.
@@ -374,16 +386,9 @@ describe("Files tab", () => {
     await act(() => captured.viewer!.onShowAllFiles!());
     expect(rememberedBrowseLocation("conv_1")).toBeNull();
     cleanup();
-    // A file tab opens the Files tab, whose own unsaved edits may keep it on its file.
-    rememberBrowseLocation("conv_1", "/work/repo/src");
-    const fileTab = renderView({ kind: "files", path: "b.ts" }, { filesTab: false });
-    fileTab.onOpen.mockResolvedValueOnce(false);
-    await act(() => captured.viewer!.onShowAllFiles!());
-    expect(fileTab.onOpen).toHaveBeenCalledWith({ place: { kind: "files" } }, { opener: "user" });
-    expect(rememberedBrowseLocation("conv_1")).toBe("/work/repo/src");
-    fileTab.onOpen.mockResolvedValueOnce(true);
-    await act(() => captured.viewer!.onShowAllFiles!());
-    expect(rememberedBrowseLocation("conv_1")).toBeNull();
+    // A tab of its own for one file has no list to return to, so its path has no root.
+    renderView({ kind: "files", path: "b.ts" }, { filesTab: false });
+    expect(captured.viewer!.onShowAllFiles).toBeUndefined();
   });
 
   it("hides and shows the tree from the viewer's toolbar, and remembers it on this device", async () => {

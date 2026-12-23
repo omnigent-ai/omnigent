@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import enum
 import functools
 import logging
 import math
@@ -25,6 +26,7 @@ from fastapi.responses import JSONResponse
 
 from omnigent._wrapper_labels import ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE, WRAPPER_LABEL_KEY
 from omnigent.debug_logging import runner_primary_session_id
+from omnigent.errors import ErrorCode
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.inner.native_attachments import FRAMEWORK_NOTICE_BLOCK_TYPE
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
@@ -94,6 +96,30 @@ _SUBAGENT_DELIVERY_SUPERSEDED_DISPATCH = "superseded_dispatch"
 # ``sys_read_inbox`` drain writes once it has consumed that turn's result.
 SUBAGENT_DISPATCH_ID_LABEL_KEY = "omnigent.subagent.dispatch_id"
 SUBAGENT_DELIVERED_ID_LABEL_KEY = "omnigent.subagent.delivered_id"
+
+# ``data.origin`` of a deferred wake that names its
+# actor. The server records such a wake as a notice, without running it, once that actor
+# can no longer edit the session, and answers with ``DEFERRED_WAKE_NOT_RUN_KEY`` set.
+DEFERRED_WAKE_ORIGIN = "deferred_wake"
+DEFERRED_WAKE_NOT_RUN_KEY = "actor_without_edit"
+
+
+class WakeOutcome(enum.Enum):
+    """How the server answered a wake POST."""
+
+    DELIVERED = "delivered"
+    # Recorded as a notice and not run: the actor it names can no longer edit the session.
+    NOT_RUN = "not_run"
+    FAILED = "failed"
+
+
+def wake_response_not_run(resp: httpx.Response) -> bool:
+    """Whether the server recorded a deferred wake as a notice instead of running it."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return False
+    return isinstance(body, dict) and body.get(DEFERRED_WAKE_NOT_RUN_KEY) is True
 
 
 # Bounded retry budget for the sub-agent wake POST. The wake is the sole
@@ -1370,6 +1396,12 @@ def _wake_post_is_retryable(exc: httpx.HTTPError) -> bool:
         # Transport failure — the POST may never have reached Omnigent.
         return True
     status_code = exc.response.status_code
+    if status_code == 409:
+        try:
+            if exc.response.json().get("error", {}).get("code") == ErrorCode.MANAGED_LAUNCH_FAILED:
+                return False
+        except (ValueError, AttributeError):
+            pass
     if status_code >= 500:
         return True
     return status_code in _WAKE_POST_TRANSIENT_4XX
@@ -1383,6 +1415,26 @@ async def _deliver_subagent_wake_post(
     created_by: str | None = None,
     stable_id: str | None = None,
 ) -> bool:
+    """
+    POST a sub-agent wake notice; see :func:`_post_subagent_wake`.
+
+    :returns: ``True`` unless every attempt failed; a wake recorded as not run
+        counts as delivered, so it is never resent.
+    """
+    outcome = await _post_subagent_wake(
+        server_client, parent_id, notice, created_by=created_by, stable_id=stable_id
+    )
+    return outcome is not WakeOutcome.FAILED
+
+
+async def _post_subagent_wake(
+    server_client: httpx.AsyncClient,
+    parent_id: str,
+    notice: str,
+    *,
+    created_by: str | None = None,
+    stable_id: str | None = None,
+) -> WakeOutcome:
     """
     POST a sub-agent wake notice with a bounded retry on transient failure.
 
@@ -1403,8 +1455,10 @@ async def _deliver_subagent_wake_post(
         turn, if known.
     :param stable_id: The trigger's identity, reused across redelivery calls. If omitted,
         one identity is allocated for this call's retry loop.
-    :returns: ``True`` if a 2xx was confirmed, ``False`` if every attempt
-        failed (transport error, timeout, or non-2xx response).
+    :returns: ``DELIVERED`` if a 2xx was confirmed, ``NOT_RUN`` if the server
+        recorded the wake as a notice because its actor lost edit access, and
+        ``FAILED`` if every attempt failed (transport error, timeout, or non-2xx
+        response).
     """
     from omnigent.util.http_retry import wait_out_rate_limits
 
@@ -1424,6 +1478,11 @@ async def _deliver_subagent_wake_post(
                             "role": "user",
                             "stable_id": stable_id,
                             "content": [{"type": "input_text", "text": notice}],
+                            **(
+                                {"origin": DEFERRED_WAKE_ORIGIN}
+                                if attribution_created_by is not None
+                                else {}
+                            ),
                         },
                         **(
                             {"created_by": attribution_created_by}
@@ -1454,11 +1513,13 @@ async def _deliver_subagent_wake_post(
                     _WAKE_POST_RATE_LIMIT_BUDGET_S,
                     extra={"session_id": runner_primary_session_id()},
                 )
-                return False
+                return WakeOutcome.FAILED
             # Treat a non-2xx RESPONSE (e.g. a genuine 503 JSONResponse) as a
             # failure — httpx does not raise on status by itself.
             resp.raise_for_status()
-            return True
+            if attribution_created_by is not None and wake_response_not_run(resp):
+                return WakeOutcome.NOT_RUN
+            return WakeOutcome.DELIVERED
         except (TimeoutError, httpx.HTTPError) as exc:
             if (
                 attribution_created_by is not None
@@ -1485,13 +1546,13 @@ async def _deliver_subagent_wake_post(
                 extra={"session_id": runner_primary_session_id()},
             )
             if last_attempt or not retryable:
-                return False
+                return WakeOutcome.FAILED
             delay_s = min(
                 _WAKE_POST_RETRY_BASE_DELAY_S * (2 ** (attempt - 1)),
                 _WAKE_POST_RETRY_MAX_DELAY_S,
             )
             await _wake_retry_sleep(delay_s)
-    return False
+    return WakeOutcome.FAILED
 
 
 def _subagent_delivery_not_confirmed_response(
