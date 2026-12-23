@@ -532,7 +532,7 @@ export function TicketCardActivity({ status }: { status: TicketCardStatus | null
       aria-label={label}
       data-testid="factory-card-activity"
       data-activity={activity.kind}
-      className="mt-1 inline-flex size-4 shrink-0 items-center justify-center"
+      className="inline-flex size-4 shrink-0 items-center justify-center"
     >
       {activity.kind === "running" ? (
         <RunningDot className="size-3.5" />
