@@ -19,7 +19,7 @@ vi.mock("@/lib/pullRequestRpc", async (importOriginal) =>
 
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
-import { UNFOCUSED_POLL_PAUSE_MS } from "@/lib/githubPollFocus";
+import { UNFOCUSED_POLL_PAUSE_MS, githubPollFocus } from "@/lib/githubPollFocus";
 import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
 import type { ReviewThreadsPage } from "@/lib/pullRequestReviewThreads";
 import { usePullRequestReviewThreads } from "./usePullRequestReviewThreads";
@@ -35,6 +35,8 @@ const page: ReviewThreadsPage = {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  // The mocked pause is shared across the file: each test starts with a fresh one.
+  githubPollFocus.resetForTests();
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
