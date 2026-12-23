@@ -4555,6 +4555,14 @@ async def _create_fork_replacement_session(
         # close the live terminal it now owns.
         if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500:
             await _discard_unplaced_fork(client, new_session_id)
+            if rewind and exc.response.status_code == 404:
+                # The source no longer has the terminal: an earlier transfer, whose result
+                # was lost, probably gave it to another fork. Do not carry on as if it had not.
+                raise _TerminalAlreadyMoved(old_session_id) from exc
+            raise
+        if isinstance(exc, httpx.ConnectError | httpx.ConnectTimeout | httpx.PoolTimeout):
+            # Never delivered, so nothing moved and the fork can go.
+            await _discard_unplaced_fork(client, new_session_id)
             raise
         if rewind:
             raise _AmbiguousTerminalTransfer(new_session_id) from exc
@@ -4566,6 +4574,13 @@ async def _create_fork_replacement_session(
             client, old_session_id=old_session_id, new_session_id=new_session_id, rekey_old=rewind
         )
     return new_session_id
+
+
+class _TerminalAlreadyMoved(Exception):
+    """The source session no longer has the terminal a rewind meant to move."""
+
+    def __init__(self, old_session_id: str) -> None:
+        super().__init__(f"{old_session_id} no longer owns the terminal")
 
 
 class _AmbiguousTerminalTransfer(Exception):
@@ -4965,6 +4980,15 @@ async def _rotate_session_for_rewind(
             "terminal; check it, or rewind again. old_session=%s",
             dedupe.rewind_halted,
             exc.new_session_id,
+            session_id,
+            extra={"session_id": session_id},
+        )
+    except _TerminalAlreadyMoved:
+        dedupe.rewind_halted = f"{session_id} no longer owns the terminal"
+        _logger.error(
+            "Claude /rewind halted forwarding: %s, so an earlier transfer probably moved it "
+            "to another fork. Check the newest fork of this session. old_session=%s",
+            dedupe.rewind_halted,
             session_id,
             extra={"session_id": session_id},
         )

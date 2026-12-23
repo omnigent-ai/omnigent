@@ -257,9 +257,11 @@ implements them separately, so a fix for one harness does not reach the others.
   to before the first prompt continues in an empty fork of the same session,
   shared as it is. Rewinding only the code or summarizing is not a rewind. Needs
   the server feature `terminal_rewind_continuation`; off, or on an older server,
-  a rewind is left as it was. If the terminal transfer's result is lost, the
-  session stops forwarding (a runner restart forwards again) until a new rewind
-  or a manual fix. To drive it: in the session's Terminal run `/rewind`, pick a
+  a rewind is left as it was. If the terminal transfer's result is lost, or a
+  repeated rewind finds the terminal already moved, the session stops forwarding
+  and logs an error until someone checks which fork owns the terminal; another
+  rewind does not clear it, and a runner restart forwards again, so check the
+  newest fork first. To drive it: in the session's Terminal run `/rewind`, pick a
   message, choose Restore conversation and confirm, then send the next prompt.
   Check that the chat moves to a new session holding history up to that point and
   the new prompt, and that the old session shows a notice linking to it. Cancelling

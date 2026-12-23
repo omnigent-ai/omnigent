@@ -94,6 +94,9 @@ class _Server:
         self.lose_transfer_response = lose_transfer_response
         # The transfer answers 429 this many times before it is acted on.
         self.transfer_rate_limits = 0
+        # Status of a refused transfer, and whether it fails before reaching the server.
+        self.refuse_status = 409
+        self.transfer_connect_error = False
         # Paged answers for "the items just before the rewound prompt", by the ``after`` asked
         # for; the key ``"*"`` is the first page. Replaces ``items_before`` when set.
         self.items_before_pages: dict[str, dict[str, Any]] | None = None
@@ -156,8 +159,10 @@ class _Server:
             if self.transfer_rate_limits:
                 self.transfer_rate_limits -= 1
                 return httpx.Response(429, headers={"Retry-After": "0"}, json={})
+            if self.transfer_connect_error:
+                raise httpx.ConnectError("could not connect", request=request)
             if self.refuse_transfer:
-                return httpx.Response(409, json={})
+                return httpx.Response(self.refuse_status, json={})
             if self.lose_transfer_response:
                 raise httpx.ReadTimeout("response lost", request=request)
             return httpx.Response(200, json={})
@@ -1116,3 +1121,42 @@ async def test_second_rewind_into_history_a_continuation_copied_is_placed_by_its
 
     fork = next(body for _, path, body in server.calls if path.endswith("/fork"))
     assert fork["up_to_response_id"] == "resp_first"
+
+
+@pytest.mark.asyncio
+async def test_connection_failure_before_the_transfer_was_sent_removes_the_fork_without_halting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transfer that never reached the server moved nothing: no halt, the fork goes."""
+    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [_REWORDED])
+    dedupe = forwarder._ForwardDedupeState()
+    server = _Server()
+    server.transfer_connect_error = True
+
+    assert await _rotate(server, bridge_dir, state, dedupe) is None
+
+    assert dedupe.rewind_halted is None
+    assert ("DELETE", "/v1/sessions/conv_fork") in server.paths()
+
+
+@pytest.mark.asyncio
+async def test_a_transfer_the_source_can_no_longer_make_halts_instead_of_resuming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    After a restart the same rewind is found again, but an earlier fork owns the terminal.
+
+    The second transfer from the source is answered 404. That is not a plain refusal: the
+    new fork is removed, and forwarding stays halted rather than carrying on with the old
+    session while the first fork owns the terminal.
+    """
+    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [_REWORDED])
+    dedupe = forwarder._ForwardDedupeState()
+    server = _Server(refuse_transfer=True)
+    server.refuse_status = 404
+
+    assert await _rotate(server, bridge_dir, state, dedupe) is None
+
+    assert dedupe.rewind_halted is not None
+    assert ("DELETE", "/v1/sessions/conv_fork") in server.paths()
+    assert read_active_session_id(bridge_dir) != "conv_fork"
