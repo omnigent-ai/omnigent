@@ -1,4 +1,5 @@
 // Guards Factory Team editing, permissions and role-session navigation.
+import { toast } from "sonner";
 import type * as SidebarData from "@/hooks/useSidebarData";
 import type * as NewChatModule from "@/shell/NewChatDialog";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -8,7 +9,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
-import { factoryKeys, startIdentitySession, type FactoryWorkRules } from "@/lib/factoryApi";
+import {
+  factoryKeys,
+  previousSessionHref,
+  startIdentitySession,
+  type FactoryWorkRules,
+} from "@/lib/factoryApi";
 import { SLICE_KEY_HEADER } from "@/lib/routingKey";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import {
@@ -2435,8 +2441,53 @@ describe("the Factory Team", () => {
     expect(sliceKeys[1]).toBe("host-key");
   });
 
+  it.each([false, true])("explains a fresh Lead session with previous=%s", async (previous) => {
+    const notice = "Started a new session because the previous session is no longer resumable.";
+    const info = vi.spyOn(toast, "info").mockReturnValue("fresh-session");
+    try {
+      serve({
+        owned: true,
+        override: (method, path) => {
+          if (method === "POST" && path === `${PROJECT}/identities/orchestrator/session`) {
+            return [
+              200,
+              {
+                identity_id: "orchestrator",
+                session_id: NEW_SESSION,
+                created: true,
+                ...(previous && { previous_session_id: LIVE_SESSION, session_notice: notice }),
+              },
+            ];
+          }
+          return undefined;
+        },
+      });
+      await startIdentitySession(PROJECT_ID, "orchestrator");
+      if (previous) {
+        expect(info).toHaveBeenCalledWith(notice, {
+          action: { label: "Open previous session", onClick: expect.any(Function) },
+        });
+      } else {
+        // A plain first start needs no notice.
+        expect(info).not.toHaveBeenCalled();
+      }
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  it("links the previous session under the deployment base path", () => {
+    window.__OMNIGENT_BASE_PATH__ = "/proxy/6767";
+    try {
+      expect(previousSessionHref("conv 1")).toBe("/proxy/6767/c/conv%201");
+    } finally {
+      delete window.__OMNIGENT_BASE_PATH__;
+    }
+    expect(previousSessionHref("conv 1")).toBe("/c/conv%201");
+  });
+
   it.each(["owner-host", null])(
-    "lets a Manager start and stop the Lead and shows who did each (%s)",
+    "lets a Manager stop and resume the same Lead session (%s)",
     async (sliceKey) => {
       // A shared-project journey guards the controls, bodyless requests and provenance together.
       let running = false;
@@ -2448,7 +2499,10 @@ describe("the Factory Team", () => {
         override: (method, path, _body, headers) => {
           if (method === "POST" && path === `${PROJECT}/identities/orchestrator/session`) {
             running = true;
-            return [200, { identity_id: "orchestrator", session_id: LIVE_SESSION, created: true }];
+            return [
+              200,
+              { identity_id: "orchestrator", session_id: LIVE_SESSION, created: !stopped },
+            ];
           }
           if (method === "POST" && path === `${PROJECT}/identities/orchestrator/session/stop`) {
             if (stopRequests++ === 0) {
@@ -2477,12 +2531,8 @@ describe("the Factory Team", () => {
                 data: [
                   {
                     ...LEAD,
-                    active_session_id: running ? LIVE_SESSION : null,
-                    ...(running
-                      ? { session_started_by: "riley.stone@example.com" }
-                      : stopped
-                        ? { session_stopped_by: "riley.stone@example.com" }
-                        : {}),
+                    active_session_id: running || stopped ? LIVE_SESSION : null,
+                    ...((running || stopped) && { session_started_by: "riley.stone@example.com" }),
                   },
                 ],
                 router_identity_id: "orchestrator",
@@ -2504,8 +2554,13 @@ describe("the Factory Team", () => {
       const runningDialog = await openTeam();
       expect(await within(runningDialog).findByText("Started by Riley Stone")).toBeVisible();
       fireEvent.click(within(runningDialog).getByRole("button", { name: "Stop session" }));
-      expect(await within(runningDialog).findByText("Stopped by Riley Stone")).toBeVisible();
-      expect(within(runningDialog).getByRole("button", { name: "Start session" })).toBeVisible();
+      await waitFor(() => expect(stopRequests).toBe(2));
+      const resume = within(runningDialog).getByRole("button", { name: "Open session" });
+      await waitFor(() => expect(resume).toBeEnabled());
+      fireEvent.click(resume);
+      await waitFor(() =>
+        expect(screen.getByTestId("location")).toHaveTextContent(`/c/${LIVE_SESSION}`),
+      );
       expect(writes(recorded)).toEqual([
         { method: "POST", path: `${PROJECT}/identities/orchestrator/session`, body: undefined },
         {
@@ -2518,6 +2573,7 @@ describe("the Factory Team", () => {
           path: `${PROJECT}/identities/orchestrator/session/stop`,
           body: undefined,
         },
+        { method: "POST", path: `${PROJECT}/identities/orchestrator/session`, body: undefined },
       ]);
     },
   );

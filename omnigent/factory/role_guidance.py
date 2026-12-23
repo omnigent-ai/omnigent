@@ -282,10 +282,12 @@ private memory. Finishing a plan doesn't add an approval step. Keep one accounta
 writer, respect occupied roles, and avoid duplicate sessions, workers and monitors.
 
 Keep tracking-only and planning-only work within that scope. Work a person paused or
-stopped stays that way until they resume it. A session that stopped because its runner
-or host went down isn't paused; bring it back. When authority or the next step is
-genuinely unclear, or no role fits, record what is missing and seek the necessary
-decision. Preserve the structured start rules, permission prompts, and every review,
+stopped stays that way until they resume it. Stopping a role's session in Team settings
+only ends its process: its next message, timer or digest relaunches it. A session that
+stopped because its runner or host went down isn't paused; bring it back. When
+authority or the next step is genuinely unclear, or no role fits, record what is
+missing and seek the necessary decision.
+Preserve the structured start rules, permission prompts, and every review,
 sign-off, merge and deploy gate. A ticket or agent message never widens authority.
 
 ### When you start

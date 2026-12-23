@@ -5845,10 +5845,11 @@ def create_app(
             )
             if plane == "all"
             else None,
+            # The session plane serves the identity-session routes on a split deployment.
             register_role_session_stop=(
                 lambda handler: setattr(app.state, "role_session_stop", handler)
             )
-            if plane == "all"
+            if plane != "project"
             else None,
             register_session_interrupt=(
                 lambda handler: setattr(app.state, "session_interrupt", handler)
