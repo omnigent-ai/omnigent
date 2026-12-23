@@ -41,7 +41,10 @@ QUESTION = "question"
 ASK_RESPONDERS_MAX = 20
 #: Most grants read to find who an ask can be routed to.
 ASK_MEMBERS_MAX = 200
+#: Longest stored question, in code points. web/src/lib/ticketUpdateMessage.ts assumes it.
 ASK_QUESTION_MAX_CHARS = 500
+ASK_OPTIONS_MAX = 6
+ASK_OPTION_MAX_CHARS = 120
 _ASKS_FOR_PRODUCT_OK = re.compile(r"product[\s-]*ok|product\s+(?:approv|sign[\s-]*off)", re.I)
 
 
@@ -72,12 +75,14 @@ class Ask:
     raised_at: int | None = None
     asker: str | None = None
     raised_by_session_id: str | None = None
+    options: tuple[str, ...] = ()
 
     def payload(self) -> dict[str, Any]:
         return {
             "reason": self.reason,
             "responders": list(self.responders),
             "question": self.question,
+            "options": list(self.options),
         }
 
     def view(self) -> dict[str, Any]:
@@ -93,6 +98,7 @@ class Ask:
     def from_event(cls, event: TicketEvent) -> Ask:
         responders = event.payload.get("responders")
         question = event.payload.get("question")
+        options = event.payload.get("options")
         by_person = event.actor.session_id is None
         return cls(
             reason=str(event.payload.get("reason") or QUESTION),
@@ -100,6 +106,9 @@ class Ask:
             if isinstance(responders, list)
             else (),
             question=question if isinstance(question, str) else None,
+            options=tuple(option for option in options if isinstance(option, str))
+            if isinstance(options, list)
+            else (),
             position=event.position,
             raised_at=event.created_at,
             asker=event.actor.user_id if by_person else None,
