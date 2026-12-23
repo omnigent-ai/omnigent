@@ -2513,6 +2513,11 @@ function ScheduledTaskDialogContent({
                         workflowField={workflowField}
                         instructionsAreDetails={workflowChoice !== null}
                         hideInstructions={!showsInstructions}
+                        defaultInstructions={
+                          !isEdit && factoryIntakePreset && !sourceSession && !workflowChoice
+                            ? initialPrompt
+                            : undefined
+                        }
                         mcpService={triggerMcpNote}
                         instructionsMaxChars={messageBudget.instructionsMaxChars}
                         instructionsUpgradeHint={messageBudget.upgradeHint}

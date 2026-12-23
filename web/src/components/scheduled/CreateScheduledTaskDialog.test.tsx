@@ -47,6 +47,7 @@ import {
   decodeTriggerPrompt,
   emptyTriggerFields,
   encodeTriggerPrompt,
+  factoryIntakePreset,
   hasTriggerHeader,
   isTaskSessionTriggerPrompt,
   isTriggerPrompt,
@@ -5056,6 +5057,57 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
     return mutateAsync.mock.calls[0][0].prompt;
   }
+
+  it.each([
+    { factoryPreset: true, reset: false },
+    { factoryPreset: true, reset: true },
+    { factoryPreset: false, reset: false },
+  ])(
+    "explains Factory defaults only for a preset ($factoryPreset), with reset ($reset)",
+    async ({ factoryPreset, reset }) => {
+      const preset = factoryIntakePreset(
+        "jira",
+        { id: "project_1", name: "Release planning" },
+        { id: "open", name: "Open" },
+      );
+      render(
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          initialTrigger="jira"
+          factoryIntakePreset={factoryPreset}
+          initialName={preset.name}
+          initialPrompt={factoryPreset ? preset.instructions : undefined}
+        />,
+        { info: { scheduled_task_session_modes: true } },
+      );
+      type("task-trigger-scope", "EXAMPLE");
+      const instructionsTab = screen.getByRole("tab", { name: "Instructions" });
+      fireEvent.focus(instructionsTab);
+      fireEvent.click(instructionsTab);
+      const instructions = screen.getByTestId("task-trigger-instructions");
+      const note = "Factory wrote these default instructions. Edit them to customize.";
+      expect(instructions).toBeVisible();
+      expect(instructions).toHaveValue(factoryPreset ? preset.instructions : "");
+      expect(screen.queryByRole("button", { name: "Reset to default" })).toBeNull();
+      if (factoryPreset) {
+        expect(screen.getByText(note)).toBeVisible();
+        if (reset) {
+          type("task-trigger-instructions", "Create tickets only for urgent items.");
+          fireEvent.click(screen.getByRole("button", { name: "Reset to default" }));
+          expect(instructions).toHaveValue(preset.instructions);
+          expect(screen.queryByRole("button", { name: "Reset to default" })).toBeNull();
+        }
+      } else {
+        expect(screen.queryByText(note)).toBeNull();
+        type("task-trigger-instructions", "Triage it.");
+        expect(screen.queryByRole("button", { name: "Reset to default" })).toBeNull();
+      }
+      expect(decodeTriggerPrompt(await submittedPrompt())?.instructions).toBe(
+        factoryPreset ? preset.instructions : "Triage it.",
+      );
+    },
+  );
 
   it.each([
     { configured: undefined, subhour: true, minutes: 10 },
