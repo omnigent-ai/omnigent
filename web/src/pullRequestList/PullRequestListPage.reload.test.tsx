@@ -56,6 +56,9 @@ import type * as PullRequestsModule from "@/newPullRequestPage/hooks/usePullRequ
 import { PullRequestListPage } from "./PullRequestListPage";
 
 const SESSION = "session-1";
+// A session whose snapshot hasn't been read yet, and one whose snapshot names no host.
+const UNREAD_SESSION = "session-not-read-yet";
+const HOSTLESS_SESSION = "session-hostless";
 const URL = "https://github.com/acme/app/pull/7";
 const SCOPE = JSON.stringify(["https://omnigent.example.com", "/api"]);
 const NAMESPACE: Namespace = {
@@ -116,7 +119,11 @@ beforeEach(() => {
 afterEach(() => {
   (gate.scheduler as PullRequestMetadataScheduler | null)?.close();
   (gate.client as PullRequestMetadataClient | null)?.close();
-  setSessionHost(SESSION, null);
+  gate.scheduler = null;
+  gate.client = null;
+  for (const sessionId of [SESSION, UNREAD_SESSION, HOSTLESS_SESSION])
+    setSessionHost(sessionId, null);
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
@@ -166,7 +173,8 @@ async function reloadWithKeptEntry(state: "OPEN" | "MERGED", sessionId = SESSION
       now: () => Date.now(),
     },
   });
-  const fetches = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
+  // No request reaches the network; afterEach restores fetch.
+  vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
 
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const tree = () => (
@@ -188,7 +196,7 @@ async function reloadWithKeptEntry(state: "OPEN" | "MERGED", sessionId = SESSION
     </QueryClientProvider>
   );
   const view = render(tree());
-  return { view, fetches, tree };
+  return { view, tree };
 }
 
 /** Whether a render asked any row to read on its own. */
@@ -199,7 +207,7 @@ function readsAnyRow(urls: unknown): boolean {
 it.each(["OPEN", "MERGED"] as const)(
   "paints a kept %s row's Diff and Reviewers on the real page before any host answer",
   async (state) => {
-    const { view, fetches } = await reloadWithKeptEntry(state);
+    const { view } = await reloadWithKeptEntry(state);
     await settle();
 
     const row = view.container.querySelector(`[data-pull-request-row="${URL}"]`);
@@ -207,33 +215,28 @@ it.each(["OPEN", "MERGED"] as const)(
     expect(row?.querySelector(".pr-list-cell-reviewers")?.innerHTML).toContain("reviewer-user");
     expect(reads.listStats).toBe(0);
     expect(reads.readUrls.some(readsAnyRow)).toBe(false);
-    fetches.mockRestore();
   },
 );
 
 it("reads no row on its own on a reload until the session's snapshot names its host", async () => {
   // A reload: this session's snapshot hasn't been read yet, so its host isn't known.
-  const unread = "session-not-read-yet";
-  const { view, fetches } = await reloadWithKeptEntry("OPEN", unread);
+  const { view } = await reloadWithKeptEntry("OPEN", UNREAD_SESSION);
   await settle();
   expect(reads.readUrls.some(readsAnyRow)).toBe(false);
 
-  act(() => setSessionHost(unread, READER.hostId));
+  act(() => setSessionHost(UNREAD_SESSION, READER.hostId));
   await settle();
 
   // No render, before or after the snapshot, asked a row to read on its own.
   expect(reads.readUrls.some(readsAnyRow)).toBe(false);
   const row = view.container.querySelector(`[data-pull-request-row="${URL}"]`);
   expect(row?.querySelector(".pr-list-cell-diff")?.textContent).toContain("+12");
-  setSessionHost(unread, null);
-  fetches.mockRestore();
 });
 
 it("reads nothing for a hostless session while the probe runs, then reads rows once it answers", async () => {
   // The session's snapshot names no host.
-  const hostless = "session-hostless";
-  setSessionHost(hostless, null);
-  const { view, fetches, tree } = await reloadWithKeptEntry("OPEN", hostless);
+  setSessionHost(HOSTLESS_SESSION, null);
+  const { view, tree } = await reloadWithKeptEntry("OPEN", HOSTLESS_SESSION);
   await settle();
   expect(reads.readUrls.some(readsAnyRow)).toBe(false);
 
@@ -243,5 +246,4 @@ it("reads nothing for a hostless session while the probe runs, then reads rows o
   await settle();
 
   expect(readsAnyRow(reads.readUrls.at(-1))).toBe(true);
-  fetches.mockRestore();
 });
