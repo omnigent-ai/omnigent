@@ -139,7 +139,12 @@ function FactoryTeamOverviewRow({
   const hasSession = !identity.retired && identity.active_session_id !== null;
   const values = [
     identity.name,
-    hasSession ? sessionValue(session?.harness, session?.harness_uses_agent_default) : "—",
+    hasSession
+      ? sessionValue(
+          session?.harness === "auto" ? null : session?.harness,
+          session?.harness_uses_agent_default,
+        )
+      : "—",
     hasSession ? sessionValue(session?.model, session?.model_uses_agent_default) : "—",
     hasSession ? environmentLabel(session, hostsById, hostsLoaded) : "—",
     identity.retired ? "Retired" : !hasSession ? "No session" : status || "Unknown",

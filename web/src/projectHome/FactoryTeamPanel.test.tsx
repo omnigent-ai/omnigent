@@ -306,104 +306,125 @@ it("shows Unknown when the session's own read finds no session", async () => {
   await waitFor(() => expect(reviewer()).toHaveAccessibleDescription("Unknown"));
 });
 
-it("keeps Overview live with the shared sidebar collapsed and clears launch status when a sandbox binds", async () => {
-  setMembers([
-    {
-      ...REVIEWER,
-      active_session: {
-        id: "reviewer-1",
-        title: "Review",
-        state: "idle",
-        pending_elicitations_count: 0,
-        blocked_on: null,
-        updated_at: 1,
-        harness: "codex",
-        model: "review-model",
-        host_id: null,
-        is_sandbox: true,
-        sandbox_status: "starting",
-        harness_uses_agent_default: true,
-        model_uses_agent_default: true,
+it.each(["codex", null])(
+  "keeps Overview harness %s normalized with the sidebar expanded, then stays live when collapsed",
+  async (harness) => {
+    const harnessLabel = harness ?? "Unknown";
+    setMembers([
+      {
+        ...REVIEWER,
+        active_session: {
+          id: "reviewer-1",
+          title: "Review",
+          state: "idle",
+          pending_elicitations_count: 0,
+          blocked_on: null,
+          updated_at: 1,
+          harness,
+          model: "review-model",
+          host_id: null,
+          is_sandbox: true,
+          sandbox_status: "starting",
+          harness_uses_agent_default: harness !== null,
+          model_uses_agent_default: true,
+        },
       },
-    },
-  ]);
-  setSession({ status: "idle" });
-  const sidebar = renderHook(
-    ({ expanded }) => useSidebarSharedTeamSessions(PROJECT_ID, expanded, "owner@example.test"),
-    {
-      initialProps: { expanded: true },
-      wrapper: ({ children }) => (
-        <QueryClientProvider client={client}>
-          <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
-            {children}
-          </CapabilitiesProvider>
-        </QueryClientProvider>
-      ),
-    },
-  );
-  renderTeam();
-  expect(screen.getByRole("button", { name: "List", pressed: true })).toBeInTheDocument();
-  expect(reviewer()).toBeInTheDocument();
-  await userEvent.click(screen.getByRole("button", { name: "Overview" }));
-  expect(screen.getByRole("button", { name: "Overview", pressed: true })).toBeInTheDocument();
-  const overviewRole = () => screen.getByRole("button", { name: "Reviewer" });
-  expect(overviewRole()).toHaveAccessibleDescription(
-    "Harness: codex. Model: review-model. Environment: Sandbox (starting). Status: Idle",
-  );
-  await waitFor(() => expect(TeamSocket.instances.length).toBeGreaterThan(0));
-  act(() => TeamSocket.instances.at(-1)!.open());
-  const applyStatusFrame = async (type: "snapshot" | "changed", fields: Partial<Conversation>) => {
-    act(() => {
-      TeamSocket.instances.at(-1)!.emit({
-        type,
-        items: [
-          {
-            ...WIRE_STREAMED_ROW,
-            id: "reviewer-1",
-            harness: "codex",
-            host_id: "unlisted-sandbox",
-            updated_at: 2,
-            ...fields,
-          },
-        ],
+    ]);
+    setSession({ status: "idle" });
+    const sidebar = renderHook(
+      ({ expanded }) => useSidebarSharedTeamSessions(PROJECT_ID, expanded, "owner@example.test"),
+      {
+        initialProps: { expanded: true },
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={client}>
+            <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
+              {children}
+            </CapabilitiesProvider>
+          </QueryClientProvider>
+        ),
+      },
+    );
+    renderTeam();
+    expect(screen.getByRole("button", { name: "List", pressed: true })).toBeInTheDocument();
+    expect(reviewer()).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Overview" }));
+    expect(screen.getByRole("button", { name: "Overview", pressed: true })).toBeInTheDocument();
+    const overviewRole = () => screen.getByRole("button", { name: "Reviewer" });
+    expect(overviewRole()).toHaveAccessibleDescription(
+      `Harness: ${harnessLabel}. Model: review-model. Environment: Sandbox (starting). Status: Idle`,
+    );
+    await waitFor(() => expect(TeamSocket.instances.length).toBeGreaterThan(0));
+    act(() => TeamSocket.instances.at(-1)!.open());
+    const applyStatusFrame = async (
+      type: "snapshot" | "changed",
+      fields: Partial<Conversation>,
+    ) => {
+      act(() => {
+        TeamSocket.instances.at(-1)!.emit({
+          type,
+          items: [
+            {
+              ...WIRE_STREAMED_ROW,
+              id: "reviewer-1",
+              harness: "codex",
+              host_id: "unlisted-sandbox",
+              updated_at: 2,
+              ...fields,
+            },
+          ],
+        });
       });
+    };
+    await applyStatusFrame("snapshot", { status: "idle", harness: "auto", host_id: null });
+    await waitFor(() =>
+      expect(client.getQueryData(factoryKeys.identities(PROJECT_ID))).toMatchObject({
+        data: [{ active_session: { updated_at: 2 } }],
+      }),
+    );
+    expect(overviewRole()).toHaveTextContent(harnessLabel);
+    expect(overviewRole()).not.toHaveTextContent("auto");
+    expect(overviewRole()).toHaveAccessibleDescription(
+      `Harness: ${harnessLabel}. Model: review-model. Environment: Sandbox (starting). Status: Idle`,
+    );
+    expect(client.getQueryData(factoryKeys.identities(PROJECT_ID))).toMatchObject({
+      data: [{ active_session: { harness } }],
     });
-  };
-  // A collapsed shared folder has no roster watcher and this reader owns no role sessions.
-  sidebar.rerender({ expanded: false });
-  await applyStatusFrame("snapshot", { status: "running" });
-  await waitFor(() =>
-    expect(overviewRole()).toHaveAccessibleDescription(
-      "Harness: codex. Model: review-model. Environment: Sandbox. Status: Running",
-    ),
-  );
-  expect(overviewRole()).not.toHaveTextContent("Sandbox (starting)");
-  await applyStatusFrame("changed", { status: "idle", background_work_running: true });
-  await waitFor(() =>
-    expect(overviewRole()).toHaveAccessibleDescription(
-      "Harness: codex. Model: review-model. Environment: Sandbox. Status: Running in background",
-    ),
-  );
-  await userEvent.click(screen.getByRole("button", { name: "List" }));
-  expect(reviewer()).toHaveAccessibleDescription("Running in background");
-  await userEvent.click(screen.getByRole("button", { name: "Overview" }));
-  await applyStatusFrame("changed", { status: "idle" });
-  await waitFor(() =>
-    expect(overviewRole()).toHaveAccessibleDescription(
-      "Harness: codex. Model: review-model. Environment: Sandbox. Status: Idle",
-    ),
-  );
-  // The unchanged roster proves live status does not depend on its projection.
-  expect(client.getQueryData(factoryKeys.identities(PROJECT_ID))).toMatchObject({
-    data: [{ active_session: { state: "idle", host_id: null, sandbox_status: "starting" } }],
-  });
-  expect(screen.queryByRole("list", { name: "Team members" })).not.toBeInTheDocument();
-  await userEvent.click(screen.getByRole("button", { name: "List" }));
-  expect(reviewer()).toHaveAccessibleDescription("Idle");
-  expect(screen.queryByRole("list", { name: "Team overview" })).not.toBeInTheDocument();
-  expect(sessionReads).toEqual([]);
-  sidebar.unmount();
-});
+    // A collapsed shared folder has no roster watcher and this reader owns no role sessions.
+    sidebar.rerender({ expanded: false });
+    await applyStatusFrame("snapshot", { status: "running" });
+    await waitFor(() =>
+      expect(overviewRole()).toHaveAccessibleDescription(
+        `Harness: ${harnessLabel}. Model: review-model. Environment: Sandbox. Status: Running`,
+      ),
+    );
+    expect(overviewRole()).not.toHaveTextContent("Sandbox (starting)");
+    await applyStatusFrame("changed", { status: "idle", background_work_running: true });
+    await waitFor(() =>
+      expect(overviewRole()).toHaveAccessibleDescription(
+        `Harness: ${harnessLabel}. Model: review-model. Environment: Sandbox. Status: Running in background`,
+      ),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "List" }));
+    expect(reviewer()).toHaveAccessibleDescription("Running in background");
+    await userEvent.click(screen.getByRole("button", { name: "Overview" }));
+    await applyStatusFrame("changed", { status: "idle" });
+    await waitFor(() =>
+      expect(overviewRole()).toHaveAccessibleDescription(
+        `Harness: ${harnessLabel}. Model: review-model. Environment: Sandbox. Status: Idle`,
+      ),
+    );
+    // The unchanged roster proves live status does not depend on its projection.
+    expect(client.getQueryData(factoryKeys.identities(PROJECT_ID))).toMatchObject({
+      data: [{ active_session: { state: "idle", host_id: null, sandbox_status: "starting" } }],
+    });
+    expect(screen.queryByRole("list", { name: "Team members" })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "List" }));
+    expect(reviewer()).toHaveAccessibleDescription("Idle");
+    expect(screen.queryByRole("list", { name: "Team overview" })).not.toBeInTheDocument();
+    expect(sessionReads).toEqual([]);
+    sidebar.unmount();
+  },
+);
 
 it("rebinds the status and session link when a role gets a replacement session, with keyboard navigation", async () => {
   setSession({ status: "running", pending_elicitations_count: 1 });

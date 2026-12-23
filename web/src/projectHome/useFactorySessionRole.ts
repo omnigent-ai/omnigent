@@ -227,7 +227,10 @@ function useSidebarRosterSessionUpdates(
                     "sandbox_status",
                     "is_sandbox",
                   ]
-                    .filter((key) => Object.hasOwn(item, key))
+                    .filter(
+                      (key) =>
+                        Object.hasOwn(item, key) && (key !== "harness" || item.harness !== "auto"),
+                    )
                     .map((key) => [key, Reflect.get(item, key)]),
                 ),
                 id: row.id,

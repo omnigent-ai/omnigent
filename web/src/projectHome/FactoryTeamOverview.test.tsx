@@ -63,7 +63,7 @@ it("shows roster metadata, unknown and absent sessions, retired roles last, and 
         ...base.active_session!,
         state: "unknown",
         host_id: null,
-        harness: null,
+        harness: "auto",
         model: null,
       },
     },
@@ -133,7 +133,7 @@ it("shows roster metadata, unknown and absent sessions, retired roles last, and 
       active_session: {
         ...base.active_session!,
         host_id: null,
-        harness: null,
+        harness: "auto",
         model: null,
         harness_uses_agent_default: true,
         model_uses_agent_default: true,
@@ -224,6 +224,9 @@ it("shows roster metadata, unknown and absent sessions, retired roles last, and 
   expect(within(rows[2]).getAllByText("—")).toHaveLength(3);
   expect(rows[3]).toHaveTextContent("Local machine");
   expect(within(rows[3]).getAllByText("Unknown")).toHaveLength(3);
+  expect(rows[3]).toHaveAccessibleDescription(
+    "Harness: Unknown. Model: Unknown. Environment: Local machine. Status: Unknown",
+  );
   expect(rows[4]).toHaveTextContent("Test-sandbox Sandbox");
   expect(rows[4]).toHaveTextContent("Failed");
   expect(within(rows[4]).getByText("Failed")).toHaveAttribute("data-variant", "destructive");
@@ -238,6 +241,9 @@ it("shows roster metadata, unknown and absent sessions, retired roles last, and 
   expect(rows[8]).toHaveTextContent("Sandbox (failed)");
   expect(rows[8]).not.toHaveTextContent("Local machine");
   expect(within(rows[9]).getAllByText("Agent default")).toHaveLength(2);
+  expect(rows[9]).toHaveAccessibleDescription(
+    "Harness: Agent default. Model: Agent default. Environment: Local machine. Status: Idle",
+  );
   expect(rows[10]).toHaveTextContent("Remote host");
   expect(rows[10]).not.toHaveTextContent("unlisted-host");
   expect(rows[11]).toHaveAccessibleDescription(
