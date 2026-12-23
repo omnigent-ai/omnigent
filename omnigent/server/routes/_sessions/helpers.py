@@ -9104,7 +9104,8 @@ def _native_coding_agent_for_session(
     native_agent = native_coding_agent_for_wrapper_label(wrapper)
     if native_agent is not None:
         return native_agent
-    return native_coding_agent_for_harness(_resolve_harness(conv, agent=agent))
+    harness = _resolve_harness(conv, agent=agent) if agent is not None else _resolve_harness(conv)
+    return native_coding_agent_for_harness(harness)
 
 
 def _native_terminal_name_for_harness(harness: str) -> str:
