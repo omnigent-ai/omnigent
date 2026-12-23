@@ -77,9 +77,13 @@ import {
 } from "./projectHomeNavigation";
 import { useStartFactoryLead } from "./useFactoryLead";
 import { FactorySessionIdentity } from "./FactorySessionIdentity";
-import { queueProjectSetup, resetSetupRunsForTesting } from "./FactorySetupProject";
+import {
+  queueProjectSetup,
+  resetSetupRunsForTesting,
+  SETUP_SEND_WAIT_MS,
+} from "./FactorySetupProject";
 import { conversationRegistry } from "@/store/conversationRegistry";
-import { useChatStore } from "@/store/chatStore";
+import { initChatStore, useChatStore, type ChatState } from "@/store/chatStore";
 import { SIGNED_OUT_DRAFT_OWNER } from "@/lib/workspaceDraftOwner";
 import { dropFactoryDrafts } from "./factoryTicketDrafts";
 import {
@@ -4878,8 +4882,21 @@ function serveLeadSession(sessionId: string | null) {
 
 describe("Set up my project", () => {
   const chat = useChatStore.getState();
-  const send = vi.fn().mockResolvedValue(undefined);
-  const sendSlashCommand = vi.fn().mockResolvedValue(undefined);
+  /** Shows a send in the chat it's pinned to, as the store's own echo does. */
+  function echo(text: string, conversationId: string | undefined) {
+    conversationRegistry.peek(conversationId ?? "")?.setState((state) => ({
+      pendingUserMessages: [
+        ...state.pendingUserMessages,
+        { tempId: `pend_${text}`, content: [{ type: "input_text", text }] },
+      ],
+    }));
+  }
+  const send = vi.fn<ChatState["send"]>(async (text, _agentId, _files, opts) =>
+    echo(text, opts?.pinnedConversationId),
+  );
+  const sendSlashCommand = vi.fn<ChatState["sendSlashCommand"]>(
+    async (name, args, _agentId, opts) => echo(`/${name} ${args}`, opts?.pinnedConversationId),
+  );
   beforeEach(() => {
     send.mockClear();
     sendSlashCommand.mockClear();
@@ -4938,6 +4955,8 @@ describe("Set up my project", () => {
     expect(screen.queryByText(setup)).toBeNull();
     expect(send).not.toHaveBeenCalled();
     expect(sendSlashCommand).not.toHaveBeenCalled();
+    // Its echo would end the greeting, so this send shows nothing and the greeting stays.
+    send.mockResolvedValueOnce(undefined);
     fireEvent.click(button);
     expect(button).toBeDisabled();
     expect(send).toHaveBeenCalledExactlyOnceWith(explain, "agent-lead", undefined, {
@@ -5107,6 +5126,7 @@ describe("Set up my project", () => {
         expect(send).toHaveBeenCalledExactlyOnceWith(text, "agent-lead", undefined, {
           ...pinned,
           external: true,
+          onError: expect.any(Function),
         }),
       );
       expect(sendSlashCommand).not.toHaveBeenCalled();
@@ -5238,9 +5258,16 @@ describe("Set up my project", () => {
   });
 
   const STARTING = "Starting your project’s Lead…";
+  // The toast for a send that may have run and failed with "Unavailable".
+  const UNCONFIRMED = [
+    "Couldn’t confirm the Lead got /setup-project.",
+    {
+      description: "Unavailable. If the Lead doesn’t reply soon, send /setup-project in its chat.",
+    },
+  ] as const;
 
   it.each([
-    ["the brief goes out", 200],
+    ["the brief shows in its chat", 200],
     ["the send fails", 500],
   ] as const)(
     "shows the Lead starting in its empty chat while a brief is queued, until %s",
@@ -5293,6 +5320,206 @@ describe("Set up my project", () => {
       }
     },
   );
+
+  it("keeps the Lead starting after the brief goes out to a chat not yet live, until it shows there", async () => {
+    const error = vi.spyOn(toast, "error");
+    const roster = serveRoster();
+    const leadChat = serveLeadChat(["setup-project"]);
+    serve({
+      mandate: "",
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => roster(method, path) ?? leadChat(method, path),
+    });
+    // The send stays open, its echo held back, until the test answers.
+    let liveAtSend = false;
+    let answer = () => {};
+    sendSlashCommand.mockImplementationOnce((_name, _args, _agentId, opts) => {
+      liveAtSend = conversationRegistry.has(opts?.pinnedConversationId ?? "");
+      return new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+    });
+    queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: BRIEF });
+    renderHome(true, "/projects/Payments?session=lead-1");
+
+    const panel = await screen.findByTestId("project-session-panel");
+    await waitFor(() => expect(sendSlashCommand).toHaveBeenCalledOnce());
+    // The chat went live first, so the store's own echo had somewhere to land.
+    expect(liveAtSend).toBe(true);
+    expect(within(panel).getByRole("status")).toHaveTextContent(STARTING);
+
+    act(() => echo(`/setup-project ${BRIEF}`, "lead-1"));
+    expect(within(panel).queryByText(STARTING)).toBeNull();
+    await act(async () => answer());
+    expect(error).not.toHaveBeenCalled();
+    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+  });
+
+  it.each([
+    ["the runner never got it", true],
+    ["it may have run", false],
+    ["it went out", undefined],
+  ] as const)(
+    "ends the Lead starting when a sent brief never shows in its chat and %s",
+    async (_case, refused) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const error = vi.spyOn(toast, "error");
+      const roster = serveRoster();
+      const leadChat = serveLeadChat([], "claude-native");
+      serve({
+        mandate: "",
+        owned: true,
+        level: LEVEL_EDIT,
+        betaAvailable: true,
+        override: (method, path) => roster(method, path) ?? leadChat(method, path),
+      });
+      send.mockImplementationOnce(async (_text, _agentId, _files, opts) => {
+        if (refused !== undefined) opts?.onError?.("Unavailable", refused);
+      });
+      queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: BRIEF });
+      renderHome(true, "/projects/Payments?session=lead-1");
+
+      const panel = await screen.findByTestId("project-session-panel");
+      await waitFor(() => expect(send).toHaveBeenCalledOnce());
+      if (refused) {
+        // Nothing ran, so once the chat's empty history loads, the prompt is back for another click.
+        act(() => conversationRegistry.peek("lead-1")?.setState({ loadingConversation: false }));
+        const back = await screen.findByRole("region", { name: "Set up this project" });
+        expect(within(back).getByRole("button", { name: "Set up my project" })).toBeEnabled();
+        expect(error).toHaveBeenCalledWith("Couldn’t send /setup-project to the Lead. Try again.");
+        expect(within(panel).queryByText(STARTING)).toBeNull();
+        return;
+      }
+      // A retry could run the command twice, so neither case offers one.
+      if (refused === false) {
+        await waitFor(() => expect(error).toHaveBeenCalledWith(...UNCONFIRMED));
+      } else {
+        expect(within(panel).getByRole("status")).toHaveTextContent(STARTING);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(SETUP_SEND_WAIT_MS + 1);
+        });
+        expect(error).not.toHaveBeenCalled();
+      }
+      expect(within(panel).queryByText(STARTING)).toBeNull();
+      act(() => conversationRegistry.peek("lead-1")?.setState({ loadingConversation: false }));
+      expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+      // Nothing holds the chat the sender opened, so the stream budget can reclaim it.
+      expect(conversationRegistry.evictLruEvictable()).toBe("lead-1");
+    },
+  );
+
+  it("brings the brief back for another try when the runner refuses it after its echo shows", async () => {
+    const roster = serveRoster();
+    const leadChat = serveLeadChat([], "claude-native");
+    serve({
+      mandate: "",
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => roster(method, path) ?? leadChat(method, path),
+    });
+    // As the store does: the echo shows, then the refusal rolls it back.
+    let refuse = () => {};
+    send.mockImplementationOnce((text, _agentId, _files, opts) => {
+      echo(text, opts?.pinnedConversationId);
+      return new Promise<void>((resolve) => {
+        refuse = () => {
+          conversationRegistry.peek("lead-1")?.setState({ pendingUserMessages: [] });
+          opts?.onError?.("Unavailable", true);
+          resolve();
+        };
+      });
+    });
+    queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: BRIEF });
+    renderHome(true, "/projects/Payments?session=lead-1");
+
+    const panel = await screen.findByTestId("project-session-panel");
+    await waitFor(() => expect(send).toHaveBeenCalledOnce());
+    expect(send.mock.calls[0][0]).toContain(BRIEF);
+    // The echo ends the wait, which clears the brief the run kept.
+    await waitFor(() => expect(within(panel).queryByText(STARTING)).toBeNull());
+    await act(async () => refuse());
+    act(() => conversationRegistry.peek("lead-1")?.setState({ loadingConversation: false }));
+    const back = await screen.findByRole("region", { name: "Set up this project" });
+    fireEvent.click(within(back).getByRole("button", { name: "Set up my project" }));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(send.mock.calls[1][0]).toBe(send.mock.calls[0][0]);
+  });
+
+  it("sends a queued brief once when the board closes and reopens while its chat goes live", async () => {
+    const roster = serveRoster();
+    const leadChat = serveLeadChat(["setup-project"]);
+    // The sender waits for the Lead's chat to load, and its first page waits until the test answers.
+    const held: (() => void)[] = [];
+    let holding = true;
+    serve({
+      mandate: "",
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) =>
+        holding && path.startsWith("/v1/sessions/lead-1/items")
+          ? new Promise<undefined>((resolve) => {
+              held.push(() => resolve(undefined));
+            })
+          : (roster(method, path) ?? leadChat(method, path)),
+    });
+    // The chat loads through the store's client, which this test gives it.
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    initChatStore(client);
+    queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: BRIEF });
+    renderHome(true, undefined, { client });
+
+    await waitFor(() => expect(held.length).toBeGreaterThan(0));
+    cleanup();
+    holding = false;
+    await act(async () => held.forEach((answer) => answer()));
+    // The closed board's sender sends nothing; the reopened one sends the brief, once.
+    expect(sendSlashCommand).not.toHaveBeenCalled();
+    renderHome(true, undefined, { client });
+    await waitFor(() =>
+      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
+        "setup-project",
+        BRIEF,
+        "agent-lead",
+        {
+          pinnedConversationId: "lead-1",
+        },
+      ),
+    );
+    await expect(
+      waitFor(() => expect(sendSlashCommand).toHaveBeenCalledTimes(2)),
+    ).rejects.toThrow();
+  });
+
+  it("tells the owner when the greeting's team setup may not have reached the Lead", async () => {
+    const error = vi.spyOn(toast, "error");
+    const roster = serveRoster();
+    const leadChat = serveLeadChat([], "claude-native");
+    serve({
+      mandate: "",
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      override: (method, path) => roster(method, path) ?? leadChat(method, path),
+    });
+    conversationRegistry.acquire("lead-1");
+    renderHome(true, "/c/lead-1", {
+      fullSession: (
+        <FactorySessionIdentity sessionId="lead-1" canGreetOwner>
+          Empty chat
+        </FactorySessionIdentity>
+      ),
+    });
+    send.mockImplementationOnce(async (_text, _agentId, _files, opts) =>
+      opts?.onError?.("Unavailable", false),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Help me set up my team" }));
+    await waitFor(() => expect(error).toHaveBeenCalledWith(...UNCONFIRMED));
+    expect(send).toHaveBeenCalledOnce();
+  });
 
   it.each([
     ["above the board", 200, "/projects/Payments"],
