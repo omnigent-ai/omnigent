@@ -2,9 +2,9 @@ import { useId, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import type { TicketLabel } from "@/lib/factoryApi";
 import { Link } from "@/lib/routing";
+import { factoryTicketPath, TICKET_REFERENCE } from "@/lib/factoryTicketReferences";
 
 const WAITING_LABEL = "waiting";
-const TICKET_REFERENCE = /\bT-([1-9][0-9]{0,14})\b/g;
 
 /** The recorded wait label, when it contains visible text. */
 export function recordedTicketWait(labels: readonly TicketLabel[]): string | null {
@@ -32,7 +32,7 @@ function RecordedWaitText({
     parts.push(
       <Link
         key={`${index}:${reference}`}
-        to={`/projects/${encodeURIComponent(projectId)}/T-${match[1]}`}
+        to={factoryTicketPath(projectId, reference)}
         className="font-medium underline decoration-border underline-offset-2 hover:decoration-foreground"
       >
         {reference}
