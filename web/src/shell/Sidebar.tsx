@@ -2353,7 +2353,7 @@ function ProjectFolder({
   shared,
 }: {
   /** Shared folders use the roster summaries and keep their existing link and menu. */
-  shared?: { ownerId: string | null; header: ReactNode };
+  shared?: { ownerId: string | null; header: (marker: SessionState | null) => ReactNode };
   /** The sidebar's scroll container, the root for unpaginated auto-loading. */
   scrollRoot: RefObject<HTMLElement | null>;
   /** Rows listed before, and added by, each Show more; undefined lists them all. */
@@ -2770,7 +2770,7 @@ function ProjectFolder({
             placeholder || pendingName !== null ? undefined : () => setRenamingInline(true)
           }
           headerEditor={
-            shared?.header ??
+            shared?.header(marker) ??
             (renamingInline ? (
               <SidebarEditRow
                 initialTitle={name}
@@ -2911,7 +2911,7 @@ function SharedProjectFolder({
   );
   const shared = useMemo(() => {
     const FolderGlyph = expanded ? FolderOpenIcon : FolderIcon;
-    const projectLink = (
+    const projectLink = (marker: SessionState | null) => (
       <Link
         key={project.id}
         to={projectHomePath(project.name, project.id)}
@@ -2939,20 +2939,26 @@ function SharedProjectFolder({
             {personName(project.owner_id)}
           </span>
         )}
-        {!temporary && (
-          <UsersIcon
-            aria-label="Shared project"
-            className="ml-auto size-3.5 shrink-0 text-muted-foreground transition-opacity md:group-hover/header:opacity-0 md:group-has-[[data-header-controls]_:focus-visible]/header:opacity-0 md:group-has-[[data-state=open]]/header:opacity-0"
-          />
+        {!expanded && marker ? (
+          <span className="ml-auto shrink-0 transition-opacity md:group-hover/header:opacity-0 md:group-has-[[data-header-controls]_:focus-visible]/header:opacity-0 md:group-has-[[data-state=open]]/header:opacity-0">
+            <SessionStateBadge state={marker} inSidebar />
+          </span>
+        ) : (
+          !temporary && (
+            <UsersIcon
+              aria-label="Shared project"
+              className="ml-auto size-3.5 shrink-0 text-muted-foreground transition-opacity md:group-hover/header:opacity-0 md:group-has-[[data-header-controls]_:focus-visible]/header:opacity-0 md:group-has-[[data-state=open]]/header:opacity-0"
+            />
+          )
         )}
       </Link>
     );
-    const header = (
+    const header = (marker: SessionState | null) => (
       <div
         key={project.id}
         className="group/header relative mobile-app:grid mobile-app:grid-cols-[minmax(0,1fr)_auto] mobile-app:items-center mobile-app:gap-1"
       >
-        {projectLink}
+        {projectLink(marker)}
         <button
           type="button"
           aria-label={`${expanded ? "Collapse" : "Expand"} shared project ${project.name}`}

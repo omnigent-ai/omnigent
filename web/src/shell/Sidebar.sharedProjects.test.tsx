@@ -440,6 +440,39 @@ it.each(["shared", "owned"] as const)(
     );
     fireEvent.click(team.getByRole("button", { name: "Pin Lead" }));
     await waitFor(() => expect(within(folder).queryByText("Lead session")).toBeNull());
+    if (scope === "shared") {
+      const checkCollapsedMarker = async (runningRole: ProjectIdentity) => {
+        act(() =>
+          client.setQueryData(factoryKeys.identities(projectId), {
+            data: roster.map((member) => ({
+              ...member,
+              active_session: {
+                ...member.active_session!,
+                state: member.id === runningRole.id ? "running" : "idle",
+              },
+            })),
+            next_cursor: null,
+          }),
+        );
+        const runningMarker = '[data-testid="session-state-badge"][data-state="running"]';
+        await waitFor(() => {
+          const row = within(folder).getByText("Reviewer session").closest("li")!;
+          expect(!!row.querySelector(runningMarker)).toBe(runningRole === reviewer);
+        });
+        fireEvent.click(
+          within(folder).getByRole("button", { name: `Collapse shared project ${other.name}` }),
+        );
+        expect(
+          within(folder).getByRole("button", { name: `Expand shared project ${other.name}` }),
+        ).toHaveAttribute("aria-expanded", "false");
+        await waitFor(() =>
+          expect(!!folder.querySelector(runningMarker)).toBe(runningRole === reviewer),
+        );
+        folder = await expandFolder();
+      };
+      await checkCollapsedMarker(reviewer);
+      await checkCollapsedMarker(lead);
+    }
     remount();
     folder =
       scope === "shared"
