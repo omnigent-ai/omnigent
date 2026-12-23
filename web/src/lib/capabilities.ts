@@ -389,6 +389,11 @@ export interface ServerInfo {
    */
   move_to_managed_sandbox?: boolean;
   /**
+   * True when ``POST /v1/sessions/{id}/managed-host`` accepts a sandbox profile
+   * for a session with no host; older servers reject the field. Fails to ``false``.
+   */
+  managed_host_sandbox_profile?: boolean;
+  /**
    * True when the server stores user agents (``omnigent agent add``,
    * ``GET /v1/agents?scope=user``). Gates the picker's "my agents" source
    * and the Import bundle button. Absent on older servers (off).
@@ -700,6 +705,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   request_managed_sandbox_host_id: false,
   session_fork_workspaces: false,
   move_to_managed_sandbox: false,
+  managed_host_sandbox_profile: false,
   comment_anchor_metadata: false,
   branding: null,
   picker: UNRESTRICTED_PICKER,
@@ -995,6 +1001,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         request_managed_sandbox_host_id: data.request_managed_sandbox_host_id === true,
         session_fork_workspaces: data.session_fork_workspaces === true,
         move_to_managed_sandbox: data.move_to_managed_sandbox === true,
+        managed_host_sandbox_profile: data.managed_host_sandbox_profile === true,
         agent_install: data.agent_install === true,
         agent_detail: data.agent_detail === true,
         agent_config_edit: data.agent_config_edit === true,
