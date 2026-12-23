@@ -31,11 +31,12 @@ export async function saveCodingAgentMode(mode: CodingAgentMode): Promise<Coding
   return ((await res.json()) as { mode: CodingAgentMode }).mode;
 }
 
-export function useCodingAgentMode() {
+export function useCodingAgentMode(enabled = true) {
   return useQuery({
     queryKey: CODING_AGENT_MODE_QUERY_KEY,
     queryFn: getCodingAgentMode,
     staleTime: 30_000,
+    enabled,
   });
 }
 

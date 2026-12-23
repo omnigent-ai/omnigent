@@ -29,6 +29,8 @@ if TYPE_CHECKING:
 
 NATIVE_CODING_AGENTS = _registry_native_agents()
 
+SDK_CODING_AGENT_NAMES = frozenset({"claude-code-sdk", "codex-sdk"})
+
 _BY_AGENT_NAME = {agent.agent_name: agent for agent in NATIVE_CODING_AGENTS}
 _BY_HARNESS = {agent.harness: agent for agent in NATIVE_CODING_AGENTS}
 _BY_WRAPPER_LABEL = {agent.wrapper_label: agent for agent in NATIVE_CODING_AGENTS}

@@ -10,6 +10,7 @@ import {
   isNativePolicyName,
   isNativeTerminalSession,
   isNativeWrapper,
+  sdkCodingAgentIdFor,
   isRecentHarness,
   nativeAgentHasCapability,
   nativeCodingAgentForHarness,
@@ -288,5 +289,18 @@ describe("isNativePolicyName", () => {
     // `<vendor>_native_` shape counts as provenance.
     expect(isNativePolicyName("codex_review_gate")).toBe(false);
     expect(isNativePolicyName("")).toBe(false);
+  });
+});
+
+describe("sdkCodingAgentIdFor", () => {
+  it("maps only built-in Claude Code and Codex rows to their SDK agents", () => {
+    const claude = { name: "claude-native-ui", harness: "claude-native", builtin: true };
+    const codex = { name: "codex-native-ui", harness: "codex-native", builtin: true };
+    expect(sdkCodingAgentIdFor(claude)).toBe("080114a60eb9c712ebf9c964e4e8ba78");
+    expect(sdkCodingAgentIdFor(codex)).toBe("84502080af017af13626be168df7ef46");
+    expect(sdkCodingAgentIdFor({ ...claude, builtin: false })).toBeUndefined();
+    expect(
+      sdkCodingAgentIdFor({ name: "pi-native-ui", harness: "pi-native", builtin: true }),
+    ).toBeUndefined();
   });
 });
