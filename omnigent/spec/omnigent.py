@@ -408,6 +408,7 @@ def _mcp_server_to_mcp_tool(config: MCPServerConfig) -> MCPTool:
             args=list(config.args) if config.args else None,
             env=dict(config.env) if config.env else None,
             tools=list(config.tools) if config.tools else None,
+            cwd=config.cwd,
         )
     if config.url is None:
         raise OmnigentError(
@@ -1893,6 +1894,7 @@ def _translate_mcp_tool_from_def(
             args=list(tool.args) if tool.args else [],
             env=dict(tool.env) if tool.env else {},
             tools=list(tool.tools) if tool.tools else None,
+            cwd=tool.cwd,
         )
     raise OmnigentError(
         f"omnigent MCP tool {tool_name!r} has neither 'url' nor "

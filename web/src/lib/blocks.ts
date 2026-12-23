@@ -562,6 +562,14 @@ const SPECIFIC_ERROR_CODES = new Set([
   "wrong_replica",
   "native_policy_not_enforced",
   "model_change_not_applied",
+  "claude_prompt_pending",
+  "claude_terminal_dialog_open",
+  "claude_input_box_occupied",
+  "claude_composer_not_cleared",
+  "claude_message_not_accepted",
+  "claude_terminal_not_ready",
+  "claude_terminal_exited",
+  "claude_terminal_not_advertised",
 ]);
 
 /** The server is retrying. */

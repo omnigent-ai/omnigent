@@ -102,6 +102,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     clear_bridge_state,
     ensure_agy_feedback_survey_disabled,
     is_placeholder_conversation_id,
+    mint_agy_launch_id,
     prepare_bridge_dir,
     read_bridge_state,
     seed_isolated_agy_home,
@@ -130,6 +131,7 @@ from omnigent.harnesses.claude_native.main import (
     _AttachOutcome,
     attach_local_terminal,
 )
+from omnigent.host import local_server
 from omnigent.host.daemon_launch import (
     error_text,
     launch_or_reuse_daemon_runner,
@@ -388,14 +390,18 @@ def _run_with_local_server(
     """
     from omnigent.chat import (
         _bundle_agent,
-        _find_free_port,
         _start_local_server,
         _stop_local_server,
         _wait_for_server,
     )
 
-    port = _find_free_port()
-    server_handle = _start_local_server(spec_path, port, ephemeral=False)
+    port, listener = local_server.reserve_local_server_port()
+    try:
+        server_handle = _start_local_server(spec_path, port, ephemeral=False, listener=listener)
+    finally:
+        # The child holds its own copy of the listening socket once spawned.
+        if listener is not None:
+            listener.close()
     base_url = f"http://127.0.0.1:{port}"
     try:
         _wait_for_server(port, server_handle)
@@ -1162,6 +1168,8 @@ async def _launch_and_record(
     # Clear stale turn/conversation state so a fresh launch rediscovers this run's
     # real agy conversation id instead of binding to the previous run's.
     await asyncio.to_thread(clear_bridge_state, bridge_dir)
+    # Before the terminal starts, so its watcher can tie a trust menu to this launch.
+    await asyncio.to_thread(mint_agy_launch_id, bridge_dir)
     # agy's first-run onboarding wizard has no TTY to answer it on a headless /
     # detached launch, so its completion marker is pre-accepted below by
     # ``seed_isolated_agy_home`` — in the isolated dir agy actually reads under
