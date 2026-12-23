@@ -32,7 +32,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryAccess, FactoryAuthority, FactoryCaller, factory_for
 from omnigent.factory.agent_rules import require_agent_keeps_approval, usable_by_identities
 from omnigent.factory.agent_selection import resolve_fallback_agent
-from omnigent.factory.identities import router_identity
+from omnigent.factory.identities import identity_launch_settings, router_identity
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
     ProjectIdentity,
@@ -586,7 +586,13 @@ async def replace_identity_session(
             lifecycle.release()
 
         return await replace_session(
-            request, current_session, current_project.user_id, claim, revalidate, release
+            request,
+            current_session,
+            current_project.user_id,
+            claim,
+            revalidate,
+            release,
+            identity_launch_settings(current_project, current_target_identity).get("model"),
         )
 
     async def replace_current() -> tuple[str, bool]:

@@ -1888,7 +1888,7 @@ def _resolve_databricks_claude_model(profile: str | None) -> str:
     The bundled MLflow catalog is a third-party listing whose Databricks ids use
     the legacy ``databricks-`` spelling the gateway now answers with ``501 … Use
     Unity Catalog model services (v3)``. Resolve from the live Unity Catalog
-    listing as claude-native does, keeping the catalog as the last resort.
+    listing as claude-native does, using the catalog only if discovery fails.
 
     :param profile: Databricks CLI profile backing the gateway.
     :returns: The model id to launch on.
@@ -1919,6 +1919,11 @@ def _resolve_databricks_claude_model(profile: str | None) -> str:
             "falling back to the bundled catalog",
             profile,
             exc_info=True,
+        )
+    else:
+        raise model_catalog.ModelResolutionError(
+            f"Databricks profile {profile or 'DEFAULT'!r} exposes no Claude model services. "
+            "Configure an explicit model or ask a workspace admin to grant access."
         )
     resolved = model_catalog.resolve_catalog_model("databricks", family="claude").model_id
     logger.warning(

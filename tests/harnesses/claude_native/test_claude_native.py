@@ -14922,8 +14922,9 @@ assert workflow.default_provider_for_harness is original
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize("role_model", [None, "system.ai.claude-sonnet-5"])
 def test_resolve_native_claude_config_connect_broker_fallback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role_model: str | None
 ) -> None:
     """A managed connect host (host-only [omnigent] profile + broker sidecar) routes
     native Claude Code through the workspace gateway with a broker-minted apiKeyHelper."""
@@ -14933,9 +14934,9 @@ def test_resolve_native_claude_config_connect_broker_fallback(
     cfg = tmp_path / ".databrickscfg"
     monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg))
     monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
-    workspace_url = "https://ws.cloud.databricks.com"
+    workspace_url = "https://example.com"
     dc._write_profile(cfg, workspace_url)
-    dc._write_sidecar(cfg, "https://srv", "hid", "launch-tok", workspace_url)
+    dc._write_sidecar(cfg, "https://server.example.com", "host", "example-token", workspace_url)
 
     config = claude_native.resolve_native_claude_config(spec=None, refresh_models=False)
 
@@ -14945,13 +14946,30 @@ def test_resolve_native_claude_config_connect_broker_fallback(
     assert config.env["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"] == "1"
     assert config.env["ANTHROPIC_CUSTOM_HEADERS"].splitlines() == [
         "x-databricks-use-coding-agent-mode: true",
-        "Databricks-Custom-Coding-Agent: claude-code",
-        "Databricks-Custom-Client-Surfaces: omnigent",
     ]
     assert config.api_key_helper is not None
     assert "omnigent.host.databricks_credential token" in config.api_key_helper
-    # Model comes from the catalog default (stubbed by _stub_catalog_default).
-    assert config.model == "catalog-databricks-claude-default"
+    from omnigent.factory.session_overlay import identity_create_fields
+    from omnigent.runner.native.orchestration import _build_claude_native_base_args
+
+    fields = identity_create_fields({"model": role_model} if role_model else {}, explicit=())
+    bridge_dir = _test_bridge_dir(tmp_path, monkeypatch)
+    args = _build_claude_native_base_args(
+        reasoning_effort=None,
+        model_override=fields.get("model_override"),
+        terminal_launch_args=None,
+    )
+    if role_model is None:
+        with pytest.raises(click.ClickException, match="No Claude model is configured"):
+            claude_native._claude_terminal_request(
+                args, command="claude", bridge_dir=bridge_dir, claude_config=config
+            )
+    else:
+        request = claude_native._claude_terminal_request(
+            args, command="claude", bridge_dir=bridge_dir, claude_config=config
+        )
+        launched_args = request["spec"]["args"]
+        assert launched_args[launched_args.index("--model") + 1] == role_model
 
 
 @pytest.mark.parametrize("gateway", [False, True])

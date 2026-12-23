@@ -10548,6 +10548,7 @@ async def _auto_create_claude_terminal(
     _runner_auth = _RunnerDatabricksAuth(_auth_factory)
 
     from omnigent.harnesses.claude_native.main import (
+        _merge_default_model_arg,
         _serves_canonical_anthropic_ids,
         build_native_claude_terminal_env,
         claude_config_with_launch_model_pinned,
@@ -11204,6 +11205,8 @@ async def _auto_create_claude_terminal(
             ),
         ),
     )
+    if claude_config is not None and claude_config.require_model:
+        base_claude_args = _merge_default_model_arg(base_claude_args, model=None, required=True)
 
     # Pass ``ap_server_url`` so ``build_hook_settings`` registers the
     # claude-native ``PermissionRequest`` command hook and writes

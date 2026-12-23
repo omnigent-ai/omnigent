@@ -431,6 +431,7 @@ RoleSessionReplace = Callable[
         Callable[[], Awaitable[bool]],
         Callable[[], Awaitable[Conversation]],
         Callable[[], Awaitable[None]],
+        str | None,
     ],
     Awaitable[tuple[str, bool]],
 ]
@@ -7841,6 +7842,7 @@ def register_core_routes(
         copied_files: dict[str, str] | None = None,
         acting_user_id: str | None = None,
         prepare_stops_source: bool = False,
+        model_override: str | None = None,
     ) -> str:
         """
         Continue *source* in a fork on the same placement, superseding it.
@@ -7869,6 +7871,7 @@ def register_core_routes(
             the fork's copy.
         :param prepare_stops_source: Allow an active source only when *prepare*
             confirms its runner accepted a Stop before the fork is created.
+        :param model_override: Current role model; ``None`` inherits the source.
         :returns: The fork's session id.
         :raises OmnigentError: When the caller does not own *source*, it is a
             sub-agent, a side chat or running a turn, or no runner or host can take the fork;
@@ -7971,7 +7974,11 @@ def register_core_routes(
                 )
                 if not runner_online and not host_bound:
                     raise runner_offline
-                fork_request = SessionForkRequest()
+                fork_request = (
+                    SessionForkRequest(model_override=model_override)
+                    if model_override is not None
+                    else SessionForkRequest()
+                )
                 fork_options: dict[str, Any] = {
                     "kept_title": title,
                     "before_item_id": before_item_id,
@@ -8249,6 +8256,7 @@ def register_core_routes(
         claim: Callable[[], Awaitable[bool]],
         revalidate: Callable[[], Awaitable[Conversation]],
         release: Callable[[], Awaitable[None]],
+        model_override: str | None = None,
     ) -> tuple[str, bool]:
         """Stop a role session, continue it in a fork, then archive the source."""
 
@@ -8286,6 +8294,7 @@ def register_core_routes(
                     copy_history=True,
                     acting_user_id=user_id,
                     prepare_stops_source=True,
+                    model_override=model_override,
                 )
                 try:
                     archived = await archive_session_for_person(request, user_id, source.id)

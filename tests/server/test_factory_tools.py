@@ -1272,6 +1272,7 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
         token: str | None = None,
         accounts: Any = None,
         unconfirmed_runner_status: str | None = None,
+        model: str | None = None,
     ):
         client = client_for("factory", auth_provider=auth, account_store=accounts)
         if token:
@@ -1279,6 +1280,14 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
         _with_tools(client, db_uri)
         app = client._transport.app
         project, role = await _project_with_identity(client, db_uri, factory_on=True)
+        if model is not None:
+            identity = app.state.factory.identities.get_identity(project, role)
+            response = await client.patch(
+                f"/v1/projects/{project}/identities/{role}",
+                json={"session_overrides": {**identity.session_overrides, "model": model}},
+                headers=HEADERS,
+            )
+            assert response.status_code == 200, response.text
         lead = _agent_in(db_uri, project)
         source_lead, _ = _session_of(lead)
         store = SqlAlchemyConversationStore(db_uri)
@@ -1478,6 +1487,63 @@ async def test_restart_preserves_work_and_owner_before_archiving(
         failed, error = await case.replace()
         assert (
             failed and "current session ID" in error and case.ids() - case.before == {successor.id}
+        )
+
+
+@pytest.mark.parametrize("model_source", ["role", "role-null", "project", "inherit"])
+async def test_restart_uses_current_model(restart_case, model_source: str) -> None:
+    async with restart_case(
+        model="example-model-b" if model_source.startswith("role") else None
+    ) as case:
+        if model_source.startswith("role"):
+            assert case.store.get_conversation(case.source).model_override == "example-model-b"
+        case.store.update_conversation(
+            case.source,
+            model_override="example-model-b" if model_source != "role-null" else None,
+            _unset_model_override=model_source == "role-null",
+        )
+        if model_source.startswith("role"):
+            identity = case.app.state.factory.identities.get_identity(case.project, case.role)
+            response = await case.client.patch(
+                f"/v1/projects/{case.project}/identities/{case.role}",
+                json={
+                    "session_overrides": {**identity.session_overrides, "model": "example-model-c"}
+                },
+                headers=HEADERS,
+            )
+            assert response.status_code == 200, response.text
+        elif model_source == "project":
+            response = await case.client.patch(
+                f"/v1/projects/{case.project}/factory/session-defaults",
+                json={
+                    "model": "example-model-c",
+                    "expected": {"model": None, "effort": None},
+                },
+                headers=HEADERS,
+            )
+            assert response.status_code == 200, response.text
+
+            ordinary = await case.client.post(
+                "/v1/sessions",
+                json={
+                    "agent_id": IDENTITY_AGENT_ID,
+                    "project_id": case.project,
+                    "model_override": "example-model-b",
+                },
+                headers=HEADERS,
+            )
+            assert ordinary.status_code == 201, ordinary.text
+            fork = await case.client.post(
+                f"/v1/sessions/{ordinary.json()['id']}/fork", json={}, headers=HEADERS
+            )
+            assert fork.status_code == 201, fork.text
+            assert fork.json()["model_override"] == "example-model-b"
+
+        failed, result = await case.replace()
+        assert not failed, result
+        successor = case.store.get_conversation(result["session_id"])
+        assert successor.model_override == (
+            "example-model-b" if model_source == "inherit" else "example-model-c"
         )
 
 
