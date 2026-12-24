@@ -84,7 +84,36 @@ class ConnectionRule:
         values["destination"] = ConnectionDestination(
             **_fields_with_extensions(ConnectionDestination, values["destination"])
         )
-        return cls(**values)
+        rule = cls(**values)
+        _require_field_types(rule)
+        return rule
+
+
+def _require_field_types(rule: ConnectionRule) -> None:
+    """Refuse a stored rule whose read and watcher fields have unexpected types."""
+    texts = (
+        rule.id,
+        rule.project_id,
+        rule.provider_instance,
+        rule.scope_key,
+        rule.destination_project_id,
+        rule.account_ref.connection_ref,
+        rule.account_ref.principal_user_id,
+    )
+    if not (
+        all(isinstance(text, str) for text in texts)
+        and rule.provider in ("jira", "linear", "github", "pagerduty")
+        and rule.desired_state in ("active", "paused")
+        and rule.destination.kind in ("lead", "factory_ticket")
+        and (rule.destination.stage_id is None or isinstance(rule.destination.stage_id, str))
+        and isinstance(rule.source_scope, dict)
+        and isinstance(rule.filters, dict)
+        and isinstance(rule.events, list)
+        and all(isinstance(event, str) for event in rule.events)
+        and type(rule.revision) is int
+        and (rule.manager_task_id is None or isinstance(rule.manager_task_id, str))
+    ):
+        raise ValueError("A connection rule field has an unexpected type")
 
 
 class ConnectionRuleStore:

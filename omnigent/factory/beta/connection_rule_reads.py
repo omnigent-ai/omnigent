@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard
 
 from fastapi import APIRouter, Depends, Query, Request
 
@@ -34,19 +34,22 @@ from omnigent.server.scheduled.fire import check_continued_session
 from omnigent.stores.host_store import Host
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 from omnigent.util.uuid import InvalidUuidError
 
 PAGE_SIZE = 50
 
 
-def batch_session_permissions(store: PermissionStore | None) -> bool:
+def batch_session_permissions(
+    store: PermissionStore | None,
+) -> TypeGuard[SqlAlchemyPermissionStore]:
     """Whether batched direct grant rows mean exactly what this store's per-session reads do."""
     return isinstance(store, SqlAlchemyPermissionStore) and all(
         getattr(type(store), name) is getattr(SqlAlchemyPermissionStore, name)
         for name in (
             "list_direct_for_session",
             "list_for_session",
-            "list_for_sessions",
+            "list_direct_for_sessions_limited",
             "get",
             "check_access",
         )
@@ -144,7 +147,7 @@ def _views(
     if not rules:
         return []
     factory = request.app.state.factory
-    tasks_store = factory.slack_manager_tasks()
+    tasks_store: ScheduledTaskStore | None = factory.slack_manager_tasks()
     task_ids = list(dict.fromkeys(rule.manager_task_id for rule in rules if rule.manager_task_id))
     tasks = tasks_store.get_many(task_ids) if tasks_store is not None and task_ids else {}
     session_ids = list(
@@ -158,8 +161,9 @@ def _views(
     )
     permissions = factory.slack_manager_permissions
     shared_tasks = scheduled_tasks_with_grants(permissions, list(tasks))
+    # Two direct grants are enough to tell a sole owner grant from a shared session.
     grants = (
-        permissions.list_for_sessions(list(sessions))
+        permissions.list_direct_for_sessions_limited(list(sessions), limit=2)
         if sessions and batch_session_permissions(permissions)
         else {}
     )

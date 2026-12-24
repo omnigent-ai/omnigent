@@ -2230,12 +2230,14 @@ def continued_session_placement_problem(
                 "the session runs in a sandbox this automation did not start",
                 "continued_session_incompatible",
             )
-    if conv.host_id is None:
-        host = None
-    elif hosts_by_id is not None:
-        host = hosts_by_id.get(conv.host_id)
+    if hosts_by_id is not None:
+        host = hosts_by_id.get(conv.host_id) if conv.host_id is not None else None
     else:
-        host = host_store.get_host(conv.host_id) if host_store is not None else None
+        host = (
+            host_store.get_host(conv.host_id)
+            if host_store is not None and conv.host_id is not None
+            else None
+        )
     if host is not None:
         if task.execution_target == "managed_sandbox" and not _task_owns_host(task, host):
             return (

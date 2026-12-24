@@ -6,7 +6,6 @@ import json
 from collections.abc import Collection
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -297,6 +296,7 @@ def _damage(db_uri: str, project_id: str, rule_id: str) -> None:
         "malformed-id",
         "undecryptable",
         "unparseable",
+        "null-events",
         "factory-off",
         "opted-out",
     ],
@@ -325,6 +325,11 @@ async def test_rule_misses_are_exact_and_read_only(
         document = beta.get_doc_after_gate(project.id, "connection_rule", rule.id)
         assert beta.put_doc(
             project.id, "connection_rule", rule.id, {**document.payload, "account_ref": None}
+        )
+    elif case == "null-events":
+        document = beta.get_doc_after_gate(project.id, "connection_rule", rule.id)
+        assert beta.put_doc(
+            project.id, "connection_rule", rule.id, {**document.payload, "events": None}
         )
     elif case == "factory-off":
         app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
@@ -429,54 +434,73 @@ async def test_provider_filter_pages_mixed_rules(
 
 async def test_unreadable_rules_are_skipped(rule_server: Any, db_uri: str) -> None:
     app, _, project, _, _, _ = rule_server
-    rules = [_seed(rule_server, provider) for provider in PROVIDERS]
-    undecryptable, unparseable = rules[0], rules[1]
-    _damage(db_uri, project.id, undecryptable.id)
+    rules = [_seed(rule_server, PROVIDERS[index % 4]) for index in range(6)]
+    _damage(db_uri, project.id, rules[0].id)
     beta = app.state.factory.beta
-    document = beta.get_doc_after_gate(project.id, "connection_rule", unparseable.id)
-    assert beta.put_doc(
-        project.id, "connection_rule", unparseable.id, {**document.payload, "v": 2}
-    )
-    readable = sorted(rule.id for rule in rules[2:])
+    for rule, change in zip(
+        rules[1:4], ({"v": 2}, {"events": None}, {"source_scope": None}), strict=True
+    ):
+        document = beta.get_doc_after_gate(project.id, "connection_rule", rule.id)
+        assert beta.put_doc(project.id, "connection_rule", rule.id, {**document.payload, **change})
+    readable = rules[4:]
     for user in (OWNER, VIEWER):
         page = (await _get(rule_server, _url(project), user)).json()
-        assert [item["id"] for item in page["data"]] == readable
+        assert [item["id"] for item in page["data"]] == sorted(rule.id for rule in readable)
         assert page["next_cursor"] is None
-        assert await _walk(rule_server, user, provider=None, limit=1) == readable
-        for skipped in (undecryptable, unparseable):
+        assert await _walk(rule_server, user, provider=None, limit=1) == sorted(
+            rule.id for rule in readable
+        )
+        for skipped in rules[:4]:
             filtered = (
                 await _get(rule_server, _url(project) + f"?provider={skipped.provider}", user)
             ).json()
-            assert filtered == {"object": "list", "data": [], "next_cursor": None}
+            assert [item["id"] for item in filtered["data"]] == [
+                rule.id for rule in readable if rule.provider == skipped.provider
+            ]
+            detail = await _get(rule_server, _url(project, skipped), user)
+            assert detail.status_code == 404
+            assert detail.json()["error"]["message"] == "Connection rule not found"
+
+
+def test_bounded_session_grants(connections: Any, db_uri: str) -> None:
+    request, _, _, _, permissions = connections
+    conversations = request.app.state.factory.conversation_store
+    private, shared, empty = (
+        conversations.create_conversation(agent_id=uuid4().hex, workspace="/example").id
+        for _ in range(3)
+    )
+    for user in (OWNER, MANAGER, EDITOR, VIEWER):
+        permissions.ensure_user(user)
+    permissions.grant(OWNER, private, LEVEL_OWNER)
+    for user in (VIEWER, OWNER, EDITOR, MANAGER):
+        permissions.grant(user, shared, LEVEL_READ)
+    with recorded_statements(db_uri) as statements:
+        grants = permissions.list_direct_for_sessions_limited(
+            [private, shared, empty, private], limit=2
+        )
+    reads = [sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]
+    assert len(reads) == 1
+    assert [grant.user_id for grant in grants[private]] == [OWNER]
+    assert [grant.user_id for grant in grants[shared]] == sorted((OWNER, MANAGER, EDITOR, VIEWER))[
+        :2
+    ]
+    assert grants[empty] == []
+    assert permissions.list_direct_for_sessions_limited([], limit=2) == {}
 
 
 @pytest.mark.parametrize(
-    ("state", "lead_started", "expected"),
+    ("state", "expected"),
     [
-        ("missing", True, REPAIR),
-        ("deleted", True, REPAIR),
-        ("shared", True, REPAIR),
-        ("usable", True, {"state": "healthy", "action": None, "reason": None}),
-        ("paused", True, {"state": "paused", "action": None, "reason": None}),
-        ("paused", False, {"state": "paused", "action": None, "reason": None}),
-        (
-            "usable",
-            False,
-            {"state": "lead_not_started", "action": "delivery_recovery", "reason": None},
-        ),
+        ("missing", REPAIR),
+        ("deleted", REPAIR),
+        ("shared", REPAIR),
+        ("paused", {"state": "paused", "action": None, "reason": None}),
+        ("usable", {"state": "lead_not_started", "action": "delivery_recovery", "reason": None}),
     ],
 )
-async def test_route_health_states(
-    rule_server: Any,
-    monkeypatch: pytest.MonkeyPatch,
-    state: str,
-    lead_started: bool,
-    expected: dict[str, Any],
-) -> None:
-    app, _, project, _, _, _ = rule_server
-    if lead_started:
-        lead = SimpleNamespace(host_id="example-host")
-        monkeypatch.setattr(app.state.factory, "live_router_session", lambda _project: lead)
+async def test_route_health_states(rule_server: Any, state: str, expected: dict[str, Any]) -> None:
+    """No Lead runs here, so a usable watcher reports Lead recovery rather than healthy."""
+    project = rule_server[2]
     rule = _seed(rule_server, state=state)
     for user in (OWNER, MANAGER, VIEWER):
         for url in (_url(project), _url(project, rule)):
@@ -606,7 +630,11 @@ def test_continuation_health_agrees_with_slack(connections: Any, db_uri: str, ca
     if case == "missing":
         task = replace(task, session_id=uuid4().hex)
     source = None if case == "missing" else conv
-    grants = store.list_for_sessions([conv.id])[conv.id] if store is not None else None
+    grants = (
+        store.list_direct_for_sessions_limited([conv.id], limit=2)[conv.id]
+        if store is not None
+        else None
+    )
     expected = _usable_manager_session(factory, task, source=source) is not None
     actual = session_usable(
         task,
