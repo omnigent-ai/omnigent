@@ -3029,8 +3029,8 @@ def create_app(
         ``wrong_replica``; otherwise it returns 409 "host is offline". The
         400 names the slice key to resend with, or says to resend without it
         when the request was already keyed to the host.
-    :param activity_observer: Receives a report of each user-visible operation the
-        server performs. ``None`` reports nothing.
+    :param activity_observer: Receives a report of each operation
+        :mod:`omnigent.server.activity_reporting` lists. ``None`` reports nothing.
     :returns: A fully configured :class:`FastAPI` application.
     :raises ValueError: If ``permission_store`` is provided
         without an ``auth_provider``.

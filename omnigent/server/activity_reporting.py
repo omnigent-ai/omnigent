@@ -2,18 +2,20 @@
 
 An application that embeds the server can pass an observer to
 :func:`omnigent.server.app.create_app` (``activity_observer=``) to learn about
-user-visible operations: a session created, forked or continued, an event posted
-to a session, a session status, a comment, an upload, a shell command, a
-permission or a model change, and the events the runner relay streams. Each
-report is a frozen :class:`ServerActivity` that holds the objects the server
-already had in hand at that point, such as the request, its body and the stored
-session, so a report can carry message content.
+these operations: a session created, forked or continued, an event posted to a
+session, a session status, a comment, an upload, a shell command, a permission
+or a model change, and the events the runner relay streams. No other operation is
+reported. Of the events posted to a session, ``compact``, ``compaction``,
+``clear``, ``mcp_elicitation``, ``run_in_background``, ``retry_session``,
+``function_call_output``, ``subagent.status`` and the ``external_*`` events
+report nothing, except ``external_session_status``, which is reported as a
+session status, and a ``clear`` that moves the session into a new one, which is
+reported as that new session. Each report is a frozen :class:`ServerActivity`
+that holds the objects the server already had in hand at that point, such as the
+request, its body and the stored session, so a report can carry message content.
 
-With no observer passed, the server installs a do-nothing observer. Each report
-site checks for an observer first, so no report is built and no store read is made
-for one. An event's outcomes are reported through a local helper that makes the
-same check, so with no observer each event creates one closure and each outcome
-awaits a coroutine that returns at once.
+With no observer passed, the server installs a do-nothing observer, and no report
+is built and no store read is made.
 
 The observer is process-wide, because the runner relay has no request or app in
 hand. The most recent ``create_app`` call installs it.
