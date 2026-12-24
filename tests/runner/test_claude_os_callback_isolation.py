@@ -368,8 +368,8 @@ async def test_callback_keeps_synthetic_proxy_env_and_config_after_model_scrubbi
             resolve=lambda: "parent-only-profile-secret",
         ),
     )
-    prepare = Mock(wraps=os_module.prepare_credential_proxy_runtime)
-    monkeypatch.setattr(os_module, "prepare_credential_proxy_runtime", prepare)
+    prepare = Mock(wraps=credential_module.prepare_credential_proxy_runtime)
+    monkeypatch.setattr(credential_module, "prepare_credential_proxy_runtime", prepare)
     stopped = Mock()
     start = Mock(
         return_value=SimpleNamespace(
