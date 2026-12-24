@@ -44,8 +44,8 @@ A workspace tab that shows a Chrome running on the session's host as a live pict
 - From the tab: when a host can run its own Chrome but doesn't, the "No Chrome browser is set up" state shows the host's owner **Open Settings**, which opens that row with the session's host picked under **Machine** (`?host=`). When the host's Chrome is already on, it shows **Retry** instead. Viewers, hosts too old for the switch, and hosts using the user's own Chrome show neither.
 - Annotate: the pointer-and-click icon before Draw in the tab's toolbar, enabled while the live page is on screen.
 - Draw: the pencil at the end of the tab's toolbar, enabled while the live page is on screen.
-- Reopen: the Chrome tabs stay in the rail's tab strip until closed, including after a reload.
-- Commands: desktop Reopen Closed Tab (⇧⌘T) reopens a closed Chrome tab at its page, and Next Tab / Previous Tab step through the Chrome tabs with the rail's other tabs.
+- Reopen: the Chrome tabs stay in the rail's tab strip until closed, including after a reload. The same holds in the tabbed workspace.
+- Commands: in the classic rail, desktop Reopen Closed Tab (⇧⌘T) reopens a closed Chrome tab at its page. In the tabbed workspace it reopens only the Chrome browser that **Close other tabs** / **Close all tabs** hid. In both, Next Tab / Previous Tab step through the Chrome tabs with the other tabs.
 - Panel picker: when the rail is too narrow for its tab strip, the panel picker lists the Chrome tabs among the open tabs.
 - Close: a Chrome tab's close button; desktop Close (⌘W / Ctrl+W) while the rail has focus and the Chrome browser is on screen; or a tab's right-click **Close other tabs** / **Close all tabs**. Closing the last Chrome tab closes the Chrome browser.
 

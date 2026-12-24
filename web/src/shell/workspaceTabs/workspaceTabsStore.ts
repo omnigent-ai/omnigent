@@ -279,6 +279,10 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   const closingTerminals = new Set<string>();
   // Side-chat and sub-agent sessions, as their last lookup said.
   const sessionStates = new Map<string, ResourceState>();
+  const sessionIsLive = (binding: TabBinding) =>
+    (binding.kind !== "chat" && binding.kind !== "agent") ||
+    binding.id === undefined ||
+    sessionStates.get(binding.id) !== "gone";
   // Most recently selected first, for "the most recently selected tab showing that file".
   let recentlySelected: TabId[] = selectedTabId === null ? [] : [selectedTabId];
   const listeners = new Set<() => void>();
@@ -287,6 +291,9 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   const shownElsewhere = new Set<(tabId: TabId) => boolean>();
   const isShownElsewhere = (tabId: TabId) => [...shownElsewhere].some((shown) => shown(tabId));
   const sidebarTabs = () => tabs.filter((tab) => !isShownElsewhere(tab.id));
+  // What closed tabs hosts can show now, one check per host, such as the Chrome browser only
+  // with access: Reopen passes over the rest.
+  const showsClosed = new Set<(binding: TabBinding) => boolean>();
   // Inside a transaction, commits wait for its end, so a step and its landing publish once.
   let transactionDepth = 0;
   let commitPending = false;
@@ -316,7 +323,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     tabs,
     selectedTabId,
     revision,
-    canReopen: closed.some((entry) => closedEntryRefusal(entry, () => true) === null),
+    canReopen: reopenableIndex() !== null,
   });
   let snapshot = makeSnapshot();
 
@@ -988,11 +995,6 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     snapshot = makeSnapshot();
   }
 
-  const sessionIsLive = (binding: TabBinding) =>
-    (binding.kind !== "chat" && binding.kind !== "agent") ||
-    binding.id === undefined ||
-    sessionStates.get(binding.id) !== "gone";
-
   /**
    * Why closed entry `entry` can't come back: shells never do, nor a chat that's gone, nor a
    * space or the Chrome browser that has a tab again (each shows in one tab).
@@ -1039,27 +1041,31 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   }
 
   /**
-   * The newest closed tab Reopen would bring back, skipping shells, gone resources and those
-   * `showsNow` refuses; null when there's none or the strip is full.
+   * The newest closed tab Reopen would bring back, skipping shells, gone resources and those a
+   * host can't show now; null when there's none or the strip is full.
    */
-  function reopenableIndex(showsNow: (binding: TabBinding) => boolean): number | null {
+  function reopenableIndex(): number | null {
     if (tabs.length >= MAX_WORKSPACE_TABS) return null;
-    const isLive = (binding: TabBinding) => sessionIsLive(binding) && showsNow(binding);
+    const isLive = (binding: TabBinding) =>
+      sessionIsLive(binding) && [...showsClosed].every((shows) => shows(binding));
     for (let index = closed.length - 1; index >= 0; index -= 1) {
       if (closedEntryRefusal(closed[index], isLive) === null) return index;
     }
     return null;
   }
 
-  /** Whether Reopen would bring a closed tab back now, of those `showsNow` lets show. */
-  function canReopen(showsNow: (binding: TabBinding) => boolean = () => true): boolean {
-    return reopenableIndex(showsNow) !== null;
+  /** Bring back the closed tab the snapshot's `canReopen` counts on, at its position. */
+  function reopenClosed(): TabId | null {
+    const index = reopenableIndex();
+    return index === null ? null : reopenClosedEntry(index);
   }
 
-  /** Bring back the closed tab `canReopen` finds, at its position. */
-  function reopenClosed(showsNow: (binding: TabBinding) => boolean = () => true): TabId | null {
-    const index = reopenableIndex(showsNow);
-    return index === null ? null : reopenClosedEntry(index);
+  /** Publish whether Reopen can bring a tab back, after what hosts can show changed. */
+  function refreshCanReopen() {
+    const canReopen = reopenableIndex() !== null;
+    if (canReopen === snapshot.canReopen) return;
+    snapshot = { ...snapshot, canReopen };
+    for (const listener of [...listeners]) listener();
   }
 
   function spaceTabOpen(binding: TabBinding | undefined): boolean {
@@ -1523,6 +1529,19 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
         shownElsewhere.delete(check);
       };
     },
+    /**
+     * Name the closed tabs a host can show now, until the returned call; Reopen passes over a
+     * tab any host refuses, such as the Chrome browser without access.
+     */
+    setShowsClosed(predicate: (binding: TabBinding) => boolean): () => void {
+      const check = (binding: TabBinding) => predicate(binding);
+      showsClosed.add(check);
+      refreshCanReopen();
+      return () => {
+        showsClosed.delete(check);
+        refreshCanReopen();
+      };
+    },
     select,
     selectAmong,
     go,
@@ -1538,7 +1557,6 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     askToLeave,
     setSessionState: (childSessionId: string, state: ResourceState) =>
       transact(() => setSessionState(childSessionId, state)),
-    canReopen,
     reopenClosed,
     recentPlaces,
     openRecent,

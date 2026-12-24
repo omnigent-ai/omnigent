@@ -102,6 +102,7 @@ import type { ChromeBrowserTab } from "@/components/ChromeBrowserPane/chromeBrow
 import { resetChromeBrowserTabsForTests } from "@/components/ChromeBrowserPane/useChromeBrowserTab";
 import { resetDesignTools } from "@/components/BrowserPane/designTools/core/designToolsStore";
 import { openLinkInChromeBrowser, takeChromeBrowserLink } from "@/lib/chromeBrowserLinks";
+import { writeDefaultBrowser } from "@/lib/linkOpenPreferences";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { chromeFrame, FakeChromeWebSocket } from "@/test/fakeChromeWebSocket";
 
@@ -4126,6 +4127,26 @@ describe("the Chrome browser tab", () => {
     await waitFor(() => expect(stripNames()).toEqual(["Files", "First page", "Second page"]));
     isSelected("Second page");
   });
+
+  it.each([
+    ["Chrome is the default browser", true],
+    ["the embedded Browser is unavailable", false],
+  ])(
+    "opens a new Chrome tab from the desktop's New Browser Tab where %s",
+    async (_, showBrowserTab) => {
+      const send = stubDesktop();
+      if (showBrowserTab) writeDefaultBrowser("chrome");
+      renderChrome({ showBrowserTab });
+      await startChrome([ONE]);
+      send("new-browser-tab");
+      await waitFor(() => expect(sent("new_tab")).toHaveLength(1));
+      const [request] = sent("new_tab");
+      await hostSays([ONE, TWO], "two", { [String(request.request_id)]: "two" });
+      isSelected("Second page");
+      expect(chromeRecords()).toHaveLength(1);
+      expect(browserTabCount(sessionId)).toBe(0);
+    },
+  );
 
   it("holds the Chrome tab on screen while Draw is open", async () => {
     renderChrome();

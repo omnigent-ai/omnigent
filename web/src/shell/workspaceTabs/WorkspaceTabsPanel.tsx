@@ -528,6 +528,11 @@ function WorkspaceTabsPanelImpl({
   const shownAsPane = useRef(isHiddenHere);
   shownAsPane.current = isHiddenHere;
   useEffect(() => store.setShownElsewhere((tabId) => shownAsPane.current(tabId)), [store]);
+  // Reopened without access, the Chrome browser's tab would come back hidden.
+  useEffect(
+    () => store.setShowsClosed((binding) => binding.kind !== "chrome" || chromeAllowed),
+    [store, chromeAllowed],
+  );
   const sidebarSelectedTabId =
     selectedTabId !== null && !isHiddenHere(selectedTabId) ? selectedTabId : null;
   const sidebarSelectedTab = sidebarSelectedTabId === null ? undefined : selectedTab;
@@ -549,7 +554,8 @@ function WorkspaceTabsPanelImpl({
     entry.memberIds[0];
   const selectedGroup =
     sidebarSelectedTabId === null ? undefined : groupEntryOf.get(sidebarSelectedTabId);
-  // The Chrome browser's tab shows as its own tabs, each an entry.
+  // Width and Next/Previous tab count each of the Chrome browser's host tabs as an entry; Move
+  // and Close other tabs count its one tab, through `tabOfEntry`.
   const stripEntryIds = stripEntries.flatMap((entry) => {
     if (entry.kind === "group") return [representativeOf(entry)];
     return entry.id === chromeRecord?.id
@@ -1265,15 +1271,13 @@ function WorkspaceTabsPanelImpl({
       (tab.binding?.kind !== "chrome" || !chromeDrawing),
     // The Chrome browser's entries are one tab, which Move and Close other tabs act on.
     tabOfEntry: (entryId) => chromeEntryOf(entryId)?.recordId ?? entryId,
-    // Reopened while it can't show, it would come back hidden.
-    canShowClosed: (binding) => binding.kind !== "chrome" || chromeAllowed,
     closeStepsFor,
     releaseFor,
     // A split closes as one, asking once for its shells.
     closeEntry: (tabId, source) => {
       const group = groupEntryOf.get(tabId);
       if (group) return closeShellGroup(group, source);
-      // A Chrome entry closes its host tab; Close tab on the Chrome browser, the one shown.
+      // A Chrome entry closes its host tab; Close tab on the Chrome record closes the host tab on screen.
       const chromeEntry =
         chromeEntryOf(tabId) ?? (tabId === chromeRecord?.id ? shownChromeEntry : undefined);
       return chromeEntry ? closeChromeEntry(chromeEntry, source) : null;

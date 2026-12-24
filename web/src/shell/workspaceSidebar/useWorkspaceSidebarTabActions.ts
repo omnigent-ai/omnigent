@@ -36,7 +36,7 @@ import { useWorkspaceTabStepping } from "../workspaceTabs/useWorkspaceTabSteppin
 import { setPinnedForEverySession } from "../workspaceTabs/workspaceTabSettings";
 import type { StripTabMenuItem } from "../workspaceTabs/WorkspaceStripTab";
 import type { TabId } from "../workspaceTabs/workspacePlace";
-import { isUnknownTab, type TabBinding, type WorkspaceTab } from "../workspaceTabs/workspaceTab";
+import { isUnknownTab, type WorkspaceTab } from "../workspaceTabs/workspaceTab";
 import { MAX_WORKSPACE_TABS } from "../workspaceTabs/workspaceTabsPersistence";
 import {
   isBatchClosable,
@@ -75,11 +75,6 @@ export interface WorkspaceSidebarTabActionsOptions {
   canClose?: (tab: WorkspaceTab) => boolean;
   /** How closing `tab` treats its resource, such as a shell ending first. */
   closeStepsFor?: (tab: WorkspaceTab) => TabCloseSteps;
-  /**
-   * Whether a closed tab's resource can show here now; Reopen passes over one that can't, such
-   * as the Chrome browser without access.
-   */
-  canShowClosed?: (binding: TabBinding) => boolean;
   /** Releases what closing others leaves behind, such as a browser view. */
   releaseFor?: (tab: WorkspaceTab) => (() => Promise<boolean>) | undefined;
   /**
@@ -155,7 +150,6 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     selectedLabel,
     closeRefusalFor,
     canClose = () => true,
-    canShowClosed,
     closeStepsFor,
     releaseFor,
     closeEntry,
@@ -169,8 +163,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     isHidden = () => false,
   } = options;
   const snapshot = store.snapshot();
-  // Offered only while Reopen would bring a tab back here.
-  const canReopen = store.canReopen(canShowClosed);
+  const { canReopen } = snapshot;
   // The entry the strip shows selected as it last rendered, which a keyboard close focuses.
   const shownEntryId = useRef(selectedEntryId);
   useLayoutEffect(() => {
@@ -270,7 +263,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     void store.close(tabId, { ...steps, newTabInPlace: true });
   };
   const reopenClosedTab = () => {
-    if (store.reopenClosed(canShowClosed) !== null) onReveal?.();
+    if (store.reopenClosed() !== null) onReveal?.();
   };
   // What each group close takes: the tabs shown here that this user may close and that close
   // as a group, so pinned tabs and shells stay.

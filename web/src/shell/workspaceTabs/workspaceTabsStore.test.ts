@@ -2062,11 +2062,25 @@ describe("the Chrome browser tab", () => {
     ],
   ])("agrees with Reopen on %s", async (_name, tabs, after, reopens) => {
     const { store } = makeStore({ initial: initial(tabs, tabs[1].id) });
+    store.setShowsClosed(noChrome);
     await store.close(tabs[1].id);
     // The strip fills, or the chat's session goes, after the close.
     await after(store);
-    expect(store.canReopen(noChrome)).toBe(reopens);
-    expect(store.reopenClosed(noChrome) !== null).toBe(reopens);
+    expect(store.snapshot().canReopen).toBe(reopens);
+    expect(store.reopenClosed() !== null).toBe(reopens);
+  });
+
+  it("publishes whether Reopen can bring a tab back as a host's check comes and goes", async () => {
+    const { store } = makeStore({ initial: initial([files, chrome], "B") });
+    await store.close("B");
+    const heard = vi.fn();
+    store.subscribe(heard);
+    const stop = store.setShowsClosed(noChrome);
+    expect(store.snapshot().canReopen).toBe(false);
+    expect(heard).toHaveBeenCalledTimes(1);
+    stop();
+    expect(store.snapshot().canReopen).toBe(true);
+    expect(heard).toHaveBeenCalledTimes(2);
   });
 
   it("discards its tab as a close lands, with nothing to reopen", () => {
