@@ -496,17 +496,13 @@ def test_web_answer_credits_past_the_cap_drop_the_oldest_and_keep_the_tool_uncer
     assert not parked.resolved_elsewhere.is_set()
 
 
-def test_oversized_web_answer_declines_the_terminal_shortcut_for_the_session(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_oversized_web_answer_declines_the_terminal_shortcut_for_the_session() -> None:
     """
-    An oversized web answer's result clears nothing, however long ago it was answered.
+    After an oversized web answer, no result for the tool clears a prompt in the session.
 
     Its input is too large to digest, so no credit can absorb its result, and a
     later result for the same tool could still be that one.
     """
-    clock = {"now": 1000.0}
-    monkeypatch.setattr(orchestration, "_web_answer_clock", lambda: clock["now"], raising=False)
     session = "conv_uncertain_session"
     large_input = {"command": "echo " + "x" * (70 * 1024)}
     oversized_body_bytes = orchestration._WEB_ANSWER_CREDIT_MAX_INPUT_BYTES + 1
@@ -515,7 +511,6 @@ def test_oversized_web_answer_declines_the_terminal_shortcut_for_the_session(
     )
     parked = _park("e_twin", "Bash", large_input, session_id=session)
 
-    clock["now"] += 3600.0
     sessions_route._drive_terminal_resolved_elicitation(
         session, _function_call_item("toolu_twin", "Bash", large_input)
     )
@@ -525,24 +520,19 @@ def test_oversized_web_answer_declines_the_terminal_shortcut_for_the_session(
     assert not parked.resolved_elsewhere.is_set()
 
 
-def test_late_result_of_a_web_answered_prompt_leaves_its_identical_twin_waiting(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_late_result_of_a_web_answered_prompt_leaves_its_identical_twin_waiting() -> None:
     """
     A web-answered call's result spends its credit however late it is mirrored.
 
-    The approved call ran for an hour, and an identical prompt parked before its
-    own call was mirrored. The old result must not clear it; its own result does.
+    An identical prompt parks while the approved call still runs, before its own
+    call is mirrored. The old result must not clear it; its own result does.
     """
-    clock = {"now": 1000.0}
-    monkeypatch.setattr(orchestration, "_web_answer_clock", lambda: clock["now"], raising=False)
     session = "conv_late_result"
     tool_input = {"command": "make test"}
     orchestration._record_web_answer_credit(session, "Bash", tool_input, body_bytes=64)
     sessions_route._drive_terminal_resolved_elicitation(
         session, _function_call_item("toolu_web_answered", "Bash", tool_input)
     )
-    clock["now"] += 3600.0
     parked = _park("e_twin", "Bash", tool_input, session_id=session)
 
     sessions_route._drive_terminal_resolved_elicitation(

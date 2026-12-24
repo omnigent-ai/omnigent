@@ -956,11 +956,9 @@ class _WebAnswerCredit:
     tool_input_digest: str | None
 
 
-# Web-answer credits by ``(session_id, tool_name)``. Each absorbs one mirrored
-# result with the same tool input, so an answered prompt's own result cannot
-# settle an identical prompt that is still waiting. A credit never expires on time,
-# since a result can be mirrored any time later. Bounded by key count and, per key, by
-# ``_WEB_ANSWER_CREDITS_PER_TOOL`` digested credits plus one uncertain marker.
+# Web-answer credits by ``(session_id, tool_name)``. Each absorbs one mirrored result with
+# the same input, so a web-answered prompt's own result, however late, can't settle a twin.
+# At most ``_WEB_ANSWER_CREDITS_PER_TOOL`` digested credits plus one uncertain marker per key.
 _web_answered_prompt_credits: WorkspaceScopedCache[tuple[str, str], list[_WebAnswerCredit]] = (
     WorkspaceScopedCache(lambda: cachetools.LRUCache(maxsize=512))
 )
