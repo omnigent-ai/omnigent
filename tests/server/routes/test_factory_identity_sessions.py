@@ -701,6 +701,133 @@ async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_bi
 
 
 @pytest.mark.parametrize(
+    "entry,own_agent",
+    [
+        ("session-create", False),
+        ("session-create", True),
+        ("role-start", False),
+        ("role-start", True),
+        ("explicit-request", True),
+    ],
+)
+@pytest.mark.parametrize("project_harness", ["codex-native"])
+async def test_project_harness_edits_keep_an_unpinned_own_agents_harness(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    own_agent: bool,
+    project_harness: str,
+) -> None:
+    """Project harness edits affect default roles while own native agents keep their harness."""
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    config = {
+        "agent_id": NATIVE_AGENT_ID,
+        "host_id": _online_host(app, monkeypatch),
+        "workspace": "/work/p",
+        "harness": "claude-native",
+    }
+    projects = SqlAlchemyProjectStore(db_uri)
+    projects.update(project_id, user_id=ALICE, config=config)
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    identities.update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        agent_id=NATIVE_PARENT_AGENT_ID if own_agent else None,
+        session_overrides={},
+    )
+    changed = await client.patch(
+        f"/v1/projects/{project_id}",
+        headers=HEADERS,
+        json={
+            "config": {
+                **config,
+                "harness": project_harness,
+                "model": "project-model",
+                "effort": "high",
+                "permission_mode": "plan" if project_harness == "claude-native" else "read-only",
+            }
+        },
+    )
+    assert changed.status_code == 200, changed.text
+    # A fresh server must resolve a custom native agent from its spec, not its name.
+    app.state.factory.agent_cache.evict(NATIVE_PARENT_AGENT_ID)
+    if entry == "role-start":
+        started = await _start(client, project_id, identity_id)
+        assert started.status_code == 200, started.text
+        session_id = started.json()["session_id"]
+    else:
+        started = await client.post(
+            "/v1/sessions",
+            headers=HEADERS,
+            json={
+                "project_id": project_id,
+                "project_identity_id": identity_id,
+                **({"harness_override": project_harness} if entry == "explicit-request" else {}),
+            },
+        )
+        assert started.status_code == 201, started.text
+        session_id = started.json()["id"]
+    launched = await client.get(f"/v1/sessions/{session_id}", headers=HEADERS)
+    assert launched.status_code == 200, launched.text
+    different = own_agent and project_harness != "claude-native" and entry != "explicit-request"
+    assert launched.json()["harness"] == ("claude-native" if different else project_harness)
+    assert launched.json()["model_override"] == (None if different else "project-model")
+    assert launched.json()["reasoning_effort"] == (None if different else "high")
+    role = await client.get(f"/v1/projects/{project_id}/identities/{identity_id}", headers=HEADERS)
+    assert role.status_code == 200, role.text
+    assert role.json()["effective_harness"] == ("claude-native" if own_agent else project_harness)
+    stored = identities.get_identity(project_id, identity_id)
+    assert stored is not None and "harness" not in stored.session_overrides
+
+
+@pytest.mark.parametrize("entry,damage", [("session-create", "yaml"), ("role-start", "archive")])
+async def test_a_broken_project_bundle_does_not_block_an_own_agent_start(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    damage: str,
+) -> None:
+    """A broken unused project bundle cannot prevent either path from launching a valid role."""
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    SqlAlchemyProjectStore(db_uri).update(
+        project_id,
+        user_id=ALICE,
+        config={"agent_id": PROJECT_AGENT_ID, "host_id": _online_host(app, monkeypatch)},
+    )
+    app.state.factory.identities.update_identity(
+        project_id, identity_id, actor_user_id=ALICE, agent_id=NATIVE_PARENT_AGENT_ID
+    )
+    project_agent = app.state.agent_store.get(PROJECT_AGENT_ID)
+    assert project_agent is not None
+    app.state.factory.artifact_store.put(
+        project_agent.bundle_location,
+        bundle_files({"config.yaml": b"invalid: ["}) if damage == "yaml" else b"not an archive",
+    )
+    app.state.factory.agent_cache.evict(PROJECT_AGENT_ID)
+    if entry == "role-start":
+        started = await _start(client, project_id, identity_id)
+        assert started.status_code == 200, started.text
+        session_id = started.json()["session_id"]
+    else:
+        started = await client.post(
+            "/v1/sessions",
+            headers=HEADERS,
+            json={"project_id": project_id, "project_identity_id": identity_id},
+        )
+        assert started.status_code == 201, started.text
+        session_id = started.json()["id"]
+    session = app.state.factory.conversation_store.get_conversation(session_id)
+    assert session is not None and session.agent_id == NATIVE_PARENT_AGENT_ID
+
+
+@pytest.mark.parametrize(
     ("name", "spec", "project", "role", "override", "expected"),
     [
         (
@@ -712,7 +839,7 @@ async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_bi
             "codex-native",
         ),
         (CODEX_NATIVE_AGENT_NAME, "codex-native", None, "claude-native", None, "claude-native"),
-        (CLAUDE_NATIVE_AGENT_NAME, "claude-native", "codex-native", None, None, "codex-native"),
+        (CLAUDE_NATIVE_AGENT_NAME, "claude-native", "codex-native", None, None, "claude-native"),
         (CLAUDE_NATIVE_AGENT_NAME, "codex-native", None, None, None, "codex-native"),
         (CLAUDE_NATIVE_AGENT_NAME, "load-error", None, None, None, "claude-native"),
         ("sdk-parent", "claude-sdk", None, None, None, "codex-native"),
@@ -1135,11 +1262,20 @@ async def test_a_plane_down_for_the_whole_join_window_gets_a_bounded_number_of_l
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    from unittest.mock import Mock
+
     # Backoff keeps an unavailable plane to a few late creates across the whole join window.
     client = client_for("factory")
     app = client._transport.app
     plane = _use_unavailable_role_plane(client, refused_requests=None)
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    private_prompt = "Private automatic start instructions"
+    app.state.factory.identities.update_identity(
+        project_id, identity_id, actor_user_id=ALICE, instructions=private_prompt
+    )
+    queue_usage = Mock()
+    monkeypatch.setattr(app.state.factory, "queue_usage", queue_usage)
+    caplog.clear()
     delays = _virtual_late_start_clock(monkeypatch, app.state.factory)
     response = await _start(client, project_id, identity_id)
     assert response.status_code == 503, response.text
@@ -1161,17 +1297,66 @@ async def test_a_plane_down_for_the_whole_join_window_gets_a_bounded_number_of_l
         is None
     )
 
+    [record] = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", "").startswith("factory_role_session_")
+    ]
+    assert record.event_name == "factory_role_session_start_failed"
+    assert record.levelname == "WARNING"
+    assert record.attributes == {
+        "project_id": project_id,
+        "identity_id": identity_id,
+        "role_kind": "role",
+        # A person's Start keeps its trigger when the late finisher reports it.
+        "trigger": "manual",
+        "error_class": "timeout",
+    }
+    assert all(private_prompt not in str(value) for value in record.attributes.values())
+    queue_usage.assert_not_called()
+
+    async def fail_adoption() -> None:
+        raise RuntimeError(private_prompt)
+
+    caplog.clear()
+    await app.state.factory._finish_role_start(
+        (current_workspace_id(), project_id, identity_id, ALICE, None, "start-key"), fail_adoption
+    )
+    [record] = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", "").startswith("factory_role_session_")
+    ]
+    assert record.event_name == "factory_role_session_start_failed"
+    assert record.levelname == "WARNING" and record.exc_info is not None
+    assert record.attributes == {
+        "project_id": project_id,
+        "identity_id": identity_id,
+        "role_kind": "role",
+        "trigger": "automatic",
+        "error_class": "unexpected",
+    }
+    assert all(private_prompt not in str(value) for value in record.attributes.values())
+    queue_usage.assert_not_called()
+
 
 async def test_a_late_start_is_adopted_once_an_unavailable_plane_answers(
     client_for: Any,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    from unittest.mock import Mock
+
     # A plane that refuses a few creates and then answers adopts the one session it creates.
     client = client_for("factory")
     app = client._transport.app
     _use_unavailable_role_plane(client, refused_requests=4)
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    queue_usage = Mock()
+    monkeypatch.setattr(app.state.factory, "queue_usage", queue_usage)
+    caplog.set_level("INFO")
+    caplog.clear()
     _virtual_late_start_clock(monkeypatch, app.state.factory)
     response = await _start(client, project_id, identity_id)
     assert response.status_code == 503, response.text
@@ -1182,6 +1367,22 @@ async def test_a_late_start_is_adopted_once_an_unavailable_plane_answers(
     assert identity.active_session_id == session.id
     assert session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == identity_id
     assert PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels
+    # The late adoption reports the person's Start once, as a start.
+    [record] = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", "").startswith("factory_role_session_")
+    ]
+    assert record.event_name == "factory_role_session_started"
+    assert record.session_id == session.id
+    assert record.attributes["trigger"] == "manual"
+    queue_usage.assert_called_once_with(
+        "session.started",
+        project_id=project_id,
+        user_id=ALICE,
+        session_id=session.id,
+        subject_id=identity_id,
+    )
 
 
 @pytest.mark.parametrize(
@@ -1203,9 +1404,16 @@ async def test_a_late_start_is_adopted_once_an_unavailable_plane_answers(
             "shared-joiner-first",
             "timed-out",
             "deadline-adopt",
+            "deadline-cancel-while-ready",
             "deadline-cancel",
             "deadline-lost",
             "deadline-retry",
+            "deadline-retry-joins-first",
+            "deadline-retry-joins-last",
+            "deadline-retry-joins-fail-first",
+            "deadline-retry-joins-fail-last",
+            "deadline-retry-outlives-finisher",
+            "deadline-retry-replaces-finisher",
             "deadline-expired",
             "deadline-limit",
             "deadline-shutdown",
@@ -1221,7 +1429,14 @@ async def test_a_late_start_is_adopted_once_an_unavailable_plane_answers(
             "deleted-project-off",
         ]
         for form in ("inprocess", "http")
-        if (state, form) != ("deadline-cancel", "http")
+        if not (state in {"deadline-cancel", "deadline-cancel-while-ready"} and form == "http")
+        # Only a split plane's caller gives up and retries while the plane still answers.
+        and not (
+            state.startswith(
+                ("deadline-retry-joins", "deadline-retry-outlives", "deadline-retry-replaces")
+            )
+            and form == "inprocess"
+        )
     ]
     + [
         (state, form)
@@ -1532,6 +1747,7 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
         from tests.server.routes.test_factory_identity_routes import _alice_host
 
         monkeypatch.setattr(identity_sessions, "_ROLE_START_WAIT", 0.2, raising=False)
+        caplog.set_level("INFO")
         if state == "deadline-expired":
             monkeypatch.setattr(runtime, "_ROLE_FINISH_TTL", 0.05)
         if state == "deadline-limit":
@@ -1554,11 +1770,60 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                     "use_worktree": True,
                 },
             )
+            if state == "deadline-cancel-while-ready":
+                from unittest.mock import Mock
+
+                from omnigent.server.routes.sessions import routes_core
+
+                before = routes_core._unattended_work.copy()
+                entered, resume = asyncio.Event(), asyncio.Event()
+                wait_ready = app.state.factory.wait_identity_session_ready
+                usage = Mock()
+                monkeypatch.setattr(app.state.factory, "queue_usage", usage)
+
+                async def hold_readiness(session_id: str) -> Any:
+                    entered.set()
+                    await resume.wait()
+                    return await wait_ready(session_id)
+
+                monkeypatch.setattr(
+                    app.state.factory, "wait_identity_session_ready", hold_readiness
+                )
             pending = asyncio.create_task(_start(first, project_id, identity_id))
             try:
                 async with asyncio.timeout(10):
                     while not worktrees:
                         await asyncio.sleep(0)
+                if state == "deadline-cancel-while-ready":
+                    release.set()
+                    await asyncio.wait_for(entered.wait(), 10)
+                    pending.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await pending
+                    resume.set()
+                    await asyncio.wait_for(
+                        asyncio.gather(*(routes_core._unattended_work - before)), 10
+                    )
+                    [session] = store.list_conversations(limit=10, include_archived=True).data
+                    assert not session.archived
+                    assert (
+                        identities.get_identity(project_id, identity_id).active_session_id
+                        == session.id
+                    )
+                    assert [
+                        (record.event_name, getattr(record, "session_id", None))
+                        for record in caplog.records
+                        if getattr(record, "event_name", "").startswith("factory_role_session_")
+                    ] == [("factory_role_session_started", session.id)]
+                    usage.assert_called_once_with(
+                        "session.started",
+                        project_id=project_id,
+                        user_id=ALICE,
+                        session_id=session.id,
+                        subject_id=identity_id,
+                    )
+                    assert len(worktrees) == 1
+                    return
                 if state == "deadline-adopt" and form == "inprocess":
                     await asyncio.wait({pending}, timeout=0.4)
                     assert not pending.done(), "A connected in-process caller must keep waiting"
@@ -1609,6 +1874,125 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                 if form == "http":
                     # Initial starts use the short HTTP budget; recovery gets the default one.
                     monkeypatch.setattr(HttpRoleSessions, "_timeout", recovery_budget)
+                if state.startswith("deadline-retry-joins"):
+                    # A retry that joins the late start adopts it before or after the finisher.
+                    monkeypatch.setattr(identity_sessions, "_ROLE_START_WAIT", 10)
+                    adopt = identity_sessions._adopt_role_session
+                    finisher_turn, retry_turn = asyncio.Event(), asyncio.Event()
+                    retry_adopting = asyncio.Event()
+                    failing = "-fail-" in state
+
+                    async def adopt_in_turn(*args: Any, **kwargs: Any) -> Any:
+                        late = asyncio.current_task() in set(
+                            app.state.factory._role_finishers.values()
+                        )
+                        if not late:
+                            retry_adopting.set()
+                        await (finisher_turn if late else retry_turn).wait()
+                        if failing:
+                            # The bind is lost with no winner, as adoption reports it.
+                            raise OmnigentError(
+                                "The role start changed; retry", code=ErrorCode.CONFLICT
+                            )
+                        return await adopt(*args, **kwargs)
+
+                    monkeypatch.setattr(identity_sessions, "_adopt_role_session", adopt_in_turn)
+                    joining = asyncio.create_task(_start(first, project_id, identity_id))
+                    release.set()
+                    if state.endswith("-first"):
+                        retry_turn.set()
+                        joined = await joining
+                    else:
+                        # The retry has joined the creation before the finisher adopts it.
+                        await asyncio.wait_for(retry_adopting.wait(), 10)
+                        finisher_turn.set()
+                        await asyncio.wait_for(
+                            asyncio.gather(*app.state.factory._role_finishers.values()), 10
+                        )
+                        retry_turn.set()
+                        joined = await joining
+                    finisher_turn.set()
+                    if failing:
+                        # The retry and the finisher it joined report one failure.
+                        assert joined.status_code == 409, joined.text
+                        await asyncio.wait_for(
+                            asyncio.gather(
+                                *app.state.factory._role_finishers.values(),
+                                return_exceptions=True,
+                            ),
+                            10,
+                        )
+                        assert [
+                            record.event_name
+                            for record in caplog.records
+                            if getattr(record, "event_name", "").startswith(
+                                "factory_role_session_"
+                            )
+                        ] == ["factory_role_session_start_failed"]
+                        return
+                    assert joined.status_code == 200, joined.text
+                if state in {
+                    "deadline-retry-outlives-finisher",
+                    "deadline-retry-replaces-finisher",
+                }:
+                    # A retry still creating when the finisher fails keeps their shared report.
+                    from unittest.mock import Mock
+
+                    replaces = state == "deadline-retry-replaces-finisher"
+                    monkeypatch.setattr(
+                        identity_sessions, "_ROLE_START_WAIT", 1 if replaces else 10
+                    )
+                    usage = Mock()
+                    monkeypatch.setattr(app.state.factory, "queue_usage", usage)
+                    role_sessions = app.state.role_sessions
+                    create = role_sessions.create
+                    retry_creating, fail_finisher = asyncio.Event(), asyncio.Event()
+                    finisher_creating = asyncio.Event()
+
+                    async def create_or_fail(request: Any, *, recovering: bool = False) -> Any:
+                        if asyncio.current_task() in set(
+                            app.state.factory._role_finishers.values()
+                        ):
+                            finisher_creating.set()
+                            await fail_finisher.wait()
+                            raise OmnigentError("Late start refused", code=ErrorCode.CONFLICT)
+                        retry_creating.set()
+                        if replaces:
+                            await release.wait()
+                            raise OmnigentError("Late start refused", code=ErrorCode.CONFLICT)
+                        return await create(request, recovering=recovering)
+
+                    monkeypatch.setattr(role_sessions, "create", create_or_fail)
+                    if replaces:
+                        await asyncio.wait_for(finisher_creating.wait(), 10)
+                    retrying = asyncio.create_task(_start(first, project_id, identity_id))
+                    await asyncio.wait_for(retry_creating.wait(), 10)
+                    fail_finisher.set()
+                    await asyncio.wait_for(
+                        asyncio.gather(
+                            *app.state.factory._role_finishers.values(), return_exceptions=True
+                        ),
+                        10,
+                    )
+                    if replaces:
+                        retried = await retrying
+                        assert retried.status_code == 503, retried.text
+                        assert len(app.state.factory._role_finishers) == 1
+                        release.set()
+                        await asyncio.wait_for(
+                            asyncio.gather(*app.state.factory._role_finishers.values()), 10
+                        )
+                        assert [
+                            record.event_name
+                            for record in caplog.records
+                            if getattr(record, "event_name", "").startswith(
+                                "factory_role_session_"
+                            )
+                        ] == ["factory_role_session_start_failed"]
+                        return
+                    release.set()
+                    retried = await retrying
+                    assert retried.status_code == 200, retried.text
                 if state == "deadline-expired":
                     await poll_until_async(lambda: "finisher expired" in caplog.text, timeout_s=5)
                 if state == "deadline-limit":
@@ -1657,9 +2041,28 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                     assert candidate.archived is (form == "inprocess")
                 else:
                     assert len(rows) == 1 and bound == rows[0].id and not rows[0].archived
+                events = [
+                    (record.event_name, getattr(record, "session_id", None))
+                    for record in caplog.records
+                    if getattr(record, "event_name", "").startswith("factory_role_session_")
+                ]
+                if state == "deadline-retry-outlives-finisher":
+                    assert events == [
+                        ("factory_role_session_start_failed", None),
+                        ("factory_role_session_started", bound),
+                    ]
+                    assert [call.kwargs["session_id"] for call in usage.call_args_list] == [bound]
+                elif state.startswith("deadline-retry"):
+                    # The first Start, its retry and the late finisher report one start.
+                    assert events == [("factory_role_session_started", bound)]
+                if state == "deadline-lost":
+                    # The late start lost the bind, so it joined the winner's session.
+                    assert events == [("factory_role_session_resumed", winner.id)]
                 assert len(worktrees) == 1
             finally:
                 release.set()
+                if state == "deadline-cancel-while-ready":
+                    resume.set()
                 await asyncio.gather(pending, return_exceptions=True)
                 await asyncio.wait_for(
                     asyncio.gather(
@@ -2845,6 +3248,162 @@ async def test_the_owner_starts_an_identity_session_in_person_and_later_starts_r
     assert (await _start(client, project_id, "0" * 31 + "2")).status_code == 404
 
 
+@pytest.mark.parametrize("succeeds", [True, False])
+async def test_factory_start_telemetry(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    succeeds: bool,
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    factory = client._transport.app.state.factory
+    private_prompt = "Private ticket instructions for the role"
+    factory.identities.update_identity(
+        project_id, identity_id, actor_user_id=ALICE, instructions=private_prompt
+    )
+    queue_usage = Mock()
+    monkeypatch.setattr(factory, "queue_usage", queue_usage)
+    if not succeeds:
+        monkeypatch.setattr(
+            client._transport.app.state.role_sessions,
+            "create",
+            AsyncMock(side_effect=OmnigentError(private_prompt, code=ErrorCode.CONFLICT)),
+        )
+    caplog.set_level("INFO")
+    caplog.clear()
+    response = await _start(client, project_id, identity_id)
+    assert response.status_code == (200 if succeeds else 409), response.text
+    [record] = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", "").startswith("factory_role_session_")
+    ]
+    assert record.event_name == (
+        "factory_role_session_started" if succeeds else "factory_role_session_start_failed"
+    )
+    assert record.levelname == ("INFO" if succeeds else "WARNING")
+    assert record.attributes == {
+        "project_id": project_id,
+        "identity_id": identity_id,
+        "role_kind": "role",
+        "trigger": "manual",
+        **({} if succeeds else {"error_class": ErrorCode.CONFLICT}),
+    }
+    assert all(private_prompt not in str(value) for value in record.attributes.values())
+    if not succeeds:
+        queue_usage.assert_not_called()
+        return
+    session_id = response.json()["session_id"]
+    assert record.session_id == session_id
+    queue_usage.assert_called_once_with(
+        "session.started",
+        project_id=project_id,
+        user_id=ALICE,
+        session_id=session_id,
+        subject_id=identity_id,
+    )
+
+    queue_usage.reset_mock()
+    caplog.clear()
+    resumed = await _start(client, project_id, identity_id)
+    assert resumed.status_code == 200 and resumed.json()["created"] is False
+    [record] = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", "").startswith("factory_role_session_")
+    ]
+    assert record.event_name == "factory_role_session_resumed"
+    assert record.session_id == session_id
+    queue_usage.assert_called_once_with(
+        "session.started",
+        project_id=project_id,
+        user_id=ALICE,
+        session_id=session_id,
+        subject_id=identity_id,
+    )
+
+
+async def test_factory_stop_telemetry(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from unittest.mock import Mock, call
+
+    client = client_for("factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    factory = client._transport.app.state.factory
+    queue_usage = Mock()
+    monkeypatch.setattr(factory, "queue_usage", queue_usage)
+    caplog.set_level("INFO")
+
+    def role_events() -> list[Any]:
+        return [
+            record
+            for record in caplog.records
+            if getattr(record, "event_name", "").startswith("factory_role_session_")
+        ]
+
+    def stop() -> Any:
+        return client.post(
+            f"/v1/projects/{project_id}/identities/orchestrator/session/stop", headers=HEADERS
+        )
+
+    # Start, Stop, then Start again: the restart reuses the session and counts as a resume.
+    response = await _start(client, project_id, "orchestrator")
+    assert response.status_code == 200, response.text
+    session_id = response.json()["session_id"]
+    stopped = await stop()
+    assert stopped.status_code == 200, stopped.text
+    restarted = await _start(client, project_id, "orchestrator")
+    assert restarted.status_code == 200, restarted.text
+    assert restarted.json()["session_id"] == session_id
+    assert [(record.event_name, record.session_id) for record in role_events()] == [
+        ("factory_role_session_started", session_id),
+        ("factory_role_session_stopped", session_id),
+        ("factory_role_session_resumed", session_id),
+    ]
+    assert queue_usage.call_args_list == 2 * [
+        call(
+            "session.started",
+            project_id=project_id,
+            user_id=ALICE,
+            session_id=session_id,
+            subject_id=LEAD_IDENTITY_UUID,
+        )
+    ]
+    private_prompt = "Private stop ticket text"
+
+    async def fail_stop(*args: Any, **kwargs: Any) -> None:
+        await kwargs["before_stop"]()
+        raise OmnigentError(private_prompt, code=ErrorCode.RUNNER_UNAVAILABLE)
+
+    for succeeds in (True, False):
+        if not succeeds:
+            monkeypatch.setattr(client._transport.app.state, "role_session_stop", fail_stop)
+        caplog.clear()
+        stopped = await stop()
+        assert stopped.status_code == (200 if succeeds else 503), stopped.text
+        [record] = role_events()
+        assert record.event_name == "factory_role_session_stopped"
+        assert record.levelname == ("INFO" if succeeds else "WARNING")
+        assert record.session_id == session_id
+        assert record.attributes == {
+            "project_id": project_id,
+            "identity_id": LEAD_IDENTITY_UUID,
+            "role_kind": "lead",
+            "trigger": "manual",
+            "outcome": "succeeded" if succeeds else "failed",
+            **({} if succeeds else {"error_class": ErrorCode.RUNNER_UNAVAILABLE}),
+        }
+        assert all(private_prompt not in str(value) for value in record.attributes.values())
+
+
 @pytest.mark.parametrize("form", ["inprocess", "http"])
 @pytest.mark.parametrize(
     "actor",
@@ -3147,6 +3706,79 @@ async def test_lead_stop_start_resumes_context_repro(
     roster = await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
     lead = next(item for item in roster.json()["data"] if item["is_lead"])
     assert lead["active_session_id"] == session_id
+
+
+async def _relay_runner_events(
+    store: Any, session_id: str, runner_id: str, *events: dict[str, Any]
+) -> list[Any]:
+    """Relay ``events`` from ``runner_id`` through the real relay; return what subscribers saw."""
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+
+    body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, text=body + "data: [DONE]\n\n")
+    )
+    async with (
+        httpx.AsyncClient(transport=transport, base_url="https://runner.example.test") as runner,
+        aclosing(session_stream.subscribe(session_id, ready_event={})) as live,
+    ):
+        await anext(live)
+        try:
+            await _relay_runner_stream_once(session_id, runner, store, runner_id=runner_id)
+        finally:
+            session_stream.close(session_id)
+        return [event async for event in live]
+
+
+_TURN_EDGES = {
+    "running": {"type": "session.status", "status": "running"},
+    "terminal": {"type": "response.cancelled"},
+}
+
+
+@pytest.mark.parametrize("edge", ["running", "terminal"])
+@pytest.mark.parametrize("order", ["resumed-after-stop", "stale-during-stop"])
+async def test_only_the_fenced_runners_turn_edge_lifts_its_fence(
+    client_for: Any, db_uri: str, edge: str, order: str
+) -> None:
+    """Another runner's turn edge passes through but leaves a runner's Stop fence in place."""
+    from omnigent.server.routes._sessions.common import (
+        _interrupt_fence_runners,
+        _interrupt_fenced_sessions,
+    )
+
+    client = client_for("factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    started = await _start(client, project_id, "orchestrator")
+    assert started.status_code == 200, started.text
+    session_id = started.json()["session_id"]
+    store = client._transport.app.state.factory.conversation_store
+    # resumed-after-stop: Stop fenced A, then the Lead resumed on C.
+    # stale-during-stop: Stop fenced the new binding C while old runner A's relay still runs.
+    fenced, bound, other = (
+        ("lead-runner-c", "lead-runner-c", "lead-runner-a")
+        if order == "stale-during-stop"
+        else ("lead-runner-a", "lead-runner-c", "lead-runner-c")
+    )
+    store.clear_runner_id(session_id)
+    assert store.set_runner_id(session_id, bound)
+    _interrupt_fence_runners[session_id] = fenced
+    _interrupt_fenced_sessions.add(session_id)
+    try:
+        late = {"type": "response.output_text.delta", "delta": "Stopped runner output"}
+        assert late not in await _relay_runner_events(store, session_id, fenced, late)
+
+        output = {"type": "response.output_text.delta", "delta": "Other runner output"}
+        relayed = await _relay_runner_events(store, session_id, other, _TURN_EDGES[edge], output)
+        assert _TURN_EDGES[edge]["type"] in [event.get("type") for event in relayed]
+        assert output in relayed
+        assert session_id in _interrupt_fenced_sessions
+        assert _interrupt_fence_runners.get(session_id) == fenced
+        assert late not in await _relay_runner_events(store, session_id, fenced, late)
+    finally:
+        _interrupt_fenced_sessions.discard(session_id)
+        _interrupt_fence_runners.pop(session_id, None)
 
 
 @pytest.mark.parametrize("form", ["inprocess", "http"])
@@ -4028,11 +4660,11 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
         manual = PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]
         automatic = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
         for features, name, expected, expected_count, source in (
-            ("factory", "read_only", read_only, 34, ordinary),
-            ("", "read_only", read_only, 34, ordinary),
-            ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"], 34, ordinary),
-            ("factory", "default_native", manual, 36, ordinary),
-            ("factory", "default_native", automatic, 36, named),
+            ("factory", "read_only", read_only, 32, ordinary),
+            ("", "read_only", read_only, 32, ordinary),
+            ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"], 32, ordinary),
+            ("factory", "default_native", manual, 34, ordinary),
+            ("factory", "default_native", automatic, 34, named),
         ):
             client._transport.app.state.feature_flags = resolve_feature_flags(
                 {"OMNIGENT_FEATURES": features}
@@ -7159,13 +7791,20 @@ async def test_a_sandbox_role_without_a_default_agent_requests_agent_selection(
     assert app.state.factory.conversation_store.list_conversations().data == []
 
 
+@pytest.mark.parametrize(
+    "copyable,dashed",
+    [(True, False), (True, True), (False, True)],
+    ids=["hex-copied", "dashed-copied", "dashed-shared"],
+)
 async def test_a_reset_follows_the_current_default_not_the_old_copy(
-    client_for: Any, monkeypatch: pytest.MonkeyPatch
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, copyable: bool, dashed: bool
 ) -> None:
     """ "Project default" inherits what the project runs NOW: a reset after the
     default changed gives the role its own copy of the new default, and a reset
     after the default was removed means plain inheritance, where a fresh
     session resolves the native default — never a retained copy of the old."""
+    from omnigent.db.utils import get_or_create_engine
+
     client = client_for("factory")
     app = client._transport.app
     created = await client.post(
@@ -7269,45 +7908,107 @@ async def test_a_reset_follows_the_current_default_not_the_old_copy(
     assert await app.state.factory.conversation_store.delete_conversation(
         started_again.json()["session_id"]
     )
+    named_agent_id = IDENTITY_AGENT_ID
+    if not copyable:
+        named_agent_id = uuid.uuid4().hex
+        monkeypatch.setenv("EXAMPLE_FACTORY_KEY", "example-value")
+        app.state.factory.artifact_store.put(
+            f"{named_agent_id}/bundle",
+            bundle_files(
+                {
+                    "config.yaml": _spec("shared-default", "harness: codex-native")
+                    + b"llm:\n  model: openai/gpt-4o\n  connection:\n"
+                    b"    api_key: ${EXAMPLE_FACTORY_KEY}\n"
+                }
+            ),
+        )
+        app.state.agent_store.create(named_agent_id, "shared-default", f"{named_agent_id}/bundle")
     named = await client.patch(
         f"/v1/projects/{pid}",
         json={
             "config": {
                 "host_type": "managed",
-                "agent_id": IDENTITY_AGENT_ID,
+                "agent_id": str(uuid.UUID(named_agent_id)) if dashed else named_agent_id,
                 "workspace": "/work/p",
+                "model": "project-model",
+                "effort": "high",
             }
         },
         headers=HEADERS,
     )
     assert named.status_code == 200, named.text
-    started_named = await _start(client, pid, role.json()["id"])
+    named_copy = role_agent_id(current_workspace_id(), pid, role.json()["id"], named_agent_id)
+    project_agent_reads = []
+
+    def record_project_agent_reads(_conn, _cursor, statement, parameters, *_args):
+        if "FROM agents" not in statement:
+            return
+        values = parameters.values() if isinstance(parameters, dict) else parameters
+        identifiers = {
+            bytes(value).hex()
+            if isinstance(value, (bytes, memoryview))
+            else str(value).replace("-", "")
+            for value in values
+        }
+        if named_agent_id in identifiers:
+            project_agent_reads.append(statement)
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", record_project_agent_reads)
+    try:
+        started_named = await _start(client, pid, role.json()["id"])
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record_project_agent_reads)
     assert started_named.status_code == 200, started_named.text
+    # Shared defaults add locked revalidation, create validation and the response snapshot.
+    assert len(project_agent_reads) == (1 if copyable else 4)
     session_named = app.state.factory.conversation_store.get_conversation(
         started_named.json()["session_id"]
     )
     assert session_named is not None
-    named_copy = role_agent_id(current_workspace_id(), pid, role.json()["id"], IDENTITY_AGENT_ID)
-    assert session_named.agent_id == named_copy
+    assert session_named.agent_id == (named_copy if copyable else named_agent_id)
+    assert session_named.model_override == "project-model"
+    assert session_named.reasoning_effort == "high"
+    if not copyable:
+        launched = await client.get(f"/v1/sessions/{session_named.id}", headers=HEADERS)
+        assert launched.status_code == 200, launched.text
+        assert launched.json()["harness"] == "codex-native"
     listed_named = await client.get(f"/v1/projects/{pid}/identities", headers=HEADERS)
     pm_named = next(item for item in listed_named.json()["data"] if item["name"] == "PM")
-    assert pm_named["agent_id"] == named_copy and pm_named["agent_is_role_copy"] is True
+    assert pm_named["agent_id"] == (named_copy if copyable else native_copy)
+    assert pm_named["agent_is_role_copy"] is True
     assert app.state.factory.agent_store.get_for_factory(native_copy) is not None
 
 
-@pytest.mark.parametrize("saved_agent", [False, True], ids=["absent", "deleted"])
 @pytest.mark.parametrize(
-    "project_default", [False, True], ids=["native-default", "project-default"]
+    ("saved_agent", "project_default", "entry"),
+    [
+        (False, False, "role-start"),
+        (True, False, "role-start"),
+        (False, True, "role-start"),
+        (True, True, "role-start"),
+        (False, True, "session-create"),
+        (True, True, "session-create"),
+    ],
 )
 async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection(
-    client_for: Any, monkeypatch: pytest.MonkeyPatch, saved_agent: bool, project_default: bool
+    client_for: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    saved_agent: bool,
+    project_default: bool,
+    entry: str,
 ) -> None:
     """A deleted saved selection requires repair while existing project defaults still apply."""
     client = client_for("factory")
     app = client._transport.app
     config = {"host_type": "managed"}
     if project_default:
-        config["agent_id"] = PROJECT_AGENT_ID
+        config.update(
+            agent_id=NATIVE_PARENT_AGENT_ID,
+            harness="codex-native",
+            model="project-model",
+            effort="high",
+        )
     created = await client.post(
         "/v1/projects", json={"name": "Role choices", "config": config}, headers=HEADERS
     )
@@ -7343,7 +8044,14 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
     if saved_agent:
         assert app.state.agent_store.delete(agent_id)
     _online_host(app, monkeypatch)
-    started = await _start(client, pid, role.json()["id"])
+    if entry == "session-create":
+        started = await client.post(
+            "/v1/sessions",
+            headers=HEADERS,
+            json={"project_id": pid, "project_identity_id": role.json()["id"]},
+        )
+    else:
+        started = await _start(client, pid, role.json()["id"])
     if saved_agent and not project_default:
         assert started.status_code == 400, started.text
         assert started.json()["error"] == {
@@ -7352,9 +8060,9 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
         }
         assert app.state.factory.conversation_store.list_conversations().data == []
     else:
-        assert started.status_code == 200, started.text
+        assert started.status_code == (201 if entry == "session-create" else 200), started.text
         session = app.state.factory.conversation_store.get_conversation(
-            started.json()["session_id"]
+            started.json()["id" if entry == "session-create" else "session_id"]
         )
         assert session is not None
         stored = app.state.factory.identities.get_identity(pid, role.json()["id"])
@@ -7365,11 +8073,15 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
         expected = (
             stored.agent_id
             if not saved_agent and project_default
-            else PROJECT_AGENT_ID
+            else NATIVE_PARENT_AGENT_ID
             if project_default
             else _native_copy_id(pid, role.json()["id"], CLAUDE_NATIVE_AGENT_NAME)
         )
         assert session.agent_id == expected
+        if project_default:
+            assert session.harness_override == "codex-native"
+            assert session.model_override == "project-model"
+            assert session.reasoning_effort == "high"
 
 
 # Guards that a sandbox project's role launches its own sandbox; missed because role starts
@@ -8221,7 +8933,7 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     # An exact real-route SQL budget: the off path reads no session owner. Five are the
     # Mac Chrome write middleware's one-time look at this session's provenance stamp on a
     # fresh app, which it then remembers.
-    assert len(statements) == 75, statements
+    assert len(statements) == 71, statements
     unfiled = await move(off, plain, "")
     assert unfiled.status_code == 200, unfiled.text
     assert {m.project_id for m in conversations.get_session_family(plain)} == {None}

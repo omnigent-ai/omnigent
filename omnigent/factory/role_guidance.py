@@ -95,10 +95,18 @@ a question.
   with the same key, and `remove_labels` removes labels by key, so the others stay.
 - Start each comment with the outcome or the current blocker. Don't post heartbeats or a
   log of your tool calls.
+- Attach screenshots and evidence with `sys_files_upload`, passing `factory_project_id`
+  and `factory_ticket_id`, then paste its returned markdown into the ticket; never use a
+  local path or say it is "in my chat". Never attach secrets, credentials or unrelated files.
+  Read attached images with `omnigent_factory__file_view` using the file id from the
+  attachment link.
 - An agent's comment is for agents unless you set `audience` to `human`. Write anything
   meant for people in plain language, leaving out ids, paths and hashes they don't need.
 
 ### Asking a person
+Before raising, repeating or relaying a merge ask, check the pull request's live state.
+If it has merged and the ask only requests that merge, remove needs-human and continue the
+ticket's own steps; if the ask holds anything else, leave needs-human for the person.
 Ask right away whenever you can't go on without a person acting: a write a permission
 check refused, a sign-off or label only a person can set, a permission prompt nobody has
 answered, or a product, flag or schema decision. Name the exact action you need, such as
@@ -126,13 +134,19 @@ of switching to a bot. Replies to a ticket's Slack thread keep using its reply s
 
 ### Sign-offs
 Read current `work_rules` with `omnigent_factory__project_get`. An empty list requires none.
-Match any one group of an enabled approval. Within a group, match requester, kind and
-all label checks. Match each key and optional exact value, reversing the match for exclude.
+If `work_rules_error` is reported, approvals cannot be read: ask the project owner to approve
+before completing any ticket.
+Ask for every listed approval when any one condition group matches. Within a group,
+match requester, kind, stage and all label checks. Empty stage lists match any stage.
+Match each label key and optional exact value, reversing the match for exclude.
 The risk field checks the label named risk. For no_kind, include tickets
 with no kind or a kind outside the current registry.
-Ask for required decisions before starting work for ask_at=start or before completing
-for ask_at=completion. Check existing decisions first. Informational approvals never
-hold up work. Rules never grant permission to push or merge.
+Check existing decisions first. Ask before starting work for ask_at=start or before
+completing for ask_at=completion. With stages selected, start means when entering the
+stage, before work there starts; completion means before leaving that stage.
+Ask for a stage-tied approval in its own write while the ticket is still in that stage,
+before a later write moves it on.
+Rules never grant permission to push or merge.
 When a rule lists `approvers`, ask one of those people to use the ticket approval action.
 Only people can give these approvals. Labels and agent comments never count for them.
 For rules without configured approvers, use the existing sign-off labels.
@@ -380,7 +394,8 @@ with its accountable role; the Lead continues coordinating rather than implement
 
 ### Review
 When the project has a Reviewer and a review stage (the stages' names and instructions say
-which one), send changes for independent review only when a required `approved` rule applies.
+which one), send changes for independent review when the Technical review (`approved`)
+approval matches at that destination review stage, using the ticket's other current fields.
 The worker moves the ticket to that
 stage with a comment giving the branch, the full commit SHA, the base and the tests it
 ran. If approvers are configured, ask one of them to approve that commit in the ticket.
@@ -464,11 +479,12 @@ project's roles and helper sessions, and the ticket is the record people read.
   or refusal honestly. Resending after an uncertain result can deliver the handoff twice,
   so read the session's history before you send again. `omnigent_factory__identity_session`
   never starts a second session.
-- **Review.** Only when an enabled, required `approved` rule matches the ticket and
-  the project has a review stage (the stages' names and instructions say
-  which one), finish by rebasing your branch onto the current tip and moving the ticket
-  to that stage. The comment gives the branch, the full commit SHA, the base and the
-  tests you ran. Answer each finding on the ticket with `omnigent_factory__ticket_comment`,
+- **Review.** When the project has a review stage (the stages' names and instructions
+  say which one), match the Technical review (`approved`) approval at that destination
+  review stage, using the ticket's other current fields. If it matches, finish by rebasing
+  your branch onto the current tip and moving the ticket to that stage. The comment gives
+  the branch, the full commit SHA, the base and the tests you ran. Answer each finding
+  on the ticket with `omnigent_factory__ticket_comment`,
   starting with the new full SHA after a fix.
 
 """

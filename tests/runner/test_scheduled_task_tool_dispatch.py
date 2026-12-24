@@ -111,8 +111,11 @@ class _RecordingClient:
         self.headers.append(headers)
         return self._response
 
-    async def delete(self, url: str, *, timeout: object = None) -> _Resp:
+    async def delete(
+        self, url: str, *, headers: dict[str, str] | None = None, timeout: object = None
+    ) -> _Resp:
         self.calls.append(("DELETE", url, None))
+        self.headers.append(headers)
         return self._response
 
 
