@@ -19078,7 +19078,7 @@ def read_snapshot_store_state(
     viewer_id: str | None,
     include_families: bool,
 ) -> SnapshotStoreReads:
-    """Read a snapshot's items and overlays synchronously in one shared read scope.
+    """Read a snapshot's overlays in one shared read scope, then its items and usage.
 
     :param conv_store: The conversation store to read from.
     :param conv: The session's conversation row, read with all labels.
@@ -19093,25 +19093,10 @@ def read_snapshot_store_state(
     :returns: The snapshot's store reads.
     """
     with shared_read_scope():
-        items: list[ConversationItem] = []
-        if include_items:
-            items_page = conv_store.list_items(
-                conversation_id=conv.id,
-                limit=100,
-                order="desc",
-            )
-            items = list(reversed(items_page.data))
         liveness = (
             liveness_lookup([conv.id], conversations={conv.id: conv})
             if liveness_lookup is not None
             else None
-        )
-        # Display costs include descendants. Empty usage marks a skipped aggregate;
-        # None would fall back to the parent's own spend and under-report it.
-        usage = (
-            load_session_usage(conv.id, conv_store, root_conversation_id=conv.root_conversation_id)
-            if include_usage
-            else {}
         )
         host = (
             host_store.get_host(conv.host_id)
@@ -19124,6 +19109,21 @@ def read_snapshot_store_state(
             from omnigent.server.session_families import project_families
 
             _, families = project_families(conv_store, permission_store, [conv], viewer_id)
+    items: list[ConversationItem] = []
+    if include_items:
+        items_page = conv_store.list_items(
+            conversation_id=conv.id,
+            limit=100,
+            order="desc",
+        )
+        items = list(reversed(items_page.data))
+    # Display costs include descendants. Empty usage marks a skipped aggregate;
+    # None would fall back to the parent's own spend and under-report it.
+    usage = (
+        load_session_usage(conv.id, conv_store, root_conversation_id=conv.root_conversation_id)
+        if include_usage
+        else {}
+    )
     return SnapshotStoreReads(
         items=items,
         liveness=liveness,

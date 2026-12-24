@@ -3684,19 +3684,19 @@ def register_core_routes(
                     side_chat = (access.user_grant_level or 0) >= LEVEL_OWNER
                 else:
                     side_chat = _side_chat_allowed_sync(user_id, conv)
-                store_reads = read_snapshot_store_state(
-                    conversation_store,
-                    conv,
-                    include_items=include_items,
-                    liveness_lookup=liveness_lookup if include_liveness else None,
-                    include_usage=include_usage,
-                    host_store=host_store,
-                    sandbox_config=sandbox_config,
-                    permission_store=getattr(request.app.state, "permission_store", None),
-                    viewer_id=user_id,
-                    include_families=True,
-                )
-                return access, conv, agent, side_chat, store_reads
+            store_reads = read_snapshot_store_state(
+                conversation_store,
+                conv,
+                include_items=include_items,
+                liveness_lookup=liveness_lookup if include_liveness else None,
+                include_usage=include_usage,
+                host_store=host_store,
+                sandbox_config=sandbox_config,
+                permission_store=getattr(request.app.state, "permission_store", None),
+                viewer_id=user_id,
+                include_families=True,
+            )
+            return access, conv, agent, side_chat, store_reads
 
         access, conv, agent, side_chat_ok, store_reads = await asyncio.to_thread(_read_inputs)
         snapshot = await _get_session_snapshot(

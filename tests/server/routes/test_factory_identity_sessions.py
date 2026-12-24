@@ -4660,11 +4660,11 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
         manual = PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]
         automatic = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
         for features, name, expected, expected_count, source in (
-            ("factory", "read_only", read_only, 32, ordinary),
-            ("", "read_only", read_only, 32, ordinary),
-            ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"], 32, ordinary),
-            ("factory", "default_native", manual, 34, ordinary),
-            ("factory", "default_native", automatic, 34, named),
+            ("factory", "read_only", read_only, 30, ordinary),
+            ("", "read_only", read_only, 30, ordinary),
+            ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"], 30, ordinary),
+            ("factory", "default_native", manual, 32, ordinary),
+            ("factory", "default_native", automatic, 32, named),
         ):
             client._transport.app.state.feature_flags = resolve_feature_flags(
                 {"OMNIGENT_FEATURES": features}
@@ -8933,7 +8933,7 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     # An exact real-route SQL budget: the off path reads no session owner. Five are the
     # Mac Chrome write middleware's one-time look at this session's provenance stamp on a
     # fresh app, which it then remembers.
-    assert len(statements) == 71, statements
+    assert len(statements) == 67, statements
     unfiled = await move(off, plain, "")
     assert unfiled.status_code == 200, unfiled.text
     assert {m.project_id for m in conversations.get_session_family(plain)} == {None}
