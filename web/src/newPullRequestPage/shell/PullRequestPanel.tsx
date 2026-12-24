@@ -3193,6 +3193,7 @@ export function PullRequestPanelDetails({
     revision,
     reviewThreadsWanted,
     info.data?.pr?.updated_at,
+    info.data?.dispatched_at,
   );
 
   const themeType = useResolvedThemeMode();

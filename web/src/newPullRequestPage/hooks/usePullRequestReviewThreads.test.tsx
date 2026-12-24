@@ -359,6 +359,12 @@ it("keeps the cached thread objects through a poll that reads them unchanged", a
   client.clear();
 });
 
+/** The PR's `updatedAt` as its details read it, and when that read went out. */
+interface PolledThreadsProps {
+  updatedAt: string | null;
+  dispatchedAt?: number;
+}
+
 /** The hook shown, with the read budget as given; `updatedAt` as the details read it. */
 function renderPolledThreads(budget: boolean) {
   vi.useFakeTimers();
@@ -378,12 +384,39 @@ function renderPolledThreads(budget: boolean) {
     </CapabilitiesProvider>
   );
   const view = renderHook(
-    ({ updatedAt }: { updatedAt: string | null }) =>
-      usePullRequestReviewThreads("session", "pr", "account", "base:head", true, updatedAt),
-    { wrapper, initialProps: { updatedAt: "2026-01-01T00:00:00Z" } },
+    ({ updatedAt, dispatchedAt }: PolledThreadsProps) =>
+      usePullRequestReviewThreads(
+        "session",
+        "pr",
+        "account",
+        "base:head",
+        true,
+        updatedAt,
+        dispatchedAt,
+      ),
+    { wrapper, initialProps: { updatedAt: "2026-01-01T00:00:00Z" } as PolledThreadsProps },
   );
   return { ...view, fetch, client };
 }
+
+it.each([
+  ["went out before it", -1, 1],
+  ["went out with it", 0, 0],
+])(
+  "with the read budget on, reads again on an updatedAt move only when the last thread read %s",
+  async (_case, threadsLead, reads) => {
+    const { rerender, fetch, client } = renderPolledThreads(true);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const threadsReadAt = Date.now();
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    // The details read naming the move went out just after the thread read, or with it.
+    rerender({ updatedAt: "2026-01-01T00:05:00Z", dispatchedAt: threadsReadAt - threadsLead });
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(fetch).toHaveBeenCalledTimes(1 + reads);
+    client.clear();
+  },
+);
 
 it.each([
   [true, 1, 1],

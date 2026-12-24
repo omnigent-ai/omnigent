@@ -67,6 +67,8 @@ export function usePullRequestReviewThreads(
   enabled: boolean,
   /** The PR's `updated_at` as its details last read it. */
   prUpdatedAt?: string | null,
+  /** When that details read went out (browser clock), if known. */
+  prReadDispatchedAt?: number,
 ) {
   const queryClient = useQueryClient();
   const readBudget = isFeatureEnabled(useServerInfo(), "github_read_budget");
@@ -84,9 +86,12 @@ export function usePullRequestReviewThreads(
   // their exact key: another account's, head's or reader's read never takes this one's.
   // A failed read keeps the loaded threads, as any refetch does.
   const replaceHistoryFor = useRef(new Set<string>());
+  // When the latest thread read of a key went out, finished or still in flight.
+  const threadsDispatched = useRef<{ keyHash: string; at: number } | null>(null);
   const query = useQuery<CachedThreads>({
     queryKey: key,
     queryFn: async ({ signal, queryKey }) => {
+      threadsDispatched.current = { keyHash: hashKey(queryKey), at: Date.now() };
       const firstPage = await fetchReviewPage<ReviewThreadsPage>(
         conversationId,
         "review-threads",
@@ -140,10 +145,18 @@ export function usePullRequestReviewThreads(
     if (!prUpdatedAt || !previous) return;
     // A failed read waits for Refresh; the move is still recorded, so recovery doesn't re-read.
     if (queryClient.getQueryState(latestKey.current)?.status === "error") return;
+    if (previous.keyHash !== keyHash || previous.updatedAt === prUpdatedAt) return;
+    // A thread read that went out with or after the details read already covers the move.
+    const dispatched = threadsDispatched.current;
+    if (
+      prReadDispatchedAt !== undefined &&
+      dispatched?.keyHash === keyHash &&
+      dispatched.at >= prReadDispatchedAt
+    )
+      return;
     // Shown, they read now; hidden, they're marked stale, so showing them reads once.
-    if (previous.keyHash === keyHash && previous.updatedAt !== prUpdatedAt)
-      void queryClient.invalidateQueries({ queryKey: latestKey.current, exact: true });
-  }, [prUpdatedAt, readBudget, prUrl, keyHash, queryClient]);
+    void queryClient.invalidateQueries({ queryKey: latestKey.current, exact: true });
+  }, [prUpdatedAt, prReadDispatchedAt, readBudget, prUrl, keyHash, queryClient]);
   const page = query.data;
   const moreThreads = useMutation({
     retry: false,
