@@ -123,7 +123,7 @@ def test_every_configured_ecosystem_has_a_dependency_profile():
 
 @pytest.mark.parametrize("ecosystem", ECOSYSTEM_CHANGES)
 def test_each_ecosystem_selects_focused_coverage_from_a_real_merge(
-    tmp_path, merged_repo, ecosystem
+    tmp_path, merged_repo, scope_module, ecosystem
 ):
     repo, git = merged_repo
     expected, changes = ECOSYSTEM_CHANGES[ecosystem]
@@ -156,7 +156,7 @@ def test_each_ecosystem_selects_focused_coverage_from_a_real_merge(
     )
     groups = {row["group"] for row in json.loads(selection["python_matrix"])["include"]}
     assert ("runtime-core" in groups) == (ecosystem in {"uv", "github-actions"})
-    expected_groups = json.loads((CI / "python-matrix.json").read_text())
+    expected_groups = scope_module.expand_shards(_pytest_matrix())
     assert json.loads(selection["python_matrix"])["include"] == (
         expected_groups if ecosystem in {"uv", "github-actions"} else []
     )
@@ -207,8 +207,8 @@ def test_configuration_changes_keep_full_coverage(scope_module, path, before, af
         selection["database"]
         == str(path in {"pyproject.toml", ".github/workflows/ci.yml"}).lower()
     )
-    assert json.loads(selection["python_matrix"])["include"] == json.loads(
-        (CI / "python-matrix.json").read_text()
+    assert json.loads(selection["python_matrix"])["include"] == scope_module.expand_shards(
+        _pytest_matrix()
     )
 
 
@@ -358,8 +358,8 @@ def test_ci_tooling_tests_run_only_when_tooling_can_change(
 @pytest.mark.parametrize("reason", ["Push, scheduled and manual runs use full CI", ""])
 def test_unscoped_runs_include_ci_tooling(scope_module, reason):
     selection = scope_module.select_scope([], reason=reason)
-    assert json.loads(selection["python_matrix"])["include"] == json.loads(
-        (CI / "python-matrix.json").read_text()
+    assert json.loads(selection["python_matrix"])["include"] == scope_module.expand_shards(
+        _pytest_matrix()
     )
 
 
@@ -374,6 +374,35 @@ def test_ci_tooling_tests_leave_the_catch_all_shard():
 
 def _pytest_matrix() -> list[dict[str, Any]]:
     return json.loads((CI / "python-matrix.json").read_text())
+
+
+def test_sharded_groups_expand_to_hash_partitioned_rows(scope_module):
+    rows = scope_module.expand_shards([{"group": "server", "paths": "tests/server", "shards": 2}])
+    assert rows == [
+        {
+            "group": "server",
+            "paths": "tests/server",
+            "shard_id": 0,
+            "num_shards": 2,
+            "shard_suffix": "-1of2",
+        },
+        {
+            "group": "server",
+            "paths": "tests/server",
+            "shard_id": 1,
+            "num_shards": 2,
+            "shard_suffix": "-2of2",
+        },
+    ]
+    step = next(
+        step["run"]
+        for step in yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"][
+            "pytest"
+        ]["steps"]
+        if step.get("name") == "Run pytest"
+    )
+    assert "--shard-id=${{ matrix.shard_id || 0 }}" in step
+    assert "--num-shards=${{ matrix.num_shards || 1 }}" in step
 
 
 def _matrix_tokens(paths: str) -> tuple[list[str], list[str]]:
