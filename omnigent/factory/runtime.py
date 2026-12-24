@@ -27,7 +27,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from itertools import batched
-from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeGuard, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeGuard, TypeVar
 
 from omnigent.db.account_authority import (
     account_authority_scope,
@@ -36,6 +36,7 @@ from omnigent.db.account_authority import (
 )
 from omnigent.db.db_models import SqlProject, current_workspace_id
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker, now_epoch
+from omnigent.debug_logging import debug_event
 from omnigent.entities import Agent, Conversation, Project, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.agent_rules import (
@@ -110,6 +111,7 @@ if TYPE_CHECKING:
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.file_store import FileStore
     from omnigent.stores.permission_store import PermissionStore
+    from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
 
@@ -411,6 +413,46 @@ def _live_for(project_id: str, identity_id: str, session: Conversation, now: int
     return not _session_ended(project_id, identity_id, session) and not _start_lapsed(session, now)
 
 
+@dataclass(eq=False)
+class RoleStartReport:
+    """What a late start has reported, shared by the attempts that joined it."""
+
+    succeeded: bool = False
+    failed: bool = False
+
+
+def role_session_event(
+    event_name: str,
+    *,
+    project_id: str,
+    identity_id: str,
+    session_id: str | None = None,
+    trigger: str,
+    error: Exception | None = None,
+    **attributes: str,
+) -> dict[str, object]:
+    """Name a role lifecycle event using only ids and bounded categories."""
+    if error is not None:
+        attributes["error_class"] = (
+            str(error.code)
+            if isinstance(error, OmnigentError)
+            else "timeout"
+            if isinstance(error, TimeoutError)
+            else "unexpected"
+        )
+    normalized_identity_id = identity_key(identity_id)
+    if normalized_identity_id is not None:
+        attributes["identity_id"] = normalized_identity_id
+    return debug_event(
+        event_name,
+        session_id=session_id,
+        project_id=project_id,
+        role_kind="lead" if normalized_identity_id == LEAD_IDENTITY_UUID else "role",
+        trigger=trigger,
+        **attributes,
+    )
+
+
 class FactoryRuntime:
     """Factory's gates and stores for one server.
 
@@ -462,6 +504,7 @@ class FactoryRuntime:
         project_store: ProjectStore | None = None,
         agent_store: AgentStore | None = None,
         agent_cache: AgentCache | None = None,
+        scheduled_task_store: ScheduledTaskStore | None = None,
         artifact_store: ArtifactStore | None = None,
         file_store: FileStore | None = None,
         comment_store: CommentStore | None = None,
@@ -517,6 +560,7 @@ class FactoryRuntime:
         )
         self.agent_store = agent_store
         self.agent_cache = agent_cache
+        self.scheduled_task_store = scheduled_task_store
         self.identity_spec_failures: dict[tuple[int, str], tuple[int, str]] = {}
         self.artifact_store = artifact_store
         self.file_store = file_store
@@ -566,6 +610,8 @@ class FactoryRuntime:
         self._session_event_sender: SessionEventSender | None = None
         self._role_finishers: dict[tuple[Any, ...], asyncio.Task[None]] = {}
         self._role_finishers_closed = False
+        # Loop-owned, like the finisher tasks: read and claimed only on the event loop.
+        self._role_start_reports: dict[tuple[Any, ...], RoleStartReport] = {}
         self._unregister_delete = (
             conversation_store.on_delete(self._sessions_deleted)
             if register_session_delete_hook
@@ -574,36 +620,126 @@ class FactoryRuntime:
             else None
         )
 
+    def record_identity_session_started(
+        self,
+        *,
+        project_id: str,
+        user_id: str | None,
+        identity_id: str,
+        session_id: str,
+        created: bool,
+        trigger: str,
+    ) -> None:
+        _logger.info(
+            "Factory role session started",
+            extra=role_session_event(
+                "factory_role_session_started" if created else "factory_role_session_resumed",
+                project_id=project_id,
+                identity_id=identity_id,
+                session_id=session_id,
+                trigger=trigger,
+            ),
+        )
+        self.queue_usage(
+            "session.started",
+            project_id=project_id,
+            user_id=user_id,
+            session_id=session_id,
+            subject_id=identity_key(identity_id) or identity_id,
+        )
+
+    def role_start_report(self, key: tuple[Any, ...]) -> RoleStartReport | None:
+        """The report shared with the late finisher that owns *key*, if one runs."""
+        return self._role_start_reports.get(key)
+
+    def claim_role_start_report(self, report: RoleStartReport | None, *, succeeded: bool) -> bool:
+        """Whether to report this outcome of a late start its finisher and retries share.
+
+        A success reports once, even after the finisher failed; a failure only before one.
+        """
+        if report is None:
+            return True
+        if report.succeeded:
+            return False
+        if succeeded:
+            report.succeeded = True
+            return True
+        if report.failed:
+            return False
+        report.failed = True
+        return True
+
     def finish_role_start(
-        self, key: tuple[Any, ...], finish: Callable[[], Awaitable[None]]
-    ) -> bool:
-        """Own one late adoption per scoped start key for at most the join window."""
+        self,
+        key: tuple[Any, ...],
+        finish: Callable[[], Awaitable[None]],
+        *,
+        trigger: str = "automatic",
+        report: RoleStartReport | None = None,
+    ) -> Literal["finishing", "owned", "unavailable"]:
+        """Own one late adoption per scoped start key for at most the join window.
+
+        ``owned`` means an earlier attempt's finisher already owns the key and reports it.
+        A supplied report keeps a replacement finisher's outcomes shared with earlier attempts.
+        """
         with self._lock:
             if key in self._role_finishers:
-                return False
+                return "owned"
             if not self._role_finishers_closed and len(self._role_finishers) < _ROLE_FINISH_LIMIT:
+                report = self._role_start_reports[key] = report or RoleStartReport()
                 self._role_finishers[key] = asyncio.create_task(
-                    self._finish_role_start(key, finish)
+                    self._finish_role_start(key, finish, trigger=trigger, report=report)
                 )
-                return True
+                return "finishing"
         _record_kept_role_session()
         _logger.warning("Role-start finisher unavailable for %s", key[-1])
-        return False
+        return "unavailable"
 
     async def _finish_role_start(
-        self, key: tuple[Any, ...], finish: Callable[[], Awaitable[None]]
+        self,
+        key: tuple[Any, ...],
+        finish: Callable[[], Awaitable[None]],
+        *,
+        trigger: str = "automatic",
+        report: RoleStartReport | None = None,
     ) -> None:
         try:
             async with asyncio.timeout(_ROLE_FINISH_TTL):
                 await finish()
-        except TimeoutError:
+        except TimeoutError as exc:
             _record_kept_role_session()
-            _logger.warning("Role-start finisher expired for %s", key[-1])
-        except Exception:
-            _logger.warning("Late role start failed for %s", key[-1], exc_info=True)
+            _logger.warning(
+                "Role-start finisher expired for %s",
+                key[-1],
+                extra=role_session_event(
+                    "factory_role_session_start_failed",
+                    project_id=key[1],
+                    identity_id=key[2],
+                    trigger=trigger,
+                    error=exc,
+                )
+                if self.claim_role_start_report(report, succeeded=False)
+                else None,
+            )
+        except Exception as exc:
+            _logger.warning(
+                "Late role start failed for %s",
+                key[-1],
+                exc_info=True,
+                extra=role_session_event(
+                    "factory_role_session_start_failed",
+                    project_id=key[1],
+                    identity_id=key[2],
+                    trigger=trigger,
+                    error=exc,
+                )
+                if self.claim_role_start_report(report, succeeded=False)
+                else None,
+            )
         finally:
             with self._lock:
                 self._role_finishers.pop(key, None)
+                self._role_start_reports.pop(key, None)
 
     async def stop_role_starts(self) -> None:
         """Cancel and join late adoptions before closing the session receiver."""
@@ -776,15 +912,22 @@ class FactoryRuntime:
         user_id: str | None = None,
         session_id: str | None = None,
         subject_id: str | None = None,
+        props: dict[str, Any] | None = None,
     ) -> None:
-        """Queue optional usage without waiting for beta storage on the request path."""
+        """Queue optional usage and its debug mirror without waiting for beta storage."""
         try:
             if not self.may_be_enabled() or not self.beta_ready():
                 return
-            from omnigent.factory.beta.usage import EVENT_PROPERTIES, UsageDelivery, count_dropped
+            from omnigent.factory.beta.usage import (
+                EVENT_PROPERTIES,
+                UsageDelivery,
+                clean_properties,
+                count_dropped,
+            )
 
             if name not in EVENT_PROPERTIES:
                 return
+            properties = clean_properties(name, props)
             created_at = int(time.time())
             if not self._lock.acquire(blocking=False):
                 count_dropped("busy_lock")
@@ -803,6 +946,7 @@ class FactoryRuntime:
                         user_id=user_id,
                         session_id=session_id,
                         subject_id=subject_id,
+                        props=properties,
                         created_at=created_at,
                     )
                 )
@@ -1901,8 +2045,13 @@ class FactoryRuntime:
         if owners is not None:
             owners.update((project.id, project.user_id) for project in projects.values())
         levels: dict[str, int] = {}
+        sessions_by_id = {session.id: session for session in sessions}
         for chunk in batched(projects, MAX_LEVELS_BATCH):
-            answer = self._access_provider.session_levels(user_id, chunk)
+            answer = self._access_provider.session_levels(
+                user_id,
+                chunk,
+                sessions={session_id: sessions_by_id[session_id] for session_id in chunk},
+            )
             levels.update(
                 (session_id, answer[session_id])
                 for session_id in chunk

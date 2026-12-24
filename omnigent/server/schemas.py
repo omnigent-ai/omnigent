@@ -1559,6 +1559,15 @@ class ElicitationResult(BaseModel):
 # ── Sessions (/v1/sessions) ────────────────────────────────────
 
 
+class ChildQuestionWake(BaseModel):
+    """The parent reservation and deadline a runner is trying to announce."""
+
+    conversation_id: str = Field(min_length=1, max_length=128)
+    elicitation_id: str = Field(min_length=1, max_length=256)
+    generation: str = Field(min_length=1, max_length=128)
+    expires_at: float = Field(allow_inf_nan=False)
+
+
 class SessionEventInput(BaseModel):
     """
     A single client-submitted event/input item for a session.
@@ -1592,6 +1601,7 @@ class SessionEventInput(BaseModel):
         originated events that are triggered by a prior human turn.
     :param workflow_run_id: Optional plan-entry ID limiting a user message to
         that workflow run. A superseded run is rejected with HTTP 409.
+    :param question_wake: Optional identity limiting a runner wake to a live child question.
     """
 
     type: str
@@ -1603,6 +1613,9 @@ class SessionEventInput(BaseModel):
     tools: list[dict[str, Any]] | None = None
     created_by: str | None = None
     workflow_run_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    question_wake: ChildQuestionWake | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("data")
     @classmethod
@@ -3365,11 +3378,18 @@ class SessionManagedHostRequest(BaseModel):
         into the sandbox as the session's working directory, e.g.
         ``"https://github.com/org/repo#main"``; ``None`` gives the session
         an empty sandbox.
+    :param sandbox_profile_id: Sandbox profile for a session with no host and no
+        saved profile, such as an import; ``None`` takes the provider's default.
+        Only when ``GET /v1/info`` reports ``managed_host_sandbox_profile``.
+    :param sandbox_profile_revision: Revision the caller saw for
+        ``sandbox_profile_id``; a changed profile is refused with 409.
     """
 
     sandbox_provider: str | None = None
     host_id: str | None = None
     workspace: str | None = None
+    sandbox_profile_id: str | None = Field(default=None, min_length=1, max_length=64)
+    sandbox_profile_revision: str | None = Field(default=None, min_length=1, max_length=64)
 
     model_config = ConfigDict(extra="forbid")
 

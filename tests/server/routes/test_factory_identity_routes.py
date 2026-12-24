@@ -1076,6 +1076,31 @@ async def test_a_manager_keeps_reviewer_creation_eligibility_and_live_access(
     assert "Extra reviewers must be identities created by a person" in refused.text
     assert _stored_reviewers(db_uri, project_id) is None
 
+    unrelated = await _create(client, project_id, "Unrelated role")
+    # A later server may leave an agent-created extra in the stored settings.
+    stored = SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id,
+        actor_user_id=ALICE,
+        changes={
+            REVIEWER_SETTING: person_created,
+            EXTRA_REVIEWERS_SETTING: {"first": person_created, "ids": [agent_created]},
+        },
+    )
+    assert stored is not None
+    routed = await client.put(
+        _router_url(project_id), json={"identity_id": person_created}, headers=AS_ALICE
+    )
+    assert routed.status_code == 200, routed.text
+    listing = (await client.get(_url(project_id), headers=AS_ALICE)).json()
+    assert listing["reviewer_identity_ids"] == [person_created, agent_created]
+    for action, payload in (("retire", {"reason": "Done"}), ("restore", {})):
+        changed = await client.post(
+            _url(project_id, f"/{unrelated}/{action}"), json=payload, headers=AS_ALICE
+        )
+        assert changed.status_code == 200, changed.text
+        listing = (await client.get(_url(project_id), headers=AS_ALICE)).json()
+        assert listing["reviewer_identity_ids"] == [person_created, agent_created]
+
     chosen = await client.put(
         url,
         json={"identity_ids": [agent_created, person_created]},
