@@ -228,13 +228,13 @@ export function useChromeBrowserTab(conversationId: string) {
     }
   }, []);
 
+  /** `cancelClosingLast` keeps it open through a last-tab close the host hasn't carried out. */
   const setOpen = useCallback(
-    (open: boolean) =>
+    (open: boolean, { cancelClosingLast = false }: { cancelClosingLast?: boolean } = {}) =>
       update((previous) => ({
         ...previous,
         open,
-        // Opening it again keeps the Chrome browser open, whatever closing its last tab would do.
-        ...(open ? { closingLast: null } : {}),
+        ...(open && cancelClosingLast ? { closingLast: null } : {}),
       })),
     [update],
   );

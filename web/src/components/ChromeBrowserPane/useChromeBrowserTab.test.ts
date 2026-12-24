@@ -188,13 +188,19 @@ describe("useChromeBrowserTab picks", () => {
 });
 
 describe("useChromeBrowserTab closing its last tab", () => {
-  it("stays open when shown again before the host replaces the last tab", () => {
+  it.each([
+    ["closes on a plain show", {}, false],
+    [
+      "stays open when the show cancels the close, as a link's does",
+      { cancelClosingLast: true },
+      true,
+    ],
+  ])("%s before the host replaces the last tab", (_name, options, open) => {
     const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
     report(result.current, [TABS[0]], "t1");
     act(() => result.current.close("t1", { whileShown: true }));
-    // A link shows the Chrome browser again before the host answers.
-    act(() => result.current.setOpen(true));
+    act(() => result.current.setOpen(true, options));
     report(result.current, [blank("b1")], "b1");
-    expect(result.current.open).toBe(true);
+    expect(result.current.open).toBe(open);
   });
 });

@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { currentVisit } from "./workspaceHistory";
 import { placeIdentity, type WorkspacePlace } from "./workspacePlace";
-import type { WorkspaceTab } from "./workspaceTab";
+import type { TabBinding, WorkspaceTab } from "./workspaceTab";
 import {
   MAX_WORKSPACE_TABS,
   parseSessionState,
@@ -2030,6 +2030,44 @@ describe("the Chrome browser tab", () => {
     binding: { kind: "chrome" },
     openedBy: "user",
   };
+
+  const chat: WorkspaceTab = {
+    id: "C",
+    place: { kind: "chat", id: "child" },
+    binding: { kind: "chat", id: "child", draftKey: "child" },
+    openedBy: "user",
+  };
+  const many = Array.from({ length: MAX_WORKSPACE_TABS - 1 }, (_, index) => ({
+    id: `t${index}`,
+    place: file(`f${index}.ts`),
+    openedBy: "restore" as const,
+  }));
+  const noChrome = (binding: TabBinding) => binding.kind !== "chrome";
+  type Store = ReturnType<typeof makeStore>["store"];
+  it.each<[string, WorkspaceTab[], (store: Store) => unknown, boolean]>([
+    ["a closed tab that can show", [files, pulls], () => {}, true],
+    ["a closed Chrome browser tab the check refuses", [files, chrome], () => {}, false],
+    [
+      "a closed side chat whose session is gone",
+      [files, chat],
+      (store) => store.setSessionState("child", "gone"),
+      false,
+    ],
+    [
+      "a full strip",
+      [files, ...many],
+      (store) =>
+        store.open({ place: file("last.ts") }, { opener: "user", disposition: "background" }),
+      false,
+    ],
+  ])("agrees with Reopen on %s", async (_name, tabs, after, reopens) => {
+    const { store } = makeStore({ initial: initial(tabs, tabs[1].id) });
+    await store.close(tabs[1].id);
+    // The strip fills, or the chat's session goes, after the close.
+    await after(store);
+    expect(store.canReopen(noChrome)).toBe(reopens);
+    expect(store.reopenClosed(noChrome) !== null).toBe(reopens);
+  });
 
   it("discards its tab as a close lands, with nothing to reopen", () => {
     const { store } = makeStore({ initial: initial([files, chrome], "B") });

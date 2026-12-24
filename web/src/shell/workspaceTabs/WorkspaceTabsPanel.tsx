@@ -939,12 +939,14 @@ function WorkspaceTabsPanelImpl({
   }, [chromeShown]);
   /**
    * Show the Chrome browser in its tab, adding the tab if there's none, as the classic rail does.
-   * `newTab` also asks the host for a tab once the browser is open. False when it can't show.
+   * `newTab` also asks the host for a tab once the browser is open; `keepOpen` keeps it open
+   * through a last-tab close the host hasn't carried out. False when it can't show.
    */
   const showChrome = ({
     newTab = false,
+    keepOpen = false,
     fromNewTab,
-  }: { newTab?: boolean; fromNewTab?: TabId } = {}) => {
+  }: { newTab?: boolean; keepOpen?: boolean; fromNewTab?: TabId } = {}) => {
     if (!chromeAllowed || (newTab && chromeDrawing)) return false;
     if (!chromeRecord && fromNewTab === undefined) {
       const planned = store.planOpen({ place: CHROME_PLACE }, { opener: "user" });
@@ -958,7 +960,7 @@ function WorkspaceTabsPanelImpl({
     } else {
       // The pane focuses a new tab it opens itself; this one is the host's, if it's new.
       if (newTab) setChromeAddressFocus(conversationId);
-      chrome.setOpen(true);
+      chrome.setOpen(true, { cancelClosingLast: keepOpen });
     }
     if (fromNewTab !== undefined) store.fillNewTab(fromNewTab, CHROME_PLACE);
     else if (chromeRecord) store.select(chromeRecord.id);
@@ -973,7 +975,8 @@ function WorkspaceTabsPanelImpl({
   useEffect(() => {
     if (!takesChromeLinks) return;
     return registerChromeBrowserLinkHandler(conversationId, (url) => {
-      if (!showChromeRef.current()) return false;
+      // A link opens a page there, so its last tab closing mustn't close it meanwhile.
+      if (!showChromeRef.current({ keepOpen: url !== null })) return false;
       if (url !== null) queueChromeBrowserLink(conversationId, url);
       return true;
     });

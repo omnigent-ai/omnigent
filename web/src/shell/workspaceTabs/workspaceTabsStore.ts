@@ -316,7 +316,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     tabs,
     selectedTabId,
     revision,
-    canReopen: canReopen(),
+    canReopen: closed.some((entry) => closedEntryRefusal(entry, () => true) === null),
   });
   let snapshot = makeSnapshot();
 
@@ -1038,22 +1038,28 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     return tab.id;
   }
 
-  /** Whether Reopen has a closed tab to bring back, of those `showsNow` lets show. */
-  function canReopen(showsNow: (binding: TabBinding) => boolean = () => true): boolean {
-    return closed.some((entry) => closedEntryRefusal(entry, showsNow) === null);
-  }
-
   /**
-   * Bring back the last closed tab at its position; shells, gone resources and those
-   * `showsNow` refuses are skipped.
+   * The newest closed tab Reopen would bring back, skipping shells, gone resources and those
+   * `showsNow` refuses; null when there's none or the strip is full.
    */
-  function reopenClosed(showsNow: (binding: TabBinding) => boolean = () => true): TabId | null {
+  function reopenableIndex(showsNow: (binding: TabBinding) => boolean): number | null {
     if (tabs.length >= MAX_WORKSPACE_TABS) return null;
     const isLive = (binding: TabBinding) => sessionIsLive(binding) && showsNow(binding);
     for (let index = closed.length - 1; index >= 0; index -= 1) {
-      if (closedEntryRefusal(closed[index], isLive) === null) return reopenClosedEntry(index);
+      if (closedEntryRefusal(closed[index], isLive) === null) return index;
     }
     return null;
+  }
+
+  /** Whether Reopen would bring a closed tab back now, of those `showsNow` lets show. */
+  function canReopen(showsNow: (binding: TabBinding) => boolean = () => true): boolean {
+    return reopenableIndex(showsNow) !== null;
+  }
+
+  /** Bring back the closed tab `canReopen` finds, at its position. */
+  function reopenClosed(showsNow: (binding: TabBinding) => boolean = () => true): TabId | null {
+    const index = reopenableIndex(showsNow);
+    return index === null ? null : reopenClosedEntry(index);
   }
 
   function spaceTabOpen(binding: TabBinding | undefined): boolean {
