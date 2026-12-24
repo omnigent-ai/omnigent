@@ -472,7 +472,7 @@ const sshPreviewHosts = createSshPreviewHosts({
   destination: (serverUrl, hostId) =>
     sshHosts.destination(serverUrl, hostId) ??
     sshPreviewDestinations.destination(serverUrl, hostId),
-  verify: verifySshPreviewIdentity,
+  verify: (...args) => loginShellPathReady.then(() => verifySshPreviewIdentity(...args)),
   record: sshPreviewDestinations.record,
 });
 
@@ -2264,7 +2264,8 @@ const aboutWindow = createAboutWindow({
       nativeImage,
       fallbackIconPath: ICON_PNG,
     }),
-  getCliStatus: () => omnigentCli.getCliStatus(loadSettings().omnigent_path),
+  getCliStatus: () =>
+    loginShellPathReady.then(() => omnigentCli.getCliStatus(loadSettings().omnigent_path)),
   onDesktopDownloadStarted: (parent) => updateOverlay.suppress(parent),
   onClosed: (parent) => updateOverlay.unsuppress(parent),
   aboutPage: ABOUT_PAGE,
@@ -2391,6 +2392,7 @@ function saveSettings(settings) {
  * avoiding a shell-out on every status/control call.
  */
 let cachedCli = null;
+let loginShellPathReady = Promise.resolve();
 
 function resolvedCliPath() {
   const configured = loadSettings().omnigent_path ?? null;
@@ -5429,7 +5431,8 @@ function registerIpc() {
   // Setup page → runners the onboarding step offers for `url`: the remote
   // environment behind the host picker's gate plus its CLI; `bundledCli` means
   // the host CLI brings its own Omnigent, so onboarding skips the install.
-  ipcMain.handle("omnigent:get-runner-options", (event, url) => {
+  ipcMain.handle("omnigent:get-runner-options", async (event, url) => {
+    await loginShellPathReady;
     if (!isSetupPageSender(event)) {
       throw new Error("get-runner-options is only available to the setup page");
     }
@@ -5455,6 +5458,7 @@ function registerIpc() {
   // output, before the window opens the server. The Install click on this
   // bundled page is the user's consent, so no enrollment dialog here.
   ipcMain.handle("omnigent:connect-runner", async (event, url, runner) => {
+    await loginShellPathReady;
     if (!isSetupPageSender(event)) {
       throw new Error("connect-runner is only available to the setup page");
     }
@@ -6072,6 +6076,7 @@ function registerIpc() {
   // Setup page → is the `omnigent` CLI installed and runnable? Includes the
   // resolved path, version, and the install one-liner to show when missing.
   ipcMain.handle("omnigent:get-cli-status", async (event) => {
+    await loginShellPathReady;
     if (!isSetupPageSender(event)) {
       throw new Error("get-cli-status is only available to the setup page");
     }
@@ -6096,6 +6101,7 @@ function registerIpc() {
   // silently mask a working PATH lookup). Returns the resulting CLI status plus
   // whether the configured path was accepted.
   ipcMain.handle("omnigent:set-cli-path", async (event, configuredPath) => {
+    await loginShellPathReady;
     if (!isSetupPageSender(event)) {
       throw new Error("set-cli-path is only available to the setup page");
     }
@@ -6128,6 +6134,7 @@ function registerIpc() {
   // Setup page → start (or reuse) the local server. Returns its URL so the
   // setup page can hand off to the normal setServerUrl navigation flow.
   ipcMain.handle("omnigent:start-local-server", async (event) => {
+    await loginShellPathReady;
     if (!isSetupPageSender(event)) {
       throw new Error("start-local-server is only available to the setup page");
     }
@@ -6155,6 +6162,7 @@ function registerIpc() {
   // re-fired) joins the in-flight install instead of spawning a second one.
   let cliInstallInFlight = null;
   ipcMain.handle("omnigent:cli-install", async (event) => {
+    await loginShellPathReady;
     if (!isSetupPageSender(event)) {
       throw new Error("cli-install is only available to the setup page");
     }
@@ -6202,7 +6210,8 @@ function registerIpc() {
   // come from local config (no `omnigent host status` subprocess), so this is
   // instant — it lets the new-session picker tag/connect "this machine" without
   // waiting on the slow runner-status check.
-  ipcMain.handle("omnigent:host-get-identity", (event) => {
+  ipcMain.handle("omnigent:host-get-identity", async (event) => {
+    await loginShellPathReady;
     if (!isPinnedOriginSender(event)) {
       console.warn("[omnigent] host-get-identity from untrusted sender dropped");
       return null;
@@ -6232,6 +6241,7 @@ function registerIpc() {
   // SPA (in-app Settings → Local CLI) → is the CLI installed and runnable,
   // plus the resolved path / version / source. Read-only; pinned-origin gated.
   ipcMain.handle("omnigent:cli-get-status", async (event) => {
+    await loginShellPathReady;
     if (!isPinnedOriginSender(event)) {
       console.warn("[omnigent] cli-get-status from untrusted sender dropped");
       return null;
@@ -6249,6 +6259,7 @@ function registerIpc() {
   // (and validation runs `<path> --version`). Choosing a path stays on the
   // bundled file:// setup page.
   ipcMain.handle("omnigent:cli-reset-path", async (event) => {
+    await loginShellPathReady;
     if (!isPinnedOriginSender(event)) {
       throw new Error("cli-reset-path is only available to a connected server page");
     }
@@ -6324,6 +6335,7 @@ function registerIpc() {
   // SPA → start / stop / restart this machine's host daemon for the window's
   // own server (the host selection menu's "connect this machine" action).
   ipcMain.handle("omnigent:host-control", async (event, action) => {
+    await loginShellPathReady;
     if (!isPinnedOriginSender(event)) {
       throw new Error("host-control is only available to a connected server page");
     }
@@ -6465,7 +6477,8 @@ function registerIpc() {
 
   // SPA → a workspace API call on a session host's local socket. The socket and
   // call shape are checked in workspaceSocket.js; the host checks the token.
-  ipcMain.handle("omnigent:workspace-socket-request", (event, request) => {
+  ipcMain.handle("omnigent:workspace-socket-request", async (event, request) => {
+    await loginShellPathReady;
     if (!isPinnedOriginSender(event)) {
       throw new Error("workspace-socket-request is only available to a connected server page");
     }
@@ -6487,6 +6500,7 @@ function registerIpc() {
   // SPA → connect a machine over SSH as a host. Requires the window's pinned origin
   // and revalidates the destination before the shell-owned console asks consent.
   ipcMain.handle("omnigent:ssh-connect", async (event, destination) => {
+    await loginShellPathReady;
     if (!isPinnedOriginSender(event)) {
       throw new Error("ssh-connect is only available to a connected server page");
     }
@@ -6538,6 +6552,7 @@ function registerIpc() {
   // A connect already in flight is re-surfaced, never refused. The runner
   // enforces CONNECT_TIMEOUT_MS so a wedged command always settles.
   ipcMain.handle("omnigent:arca-connect", async (event) => {
+    await loginShellPathReady;
     if (!isPinnedOriginSender(event)) {
       throw new Error("arca-connect is only available to a connected server page");
     }
@@ -6584,6 +6599,7 @@ function registerIpc() {
 
   let arcaExtendInFlight = false;
   ipcMain.handle("omnigent:arca-extend", async (event, mode) => {
+    await loginShellPathReady;
     if (!isPinnedOriginSender(event)) {
       throw new Error("arca-extend is only available to a connected server page");
     }
@@ -6608,6 +6624,7 @@ function registerIpc() {
   let dbcertGeneration = 0;
   let dbcertRefresh = null;
   ipcMain.handle("omnigent:dbcert-refresh", async (event, options) => {
+    await loginShellPathReady;
     if (!isPinnedOriginSender(event)) {
       throw new Error("dbcert-refresh is only available to a connected server page");
     }
@@ -6654,6 +6671,7 @@ function registerIpc() {
     return dbcertPreflight;
   };
   ipcMain.handle("omnigent:dbcert-check", async (event) => {
+    await loginShellPathReady;
     if (!isPinnedOriginSender(event)) {
       throw new Error("dbcert-check is only available to a connected server page");
     }
@@ -7504,6 +7522,10 @@ if (!gotLock) {
   });
 
   app.whenReady().then(() => {
+    const { resolveLoginShellPath, mergePath } = require("./loginShellPath");
+    loginShellPathReady = resolveLoginShellPath().then((loginPath) => {
+      if (loginPath) process.env.PATH = mergePath(process.env.PATH, loginPath);
+    });
     diagnostics.initialize(app);
     // App User Model ID so Windows attributes notifications/taskbar correctly.
     if (process.platform === "win32")
@@ -7518,19 +7540,13 @@ if (!gotLock) {
     // Patch PATH for GUI-launched Electron on macOS/Linux:
     // A desktop launcher inherits a minimal system PATH that omits directories like
     // /opt/homebrew/bin and ~/.nvm/... where CLI tools (claude, codex, tmux) live.
-    // One synchronous interactive+login shell invocation at startup (`$SHELL -ilc`)
-    // resolves the user's full PATH; we merge it into process.env so every
-    // subsequent spawn/execFile call inherits it. Runs before resolvedCliPath()
-    // (a PATH consumer) and any host spawn, so the ordering guarantee is implicit.
-    const { resolveLoginShellPath, mergePath } = require("./loginShellPath");
-    const loginPath = resolveLoginShellPath();
-    if (loginPath) {
-      process.env.PATH = mergePath(process.env.PATH, loginPath);
-    }
-    // Resolve the CLI path once at startup so the first status/control call is
+    // One interactive+login shell invocation at startup (`$SHELL -ilc`) resolves
+    // the user's full PATH; we merge it into process.env so every subsequent
+    // spawn/execFile call inherits it. PATH consumers await loginShellPathReady.
+    // Resolve the CLI path once PATH is merged so the first status/control call is
     // instant (primes the in-memory cache in resolvedCliPath); also lets the
     // setup page / Local CLI settings pre-fill the resolved path immediately.
-    resolvedCliPath();
+    void loginShellPathReady.then(resolvedCliPath);
     // Register the omnigent:// scheme so OS clicks route to this app. The
     // build manifest (package.json `build.protocols`) is the reliable
     // per-install registration that survives reinstalls; this lets dev

@@ -51,6 +51,22 @@ function isLikelyLoginPath(env, platform) {
   return (env.PATH || "").split(":").some((dir) => dir === "/opt/homebrew/bin");
 }
 
+function runLoginShell(execFile, shell, args, env) {
+  return new Promise((resolve) => {
+    let output = "";
+    // An interactive+login shell can exit non-zero (rc warnings, no tty) yet
+    // still have printed our delimited PATH before failing, so read stdout either way.
+    const child = execFile(shell, args, { encoding: "utf8", timeout: 5000, env }, (_err, stdout) =>
+      resolve(extractPath(stdout)),
+    );
+    child?.stdout?.on("data", (chunk) => {
+      output += chunk;
+      const resolved = extractPath(output);
+      if (resolved) resolve(resolved);
+    });
+  });
+}
+
 /**
  * Resolve the login-shell PATH by spawning the user's shell as an
  * interactive+login shell and reading a delimited `$PATH`.
@@ -60,18 +76,18 @@ function isLikelyLoginPath(env, platform) {
  * where nvm/pyenv/etc. usually export PATH — so `-l` alone would miss exactly
  * the tools this fix targets.
  *
- * Returns the resolved PATH string, or null when nothing needs to change
+ * Resolves to the PATH string, or null when nothing needs to change
  * (Windows, PATH already complete, or every candidate shell failed). The caller
  * decides whether/how to merge it into process.env.PATH.
  *
  * Dependencies are injectable so the real module can be unit-tested without
  * spawning a shell.
  *
- * @param {{ execFileSync?: Function, os?: object, env?: object, platform?: string }} [deps]
- * @returns {string | null}
+ * @param {{ execFile?: Function, os?: object, env?: object, platform?: string }} [deps]
+ * @returns {Promise<string | null>}
  */
-function resolveLoginShellPath(deps = {}) {
-  const execFileSync = deps.execFileSync || child_process.execFileSync;
+async function resolveLoginShellPath(deps = {}) {
+  const execFile = deps.execFile || child_process.execFile;
   const os = deps.os || osModule;
   const env = deps.env || process.env;
   const platform = deps.platform || process.platform;
@@ -103,25 +119,13 @@ function resolveLoginShellPath(deps = {}) {
     PAGER: "cat",
   };
 
-  for (const shell of shells) {
-    try {
-      const stdout = execFileSync(shell, args, {
-        encoding: "utf8",
-        timeout: 5000,
-        env: childEnv,
-      });
-      const resolved = extractPath(stdout);
-      if (resolved) return resolved;
-    } catch (err) {
-      // An interactive+login shell can exit non-zero (rc warnings, no tty) yet
-      // still have printed our delimited PATH before failing. execFileSync
-      // attaches the captured stdout to the error, so try to recover it before
-      // moving on to the next candidate shell.
-      const recovered = err && extractPath(err.stdout);
-      if (recovered) return recovered;
-    }
-  }
-  return null;
+  return shells.reduce(
+    (previous, shell) =>
+      previous.then(
+        (resolved) => resolved || runLoginShell(execFile, shell, args, childEnv).catch(() => null),
+      ),
+    Promise.resolve(null),
+  );
 }
 
 /**
