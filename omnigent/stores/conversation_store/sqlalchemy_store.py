@@ -7186,7 +7186,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``"auto"`` sentinel after first-message routing resolves).
         :param share_workspace_files: Whether view-level collaborators may
             browse the workspace. ``True`` stores the share flag, ``False``
-            clears it (back to edit-only), ``None`` leaves it unchanged.
+            clears it (back to the default, where browsing needs comment
+            access), ``None`` leaves it unchanged.
         :param terminal_launch_args: Per-session native-terminal
             pass-through args, e.g.
             ``["--dangerously-skip-permissions"]``. ``None`` leaves
@@ -7269,8 +7270,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             elif harness_override is not None:
                 overrides["harness_override"] = harness_override
                 overrides_changed = True
-            # Two-state flag: True stores ``"on"``, False clears it (edit-only
-            # again), None leaves it untouched.
+            # Two-state flag: True stores ``"on"``, False clears it (back to the
+            # default, where browsing needs comment access), None leaves it untouched.
             if share_workspace_files is not None:
                 overrides["share_workspace_files"] = "on" if share_workspace_files else None
                 overrides_changed = True
