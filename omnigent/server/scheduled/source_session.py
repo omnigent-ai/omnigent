@@ -25,6 +25,7 @@ from omnigent.stores.conversation_store import (
     FORK_SOURCE_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
+    ProjectFence,
 )
 
 # Sent when an automation that starts from a session has no instructions of its own.
@@ -182,7 +183,7 @@ def copy_session(
     copy_journal: bool = True,
     terminal_launch_args: list[str] | None = None,
     override_terminal_launch_args: bool = False,
-    fence_project: bool = False,
+    fence_project: ProjectFence = False,
 ) -> Conversation:
     """Copy a session's history, files and settings into a new top-level session.
 
@@ -224,7 +225,7 @@ def copy_session(
     )
     from omnigent.stores.conversation_store import ProjectFenceOptions
 
-    fence_options: ProjectFenceOptions = {"fence_project": True} if fence_project else {}
+    fence_options: ProjectFenceOptions = {"fence_project": fence_project} if fence_project else {}
     file_id_map: dict[str, str] = {}
     source_files: list[Any] = []
     if file_store is not None and artifact_store is not None:

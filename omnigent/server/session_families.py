@@ -19,6 +19,7 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationStore,
+    ProjectFence,
     family_pinned_label_key,
 )
 from omnigent.stores.permission_store import PermissionStore
@@ -108,11 +109,11 @@ async def complete_sibling_creation(
     session_id: str,
     *,
     user_id: str | None,
-    fence_project: bool = False,
+    fence_project: ProjectFence = False,
 ) -> None:
     from omnigent.stores.conversation_store import ProjectFenceOptions
 
-    fence_options: ProjectFenceOptions = {"fence_project": True} if fence_project else {}
+    fence_options: ProjectFenceOptions = {"fence_project": fence_project} if fence_project else {}
     try:
         await asyncio.to_thread(
             conversations.add_new_sibling, source_id, session_id, user_id=user_id, **fence_options

@@ -432,13 +432,20 @@ def lock_project(session: Session, project_id: str) -> SqlProject | None:
     )
 
 
-def require_project_for_filing(session: Session, project_id: str | None) -> None:
+def require_project_for_filing(
+    session: Session,
+    project_id: str | None,
+    *,
+    fence_project: bool | Callable[[str | None], bool] = True,
+) -> None:
     """Refuse new membership after deletion starts, holding its fence until commit."""
     if project_id is None:
         return
     row = lock_project(session, project_id)
     if row is None:
         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+    if callable(fence_project) and not fence_project(row.user_id):
+        return
     settings = decode_config(row.config).get(FACTORY_CONFIG_KEY)
     if isinstance(settings, dict) and settings.get(PROJECT_FILES_DELETING):
         raise OmnigentError(

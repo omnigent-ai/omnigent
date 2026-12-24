@@ -395,11 +395,9 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
                 assert response.status_code == 200 and not response.json()["remaining"], (
                     response.text
                 )
+                expected_runner = child_runner if race == "unregistered_child" else root_runner
                 assert any(
-                    frame["kind"] == "host.runner_status" and frame["runner_id"] == child_runner
-                    if race == "unregistered_child"
-                    else frame["kind"] == "host.session_stop_status"
-                    and (frame["session_id"], frame["runner_id"]) == (root, root_runner)
+                    frame["kind"] == "host.runner_status" and frame["runner_id"] == expected_runner
                     for frame in probes
                 )
                 assert store.get_conversation(root).archived

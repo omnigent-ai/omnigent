@@ -3118,7 +3118,7 @@ async def _create_session_resources(
                 terminal_launch_args=launch_args,
                 labels=labels,
                 project_id=project.id if project else None,
-                **project_fence_options(factory, task.user_id),
+                **project_fence_options(factory),
             )
         reasoning_effort = task.reasoning_effort
         if reasoning_effort is None:
@@ -3262,7 +3262,7 @@ async def _copy_source_session_for_run(
             agent_id=task.agent_id,
             created_by=task.user_id or RESERVED_USER_LOCAL,
             project_id=project_id,
-            **project_fence_options(getattr(deps.app_state, "factory", None), task.user_id),
+            **project_fence_options(getattr(deps.app_state, "factory", None)),
             carry_history_into_native=carry,
             labels=labels,
             dropped_label_keys=dropped,

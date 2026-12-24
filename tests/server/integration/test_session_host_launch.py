@@ -543,6 +543,7 @@ async def test_inline_launch_binds_runner_and_returns_host(
         comm = await _connect_host(app)
         agent = await create_test_agent(client)
         for factory_on in (False, True, False):
+            assert app.state.host_registry.runner_stop_evidence_enabled() is factory_on
             responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
             with capture_debug_rows("server") as rows:
                 resp = await client.post(

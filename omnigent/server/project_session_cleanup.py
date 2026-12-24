@@ -34,12 +34,10 @@ if TYPE_CHECKING:
 _ARCHIVE_CONCURRENCY = 32
 
 
-def project_fence_options(
-    factory: FactoryRuntime | None, owner_id: str | None
-) -> ProjectFenceOptions:
-    """Read the deletion gate live; ordinary stores receive no extra keyword."""
-    if factory is not None and factory.may_be_enabled() and factory.enabled_for(owner_id):
-        return {"fence_project": True}
+def project_fence_options(factory: FactoryRuntime | None) -> ProjectFenceOptions:
+    """Pass the live owner gate to the store only while Factory may be enabled."""
+    if factory is not None and factory.may_be_enabled():
+        return {"fence_project": factory.enabled_for}
     return {}
 
 
@@ -176,7 +174,7 @@ async def cleanup_descendant_stop_confirmed(
     registry: HostRegistry | None,
     ancestry: dict[str, Conversation | None],
 ) -> bool:
-    """Use the member's exit evidence for an unreachable descendant's runner."""
+    """Confirm this session's stop or the exact owning runner's exit."""
     from omnigent.runner.routing import routing_host_session
     from omnigent.server.project_cleanup_walks import current_cleanup_budget
     from omnigent.server.routes._sessions.helpers import _host_runner_owner
@@ -210,6 +208,7 @@ async def cleanup_descendant_stop_confirmed(
     )
     if (
         owner is None
+        or owner.host_id is None
         or not owner.runner_id
         or (target.runner_id is not None and owner.runner_id != target.runner_id)
     ):
@@ -217,18 +216,18 @@ async def cleanup_descendant_stop_confirmed(
     receipt_host = await asyncio.to_thread(
         runner_stop_receipt_host, owner, conversation_store, ancestry=ancestry
     )
-    if receipt_host is not None:
-        connection = registry.get(receipt_host) if registry is not None else None
-        if connection is None:
-            return True
+    connection = registry.get(owner.host_id) if registry is not None else None
+    if receipt_host is not None and connection is None:
+        return True
+    if connection is not None:
         assert registry is not None
         budget = current_cleanup_budget()
         assert budget is not None
         budget.take(1)
         if await _query_host_runner_status(connection, registry, owner.runner_id) == "dead":
-            return registry.get(receipt_host) is connection
+            return registry.get(owner.host_id) is connection
     return (
-        await query_session_stop_status(owner, conversation_store, registry, ancestry=ancestry)
+        await query_session_stop_status(target, conversation_store, registry, ancestry=ancestry)
         == "stopped"
     )
 
@@ -326,7 +325,7 @@ async def query_session_stop_status(
             connection,
             encode_host_frame(
                 HostSessionStopStatusFrame(
-                    request_id=request_id, session_id=owner.id, runner_id=member.runner_id
+                    request_id=request_id, session_id=member.id, runner_id=member.runner_id
                 )
             ),
         )
@@ -334,14 +333,19 @@ async def query_session_stop_status(
         current_ancestry = None
         if ancestry is not None:
             # The initial owner walk already bounded and loaded this entire lineage.
-            ids = [member.id]
-            target = member
-            while target.parent_conversation_id is not None:
-                ids.append(target.parent_conversation_id)
-                ancestor = ancestry[target.parent_conversation_id]
-                assert ancestor is not None
-                target = ancestor
-            assert len(ids) <= 17
+            ids: list[str] = []
+            visited: set[str] = set()
+            target: Conversation | None = member
+            for _ in range(17):
+                if target is None or target.id in visited:
+                    return None
+                visited.add(target.id)
+                ids.append(target.id)
+                if target.parent_conversation_id is None:
+                    break
+                target = ancestry.get(target.parent_conversation_id)
+            else:
+                return None
             assert budget is not None
             budget.take(0)
             budget.take(0)
@@ -375,7 +379,7 @@ async def query_session_stop_status(
             and current_owner is not None
             and (current_owner.id, current_owner.host_id, current_owner.runner_id)
             == (owner.id, owner.host_id, member.runner_id)
-            and result.get("session_id") == owner.id
+            and result.get("session_id") == member.id
             and result.get("runner_id") == member.runner_id
         ):
             if require_exit_evidence and result.get("status") == "unknown":
@@ -392,7 +396,7 @@ async def query_session_stop_status(
                         "retryable": False,
                     },
                 )
-            if record_receipt and result.get("status") == "stopped":
+            if record_receipt and member.id == owner.id and result.get("status") == "stopped":
                 if budget is not None:
                     # The receipt reuses the generation's already-counted key.
                     budget.take(0)

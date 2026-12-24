@@ -437,6 +437,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_SETTLED_BY_LABEL,
     ConversationNotFoundError,
     NameAlreadyExistsError,
+    ProjectFence,
     muted_label_key,
     runner_seen_is_fresh,
 )
@@ -13088,7 +13089,7 @@ def _persist_stored_session_bundle(
     inference_model: str | None = None,
     git_branch: str | None = None,
     created_by: str | None = None,
-    fence_project: bool = False,
+    fence_project: ProjectFence = False,
 ) -> CreatedSessionResponse:
     """
     Persist database rows for a bundle already written to artifacts.
@@ -13121,7 +13122,7 @@ def _persist_stored_session_bundle(
         inference_kwargs["model_override"] = inference_model
     from omnigent.stores.conversation_store import ProjectFenceOptions
 
-    fence_options: ProjectFenceOptions = {"fence_project": True} if fence_project else {}
+    fence_options: ProjectFenceOptions = {"fence_project": fence_project} if fence_project else {}
     try:
         created = conversation_store.create_session_with_agent(
             agent_id=agent_id,
@@ -13193,7 +13194,7 @@ def _persist_session_for_uploaded_agent(
     inference_snapshot: dict[str, Any] | None = None,
     inference_model: str | None = None,
     git_branch: str | None = None,
-    fence_project: bool = False,
+    fence_project: ProjectFence = False,
 ) -> CreatedSessionResponse:
     """
     Persist a top-level session bound to the agent row of an earlier, identical upload.
@@ -13211,7 +13212,7 @@ def _persist_session_for_uploaded_agent(
     """
     from omnigent.stores.conversation_store import ProjectFenceOptions
 
-    fence_options: ProjectFenceOptions = {"fence_project": True} if fence_project else {}
+    fence_options: ProjectFenceOptions = {"fence_project": fence_project} if fence_project else {}
     try:
         conversation = conversation_store.create_conversation(
             agent_id=agent.id,

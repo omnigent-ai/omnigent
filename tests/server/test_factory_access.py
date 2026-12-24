@@ -1679,6 +1679,12 @@ async def test_cleanup_shared_runner_uses_owner_stop_receipt(
                 response = await peer.post(
                     f"/v1/projects/{project_id}/sessions:cleanup", headers=AS_ALICE
                 )
+                assert response.status_code == 409, response.text
+                assert stores.get_conversation(child.id).project_id == project_id
+                status[0] = "dead"
+                response = await peer.post(
+                    f"/v1/projects/{project_id}/sessions:cleanup", headers=AS_ALICE
+                )
                 assert response.status_code == 200 and response.json()["remaining"] is False
             assert stores.get_conversation(child.id).project_id is None
             parent = stores.get_conversation(root)
@@ -1754,12 +1760,17 @@ def test_cleanup_stop_receipt_binds_owning_ancestor_and_runner(
 
 
 @pytest.mark.asyncio
-async def test_cleanup_shared_runner_accepts_owner_stopped_without_receipt(
+async def test_cleanup_shared_runner_requires_own_stopped_status_without_receipt(
     runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import json
     from types import SimpleNamespace
 
+    from omnigent.server.project_session_cleanup import (
+        _STOP_RECEIPT_LABEL,
+        cleanup_descendant_stop_confirmed,
+        query_session_stop_status,
+    )
     from omnigent.server.routes._sessions.orchestration import _archive_stop
 
     app, _ = _app(db_uri, tmp_path, "factory")
@@ -1776,6 +1787,7 @@ async def test_cleanup_shared_runner_accepts_owner_stopped_without_receipt(
         host_id=host_id,
         hello=SimpleNamespace(capabilities=["session_stop_status"]),
         pending_session_stop_status={},
+        pending_runner_status={},
     )
     monkeypatch.setattr(app.state.host_registry, "get", lambda host: connection)
     frames = []
@@ -1783,26 +1795,51 @@ async def test_cleanup_shared_runner_accepts_owner_stopped_without_receipt(
     def send(conn: Any, text: str) -> None:
         frame = json.loads(text)
         frames.append(frame)
-        assert frame["kind"] == "host.session_stop_status"
-        assert frame["session_id"] == parent
-        conn.pending_session_stop_status[frame["request_id"]].set_result(
-            {**frame, "status": "stopped"}
-        )
+        if frame["kind"] == "host.runner_status":
+            conn.pending_runner_status[frame["request_id"]].set_result({"status": "alive"})
+        else:
+            assert frame["kind"] == "host.session_stop_status"
+            conn.pending_session_stop_status[frame["request_id"]].set_result(
+                {**frame, "status": "stopped" if frame["session_id"] == parent else child_status}
+            )
 
     monkeypatch.setattr(app.state.host_registry, "send_text", send)
     try:
-        from omnigent.server.project_cleanup_walks import cleanup_walk_scope
+        from omnigent.server.project_cleanup_walks import CleanupAncestry, cleanup_walk_scope
 
-        with cleanup_walk_scope():
-            stopped = await _archive_stop(
+        for child_status in ("running", "unknown", "stopped"):
+            frames.clear()
+            with cleanup_walk_scope():
+                confirmed = await cleanup_descendant_stop_confirmed(
+                    child,
+                    stores,
+                    app.state.host_registry,
+                    CleanupAncestry(stores, {child.id: child}),
+                )
+            assert confirmed is (child_status == "stopped")
+            with cleanup_walk_scope():
+                stopped = await _archive_stop(
+                    child.id,
+                    stores,
+                    app.state.runner_router,
+                    app.state.host_registry,
+                    require_stop_ack=True,
+                )
+            assert stopped is (child_status == "stopped")
+            with cleanup_walk_scope():
+                assert (
+                    await query_session_stop_status(
+                        child, stores, app.state.host_registry, record_receipt=True
+                    )
+                    == child_status
+                )
+            assert [frame["session_id"] for frame in frames if "session_id" in frame] == [
                 child.id,
-                stores,
-                app.state.runner_router,
-                app.state.host_registry,
-                require_stop_ack=True,
-            )
-        assert stopped
-        assert len(frames) == 1 and frames[0]["runner_id"] == runner_id
+                child.id,
+                child.id,
+            ]
+            assert all(frame["runner_id"] == runner_id for frame in frames)
+            assert _STOP_RECEIPT_LABEL not in stores.get_conversation(parent).labels
     finally:
         app.state.factory.close()
 

@@ -3454,9 +3454,7 @@ def register_core_routes(
                         parsed_metadata.sibling_source_id,
                         result.session_id,
                         user_id=user_id,
-                        **project_fence_options(
-                            getattr(request.app.state, "factory", None), user_id
-                        ),
+                        **project_fence_options(getattr(request.app.state, "factory", None)),
                     )
                 await record_profile(
                     request, result.session_id, sandbox_profile, conversation_store
@@ -6527,7 +6525,7 @@ def register_core_routes(
                 session_id,
                 body.nest_source_id,
                 user_id=user_id,
-                **project_fence_options(getattr(request.app.state, "factory", None), user_id),
+                **project_fence_options(getattr(request.app.state, "factory", None)),
             )
         # Revoke first; an incomplete metadata write cannot grant a launch mode.
         if launch_memory_mode is not None:
@@ -6902,7 +6900,7 @@ def register_core_routes(
                 conversation_store.set_conversation_project,
                 session_id,
                 body.project_id or None,
-                **project_fence_options(getattr(request.app.state, "factory", None), user_id),
+                **project_fence_options(getattr(request.app.state, "factory", None)),
             )
             if not filed:
                 raise _session_not_found()
@@ -7923,7 +7921,7 @@ def register_core_routes(
                 continue_source=continue_source,
                 conversation_id=fork_id,
                 project_id=fork_project_id,
-                **project_fence_options(getattr(request.app.state, "factory", None), user_id),
+                **project_fence_options(getattr(request.app.state, "factory", None)),
                 file_id_map=fork_file_id_map,
                 created_by=user_id,
                 side_chat_parent_id=source.id if body.side_chat else None,

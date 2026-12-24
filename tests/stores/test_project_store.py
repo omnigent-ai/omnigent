@@ -85,18 +85,35 @@ def test_session_filing_serializes_with_project_deletion(store: SqlAlchemyProjec
     filed = conversations.get_conversation(member.id)
     assert filed is not None and filed.project_id == missing_project
     assert not any("FROM projects" in sql for sql in statements), statements
+    checked_owners: list[str | None] = []
+    enabled_owners = {"owner@example.test"}
+
+    def owner_enabled(owner_id: str | None) -> bool:
+        checked_owners.append(owner_id)
+        return owner_id in enabled_owners
+
     lifecycle = FactoryFileLifecycle(
         SqlAlchemyFileStore(store.storage_location), store.storage_location
     )
-    assert conversations.set_conversation_project(member.id, project_id, fence_project=True)
+    assert conversations.set_conversation_project(
+        member.id, project_id, fence_project=owner_enabled
+    )
+    assert checked_owners == ["owner@example.test"]
     with pytest.raises(OmnigentError, match="sessions remain"):
         lifecycle.mark_project_deleting(project_id, require_empty=True)
     retained = store.get(project_id, user_id="owner@example.test")
     assert retained is not None and not retained.config["factory"].get("files_deleting")
     assert conversations.set_conversation_project(member.id, None)
     lifecycle.mark_project_deleting(project_id, require_empty=True)
+    enabled_owners.clear()
+    assert conversations.set_conversation_project(
+        member.id, project_id, fence_project=owner_enabled
+    )
+    assert conversations.set_conversation_project(member.id, None)
+    enabled_owners.add("owner@example.test")
     with pytest.raises(OmnigentError, match="deletion is in progress"):
-        conversations.set_conversation_project(member.id, project_id, fence_project=True)
+        conversations.set_conversation_project(member.id, project_id, fence_project=owner_enabled)
+    assert checked_owners == ["owner@example.test"] * 3
     probed, release, admitted, finished = (Event() for _ in range(4))
 
     def hold_after_probe(_conn, _cursor, statement, _params, _ctx, _many):
@@ -112,7 +129,7 @@ def test_session_filing_serializes_with_project_deletion(store: SqlAlchemyProjec
         admitted.set()
         try:
             return conversations.set_conversation_project(
-                member.id, project_id, fence_project=True
+                member.id, project_id, fence_project=owner_enabled
             )
         finally:
             finished.set()

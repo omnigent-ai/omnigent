@@ -1908,7 +1908,6 @@ def create_scheduled_tasks_router(
                 project_id=project_id,
                 **project_fence_options(
                     getattr(request.app.state, "factory", None) if request is not None else None,
-                    owner,
                 ),
                 carry_history_into_native=carry,
                 # The copy, and so every run copied from it, takes its browser
