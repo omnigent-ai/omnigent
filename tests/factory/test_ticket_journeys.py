@@ -3054,7 +3054,10 @@ async def test_board_action_filters_page_and_count_the_same_asks(
         for query in ("needs=input", "needs=you", "needs=input&owner=" + ALICE)
         for matches, candidates in ((99, 99), (100, 100), (101, 101), (100, 600), (100, 601))
     ]
-    + [pytest.param("needs=input&owner=" + ALICE, 100, 600, True, id="owner-moves-between-reads")],
+    + [
+        pytest.param("needs=input&owner=" + ALICE, 100, 600, True, id="owner-moves-between-reads"),
+        pytest.param("needs=you", 2, 2, False, id="legacy-asks-without-events"),
+    ],
 )
 async def test_board_action_filter_totals_are_proved_within_one_budget(
     board: Any,
