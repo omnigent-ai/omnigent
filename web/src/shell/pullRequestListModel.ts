@@ -326,13 +326,13 @@ export function pullRequestReviewStatus(
   reviewers: readonly PullRequestReviewer[] | undefined,
   reviewDecision?: string | null,
 ): PullRequestReviewStatus | undefined {
-  if (!reviewers?.length) return undefined;
   if (
     reviewDecision === "CHANGES_REQUESTED" ||
-    reviewers.some((reviewer) => reviewer.state === "CHANGES_REQUESTED")
+    reviewers?.some((reviewer) => reviewer.state === "CHANGES_REQUESTED")
   ) {
     return "changes_requested";
   }
+  if (!reviewers?.length) return undefined;
   const approved = reviewers.some((reviewer) => reviewer.state === "APPROVED");
   // Without a decision (no review rule, or an older host), approvals alone mean approved.
   if (approved && (reviewDecision == null || reviewDecision === "APPROVED")) return "approved";
@@ -369,7 +369,10 @@ export function reviewRequestedFrom(
  * blocking failure, a review to answer, a reviewer to find, or a PR ready to merge.
  */
 export function needsViewer(
-  pr: Pick<PullRequest, "state" | "is_draft" | "author" | "reviewers" | "checks">,
+  pr: Pick<
+    PullRequest,
+    "state" | "is_draft" | "author" | "reviewers" | "checks" | "review_decision"
+  >,
   viewer: string | null | undefined,
   mergeReadiness?: MergeReadinessStatus,
 ): boolean {
@@ -378,7 +381,10 @@ export function needsViewer(
   if (reviewRequestedFrom(pr, viewer)) return true;
   if (pr.author?.toLowerCase() !== login) return false;
   if (mergeReadiness !== undefined) return mergeReadinessNeedsAttention(mergeReadiness);
-  return pullRequestReviewStatus(pr.reviewers) === "changes_requested" || pr.checks.failing > 0;
+  return (
+    pullRequestReviewStatus(pr.reviewers, pr.review_decision) === "changes_requested" ||
+    pr.checks.failing > 0
+  );
 }
 
 /**
