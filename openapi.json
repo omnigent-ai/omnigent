@@ -23516,7 +23516,7 @@
     },
     "/v1/projects/{project_id}/sessions:cleanup": {
       "post": {
-        "description": "Archive and unfile at most 256 Factory members, keeping families together.\n\n`remaining_members` includes missing history and is capped at 2561.\n`remaining_members_truncated` means more than 2560 members remain.\nContinue by `progressed` while truncated, then by decreasing exact counts.\nOrdinary projects use owner-checked session PATCHes instead.",
+        "description": "Archive and unfile at most 100 Factory members, keeping families together.\n\n`remaining_members` includes missing history and is capped at 2561.\n`remaining_members_truncated` means more than 2560 members remain.\nThe client pauses after three responses without a new low in the remaining\ncounts, including truncated counts, regardless of `progressed`.\nOrdinary projects use owner-checked session PATCHes instead.",
         "operationId": "cleanup_project_sessions_v1_projects__project_id__sessions_cleanup_post",
         "parameters": [
           {

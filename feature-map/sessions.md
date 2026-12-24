@@ -1440,7 +1440,7 @@ The client counts every deletion-flow API send, including explicit routing and
 rate-limit replays, and disables hidden retries. Cleanup reports the remaining
 member count. Three consecutive responses without a new low pause cleanup with
 backoff; the dialog shows what remains and the next click resumes. Full idle batches
-use `ceil(M/256)+1` requests on the confirmed click. Its hard send limit is
+use `ceil(M/100)+1` requests on the confirmed click. Its hard send limit is
 `1+3M+10T`, where `T` indicates possible tickets; an uncached probe adds one send.
 The client then deletes the empty container. A nonempty live Factory
 project refuses DELETE with `409 members_remaining` without session writes or host

@@ -187,6 +187,9 @@ async def test_cleanup_does_not_archive_a_session_moved_before_write(
         pytest.param("sibling_children_changed", 4, id="changed_descendants"),
         pytest.param("certificate_forgery", 4, id="certificate_forgery"),
         pytest.param("oversized_nest", 4, id="oversized_nest"),
+        pytest.param("unregistered_child", 4, id="unregistered_child"),
+        pytest.param("runnerless_child", 4, id="runnerless_child"),
+        pytest.param("hostless_runner", 4, id="hostless_runner"),
     ],
 )
 async def test_cleanup_rechecks_descendants_after_archive_write(
@@ -226,6 +229,9 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
 
     def handle_stop(request: httpx.Request) -> httpx.Response:
         nonlocal failed_child
+        if race == "hostless_runner" and request.method == "GET":
+            assert request.url.path == f"/v1/sessions/{root}"
+            return httpx.Response(200, json={"status": "idle"})
         if request.method == "POST":
             assert request.url.path.endswith("/events")
             target = request.url.path.split("/")[3]
@@ -250,11 +256,7 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
         operation = current_query_name() or ""
         if race == "reserve":
             walk = budget.descendant_snapshots.get(root)
-            if (
-                not operation.endswith("select_conversation_by_id")
-                or walk is None
-                or not walk.complete
-            ):
+            if not operation.endswith("get_conversations") or walk is None or not walk.complete:
                 return
             injected = True
             budget.statements_left = 23
@@ -285,8 +287,127 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
             ) as runner_client,
         ):
             root, project = await _seed(db_uri, client, opted_in=True, level=None)
-            set_runner_client(runner_client)
+            no_client_case = race in {"unregistered_child", "runnerless_child"}
+            set_runner_client(None if no_client_case else runner_client)
             roots.append(root)
+            if race == "hostless_runner":
+                store.set_runner_id(root, "a" * 32)
+                response = await client.post(
+                    f"/v1/projects/{project}/sessions:cleanup", headers=AS_ALICE
+                )
+                assert response.status_code == 409, response.text
+                error = response.json()["error"]
+                assert error["cleanup_code"] == "standalone_runner_exit_unavailable"
+                assert error["session_id"] == root and error["runner_id"] == "a" * 32
+                assert error["retryable"] is False
+                assert "archive and unfile it in one update" in error["message"]
+                current = store.get_conversation(root)
+                assert not current.archived and current.project_id == project
+                recovered = await client.patch(
+                    f"/v1/sessions/{root}",
+                    headers=AS_ALICE,
+                    json={"archived": True, "project_id": ""},
+                )
+                assert recovered.status_code == 200, recovered.text
+                finished = await client.post(
+                    f"/v1/projects/{project}/sessions:cleanup", headers=AS_ALICE
+                )
+                assert finished.status_code == 200 and not finished.json()["remaining"]
+                deleted = await client.delete(f"/v1/projects/{project}", headers=AS_ALICE)
+                assert deleted.status_code == 200, deleted.text
+                return
+            if no_client_case:
+                import json
+                from types import SimpleNamespace
+
+                from omnigent.host.frames import CAP_SESSION_STOP_STATUS
+                from omnigent.server.project_session_cleanup import (
+                    _STOP_RECEIPT_LABEL,
+                    _stop_receipt_value,
+                )
+
+                host_id, root_runner, child_runner = (letter * 32 for letter in "abc")
+                store.set_host_id(root, host_id, workspace="/tmp/demo")
+                store.set_runner_id(root, root_runner)
+                child = store.create_conversation(
+                    agent_id=AGENT_ID,
+                    parent_conversation_id=root,
+                    runner_id=child_runner if race == "unregistered_child" else None,
+                )
+                children.append(child.id)
+                if race == "unregistered_child":
+                    store.set_host_id(child.id, host_id, workspace="/tmp/demo")
+                    store.set_labels(
+                        child.id,
+                        {
+                            _STOP_RECEIPT_LABEL: _stop_receipt_value(
+                                child.id, host_id, child_runner
+                            )
+                        },
+                    )
+                connection = SimpleNamespace(
+                    host_id=host_id,
+                    hello=SimpleNamespace(name="local", capabilities=[CAP_SESSION_STOP_STATUS]),
+                    pending_stops={},
+                    pending_runner_status={},
+                    pending_session_stop_status={},
+                )
+                evidence = False
+                probes = []
+
+                def answer(conn, text):
+                    frame = json.loads(text)
+                    probes.append(frame)
+                    if frame["kind"] == "host.runner_status":
+                        conn.pending_runner_status[frame["request_id"]].set_result(
+                            {"status": "dead" if evidence else "unknown"}
+                        )
+                    elif frame["kind"] == "host.session_stop_status":
+                        conn.pending_session_stop_status[frame["request_id"]].set_result(
+                            {
+                                "session_id": frame["session_id"],
+                                "runner_id": frame["runner_id"],
+                                "status": "stopped" if evidence else "unknown",
+                            }
+                        )
+                    else:
+                        assert frame["kind"] == "host.stop_runner"
+                        conn.pending_stops[frame["request_id"]].set_result(
+                            {"status": "stopped", "exit_confirmed": True}
+                        )
+
+                monkeypatch.setattr(
+                    app.state.host_registry,
+                    "get",
+                    lambda candidate: connection if candidate == host_id else None,
+                )
+                monkeypatch.setattr(app.state.host_registry, "send_text", answer)
+                url = f"/v1/projects/{project}/sessions:cleanup"
+                if race == "unregistered_child":
+                    refused = await client.post(url, headers=AS_ALICE)
+                    assert refused.status_code == 409, refused.text
+                    assert refused.json()["error"]["cleanup_code"] == "partly_completed"
+                    assert refused.json()["error"]["retryable"] is True
+                    assert _COMPLETION_CERTIFICATE_LABEL not in store.get_conversation(root).labels
+                    assert store.get_conversation(root).project_id == project
+                evidence = True
+                response = await client.post(url, headers=AS_ALICE)
+                assert response.status_code == 200 and not response.json()["remaining"], (
+                    response.text
+                )
+                assert any(
+                    frame["kind"] == "host.runner_status" and frame["runner_id"] == child_runner
+                    if race == "unregistered_child"
+                    else frame["kind"] == "host.session_stop_status"
+                    and (frame["session_id"], frame["runner_id"]) == (root, root_runner)
+                    for frame in probes
+                )
+                assert store.get_conversation(root).archived
+                assert store.get_conversation(root).project_id is None
+                assert store.get_conversation(child.id) is not None
+                deleted = await client.delete(f"/v1/projects/{project}", headers=AS_ALICE)
+                assert deleted.status_code == 200, deleted.text
+                return
             if race == "certificate_forgery":
                 response = await client.patch(
                     f"/v1/sessions/{root}",
@@ -609,11 +730,15 @@ def test_cleanup_archive_holds_project_lock_through_write(
     from sqlalchemy.exc import OperationalError
 
     from omnigent.db.db_models import SqlConversationMetadata
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
     store = SqlAlchemyConversationStore(
         f"sqlite:///{tmp_path / 'metadata.db'}",
         f"sqlite:///{tmp_path / 'conversations.db'}" if split_database else None,
     )
+    projects = SqlAlchemyProjectStore(store.storage_location)
+    projects.create("a" * 32, "Board", None)
+    projects.create("b" * 32, "Other board", None)
     session = store.create_conversation(project_id="a" * 32)
     probe = sa.create_engine(store._engine.url, connect_args={"timeout": 0})
     attempts: list[OperationalError | None] = []
@@ -719,9 +844,10 @@ async def test_archive_stop_runner_routing_uses_projected_labels(
     sa.event.listen(engine, "before_cursor_execute", record)
     try:
         with cleanup_walk_scope():
-            await orchestration._archive_stop(
+            stopped = await orchestration._archive_stop(
                 session.id, store, router, host_registry=None, require_stop_ack=cleanup
             )
+            assert stopped is False
     finally:
         sa.event.remove(engine, "before_cursor_execute", record)
         common._session_status_cache.pop(session.id, None)
@@ -1492,8 +1618,35 @@ async def test_cleanup_recovers_exact_session_stop_status(
                 current = store.get_conversation(root)
                 assert current is not None and current.project_id == project
                 if state == "host_restarted":
+                    error = response.json()["error"]
+                    assert error["cleanup_code"] == "runner_exit_evidence_unavailable"
+                    assert error["retryable"] is False
+                    assert error["session_id"] == root and error["host_id"] == host_id
+                    assert error["runner_id"] == runner_id
+                    assert error["message"] == (
+                        f"Session '{root}' has no confirmed runner exit evidence on "
+                        f"host 'local' ({host_id}); have the session owner archive "
+                        "and unfile it in one update, then retry project cleanup."
+                    )
                     assert _STOP_RECEIPT_LABEL not in current.labels
-                    runner_id = "f" * 32
+                    monkeypatch.setattr(sessions_facade, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0)
+                    unfiled = await client.patch(
+                        f"/v1/sessions/{root}",
+                        json={"archived": True, "project_id": ""},
+                        headers=AS_ALICE,
+                    )
+                    assert unfiled.status_code == 200, unfiled.text
+                    await asyncio.gather(*list(orchestration._detached_stop_tasks))
+                    cleaned = await client.post(url, headers=AS_ALICE)
+                    assert cleaned.status_code == 200 and cleaned.json()["remaining"] is False
+                    deleted = await client.delete(f"/v1/projects/{project}", headers=AS_ALICE)
+                    assert deleted.status_code == 200, deleted.text
+                    kept = store.get_conversation(root)
+                    assert kept is not None and kept.archived and kept.project_id is None
+                    assert kept.host_id == host_id and kept.runner_id == runner_id
+                    assert _STOP_RECEIPT_LABEL not in kept.labels
+                    assert not connection.pending_session_stop_status
+                    return
                 if state == "upgrade":
                     assert response.status_code == 409
                     assert response.json()["error"]["cleanup_code"] == "host_upgrade_required"

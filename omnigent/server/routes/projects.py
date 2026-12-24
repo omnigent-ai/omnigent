@@ -33,6 +33,7 @@ from omnigent.server.auth import AuthProvider
 from omnigent.server.project_session_cleanup import (
     CLEANUP_LABEL_KEYS,
     HostUpgradeRequired,
+    RunnerExitEvidenceUnavailable,
     apply_project_family_cleanup,
     preflight_project_family_archive,
     project_uses_factory,
@@ -555,7 +556,10 @@ def create_projects_router(
             _logger.exception("Project session cleanup was interrupted")
             failure = error
         remaining = await read_remaining_members()
-        if isinstance(failure, (HostUpgradeRequired, CleanupCollectionTooLarge)):
+        if isinstance(
+            failure,
+            (HostUpgradeRequired, CleanupCollectionTooLarge, RunnerExitEvidenceUnavailable),
+        ):
             raise failure
         if failure is not None or remaining is None:
             fields: dict[str, Any] = {"cleanup_code": "partly_completed", "retryable": True}
@@ -576,11 +580,12 @@ def create_projects_router(
 
     @router.post("/projects/{project_id}/sessions:cleanup")
     async def cleanup_project_sessions(request: Request, project_id: str) -> dict[str, bool | int]:
-        """Archive and unfile at most 256 Factory members, keeping families together.
+        """Archive and unfile at most 100 Factory members, keeping families together.
 
         ``remaining_members`` includes missing history and is capped at 2561.
         ``remaining_members_truncated`` means more than 2560 members remain.
-        Continue by ``progressed`` while truncated, then by decreasing exact counts.
+        The client pauses after three responses without a new low in the remaining
+        counts, including truncated counts, regardless of ``progressed``.
         Ordinary projects use owner-checked session PATCHes instead.
         """
         user_id = require_user(request, auth_provider)
@@ -621,6 +626,7 @@ def create_projects_router(
             factory = getattr(request.app.state, "factory", None)
             project = None
             cleanup_users = None
+            factory_data_available = False
             live_cleanup = False
             cleanup_fields: dict[str, Any] = {}
             if factory is not None:
@@ -639,8 +645,10 @@ def create_projects_router(
                         "remaining_members": await asyncio.to_thread(
                             conversation_store.count_project_members, project.id
                         ),
-                        "cleanup_batch_size": _PROJECT_DELETE_PAGE_SIZE
-                        * _PROJECT_DELETE_PAGES_PER_REQUEST,
+                        "cleanup_batch_size": min(
+                            MAX_SESSION_FAMILY_MEMBERS,
+                            _PROJECT_DELETE_PAGE_SIZE * _PROJECT_DELETE_PAGES_PER_REQUEST,
+                        ),
                         "tickets_remaining": False,
                     }
                     cleanup_fields["remaining_members_truncated"] = (
@@ -671,15 +679,17 @@ def create_projects_router(
                             code=ErrorCode.CONFLICT,
                             fields={**cleanup_fields, "cleanup_code": "members_remaining"},
                         )
-                if factory_data_available:
+            try:
+                if factory is not None and factory_data_available:
                     assert project is not None
                     cleanup_users = await asyncio.to_thread(factory.project_cleanup_users, project)
-                    if not await asyncio.to_thread(factory.prepare_project_deletion, project):
+                    if not await asyncio.to_thread(
+                        factory.prepare_project_deletion, project, require_empty=live_cleanup
+                    ):
                         raise OmnigentError(
                             "Project cleanup is incomplete; retry deletion",
                             code=ErrorCode.CONFLICT,
                         )
-            try:
                 deleted = await asyncio.to_thread(
                     project_store.delete, project_id, user_id=user_id, require_empty=live_cleanup
                 )

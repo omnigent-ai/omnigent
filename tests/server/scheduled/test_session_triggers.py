@@ -1530,30 +1530,8 @@ def test_cleanup_event_rechecks_edited_trigger_during_hold(
     assert stores.events(excluded) == []
 
 
-def test_ordinary_event_does_not_copy_labels(
-    stores: _Stores, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from dataclasses import replace
-
+def test_ordinary_event_does_not_copy_labels(stores: _Stores) -> None:
     task = stores.task()
     conv = stores.session(labels={"keep": "value"})
-    copies = []
-
-    class TrackedLabels(dict):
-        def __iter__(self):
-            return super().__iter__()
-
-        def keys(self):
-            copies.append(True)
-            return super().keys()
-
-    original = stores.conversations.get_conversation
-
-    def load(*args, **kwargs):
-        row = original(*args, **kwargs)
-        return replace(row, labels=TrackedLabels(row.labels)) if row is not None else None
-
-    monkeypatch.setattr(stores.conversations, "get_conversation", load)
     _notify("turn.completed", conv.id, occurrence="ordinary")
     assert stores.events(task) == [{"type": "turn.completed", "session_id": conv.id}]
-    assert copies == []

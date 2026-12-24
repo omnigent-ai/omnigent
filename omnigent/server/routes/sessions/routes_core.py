@@ -165,7 +165,11 @@ from omnigent.server.proactive_agent import reject_proactive_agent_id
 from omnigent.server.proactive_agent import (
     start_provisioning as start_proactive_provisioning,
 )
-from omnigent.server.project_session_cleanup import factory_project_resolver, project_uses_factory
+from omnigent.server.project_session_cleanup import (
+    factory_project_resolver,
+    project_fence_options,
+    project_uses_factory,
+)
 from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import SessionAccess
 from omnigent.server.routes._auth_helpers import (
@@ -3450,6 +3454,9 @@ def register_core_routes(
                         parsed_metadata.sibling_source_id,
                         result.session_id,
                         user_id=user_id,
+                        **project_fence_options(
+                            getattr(request.app.state, "factory", None), user_id
+                        ),
                     )
                 await record_profile(
                     request, result.session_id, sandbox_profile, conversation_store
@@ -6520,6 +6527,7 @@ def register_core_routes(
                 session_id,
                 body.nest_source_id,
                 user_id=user_id,
+                **project_fence_options(getattr(request.app.state, "factory", None), user_id),
             )
         # Revoke first; an incomplete metadata write cannot grant a launch mode.
         if launch_memory_mode is not None:
@@ -6891,7 +6899,10 @@ def register_core_routes(
             )
         if set_project:
             filed = await asyncio.to_thread(
-                conversation_store.set_conversation_project, session_id, body.project_id or None
+                conversation_store.set_conversation_project,
+                session_id,
+                body.project_id or None,
+                **project_fence_options(getattr(request.app.state, "factory", None), user_id),
             )
             if not filed:
                 raise _session_not_found()
@@ -7912,6 +7923,7 @@ def register_core_routes(
                 continue_source=continue_source,
                 conversation_id=fork_id,
                 project_id=fork_project_id,
+                **project_fence_options(getattr(request.app.state, "factory", None), user_id),
                 file_id_map=fork_file_id_map,
                 created_by=user_id,
                 side_chat_parent_id=source.id if body.side_chat else None,

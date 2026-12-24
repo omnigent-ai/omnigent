@@ -7578,6 +7578,7 @@ async def _owns_host_runner(
     conversation_store: ConversationStore,
     *,
     label_keys: tuple[str, ...] | None = None,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> bool:
     """
     Whether ``conv`` owns the host runner it is bound to.
@@ -7605,6 +7606,7 @@ async def _owns_host_runner(
         conversation_store,
         label_keys=label_keys,
         resolve_shared=False,
+        ancestry=ancestry,
     )
     return owner is not None
 
@@ -7615,6 +7617,7 @@ def _host_runner_owner(
     *,
     label_keys: tuple[str, ...] | None = None,
     resolve_shared: bool = True,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> Conversation | None:
     """Resolve runner ownership within the bounded ancestor walk.
 
@@ -7622,13 +7625,15 @@ def _host_runner_owner(
     their owning ancestor so evidence uses the owner's session identity.
     """
     if resolve_shared and conv.host_id is None:
-        routed = routing_host_session(conv, conversation_store, label_keys=label_keys)
+        routed = routing_host_session(
+            conv, conversation_store, label_keys=label_keys, ancestry=ancestry
+        )
         if routed is None:
             return None
         conv = routed
     if not conv.host_id or not conv.runner_id:
         return None
-    from omnigent.server.project_cleanup_walks import current_cleanup_budget
+    from omnigent.server.project_cleanup_walks import CleanupPending, current_cleanup_budget
 
     budget = current_cleanup_budget()
     owner = conv
@@ -7640,13 +7645,17 @@ def _host_runner_owner(
         if ancestor_id in visited:
             break
         visited.add(ancestor_id)
-        if budget is not None:
+        if budget is not None and ancestry is None:
             budget.take(1)
         try:
-            if label_keys is None:
+            if ancestry is not None:
+                ancestor = ancestry[ancestor_id]
+            elif label_keys is None:
                 ancestor = conversation_store.get_conversation(ancestor_id)
             else:
                 ancestor = conversation_store.get_conversation(ancestor_id, label_keys=label_keys)
+        except CleanupPending:
+            raise
         except Exception:  # noqa: BLE001
             _logger.warning(
                 "Runner ownership check for %s could not read ancestor %s; leaving the runner up",
@@ -13079,6 +13088,7 @@ def _persist_stored_session_bundle(
     inference_model: str | None = None,
     git_branch: str | None = None,
     created_by: str | None = None,
+    fence_project: bool = False,
 ) -> CreatedSessionResponse:
     """
     Persist database rows for a bundle already written to artifacts.
@@ -13109,6 +13119,9 @@ def _persist_stored_session_bundle(
         inference_kwargs["inference_snapshot"] = inference_snapshot
     if inference_model is not None:
         inference_kwargs["model_override"] = inference_model
+    from omnigent.stores.conversation_store import ProjectFenceOptions
+
+    fence_options: ProjectFenceOptions = {"fence_project": True} if fence_project else {}
     try:
         created = conversation_store.create_session_with_agent(
             agent_id=agent_id,
@@ -13124,6 +13137,7 @@ def _persist_stored_session_bundle(
             parent_conversation_id=metadata.parent_session_id,
             runner_id=runner_id,
             project_id=metadata.project_id,
+            **fence_options,
             host_id=metadata.host_id,
             created_by=created_by,
             **inference_kwargs,
@@ -13179,6 +13193,7 @@ def _persist_session_for_uploaded_agent(
     inference_snapshot: dict[str, Any] | None = None,
     inference_model: str | None = None,
     git_branch: str | None = None,
+    fence_project: bool = False,
 ) -> CreatedSessionResponse:
     """
     Persist a top-level session bound to the agent row of an earlier, identical upload.
@@ -13194,6 +13209,9 @@ def _persist_session_for_uploaded_agent(
     :raises SQLAlchemyError: If the database transaction fails for
         any non-integrity reason.
     """
+    from omnigent.stores.conversation_store import ProjectFenceOptions
+
+    fence_options: ProjectFenceOptions = {"fence_project": True} if fence_project else {}
     try:
         conversation = conversation_store.create_conversation(
             agent_id=agent.id,
@@ -13204,6 +13222,7 @@ def _persist_session_for_uploaded_agent(
             git_branch=git_branch,
             terminal_launch_args=metadata.terminal_launch_args,
             project_id=metadata.project_id,
+            **fence_options,
             inference_snapshot=inference_snapshot,
             labels=metadata.labels,
             reasoning_effort=metadata.reasoning_effort,

@@ -523,63 +523,65 @@ async def _answer_runner_status_then_wait_for_launch(
     return None
 
 
-@pytest.mark.parametrize(
-    "app",
-    [FeatureFlags(), FeatureFlags(frozenset({Feature.FACTORY}))],
-    indirect=True,
-    ids=["factory_off", "factory_on"],
-)
 async def test_inline_launch_binds_runner_and_returns_host(
-    client: httpx.AsyncClient,
-    app: FastAPI,
-    db_uri: str,
+    runtime_init: None, db_uri: str, tmp_path: Path
 ) -> None:
-    """Happy path: ``POST /v1/sessions`` with ``host_id`` + ``workspace``
-    validates the workspace, binds a runner, launches it, and returns
-    the binding.
+    """The same live host receives evidence-enabled launches only while Factory is on."""
+    factory_on = False
 
-    A failure here means the Web UI New Chat wizard's create call no
-    longer launches a runner — the user would get an unbound session.
-    """
-    comm = await _connect_host(app)
-    agent = await create_test_agent(client)
+    class LiveFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return feature is Feature.FACTORY and factory_on
 
-    responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
-    with capture_debug_rows("server") as rows:
-        resp = await client.post(
-            "/v1/sessions",
-            json={"agent_id": agent["id"], "host_id": _HOST_ID, "workspace": _WORKSPACE},
-        )
-    launch = await responder
-    factory_on = app.state.feature_flags.enabled(Feature.FACTORY)
-    assert launch.stop_evidence is factory_on
-    payload = json.loads(encode_host_frame(launch))
-    assert ("stop_evidence" in payload) is factory_on
-    assert isinstance(decode_host_frame(json.dumps(payload)), HostLaunchRunnerFrame)
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return self.enabled(feature)
 
-    assert resp.status_code == 201, f"expected 201, got {resp.status_code}: {resp.text}"
-    accepted = next(row for row in rows if row["event_name"] == "session_creation_accepted")
-    assert float(accepted["attributes"]["create_host_launch_ms"]) >= 0
-    body = resp.json()
-    # The response must carry the binding so the UI can route to the
-    # runner; a None here means the launch branch didn't run.
-    assert body["host_id"] == _HOST_ID
-    assert body["runner_id"] is not None
-    # runner_id is derived from the server's binding token, NOT the
-    # runner_id the host echoed back — so it has the token prefix.
-    assert body["runner_id"].startswith("runner_token_"), (
-        f"runner_id should be derived from the server binding token, got {body['runner_id']!r}"
-    )
-    # Canonical workspace from host.stat is what gets stored/returned.
-    assert body["workspace"] == _WORKSPACE
+    app = _host_app(db_uri, tmp_path, feature_flags=LiveFlags())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        comm = await _connect_host(app)
+        agent = await create_test_agent(client)
+        for factory_on in (False, True, False):
+            responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+            with capture_debug_rows("server") as rows:
+                resp = await client.post(
+                    "/v1/sessions",
+                    json={"agent_id": agent["id"], "host_id": _HOST_ID, "workspace": _WORKSPACE},
+                )
+            launch = await responder
+            factory_on = app.state.feature_flags.enabled(Feature.FACTORY)
+            assert launch.stop_evidence is factory_on
+            payload = json.loads(encode_host_frame(launch))
+            assert ("stop_evidence" in payload) is factory_on
+            assert isinstance(decode_host_frame(json.dumps(payload)), HostLaunchRunnerFrame)
 
-    # The conversation row must reflect the same binding, proving the
-    # atomic set_runner_id + host_id/workspace writes persisted.
-    conv = SqlAlchemyConversationStore(db_uri).get_conversation(body["id"])
-    assert conv is not None
-    assert conv.runner_id == body["runner_id"]
-    assert conv.host_id == _HOST_ID
-    assert conv.workspace == _WORKSPACE
+            assert resp.status_code == 201, f"expected 201, got {resp.status_code}: {resp.text}"
+            accepted = next(
+                row for row in rows if row["event_name"] == "session_creation_accepted"
+            )
+            assert float(accepted["attributes"]["create_host_launch_ms"]) >= 0
+            body = resp.json()
+            # The response must carry the binding so the UI can route to the
+            # runner; a None here means the launch branch didn't run.
+            assert body["host_id"] == _HOST_ID
+            assert body["runner_id"] is not None
+            # runner_id is derived from the server's binding token, NOT the
+            # runner_id the host echoed back — so it has the token prefix.
+            assert body["runner_id"].startswith("runner_token_"), (
+                "runner_id should be derived from the server binding token, "
+                f"got {body['runner_id']!r}"
+            )
+            # Canonical workspace from host.stat is what gets stored/returned.
+            assert body["workspace"] == _WORKSPACE
+
+            # The conversation row must reflect the same binding, proving the
+            # atomic set_runner_id + host_id/workspace writes persisted.
+            conv = SqlAlchemyConversationStore(db_uri).get_conversation(body["id"])
+            assert conv is not None
+            assert conv.runner_id == body["runner_id"]
+            assert conv.host_id == _HOST_ID
+            assert conv.workspace == _WORKSPACE
 
 
 async def test_inline_launch_stamps_terminal_view_label_at_creation(

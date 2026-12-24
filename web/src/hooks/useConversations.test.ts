@@ -5293,7 +5293,7 @@ describe("useDeleteProject", () => {
         if (url.pathname.endsWith("tickets:delete-all"))
           return json({ deleted: 0, removed_rows: 0, remaining: 0 });
         if (url.pathname.endsWith("sessions:cleanup")) {
-          remaining = Math.max(0, remaining - 256);
+          remaining = Math.max(0, remaining - 100);
           return json({ remaining: remaining > 0, remaining_members: remaining, progressed: true });
         }
         if (url.pathname === "/v1/projects/p_1" && method === "GET")
@@ -5306,7 +5306,7 @@ describe("useDeleteProject", () => {
                   code: "conflict",
                   cleanup_code: "members_remaining",
                   remaining_members: remaining,
-                  cleanup_batch_size: 256,
+                  cleanup_batch_size: 100,
                   tickets_remaining: false,
                   message: "Sessions remain",
                 },
@@ -5353,10 +5353,10 @@ describe("useDeleteProject", () => {
       });
       expect(remaining).toBe(0);
       expect(successfulDeletes).toBe(1);
-      expect(methods.length - clickStart).toBe(Math.ceil(count / 256) + 1);
+      expect(methods.length - clickStart).toBe(Math.ceil(count / 100) + 1);
       expect(previewPages).toBe(0);
       expect(methods.filter((method) => method.endsWith("sessions:cleanup"))).toHaveLength(
-        Math.ceil(count / 256),
+        Math.ceil(count / 100),
       );
       expect(methods.some((method) => method.startsWith("PATCH"))).toBe(false);
     },
@@ -5407,7 +5407,7 @@ describe("useDeleteProject", () => {
               code: "conflict",
               cleanup_code: tickets > 0 ? "tickets_remaining" : "members_remaining",
               remaining_members: fault === "older-server" ? undefined : remaining,
-              cleanup_batch_size: 256,
+              cleanup_batch_size: 100,
               tickets_remaining: tickets > 0,
               message: "Cleanup remains",
             },
@@ -5442,7 +5442,7 @@ describe("useDeleteProject", () => {
         if (!stalled)
           remaining = Math.max(
             0,
-            remaining - (fault === "partial" || fault === "slow-progress" ? 1 : 256),
+            remaining - (fault === "partial" || fault === "slow-progress" ? 1 : 100),
           );
         return json({
           remaining: remaining > 0,
@@ -5502,7 +5502,7 @@ describe("useDeleteProject", () => {
       expect(outcome!.status).toBe("deleted");
       const expected =
         fault === "healthy"
-          ? Math.ceil(members / 256) + 1
+          ? Math.ceil(members / 100) + 1
           : fault === "partial"
             ? members + 1
             : fault === "slow-progress"

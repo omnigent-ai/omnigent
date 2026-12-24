@@ -17,6 +17,7 @@ from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
+    from omnigent.stores.conversation_store import ConversationStore
 
 # Collection caps apply independently to descendants and runner sharers.
 CLEANUP_WALK_MEMBER_CAP = 16
@@ -27,9 +28,10 @@ CLEANUP_TEARDOWN_KEYS = 4584
 CLEANUP_TEARDOWN_STATEMENTS = 3916
 CLEANUP_CERTIFICATE_KEYS = 33
 CLEANUP_CERTIFICATE_STATEMENTS = 20
-_PREPARATION_KEYS = 593
+# Cached ancestry moves 256 duplicate preparation keys to post-stop evidence checks.
+_PREPARATION_KEYS = 337
 _PREPARATION_STATEMENTS = 339
-_REVALIDATION_KEYS = 577
+_REVALIDATION_KEYS = 833
 _REVALIDATION_STATEMENTS = 323
 _REMAINING_CONTROL_UNITS = 98
 _MAX_CONSUMERS = 3 * CLEANUP_WALK_MEMBER_CAP + 1
@@ -158,6 +160,27 @@ class DescendantWalk:
     payload_bytes: int = 0
     runner_ids: set[str] = field(default_factory=set)
     targets: dict[str, Conversation | None] = field(default_factory=dict)
+    ancestry: dict[str, Conversation | None] = field(default_factory=dict)
+
+
+class CleanupAncestry(dict[str, "Conversation | None"]):
+    """Read each cleanup ancestor once, charging all three projected SELECTs."""
+
+    def __init__(self, store: ConversationStore, targets: dict[str, Conversation | None]) -> None:
+        super().__init__(targets)
+        self.store = store
+
+    def __missing__(self, session_id: str) -> Conversation | None:
+        from omnigent.server.project_session_cleanup import STOP_EVIDENCE_LABEL_KEYS
+
+        budget = current_cleanup_budget()
+        assert budget is not None
+        budget.take(0)
+        budget.take(0)
+        budget.take(1)
+        target = self.store.get_conversation(session_id, label_keys=STOP_EVIDENCE_LABEL_KEYS)
+        self[session_id] = target
+        return target
 
 
 @dataclass

@@ -55,6 +55,7 @@ from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.stores.project_store import (
     APPROVAL_MEMBERSHIP,
     FACTORY_CONFIG_KEY,
+    PROJECT_FILES_DELETING,
     ProjectOrderPreference,
     ProjectStore,
 )
@@ -419,6 +420,56 @@ def decode_config(raw: str | None) -> dict[str, Any]:
         return {}
     decoded = json.loads(raw)
     return decoded if isinstance(decoded, dict) else {}
+
+
+def lock_project(session: Session, project_id: str) -> SqlProject | None:
+    """Serialize membership admission and deletion on the same parent row."""
+    return session.get(
+        SqlProject,
+        (current_workspace_id(), project_id),
+        with_for_update=True,
+        populate_existing=True,
+    )
+
+
+def require_project_for_filing(session: Session, project_id: str | None) -> None:
+    """Refuse new membership after deletion starts, holding its fence until commit."""
+    if project_id is None:
+        return
+    row = lock_project(session, project_id)
+    if row is None:
+        raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+    settings = decode_config(row.config).get(FACTORY_CONFIG_KEY)
+    if isinstance(settings, dict) and settings.get(PROJECT_FILES_DELETING):
+        raise OmnigentError(
+            "Project deletion is in progress; choose another project.",
+            code=ErrorCode.CONFLICT,
+        )
+
+
+def require_project_empty(session: Session, project_id: str) -> None:
+    """Check membership while the caller holds the project's admission fence."""
+    if (
+        session.scalar(
+            select(SqlConversationMetadata.id)
+            .where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.project_id == project_id,
+            )
+            .limit(1)
+        )
+        is not None
+    ):
+        raise OmnigentError(
+            "Factory project sessions remain. Upgrade your client and run "
+            "session cleanup before deleting the project.",
+            code=ErrorCode.CONFLICT,
+            fields={
+                "cleanup_code": "members_remaining",
+                "remaining_members": 1,
+                "remaining_members_truncated": True,
+            },
+        )
 
 
 _FACTORY_KEYS = (FACTORY_CONFIG_KEY, APPROVAL_MEMBERSHIP)
@@ -916,34 +967,11 @@ class SqlAlchemyProjectStore(ProjectStore):
         """Delete an owned project. Idempotent; returns ``False`` if not found."""
 
         def write(session: Session) -> bool | None:
-            row = session.get(
-                SqlProject, (current_workspace_id(), project_id), with_for_update=True
-            )
+            row = lock_project(session, project_id)
             if row is None or row.user_id != user_id:
                 return False
-            if (
-                require_empty
-                and session.scalar(
-                    select(SqlConversationMetadata.id)
-                    .where(
-                        SqlConversationMetadata.workspace_id == current_workspace_id(),
-                        SqlConversationMetadata.project_id == project_id,
-                    )
-                    .limit(1)
-                )
-                is not None
-            ):
-                raise OmnigentError(
-                    "Factory project sessions remain. Upgrade your client and run "
-                    "session cleanup before deleting the project.",
-                    code=ErrorCode.CONFLICT,
-                    fields={
-                        "cleanup_code": "members_remaining",
-                        "remaining_members": 1,
-                        # The existence probe establishes only a lower bound.
-                        "remaining_members_truncated": True,
-                    },
-                )
+            if require_empty:
+                require_project_empty(session, project_id)
             factory_enabled = FACTORY_CONFIG_KEY in decode_config(row.config)
             factory_tables_ready = self.factory_tables_ready()
             ticket_counter_ready = (

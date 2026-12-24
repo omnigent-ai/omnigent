@@ -127,6 +127,7 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.permissions import check_session_access
 from omnigent.server.proactive_agent import fire_skip_reason, is_proactive_task
+from omnigent.server.project_session_cleanup import project_fence_options
 from omnigent.server.routes._session_create_validation import (
     validate_existing_host_workspace,
     validate_session_agent,
@@ -3117,6 +3118,7 @@ async def _create_session_resources(
                 terminal_launch_args=launch_args,
                 labels=labels,
                 project_id=project.id if project else None,
+                **project_fence_options(factory, task.user_id),
             )
         reasoning_effort = task.reasoning_effort
         if reasoning_effort is None:
@@ -3260,6 +3262,7 @@ async def _copy_source_session_for_run(
             agent_id=task.agent_id,
             created_by=task.user_id or RESERVED_USER_LOCAL,
             project_id=project_id,
+            **project_fence_options(getattr(deps.app_state, "factory", None), task.user_id),
             carry_history_into_native=carry,
             labels=labels,
             dropped_label_keys=dropped,

@@ -172,16 +172,9 @@ def _change_stage_after_admission(board: Board) -> Iterator[None]:
     ],
 )
 async def test_cross_board_intake_contract(
-    board: Board,
-    db_uri: str,
-    transport: str,
-    actor: str,
-    gate: str,
-    monkeypatch: pytest.MonkeyPatch,
+    board: Board, db_uri: str, transport: str, actor: str, gate: str
 ) -> None:
     """Real ingress, stores and delivery agree on attribution, flags and the committed stage."""
-    # Planning is under test; CI scheduling must not trigger the push timeout fallback.
-    monkeypatch.setattr("omnigent.factory.notifications.PUSH_TIMEOUT_SECONDS", 30.0)
     person = "delegate@example.com" if actor == "delegate" else ALICE
     SqlAlchemyPermissionStore(db_uri).ensure_user(person)
     if person != ALICE:

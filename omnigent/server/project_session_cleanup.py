@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import secrets
+from collections import defaultdict
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
@@ -19,7 +20,11 @@ from omnigent.inner._subprocess_lifecycle import await_joined
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.routing import ROUTING_LABEL_KEYS
 from omnigent.server.session_orchestration import require_archive_outside_source_lineage
-from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS, ConversationStore
+from omnigent.stores.conversation_store import (
+    MAX_SESSION_FAMILY_MEMBERS,
+    ConversationStore,
+    ProjectFenceOptions,
+)
 from omnigent.stores.project_store import factory_config_enabled
 
 if TYPE_CHECKING:
@@ -29,11 +34,21 @@ if TYPE_CHECKING:
 _ARCHIVE_CONCURRENCY = 32
 
 
+def project_fence_options(
+    factory: FactoryRuntime | None, owner_id: str | None
+) -> ProjectFenceOptions:
+    """Read the deletion gate live; ordinary stores receive no extra keyword."""
+    if factory is not None and factory.may_be_enabled() and factory.enabled_for(owner_id):
+        return {"fence_project": True}
+    return {}
+
+
 # This prefix is already protected from client writes by older replicas.
 _STOP_RECEIPT_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.stopped_runner.v2"
 _MEMBER_TEARDOWN_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.member.v1"
 _COMPLETION_CERTIFICATE_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.completed.v1"
 CLEANUP_LABEL_KEYS = (*ROUTING_LABEL_KEYS, _COMPLETION_CERTIFICATE_LABEL)
+STOP_EVIDENCE_LABEL_KEYS = (*ROUTING_LABEL_KEYS, _STOP_RECEIPT_LABEL)
 
 
 def require_cleanup_family_size(count: int) -> None:
@@ -115,7 +130,10 @@ def _stop_receipt_value(session_id: str, host_id: str, runner_id: str) -> str:
 
 
 def runner_stop_receipt_host(
-    member: Conversation, conversation_store: ConversationStore
+    member: Conversation,
+    conversation_store: ConversationStore,
+    *,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> str | None:
     """Return the host attested by the owner of this exact runner generation."""
     from omnigent.server.routes._sessions.helpers import _host_runner_owner
@@ -123,13 +141,18 @@ def runner_stop_receipt_host(
     if not member.runner_id:
         return None
     label_keys = (*ROUTING_LABEL_KEYS, _STOP_RECEIPT_LABEL)
-    current = conversation_store.get_conversation(member.id, label_keys=label_keys)
+    current = (
+        conversation_store.get_conversation(member.id, label_keys=label_keys)
+        if ancestry is None
+        else ancestry[member.id]
+    )
     if current is None or current.runner_id != member.runner_id:
         return None
     owner = _host_runner_owner(
         current,
         conversation_store,
         label_keys=label_keys,
+        ancestry=ancestry,
     )
     if owner is None:
         return None
@@ -147,8 +170,106 @@ def runner_stop_receipt_host(
     return None
 
 
+async def cleanup_descendant_stop_confirmed(
+    target: Conversation,
+    conversation_store: ConversationStore,
+    registry: HostRegistry | None,
+    ancestry: dict[str, Conversation | None],
+) -> bool:
+    """Use the member's exit evidence for an unreachable descendant's runner."""
+    from omnigent.runner.routing import routing_host_session
+    from omnigent.server.project_cleanup_walks import current_cleanup_budget
+    from omnigent.server.routes._sessions.helpers import _host_runner_owner
+    from omnigent.server.routes._sessions.orchestration import _query_host_runner_status
+
+    routed: Conversation | None = target
+    if target.runner_id is None:
+        if target.host_id is not None:
+            routed = (
+                ancestry[target.parent_conversation_id] if target.parent_conversation_id else None
+            )
+        if routed is None:
+            return False
+        routed = await asyncio.to_thread(
+            routing_host_session,
+            routed,
+            conversation_store,
+            label_keys=STOP_EVIDENCE_LABEL_KEYS,
+            ancestry=ancestry,
+        )
+        if routed is None or target.host_id not in (None, routed.host_id):
+            return False
+    if routed is None:
+        return False
+    owner = await asyncio.to_thread(
+        _host_runner_owner,
+        routed,
+        conversation_store,
+        label_keys=STOP_EVIDENCE_LABEL_KEYS,
+        ancestry=ancestry,
+    )
+    if (
+        owner is None
+        or not owner.runner_id
+        or (target.runner_id is not None and owner.runner_id != target.runner_id)
+    ):
+        return False
+    receipt_host = await asyncio.to_thread(
+        runner_stop_receipt_host, owner, conversation_store, ancestry=ancestry
+    )
+    if receipt_host is not None:
+        connection = registry.get(receipt_host) if registry is not None else None
+        if connection is None:
+            return True
+        assert registry is not None
+        budget = current_cleanup_budget()
+        assert budget is not None
+        budget.take(1)
+        if await _query_host_runner_status(connection, registry, owner.runner_id) == "dead":
+            return registry.get(receipt_host) is connection
+    return (
+        await query_session_stop_status(owner, conversation_store, registry, ancestry=ancestry)
+        == "stopped"
+    )
+
+
+async def cleanup_stop_bindings_unchanged(
+    ancestry: dict[str, Conversation | None], conversation_store: ConversationStore
+) -> bool:
+    """Revalidate the stored routing and receipt snapshot after exit probes."""
+    from omnigent.server.project_cleanup_walks import current_cleanup_budget
+
+    budget = current_cleanup_budget()
+    assert budget is not None
+    # A 17-session tree plus at most two bounded 16-ancestor owner/routing walks.
+    assert len(ancestry) <= 49
+    budget.take(0)
+    budget.take(0)
+    budget.take(len(ancestry))
+    current = await asyncio.to_thread(
+        conversation_store.get_conversations, list(ancestry), label_keys=STOP_EVIDENCE_LABEL_KEYS
+    )
+
+    def binding(target: Conversation | None) -> object:
+        if target is None:
+            return None
+        return (
+            target.parent_conversation_id,
+            target.root_conversation_id,
+            target.host_id,
+            target.runner_id,
+            target.labels,
+        )
+
+    return all(binding(current.get(key)) == binding(target) for key, target in ancestry.items())
+
+
 class HostUpgradeRequired(OmnigentError):
     """The owner host cannot supply session-scoped teardown evidence."""
+
+
+class RunnerExitEvidenceUnavailable(OmnigentError):
+    """A rejected stop left no exit evidence for this runner generation."""
 
 
 async def query_session_stop_status(
@@ -157,6 +278,8 @@ async def query_session_stop_status(
     registry: HostRegistry | None,
     *,
     record_receipt: bool = False,
+    require_exit_evidence: bool = False,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> str | None:
     """Ask only the connected owner about this exact session generation."""
     from omnigent.host.frames import (
@@ -171,7 +294,11 @@ async def query_session_stop_status(
     if not member.runner_id or registry is None:
         return None
     owner = await asyncio.to_thread(
-        _host_runner_owner, member, conversation_store, label_keys=ROUTING_LABEL_KEYS
+        _host_runner_owner,
+        member,
+        conversation_store,
+        label_keys=ROUTING_LABEL_KEYS,
+        ancestry=ancestry,
     )
     if owner is None or owner.runner_id != member.runner_id or owner.host_id is None:
         return None
@@ -204,12 +331,39 @@ async def query_session_stop_status(
             ),
         )
         result = await asyncio.wait_for(future, timeout=facade._HOST_RUNNER_STATUS_TIMEOUT_S)
-        current = await asyncio.to_thread(
-            conversation_store.get_conversation, member.id, label_keys=ROUTING_LABEL_KEYS
-        )
+        current_ancestry = None
+        if ancestry is not None:
+            # The initial owner walk already bounded and loaded this entire lineage.
+            ids = [member.id]
+            target = member
+            while target.parent_conversation_id is not None:
+                ids.append(target.parent_conversation_id)
+                ancestor = ancestry[target.parent_conversation_id]
+                assert ancestor is not None
+                target = ancestor
+            assert len(ids) <= 17
+            assert budget is not None
+            budget.take(0)
+            budget.take(0)
+            budget.take(len(ids))
+            current_ancestry = defaultdict(
+                lambda: None,
+                await asyncio.to_thread(
+                    conversation_store.get_conversations, ids, label_keys=ROUTING_LABEL_KEYS
+                ),
+            )
+            current = current_ancestry[member.id]
+        else:
+            current = await asyncio.to_thread(
+                conversation_store.get_conversation, member.id, label_keys=ROUTING_LABEL_KEYS
+            )
         current_owner = (
             await asyncio.to_thread(
-                _host_runner_owner, current, conversation_store, label_keys=ROUTING_LABEL_KEYS
+                _host_runner_owner,
+                current,
+                conversation_store,
+                label_keys=ROUTING_LABEL_KEYS,
+                ancestry=current_ancestry,
             )
             if current is not None
             else None
@@ -224,6 +378,20 @@ async def query_session_stop_status(
             and result.get("session_id") == owner.id
             and result.get("runner_id") == member.runner_id
         ):
+            if require_exit_evidence and result.get("status") == "unknown":
+                raise RunnerExitEvidenceUnavailable(
+                    f"Session '{member.id}' has no confirmed runner exit evidence on "
+                    f"host '{connection.hello.name}' ({owner.host_id}); have the session "
+                    "owner archive and unfile it in one update, then retry project cleanup.",
+                    code=ErrorCode.CONFLICT,
+                    fields={
+                        "cleanup_code": "runner_exit_evidence_unavailable",
+                        "session_id": member.id,
+                        "host_id": owner.host_id,
+                        "runner_id": member.runner_id,
+                        "retryable": False,
+                    },
+                )
             if record_receipt and result.get("status") == "stopped":
                 if budget is not None:
                     # The receipt reuses the generation's already-counted key.
@@ -367,6 +535,30 @@ async def preflight_project_family_archive(
             ),
         )
     for member in members:
+        if reconcile_archived and member.runner_id is not None and member.host_id is None:
+            from omnigent.runner.routing import routing_host_session
+            from omnigent.server.project_cleanup_walks import CleanupAncestry
+
+            owner = await asyncio.to_thread(
+                routing_host_session,
+                member,
+                conversation_store,
+                label_keys=ROUTING_LABEL_KEYS,
+                ancestry=CleanupAncestry(conversation_store, {member.id: member}),
+            )
+            if owner is None:
+                raise OmnigentError(
+                    f"Session '{member.id}' uses a standalone runner without host exit "
+                    "evidence; have the session owner archive and unfile it in one "
+                    "update, then retry project cleanup.",
+                    code=ErrorCode.CONFLICT,
+                    fields={
+                        "cleanup_code": "standalone_runner_exit_unavailable",
+                        "session_id": member.id,
+                        "runner_id": member.runner_id,
+                        "retryable": False,
+                    },
+                )
         if reconcile_archived and member.host_id is not None and member.runner_id is None:
             raise OmnigentError(
                 "Session runner generation is missing; have the session owner archive "

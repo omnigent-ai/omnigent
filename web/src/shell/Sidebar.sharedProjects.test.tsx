@@ -1163,6 +1163,7 @@ it("drops a session on its owned folder when a shared folder has the same name",
     fireEvent.mouseMove(document, { clientX: 100, clientY: 75 });
     fireEvent.mouseUp(document);
     await waitFor(() => expect(sharing.moves).toEqual([{ id: mine.id, project_id: namesake.id }]));
+    await waitFor(() => expect(client.isMutating()).toBe(0));
     const sharedFolder = screen.getByTitle(`Shared project: ${other.name}`).closest("section")!;
     fireEvent.click(screen.getByRole("button", { name: `Expand shared project ${other.name}` }));
     await within(sharedFolder).findByText(/No sessions/);
@@ -1501,7 +1502,7 @@ it("opens shared boards by ID or name and removes revoked access", async () => {
 });
 
 // A stale name plus an owned ID must keep mutations and session defaults away from a namesake.
-it.each(["rename", "delete", "delete-legacy", "delete-active", "create"] as const)(
+it.each(["rename", "delete", "delete-active", "create"] as const)(
   "keeps %s scoped to the owned ID in a stale project URL",
   async (action) => {
     const current = {

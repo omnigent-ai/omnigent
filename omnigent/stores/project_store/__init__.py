@@ -26,6 +26,7 @@ from omnigent.entities import Project
 #: ``projects.config`` key reserved for the Factory module's per-project settings.
 #: Generic config writes ignore a client-supplied value and keep the stored one.
 FACTORY_CONFIG_KEY = "factory"
+PROJECT_FILES_DELETING = "files_deleting"
 # Kept outside the seal so membership changes need no encryption key.
 APPROVAL_MEMBERSHIP = "factory_approval_membership"
 

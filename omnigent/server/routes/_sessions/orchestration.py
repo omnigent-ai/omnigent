@@ -1068,7 +1068,8 @@ async def _prepare_cleanup_descendant_stop(
     conversation_store: ConversationStore,
 ) -> list[str]:
     """Check descendant and runner-sharing cleanup limits before the archive write."""
-    from omnigent.server.project_cleanup_walks import current_cleanup_budget
+    from omnigent.server.project_cleanup_walks import CleanupAncestry, current_cleanup_budget
+    from omnigent.server.project_session_cleanup import STOP_EVIDENCE_LABEL_KEYS
 
     budget = current_cleanup_budget()
     assert budget is not None
@@ -1076,19 +1077,25 @@ async def _prepare_cleanup_descendant_stop(
         conversation_store, session_id, cleanup=True
     )
     walk = budget.descendant_snapshots[session_id]
+    ids = [session_id, *descendant_ids]
+    budget.take(0)
+    budget.take(0)
+    budget.take(len(ids))
+    targets = await asyncio.to_thread(
+        conversation_store.get_conversations, ids, label_keys=STOP_EVIDENCE_LABEL_KEYS
+    )
+    walk.targets = {target_id: targets.get(target_id) for target_id in ids}
+    walk.ancestry = CleanupAncestry(conversation_store, walk.targets)
     checked_runners: set[str] = set()
-    for target_id in [session_id, *descendant_ids]:
-        if target_id not in walk.targets:
-            budget.take(1)
-            walk.targets[target_id] = await asyncio.to_thread(
-                conversation_store.get_conversation, target_id, label_keys=()
-            )
+    for target_id in ids:
         target = walk.targets[target_id]
         if (
             target is not None
             and target.runner_id is not None
             and target.runner_id not in checked_runners
-            and await _owns_host_runner(target, conversation_store, label_keys=())
+            and await _owns_host_runner(
+                target, conversation_store, label_keys=(), ancestry=walk.ancestry
+            )
         ):
             walk.runner_ids.add(target.runner_id)
             lock = _intentional_runner_stop_locks.setdefault(target.runner_id, asyncio.Lock())
@@ -1107,6 +1114,7 @@ async def _best_effort_stop(
     *,
     cleanup: bool = False,
     cleanup_descendant_ids: list[str] | None = None,
+    cleanup_host_registry: HostRegistry | None = None,
 ) -> list[str]:
     """Stop a running session before a destructive lifecycle action.
 
@@ -1172,7 +1180,10 @@ async def _best_effort_stop(
     if not cleanup and status != "running" and not has_background_tasks:
         return descendant_ids
 
+    used_exit_evidence = False
+
     async def _stop(target_id: str, *, require_ack: bool = False) -> None:
+        nonlocal used_exit_evidence
         try:
             if cleanup:
                 budget = current_cleanup_budget()
@@ -1185,10 +1196,21 @@ async def _best_effort_stop(
                     target_id, control_router, conversation=target, cleanup=True
                 )
                 if require_ack and not stopped:
-                    raise OmnigentError(
-                        "Descendant stop was not confirmed; retry project cleanup.",
-                        code=ErrorCode.CONFLICT,
+                    from omnigent.server.project_session_cleanup import (
+                        cleanup_descendant_stop_confirmed,
                     )
+
+                    if target is None or not await cleanup_descendant_stop_confirmed(
+                        target,
+                        conversation_store,
+                        cleanup_host_registry,
+                        budget.descendant_snapshots[session_id].ancestry,
+                    ):
+                        raise OmnigentError(
+                            "Descendant stop was not confirmed; retry project cleanup.",
+                            code=ErrorCode.CONFLICT,
+                        )
+                    used_exit_evidence = True
             else:
                 await _stop_session_via_runner(target_id, runner_router)
         except Exception:
@@ -1230,6 +1252,18 @@ async def _best_effort_stop(
                 await _stop(descendant_id, require_ack=True)
         elif _session_status_cache.get(descendant_id) in ("running", "waiting"):
             await _stop(descendant_id)
+    if used_exit_evidence:
+        from omnigent.server.project_session_cleanup import cleanup_stop_bindings_unchanged
+
+        budget = current_cleanup_budget()
+        assert budget is not None
+        if not await cleanup_stop_bindings_unchanged(
+            budget.descendant_snapshots[session_id].ancestry, conversation_store
+        ):
+            raise OmnigentError(
+                "Descendant runner binding changed; retry project cleanup.",
+                code=ErrorCode.CONFLICT,
+            )
     return descendant_ids
 
 
@@ -1367,6 +1401,7 @@ async def _stop_host_runner_intentionally(
     host_session_recoverer: HostSessionRecoverer | None = None,
     expect_already_stopped: bool = False,
     cleanup_ack: bool = False,
+    attempt: _HostRunnerStopAttempt | None = None,
 ) -> bool:
     """Carry stop intent to the active sessions sharing the terminated runner.
 
@@ -1419,7 +1454,7 @@ async def _stop_host_runner_intentionally(
 
         recovery_stops: list[tuple[str, SessionRecovery | None, SessionRecovery]] = []
         acknowledged = False
-        attempt = _HostRunnerStopAttempt()
+        attempt = attempt if attempt is not None else _HostRunnerStopAttempt()
 
         def fence_recovery(related: Conversation) -> None:
             assert host_session_recoverer is not None
@@ -1596,6 +1631,8 @@ async def _archive_stop(
     _pending_archive_stops.pop(session_id, None)
 
     stop_options: dict[str, Any] = {"cleanup": True} if require_stop_ack else {}
+    if require_stop_ack:
+        stop_options["cleanup_host_registry"] = host_registry
     if require_stop_ack and cleanup_descendant_ids is not None:
         stop_options["cleanup_descendant_ids"] = cleanup_descendant_ids
     await _facade._best_effort_stop(session_id, conversation_store, runner_router, **stop_options)
@@ -1636,6 +1673,7 @@ async def _archive_stop(
     from omnigent.server.project_cleanup_walks import CleanupCollectionTooLarge, CleanupPending
     from omnigent.server.project_session_cleanup import (
         HostUpgradeRequired,
+        RunnerExitEvidenceUnavailable,
         query_session_stop_status,
     )
 
@@ -1683,11 +1721,7 @@ async def _archive_stop(
                         await query_session_stop_status(conv, conversation_store, host_registry)
                     ) == "stopped"
             if owns_runner:
-                options = (
-                    {"expect_already_stopped": True, "cleanup_ack": True}
-                    if require_stop_ack
-                    else {}
-                )
+                stop_attempt = _HostRunnerStopAttempt() if require_stop_ack else None
                 if not (require_stop_ack and runner_teardown_ok and runner_client is None):
                     runner_teardown_ok = await _stop_host_runner_intentionally(
                         session_id,
@@ -1696,14 +1730,19 @@ async def _archive_stop(
                         host_registry,
                         conversation_store,
                         host_session_recoverer=host_session_recoverer,
-                        **options,
+                        expect_already_stopped=require_stop_ack,
+                        cleanup_ack=require_stop_ack,
+                        attempt=stop_attempt,
                     )
                 if require_stop_ack and not runner_teardown_ok and host_registry is not None:
                     host_conn = host_registry.get(teardown_host_id)
                     if host_conn is not None:
                         runner_teardown_ok = (
                             await query_session_stop_status(
-                                conv, conversation_store, host_registry
+                                conv,
+                                conversation_store,
+                                host_registry,
+                                require_exit_evidence=bool(stop_attempt and stop_attempt.rejected),
                             )
                         ) == "stopped"
                 record_stop = require_stop_ack
@@ -1753,7 +1792,12 @@ async def _archive_stop(
                         await asyncio.to_thread(
                             conversation_store.set_labels, session_id, receipt_labels
                         )
-        except (CleanupPending, CleanupCollectionTooLarge, HostUpgradeRequired):
+        except (
+            CleanupPending,
+            CleanupCollectionTooLarge,
+            HostUpgradeRequired,
+            RunnerExitEvidenceUnavailable,
+        ):
             raise
         except Exception:  # noqa: BLE001
             runner_teardown_ok = False
@@ -15876,6 +15920,8 @@ async def _create_session_from_existing_agent(
         )
         # Continuations retain live filing, without applying new-project launch defaults.
         body.model_fields_set.discard("project_id")
+    from omnigent.server.project_session_cleanup import project_fence_options
+
     factory = getattr(request.app.state, "factory", None)
     if role_session is None:
         project_resolution = await resolve_project_session_create(
@@ -17099,6 +17145,7 @@ async def _create_session_from_existing_agent(
                     git_branch=git_branch,
                     terminal_launch_args=validated_launch_args,
                     project_id=project_id,
+                    **project_fence_options(factory, user_id),
                     labels=initial_labels or None,
                     model_override=model_override,
                     reasoning_effort=reasoning_effort,
@@ -17131,6 +17178,7 @@ async def _create_session_from_existing_agent(
                     body.sibling_source_id,
                     conv.id,
                     user_id=user_id,
+                    **project_fence_options(factory, user_id),
                 )
                 conv = (
                     await asyncio.to_thread(conversation_store.get_conversation, conv.id)
@@ -17631,6 +17679,9 @@ def _create_session_from_bundle(
             }
         )
 
+    from omnigent.server.project_session_cleanup import project_fence_options
+
+    factory = getattr(request.app.state, "factory", None) if request is not None else None
     if agent_store is not None and metadata.parent_session_id is None:
         agent = uploaded_agent_for(
             agent_store,
@@ -17648,6 +17699,7 @@ def _create_session_from_bundle(
                 inference_snapshot=inference_snapshot,
                 inference_model=inference_model,
                 git_branch=git_branch,
+                **project_fence_options(factory, created_by),
             )
 
     agent_id = generate_agent_id()
@@ -17673,6 +17725,7 @@ def _create_session_from_bundle(
         inference_model=inference_model,
         git_branch=git_branch,
         created_by=created_by,
+        **project_fence_options(factory, created_by),
     )
 
 

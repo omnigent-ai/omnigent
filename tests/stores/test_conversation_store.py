@@ -69,6 +69,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.import_host_harness import serving_features
 from tests._helpers.statements import is_write_statement, recorded_statements
 
@@ -5719,6 +5720,9 @@ def test_project_conversation_id_pages_keep_scope_and_resume_removed_members(
     from omnigent.db.db_models import workspace_scope
 
     project = uuid.uuid4().hex
+    projects = SqlAlchemyProjectStore(conversation_store.storage_location)
+    projects.create(project, "Board", None)
+    other_project = projects.create(uuid.uuid4().hex, "Other board", None).id
     root = conversation_store.create_conversation(project_id=project)
     child = conversation_store.create_conversation(
         project_id=project, kind="sub_agent", parent_conversation_id=root.id
@@ -5730,8 +5734,9 @@ def test_project_conversation_id_pages_keep_scope_and_resume_removed_members(
         side_chat_parent_id=root.id,
     )
     conversation_store.update_conversation(child.id, archived=True)
-    conversation_store.create_conversation(project_id=uuid.uuid4().hex)
+    conversation_store.create_conversation(project_id=other_project)
     with workspace_scope(424242):
+        projects.create(project, "Board", None)
         foreign = conversation_store.create_conversation(project_id=project)
     expected = sorted([root.id, child.id, side.id])
     queries = []
@@ -9144,6 +9149,7 @@ def test_fork_conversation_files_into_project(
     """``project_id=`` files the fork; the default leaves it unfiled even
     when the source itself is filed (the route resolves ownership)."""
     project_id = "b" * 32
+    SqlAlchemyProjectStore(conversation_store.storage_location).create(project_id, "Board", None)
     source = conversation_store.create_conversation(title="src")
     conversation_store.set_conversation_project(source.id, project_id)
 
@@ -10934,6 +10940,7 @@ def test_list_conversations_filters_by_project(
     from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
     SqlAlchemyProjectStore(db_uri).create("a" * 32, "X", None)
+    SqlAlchemyProjectStore(db_uri).create("b" * 32, "Other board", None)
     filed = conversation_store.create_conversation()
     other = conversation_store.create_conversation()
     conversation_store.create_conversation()  # unfiled
@@ -10949,6 +10956,7 @@ def test_list_conversations_empty_project_returns_unfiled(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
     """``project=""`` returns only sessions with no project id (Unfiled)."""
+    SqlAlchemyProjectStore(conversation_store.storage_location).create("a" * 32, "Board", None)
     filed = conversation_store.create_conversation()
     unfiled = conversation_store.create_conversation()
     conversation_store.set_conversation_project(filed.id, "a" * 32)
@@ -10962,6 +10970,7 @@ def test_list_conversations_project_none_disables_filter(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
     """``project=None`` (the default) returns filed and unfiled alike."""
+    SqlAlchemyProjectStore(conversation_store.storage_location).create("a" * 32, "Board", None)
     filed = conversation_store.create_conversation()
     unfiled = conversation_store.create_conversation()
     conversation_store.set_conversation_project(filed.id, "a" * 32)
@@ -10979,6 +10988,7 @@ def test_set_conversation_project_files_and_unfiles(
     from omnigent.errors import OmnigentError
 
     project_id = "b" * 32
+    SqlAlchemyProjectStore(conversation_store.storage_location).create(project_id, "Board", None)
     conv = conversation_store.create_conversation()
     assert conv.project_id is None
 
@@ -11016,6 +11026,7 @@ def test_set_conversation_project_unknown_session_returns_false(
     """Filing a session without metadata updates nothing and returns ``False``."""
     from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
 
+    SqlAlchemyProjectStore(conversation_store.storage_location).create("b" * 32, "Board", None)
     session_id = "f" * 32
     if history_exists:
         conversation_store.create_conversation(conversation_id=session_id)
@@ -11060,6 +11071,7 @@ def test_unfiled_page_probes_project_membership_by_session(
 ) -> None:
     """Unfiled should not enumerate the whole workspace's project memberships."""
     store = conversation_store
+    SqlAlchemyProjectStore(store.storage_location).create("a" * 32, "Board", None)
     filed = store.create_conversation(project_id="a" * 32)
     loose = [store.create_conversation(labels={"omni_project": "Work"}) for _ in range(2)]
     _grant_search_access(db_uri, filed.id, *(c.id for c in loose))
@@ -13766,6 +13778,7 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     store.set_family_pin(source.id, "", user_id=user_id)
     assert store.get_conversation(first.id).labels[pinned_label_key(user_id)] == "234"
     project_id = "4" * 32
+    SqlAlchemyProjectStore(store.storage_location).create(project_id, "Board", None)
     with pytest.raises(OmnigentError, match="representative"):
         store.set_conversation_project(first.id, project_id)
     store.set_conversation_project(source.id, project_id)
@@ -14253,6 +14266,9 @@ def test_move_one_session_between_nests(request, store_name, monkeypatch):
     from omnigent.stores.conversation_store import family_pinned_label_key, pinned_label_key
 
     store = request.getfixturevalue(store_name)
+    projects = SqlAlchemyProjectStore(store.storage_location)
+    projects.create("a" * 32, "Board", None)
+    projects.create("d" * 32, "Other board", None)
     clock = [100]
     monkeypatch.setattr(
         "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch", lambda: clock[0]
@@ -14296,12 +14312,19 @@ def test_move_one_session_between_nests(request, store_name, monkeypatch):
 
     # Another creation can commit after this caller reads the standalone source.
     later = store.create_conversation()
+    from dataclasses import replace
+
     get_conversation = store.get_conversation
+    current_head = get_conversation(head.id)
+    assert current_head is not None
+    stale_head = replace(current_head, family_id=None)
     with monkeypatch.context() as patch:
         patch.setattr(
             store,
             "get_conversation",
-            lambda session_id: head if session_id == head.id else get_conversation(session_id),
+            lambda session_id: (
+                stale_head if session_id == head.id else get_conversation(session_id)
+            ),
         )
         store.add_new_sibling(head.id, later.id, user_id="owner")
     assert store.get_conversation(later.id).family_id == head.id
@@ -14314,6 +14337,7 @@ def test_family_project_move_preserves_ordinary_labels(tmp_path, split_database)
         f"sqlite:///{tmp_path / 'metadata.db'}",
         f"sqlite:///{tmp_path / 'messages.db'}" if split_database else None,
     )
+    SqlAlchemyProjectStore(store.storage_location).create("a" * 32, "Board", None)
     source = store.create_conversation(
         labels={RETIRED_PROJECT_LABEL_KEY: "Original", "note": "Source note"}
     )
@@ -14379,6 +14403,9 @@ def test_cleanup_requires_expected_project_for_all_members(request, store_name):
 
     store = request.getfixturevalue(store_name)
     expected, other = "a" * 32, "b" * 32
+    projects = SqlAlchemyProjectStore(store.storage_location)
+    projects.create(expected, "Board", None)
+    projects.create(other, "Other board", None)
     assert store.count_project_members(expected) == 0
     standalone = store.create_conversation(project_id=other)
     assert store.count_project_members(other) == 1
@@ -14461,6 +14488,7 @@ def test_project_cleanup_requires_all_expected_members_archived(request, store_n
 
     store = request.getfixturevalue(store_name)
     expected = "a" * 32
+    SqlAlchemyProjectStore(store.storage_location).create(expected, "Board", None)
     members = [store.create_conversation(project_id=expected)]
     if shape == "family":
         members.append(store.create_conversation(project_id=expected))
@@ -14518,6 +14546,7 @@ def test_sqlite_project_cleanup_holds_archive_lock_until_metadata_commit(tmp_pat
         f"sqlite:///{tmp_path / 'metadata.db'}",
         f"sqlite:///{tmp_path / 'conversations.db'}" if split_database else None,
     )
+    SqlAlchemyProjectStore(store.storage_location).create("a" * 32, "Board", None)
     session = store.create_conversation(project_id="a" * 32)
     store.update_conversation(session.id, archived=True)
     store.set_labels(

@@ -975,7 +975,10 @@ async def test_legacy_project_delete_refuses_remaining_members_without_changes(
                 if (
                     not file_during_delete
                     or filed_during_delete
-                    or (current_query_name() != "omnigent.project_store.delete_project")
+                    or (
+                        current_query_name()
+                        != "omnigent.factory.files.mark_project_files_deleting"
+                    )
                 ):
                     return
                 filed_during_delete = True
@@ -1000,22 +1003,17 @@ async def test_legacy_project_delete_refuses_remaining_members_without_changes(
             assert error["cleanup_code"] == "members_remaining"
             assert error["remaining_members"] == (1 if file_during_delete else 2)
             assert error["remaining_members_truncated"] is file_during_delete
-            assert error["cleanup_batch_size"] == 256
+            assert error["cleanup_batch_size"] == 100
             assert error["tickets_remaining"] is False
             assert "upgrade" in error["message"].lower() and "cleanup" in error["message"]
             write_queries = {name for name, sql in statements if is_write_statement(sql)}
             assert write_queries == (
-                {
-                    "omnigent.conversation_store.move_session",
-                    "omnigent.factory.files.mark_project_files_deleting",
-                }
-                if file_during_delete
-                else set()
+                {"omnigent.conversation_store.move_session"} if file_during_delete else set()
             ), statements
             member_probes = [
                 sql
                 for name, sql in statements
-                if name == "omnigent.project_store.delete_project"
+                if name == "omnigent.factory.files.mark_project_files_deleting"
                 and "FROM omnigent_conversation_metadata" in sql
             ]
             assert len(member_probes) == int(file_during_delete)

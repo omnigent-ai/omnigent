@@ -182,6 +182,7 @@ def copy_session(
     copy_journal: bool = True,
     terminal_launch_args: list[str] | None = None,
     override_terminal_launch_args: bool = False,
+    fence_project: bool = False,
 ) -> Conversation:
     """Copy a session's history, files and settings into a new top-level session.
 
@@ -221,7 +222,9 @@ def copy_session(
     from omnigent.server.routes._sessions.common import (  # noqa: FlagLocalImports
         _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
     )
+    from omnigent.stores.conversation_store import ProjectFenceOptions
 
+    fence_options: ProjectFenceOptions = {"fence_project": True} if fence_project else {}
     file_id_map: dict[str, str] = {}
     source_files: list[Any] = []
     if file_store is not None and artifact_store is not None:
@@ -255,6 +258,7 @@ def copy_session(
         resume_source_native_session=False,
         up_to_response_id=up_to_response_id,
         project_id=project_id,
+        **fence_options,
         file_id_map=file_id_map,
         created_by=created_by,
     )

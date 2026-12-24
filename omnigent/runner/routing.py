@@ -109,8 +109,11 @@ def _read_conversation(
     ancestry: dict[str, Conversation | None] | None = None,
 ) -> Conversation | None:
     """Read a conversation, passing a label projection only when one is requested."""
-    if ancestry is not None and conversation_id in ancestry:
-        return ancestry[conversation_id]
+    if ancestry is not None:
+        try:
+            return ancestry[conversation_id]
+        except KeyError:
+            pass
     if label_keys is None:
         return conversation_store.get_conversation(conversation_id)
     return conversation_store.get_conversation(conversation_id, label_keys=label_keys)

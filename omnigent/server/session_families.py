@@ -103,11 +103,19 @@ def require_sibling_destination(
 
 
 async def complete_sibling_creation(
-    conversations: ConversationStore, source_id: str, session_id: str, *, user_id: str | None
+    conversations: ConversationStore,
+    source_id: str,
+    session_id: str,
+    *,
+    user_id: str | None,
+    fence_project: bool = False,
 ) -> None:
+    from omnigent.stores.conversation_store import ProjectFenceOptions
+
+    fence_options: ProjectFenceOptions = {"fence_project": True} if fence_project else {}
     try:
         await asyncio.to_thread(
-            conversations.add_new_sibling, source_id, session_id, user_id=user_id
+            conversations.add_new_sibling, source_id, session_id, user_id=user_id, **fence_options
         )
     except Exception:
         # No runner or fresh sandbox has been launched yet.

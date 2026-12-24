@@ -45,6 +45,7 @@ from omnigent.server.feature_flags import (
 )
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.known_errors import known_exception_error
+from omnigent.server.project_session_cleanup import project_fence_options
 from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.routes._content_type import require_json_content_type
 from omnigent.server.routes._host_launch import (
@@ -1154,6 +1155,7 @@ def create_imports_router(
         archived: bool = False,
         replace_conversation_id: str | None = None,
         request_headers: Mapping[str, str] | None = None,
+        request: Request | None = None,
     ) -> tuple[str, str | None]:
         """Create the conversation, append items, stamp import labels, grant owner.
 
@@ -1248,6 +1250,12 @@ def create_imports_router(
                     workspace=workspace,
                     conversation_id=conversation_id,
                     project_id=resolved_create.project_id,
+                    **project_fence_options(
+                        getattr(request.app.state, "factory", None)
+                        if request is not None
+                        else None,
+                        user_id,
+                    ),
                 )
             except ConversationAlreadyExistsError as exc:
                 # Taken by a finished import, or by one that never got its external id.
@@ -1390,6 +1398,7 @@ def create_imports_router(
             archived=body.archived,
             replace_conversation_id=existing.id if existing is not None else None,
             request_headers=request.headers,
+            request=request,
         )
         response.status_code = 201
         return ImportSessionResponse(
@@ -1471,6 +1480,7 @@ def create_imports_router(
         host: object | None = None,
         ping_interval_s: float | None = None,
         concurrency: int = 1,
+        request: Request | None = None,
     ) -> AsyncIterator[ImportedSessionRef | ImportProgress]:
         """Import the host's requested sessions, up to ``concurrency`` saves at once.
 
@@ -1645,6 +1655,7 @@ def create_imports_router(
                         host_id=body.host_id,
                         archived=session.get("archived") is True,
                         request_headers=request_headers,
+                        request=request,
                     )
                 except OmnigentError as exc:
                     # A create that lost the dedup race collides on the deterministic
@@ -1979,6 +1990,7 @@ def create_imports_router(
                 project_id,
                 host=host,
                 ping_interval_s=_ping_interval_s(request),
+                request=request,
             ):
                 # Progress is for the stream only; this response carries the final tally.
                 if isinstance(ref, ImportedSessionRef):
@@ -2073,6 +2085,7 @@ def create_imports_router(
                     host=host,
                     ping_interval_s=ping_interval_s,
                     concurrency=concurrency,
+                    request=request,
                 ):
                     if isinstance(event, ImportProgress):
                         # Heartbeats and per-session updates often repeat a count. The gate is

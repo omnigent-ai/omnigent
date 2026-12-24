@@ -1825,6 +1825,7 @@ def create_scheduled_tasks_router(
         owner: str,
         project_id: str | None,
         browser_labels: dict[str, str],
+        request: Request | None = None,
     ) -> Conversation:
         """Copy *source*, through its last finished reply, for the task's runs to start from."""
         # Its threads can commit after the request is cancelled; the copy is deleted once they do.
@@ -1837,6 +1838,7 @@ def create_scheduled_tasks_router(
                 owner=owner,
                 project_id=project_id,
                 browser_labels=browser_labels,
+                request=request,
             )
         )
         try:
@@ -1863,8 +1865,10 @@ def create_scheduled_tasks_router(
         owner: str,
         project_id: str | None,
         browser_labels: dict[str, str],
+        request: Request | None = None,
     ) -> Conversation:
         """Copy *source* and grant its owner the copy, deleting the copy if either fails."""
+        from omnigent.server.project_session_cleanup import project_fence_options
         from omnigent.server.scheduled.source_session import (
             SourceCopyIncompleteError,
             SourceHistoryUnsupportedError,
@@ -1902,6 +1906,10 @@ def create_scheduled_tasks_router(
                 agent_id=source.agent_id,
                 created_by=owner,
                 project_id=project_id,
+                **project_fence_options(
+                    getattr(request.app.state, "factory", None) if request is not None else None,
+                    owner,
+                ),
                 carry_history_into_native=carry,
                 # The copy, and so every run copied from it, takes its browser
                 # tools from the creating request, not from the source.
@@ -2477,6 +2485,7 @@ def create_scheduled_tasks_router(
                                     else {}
                                 ),
                             },
+                            request=request,
                         )
                     task, cancellation = await _save_allocated_task(
                         scheduled_task_id=task_id,
