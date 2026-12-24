@@ -132,6 +132,8 @@ from omnigent.server.background_session_titles import (
 )
 from omnigent.server.bundles import (
     agent_needs_own_copy,
+    bundle_mcp_server_guard_flags,
+    caller_owns_connected_host,
     copy_agent_bundle,
     validate_agent_bundle,
     validate_cross_user_agent,
@@ -444,6 +446,32 @@ _MAX_LABEL_KEYS = 16
 # chats. Past this a long run of side chats returns a short page with
 # ``has_more``, and the client continues from ``last_id``.
 _SIDE_CHAT_PAGE_REREADS = 3
+
+
+def _bundled_create_runs_on_callers_machine(
+    user_id: str | None,
+    host_id: str | None,
+    parent_conv: Conversation | None,
+    inherits_runner: bool,
+    conversation_store: ConversationStore,
+    host_store: Any | None,
+) -> bool:
+    """
+    Whether a bundled create's MCP servers run on a machine the caller connected.
+
+    A child that inherits its parent's runner runs on the parent's routed host, whatever
+    *host_id* the request names; any other create runs on *host_id*.
+
+    :param host_id: The host the request names, or ``None``.
+    :param parent_conv: The authorized parent, or ``None`` for a top-level create.
+    :param inherits_runner: The child shares its parent's runner.
+    :returns: ``True`` only for a known, caller-owned, non-sandbox host.
+    """
+    if inherits_runner:
+        host_id = (
+            routing_host_id(parent_conv, conversation_store) if parent_conv is not None else None
+        )
+    return caller_owns_connected_host(user_id, host_id, host_store)
 
 
 def _project_levels(
@@ -3111,6 +3139,22 @@ def register_core_routes(
                 }
             }
         )
+        # Gates may read a rollout flag that blocks, so they run off the event loop.
+        reject_unsafe_mcp_servers, count_unsafe_mcp_servers = await asyncio.to_thread(
+            bundle_mcp_server_guard_flags
+        )
+        # A machine the caller connected runs its stdio and loopback servers, so they are counted
+        # only. A server-managed sandbox is not such a machine. A child that inherits its parent's
+        # runner is judged by the parent's routed host, not the request's host_id.
+        caller_owns_host = reject_unsafe_mcp_servers and await asyncio.to_thread(
+            _bundled_create_runs_on_callers_machine,
+            user_id,
+            parsed_metadata.host_id,
+            parent_conv,
+            inherited_runner_id is not None,
+            conversation_store,
+            getattr(request.app.state, "host_store", None),
+        )
         # Validate the bundle BEFORE any row exists: the external-host
         # branch below needs the spec's os_env.cwd for workspace
         # validation, and _create_session_from_bundle reuses the parsed
@@ -3120,6 +3164,9 @@ def register_core_routes(
             bundle_bytes,
             enforce_handler_allowlist=True,
             validate_policy_params=True,
+            reject_unsafe_mcp_servers=reject_unsafe_mcp_servers,
+            count_unsafe_mcp_servers=count_unsafe_mcp_servers,
+            caller_owns_host=caller_owns_host,
         )
 
         if parsed_metadata.mcp_registry_services:
