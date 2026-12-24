@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import logging
+import threading
 import time
 from collections.abc import Callable
 from typing import Self
@@ -31,6 +32,9 @@ from omnigent.planes.api import (
     RoleSessionRequest,
     SessionEventsRequest,
     SessionEventsUnsupported,
+    TicketActivityProjectUnavailable,
+    TicketActivityRequest,
+    TicketActivityUnsupported,
     TicketCommentRequest,
     TicketCreateRequest,
     TicketIntakeRequest,
@@ -640,3 +644,61 @@ class HttpSessionEvents:
 
     async def __aexit__(self, *_exc: object) -> None:
         await self.aclose()
+
+
+class HttpTicketActivity:
+    """Post ticket activity hints to the plane that holds a project's open sockets.
+
+    The caller's client carries the base URL and plane token, so tests can aim it at an
+    in-process plane app.
+    """
+
+    def __init__(self, client: httpx.Client) -> None:
+        self._client = client
+
+    def send(self, project_id: str, request: TicketActivityRequest) -> None:
+        response = self._client.post(
+            f"/internal/v1/projects/{quote(project_id, safe='')}/ticket-activity",
+            json=request.model_dump(mode="json"),
+            headers={"X-Databricks-Omnigent-Slice-Key": project_id},
+            timeout=2.0,
+        )
+        if response.status_code == 404:
+            raise TicketActivityUnsupported("The peer has no ticket activity route")
+        if response.status_code == 409:
+            raise TicketActivityProjectUnavailable("The peer does not serve this project")
+        if response.status_code != 200:
+            raise RuntimeError(f"Ticket activity was refused ({response.status_code})")
+
+
+class LazyHttpTicketActivity:
+    """Build the HTTP client on the first send, so its transport loads off the event loop.
+
+    Nothing is built until a hint is sent. :meth:`close` closes only a client that was built,
+    and a send after close builds nothing.
+    """
+
+    def __init__(self, build_client: Callable[[], httpx.Client]) -> None:
+        self._build_client = build_client
+        self._lock = threading.Lock()
+        self._peer: HttpTicketActivity | None = None
+        self._client: httpx.Client | None = None
+        self._closed = False
+
+    def send(self, project_id: str, request: TicketActivityRequest) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            if self._peer is None:
+                self._client = self._build_client()
+                self._peer = HttpTicketActivity(self._client)
+            peer = self._peer
+        peer.send(project_id, request)
+
+    def close(self) -> None:
+        with self._lock:
+            client, self._client = self._client, None
+            self._peer = None
+            self._closed = True
+        if client is not None:
+            client.close()

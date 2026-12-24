@@ -17,10 +17,12 @@ from __future__ import annotations
 from playwright.sync_api import Page, expect
 
 _COMPOSER = "Send a message…"
-_ASSISTANT = '[data-testid="message-bubble"][data-role="assistant"]'
+_BUBBLE = '[data-testid="message-bubble"]'
 _USER = '[data-testid="message-bubble"][data-role="user"]'
 _WORKING = '[data-testid="working-indicator"]'
 _PILL = "button[aria-label='Jump to the first message']"
+# No prompt contains another, so each one names its own bubble.
+_PROMPTS = ("Say hello.", "Say hello again.", "Say hello once more.")
 
 # A short viewport so a handful of short turns overflow the conversation
 # deterministically — see module docstring.
@@ -52,19 +54,20 @@ _PILL_INTERACTIVE = (
 )
 
 
-def _send_turn(page: Page, text: str, turn: int) -> None:
-    """Send *text* and wait for the *turn*-th round trip to fully render.
+def _send_turn(page: Page, text: str) -> None:
+    """Send *text* and wait for its round trip to fully render.
 
-    Waits on bubble counts (one user + one assistant bubble per turn) and the
-    working indicator clearing, so the next turn isn't sent mid-stream — no
-    dependence on the reply's text or length.
+    Waits for the newest user bubble to show the prompt, a reply bubble after
+    it, and the working indicator clearing, so the next turn isn't sent
+    mid-stream — no dependence on the reply's text or length. Turns scrolled
+    out of view leave the DOM, so bubble counts can't track them.
     """
     composer = page.get_by_placeholder(_COMPOSER)
     expect(composer).to_be_visible()
     composer.fill(text)
     page.get_by_role("button", name="Send", exact=True).click()
-    expect(page.locator(_USER)).to_have_count(turn, timeout=15_000)
-    expect(page.locator(_ASSISTANT)).to_have_count(turn, timeout=90_000)
+    expect(page.locator(_USER).last).to_contain_text(text, timeout=15_000)
+    expect(page.locator(_BUBBLE).last).to_have_attribute("data-role", "assistant", timeout=90_000)
     expect(page.locator(_WORKING)).to_have_count(0, timeout=90_000)
 
 
@@ -78,15 +81,17 @@ def test_jump_to_top_returns_to_first_message(
 
     # Three short turns. The first user bubble is the jump target; the rest
     # exist only to push it out of view in the short viewport.
-    for turn, prompt in enumerate(("Say hello.", "Say hello again.", "Say hello once more."), 1):
-        _send_turn(page, prompt, turn)
+    for prompt in _PROMPTS:
+        _send_turn(page, prompt)
 
-    # Scroll to the bottom so the first message is out of view.
+    # Scroll to the bottom so the first message is out of view (or windowed
+    # out of the DOM entirely).
     scroll_top = page.evaluate(_TAG_SCROLLER)
     assert scroll_top > 50, (
         f"conversation did not overflow enough to scroll (scrollTop={scroll_top})"
     )
-    expect(page.locator(_USER).first).not_to_be_in_viewport()
+    first_message = page.locator(_USER).filter(has_text=_PROMPTS[0])
+    expect(first_message).not_to_be_in_viewport()
 
     # Hover the top of the conversation to reveal the pill, then click it. The
     # hover is detected on the conversation wrapper, so moving the cursor onto
@@ -101,7 +106,7 @@ def test_jump_to_top_returns_to_first_message(
 
     # It lands at the very top: the first message is back in view and the
     # scroll position has settled at (or within a pixel of) the top.
-    expect(page.locator(_USER).first).to_be_in_viewport(timeout=30_000)
+    expect(first_message).to_be_in_viewport(timeout=30_000)
     page.wait_for_function(f"{_SCROLL_TOP} <= 2", timeout=30_000)
 
 
@@ -114,8 +119,8 @@ def test_jump_to_top_reveals_on_scroll_up_then_auto_hides(
     page.goto(f"{base_url}/c/{session_id}")
     page.set_viewport_size(_VIEWPORT)
 
-    for turn, prompt in enumerate(("Say hello.", "Say hello again.", "Say hello once more."), 1):
-        _send_turn(page, prompt, turn)
+    for prompt in _PROMPTS:
+        _send_turn(page, prompt)
 
     # Scroll to the bottom: the pill is hidden there.
     scroll_top = page.evaluate(_TAG_SCROLLER)

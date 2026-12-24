@@ -91,7 +91,15 @@ async def _forward_runner_event(
     conv = store.get_conversation(session_id)
     assert conv is not None
     await _forward_event_to_runner(
-        session_id, conv, body, store, client, file_store=files, artifact_store=artifacts
+        session_id,
+        conv,
+        body,
+        store,
+        client,
+        file_store=files,
+        artifact_store=artifacts,
+        user_authored=True,
+        factory=None,
     )
 
 
