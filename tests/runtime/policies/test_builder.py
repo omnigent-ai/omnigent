@@ -61,6 +61,7 @@ from omnigent.spec.types import (
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEYS,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SPAWN_TREE_READ_CAP,
@@ -69,6 +70,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from tests._helpers.conversation_store import FullRowsStore
 from tests.runtime.policies.conftest import make_fixed_function_policy_spec
 
 
@@ -299,6 +301,14 @@ def test_only_a_pi_ask_session_gets_pi_guards_by_where_the_tool_runs(
     # full build where only the guard would.
     assert build_needed("edit") is (PolicyBuild.GUARDS if asks else PolicyBuild.NONE)
     assert build_needed("read") is PolicyBuild.NONE
+    assert build_needed("sys_scheduled_task_delete") is (
+        PolicyBuild.GUARDS if asks else PolicyBuild.NONE
+    )
+    for tool in (
+        "sys_scheduled_task_create",
+        "sys_scheduled_task_update",
+    ):
+        assert build_needed(tool) is PolicyBuild.FULL
     if asks:
         guard_engine = build_guard_policy_engine(
             spec=spec,
@@ -2480,7 +2490,10 @@ def test_engine_seeds_the_new_tree_when_a_child_is_recreated_elsewhere(
     )
 
 
-@pytest.mark.parametrize("read", ["light", "full-rows"])
+@pytest.mark.parametrize(
+    ("read", "id_order"),
+    [("light", "child-first"), ("light", "child-last"), ("full-rows", "child-first")],
+)
 @pytest.mark.parametrize("preload", [True, False], ids=["preloaded", "no-preload"])
 @pytest.mark.parametrize("mutation", ["switch", "delete"])
 def test_engine_refuses_a_tree_assembled_across_a_change(
@@ -2488,6 +2501,7 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
     preload: bool,
     mutation: str,
     read: str,
+    id_order: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
@@ -2506,15 +2520,19 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
     from omnigent.errors import OmnigentError
     from omnigent.runtime.policies import builder as builder_mod
 
-    root = conversation_store.create_conversation(title="paged-root")
-    # The child must be the first page so deleting it invalidates the next cursor.
+    child_id, root_id = ("0" * 32, "f" * 32) if id_order == "child-first" else ("f" * 32, "0" * 32)
+    root = conversation_store.create_conversation(conversation_id=root_id, title="paged-root")
+    # The full-row read sorts the child first by creation time; the light read sorts by ID.
     with monkeypatch.context() as clock:
         clock.setattr(
             "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch",
             lambda: root.created_at + 1,
         )
         child = conversation_store.create_conversation(
-            kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
+            conversation_id=child_id,
+            kind="sub_agent",
+            parent_conversation_id=root.id,
+            title=_sub_agent_title(),
         )
     row = conversation_store.get_conversation(child.id)
 
@@ -2552,13 +2570,8 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
         def __getattr__(self, name: str):
             return getattr(self._inner, name)
 
-    # One row per page, so the tree genuinely pages. A switch survives the
-    # walk and is caught by the paged-tree guard ("moved"). Listing full rows, a
-    # delete of the evaluated row invalidates the page cursor, so the walk
-    # restarts and the clean re-read observes the row is genuinely gone
-    # ("disappeared"). The light read pages by id, so its cursor never goes
-    # stale: the walk finishes and the paged-tree guard's confirming read finds
-    # the row gone ("moved"). Different guards, the same fail-closed refusal.
+    # The light policy read confirms a missing child after the walk ("moved").
+    # The full-row read restarts on a deleted cursor and observes it "disappeared".
     expected = (
         "moved while its spawn tree"
         if mutation == "switch" or read == "light"
@@ -2611,7 +2624,14 @@ def test_ancestor_walk_discards_an_untrustworthy_chain(shape: str, links: dict[s
 
 
 @pytest.mark.parametrize(
-    "key", [TURN_LEVEL_CAP_LABEL, CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY, FOREIGN_INPUT_LABEL_KEY]
+    "key",
+    [
+        TURN_LEVEL_CAP_LABEL,
+        CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
+        FOREIGN_INPUT_LABEL_KEY,
+        *sorted(PROJECT_IDENTITY_LABEL_KEYS),
+        "Omnigent.Project_Identity_Id",
+    ],
 )
 @pytest.mark.parametrize("initial", [None, "1"])
 def test_direct_specs_cannot_seed_server_owned_labels(
@@ -2717,9 +2737,8 @@ def test_session_usage_pages_the_stores_usage_read(
     """
     A store's usage read replaces the full-row tree listing with the same sums.
 
-    Each page resumes after the previous page's last member. The default
-    store, whose read returns ``None``, and a store without the read keep
-    listing full rows.
+    Each page resumes after the previous page's last member. A store that
+    declines the read and a store without it keep listing full rows.
     """
     from omnigent.runtime.policies import builder as builder_mod
     from omnigent.runtime.policies.builder import load_session_usage
@@ -2728,14 +2747,20 @@ def test_session_usage_pages_the_stores_usage_read(
     store = _UsagePageStore(db_uri)
     members = _seed_usage_page_tree(store)
     root = members[0]
-    full_rows = SqlAlchemyConversationStore(db_uri)
+
+    full_rows = FullRowsStore(db_uri)
     assert full_rows.list_spawn_tree_usage_page(root.id, limit=10) is None
+    native = SqlAlchemyConversationStore(db_uri)
 
     for conv in members:
         store.cursors.clear()
-        assert load_session_usage(
-            conv.id, store, root_conversation_id=root.id
-        ) == load_session_usage(conv.id, full_rows)
+        with _count_sql(full_rows) as full_row_sql:
+            expected = load_session_usage(conv.id, full_rows, root_conversation_id=root.id)
+        assert load_session_usage(conv.id, store, root_conversation_id=root.id) == expected
+        with _count_sql(native) as usage_sql:
+            assert load_session_usage(conv.id, native, root_conversation_id=root.id) == expected
+        assert len([sql for sql in full_row_sql if not sql.startswith("PRAGMA")]) == 7
+        assert len([sql for sql in usage_sql if not sql.startswith("PRAGMA")]) == 2
         # Four members at three a page.
         assert len(store.cursors) == 2
         assert store.cursors[0] is None

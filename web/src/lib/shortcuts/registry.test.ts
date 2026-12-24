@@ -48,6 +48,7 @@ describe("shortcut registry", () => {
       "shortcuts.show",
       "tab.close",
       "window.close",
+      "session.archive",
       "app.quit",
       "composer.send",
       "composer.sendWithQueue",
@@ -101,7 +102,6 @@ describe("shortcut registry", () => {
   it("keeps the bindings that wait for quick_pick_palette apart, in page order", () => {
     expect(QUICK_PICK_SHORTCUT_BINDINGS.map((binding) => binding.id)).toEqual([
       "session.pin",
-      "session.archive",
       "session.fork",
       "message.previous",
       "message.next",
@@ -189,7 +189,7 @@ describe("shortcut registry", () => {
     expect([...collisions]).toEqual([]);
   });
 
-  it("gives a browser the Session menu's Pin, Fork and Archive keys, and the menu its own", () => {
+  it("gives a browser the Session menu's Pin and Fork keys, and the menu its own", () => {
     const menu = { mac: true, native: true, desktopMenu: true };
     expect(activeShortcutChords("session.pin", menu)).toEqual([]);
     expect(menuShortcutChords("session.pin", menu)).toEqual([OPEN_SESSION_CHORDS.pin]);
@@ -197,7 +197,10 @@ describe("shortcut registry", () => {
     // Off macOS, Ctrl+Alt+P and Ctrl+Alt+F stay Go to a file and Search text in files.
     expect(activeShortcutChords("session.pin", other)).toEqual([]);
     expect(activeShortcutChords("session.fork", other)).toEqual([]);
-    expect(activeShortcutChords("session.archive", other)).toEqual([OPEN_SESSION_CHORDS.archive]);
+    // A browser keeps ⌘⇧A / Ctrl+Shift+A, so only the menu archives with it.
+    expect(menuShortcutChords("session.archive", menu)).toEqual([OPEN_SESSION_CHORDS.archive]);
+    expect(activeShortcutChords("session.archive", mac)).toEqual([]);
+    expect(activeShortcutChords("session.archive", other)).toEqual([]);
   });
 
   it("draws each alternative and part on a binding's own row", () => {

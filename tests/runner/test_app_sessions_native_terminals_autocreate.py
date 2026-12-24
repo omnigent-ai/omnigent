@@ -8709,13 +8709,12 @@ def _use_real_claude_catalog(
     )
     calls: list[object] = []
 
-    async def _probe(config: object) -> list[dict[str, object]]:
+    async def _probe(config: object) -> list[dict[str, object]] | None:
         calls.append(config)
-        if outcome is None:
-            raise OSError("provider unreachable")
         return outcome
 
-    monkeypatch.setattr("omnigent.harnesses.claude_native.main.claude_model_catalog", _probe)
+    probe_name = "probe_claude_model_options" if outcome is None else "claude_model_catalog"
+    monkeypatch.setattr(f"omnigent.harnesses.claude_native.main.{probe_name}", _probe)
     return calls
 
 
@@ -8999,6 +8998,30 @@ _GLM_1M_DEFAULT_CATALOG = [
             id="discovery-failure-no-report",
         ),
         pytest.param(
+            [],
+            False,
+            True,
+            None,
+            None,
+            _RESUMED_CLAUDE_SESSION,
+            None,
+            False,
+            None,
+            id="discovery-failure-no-report-empty-catalog",
+        ),
+        pytest.param(
+            None,
+            False,
+            True,
+            None,
+            None,
+            _RESUMED_CLAUDE_SESSION,
+            None,
+            False,
+            None,
+            id="discovery-failure-no-report-missing-catalog",
+        ),
+        pytest.param(
             _REAL_SHAPE_WITH_GLM,
             False,
             True,
@@ -9124,7 +9147,7 @@ _GLM_1M_DEFAULT_CATALOG = [
     ],
 )
 async def test_auto_create_claude_terminal_selects_launch_model_for_catalog_freshness(
-    catalog: list[dict[str, object]],
+    catalog: list[dict[str, object]] | None,
     stale: bool,
     discovery_fails: bool,
     pick: str | None,
@@ -9219,7 +9242,8 @@ async def test_auto_create_claude_terminal_selects_launch_model_for_catalog_fres
         catalog_config = replace(
             launch_config, routable_models=(cached_model,), catalog_stale=False
         )
-    _seed_claude_catalog(catalog, catalog_config, stale=stale)
+    if catalog is not None:
+        _seed_claude_catalog(catalog, catalog_config, stale=stale)
     probes = _use_real_claude_catalog(monkeypatch, outcome=None)
     transcript = tmp_path / f"{_RESUMED_CLAUDE_SESSION}.jsonl"
     transcript.write_text('{"type": "user", "message": {"role": "user"}}\n')

@@ -375,7 +375,10 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         automatic_task_changes=True,
         # Trust set pre-launch: ensure_claude_workspace_trusted (claude_native/bridge.py).
         workspace_trust_preanswered=True,
+        # Role automation create and update delegate to server review.
         factory_role_mode="default",
+        factory_backlog_notes=True,
+        parent_answerable_questions=True,
     ),
     "codex-native": _C(
         _IM.NATIVE_TUI,
@@ -396,6 +399,8 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         # Trust set pre-launch: _trust_codex_project (codex_native/app_server.py).
         workspace_trust_preanswered=True,
         factory_role_mode="approve-for-me",
+        factory_backlog_notes=True,
+        parent_answerable_questions=True,
     ),
     # streaming is declared True unless a live bench run proves a harness does
     # NOT emit token-level deltas. Only kiro-native is so proven (0 deltas over
@@ -632,8 +637,11 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         instruction_delivery=_ID.COMPOSED_SESSION_SNAPSHOT,
         workspace_file_mentions=True,
         automatic_task_changes=True,
+        # Role automation create and update share native server review.
         # Runs roles without a launch mode; claude-native carries the native default.
         factory_role_mode=None,
+        factory_backlog_notes=True,
+        parent_answerable_questions=True,
     ),
     "codex": _C(
         _IM.CLI_SUBPROCESS,
@@ -684,6 +692,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         interrupt=True,
         streaming=True,
         instruction_delivery=_ID.COMPOSED_PER_TURN,
+        factory_backlog_notes=True,
     ),
     "cursor": _C(
         _IM.SDK_IN_PROCESS,

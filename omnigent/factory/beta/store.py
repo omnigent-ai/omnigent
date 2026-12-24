@@ -877,6 +877,52 @@ class SqlAlchemyBetaFactoryStore:
             _logger.warning("Refused a beta document over its cap: %s", exc)
             raise
 
+    def put_connection_rule(
+        self,
+        project_id: str,
+        rule_id: str,
+        payload: dict[str, Any],
+        *,
+        expected_revision: int | None,
+        expected_version: int,
+    ) -> bool:
+        """Compare and replace a rule under its document counter's write lock."""
+        project = _project(project_id)
+        spec = _doc_kind("connection_rule", project)
+        raw_key = _key(spec, rule_id)
+        _require_version(payload)
+        if payload["v"] != expected_version:
+            raise BetaRevisionConflictError("The new connection rule has an unsupported version")
+        if payload.get("revision") != (1 if expected_revision is None else expected_revision + 1):
+            raise BetaRevisionConflictError("The next rule revision must advance by one")
+        if not self._gate(project):
+            return False
+        workspace, now = current_workspace_id(), int(self._clock())
+        self._take_write(workspace, project, "connection_rule", spec)
+
+        def write(session: Session) -> bool:
+            # The counter lock also serializes two first inserts of the same rule.
+            self._lock_kind(session, workspace, project, spec, now)
+            row = session.execute(
+                select(*_DOC_COLUMNS)
+                .where(*_doc_pk(workspace, project, spec.code, raw_key))
+                .with_for_update()
+            ).first()
+            current = self._doc(project, "connection_rule", row) if row is not None else None
+            if row is not None and current is None:
+                raise BetaRevisionConflictError("The current connection rule cannot be read")
+            if current is not None and current.payload["v"] != expected_version:
+                raise BetaRevisionConflictError(
+                    "The current connection rule has an unsupported version"
+                )
+            revision = current.payload.get("revision") if current is not None else None
+            if (row is not None and expected_revision is None) or revision != expected_revision:
+                raise BetaRevisionConflictError("The connection rule changed; read it again")
+            self._upsert(session, workspace, project, spec, raw_key, now, payload)
+            return True
+
+        return self._write("save_connection_rule", write)
+
     def append_kpi_revision(
         self,
         project_id: str,
