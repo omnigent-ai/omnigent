@@ -2825,8 +2825,10 @@ class FactoryNotifications:
                 reviewed=reviewed,
                 mentioned=reviewer_ids[0] in mentioned_roles(text, names),
             )
-            # A worker's status in review waits for a new head or an ask to wake the Reviewer.
-            if (kind == "worker" and ask == "info") or not self._relay_allowed(event):
+            # A worker's or another reviewer's status in review waits for a new head or an
+            # ask to wake the Reviewer.
+            informational = kind in ("worker", "reviewer") and ask == "info"
+            if informational or not self._relay_allowed(event):
                 return NOTIFICATION_DIGEST_PENDING
             turn = relay_turn(ticket, author, text, author=kind, ask=ask)
             return _Plan([[_Delivery(reviewer, turn)]] if reviewer is not None else [], relay=True)

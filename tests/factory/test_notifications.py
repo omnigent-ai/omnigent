@@ -2635,6 +2635,12 @@ _WORKER = "the ticket's worker"
         ),
         ("reliability", "Blocking: 4f9c2ab loops.", ("worker", "another reviewer", _ADDRESS)),
         ("lead", "Status: waiting on CI.", ("reviewer", "the Lead", _INFO)),
+        ("other_reviewer", "gate-ok set, no reply needed.", None),
+        (
+            "other_reviewer",
+            "@Reviewer the log is attached.",
+            ("reviewer", "another reviewer", _RE_REVIEW),
+        ),
     ],
     ids=[
         "status",
@@ -2644,6 +2650,8 @@ _WORKER = "the ticket's worker"
         "mention-of-worker",
         "co-reviewer",
         "lead",
+        "non-listed-reviewer-info",
+        "non-listed-reviewer-mention",
     ],
 )
 @pytest.mark.asyncio
@@ -2658,6 +2666,7 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
         "reviewer": board.role(project, "Reviewer"),
         "reliability": board.role(project, "Reliability Reviewer"),
         "preview": board.role(project, "Preview Engineer"),
+        "other_reviewer": board.role(project, "Quality Reviewer"),
     }
     for key, role in roles.items():
         assert role.active_session_id is not None
