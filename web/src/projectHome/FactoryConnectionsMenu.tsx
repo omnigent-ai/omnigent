@@ -709,6 +709,8 @@ function RuleReadError({
   pending: boolean;
   retry: () => Promise<unknown>;
 }) {
+  const unsupported =
+    error instanceof ApiError && error.status === 404 && error.code !== "not_found";
   const retryAt =
     error instanceof ApiError && error.status === 429 ? updatedAt + (error.retryAfterMs ?? 0) : 0;
   const [, tick] = useState(0);
@@ -726,6 +728,7 @@ function RuleReadError({
   return (
     <div role="alert" className="space-y-2 text-sm">
       <p>Couldn't load connection details. Please retry.</p>
+      {unsupported && <p>This server may need an update to show connection details.</p>}
       <Button
         size="sm"
         variant="outline"

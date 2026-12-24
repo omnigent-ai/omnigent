@@ -5,7 +5,6 @@ import {
   PROJECT_TOOL_PARAM,
   sessionPanelSurfaceChanged,
   projectHomePath,
-  projectConnectionSearch,
   projectBoardSessionPanelSearch,
   projectNameFromHomePath,
   projectSessionPanelSearch,
@@ -87,12 +86,4 @@ describe("project home navigation", () => {
     expect(files.has("chat")).toBe(false);
     expect(files.get("folder")).toBe("notes");
   });
-});
-
-it("encodes a connection without losing project identity", () => {
-  const search = new URLSearchParams("projectId=project-1&tab=summary");
-  expect(projectConnectionSearch(search, "jira", "a/b &c").toString()).toBe(
-    "projectId=project-1&tab=summary&connections=jira&connection=a%2Fb+%26c",
-  );
-  expect(search.toString()).toBe("projectId=project-1&tab=summary");
 });

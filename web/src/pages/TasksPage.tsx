@@ -332,7 +332,6 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
       return;
     }
     if (
-      task.managedBy === undefined &&
       (info === "loading" || isFeatureEnabled(info, "factory")) &&
       factoryWatcherTarget(task.prompt)
     ) {

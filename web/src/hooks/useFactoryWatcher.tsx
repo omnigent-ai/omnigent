@@ -118,8 +118,6 @@ export function FactoryWatcherProvider({
         : unavailable,
     [task?.viewerRole],
   );
-  if (task?.managedBy === null)
-    return <WatcherContext.Provider value={ordinary}>{children}</WatcherContext.Provider>;
   if (task?.managedBy) {
     return <WatcherContext.Provider value={managedValue}>{children}</WatcherContext.Provider>;
   }
@@ -144,8 +142,8 @@ async function watcherLinks(projectId: string, after: string | null = null): Pro
 
 /** Refresh ownership before a list action so stale markers do not replace ordinary actions. */
 export async function isRestrictedFactoryWatcher(task: ScheduledTask): Promise<boolean> {
-  if (task.managedBy !== undefined) return task.managedBy !== null;
-  // Older servers omit managed_by, so fall back to the binding's manager ids.
+  if (task.managedBy) return true;
+  // Older servers omit managed_by and send null when a Slack link can't be read, so check the link's manager ids.
   const target = factoryWatcherTarget(task.prompt);
   if (!target) return false;
   const binding = (await watcherLinks(target.projectId)).find(
@@ -204,7 +202,7 @@ export function useRunNowErrorMessage() {
   return (task: ScheduledTask, error: unknown, restricted = false): string => {
     if (!(error instanceof ScheduledTaskApiError) || error.status !== 409)
       return "Couldn't start the run";
-    const target = task.managedBy === undefined ? factoryWatcherTarget(task.prompt) : null;
+    const target = task.managedBy ? null : factoryWatcherTarget(task.prompt);
     const binding = target
       ? queryClient
           .getQueryData<SlackLink[]>([...factoryKeys.slackLinks(target.projectId), "watchers"])

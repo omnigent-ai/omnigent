@@ -4313,6 +4313,23 @@ function managedWatcherRow(provider: (typeof WATCHER_PROVIDERS)[number]) {
   };
 }
 
+function staleSlackWatcher() {
+  const row = managedWatcherRow("slack");
+  return {
+    row: {
+      ...row,
+      prompt: row.prompt
+        .replaceAll("1".repeat(32), PROJECT_ID)
+        .replaceAll("2".repeat(32), "a".repeat(32)),
+      managed_by: null,
+    },
+    link: {
+      ...slackLink("a".repeat(32), "C0FACTORY", "stale"),
+      manager_task_id: "other-watcher",
+    },
+  };
+}
+
 function connectionRule(
   provider: ConnectionRuleProvider,
   manager = false,
@@ -4489,18 +4506,9 @@ it.each(WATCHER_PROVIDERS)("locks the %s watcher in project automations", async 
   const server = serve();
   server.taskRows = [
     {
-      ...sourceAutomation(),
+      ...managedWatcherRow(provider),
       id: "project-watcher",
       name: "Project watcher",
-      managed_by: {
-        kind: "connection_rule",
-        project_id: PROJECT_ID,
-        connection_id: "connection-1",
-        provider,
-        watcher: "current",
-        slack_channel_id: null,
-        run_blocked_reason: null,
-      },
     },
   ];
   mount(
@@ -4613,75 +4621,27 @@ it.each(["later", "missing", "ordinary"])("pages Slack channel links: %s", async
 });
 
 // Missing ownership metadata must use the binding, including its pause and repair locks.
-it("keeps an older-server Slack watcher locked through list and direct detail", async () => {
-  const binding = {
-    ...slackLink("a".repeat(32), "C0FACTORY", "legacy"),
-    manager_task_id: "legacy-watcher",
-    desired_state: "paused" as const,
-    manager_operation_pending: true,
-  };
-  const server = serve({ links: [binding] });
-  server.taskRows = [
-    {
-      ...sourceAutomation(),
-      ...factorySlackManager,
-      id: "legacy-watcher",
-      name: "Legacy watcher",
-      timezone: "UTC",
-      prompt: factorySlackManager.prompt
-        .replaceAll("1".repeat(32), PROJECT_ID)
-        .replaceAll("2".repeat(32), "a".repeat(32)),
-    },
-  ];
-  const view = mount(
-    <SidebarDataProvider>
-      <TasksPage />
-    </SidebarDataProvider>,
-    "/tasks",
-    CONNECTIONS_INFO,
-  );
-  await screen.findByTestId("scheduled-task-row");
-  await waitFor(() => expect(view.client.isFetching()).toBe(0));
-  fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
-  for (const id of ["task-edit", "task-delete", "task-pause-toggle", "task-run-now"]) {
-    expect(screen.getByTestId(id)).toHaveAttribute("aria-disabled", "true");
-    fireEvent.click(screen.getByTestId(id));
-  }
-  view.unmount();
-  mount(
-    <SidebarDataProvider>
-      <Routes>
-        <Route path="/tasks/:taskId" element={<TaskDetailPage />} />
-      </Routes>
-    </SidebarDataProvider>,
-    "/tasks/legacy-watcher",
-    CONNECTIONS_INFO,
-  );
-  await screen.findByText("No runs yet.");
-  for (const id of [
-    "task-detail-edit",
-    "task-detail-delete",
-    "task-detail-pause-toggle",
-    "task-detail-run-now",
-  ]) {
-    expect(screen.getByTestId(id)).toBeDisabled();
-    fireEvent.click(screen.getByTestId(id));
-  }
-  expect(server.requests).toContain(`GET ${LINKS}`);
-  expect(server.requests.filter((request) => /^(POST|PATCH|DELETE) /.test(request))).toEqual([]);
-});
-
-// Explicitly ordinary ownership overrides provider markers on a newer server.
-it.each(WATCHER_PROVIDERS)(
-  "keeps an explicitly ordinary %s automation editable",
-  async (provider) => {
-    const server = serve();
-    const row = managedWatcherRow(provider);
+it.each(["omitted", "null"] as const)(
+  "keeps a Slack watcher locked through list and direct detail when managed_by is %s",
+  async (ownership) => {
+    const binding = {
+      ...slackLink("a".repeat(32), "C0FACTORY", "legacy"),
+      manager_task_id: "legacy-watcher",
+      desired_state: "paused" as const,
+      manager_operation_pending: true,
+    };
+    const server = serve({ links: [binding] });
     server.taskRows = [
       {
-        ...row,
-        prompt: provider === "slack" ? row.prompt : sourceAutomation(false, provider).prompt,
-        managed_by: null,
+        ...sourceAutomation(),
+        ...factorySlackManager,
+        id: "legacy-watcher",
+        name: "Legacy watcher",
+        timezone: "UTC",
+        ...(ownership === "null" ? { managed_by: null } : {}),
+        prompt: factorySlackManager.prompt
+          .replaceAll("1".repeat(32), PROJECT_ID)
+          .replaceAll("2".repeat(32), "a".repeat(32)),
       },
     ];
     const view = mount(
@@ -4694,14 +4654,56 @@ it.each(WATCHER_PROVIDERS)(
     await screen.findByTestId("scheduled-task-row");
     await waitFor(() => expect(view.client.isFetching()).toBe(0));
     fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
-    for (const id of ["task-edit", "task-delete", "task-pause-toggle"]) {
-      expect(screen.getByTestId(id)).not.toHaveAttribute("aria-disabled");
+    for (const id of ["task-edit", "task-delete", "task-pause-toggle", "task-run-now"]) {
+      expect(screen.getByTestId(id)).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(screen.getByTestId(id));
     }
-    fireEvent.click(screen.getByTestId("task-edit"));
-    expect(await screen.findByTestId("task-name-input")).toHaveValue(row.name);
-    expect(server.requests.filter((request) => request.includes("/slack/links"))).toEqual([]);
+    view.unmount();
+    mount(
+      <SidebarDataProvider>
+        <Routes>
+          <Route path="/tasks/:taskId" element={<TaskDetailPage />} />
+        </Routes>
+      </SidebarDataProvider>,
+      "/tasks/legacy-watcher",
+      CONNECTIONS_INFO,
+    );
+    await screen.findByText("No runs yet.");
+    for (const id of [
+      "task-detail-edit",
+      "task-detail-delete",
+      "task-detail-pause-toggle",
+      "task-detail-run-now",
+    ]) {
+      expect(screen.getByTestId(id)).toBeDisabled();
+      fireEvent.click(screen.getByTestId(id));
+    }
+    expect(server.requests).toContain(`GET ${LINKS}`);
+    expect(server.requests.filter((request) => /^(POST|PATCH|DELETE) /.test(request))).toEqual([]);
   },
 );
+
+it("keeps a Slack-marked automation editable when its link names another watcher", async () => {
+  const { row, link } = staleSlackWatcher();
+  const server = serve({ links: [link] });
+  server.taskRows = [row];
+  const view = mount(
+    <SidebarDataProvider>
+      <TasksPage />
+    </SidebarDataProvider>,
+    "/tasks",
+    CONNECTIONS_INFO,
+  );
+  await screen.findByTestId("scheduled-task-row");
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
+  for (const id of ["task-edit", "task-delete", "task-pause-toggle"]) {
+    expect(screen.getByTestId(id)).not.toHaveAttribute("aria-disabled");
+  }
+  fireEvent.click(screen.getByTestId("task-edit"));
+  expect(await screen.findByTestId("task-name-input")).toHaveValue(row.name);
+  expect(server.requests).toContain(`GET ${LINKS}`);
+});
 
 // A conflict explains connection policy and refreshes existing observers without per-row reads.
 it.each(
@@ -4809,6 +4811,9 @@ it.each(["unavailable", "network", "malformed", "unclassified404", "detail404"] 
     expect(
       await screen.findByText("Couldn't load connection details. Please retry."),
     ).toBeVisible();
+    expect(
+      screen.queryByText("This server may need an update to show connection details.") !== null,
+    ).toBe(failure === "unclassified404" || failure === "detail404");
     await waitFor(() => expect(view.client.isFetching()).toBe(0));
     expect(screen.getByLabelText("Connection route")).toHaveTextContent("connection=connection-1");
     expect(screen.queryByText("This connection no longer exists.")).toBeNull();
@@ -5035,14 +5040,14 @@ it.each(
 )(
   "explains a refused $action on $surface for an unmanaged watcher",
   async ({ surface, action }) => {
-    const server = serve();
+    const { row, link } = staleSlackWatcher();
+    const server = serve({ links: [link] });
     const message = "This automation is managed by a connection. Use Connections to manage it.";
     server.taskActionConflict = message;
     server.runConflict = message;
     server.taskRows = [
       {
-        ...managedWatcherRow("slack"),
-        managed_by: null,
+        ...row,
         state: action === "resume" ? "paused" : "active",
       },
     ];
