@@ -34,9 +34,11 @@ if TYPE_CHECKING:
 _ARCHIVE_CONCURRENCY = 32
 
 
-def project_fence_options(factory: FactoryRuntime | None) -> ProjectFenceOptions:
-    """Pass the live owner gate to the store only while Factory may be enabled."""
-    if factory is not None and factory.may_be_enabled():
+def project_fence_options(
+    factory: FactoryRuntime | None, caller_id: str | None
+) -> ProjectFenceOptions:
+    """Keep off callers dark; check the destination owner under its store lock."""
+    if factory is not None and factory.may_be_enabled() and factory.enabled_for(caller_id):
         return {"fence_project": factory.enabled_for}
     return {}
 
@@ -227,7 +229,12 @@ async def cleanup_descendant_stop_confirmed(
         if await _query_host_runner_status(connection, registry, owner.runner_id) == "dead":
             return registry.get(owner.host_id) is connection
     return (
-        await query_session_stop_status(target, conversation_store, registry, ancestry=ancestry)
+        await query_session_stop_status(
+            owner if target.runner_id is None else target,
+            conversation_store,
+            registry,
+            ancestry=ancestry,
+        )
         == "stopped"
     )
 

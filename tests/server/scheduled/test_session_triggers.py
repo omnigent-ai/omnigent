@@ -1500,15 +1500,16 @@ def test_cleanup_event_reads_only_matching_trigger_labels(stores: _Stores, db_ur
     assert all(".key in (" in sql for sql in reads), reads
 
 
+@pytest.mark.parametrize("bounded_labels", [False, True])
 def test_cleanup_event_rechecks_edited_trigger_during_hold(
-    stores: _Stores, monkeypatch: pytest.MonkeyPatch
+    stores: _Stores, monkeypatch: pytest.MonkeyPatch, bounded_labels: bool
 ) -> None:
     matched = stores.task(events=["session.archived"], labels={"env": "prod"})
     excluded = stores.task(events=["session.archived"], labels={"env": "staging"})
     conv = stores.session(labels={"env": "prod", "region": "west"})
     monkeypatch.setattr(session_triggers, "BATCH_SECONDS", 600)
     future = session_triggers.notify(
-        "session.archived", conv.id, occurrence=uuid.uuid4().hex, bounded_labels=True
+        "session.archived", conv.id, occurrence=uuid.uuid4().hex, bounded_labels=bounded_labels
     )
     assert future is not None
     matched_barrier = session_triggers._submit(lambda: None)
@@ -1526,7 +1527,7 @@ def test_cleanup_event_rechecks_edited_trigger_during_hold(
     )
     session_triggers.flush(timeout=10)
     future.result(timeout=10)
-    assert stores.events(matched) == [{"type": "session.archived", "session_id": conv.id}]
+    assert stores.events(matched) == []
     assert stores.events(excluded) == []
 
 

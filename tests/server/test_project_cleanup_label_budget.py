@@ -200,6 +200,8 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
     race: str,
     sibling_child_count: int,
 ) -> None:
+    from contextlib import ExitStack
+
     import httpx
 
     from omnigent.db import current_query_name
@@ -278,6 +280,8 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
         if race == "pause":
             budget.keys_left = budget.statements_left = 0
 
+    processes = ExitStack()
+    replies: list[asyncio.Task[None]] = []
     previous_client = get_runner_client()
     try:
         async with (
@@ -332,7 +336,7 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
                 child = store.create_conversation(
                     agent_id=AGENT_ID,
                     parent_conversation_id=root,
-                    runner_id=child_runner if race == "unregistered_child" else None,
+                    runner_id=child_runner if race == "unregistered_child" else root_runner,
                 )
                 children.append(child.id)
                 if race == "unregistered_child":
@@ -345,6 +349,34 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
                             )
                         },
                     )
+                else:
+                    from omnigent.host.connect import HostProcess
+                    from omnigent.host.session_stop_tracking import SessionStopTracking
+                    from omnigent.process_logging import process_log_dir
+                    from tests._helpers.runner_lifetime import runner_lifetime_process
+
+                    unbound = await client.patch(
+                        f"/v1/sessions/{child.id}", json={"runner_id": ""}, headers=AS_ALICE
+                    )
+                    assert unbound.status_code == 200, unbound.text
+                    assert store.get_conversation(child.id).runner_id is None
+                    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "runner-state"))
+                    process = processes.enter_context(
+                        runner_lifetime_process(
+                            process_log_dir("runner"),
+                            root_runner,
+                            bootstrap=(
+                                "from omnigent.runner.lifetime_lock import "
+                                "acquire_runner_lifetime_lock\n"
+                                "acquire_runner_lifetime_lock()\n"
+                            ),
+                        )
+                    )
+                    restarted_host = HostProcess.__new__(HostProcess)
+                    restarted_host._session_stops = SessionStopTracking()
+                    restarted_host._runners = {}
+                    restarted_host._pending_runner_launches = {}
+                    restarted_host._runner_stop_tasks = set()
                 connection = SimpleNamespace(
                     host_id=host_id,
                     hello=SimpleNamespace(name="local", capabilities=[CAP_SESSION_STOP_STATUS]),
@@ -355,21 +387,34 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
                 evidence = False
                 probes = []
 
+                async def answer_restarted_status(conn, frame):
+                    status = await restarted_host._session_stop_status(
+                        frame["session_id"], frame["runner_id"]
+                    )
+                    conn.pending_session_stop_status[frame["request_id"]].set_result(
+                        {**frame, "status": status}
+                    )
+
                 def answer(conn, text):
                     frame = json.loads(text)
                     probes.append(frame)
                     if frame["kind"] == "host.runner_status":
                         conn.pending_runner_status[frame["request_id"]].set_result(
-                            {"status": "dead" if evidence else "unknown"}
-                        )
-                    elif frame["kind"] == "host.session_stop_status":
-                        conn.pending_session_stop_status[frame["request_id"]].set_result(
                             {
-                                "session_id": frame["session_id"],
-                                "runner_id": frame["runner_id"],
-                                "status": "stopped" if evidence else "unknown",
+                                "status": "dead"
+                                if evidence and race == "unregistered_child"
+                                else "unknown"
                             }
                         )
+                    elif frame["kind"] == "host.session_stop_status":
+                        if race == "runnerless_child":
+                            replies.append(
+                                asyncio.create_task(answer_restarted_status(conn, frame))
+                            )
+                        else:
+                            conn.pending_session_stop_status[frame["request_id"]].set_result(
+                                {**frame, "status": "stopped" if evidence else "unknown"}
+                            )
                     else:
                         assert frame["kind"] == "host.stop_runner"
                         conn.pending_stops[frame["request_id"]].set_result(
@@ -383,21 +428,26 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
                 )
                 monkeypatch.setattr(app.state.host_registry, "send_text", answer)
                 url = f"/v1/projects/{project}/sessions:cleanup"
-                if race == "unregistered_child":
-                    refused = await client.post(url, headers=AS_ALICE)
-                    assert refused.status_code == 409, refused.text
-                    assert refused.json()["error"]["cleanup_code"] == "partly_completed"
-                    assert refused.json()["error"]["retryable"] is True
-                    assert _COMPLETION_CERTIFICATE_LABEL not in store.get_conversation(root).labels
-                    assert store.get_conversation(root).project_id == project
+                refused = await client.post(url, headers=AS_ALICE)
+                assert refused.status_code == 409, refused.text
+                assert refused.json()["error"]["cleanup_code"] == "partly_completed"
+                assert refused.json()["error"]["retryable"] is True
+                assert _COMPLETION_CERTIFICATE_LABEL not in store.get_conversation(root).labels
+                assert store.get_conversation(root).project_id == project
+                if race == "runnerless_child":
+                    process.kill()
+                    await asyncio.to_thread(process.wait, timeout=5)
+                    assert restarted_host._session_stops.status(root, root_runner) == "unknown"
                 evidence = True
                 response = await client.post(url, headers=AS_ALICE)
                 assert response.status_code == 200 and not response.json()["remaining"], (
                     response.text
                 )
-                expected_runner = child_runner if race == "unregistered_child" else root_runner
                 assert any(
-                    frame["kind"] == "host.runner_status" and frame["runner_id"] == expected_runner
+                    frame["kind"] == "host.runner_status" and frame["runner_id"] == child_runner
+                    if race == "unregistered_child"
+                    else frame["kind"] == "host.session_stop_status"
+                    and (frame["session_id"], frame["runner_id"]) == (root, root_runner)
                     for frame in probes
                 )
                 assert store.get_conversation(root).archived
@@ -688,6 +738,8 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
             common._session_status_cache.pop(member_id, None)
         for child_id in children:
             common._session_status_cache.pop(child_id, None)
+        await asyncio.gather(*replies)
+        processes.close()
         app.state.factory.close()
 
 

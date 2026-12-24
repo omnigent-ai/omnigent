@@ -17145,7 +17145,7 @@ async def _create_session_from_existing_agent(
                     git_branch=git_branch,
                     terminal_launch_args=validated_launch_args,
                     project_id=project_id,
-                    **project_fence_options(factory),
+                    **project_fence_options(factory, user_id),
                     labels=initial_labels or None,
                     model_override=model_override,
                     reasoning_effort=reasoning_effort,
@@ -17178,7 +17178,7 @@ async def _create_session_from_existing_agent(
                     body.sibling_source_id,
                     conv.id,
                     user_id=user_id,
-                    **project_fence_options(factory),
+                    **project_fence_options(factory, user_id),
                 )
                 conv = (
                     await asyncio.to_thread(conversation_store.get_conversation, conv.id)
@@ -17699,7 +17699,7 @@ def _create_session_from_bundle(
                 inference_snapshot=inference_snapshot,
                 inference_model=inference_model,
                 git_branch=git_branch,
-                **project_fence_options(factory),
+                **project_fence_options(factory, created_by),
             )
 
     agent_id = generate_agent_id()
@@ -17725,7 +17725,7 @@ def _create_session_from_bundle(
         inference_model=inference_model,
         git_branch=git_branch,
         created_by=created_by,
-        **project_fence_options(factory),
+        **project_fence_options(factory, created_by),
     )
 
 

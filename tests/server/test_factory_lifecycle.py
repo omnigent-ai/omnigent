@@ -1050,8 +1050,8 @@ async def test_project_delete_rechecks_tickets_before_removing_other_data(
         insert_ticket(target)
         return remaining
 
-    def insert_after_prepare(project: Project) -> bool:
-        ready = prepare(project)
+    def insert_after_prepare(project: Project, *, require_empty: bool = False) -> bool:
+        ready = prepare(project, require_empty=require_empty)
         assert ready
         insert_ticket(project.id)
         return ready

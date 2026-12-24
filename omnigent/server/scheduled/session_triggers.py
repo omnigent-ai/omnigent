@@ -1322,18 +1322,24 @@ def _record_for_task(
         {conv.id: conv, root.id: root} if conversations is None else conversations
     )
 
-    known_labels: dict[str, str] = {}
-    fetched_keys = {SCHEDULED_TASK_ORIGIN_LABEL_KEY, CREATED_BY_SESSION_LABEL_KEY}
-    if bounded_labels:
-        known_labels = {key: conv.labels[key] for key in fetched_keys if key in conv.labels}
+    known_labels: dict[str, str] | None = None
+    snapshot_keys: set[str] = set()
 
     def matches(task: ScheduledTask, config: SessionTriggerConfig) -> bool:
+        nonlocal known_labels
         candidate = conv
-        if bounded_labels and config.labels:
-            missing = tuple(key for key in config.labels if key not in fetched_keys)
-            if missing:
-                known_labels.update(wiring.conversation_store.get_labels(conv.id, missing))
-                fetched_keys.update(missing)
+        if bounded_labels:
+            required_keys = tuple(config.labels or ())
+            if known_labels is None:
+                snapshot_keys.update(required_keys)
+                known_labels = (
+                    wiring.conversation_store.get_labels(conv.id, required_keys)
+                    if required_keys
+                    else {}
+                )
+            # An edited filter cannot combine this snapshot with later label values.
+            if not snapshot_keys.issuperset(required_keys):
+                return False
             candidate = replace(conv, labels=known_labels)
         if event.type not in config.events or not config.matches(event.type, candidate, root):
             return False

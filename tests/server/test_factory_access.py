@@ -177,15 +177,42 @@ async def _level(client: httpx.AsyncClient, session_id: str) -> int | None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("features", "opted_in"),
-    [("", True), ("factory", False)],
-    ids=["flag-off", "flag-on-project-not-opted-in"],
+    [("", True), ("factory", False), ("per-user-off", True)],
+    ids=["flag-off", "flag-on-project-not-opted-in", "per-user-owner-off"],
 )
 async def test_gated_off_sharing_asks_no_provider_and_runs_no_factory_query(
     runtime_init: None, db_uri: str, tmp_path: Path, features: str, opted_in: bool
 ) -> None:
-    app, provider = _app(db_uri, tmp_path, features)
+    class PerUserFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return self.enabled_for(feature, current_user_id())
+
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return feature is Feature.FACTORY and user_id == BOB
+
+    app, provider = _app(
+        db_uri, tmp_path, PerUserFlags() if features == "per-user-off" else features
+    )
     async with _client(app) as client:
         session_id, project_id = await _seed(db_uri, client, opted_in=opted_in, level=LEVEL_EDIT)
+        if features == "per-user-off":
+            from omnigent.server.project_session_cleanup import project_fence_options
+
+            factory = app.state.factory
+            assert factory.may_be_enabled() and not factory.enabled_for(ALICE)
+            store = SqlAlchemyConversationStore(db_uri)
+            missing_project = "f" * 32
+            with recorded_statements(db_uri, own_work_only=True) as main_statements:
+                assert store.set_conversation_project(session_id, missing_project)
+            assert store.set_conversation_project(session_id, project_id)
+            with recorded_statements(db_uri, own_work_only=True) as off_statements:
+                assert store.set_conversation_project(
+                    session_id, missing_project, **project_fence_options(factory, ALICE)
+                )
+            assert off_statements == main_statements
+            assert not any("FROM projects" in sql for sql in off_statements)
+            assert store.get_conversation(session_id).project_id == missing_project
+            assert store.set_conversation_project(session_id, project_id)
         with _statements(db_uri) as statements:
             alice_sessions = await client.get("/v1/sessions", headers=AS_ALICE)
             observed = [
