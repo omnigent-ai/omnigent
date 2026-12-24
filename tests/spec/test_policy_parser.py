@@ -36,6 +36,7 @@ from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
     FunctionPolicySpec,
 )
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEYS
 
 
 def _yaml(text: str) -> Any:
@@ -744,6 +745,8 @@ policies:
     "key",
     [
         TURN_LEVEL_CAP_LABEL,
+        *sorted(PROJECT_IDENTITY_LABEL_KEYS),
+        "Omnigent.Project_Identity_Id",
         CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
         FOREIGN_INPUT_LABEL_KEY,
         # Every key under the Chrome browser's prefix, in any letter case.

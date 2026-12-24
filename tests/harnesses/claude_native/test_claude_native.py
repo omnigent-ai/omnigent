@@ -2106,7 +2106,9 @@ def test_local_run_persists_launch_state_on_fresh_session(
         return True
 
     monkeypatch.chdir(workspace)
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 12345)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (12345, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -2217,7 +2219,9 @@ def test_run_with_local_server_threads_raw_instructions_to_prepare_terminal_fres
         return True
 
     monkeypatch.chdir(workspace)
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 12346)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (12346, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -2304,7 +2308,9 @@ def test_run_with_local_server_threads_raw_instructions_to_prepare_terminal_cold
         return True
 
     monkeypatch.chdir(workspace)
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 12347)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (12347, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -2401,7 +2407,9 @@ def test_local_resume_does_not_print_redundant_resume_hint(
         del attach_url, headers, terminal_gone_probe
         return True
 
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 12346)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (12346, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -2557,6 +2565,7 @@ async def test_prepare_daemon_terminal_reports_progress_steps(
         bridge_id: str | None,
         claude_args: tuple[str, ...] = (),
         terminal_launch_args: list[str] | None = None,
+        project_id: str | None = None,
     ) -> str:
         """
         Return a fresh session id and assert persisted launch args.
@@ -2567,6 +2576,7 @@ async def test_prepare_daemon_terminal_reports_progress_steps(
         :param claude_args: Launch args the effort stamp reads.
         :param terminal_launch_args: Claude launch args persisted on
             the session for the runner to apply.
+        :param project_id: Project the launch files the session in.
         :returns: Fixed conversation id.
         """
         del client
@@ -2574,6 +2584,7 @@ async def test_prepare_daemon_terminal_reports_progress_steps(
         assert bridge_id is None
         assert claude_args == ("--print", "hi")
         assert terminal_launch_args == ["--print", "hi"]
+        assert project_id == "proj_factory"
         return "conv_daemon_progress"
 
     async def fake_wait_for_host_online(
@@ -2694,6 +2705,7 @@ async def test_prepare_daemon_terminal_reports_progress_steps(
         host_id="host_progress",
         workspace="/workspace",
         startup_progress=progress,
+        project_id="proj_factory",
     )
 
     assert prepared.session_id == "conv_daemon_progress"
@@ -6790,6 +6802,101 @@ async def test_resolve_cold_resume_args_replaces_existing_local_claude_transcrip
     assert [record["message"]["content"] for record in records] == ["fresh Omnigent text"]
 
 
+_CLI_SIDE_CHAT_SESSION_ID = "5cdbea97a2fb0c659bc09605401e2bb2"
+
+
+@pytest.mark.parametrize("is_side_chat", [True, False], ids=["side-chat", "main-chat"])
+@pytest.mark.asyncio
+async def test_resolve_cold_resume_args_fences_side_chat_history_on_the_cli_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    is_side_chat: bool,
+) -> None:
+    """
+    A side chat resumed through the CLI gets the same reference-only boundary as the runner path.
+
+    The copied parent item sits before the side question. The rebuilt transcript
+    must place one hidden boundary record between them. A main chat gets none.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param tmp_path: Temporary directory isolating Claude project state.
+    :param is_side_chat: Whether the conversation carries the side-chat label.
+    """
+    from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS
+    from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    projects = tmp_path / "claude-projects"
+    session_id = _CLI_SIDE_CHAT_SESSION_ID
+    labels = {"omnigent.wrapper": "claude-code-native-ui"}
+    if is_side_chat:
+        labels[SIDE_CHAT_LABEL_KEY] = "1"
+    history = [
+        {
+            "id": "5cdbea97a2fb0000",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Run the migration next."}],
+        },
+        {
+            "id": "fb499e6b60525e56af49eff99a44dedf",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Side question"}],
+        },
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        """
+        Serve the conversation snapshot and its item history.
+
+        :param request: Incoming mock HTTP request.
+        :returns: Mock Omnigent response.
+        """
+        if request.url.path == f"/v1/sessions/{session_id}":
+            return httpx.Response(
+                200,
+                json=_conversation_response_body(
+                    labels=labels,
+                    external_session_id="claude-uuid-abc",
+                ),
+            )
+        if request.url.path == f"/v1/sessions/{session_id}/items":
+            return httpx.Response(200, json=_items_response_body(history))
+        raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+    monkeypatch.chdir(workspace)
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", projects)
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        args = await claude_native._resolve_cold_resume_args(client, session_id)
+
+    assert args == ("--resume", "claude-uuid-abc")
+    transcript_path = (
+        projects
+        / claude_native._sanitize_claude_project_name(str(workspace.resolve()))
+        / "claude-uuid-abc.jsonl"
+    )
+    records = [
+        json.loads(line)
+        for line in transcript_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    expected = [
+        ("Run the migration next.", False),
+        *([(SIDE_REFERENCE_ONLY_INSTRUCTIONS, True)] if is_side_chat else []),
+        ("Side question", False),
+    ]
+    assert [
+        (record["message"]["content"], record.get("isMeta") is True) for record in records
+    ] == expected
+    assert [record["parentUuid"] for record in records] == [
+        None,
+        *(record["uuid"] for record in records[:-1]),
+    ]
+
+
 @pytest.mark.parametrize("resume_cost_usd", [1.25, None], ids=["cost", "no-cost"])
 @pytest.mark.asyncio
 async def test_ensure_local_claude_resume_transcript_restores_the_session_cost(
@@ -7063,6 +7170,41 @@ def test_resume_copy_id_is_fresh_while_a_live_claude_has_the_copy_open(
         holder.wait()
 
     assert fresh_copy not in {stable_copy, "claude-uuid-abc"}
+
+
+def test_resume_copy_id_is_distinct_while_an_interactive_pane_holds_the_session(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A pane that has the native id open, as a rewind's continuation does, keeps its file.
+
+    Rewind leaves the source and the continuation on one native id. Resuming the source
+    then has to rebuild into another id, and an id no live Claude holds resumes in place.
+    """
+    config_dir = tmp_path / "claude-config"
+    sessions = config_dir / "sessions"
+    sessions.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
+    assert (
+        claude_native._claude_resume_session_id("claude-uuid-abc", session_id="conv_abc")
+        == "claude-uuid-abc"
+    )
+    pane = subprocess.Popen(["sleep", "30"])
+    try:
+        (sessions / f"{pane.pid}.json").write_text(
+            json.dumps({"sessionId": "claude-uuid-abc", "kind": "interactive"}), encoding="utf-8"
+        )
+        resumed = claude_native._claude_resume_session_id("claude-uuid-abc", session_id="conv_abc")
+    finally:
+        pane.kill()
+        pane.wait()
+
+    assert resumed not in {"", "claude-uuid-abc"}
+    assert (
+        claude_native._claude_resume_session_id("claude-uuid-abc", session_id="conv_abc")
+        == "claude-uuid-abc"
+    )
 
 
 @pytest.mark.asyncio
@@ -14780,8 +14922,13 @@ assert workflow.default_provider_for_harness is original
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_resolve_native_claude_config_connect_broker_fallback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("role_model", "stale_catalog"),
+    [(None, False), ("system.ai.claude-sonnet-5", False), (None, True)],
+    ids=["no-model", "role-model", "stale-catalog"],
+)
+async def test_resolve_native_claude_config_connect_broker_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role_model: str | None, stale_catalog: bool
 ) -> None:
     """A managed connect host (host-only [omnigent] profile + broker sidecar) routes
     native Claude Code through the workspace gateway with a broker-minted apiKeyHelper."""
@@ -14791,9 +14938,12 @@ def test_resolve_native_claude_config_connect_broker_fallback(
     cfg = tmp_path / ".databrickscfg"
     monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg))
     monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
-    workspace_url = "https://ws.cloud.databricks.com"
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.com",)
+    )
+    workspace_url = "https://workspace.example.com"
     dc._write_profile(cfg, workspace_url)
-    dc._write_sidecar(cfg, "https://srv", "hid", "launch-tok", workspace_url)
+    dc._write_sidecar(cfg, "https://server.example.com", "host", "example-token", workspace_url)
 
     config = claude_native.resolve_native_claude_config(spec=None, refresh_models=False)
 
@@ -14808,18 +14958,93 @@ def test_resolve_native_claude_config_connect_broker_fallback(
     ]
     assert config.api_key_helper is not None
     assert "omnigent.host.databricks_credential token" in config.api_key_helper
-    # Model comes from the catalog default (stubbed by _stub_catalog_default).
-    assert config.model == "catalog-databricks-claude-default"
+    from omnigent.factory.session_overlay import identity_create_fields
+    from omnigent.runner.native.orchestration import _build_claude_native_base_args
+
+    fields = identity_create_fields({"model": role_model} if role_model else {}, explicit=())
+    bridge_dir = _test_bridge_dir(tmp_path, monkeypatch)
+    if stale_catalog:
+        from dataclasses import replace
+
+        from omnigent.runner.native.orchestration import (
+            _auto_create_claude_terminal,
+            _cancel_auto_forwarder_task,
+        )
+        from tests.runner.test_app_sessions_native_terminals_autocreate import (
+            _RecordingClaudeRegistry,
+            _seed_claude_catalog,
+        )
+
+        config = replace(
+            config,
+            env={**config.env, "ANTHROPIC_MODEL": "system.ai.claude-sonnet-5"},
+            catalog_stale=True,
+        )
+        assert config.require_model
+        monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "catalog"))
+        # Failed discovery marks even a recently stored catalog stale.
+        _seed_claude_catalog(
+            [{"id": "opus", "model": "claude-opus-5", "isDefault": True}],
+            config,
+            stale=False,
+        )
+        monkeypatch.setenv("RUNNER_SERVER_URL", "https://server.example.com")
+        captured = {}
+
+        async def resolve_config():
+            return config
+
+        async with httpx.AsyncClient(
+            base_url="https://server.example.com",
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json={"labels": {}})
+            ),
+        ) as client:
+            try:
+                await _auto_create_claude_terminal(
+                    "example-session",
+                    _RecordingClaudeRegistry(captured),
+                    lambda *_args: None,
+                    server_client=client,
+                    resolve_launch_config=resolve_config,
+                    auth_token_factory=lambda: None,
+                )
+            finally:
+                await _cancel_auto_forwarder_task("example-session")
+        assert "--model" not in captured["spec"].args
+        assert captured["spec"].env["ANTHROPIC_MODEL"] == "system.ai.claude-sonnet-5"
+        return
+    args = _build_claude_native_base_args(
+        reasoning_effort=None,
+        model_override=fields.get("model_override"),
+        terminal_launch_args=None,
+    )
+    if role_model is None:
+        with pytest.raises(click.ClickException, match="No Claude model is configured"):
+            claude_native._claude_terminal_request(
+                args, command="claude", bridge_dir=bridge_dir, claude_config=config
+            )
+    else:
+        request = claude_native._claude_terminal_request(
+            args, command="claude", bridge_dir=bridge_dir, claude_config=config
+        )
+        launched_args = request["spec"]["args"]
+        assert launched_args[launched_args.index("--model") + 1] == role_model
 
 
-@pytest.mark.parametrize("gateway", [False, True])
-def test_connect_fallback_prefers_ucode_state(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gateway: bool
+@pytest.mark.parametrize(
+    ("gateway", "env_only"),
+    [(False, False), (True, False), (True, True)],
+    ids=["serving-route", "gateway-route", "env-only"],
+)
+def test_connect_broker_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gateway: bool, env_only: bool
 ) -> None:
     """When ucode has populated ~/.ucode/state.json for the connected workspace,
     the managed-connect config uses ucode's base URL and discovered served model,
     while still minting the bearer through our own broker apiKeyHelper."""
     _isolate_to_connect_fallback(monkeypatch)
+    monkeypatch.delenv("OMNIGENT_DATABRICKS_GATEWAY_MODEL", raising=False)
     from omnigent.host import databricks_credential as dc
     from omnigent.onboarding.ucode_state import UcodeAgentState, UcodeWorkspaceState
 
@@ -14836,11 +15061,12 @@ def test_connect_fallback_prefers_ucode_state(
         workspace_url=workspace_url,
         agents={
             "claude": UcodeAgentState(
-                model="system.ai.claude-sonnet-4-6",
+                model=None if env_only else "system.ai.claude-sonnet-4-6",
                 env={
                     "ANTHROPIC_BASE_URL": base_url,
                     "ANTHROPIC_CUSTOM_HEADERS": "User-Agent: ucode/0.1.0 claude/2.1.0",
                     "CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "0",
+                    **({"ANTHROPIC_MODEL": "system.ai.claude-sonnet-4-6"} if env_only else {}),
                 },
             )
         },
@@ -14869,6 +15095,18 @@ def test_connect_fallback_prefers_ucode_state(
     # But the bearer is still our own broker command, not ucode's.
     assert config.api_key_helper is not None
     assert "omnigent.host.databricks_credential token" in config.api_key_helper
+
+    if env_only:
+        body = claude_native._claude_terminal_request(
+            (),
+            command="claude",
+            bridge_dir=_test_bridge_dir(tmp_path, monkeypatch),
+            claude_config=config,
+        )
+        spec = body["spec"]
+        assert isinstance(spec, dict)
+        args = spec["args"]
+        assert args[args.index("--model") + 1] == "system.ai.claude-sonnet-4-6"
 
 
 def test_connect_fallback_rejects_ucode_base_url_off_workspace_host(

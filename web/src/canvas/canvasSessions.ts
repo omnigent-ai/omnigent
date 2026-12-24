@@ -15,7 +15,11 @@ import {
   type ConversationsPage,
 } from "@/hooks/useConversations";
 import { isAdminViewEnabled } from "@/lib/adminView";
-import { getOmnigentPollIntervals, getOmnigentServerIdentity } from "@/lib/host";
+import {
+  getOmnigentPollIntervals,
+  getOmnigentServerIdentity,
+  withHostBackgroundTask,
+} from "@/lib/host";
 import { authenticatedFetch, getCurrentUserId, resolveIdentity } from "@/lib/identity";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { sessionVisibility } from "@/lib/sessionVisibility";
@@ -143,7 +147,6 @@ function sessionSignature(sessions: readonly Conversation[]): string {
         row.parent_session_id,
         row.owner,
         row.permission_level,
-        row.labels?.omni_project,
       ].join("\0"),
     )
     .join("\x01");
@@ -321,8 +324,7 @@ function sameCard(left: Conversation, right: Conversation): boolean {
     (left.archived ?? false) === (right.archived ?? false) &&
     left.parent_session_id === right.parent_session_id &&
     left.owner === right.owner &&
-    left.permission_level === right.permission_level &&
-    left.labels?.omni_project === right.labels?.omni_project
+    left.permission_level === right.permission_level
   );
 }
 
@@ -514,17 +516,21 @@ export function useCanvasSessions(): CanvasSessions {
       Math.round(CONNECTED_STREAM_REFETCH_INTERVAL_MS / pollIntervalMs),
     );
     let tick = 0;
-    const timer = setInterval(() => {
-      tick += 1;
-      if (sessionUpdatesSocket.isConnected() && tick % connectedTickStride !== 0) return;
-      refreshIfVisible();
-    }, pollIntervalMs);
-    window.addEventListener("focus", refreshOnReturn);
-    document.addEventListener("visibilitychange", refreshOnReturn);
+    const timer = setInterval(
+      withHostBackgroundTask("poll", () => {
+        tick += 1;
+        if (sessionUpdatesSocket.isConnected() && tick % connectedTickStride !== 0) return;
+        refreshIfVisible();
+      }),
+      pollIntervalMs,
+    );
+    const refreshOnFocus = withHostBackgroundTask("focus_refresh", refreshOnReturn);
+    window.addEventListener("focus", refreshOnFocus);
+    document.addEventListener("visibilitychange", refreshOnFocus);
     return () => {
       clearInterval(timer);
-      window.removeEventListener("focus", refreshOnReturn);
-      document.removeEventListener("visibilitychange", refreshOnReturn);
+      window.removeEventListener("focus", refreshOnFocus);
+      document.removeEventListener("visibilitychange", refreshOnFocus);
     };
   }, [awaitingStoredIdentity, pollIntervalMs, refresh]);
 

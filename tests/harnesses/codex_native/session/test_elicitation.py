@@ -13,6 +13,7 @@ import pytest
 
 from omnigent.harnesses.codex_native import forwarder as codex_native_forwarder
 from omnigent.harnesses.codex_native.elicitation import codex_elicitation_id
+from tests._helpers.child_questions import question_family
 from tests.harnesses.codex_native.session._support import (
     _agent_message_event,
     _completed_event,
@@ -1213,3 +1214,64 @@ def test_forwarder_closes_codex_async_questions_the_tui_queue_clears(
         ) < server_log.index(f"cancelled async_question:call-async-1:{index}")
     assert _user_messages(posted_events) == []
     assert fake_client.requests == []
+
+
+@pytest.mark.asyncio
+async def test_parent_answer_reaches_codex_question_request(db_uri: str) -> None:
+    async with question_family(db_uri, "codex-native") as family:
+        vendor = _FakeCodexAppServerClient()
+        request = asyncio.create_task(
+            codex_native_forwarder._handle_codex_elicitation_request(
+                family.client,
+                vendor,
+                session_id=family.child_id,
+                event={
+                    "id": 19,
+                    "method": "item/tool/requestUserInput",
+                    "params": {
+                        "questions": [
+                            {"id": "color", "question": "Color?", "options": [{"label": "Blue"}]}
+                        ]
+                    },
+                },
+            )
+        )
+        try:
+            await asyncio.wait_for(family.delivered.wait(), 3)
+            elicitation_id = family.deliveries[-1]["elicitation_id"]
+            assert await family.answer(content={"color": "Blue"}) == {"status": "answered"}
+            await asyncio.wait_for(request, 3)
+            assert vendor.responses == [(19, {"answers": {"color": {"answers": ["Blue"]}}})]
+            family.flags[0] = False
+            request = asyncio.create_task(
+                codex_native_forwarder._handle_codex_elicitation_request(
+                    family.client,
+                    vendor,
+                    session_id=family.child_id,
+                    event={
+                        "id": 19,
+                        "method": "item/tool/requestUserInput",
+                        "params": {"questions": [{"id": "size", "question": "Size?"}]},
+                    },
+                )
+            )
+            from omnigent.runtime import pending_elicitations
+            from tests._helpers.polling import poll_until_async
+
+            await poll_until_async(
+                lambda: pending_elicitations.lookup(
+                    elicitation_id, conversation_id=family.child_id
+                ),
+                timeout_s=3,
+            )
+            response = await family.client.post(
+                f"/v1/sessions/{family.child_id}/elicitations/{elicitation_id}/resolve",
+                json={"action": "accept", "content": {"size": "Large"}},
+            )
+            assert response.status_code == 202, response.text
+            await asyncio.wait_for(request, 3)
+            assert vendor.responses[-1] == (19, {"answers": {"size": {"answers": ["Large"]}}})
+            assert len(family.deliveries) == 1
+        finally:
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
