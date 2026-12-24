@@ -5657,7 +5657,7 @@ _TURN_END_BUDGET_STEPS: list[_Step] = [
 
 # Measured on main (before the relay had an observer) for _TURN_END_BUDGET_STEPS,
 # with the same two pins as the test below.
-_MAIN_TURN_END_STATEMENTS = 41
+_MAIN_TURN_END_STATEMENTS = 37
 
 
 @pytest.mark.asyncio
