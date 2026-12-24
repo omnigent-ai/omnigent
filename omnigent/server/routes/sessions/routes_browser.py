@@ -27,6 +27,7 @@ from omnigent.runtime import (
     session_stream,
 )
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
+from omnigent.server import browser_bridge_authority as _bridge_authority
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -134,6 +135,84 @@ def register_browser_routes(
 ) -> None:
     """Register the browser routes on router."""
 
+    async def _require_bound_runner(
+        request: Request,
+        session_id: str,
+        conversation: Conversation | None,
+        *,
+        label_keys: tuple[str, ...],
+    ) -> Conversation | None:
+        """Only the session's bound runner requests actions: its policy runs first.
+
+        Another caller is refused while the bridge authority is enforced, and only counted
+        otherwise.
+
+        :param conversation: The session as the access check read it, or ``None`` when it did
+            not read one (an admin caller, or no permission store); read here then.
+        :param label_keys: The labels the caller needs on that read, e.g. ``()``.
+        :returns: The session, for the caller to reuse instead of reading it again.
+        """
+        if conversation is None:
+            conversation = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id, label_keys=label_keys
+            )
+        if _bridge_authority.is_bound_runner(request, conversation):
+            return conversation
+        enforced = _bridge_authority.is_enforced()
+        _bridge_authority.record_unauthorized_caller(
+            _bridge_authority.ROUTE_ACTION_REQUEST, enforced=enforced
+        )
+        _logger.info(
+            "browser action_request from a caller that is not the session's bound runner: "
+            "session=%s enforced=%s",
+            session_id,
+            enforced,
+        )
+        if not enforced:
+            return conversation
+        raise OmnigentError(
+            "browser actions are requested by the session's runner",
+            code=ErrorCode.FORBIDDEN,
+        )
+
+    async def _require_session_owner(
+        user_id: str | None, session_id: str, route: str, conversation: Conversation | None
+    ) -> None:
+        """Only the owner's app claims and resolves actions: they run in the owner's browser.
+
+        Another caller is refused while the bridge authority is enforced, and only counted
+        otherwise.
+        """
+        if _bridge_authority.single_owner(permission_store):
+            return
+        if conversation is None:
+            # Ownership is decided on the root session's id, so no labels are needed.
+            conversation = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id, label_keys=()
+            )
+        if await asyncio.to_thread(
+            _bridge_authority.is_owner,
+            user_id,
+            conversation,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+        ):
+            return
+        enforced = _bridge_authority.is_enforced()
+        _bridge_authority.record_unauthorized_caller(route, enforced=enforced)
+        _logger.info(
+            "browser %s from a caller that is not the session owner: session=%s enforced=%s",
+            route,
+            session_id,
+            enforced,
+        )
+        if not enforced:
+            return
+        raise OmnigentError(
+            "browser actions are claimed and resolved by the session owner",
+            code=ErrorCode.FORBIDDEN,
+        )
+
     @router.post(
         "/sessions/{session_id}/browser/action_request",
         # Internal embedded-browser flow — hidden from the public API reference.
@@ -182,6 +261,10 @@ def register_browser_routes(
             label_keys=_MAC_CHROME_SESSION_LABEL_KEYS if stamped else None,
             ancestry=ancestry,
         )
+        session_labels = _MAC_CHROME_SESSION_LABEL_KEYS if stamped else ()
+        runner_session = await _require_bound_runner(
+            request, session_id, access.conversation, label_keys=session_labels
+        )
         action = body.get("action")
         args = body.get("args")
         if not isinstance(action, str) or not action:
@@ -194,13 +277,8 @@ def register_browser_routes(
         mac_chrome = False
         binding = None
         if stamped:
-            # Read once: the authorization's row, or (for admins and servers without
-            # permissions, which don't return one) a fetch with the same labels.
-            conversation = access.conversation or await asyncio.to_thread(
-                conversation_store.get_conversation,
-                session_id,
-                label_keys=_MAC_CHROME_SESSION_LABEL_KEYS,
-            )
+            # Read once: the row the access or runner check already read, with these labels.
+            conversation = runner_session
             # Editors, admins and other sessions' agents can reach this route too; the
             # result of an owner's signed-in Chrome must go only to the owner's runner.
             cache = {**(ancestry or {})}
@@ -385,6 +463,11 @@ def register_browser_routes(
                     return {"claimed": False, "refused": refusal.value}
                 return {"claimed": False, "declined": True}
         else:
+            # An embedded claim runs in the owner's browser, so only the owner's app may take it.
+            # Checked before the head start, so a refused claim waits for nothing.
+            await _require_session_owner(
+                user_id, session_id, _bridge_authority.ROUTE_ACTION_CLAIM, access.conversation
+            )
             mac_action = _mac_chrome_action(session_id, action_id)
             remaining = (
                 mac_action.head_start_ends_at - asyncio.get_running_loop().time()
@@ -530,8 +613,11 @@ def register_browser_routes(
             mismatched claim token or an owner mismatch.
         """
         user_id = _get_user_id(request, auth_provider)
-        await _require_access_and_level(
+        access = await _require_access_and_level(
             user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
+        )
+        await _require_session_owner(
+            user_id, session_id, _bridge_authority.ROUTE_ACTION_RESULT, access.conversation
         )
         claim_token = body.get("claim_token")
         expected = _browser_action_claims.get(action_id)

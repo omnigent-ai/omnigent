@@ -615,6 +615,20 @@ def live_runner_id() -> str:
     return _live_runner_state["runner_id"]
 
 
+def live_runner_binding_token(runner_id: str) -> str:
+    """
+    Return the tunnel binding token of the live E2E runner.
+
+    Requests that stand in for the runner (for example a browser action request)
+    send it in the runner tunnel token header.
+
+    :param runner_id: The ``live_runner_id`` fixture value, which creates the token.
+    :returns: The binding token, e.g. ``"kD3...x9"``.
+    """
+    assert _live_runner_state.get("runner_id") == runner_id
+    return _live_runner_state["binding_token"]
+
+
 # Test-only policy handler modules the live server may reference from fixture agents.
 _E2E_POLICY_MODULES = [
     "omnigent._e2e_policy_callables",
