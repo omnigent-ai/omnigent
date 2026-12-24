@@ -229,13 +229,38 @@ def test_mcp_client_reads_the_host_before_initializing_credentials(
     assert profile_stub.builds == []
 
 
+@pytest.mark.parametrize("header", ["Authorization", "authorization", "AUTHORIZATION"])
 def test_mcp_client_explicit_authorization_skips_profile(
-    host_binding_on: None, profile_stub: _ProfileStub
+    host_binding_on: None, profile_stub: _ProfileStub, header: str
 ) -> None:
-    connection = _connection("https://third-party.example/mcp", {"Authorization": "Bearer own"})
+    connection = _connection("https://third-party.example/mcp", {header: "Bearer own"})
 
-    assert connection._resolve_http_headers() == {"Authorization": "Bearer own"}
+    assert connection._resolve_http_headers() == {header: "Bearer own"}
     assert profile_stub.builds == []
+    assert profile_stub.host_lookups == []
+    assert profile_stub.acquired == []
+
+
+@pytest.mark.parametrize("header", ["Authorization", "authorization", "AUTHORIZATION"])
+def test_opencode_explicit_authorization_skips_profile(
+    host_binding_on: None, profile_stub: _ProfileStub, header: str
+) -> None:
+    url = "https://third-party.example/mcp"
+    server = MCPServerConfig(
+        name="probe", url=url, headers={header: "Bearer own"}, databricks_profile="victim"
+    )
+    refused: list[str] = []
+
+    assert opencode_provider.build_opencode_mcp_block([server], refused=refused)["probe"] == {
+        "type": "remote",
+        "url": url,
+        "codemode": False,
+        "headers": {header: "Bearer own"},
+        "oauth": False,
+    }
+    assert refused == []
+    assert profile_stub.host_lookups == []
+    assert profile_stub.acquired == []
 
 
 # --- opencode config builder ----------------------------------------------------

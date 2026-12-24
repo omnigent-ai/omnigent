@@ -160,6 +160,18 @@ def databricks_bearer_url_permitted(url: str, workspace_host: str) -> bool:
     )
 
 
+def headers_carry_authorization(headers: Mapping[str, str]) -> bool:
+    """Whether explicit *headers* already authorize the request.
+
+    While the host-binding gate is on, any spelling of ``Authorization`` counts
+    (header names are case-insensitive); with the gate off only that exact
+    spelling does, as before.
+    """
+    if not mcp_databricks_auth_host_binding_enabled():
+        return "Authorization" in headers
+    return any(name.lower() == "authorization" for name in headers)
+
+
 def _require_url_on_profile_workspace(url: str | None, workspace_host: str, profile: str) -> None:
     """Refuse a profile bearer for an MCP URL off its workspace (no-op when the gate is off)."""
     if not mcp_databricks_auth_host_binding_enabled():
@@ -1358,7 +1370,7 @@ class McpServerConnection:
         """
         merged = dict(self.config.headers) if self.config.headers else {}
         # Explicit Authorization header wins — skip profile resolution entirely.
-        if self.config.databricks_profile is not None and "Authorization" not in merged:
+        if self.config.databricks_profile is not None and not headers_carry_authorization(merged):
             token = _resolve_databricks_token(self.config.databricks_profile, self.config.url)
             merged["Authorization"] = f"Bearer {token}"
         return merged or None

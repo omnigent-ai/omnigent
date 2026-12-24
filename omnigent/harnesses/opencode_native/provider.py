@@ -433,6 +433,8 @@ def build_opencode_mcp_block(
     :param refused: Receives the names of entries skipped by the host-binding gate.
     :returns: A ``mcp.servers`` map keyed by server name.
     """
+    from omnigent.tools.mcp import headers_carry_authorization
+
     block: dict[str, dict[str, object]] = {}
     for server in servers:
         name = getattr(server, "name", None)
@@ -456,7 +458,7 @@ def build_opencode_mcp_block(
                 continue
             headers = dict(getattr(server, "headers", {}) or {})
             profile = getattr(server, "databricks_profile", None)
-            if profile and "Authorization" not in headers:
+            if profile and not headers_carry_authorization(headers):
                 try:
                     token = _databricks_bearer_token(profile, url)
                 except _BearerUrlRefused:
@@ -468,7 +470,7 @@ def build_opencode_mcp_block(
             entry = {"type": "remote", "url": url, "codemode": False}
             if headers:
                 entry["headers"] = headers
-            if "Authorization" in headers:
+            if headers_carry_authorization(headers):
                 entry["oauth"] = False
         timeout = _mcp_timeout(getattr(server, "timeout", None))
         if timeout is not None:
