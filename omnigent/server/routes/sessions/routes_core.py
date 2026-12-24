@@ -382,6 +382,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_SETTLED_BY_LABEL,
     BoundedSessionOwner,
     ConversationNotFoundError,
+    SessionListCursor,
     muted_label_key,
     pinned_label_key,
     runner_seen_is_fresh,
@@ -4009,14 +4010,14 @@ def register_core_routes(
         raw_pages: list[list[Conversation]] = []
         raw_rows: dict[str, Conversation] = {}
         owners: dict[str, BoundedSessionOwner] = {}
+        cursor_positions: dict[str, SessionListCursor] = {}
         live_boundary_ids: set[str] = set()
 
-        def _owner_policy_enabled(row: Conversation) -> bool:
+        def _owner_policy_enabled(root_id: str) -> bool:
             if not scope_can_filter:
                 return False
             if permission_store is None:
                 return factory.enabled_for(None)
-            root_id = row.root_conversation_id
             if root_id not in owners:
                 owners[root_id] = conversation_store.get_session_owner_bounded(root_id)
             owner = owners[root_id]
@@ -4026,9 +4027,10 @@ def register_core_routes(
 
         def _private_cursor_query(position: str) -> str | None:
             nonlocal policy_can_filter
-            row = conversation_store.get_conversation(position, label_keys=())
-            if row is None or not _owner_policy_enabled(row):
+            row = conversation_store.get_session_list_cursor(position)
+            if row is None or not _owner_policy_enabled(row.root_conversation_id):
                 return None
+            cursor_positions[position] = row
             policy_can_filter = True
             return _cursor_fingerprint()
 
@@ -4057,6 +4059,7 @@ def register_core_routes(
                 pinned=pinned,
                 # Pins are per-user: filter to the caller's own pin key.
                 pinned_owner=user_id,
+                cursor_positions=cursor_positions,
             )
             if backwards:
                 page.data.reverse()
@@ -4087,7 +4090,9 @@ def register_core_routes(
                         if row.id in boundary_ids
                     }
                     live_boundary_ids.update(
-                        row.id for row in boundary_rows.values() if _owner_policy_enabled(row)
+                        row.id
+                        for row in boundary_rows.values()
+                        if _owner_policy_enabled(row.root_conversation_id)
                     )
                     policy_can_filter = bool(live_boundary_ids)
                     if policy_can_filter:
@@ -4164,11 +4169,24 @@ def register_core_routes(
                     conv_ids = [conv.id for conv in list_batch if conv.agent_id is not None]
                     if not conv_ids:
                         continue
-                    perms_by_conv = (
-                        permission_store.list_for_sessions(conv_ids)
-                        if permission_store is not None
-                        else {}
-                    )
+                    perms_by_conv: dict[str, list[SessionPermission]] = {}
+                    if permission_store is not None:
+                        if scope_can_filter:
+                            for row_id in conv_ids:
+                                owner = owners.get(row_id)
+                                if (
+                                    owner is not None
+                                    and owner.complete
+                                    and owner.grants is not None
+                                ):
+                                    perms_by_conv[row_id] = list(owner.grants)
+                            perms_by_conv.update(
+                                permission_store.list_for_sessions(
+                                    [row_id for row_id in conv_ids if row_id not in perms_by_conv]
+                                )
+                            )
+                        else:
+                            perms_by_conv = permission_store.list_for_sessions(conv_ids)
                     batches.append(
                         _SessionBatchReads(
                             conversations=list(list_batch),

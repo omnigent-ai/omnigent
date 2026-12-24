@@ -973,6 +973,7 @@ async def test_a_persons_requests_never_reach_the_scope(
     monkeypatch.setattr(AgentSessionScope, "source", unreachable)
     with recorded_statements(db_uri, own_work_only=True) as statements:
         assert alice["other_session"] in _listed(await client.get(_LIST, headers=_as_user(ALICE)))
+    assert len(statements) == 10, statements
     assert not any(
         "FROM (SELECT session_permissions.user_id AS user_id" in statement
         for statement in statements
@@ -1221,13 +1222,11 @@ async def test_shared_boundary_owner_controls_private_cursor(
 
 
 @pytest.mark.parametrize("order", ["asc", "desc"])
-@pytest.mark.parametrize("sort_by", ["created_at", "updated_at"])
 async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     multi_user_app: FastAPI,
     multi_user_client: httpx.AsyncClient,
     db_uri: str,
     order: str,
-    sort_by: str,
 ) -> None:
     import sqlalchemy as sa
 
@@ -1251,15 +1250,17 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
             )
     params = {
         "order": order,
-        "sort_by": sort_by,
+        "sort_by": "created_at",
         "limit": 1,
         "search_query": "Cursor selection",
         "search_scope": "title",
     }
     client = multi_user_client
     headers = alice["agent"]
-    page = await client.get("/v1/sessions", params=params, headers=headers)
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        page = await client.get("/v1/sessions", params=params, headers=headers)
     assert _listed(page) == {first}
+    assert len(statements) == 23, statements
     with recorded_statements(db_uri, own_work_only=True) as statements:
         denied = await client.get(
             "/v1/sessions", params={**params, "after": first}, headers=headers
@@ -1271,7 +1272,10 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     assert len(forward["last_id"]) == 32
     assert any(map(is_write_statement, statements))
     following = {**params, "after": forward["last_id"]}
-    assert _listed(await client.get("/v1/sessions", params=following, headers=headers)) == {last}
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        continuation = await client.get("/v1/sessions", params=following, headers=headers)
+    assert _listed(continuation) == {last}
+    assert len(statements) == 36, statements
     for changed, caller in (
         (following, _as_user(BOB)),
         ({**following, "order": "desc" if order == "asc" else "asc"}, headers),
@@ -1340,13 +1344,11 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
 
 
 @pytest.mark.parametrize("order", ["asc", "desc"])
-@pytest.mark.parametrize("sort_by", ["created_at", "updated_at"])
 async def test_agent_scope_raw_and_private_before_with_tied_times(
     multi_user_app: FastAPI,
     multi_user_client: httpx.AsyncClient,
     db_uri: str,
     order: str,
-    sort_by: str,
 ) -> None:
     import sqlalchemy as sa
 
@@ -1369,7 +1371,7 @@ async def test_agent_scope_raw_and_private_before_with_tied_times(
         )
     params = {
         "order": order,
-        "sort_by": sort_by,
+        "sort_by": "created_at",
         "search_query": "Tied selection",
         "search_scope": "title",
     }
@@ -1404,6 +1406,47 @@ async def test_agent_scope_raw_and_private_before_with_tied_times(
     result = private_previous.json()
     assert [row["id"] for row in result["data"]] == [row["id"] for row in full[2:4]]
     assert result["first_id"] == full[2]["id"] and result["last_id"] == full[3]["id"]
+
+
+async def test_private_cursor_uses_updated_time_when_creation_order_differs(
+    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    import sqlalchemy as sa
+
+    from omnigent.db.db_models import SqlConversation
+    from omnigent.db.utils import get_or_create_engine
+
+    _set_factory(multi_user_app, True)
+    alice = await _alice_with_two_projects(multi_user_client, db_uri, factory_source=True)
+    first, hidden, last = (alice[key] for key in ("own_session", "other_session", "started"))
+    with get_or_create_engine(db_uri).begin() as connection:
+        for position, session_id in enumerate((first, hidden, last), 1):
+            connection.execute(
+                sa.update(SqlConversation)
+                .where(SqlConversation.id == session_id)
+                .values(
+                    title="Updated selection", created_at=4 - position, updated_at=position * 10
+                )
+            )
+    params = {
+        "order": "asc",
+        "sort_by": "updated_at",
+        "limit": 1,
+        "search_query": "Updated selection",
+        "search_scope": "title",
+    }
+    client = multi_user_client
+    denied = await client.get(
+        "/v1/sessions", params={**params, "after": first}, headers=alice["agent"]
+    )
+    assert denied.status_code == 200 and hidden not in denied.text
+    assert denied.json()["data"] == []
+    continuation = await client.get(
+        "/v1/sessions",
+        params={**params, "after": denied.json()["last_id"]},
+        headers=alice["agent"],
+    )
+    assert _listed(continuation) == {last}
 
 
 async def test_agent_can_read_a_directly_shared_session_in_an_ordinary_project(

@@ -150,10 +150,17 @@ def test_session_list_cursor_slots_serialize_and_evict_oldest(
 ) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
-    monkeypatch.setattr("omnigent.stores.user_settings_store._SESSION_LIST_CURSOR_SLOTS", 2)
     clock = [1000]
     monkeypatch.setattr("omnigent.stores.user_settings_store.time.time", lambda: clock[0])
     store = UserSettingsStore(db_uri)
+    occupied = []
+    for index in range(64):
+        _, cursor = store.save_session_list_cursors(
+            user_id=ALICE, query="q", before=None, after=f"occupied-{index}"
+        )
+        assert cursor is not None
+        occupied.append(cursor)
+        clock[0] += 1
     barrier = threading.Barrier(2)
 
     def save(position: str) -> str:
@@ -172,20 +179,10 @@ def test_session_list_cursor_slots_serialize_and_evict_oldest(
         store.resolve_session_list_cursor(token, user_id=ALICE, query="q", direction="after")
         for token in cursors
     } == {"first", "second"}
-    clock[0] += 1
-    _, replacement = store.save_session_list_cursors(
-        user_id=ALICE, query="q", before=None, after="third"
-    )
-    assert replacement is not None
-    surviving = [
+    assert [
         store.resolve_session_list_cursor(token, user_id=ALICE, query="q", direction="after")
-        for token in cursors
-    ]
-    assert sum(value is None for value in surviving) == 1
-    assert (
-        store.resolve_session_list_cursor(replacement, user_id=ALICE, query="q", direction="after")
-        == "third"
-    )
+        for token in occupied
+    ] == [None, None, *(f"occupied-{index}" for index in range(2, 64))]
 
 
 def test_save_round_trips_stripped_instructions(store: UserSettingsStore) -> None:

@@ -114,6 +114,7 @@ from omnigent.entities import (
     MessageData,
     NewConversationItem,
     PagedList,
+    SessionPermission,
     SlashCommandData,
     parse_item_data,
 )
@@ -191,6 +192,7 @@ from omnigent.stores.conversation_store import (
     ProjectTextRefreshPage,
     SessionActivity,
     SessionConnectivity,
+    SessionListCursor,
     SessionTodosUpdate,
     SpawnTreeUsage,
     StartupAttemptSuperseded,
@@ -2191,6 +2193,22 @@ class SqlAlchemyConversationStore(ConversationStore):
                 meta,
                 _fetch_labels(session, conversation_id, keys=label_keys),
             )
+
+    def get_session_list_cursor(self, conversation_id: str) -> SessionListCursor | None:
+        with self._conv_session("resolve_session_list_cursor") as session:
+            row = session.execute(
+                select(
+                    SqlConversation.id,
+                    SqlConversation.root_conversation_id,
+                    SqlConversation.created_at,
+                    SqlConversation.updated_at,
+                    self._tiebreaker_col,
+                ).where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id == conversation_id,
+                )
+            ).one_or_none()
+        return SessionListCursor(*row) if row is not None else None
 
     def get_parent_launch_context(self, parent: Conversation) -> tuple[Conversation, Agent | None]:
         """Read the inference snapshot and bound agent together using both primary keys."""
@@ -4471,6 +4489,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                 None,
             ),
             complete=True,
+            grants=tuple(
+                SessionPermission(row.user_id, conversation_id, row.level) for row in rows
+            ),
         )
 
     def get_session_owner_authority(
@@ -6516,6 +6537,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         pinned: bool = False,
         pinned_owner: str | None = None,
         title: str | None = None,
+        cursor_positions: Mapping[str, SessionListCursor] | None = None,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
@@ -6920,6 +6942,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     is_desc,
                     tiebreaker_col=self._tiebreaker_col,
                     forward=True,
+                    cursor_position=(cursor_positions or {}).get(after),
                 )
             if before:
                 stmt = self._apply_cursor(
@@ -6930,6 +6953,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     is_desc,
                     tiebreaker_col=self._tiebreaker_col,
                     forward=False,
+                    cursor_position=(cursor_positions or {}).get(before),
                 )
             stmt = stmt.order_by(
                 sort_fn(sort_col),
@@ -7315,6 +7339,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         is_desc: bool,
         tiebreaker_col: ColumnElement[Any],
         forward: bool,
+        cursor_position: SessionListCursor | None = None,
     ) -> Select[Any]:
         """
         Add a cursor-based WHERE clause to the query.
@@ -7342,21 +7367,28 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``__init__`` for the SQLite/non-SQLite choice.
         :param forward: ``True`` for ``after`` cursors, ``False`` for
             ``before`` cursors.
+        :param cursor_position: Ordering values already read for this request.
         :returns: The statement with the cursor WHERE clause applied.
         :raises StaleCursorError: If the cursor row no longer exists (it
             was deleted between two page fetches).
         """
         # Point lookup on the (workspace_id, id) key. For the non-SQLite id
         # tiebreaker this re-selects cursor_id; for SQLite it fetches rowid.
-        cursor_row = session.execute(
-            select(sort_col, tiebreaker_col).where(
-                SqlConversation.workspace_id == current_workspace_id(),
-                SqlConversation.id == cursor_id,
-            )
-        ).first()
-        if cursor_row is None:
-            raise StaleCursorError(cursor_id)
-        sort_val, tiebreaker_val = cursor_row
+        # The tiebreaker is a UUID string or a SQLite rowid, bound below by column kind.
+        tiebreaker_val: Any
+        if cursor_position is not None and cursor_position.id == cursor_id:
+            sort_val = getattr(cursor_position, sort_col.key)
+            tiebreaker_val = cursor_position.tiebreaker
+        else:
+            cursor_row = session.execute(
+                select(sort_col, tiebreaker_col).where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id == cursor_id,
+                )
+            ).first()
+            if cursor_row is None:
+                raise StaleCursorError(cursor_id)
+            sort_val, tiebreaker_val = cursor_row
         # "after" (forward=True) = further in sort direction;
         # "before" (forward=False) = opposite of sort direction.
         #

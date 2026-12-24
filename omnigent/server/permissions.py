@@ -24,7 +24,6 @@ from omnigent.server.auth import (
     level_rank,
     level_satisfies,
 )
-from omnigent.server.session_sharing import factory_session_policy_scope
 from omnigent.server.sharing_settings import effective_public_level
 from omnigent.stores.conversation_store import BoundedSessionOwner, ConversationStore
 from omnigent.stores.permission_store import PermissionStore
@@ -91,8 +90,7 @@ def project_session_access_scope(access: ProjectSessionAccess) -> Iterator[None]
     """Let the checks in this scope add the session access *access*'s projects confer."""
     token = _project_session_access.set(access)
     try:
-        with factory_session_policy_scope(access):
-            yield
+        yield
     finally:
         _project_session_access.reset(token)
 

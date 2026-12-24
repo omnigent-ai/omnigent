@@ -18,6 +18,7 @@ from omnigent.entities import (
     ConversationItem,
     NewConversationItem,
     PagedList,
+    SessionPermission,
 )
 from omnigent.session_import import IMPORT_PROVENANCE_LABEL_KEYS
 from omnigent.session_recovery import SessionRecovery
@@ -91,10 +92,22 @@ class DeliveryClaim:
 
 @dataclass(frozen=True)
 class BoundedSessionOwner:
-    """Owner resolution from a bounded grant scan."""
+    """Owner resolution and reusable grants when the bounded scan is complete."""
 
     user_id: str | None
     complete: bool
+    grants: tuple[SessionPermission, ...] | None = None
+
+
+@dataclass(frozen=True)
+class SessionListCursor:
+    """A cursor's owner anchor and ordering values from one conversation read."""
+
+    id: str
+    root_conversation_id: str
+    created_at: float
+    updated_at: float
+    tiebreaker: str | int
 
 
 # Pending inputs share the item store, but are not harness transcript history yet.
@@ -1220,6 +1233,11 @@ class ConversationStore(ABC):
         """
         ...
 
+    @abstractmethod
+    def get_session_list_cursor(self, conversation_id: str) -> SessionListCursor | None:
+        """Read a list cursor's root and ordering values without loading metadata."""
+        ...
+
     def get_conversation_placement(self, conversation_id: str) -> ConversationPlacement | None:
         """Return where the session sits, or ``None`` if it does not exist.
 
@@ -1699,6 +1717,7 @@ class ConversationStore(ABC):
         pinned: bool = False,
         pinned_owner: str | None = None,
         title: str | None = None,
+        cursor_positions: Mapping[str, SessionListCursor] | None = None,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
@@ -1713,6 +1732,8 @@ class ConversationStore(ABC):
             e.g. ``"conv_abc123"``.
         :param before: Cursor conversation ID; return conversations
             appearing before this one in sort order.
+        :param cursor_positions: Already-read cursor projections from this request;
+            access checks still run independently.
         :param kind: Filter to conversations of this kind. Exact
             match. ``"default"`` returns only user-initiated.
             ``"sub_agent"`` returns only sub-agent conversations.
