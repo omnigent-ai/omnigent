@@ -28,7 +28,7 @@ from omnigent.spec.types import AgentSpec, ExecutorSpec, ToolGroupsConfig
 from tests.runner.conftest import (
     REAL_CODEX_LAUNCH_CATALOG,
     REAL_CODEX_REPROBED_LAUNCH_CATALOG,
-    REAL_DATABRICKS_PROFILE_CODEX_MODELS,
+    REAL_PROFILE_CODEX_LAUNCH_MODELS,
 )
 
 _CODEX_PATH = "/missing-test-bin/codex"
@@ -192,7 +192,7 @@ async def codex_launch_harness(
         codex_app, "codex_reprobed_launch_catalog", REAL_CODEX_REPROBED_LAUNCH_CATALOG
     )
     monkeypatch.setattr(
-        codex_app, "databricks_profile_codex_models", REAL_DATABRICKS_PROFILE_CODEX_MODELS
+        codex_app, "_profile_codex_launch_models", REAL_PROFILE_CODEX_LAUNCH_MODELS
     )
     probe = AsyncMock(return_value=[])
     monkeypatch.setattr(codex_app, "probe_codex_model_options", probe)

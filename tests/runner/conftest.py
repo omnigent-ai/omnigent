@@ -33,7 +33,7 @@ REAL_CLAUDE_LAUNCH_CATALOG = claude_native.claude_launch_catalog
 REAL_CLAUDE_REPROBED_LAUNCH_CATALOG = claude_native.claude_reprobed_launch_catalog
 REAL_CODEX_LAUNCH_CATALOG = codex_native_app_server.codex_launch_catalog
 REAL_CODEX_REPROBED_LAUNCH_CATALOG = codex_native_app_server.codex_reprobed_launch_catalog
-REAL_DATABRICKS_PROFILE_CODEX_MODELS = codex_native_app_server.databricks_profile_codex_models
+REAL_PROFILE_CODEX_LAUNCH_MODELS = codex_native_app_server._profile_codex_launch_models
 
 # Project root: two parents up from this conftest (tests/runner/ → repo root).
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -101,9 +101,13 @@ def _isolated_model_catalog_store(
     monkeypatch.setattr(
         "omnigent.harnesses.codex_native.app_server.codex_reprobed_launch_catalog", _no_catalog
     )
+
+    async def _no_profile_launch_models(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
     monkeypatch.setattr(
-        "omnigent.harnesses.codex_native.app_server.databricks_profile_codex_models",
-        lambda _profile: codex_native_app_server.DatabricksCodexModelListing(),
+        "omnigent.harnesses.codex_native.app_server._profile_codex_launch_models",
+        _no_profile_launch_models,
     )
 
 
