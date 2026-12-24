@@ -193,6 +193,10 @@ _POLICY_HOOK_TIMEOUT_SECONDS = 86400
 # ``hook_trust_status``). Anything else means the hook is silently
 # skipped — which for a policy gate is a fail-open we must reject.
 _TRUSTED_HOOK_STATUSES = frozenset({"trusted", "managed"})
+# Value of ``hooks/list``'s per-hook ``source`` for hooks a plugin supplies. The
+# other values Codex reports are "user" and "project". Older Codex omits the
+# field, so such hooks are never classed as plugin hooks.
+_PLUGIN_HOOK_SOURCE = "plugin"
 # Minimum codex CLI version whose ``hooks/list`` returns the
 # ``currentHash`` / ``trustStatus`` fields the trust handshake needs.
 # Below this codex never exposes those fields, so the policy hook can
@@ -3395,23 +3399,25 @@ class CodexNativeAppServer:
             client_name="omnigent-policy-trust",
         )
 
-    async def retrust_all_hooks(self) -> list[str]:
+    async def retrust_plugin_hooks(self) -> list[str]:
         """
-        Re-run the trust-all pass for hooks that appeared after startup.
+        Re-run trust for plugin hooks that appeared after startup.
 
         A plugin refresh can add hooks after the startup pass, and Codex then
         raises its review screen. The hook-review mirror calls this before it
-        posts a card. It opens a transient client, as :meth:`_trust_policy_hooks`
-        does for direct callers.
+        posts a card. Only plugin-sourced hooks are trusted; see
+        :func:`trust_plugin_codex_hooks`. It opens a transient client, as
+        :meth:`_trust_policy_hooks` does for direct callers.
 
-        :returns: Keys of hooks still untrusted; empty when every hook is trusted.
+        :returns: Keys of hooks still untrusted, from any source; empty when every
+            hook is trusted.
         :raises Exception: If the app-server cannot be reached or the trust
             write fails; the caller decides the fallback.
         """
         client = self._transient_trust_client()
         try:
             await client.connect()
-            return await trust_all_codex_hooks(client.request, cwd=str(self.cwd))
+            return await trust_plugin_codex_hooks(client.request, cwd=str(self.cwd))
         finally:
             await client.close()
 
@@ -4179,6 +4185,40 @@ async def trust_all_codex_hooks(request: CodexRequestFn, *, cwd: str) -> list[st
         return [str(h.get("key")) for h in still_untrusted]
     _logger.info("codex hook trust-all: trusted %d hook(s) for cwd %s", len(untrusted), cwd)
     return []
+
+
+async def trust_plugin_codex_hooks(request: CodexRequestFn, *, cwd: str) -> list[str]:
+    """
+    Persist trust for untrusted plugin hooks only, for a review raised mid-session.
+
+    A plugin refresh can list new hooks after the startup trust pass, and Codex
+    then raises its review. Only hooks whose ``hooks/list`` ``source`` is
+    ``"plugin"`` are trusted here. User, project and agent-written hooks stay
+    untrusted, so the review still asks about them.
+
+    :param request: Bound app-server JSON-RPC request coroutine, e.g.
+        ``client.request``.
+    :param cwd: The session cwd the hooks are scoped to, e.g.
+        ``"/home/user/repo"``.
+    :returns: Keys of hooks still untrusted afterwards, from any source; empty
+        when every discovered hook is trusted.
+    """
+    all_hooks = _our_hooks_from_list(await request("hooks/list", {"cwds": [cwd]}), cwd, None)
+    plugin_untrusted = [
+        h
+        for h in all_hooks
+        if h.get("trustStatus") not in _TRUSTED_HOOK_STATUSES
+        and h.get("source") == _PLUGIN_HOOK_SOURCE
+    ]
+    if plugin_untrusted:
+        await _persist_hook_trust(request, plugin_untrusted)
+        all_hooks = _our_hooks_from_list(await request("hooks/list", {"cwds": [cwd]}), cwd, None)
+        _logger.info(
+            "codex plugin hook trust: trusted %d hook(s) for cwd %s", len(plugin_untrusted), cwd
+        )
+    return [
+        str(h.get("key")) for h in all_hooks if h.get("trustStatus") not in _TRUSTED_HOOK_STATUSES
+    ]
 
 
 async def trust_native_policy_hooks(client: CodexAppServerClient, *, cwd: str) -> None:

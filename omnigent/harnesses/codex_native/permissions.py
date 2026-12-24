@@ -317,7 +317,7 @@ async def _select_hook_review_action(
 async def _retrust_for_review(
     retrust: Callable[[], Awaitable[list[str]]], session_id: str
 ) -> list[str] | None:
-    """Re-run trust for hooks that appeared after startup; ``None`` when it failed or timed out."""
+    """Re-run trust for plugin hooks added after startup; ``None`` when it failed or timed out."""
     try:
         return await asyncio.wait_for(retrust(), timeout=_RETRUST_TIMEOUT_S)
     except Exception:
@@ -340,9 +340,10 @@ async def supervise_codex_hook_review_mirror(
     """
     Mirror each live hook-review prompt and keep the terminal the source of truth.
 
-    Before a card is posted, *retrust* re-runs trust for the session's hooks.
+    Before a card is posted, *retrust* re-runs trust for plugin-supplied hooks.
     When nothing is left untrusted the review is answered in the terminal with
-    no card; otherwise the card covers only the hooks still untrusted. The
+    no card; otherwise the card covers only the hooks still untrusted, such as a
+    project hook that appeared mid-session. The
     screen is polled during the startup window. After it, the supervisor waits
     for the pane's quiet edges, so a review that appears later is still mirrored.
     """

@@ -83,7 +83,13 @@ _OUR_COMMAND = (
 _USER_COMMAND = "bash /home/user/.config/llm-cli/hooks/guard.sh"
 
 
-def _hook(key: str, command: str, trust: str, current_hash: str = "sha256:h") -> dict[str, Any]:
+def _hook(
+    key: str,
+    command: str,
+    trust: str,
+    current_hash: str = "sha256:h",
+    source: str = "user",
+) -> dict[str, Any]:
     """
     Build a ``hooks/list`` hook metadata entry.
 
@@ -91,6 +97,8 @@ def _hook(key: str, command: str, trust: str, current_hash: str = "sha256:h") ->
     :param command: Hook command string (used to identify ownership).
     :param trust: Trust status, e.g. ``"untrusted"`` / ``"trusted"``.
     :param current_hash: The hook's content hash, e.g. ``"sha256:h"``.
+    :param source: Where Codex reports the hook came from, ``"user"``,
+        ``"project"`` or ``"plugin"``.
     :returns: A hook metadata dict shaped like ``hooks/list`` output.
     """
     return {
@@ -98,6 +106,7 @@ def _hook(key: str, command: str, trust: str, current_hash: str = "sha256:h") ->
         "command": command,
         "trustStatus": trust,
         "currentHash": current_hash,
+        "source": source,
     }
 
 

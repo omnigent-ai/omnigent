@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,7 @@ import pytest
 from omnigent.harnesses.codex_native.app_server import (
     trust_all_codex_hooks,
     trust_codex_router_hooks,
+    trust_plugin_codex_hooks,
 )
 from tests.harnesses.codex_native._hook_review_support import (
     HOOK_REVIEW_SCREEN,
@@ -41,6 +43,7 @@ _ROUTER_GATE_COMMAND = (
     "route-subagent --bridge-dir /b --harness codex-native"
 )
 _PLUGIN_COMMAND = "bash /home/user/.codex/plugins/refresh/hook.sh"
+_PROJECT_COMMAND = "bash /home/user/repo/.codex/guard.sh"
 
 
 async def test_router_hooks_are_trusted_via_batchwrite() -> None:
@@ -199,7 +202,9 @@ async def test_hook_review_after_startup_trust_is_answered_only_when_retrust_run
     """
     codex = _FakeCodexClient(
         hooks=[_hook("theirs", _USER_COMMAND, "untrusted", "sha256:theirs")],
-        late_hooks=[_hook("plugin", _PLUGIN_COMMAND, "untrusted", "sha256:plugin")],
+        late_hooks=[
+            _hook("plugin", _PLUGIN_COMMAND, "untrusted", "sha256:plugin", source="plugin")
+        ],
     )
     assert await trust_all_codex_hooks(codex.request, cwd=_CWD) == []
     codex.reveal_late_hooks()
@@ -219,7 +224,7 @@ async def test_hook_review_after_startup_trust_is_answered_only_when_retrust_run
             session_id="conv_test",
             terminal=terminal,  # type: ignore[arg-type]
             poll_interval_s=0.01,
-            retrust=(lambda: trust_all_codex_hooks(codex.request, cwd=_CWD))
+            retrust=(lambda: trust_plugin_codex_hooks(codex.request, cwd=_CWD))
             if retrust_enabled
             else None,
         )
@@ -232,6 +237,53 @@ async def test_hook_review_after_startup_trust_is_answered_only_when_retrust_run
             "theirs": "trusted",
             "plugin": "trusted",
         }
+
+
+async def test_mid_session_review_trusts_plugin_hooks_and_cards_project_hooks() -> None:
+    """
+    A plugin hook that appears mid-session is trusted; a project hook still gets a card.
+
+    Codex reports each hook's source. The re-trust covers only plugin-sourced
+    hooks, so the plugin's review is answered without a card, while a project
+    hook that the runner must not trust for the user is carded on its own.
+    """
+    codex = _FakeCodexClient(
+        hooks=[_hook("theirs", _USER_COMMAND, "untrusted", "sha256:theirs", source="user")],
+        late_hooks=[
+            _hook("plugin", _PLUGIN_COMMAND, "untrusted", "sha256:plugin", source="plugin"),
+            _hook("project", _PROJECT_COMMAND, "untrusted", "sha256:project", source="project"),
+        ],
+    )
+    assert await trust_all_codex_hooks(codex.request, cwd=_CWD) == []
+    codex.reveal_late_hooks()
+    terminal = HookReviewTerminal(HOOK_REVIEW_SCREEN)
+    cards: list[dict[str, Any]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/native-permission-request"):
+            cards.append(json.loads(request.content))
+        return httpx.Response(200, json={"action": "accept"})
+
+    async with httpx.AsyncClient(
+        base_url="https://example.test", transport=httpx.MockTransport(respond)
+    ) as http:
+        await run_hook_review_mirror_until(
+            terminal.answered.is_set,
+            client=http,
+            session_id="conv_test",
+            terminal=terminal,  # type: ignore[arg-type]
+            poll_interval_s=0.01,
+            retrust=lambda: trust_plugin_codex_hooks(codex.request, cwd=_CWD),
+        )
+
+    assert len(cards) == 1
+    assert "about 1 new or changed hook." in cards[0]["message"]
+    assert {hook["key"]: hook["trustStatus"] for hook in codex.hooks} == {
+        "theirs": "trusted",
+        "plugin": "trusted",
+        "project": "untrusted",
+    }
+    assert terminal.sent == ["Down", "Enter"]
 
 
 async def test_trust_step_trusts_user_hooks_only_when_trust_all_enabled(
