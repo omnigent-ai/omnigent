@@ -4218,7 +4218,8 @@ async def trust_plugin_codex_hooks(
         ``None`` when the screen shows no count.
     :returns: Keys of hooks still untrusted afterwards, from any source; empty when this
         pass trusted plugin hooks and nothing is left. ``None`` when the listing's untrusted
-        hooks for *cwd* can't account for every hook the review counts; nothing is written.
+        hooks for *cwd* can't account for every hook the review counts, or one has no
+        key; nothing is written.
     :raises RuntimeError: When the listing after the trust write has no hooks for *cwd*,
         or no longer lists a hook that was untrusted before it.
     """
@@ -4226,6 +4227,9 @@ async def trust_plugin_codex_hooks(
     untrusted = [h for h in all_hooks if h.get("trustStatus") not in _TRUSTED_HOOK_STATUSES]
     if not untrusted or review_hook_count is None or review_hook_count > len(untrusted):
         # Trust all would also trust the hooks this listing doesn't show.
+        return None
+    if any(not h.get("key") for h in untrusted):
+        # A keyless hook can't be found again in the re-list.
         return None
     plugin_untrusted = [h for h in untrusted if h.get("source") == _PLUGIN_HOOK_SOURCE]
     if not plugin_untrusted:

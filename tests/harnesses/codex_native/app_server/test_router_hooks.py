@@ -308,6 +308,14 @@ _LISTED_PLUGIN_HOOK = _hook(
 _TRUSTED_PLUGIN_HOOK = _hook(
     "plugin", _PLUGIN_COMMAND, "trusted", "sha256:plugin", source="plugin"
 )
+_KEYLESS_HOOK = {
+    key: value
+    for key, value in _hook(
+        "keyless", _PROJECT_COMMAND, "untrusted", "sha256:keyless", source="project"
+    ).items()
+    if key != "key"
+}
+_TRUSTED_KEYLESS_HOOK = {**_KEYLESS_HOOK, "trustStatus": "trusted"}
 
 
 _REJECT_KEEPS = "reject continues without trusting them."
@@ -335,6 +343,25 @@ _MAY_END_UP_TRUSTED = "plugin hooks may end up trusted whatever you choose"
             0,
             _REJECT_KEEPS,
             id="menu-counts-more-hooks",
+        ),
+        pytest.param(
+            [
+                {
+                    "result": {
+                        "data": [{"cwd": _CWD, "hooks": [_LISTED_PLUGIN_HOOK, _KEYLESS_HOOK]}]
+                    }
+                },
+                {
+                    "result": {
+                        "data": [
+                            {"cwd": _CWD, "hooks": [_TRUSTED_PLUGIN_HOOK, _TRUSTED_KEYLESS_HOOK]}
+                        ]
+                    }
+                },
+            ],
+            0,
+            _REJECT_KEEPS,
+            id="keyless-untrusted-hook",
         ),
         pytest.param(
             [None, {"result": {"data": []}}], 1, _MAY_END_UP_TRUSTED, id="missing-verification"
