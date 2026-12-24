@@ -105,6 +105,29 @@ describe("workspace tab storage", () => {
       });
     });
 
+    it("saves the next visit in place of an opening with none before it", () => {
+      saveWorkspaceTabsSession("c4", {
+        tabs: [host, opening],
+        selectedTabId: "o",
+        timeline: [
+          { tabId: "o", place: opening.place },
+          { tabId: "h", place: host.place },
+        ],
+        cursor: 0,
+        closed: [],
+      });
+      expect(readWorkspaceTabsSession("c4")).toEqual({
+        status: "saved",
+        state: {
+          tabs: [host],
+          selectedTabId: "h",
+          timeline: [{ tabId: "h", place: host.place }],
+          cursor: 0,
+          closed: [],
+        },
+      });
+    });
+
     it("keeps a closed entry's address only when it is safe to save", () => {
       const closed = [
         { tab: host, index: 0, chromeUrl: "https://example.com/?token=private" },

@@ -365,13 +365,15 @@ export function serializeSessionState(state: WorkspaceTabsSessionState): Record<
     !openings.has(visit.tabId) &&
     !(visit.place.kind === "chrome" && visit.place.opening !== undefined);
   const timeline = state.timeline.filter(keepVisit);
-  const cursor = state.timeline.slice(0, state.cursor + 1).filter(keepVisit).length - 1;
+  const kept = state.timeline.slice(0, state.cursor + 1).filter(keepVisit).length - 1;
+  // With only openings up to the cursor, it moves on to the first visit kept.
+  const cursor = timeline.length > 0 ? Math.max(kept, 0) : -1;
   return {
     // An opaque tab is saved exactly as it was read; openings never survive a reload.
     tabs: state.tabs
       .filter((tab) => !openings.has(tab.id))
       .map((tab) => ("unknown" in tab ? tab.unknown : tab)),
-    // A reload in place of an opening shows the tab Back from it would.
+    // A reload in place of an opening shows the tab Back from it would, or else the next.
     selectedTabId:
       state.selectedTabId !== null && openings.has(state.selectedTabId)
         ? (timeline[cursor]?.tabId ?? null)

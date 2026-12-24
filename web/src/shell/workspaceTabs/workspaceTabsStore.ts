@@ -348,7 +348,8 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       selectedTabId,
       timeline: visits,
       cursor,
-      closed,
+      // A tab still reopening isn't saved as closed: after a reload, the host lists it if opened.
+      closed: closed.filter((entry) => !reopeningChrome.has(entry)),
       ...(tabSettings ? { tabSettings } : {}),
     };
   }

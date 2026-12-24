@@ -4099,12 +4099,15 @@ describe("Chrome browser tabs", () => {
     await waitFor(() => expect(sent("new_tab")).toHaveLength(2));
     const [three, two] = sent("new_tab");
     expect([three.url, two.url]).toEqual([THREE.url, TWO.url]);
+    // A reload meanwhile doesn't save them to reopen again: the host lists what it opens.
+    expect(store().serialize().closed).toEqual([]);
     // The host couldn't open the first; it stays closed, to reopen again.
     const twoAgain = { ...TWO, id: "two-again" };
     await hostSays([ONE, twoAgain], "two-again", { [String(two.request_id)]: "two-again" }, [
       String(three.request_id),
     ]);
     expect(error).toHaveBeenCalledWith("Couldn't reopen the Chrome tab.");
+    expect(store().serialize().closed).toHaveLength(1);
     act(() => void store().reopenClosed());
     await waitFor(() => expect(sent("new_tab")).toHaveLength(3));
     const threeAgain = { ...THREE, id: "three-again" };
