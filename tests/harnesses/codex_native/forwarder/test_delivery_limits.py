@@ -25,7 +25,9 @@ def _isolated_forward_health(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool_result", ["command", "mcp-text", "mcp-error", "mcp-structured"])
+@pytest.mark.parametrize(
+    "tool_result", ["command", "mcp-text", "mcp-error", "mcp-structured", "mcp-null-arguments"]
+)
 async def test_large_tool_output_is_capped_before_upload(tool_result: str) -> None:
     """An early server rejection can arrive as a read error during upload."""
     requests: list[httpx.Request] = []
@@ -54,6 +56,9 @@ async def test_large_tool_output_is_capped_before_upload(tool_result: str) -> No
         item.update(status="failed", result=None, error={"message": output})
     elif tool_result == "mcp-structured":
         item["result"] = {"content": [], "structuredContent": {"text": output}}
+    elif tool_result == "mcp-null-arguments":
+        arguments = {}
+        item["arguments"] = None
     elif tool_result == "command":
         arguments = {"command": "pwd"}
         item = {

@@ -930,11 +930,17 @@ async def test_handle_event_deduplicates_error_then_terminal_boundary(tmp_path: 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "turn_status,reply_after_tool",
-    [("completed", False), ("completed", True), ("failed", False), ("interrupted", False)],
+    "turn_status,reply_after_tool,message_phase",
+    [
+        ("completed", False, None),
+        ("completed", True, None),
+        ("failed", False, None),
+        ("interrupted", False, None),
+        pytest.param("completed", True, "commentary", id="commentary"),
+    ],
 )
 async def test_handle_event_marks_tool_turn_without_reply(
-    tmp_path: Path, turn_status: str, reply_after_tool: bool
+    tmp_path: Path, turn_status: str, reply_after_tool: bool, message_phase: str | None
 ) -> None:
     """A successful tool-only turn gets one durable reply before its idle edge."""
     _seed_active_turn(tmp_path, "turn_123")
@@ -954,6 +960,8 @@ async def test_handle_event_marks_tool_turn_without_reply(
     ]
     if reply_after_tool:
         items.append({"type": "agentMessage", "id": "reply_1", "text": "Done."})
+        if message_phase is not None:
+            items[-1]["phase"] = message_phase
     for item in items:
         await _deliver_to_parent(
             client,
@@ -974,7 +982,9 @@ async def test_handle_event_marks_tool_turn_without_reply(
         for _, body in client.posts
         if body["type"] == "external_conversation_item" and body["data"]["item_type"] == "message"
     ]
-    if reply_after_tool:
+    if message_phase == "commentary":
+        assert messages.pop(0)["item_data"]["phase"] == "commentary"
+    if reply_after_tool and message_phase != "commentary":
         assert [message["item_data"]["content"] for message in messages] == [
             [{"type": "output_text", "text": "Done."}]
         ]
@@ -998,8 +1008,8 @@ async def test_handle_event_marks_tool_turn_without_reply(
                 "source_id": "thread_123:turn_123:missing-reply",
             }
         ]
-        assert client.posts[4][1]["data"] == messages[0]
-        assert client.posts[5][1]["data"]["status"] == "idle"
+        assert client.posts[-3][1]["data"] == messages[0]
+        assert client.posts[-2][1]["data"]["status"] == "idle"
     else:
         assert messages == []
 

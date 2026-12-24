@@ -7910,7 +7910,12 @@ async def _handle_completed_item_inner(
         # always takes the earlier position.
         await _ensure_user_message_posted(client, session_id, params, forwarder_state)
         posted = await _post_agent_message(client, session_id, params, item, source_id=source_id)
-        if posted and forwarder_state is not None and turn_id:
+        if (
+            posted
+            and forwarder_state is not None
+            and turn_id
+            and item.get("phase") != "commentary"
+        ):
             forwarder_state.turns_awaiting_reply.discard(turn_id)
         return
     if item_type == "plan":
@@ -9748,6 +9753,8 @@ def _mcp_tool_call_tool_call(call_id: str, item: _JsonObject) -> _CodexToolCall 
     """Build a tool call from the app-server's camelCase MCP item fields."""
     tool = item.get("tool")
     arguments = item.get("arguments")
+    if arguments is None:
+        arguments = {}
     if not isinstance(tool, str) or not tool or not isinstance(arguments, dict):
         _logger.warning("Codex mcpToolCall missing tool or arguments: call_id=%s", call_id)
         return None
