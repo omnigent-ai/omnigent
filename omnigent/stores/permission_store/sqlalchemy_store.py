@@ -6,7 +6,7 @@ import collections
 import os
 import threading
 import time
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import TypeVar, cast
@@ -18,8 +18,8 @@ from sqlalchemy import (
     exists,
     func,
     literal,
+    or_,
     select,
-    tuple_,
     union_all,
     update,
 )
@@ -1028,7 +1028,7 @@ class SqlAlchemyPermissionStore(PermissionStore):
         conversation_ids: list[str],
         *,
         user_id: str | None = None,
-        exclude_grants: Sequence[SessionPermission] = (),
+        after_user_ids: Mapping[str, str] | None = None,
     ) -> dict[str, list[SessionPermission]]:
         """Return all grants for multiple sessions.  See base class for contract."""
         if not conversation_ids:
@@ -1048,19 +1048,12 @@ class SqlAlchemyPermissionStore(PermissionStore):
                             else []
                         ),
                         *(
-                            [
-                                tuple_(
-                                    SqlSessionPermission.conversation_id,
-                                    SqlSessionPermission.user_id,
-                                ).not_in(
-                                    [
-                                        (grant.conversation_id, grant.user_id)
-                                        for grant in exclude_grants
-                                    ]
-                                )
-                            ]
-                            if exclude_grants
-                            else []
+                            or_(
+                                SqlSessionPermission.conversation_id != conversation_id,
+                                SqlSessionPermission.user_id > last_user_id,
+                            )
+                            for conversation_id, last_user_id in (after_user_ids or {}).items()
+                            if conversation_id in conversation_ids
                         ),
                     )
                 )

@@ -14,7 +14,7 @@ and so do spaces, keyed by ``space_id``, behind
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import TypeVar
 
 from omnigent.entities import (
@@ -269,7 +269,7 @@ class PermissionStore(ABC):
         conversation_ids: list[str],
         *,
         user_id: str | None = None,
-        exclude_grants: Sequence[SessionPermission] = (),
+        after_user_ids: Mapping[str, str] | None = None,
     ) -> dict[str, list[SessionPermission]]:
         """Return all grants for multiple sessions in one batched query.
 
@@ -279,8 +279,9 @@ class PermissionStore(ABC):
         the ``"__public__"`` sentinel. Callers filter in memory
         for the specific user or owner they care about.
 
-        :param exclude_grants: Already-read grant keys to omit from the query;
-            callers merge their snapshots with the returned grants.
+        :param after_user_ids: Per-session exclusive user-id bounds from ordered
+            grant prefixes. Other sessions are unrestricted; callers merge
+            their prefixes with the returned grants.
 
         :param conversation_ids: List of conversation IDs to fetch,
             e.g. ``["conv_abc123", "conv_def456"]``.  An empty list

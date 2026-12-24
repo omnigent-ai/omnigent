@@ -4454,32 +4454,50 @@ class SqlAlchemyConversationStore(ConversationStore):
         owner = self.get_session_owner_authority(conversation_id, owner_only=owner_only)
         return owner.user_id if owner is not None else None
 
-    def get_session_owner_bounded(self, conversation_id: str) -> BoundedSessionOwner:
+    def get_session_owner_bounded(
+        self, conversation_id: str, *, cursor_viewer: str | None = None
+    ) -> BoundedSessionOwner:
         from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_PUBLIC
 
         max_grants = 100
         grants = (
-            select(SqlSessionPermission.user_id, SqlSessionPermission.level)
+            select(
+                SqlSessionPermission.user_id,
+                SqlSessionPermission.level,
+                (SqlSessionPermission.user_id == cursor_viewer).label("viewer_matches"),
+                (SqlSessionPermission.user_id >= cursor_viewer).label("viewer_reached")
+                if cursor_viewer is not None
+                else literal(False).label("viewer_reached"),
+            )
             .where(SqlSessionPermission.workspace_id == current_workspace_id())
             .where(SqlSessionPermission.conversation_id == conversation_id)
             .order_by(SqlSessionPermission.user_id)
             .limit(max_grants + 1)
             .subquery()
         )
-        query = select(grants.c.user_id, grants.c.level, SqlUser.deleted_at).outerjoin(
-            SqlUser,
-            and_(
-                SqlUser.workspace_id == current_workspace_id(),
-                SqlUser.id == grants.c.user_id,
-            ),
+        query = (
+            select(grants, SqlUser.deleted_at)
+            .outerjoin(
+                SqlUser,
+                and_(
+                    SqlUser.workspace_id == current_workspace_id(),
+                    SqlUser.id == grants.c.user_id,
+                ),
+            )
+            .order_by(grants.c.user_id)
         )
         with self._session("select_session_owner_bounded") as session:
             rows = session.execute(query).all()
         snapshot = tuple(
             SessionPermission(row.user_id, conversation_id, row.level) for row in rows
         )
-        if len(rows) > max_grants:
-            return BoundedSessionOwner(user_id=None, complete=False, grants=snapshot)
+        complete = len(rows) <= max_grants
+        cursor_granted = None
+        if cursor_viewer is not None:
+            if any(row.viewer_matches for row in rows):
+                cursor_granted = True
+            elif complete or any(row.viewer_reached for row in rows):
+                cursor_granted = False
         return BoundedSessionOwner(
             user_id=next(
                 (
@@ -4490,9 +4508,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                     and row.deleted_at is None
                 ),
                 None,
-            ),
-            complete=True,
+            )
+            if complete
+            else None,
+            complete=complete,
             grants=snapshot,
+            cursor_viewer=cursor_viewer,
+            cursor_granted=cursor_granted,
         )
 
     def get_session_owner_authority(
@@ -6539,7 +6561,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         pinned_owner: str | None = None,
         title: str | None = None,
         cursor_positions: Mapping[str, SessionListCursor] | None = None,
-        cursor_grants: Mapping[str, Sequence[SessionPermission]] | None = None,
+        cursor_grants: Mapping[str, BoundedSessionOwner] | None = None,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
@@ -6655,7 +6677,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             for cursor_id in (after, before):
                 if cursor_id:
                     self._require_cursor_grant(
-                        cursor_id, cursor_viewer, grants=(cursor_grants or {}).get(cursor_id)
+                        cursor_id, cursor_viewer, snapshot=(cursor_grants or {}).get(cursor_id)
                     )
 
         qualifying_ids: list[str] | None = None
@@ -7014,7 +7036,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
 
     def _require_cursor_grant(
-        self, cursor_id: str, viewer: str, *, grants: Sequence[SessionPermission] | None = None
+        self, cursor_id: str, viewer: str, *, snapshot: BoundedSessionOwner | None = None
     ) -> None:
         """
         Reject a list cursor naming a session the viewer has no grant on.
@@ -7024,11 +7046,15 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         :param cursor_id: The ``after`` or ``before`` session ID.
         :param viewer: The user whose listing the cursor pages.
-        :param grants: A complete grant snapshot, or None to read the database.
+        :param snapshot: A bounded scan with a database-collated cursor decision.
         :raises StaleCursorError: If the viewer has no grant on the session.
         """
-        if grants is not None:
-            if not any(grant.user_id == viewer for grant in grants):
+        if (
+            snapshot is not None
+            and snapshot.cursor_viewer == viewer
+            and snapshot.cursor_granted is not None
+        ):
+            if not snapshot.cursor_granted:
                 raise StaleCursorError(cursor_id)
             return
         with self._session("authorize_session_list_cursor") as meta_sess:

@@ -1218,13 +1218,13 @@ async def test_shared_boundary_owner_controls_private_cursor(
     assert len(grant_reads) == 2, grant_reads
     (probe_sql, _), (enrichment_sql, enrichment_parameters) = grant_reads
     assert "LIMIT" in probe_sql and "NOT IN" not in probe_sql
-    assert (
-        "(session_permissions.conversation_id, session_permissions.user_id) NOT IN"
-        in enrichment_sql
+    assert "NOT IN" not in enrichment_sql
+    assert "session_permissions.user_id > ?" in enrichment_sql
+    assert len(enrichment_parameters) == 4, enrichment_parameters
+    assert enrichment_parameters[-2:] == (
+        hidden_key,
+        sorted([ALICE, BOB, *extra_grantees])[100],
     )
-    assert set(zip(enrichment_parameters[2::2], enrichment_parameters[3::2], strict=True)) == {
-        (hidden_key, grantee) for grantee in sorted([ALICE, BOB, *extra_grantees])[:101]
-    }
     overflow_page = overflow.json()
     assert overflow_page["data"] == [] and overflow_page["has_more"] is True
     assert hidden not in overflow.text and overflow_page["page_boundary"] is None
@@ -1351,6 +1351,7 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
 
     from omnigent.db.db_models import SqlConversation
     from omnigent.db.utils import get_or_create_engine
+    from omnigent.util.uuid import uuid_to_bytes
     from tests._helpers.statements import is_write_statement
 
     _set_factory(multi_user_app, True)
@@ -1457,6 +1458,35 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     assert _listed(children) == {child}
     assert page.json()["data"][0]["permission_level"] == LEVEL_OWNER
     assert children.json()["data"][0]["permission_level"] == LEVEL_READ
+
+    root_key = uuid_to_bytes(first)
+    grant_reads: list[str] = []
+
+    def record_root_grant_read(
+        _connection: Any, _cursor: Any, statement: str, parameters: Any, *_args: Any
+    ) -> None:
+        if "FROM session_permissions" in statement and root_key in parameters:
+            grant_reads.append(statement)
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", record_root_grant_read)
+    try:
+        raw_child = await client.get(
+            "/v1/sessions",
+            params={
+                **params,
+                "kind": "any",
+                "order": "asc",
+                "after": first,
+                "search_query": "Child selection",
+            },
+            headers=headers,
+        )
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record_root_grant_read)
+    assert _listed(raw_child) == {child}
+    assert len(grant_reads) == 1, grant_reads
+    assert "LIMIT" in grant_reads[0], grant_reads
 
     enabled_owners = {ALICE if root_enabled else BOB}
 
@@ -1648,7 +1678,7 @@ async def test_split_database_cursor_grant_queries(
             and "FROM session_permissions" in sql
             and "session_permissions.conversation_id =" in sql
         ]
-        assert len(cursor_grant_reads) == 1, cursor_grant_reads
+        assert cursor_grant_reads == [], cursor_grant_reads
         assert len(statements) == 42, statements
         permissions.revoke(ALICE, hidden)
         stale = await client.get("/v1/sessions", params=following, headers=headers)

@@ -959,7 +959,7 @@ def _unsupported_model_detail(result: _RunnerForwardResult | None) -> str | None
 
 class _SessionListCursorOptions(TypedDict, total=False):
     cursor_positions: Mapping[str, SessionListCursor]
-    cursor_grants: Mapping[str, Sequence[SessionPermission]]
+    cursor_grants: Mapping[str, BoundedSessionOwner]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -4051,7 +4051,9 @@ def register_core_routes(
                 return factory.enabled_for(None)
             root_id = row.root_conversation_id
             if root_id not in owners:
-                owners[root_id] = conversation_store.get_session_owner_bounded(root_id)
+                owners[root_id] = conversation_store.get_session_owner_bounded(
+                    root_id, cursor_viewer=user_id
+                )
             owner = owners[root_id]
             return (
                 not owner.complete or owner.user_id is None or factory.enabled_for(owner.user_id)
@@ -4070,9 +4072,12 @@ def register_core_routes(
             cursor_options: _SessionListCursorOptions = {}
             if scope_can_filter:
                 cursor_options["cursor_positions"] = cursor_positions
-                cursor_options["cursor_grants"] = _cached_root_grants(
-                    [cursor_id for cursor_id in (after, before) if cursor_id is not None]
-                )
+                for cursor_id in (after, before):
+                    if cursor_id is not None and cursor_id not in owners:
+                        owners[cursor_id] = conversation_store.get_session_owner_bounded(
+                            cursor_id, cursor_viewer=user_id
+                        )
+                cursor_options["cursor_grants"] = owners
             page = conversation_store.list_conversations(
                 limit=page_limit,
                 after=before if backwards else after,
@@ -4214,21 +4219,25 @@ def register_core_routes(
                     if permission_store is not None:
                         if scope_can_filter:
                             perms_by_conv = _cached_root_grants(conv_ids)
-                            partial_grants = [
-                                grant
+                            partial_owners = {
+                                row_id: owner
                                 for row_id in conv_ids
                                 if row_id not in perms_by_conv
                                 and (owner := owners.get(row_id)) is not None
-                                for grant in owner.grants or ()
-                            ]
+                                and owner.grants
+                            }
                             perms_by_conv.update(
                                 permission_store.list_for_sessions(
                                     [row_id for row_id in conv_ids if row_id not in perms_by_conv],
-                                    exclude_grants=partial_grants,
+                                    after_user_ids={
+                                        row_id: owner.grants[-1].user_id
+                                        for row_id, owner in partial_owners.items()
+                                        if owner.grants
+                                    },
                                 )
                             )
-                            for grant in partial_grants:
-                                perms_by_conv[grant.conversation_id].append(grant)
+                            for row_id, owner in partial_owners.items():
+                                perms_by_conv[row_id].extend(owner.grants or ())
                         else:
                             perms_by_conv = permission_store.list_for_sessions(conv_ids)
                     batches.append(

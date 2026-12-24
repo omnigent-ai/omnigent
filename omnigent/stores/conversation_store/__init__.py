@@ -97,6 +97,8 @@ class BoundedSessionOwner:
     user_id: str | None
     complete: bool
     grants: tuple[SessionPermission, ...] | None = None
+    cursor_viewer: str | None = None
+    cursor_granted: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -1718,7 +1720,7 @@ class ConversationStore(ABC):
         pinned_owner: str | None = None,
         title: str | None = None,
         cursor_positions: Mapping[str, SessionListCursor] | None = None,
-        cursor_grants: Mapping[str, Sequence[SessionPermission]] | None = None,
+        cursor_grants: Mapping[str, BoundedSessionOwner] | None = None,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
@@ -1736,7 +1738,7 @@ class ConversationStore(ABC):
         :param cursor_positions: Already-read cursor projections from this request.
             None keeps the raw-cursor order; any mapping, even empty, validates cursors
             before prefetching.
-        :param cursor_grants: Complete grant snapshots already read for cursor sessions.
+        :param cursor_grants: Bounded grant snapshots already read for cursor sessions.
         :param kind: Filter to conversations of this kind. Exact
             match. ``"default"`` returns only user-initiated.
             ``"sub_agent"`` returns only sub-agent conversations.
@@ -2587,8 +2589,13 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def get_session_owner_bounded(self, conversation_id: str) -> BoundedSessionOwner:
-        """Return the explicit owner and whether the bounded grant scan was complete."""
+    def get_session_owner_bounded(
+        self, conversation_id: str, *, cursor_viewer: str | None = None
+    ) -> BoundedSessionOwner:
+        """Read bounded owner grants and an optional cursor decision using database collation.
+
+        An indeterminate cursor decision requires a point read beyond the prefix.
+        """
         ...
 
     @abstractmethod
