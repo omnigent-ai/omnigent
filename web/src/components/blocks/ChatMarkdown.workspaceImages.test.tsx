@@ -352,11 +352,16 @@ describe("assistant workspace markdown images", () => {
     ];
 
     /** Serve `worktrees`, and each file read at its status in `reads` (404 when unlisted). */
-    function serveReads(reads: Record<string, 200 | 503>, worktrees = WORKTREES) {
+    function serveReads(
+      reads: Record<string, 200 | 503>,
+      worktrees = WORKTREES,
+      family: Response = new Response("missing", { status: 404 }),
+    ) {
       fetchMock.mockImplementation((url: string) => {
         if (url.startsWith("/v1/hosts/host-1/worktrees?")) {
           return Promise.resolve(new Response(JSON.stringify({ object: "list", data: worktrees })));
         }
+        if (url.endsWith("?scope=family")) return Promise.resolve(family);
         const status = reads[url.slice(FILES.length + 1).split("?")[0]] ?? 404;
         return Promise.resolve(
           status === 200 ? imageResponse() : new Response("unavailable", { status }),
@@ -381,6 +386,49 @@ describe("assistant workspace markdown images", () => {
         `${FILES}/${FEATURE_SHOT}?scope=workspace`,
         `${FILES}/${OTHER_SHOT}?scope=workspace`,
       ]);
+    });
+
+    it("loads it from the session family when no nested worktree has it", async () => {
+      serveReads({}, WORKTREES, imageResponse({}, "family"));
+      renderMarkdown("![Screenshot](.artifacts/shot.png)", { viewer: NESTED_VIEWER });
+
+      expect(await screen.findByRole("img", { name: "Screenshot" })).toHaveAttribute(
+        "src",
+        "blob:workspace-image-1",
+      );
+      expect(fileReads()).toEqual([
+        `${FILES}/.artifacts/shot.png?scope=workspace`,
+        `${FILES}/${FEATURE_SHOT}?scope=workspace`,
+        `${FILES}/${OTHER_SHOT}?scope=workspace`,
+        `${FILES}/.artifacts/shot.png?scope=family`,
+      ]);
+    });
+
+    it("asks the session family when no host lists the worktrees", async () => {
+      serveReads({}, WORKTREES, imageResponse({}, "family"));
+      renderMarkdown("![Screenshot](.artifacts/shot.png)");
+
+      await screen.findByRole("img", { name: "Screenshot" });
+      expect(fileReads()).toEqual([
+        `${FILES}/.artifacts/shot.png?scope=workspace`,
+        `${FILES}/.artifacts/shot.png?scope=family`,
+      ]);
+    });
+
+    it.each([
+      ["no family workspace has it", new Response("missing", { status: 404 })],
+      ["an older server rejects a relative family path", new Response("bad", { status: 400 })],
+      ["the server acknowledges only a workspace read", imageResponse()],
+    ])("keeps the chip when %s", async (_name, family) => {
+      serveReads({}, WORKTREES, family);
+      renderMarkdown("![Screenshot](.artifacts/shot.png)", { viewer: NESTED_VIEWER });
+
+      const familyRead = `${FILES}/.artifacts/shot.png?scope=family`;
+      await waitFor(() => expect(fileReads()).toContain(familyRead));
+      await act(async () => {});
+      expect(screen.getByRole("button", { name: "Open Screenshot (shot.png)" })).toBeVisible();
+      expect(fileReads().filter((url) => url === familyRead)).toHaveLength(1);
+      expect(createObjectURL).not.toHaveBeenCalled();
     });
 
     it("keeps a loaded image when the worktree list changes", async () => {
