@@ -884,6 +884,7 @@ async def test_claude_native_message_forwards_to_runner_without_persisting(
                 "content": [{"type": "input_text", "text": "hello claude"}],
                 "model": "claude-native-ui",
                 "harness": "claude-native",
+                "factory_role_automation": False,
                 # Forwarded so the runner resolves the harness spec on the
                 # first message (before POST /v1/sessions caches it).
                 "agent_id": "087b7cb7ac30abf4debfaa578d052ec6",

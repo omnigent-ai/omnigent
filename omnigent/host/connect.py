@@ -1903,7 +1903,7 @@ class HostProcess:
     def _orphan_child_pids() -> list[int]:
         """Snapshot direct children without consuming any exit status."""
         try:
-            return [child.pid for child in psutil.Process().children()]
+            return _proc.direct_child_pids()
         except psutil.Error:
             _logger.debug("Could not enumerate host children", exc_info=True)
             return []

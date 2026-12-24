@@ -1967,6 +1967,10 @@ def register_events_routes(
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
+        if body.question_wake is not None:
+            from omnigent.server.child_questions import require_child_question_wake
+
+            require_child_question_wake(session_id, body.question_wake)
         # Read once per request, off the loop, and shared by the checks below.
         message_agent = (
             await asyncio.to_thread(agent_store.get, conv.agent_id)
@@ -2768,6 +2772,11 @@ def register_events_routes(
             # persist or relay to the harness (which rejects
             # ``function_call`` as an unknown inbound event type).
             return {"verdict": "allow"}
+
+        if body.question_wake is not None:
+            from omnigent.server.child_questions import require_child_question_wake
+
+            require_child_question_wake(session_id, body.question_wake)
 
         async def _wake_bound_runner_for_control(
             wake_conv: Any,
@@ -5263,6 +5272,10 @@ def register_events_routes(
             else None
         )
         factory_live = None if runner_created_by else factory_project is not None
+        if body.question_wake is not None:
+            from omnigent.server.child_questions import require_child_question_wake
+
+            require_child_question_wake(session_id, body.question_wake)
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,

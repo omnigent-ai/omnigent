@@ -63,6 +63,18 @@ export type OmnigentInteractionKind =
 export type OmnigentInteractionStatus = "success" | "failure" | "cancelled" | "timed_out";
 
 /**
+ * What started a unit of work the app runs on its own rather than in response
+ * to a user action (see {@link OmnigentHostConfig.runBackgroundTask}):
+ *   - `session_update` — a frame pushed on the session-updates stream.
+ *   - `poll` — a timer-driven refresh (a react-query `refetchInterval` tick or
+ *     one of the app's own refresh intervals).
+ *   - `focus_refresh` — the window regaining focus or the tab becoming visible.
+ *   - `reconnect_refresh` — the browser coming back online.
+ */
+export type OmnigentBackgroundTaskKind =
+  "session_update" | "poll" | "focus_refresh" | "reconnect_refresh";
+
+/**
  * A product-analytics event forwarded to the host. Each carries a stable,
  * caller-chosen `componentId` / `pageId` so the host can attribute the action.
  *
@@ -269,6 +281,18 @@ export interface OmnigentHostConfig {
     /** Canvas failed pull-request lookup retry cadence. */
     canvasPullRequestRetry?: number;
   };
+  /**
+   * Runs `task` synchronously as one unit of background work, which the app
+   * starts on its own when a session-updates frame arrives, a refresh timer
+   * ticks, or the tab regains focus or connectivity. A host that traces
+   * requests can attribute everything the task does, notably the requests it
+   * sends through `fetcher`, to that cause. Otherwise that work would run with
+   * no caller context, or with a stale one inherited from whatever armed the
+   * timer. Work the task schedules asynchronously, such as a batched refetch,
+   * belongs to that cause only when the host carries its context across async
+   * boundaries, for example with a zone. When omitted, the task runs directly.
+   */
+  runBackgroundTask?: (kind: OmnigentBackgroundTaskKind, task: () => void) => void;
 }
 
 let hostConfig: OmnigentHostConfig = {};
@@ -364,6 +388,28 @@ export function getOmnigentConnectHostCommand(): OmnigentHostConfig["connectHost
  */
 export function getOmnigentAnalytics(): OmnigentHostConfig["analytics"] {
   return hostConfig.analytics;
+}
+
+/**
+ * Runs `task` through the host's {@link OmnigentHostConfig.runBackgroundTask},
+ * or directly when none is configured. The config is read on every call, so
+ * dispatchers armed before the host installed its config still reach it.
+ */
+export function runHostBackgroundTask(kind: OmnigentBackgroundTaskKind, task: () => void): void {
+  const runBackgroundTask = hostConfig.runBackgroundTask;
+  if (runBackgroundTask) runBackgroundTask(kind, task);
+  else task();
+}
+
+/**
+ * Wraps an event or timer handler so each call runs as a host background task
+ * of `kind`. Keep the returned function to pass to `removeEventListener`.
+ */
+export function withHostBackgroundTask<TArgs extends unknown[]>(
+  kind: OmnigentBackgroundTaskKind,
+  handler: (...args: TArgs) => void,
+): (...args: TArgs) => void {
+  return (...args) => runHostBackgroundTask(kind, () => handler(...args));
 }
 
 /**
