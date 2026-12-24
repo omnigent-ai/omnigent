@@ -994,6 +994,18 @@ class ConversationStore(ABC):
         del conversation_id
         return None
 
+    def get_session_recoveries(self, conversation_ids: list[str]) -> dict[str, SessionRecovery]:
+        """Read recovery intent for many sessions, omitting sessions without one."""
+        recoveries = {
+            conversation_id: self.get_session_recovery(conversation_id)
+            for conversation_id in conversation_ids
+        }
+        return {
+            conversation_id: recovery
+            for conversation_id, recovery in recoveries.items()
+            if recovery is not None
+        }
+
     def get_session_interruption_time(self, conversation_id: str) -> int | None:
         """Original disconnect-error timestamp, or None when unavailable."""
         del conversation_id
