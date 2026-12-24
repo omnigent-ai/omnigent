@@ -1134,6 +1134,30 @@ describe("chatStore — stream resume", () => {
     await drainAsync();
     expect(sinks).toHaveLength(2);
     expect(streamUrls[1]).toContain("epoch=epoch_1&after_seq=5");
+
+    sinks[1]!.push(sse("session.heartbeat", {}));
+    sinks[1]!.push(ready(7, true));
+    sinks[1]!.push(sse("session.heartbeat", { session_seq: 8 }));
+    await drainAsync();
+    expect(sinks).toHaveLength(2);
+    await abortLoop(sinks, controller, loop);
+  });
+
+  it("drops its resume cursor after a reconnect that sends no stream_ready", async () => {
+    const { sinks, streamUrls, controller, loop } = await openLoop();
+    sinks[0]!.push(sse("session.heartbeat", {}));
+    sinks[0]!.push(ready(5, false));
+    await drainAsync();
+    sinks[0]!.error();
+    await drainAsync();
+    expect(streamUrls[1]).toContain("after_seq=5");
+
+    sinks[1]!.push(sse("session.heartbeat", {}));
+    sinks[1]!.push(sse("session.heartbeat", {}));
+    await drainAsync();
+    sinks[1]!.error();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(streamUrls[2]).not.toContain("after_seq");
     await abortLoop(sinks, controller, loop);
   });
 });

@@ -7030,13 +7030,10 @@ async function bindStream(
   // terminal close, an abort from switchTo/dispose, or eviction) unless a
   // rebind's pump has taken it over.
   let snapshotApplied = false;
-  let streamAnnouncedReady = false;
-  const backfillSubscriptionGap = (): void => {
-    void reconcileOnReconnect(id, set, get, ignoredNativeMessageIds);
-  };
-  void startStreamPump(id, controller, set, get, ignoredNativeMessageIds, () => {
-    streamAnnouncedReady = true;
-    if (snapshotApplied) backfillSubscriptionGap();
+  let backfillSubscriptionGap = null as (() => void) | null;
+  void startStreamPump(id, controller, set, get, ignoredNativeMessageIds, (backfill) => {
+    backfillSubscriptionGap = backfill;
+    if (snapshotApplied) backfill();
   }).finally(() => releaseOwnedStreamSlot(id, controller));
 
   // Background tabs can miss the `response.elicitation_resolved` SSE event
@@ -7315,7 +7312,7 @@ async function bindStream(
     if (session.usageIncluded === false) void hydrateSessionUsage(id);
     racedNativeModelOptions.delete(id);
     snapshotApplied = true;
-    if (streamAnnouncedReady) backfillSubscriptionGap();
+    backfillSubscriptionGap?.();
   } catch (err) {
     if (isConversationDisposed(id)) return;
     set({
@@ -8572,11 +8569,12 @@ export async function startStreamPump(
   set: Setter,
   get: Getter,
   ignoredNativeMessageIds: Set<string> = new Set<string>(),
-  onColdStreamReady?: () => void,
+  onColdStreamReady?: (backfill: () => void) => void,
 ): Promise<void> {
   nativePreviewTombstonesByController.set(controller, ignoredNativeMessageIds);
   let failedOpens = 0;
   let resumeCursor = null as { epoch: string; lastSeq: number } | null;
+  let recycledGap: string | null = null;
   const previewsInterruptedByDrop = new Set<string>();
   const blockStream = new BlockStream();
   let statusReconcileInFlight = false;
@@ -8880,16 +8878,16 @@ export async function startStreamPump(
             }
             awaitingStreamReady = false;
             const ready = eventType === "session.stream_ready" ? parseStreamReady(data) : null;
-            if (ready !== null) {
+            const resumed = ready?.resumed === true && ready.epoch === resumeCursor?.epoch;
+            if (ready === null) {
+              resumeCursor = null;
+            } else {
               readySeq = ready.sessionSeq;
-              if (!ready.resumed || resumeCursor === null) {
-                resumeCursor = { epoch: ready.epoch, lastSeq: ready.sessionSeq };
-              }
-              if (!reconnecting) onColdStreamReady?.();
+              if (!resumed) resumeCursor = { epoch: ready.epoch, lastSeq: ready.sessionSeq };
+              if (!reconnecting) onColdStreamReady?.(() => void missedEventRecovery.backfill(true));
             }
             if (decidingResume) {
               decidingResume = false;
-              const resumed = ready?.resumed === true;
               if (resumed) clearPreviewInterruptions(id, set, previewsInterruptedByDrop);
               else dropInFlight();
               previewsInterruptedByDrop.clear();
@@ -8902,6 +8900,9 @@ export async function startStreamPump(
           if (eventType !== "session.heartbeat") {
             resumeCursor.lastSeq = Math.max(resumeCursor.lastSeq, seq);
           } else if (seq > Math.max(resumeCursor.lastSeq, readySeq)) {
+            const gap = `${resumeCursor.epoch}:${resumeCursor.lastSeq}`;
+            if (gap === recycledGap) return;
+            recycledGap = gap;
             attempt.abort();
           }
         };
@@ -8935,31 +8936,31 @@ export async function startStreamPump(
           onFrame,
           blockStream,
         );
-        if (reconnecting) {
-          const resumed = await Promise.race([
+        const resumed =
+          reconnecting &&
+          (await Promise.race([
             resumeDecision,
             pumpPromise.then(
               () => false,
               () => false,
             ),
-          ]);
-          if (decidingResume) {
-            decidingResume = false;
-            dropInFlight();
-            previewsInterruptedByDrop.clear();
-          }
-          if (!resumed) {
-            await missedEventRecovery.backfill(true);
-            // reconcileOnReconnect can read a stale "running" when the server
-            // just restarted and hasn't reprocessed the turn's completion yet,
-            // stranding the tab on "Working…" until the 60s periodic reconcile.
-            // Re-read status a few times over the next ~20s so a status that
-            // settles shortly after reconnect clears in seconds. Guarded +
-            // idempotent, and scoped to the active conversation by
-            // reconcileActiveSessionStatus itself.
-            scheduleStatusCatchup(true);
-          }
-        } else {
+          ]));
+        if (decidingResume) {
+          decidingResume = false;
+          dropInFlight();
+          previewsInterruptedByDrop.clear();
+        }
+        if (reconnecting && !resumed) {
+          await missedEventRecovery.backfill(true);
+          // reconcileOnReconnect can read a stale "running" when the server
+          // just restarted and hasn't reprocessed the turn's completion yet,
+          // stranding the tab on "Working…" until the 60s periodic reconcile.
+          // Re-read status a few times over the next ~20s so a status that
+          // settles shortly after reconnect clears in seconds. Guarded +
+          // idempotent, and scoped to the active conversation by
+          // reconcileActiveSessionStatus itself.
+          scheduleStatusCatchup(true);
+        } else if (!reconnecting) {
           // A launch's `ready` sent before this first open subscribed is in no snapshot
           // read yet, so re-read its stage over the next ~20 s while it still shows.
           scheduleStatusCatchup(false);

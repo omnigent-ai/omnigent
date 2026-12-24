@@ -9537,6 +9537,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       pendingInputs = [] as unknown[],
       itemsDown = (_url: string): boolean | Promise<boolean> => false,
       snapshotFields = {} as Record<string, unknown>,
+      onColdStreamReady = undefined as ((backfill: () => void) => void) | undefined,
     } = {},
   ) {
     const before = userMessage(`${id}_pre`, "before the gap");
@@ -9593,7 +9594,14 @@ describe("chatStore — startStreamPump reconnect loop", () => {
         },
       ],
     });
-    const loop = startStreamPump(id, controller, bound.set, bound.get);
+    const loop = startStreamPump(
+      id,
+      controller,
+      bound.set,
+      bound.get,
+      undefined,
+      onColdStreamReady,
+    );
     await drainAsync();
     expect(sinks).toHaveLength(1);
     return {
@@ -9917,6 +9925,34 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       await pump.stop();
     },
   );
+
+  it("retries a failed cold-open backfill of an item committed before the subscription", async () => {
+    const id = "conv_cold_open_gap";
+    let itemsDown = true;
+    const pump = await startMissedEventPump(id, "running", {
+      itemsDown: () => itemsDown,
+      onColdStreamReady: (backfill) => backfill(),
+    });
+    pump.bound.set({ pendingUserMessages: [] });
+    const committed = assistantMessage("resp_live", "Committed before the subscription");
+    seedSessionItems(id, [pump.before, committed]);
+    pump.sinks[0]!.push(sse("session.heartbeat", {}));
+    pump.sinks[0]!.push(
+      sse("session.stream_ready", { epoch: "epoch_1", session_seq: 3, resumed: false }),
+    );
+    await drainAsync();
+    expect(pump.itemFetches()).toBe(1);
+    expect(pump.bound.get().blocks.map((b) => b.ctx.itemId)).toEqual([pump.before.id]);
+
+    itemsDown = false;
+    await advanceWithHeartbeats(pump.sinks[0]!, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
+    await drainAsync();
+    expect(pump.bound.get().blocks.map((b) => b.ctx.itemId)).toEqual([
+      pump.before.id,
+      committed.id,
+    ]);
+    await pump.stop();
+  });
 
   it("reconnects after a drop that follows an unanswered reconnect history read", async () => {
     let itemsHang = true;

@@ -25,11 +25,13 @@ import contextlib
 import logging
 import threading
 from collections.abc import Iterator
+from types import SimpleNamespace
 from typing import Any, Literal
 
 import pytest
 
 from omnigent.runtime import session_stream
+from omnigent.server import feature_flags
 
 
 # Each test resets the global subscriber registry so cross-test leak
@@ -1559,11 +1561,16 @@ def test_failed_event_logs_omit_unrecognized_sources(
 
 @pytest.fixture
 def resumable(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, bool]]:
-    """Turn ``resumable_session_stream`` on, live-switchable, with fresh rings."""
+    """Serve ``resumable_session_stream`` on, live-switchable, with fresh rings."""
     flag = {"on": True}
-    monkeypatch.setattr(session_stream, "resumable_session_stream_enabled", lambda: flag["on"])
+    served = {
+        on: feature_flags.resolve_feature_flags(
+            {feature_flags.FEATURES_ENV_VAR: "resumable_session_stream" if on else ""}
+        )
+        for on in (True, False)
+    }
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: served[flag["on"]])
     session_stream._drop_rings()
-    monkeypatch.setattr(session_stream, "_next_ring_sweep", 0.0)
     yield flag
     session_stream._drop_rings()
 
@@ -1663,37 +1670,61 @@ async def test_unresumable_cursor_falls_back_to_the_snapshot_without_replay(
 
 @pytest.mark.asyncio
 async def test_ring_expires_after_retention_and_when_the_flag_turns_off(
-    resumable: dict[str, bool],
+    resumable: dict[str, bool], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    gen = _resumable_subscribe("conv_expire")
-    try:
-        await _next(gen)
-        epoch = (await _next(gen))["epoch"]
-    finally:
-        await gen.aclose()
+    clock = [1000.0]
+    monkeypatch.setattr(session_stream, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    async def reconnect(epoch: str | None, after_seq: int | None) -> dict[str, Any]:
+        gen = _resumable_subscribe("conv_expire", epoch, after_seq)
+        try:
+            await _next(gen)
+            return await _next(gen)
+        finally:
+            await gen.aclose()
+
+    epoch = (await reconnect(None, None))["epoch"]
     session_stream.publish("conv_expire", {"type": "e"})
-    ((_, ring),) = session_stream._rings.all_items()
-    assert ring.idle_since is not None
+    clock[0] += session_stream._RING_RETENTION_S - 1
+    assert (await reconnect(epoch, 1))["resumed"] is True
 
-    with session_stream._lock:
-        session_stream._next_ring_sweep = 0.0
-        session_stream._sweep_rings_locked(ring.idle_since + session_stream._RING_RETENTION_S - 1)
-        assert "conv_expire" in session_stream._rings
-        session_stream._next_ring_sweep = 0.0
-        session_stream._sweep_rings_locked(ring.idle_since + session_stream._RING_RETENTION_S)
-        assert "conv_expire" not in session_stream._rings
-
-    gen = _resumable_subscribe("conv_expire", epoch, 1)
-    try:
-        await _next(gen)
-        ready = await _next(gen)
-        assert (ready["resumed"], ready["session_seq"]) == (False, 0)
-        assert ready["epoch"] != epoch
-    finally:
-        await gen.aclose()
+    clock[0] += session_stream._RING_RETENTION_S
+    ready = await reconnect(epoch, 1)
+    assert (ready["resumed"], ready["session_seq"]) == (False, 0)
+    assert ready["epoch"] != epoch
 
     resumable["on"] = False
-    event = {"type": "e"}
-    session_stream.publish("conv_expire", event)
-    assert session_stream._rings.all_items() == []
-    assert event == {"type": "e"}
+    gen = _resumable_subscribe("conv_expire", ready["epoch"], 0)
+    try:
+        assert await _next(gen) == {"type": "session.heartbeat"}
+        assert await _next(gen) == {"type": "inflight"}
+        session_stream.publish("conv_expire", {"type": "e"})
+        assert await _next(gen) == {"type": "e"}
+    finally:
+        await gen.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ring_cap_evicts_the_oldest_idle_ring_and_skips_watched_ones(
+    resumable: dict[str, bool], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_stream, "_RING_MAX_RETAINED", 1)
+    watched = _resumable_subscribe("conv_cap_a")
+    try:
+        await _next(watched)
+        assert (await _next(watched))["type"] == "session.stream_ready"
+        capped = _resumable_subscribe("conv_cap_b")
+        try:
+            await _next(capped)
+            assert await _next(capped) == {"type": "inflight"}
+        finally:
+            await capped.aclose()
+    finally:
+        await watched.aclose()
+
+    evicting = _resumable_subscribe("conv_cap_b")
+    try:
+        await _next(evicting)
+        assert (await _next(evicting))["type"] == "session.stream_ready"
+    finally:
+        await evicting.aclose()

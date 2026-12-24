@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from omnigent.runtime import session_stream
-from omnigent.server import presence, shutdown_state
+from omnigent.server import feature_flags, presence, shutdown_state
 from omnigent.server.routes.sessions import _stream_live_events
 
 pytestmark = pytest.mark.asyncio
@@ -225,7 +225,10 @@ async def test_shared_sse_encodings_stay_within_their_bounds() -> None:
 async def test_resumed_stream_replays_missed_events_with_their_session_seq(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(session_stream, "resumable_session_stream_enabled", lambda: True)
+    flags = feature_flags.resolve_feature_flags(
+        {feature_flags.FEATURES_ENV_VAR: "resumable_session_stream"}
+    )
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: flags)
     session_stream._drop_rings()
     first = _stream_live_events(_ConnectedRequest(), SESSION_ID)  # type: ignore[arg-type]
     try:
