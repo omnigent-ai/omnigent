@@ -437,12 +437,16 @@ def require_project_for_filing(
     project_id: str | None,
     *,
     fence_project: bool | Callable[[str | None], bool] = True,
+    inherited: bool = False,
 ) -> None:
     """Refuse new membership after deletion starts, holding its fence until commit."""
     if project_id is None:
         return
     row = lock_project(session, project_id)
     if row is None:
+        # Inherited placement is checked against the caller's locked source session.
+        if inherited:
+            return
         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
     if callable(fence_project) and not fence_project(row.user_id):
         return

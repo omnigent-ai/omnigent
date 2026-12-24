@@ -9149,7 +9149,8 @@ def test_fork_conversation_files_into_project(
     """``project_id=`` files the fork; the default leaves it unfiled even
     when the source itself is filed (the route resolves ownership)."""
     project_id = "b" * 32
-    SqlAlchemyProjectStore(conversation_store.storage_location).create(project_id, "Board", None)
+    projects = SqlAlchemyProjectStore(conversation_store.storage_location)
+    projects.create(project_id, "Board", None)
     source = conversation_store.create_conversation(title="src")
     conversation_store.set_conversation_project(source.id, project_id)
 
@@ -9159,6 +9160,22 @@ def test_fork_conversation_files_into_project(
 
     unfiled_fork = conversation_store.fork_conversation(source.id)
     assert unfiled_fork.project_id is None
+
+    assert projects.delete(project_id, user_id=None)
+    from omnigent.errors import OmnigentError
+
+    for continue_source in (False, True):
+        unfiled = conversation_store.fork_conversation(
+            source.id, continue_source=continue_source, fence_project=True
+        )
+        assert unfiled.project_id is None
+        with pytest.raises(OmnigentError, match="Project not found"):
+            conversation_store.fork_conversation(
+                source.id,
+                project_id=project_id,
+                continue_source=continue_source,
+                fence_project=True,
+            )
 
 
 def test_fork_copies_terminal_launch_args_by_default(
@@ -14310,6 +14327,14 @@ def test_move_one_session_between_nests(request, store_name, monkeypatch):
         store.set_session_nest(child.id, head.id, user_id="owner")
     assert store.get_conversation(child.id).family_id is None
 
+    assert projects.delete("d" * 32, user_id=None)
+    assert store.get_conversation(head.id).project_id == "d" * 32
+    store.set_session_nest(moved.id, head.id, user_id="owner", fence_project=True)
+    nested = store.get_conversation(moved.id)
+    assert nested.family_id == head.id and nested.project_id == "d" * 32
+    with pytest.raises(OmnigentError, match="Project not found"):
+        store.set_conversation_project(head.id, "d" * 32, fence_project=True)
+
     # Another creation can commit after this caller reads the standalone source.
     later = store.create_conversation()
     from dataclasses import replace
@@ -14326,8 +14351,9 @@ def test_move_one_session_between_nests(request, store_name, monkeypatch):
                 stale_head if session_id == head.id else get_conversation(session_id)
             ),
         )
-        store.add_new_sibling(head.id, later.id, user_id="owner")
+        store.add_new_sibling(head.id, later.id, user_id="owner", fence_project=True)
     assert store.get_conversation(later.id).family_id == head.id
+    assert store.get_conversation(later.id).project_id == "d" * 32
 
 
 @pytest.mark.parametrize("split_database", [False, True])

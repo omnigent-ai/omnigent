@@ -4380,7 +4380,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         def write(session: Session) -> None:
             leaving: list[str] = []
             if fence_project:
-                require_project_for_filing(session, source.project_id, fence_project=fence_project)
+                require_project_for_filing(
+                    session, source.project_id, fence_project=fence_project, inherited=True
+                )
             lock_ids = {family_id}
             if move_existing:
                 lock_ids.update(
