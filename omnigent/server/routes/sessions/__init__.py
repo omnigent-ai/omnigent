@@ -360,6 +360,7 @@ from omnigent.server.routes._sessions.common import (
 from omnigent.server.routes._sessions.helpers import (
     FILE_CONTENT_CACHE_CONTROL as FILE_CONTENT_CACHE_CONTROL,
     SessionLiveness as SessionLiveness,
+    SessionLivenessLookup as SessionLivenessLookup,
     _HostLaunchAttempt as _HostLaunchAttempt,
     _NativeTerminalEnsureOutcome as _NativeTerminalEnsureOutcome,
     _RunnerForwardResult as _RunnerForwardResult,
@@ -822,7 +823,7 @@ def create_sessions_router(
     permission_store: PermissionStore | None = None,
     agent_cache: AgentCache | None = None,
     mcp_pool: ServerMcpPool | None = None,
-    liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None = None,
+    liveness_lookup: SessionLivenessLookup | None = None,
     comment_store: CommentStore | None = None,
     runner_tunnel_tokens: frozenset[str] | None = None,
     runner_exit_reports: RunnerExitReports | None = None,

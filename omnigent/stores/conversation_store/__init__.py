@@ -19,7 +19,7 @@ from omnigent.entities import (
     NewConversationItem,
     PagedList,
 )
-from omnigent.session_import import IMPORT_PROVENANCE_LABEL_KEYS
+from omnigent.session_import import IMPORT_PROVENANCE_LABEL_KEYS, IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_recovery import SessionRecovery
 from omnigent.stores.conversation_store.activity_error import (
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
@@ -653,6 +653,17 @@ class SessionConnectivity:
     needs_workspace: bool
     imported: bool = False
     runner_last_seen: int | None = None
+
+    @classmethod
+    def of(cls, conversation: Conversation) -> "SessionConnectivity":
+        """Connectivity of a conversation read with its labels."""
+        return cls(
+            runner_id=conversation.runner_id,
+            host_id=conversation.host_id,
+            needs_workspace=FORK_SOURCE_LABEL_KEY in conversation.labels,
+            imported=IMPORT_SOURCE_LABEL_KEY in conversation.labels,
+            runner_last_seen=conversation.runner_last_seen,
+        )
 
 
 @dataclass(frozen=True)
