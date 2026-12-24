@@ -45,6 +45,14 @@ class ShutdownSignalingServer(uvicorn.server.Server):
     before step 2 lets them exit cleanly within the graceful window.
     """
 
+    async def serve(self, sockets: list[socket.socket] | None = None) -> None:
+        import asyncio
+
+        from omnigent.server.request_ordered_executor import install_request_ordered_executor
+
+        install_request_ordered_executor(asyncio.get_running_loop())
+        await super().serve(sockets)
+
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
         import asyncio
 
