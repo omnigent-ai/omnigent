@@ -596,6 +596,30 @@ def test_cwd_resolution_per_call_override_wins(
     assert resolved == override_cwd
 
 
+def test_cwd_resolution_refuses_an_override_outside_the_spec_cwd(
+    registry: TerminalRegistry, ctx: ToolContext, tmp_path: Path
+) -> None:
+    """
+    A per-call ``cwd`` that resolves outside the spec's cwd is refused for a sandboxed
+    terminal, because it would move the sandbox's workspace root.
+    """
+    spec = _make_spec(
+        terminals={"bash": TerminalEnvSpec(command="bash", allow_cwd_override=True)},
+        os_env=OSEnvSpec(
+            type="caller_process",
+            cwd=str(tmp_path / "spec_cwd"),
+            sandbox=OSEnvSandboxSpec(type="linux_bwrap"),
+        ),
+    )
+    tool = SysTerminalLaunchTool(spec=spec, registry=registry)
+    with pytest.raises(ValueError, match="outside the allowed root"):
+        tool._resolve_cwd(
+            cwd_override=str(tmp_path / "override"),
+            terminal_spec=spec.terminals["bash"],
+            ctx=ctx,
+        )
+
+
 # ── §9.1 concurrent-send race ─────────────────────
 
 
