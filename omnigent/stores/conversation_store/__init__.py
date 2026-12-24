@@ -52,10 +52,6 @@ class ConcurrentLabelInsert(Exception):
     """A concurrent writer created the label after the input transaction read its absence."""
 
 
-class SessionOwnerScanExhausted(ValueError):
-    """The owner lookup read its grant budget without settling the session's owner."""
-
-
 @dataclass(frozen=True)
 class LabelChange:
     """Transform a label in the same transaction as an input save or claim."""
@@ -1072,8 +1068,6 @@ class ConversationStore(ABC):
         # The app supplies a query-free opt-in while the stuck-call checker is installed.
         self.stuck_tool_call_cleanup_enabled: Callable[[], bool] | None = None
         self.saved_message_delivery_enabled: Callable[[], bool] | None = None
-        # The app supplies the live comment sharing gate, which the owner read checks.
-        self.comment_sharing_enabled: Callable[[], bool] | None = None
         self._delete_hooks: list[Callable[[Sequence[DeletedConversation]], None]] = []
 
     def has_stored_conversation(self, conversation_id: str) -> bool:
@@ -2582,12 +2576,6 @@ class ConversationStore(ABC):
         Session-attributed writes must retain this snapshot in a target account
         scope until the write validates it under the account lock. A null
         generation represents an external identity, not a future registration.
-        The owner is the live non-public grantee whose level ranks highest (see
-        ``level_rank``), the lowest user id breaking a tie.
-
-        :raises SessionOwnerScanExhausted: If a store that bounds the grants it
-            reads reaches its bound before settling the owner. It never answers
-            from a lower-ranked grantee while a higher-ranked one may still be live.
         """
         ...
 

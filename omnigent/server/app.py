@@ -3047,10 +3047,6 @@ def create_app(
         lambda: app.state.feature_flags.enabled(Feature.SAVED_MESSAGE_DELIVERY),
         "saved_message_delivery",
     )
-    # Read at each owner lookup, so the gate's live value picks the read.
-    conversation_store.comment_sharing_enabled = lambda: deployment_gate_enabled(
-        getattr(app.state, "comment_sharing", False), "comment_sharing"
-    )
     conversation_store = guard_store(
         conversation_store, name="conversation", plane=plane, reads=CONVERSATION_READS
     )

@@ -24,6 +24,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+import sqlalchemy as sa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocket, WebSocketDisconnect
@@ -31,8 +32,15 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 import omnigent.db.utils as db_utils
 import omnigent.server.routes.sessions as sessions_routes
 import omnigent.server.session_pull_requests as server_prs
+from omnigent.db.db_models import SqlUser, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
-from omnigent.server.auth import LEVEL_COMMENT, LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
+from omnigent.server.auth import (
+    LEVEL_COMMENT,
+    LEVEL_EDIT,
+    LEVEL_OWNER,
+    LEVEL_READ,
+    UnifiedAuthProvider,
+)
 from omnigent.server.client_capabilities import ClientCapabilitiesMiddleware
 from omnigent.server.routes.sessions import SessionLiveness, create_sessions_router
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -1305,7 +1313,7 @@ def test_daily_cost_tracks_display_cost_not_policy_cost(app: FastAPI, stores) ->
 
 
 def test_daily_cost_attributed_via_root_for_sub_agent_without_owner_grant(
-    app: FastAPI, stores, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    app: FastAPI, stores
 ) -> None:
     """Sub-agent spend is attributed to the root session's owner.
 
@@ -1337,35 +1345,49 @@ def test_daily_cost_attributed_via_root_for_sub_agent_without_owner_grant(
     # Sanity: child has no owner grant (the gap being fixed).
     assert conversation_store.get_session_owner(child.id) is None
 
-    # Every priced report reads the owner, so each lookup must stay one grant read:
-    # the child's finds no grant at any level, and the root's finds its owner.
-    lookup = conversation_store.get_session_owner_authority
-    lookups: list[tuple[str, int]] = []
-
-    def counted_lookup(conversation_id: str, **kwargs: Any) -> Any:
-        with recorded_statements(db_uri, own_work_only=True) as statements:
-            owner = lookup(conversation_id, **kwargs)
-        grant_reads = [
-            statement
-            for statement in statements
-            if statement.lstrip().upper().startswith("SELECT")
-            and "session_permissions" in statement
-        ]
-        lookups.append((conversation_id, len(grant_reads)))
-        return owner
-
-    monkeypatch.setattr(conversation_store, "get_session_owner_authority", counted_lookup)
-
     # Post cumulative cost on the child — no auth header (internal runner path).
     resp = TestClient(app).post(
         f"/v1/sessions/{child.id}/events",
         json={"type": "external_session_usage", "data": {"cumulative_cost_usd": 0.75}},
     )
     assert resp.status_code == 202, resp.text
-    assert lookups == [(child.id, 1), (parent_id, 1)]
 
     # Sub-agent spend must appear in Alice's daily rollup via the root fallback.
     assert conversation_store.get_daily_cost(ALICE, today) == pytest.approx(0.75)
+
+
+def test_daily_cost_of_an_ownerless_session_charges_its_editor_not_its_commenter(
+    app: FastAPI, stores, db_uri: str
+) -> None:
+    """With comment sharing on, a session whose owner account is deleted
+    charges its editor. A comment grant is stored as 5, above edit's 2, so the
+    owner fallback must rank it below edit."""
+    conversation_store, _agent_store, _permission_store = stores
+    today = datetime.now(UTC).strftime("%Y-%m-%d")
+    app.state.comment_sharing = lambda: True
+    session_id = _seed_session(stores, owner=ALICE, title="shared session")
+    with TestClient(app, headers={"X-Forwarded-Email": ALICE}) as owner:
+        for user_id, level in (("carol@example.com", LEVEL_COMMENT), (BOB, LEVEL_EDIT)):
+            resp = owner.put(
+                f"/v1/sessions/{session_id}/permissions",
+                json={"user_id": user_id, "level": level},
+            )
+            assert resp.status_code == 200, resp.text
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlUser)
+            .where(SqlUser.workspace_id == current_workspace_id(), SqlUser.id == ALICE)
+            .values(deleted_at=1)
+        )
+
+    resp = TestClient(app).post(
+        f"/v1/sessions/{session_id}/events",
+        json={"type": "external_session_usage", "data": {"cumulative_cost_usd": 0.75}},
+    )
+    assert resp.status_code == 202, resp.text
+
+    assert conversation_store.get_daily_cost(BOB, today) == pytest.approx(0.75)
+    assert conversation_store.get_daily_cost("carol@example.com", today) == 0.0
 
 
 def test_projects_changed_event_forwards_to_client(
