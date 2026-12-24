@@ -9,6 +9,7 @@ import {
   applyNotModified,
   applyRead,
   applyWrite,
+  clearStamps,
   emptyEntry,
   mergeEntries,
   type Identity,
@@ -22,6 +23,7 @@ import type {
   EffectiveReader,
   GroupValidators,
   PullRequestMetadata,
+  SessionHost,
 } from "./types";
 
 export const PULL_REQUEST_METADATA_CHANNEL = "omnigent-pr-metadata";
@@ -59,6 +61,10 @@ interface Overlay {
   timer: ReturnType<typeof setTimeout>;
 }
 
+function targetKey(sessionId: string, githubHost: string, pr: string): string {
+  return JSON.stringify([sessionId, githubHost.toLowerCase(), pr]);
+}
+
 function memoryKey(key: CatalogKey): string {
   const { sessionId, hostId, githubHost, login } = key.reader;
   return JSON.stringify([key.pr, sessionId, hostId, githubHost, login]);
@@ -86,8 +92,16 @@ export class PullRequestMetadataClient {
   private readonly entries = new Map<string, CatalogEntry>();
   private readonly views = new Map<string, CatalogEntry>();
   private readonly effective = new Map<string, EffectiveReader>();
+  /**
+   * By session: the host its answers come from now, kept on the device and merged across tabs,
+   * so a host it moved away from can't come back after a reload or in another tab.
+   */
+  private readonly sessionHosts = new Map<string, SessionHost>();
+  private sessionHostsChanged = false;
   private readonly overlays = new Map<string, Overlay[]>();
   private readonly listeners = new Map<string, Set<() => void>>();
+  /** By session, GitHub host and pull request: listeners to whatever reader holds it. */
+  private readonly targetListeners = new Map<string, Set<() => void>>();
   private readonly pendingUpserts = new Set<string>();
   private readonly pendingDeletes = new Map<string, CatalogKey>();
   private readonly now: () => number;
@@ -123,6 +137,7 @@ export class PullRequestMetadataClient {
       if (this.closed || store.isClosed) return;
       this.store = store;
       this.generation = loaded.generation;
+      this.adoptSessionHosts(loaded.sessionHosts);
       this.adoptReaders(loaded.effectiveReaders);
       for (const entry of loaded.entries) this.adopt(entry);
       if (typeof window !== "undefined") window.addEventListener("pagehide", this.onPageHide);
@@ -171,6 +186,85 @@ export class PullRequestMetadataClient {
     return view;
   }
 
+  /**
+   * The entry a session's host holds for `url`, as the repository's effective reader, or
+   * nothing when no reader has answered for it.
+   */
+  lookup(sessionId: string, githubHost: string, url: string): CatalogEntry | undefined {
+    const parsed = parseCodeHostPullRequestUrl(url, [githubHost]);
+    if (!parsed) return undefined;
+    const probe: CatalogReader = { sessionId, githubHost, hostId: "", login: "" };
+    const effective = this.effective.get(repositoryKey(probe, parsed.repository));
+    if (!effective) return undefined;
+    return this.get({
+      pr: pullRequestKey(parsed.url),
+      reader: { sessionId, githubHost, hostId: effective.hostId, login: effective.login },
+    });
+  }
+
+  /** The login answering for a session's repository now, if any answered. */
+  effectiveReader(
+    sessionId: string,
+    githubHost: string,
+    repository: string,
+  ): EffectiveReader | undefined {
+    return this.effective.get(
+      repositoryKey({ sessionId, githubHost, hostId: "", login: "" }, repository),
+    );
+  }
+
+  /**
+   * A host's clock stepped back: its readers' entries keep their values but lose their stamps
+   * and ETags, so the next answer replaces them and reads every group in full.
+   */
+  clearStamps(sessionId: string, hostId: string): void {
+    for (const [id, entry] of this.entries) {
+      const reader = entry.key.reader;
+      if (reader.sessionId !== sessionId || reader.hostId !== hostId) continue;
+      const draft = structuredClone(entry);
+      clearStamps(draft);
+      this.entries.set(id, draft);
+      this.pendingUpserts.add(id);
+      this.changed(id);
+    }
+    for (const [key, effective] of this.effective) {
+      const [owner] = JSON.parse(key) as [string];
+      if (owner === sessionId && effective.hostId === hostId)
+        this.effective.set(key, { ...effective, readAt: 0 });
+    }
+    this.scheduleFlush();
+  }
+
+  /** The device store, for the scheduler's rate window; null while memory only. */
+  get persistentStore(): PullRequestMetadataStore | null {
+    return this.store;
+  }
+
+  /** The namespace this client keeps, or null for memory only. */
+  get namespace(): Namespace | null {
+    return this.options.namespace;
+  }
+
+  /**
+   * Hear every change to the pull request `url` on a session's GitHub host, whichever reader
+   * holds it: a surface that names no login reads it with {@link lookup}.
+   */
+  subscribeTarget(
+    sessionId: string,
+    githubHost: string,
+    url: string,
+    listener: () => void,
+  ): () => void {
+    const key = targetKey(sessionId, githubHost, pullRequestKey(url));
+    let set = this.targetListeners.get(key);
+    if (!set) this.targetListeners.set(key, (set = new Set()));
+    set.add(listener);
+    return () => {
+      set.delete(listener);
+      if (set.size === 0) this.targetListeners.delete(key);
+    };
+  }
+
   subscribe(key: CatalogKey, listener: () => void): () => void {
     const id = memoryKey(key);
     let set = this.listeners.get(id);
@@ -184,7 +278,7 @@ export class PullRequestMetadataClient {
 
   /** Record a read's answer for the pull request `url`, as `reader` read it. */
   recordRead(reader: CatalogReader, url: string, answer: ReadAnswer): void {
-    this.update(reader, url, answer.readAt, (entry) => applyRead(entry, answer));
+    this.update(reader, url, answer.readAt, answer.sentAt, (entry) => applyRead(entry, answer));
   }
 
   /** Record a `304` for the ETags `sent`, which confirms only the values they came with. */
@@ -193,13 +287,21 @@ export class PullRequestMetadataClient {
     url: string,
     sent: GroupValidators,
     readAt: number,
+    sentAt?: number,
   ): void {
-    this.update(reader, url, readAt, (entry) => applyNotModified(entry, sent, readAt), false);
+    this.update(
+      reader,
+      url,
+      readAt,
+      sentAt,
+      (entry) => applyNotModified(entry, sent, readAt),
+      false,
+    );
   }
 
   /** GitHub says the pull request doesn't exist for this reader, or SSO hides it. */
-  recordMissing(reader: CatalogReader, url: string, readAt: number): void {
-    this.update(reader, url, readAt, (entry) => applyMissing(entry, readAt));
+  recordMissing(reader: CatalogReader, url: string, readAt: number, sentAt?: number): void {
+    this.update(reader, url, readAt, sentAt, (entry) => applyMissing(entry, readAt));
   }
 
   /**
@@ -211,8 +313,9 @@ export class PullRequestMetadataClient {
     url: string,
     fields: Partial<PullRequestMetadata>,
     readAt: number,
+    sentAt?: number,
   ): void {
-    this.update(reader, url, readAt, (entry) => applyWrite(entry, fields, readAt));
+    this.update(reader, url, readAt, sentAt, (entry) => applyWrite(entry, fields, readAt));
   }
 
   /** Show `fields` above the entry until the mutation settles; never kept or shared. */
@@ -284,6 +387,7 @@ export class PullRequestMetadataClient {
     this.entries.clear();
     this.views.clear();
     this.effective.clear();
+    this.sessionHosts.clear();
   }
 
   /** Sign-out: delete this viewer's kept entries and tell the other tabs. */
@@ -305,37 +409,75 @@ export class PullRequestMetadataClient {
    * or host makes it the repository's reader, and the old one's entries go at once; an older
    * one from a reader that isn't effective is refused.
    */
-  private noteReader(reader: CatalogReader, repository: string, readAt: number): boolean {
+  /**
+   * Note that `reader` answered for `repository` at `readAt`, for a call sent at `sentAt`.
+   *
+   * Another host moves the session there only for a call sent after the last move: an answer
+   * to one sent before it is late, and refused, however its host's clock reads. So a session
+   * can move back to a host it left. Within one host, a newer answer by another login makes it
+   * the repository's reader and the old one's entries go at once; an older one is refused.
+   */
+  private noteReader(
+    reader: CatalogReader,
+    repository: string,
+    readAt: number,
+    sentAt?: number,
+  ): boolean {
+    const host = this.sessionHosts.get(reader.sessionId);
+    if (!host) {
+      this.setSessionHost(reader.sessionId, { hostId: reader.hostId, movedAt: sentAt ?? 0 });
+    } else if (host.hostId !== reader.hostId) {
+      if (sentAt === undefined || sentAt <= host.movedAt) return false;
+      this.moveSession(reader.sessionId, { hostId: reader.hostId, movedAt: sentAt });
+    }
     const key = repositoryKey(reader, repository);
     const current = this.effective.get(key);
-    // Each host stamps on its own clock, so another host's read_at says nothing about order:
-    // the session moved there, and its old host's readers are forgotten.
-    const hostChanged = current !== undefined && current.hostId !== reader.hostId;
-    const same = current && current.login === reader.login && !hostChanged;
-    if (current && !same && !hostChanged && readAt <= current.readAt) return false;
-    if (!current || hostChanged || readAt > current.readAt) {
+    const same = current && current.login === reader.login && current.hostId === reader.hostId;
+    if (current && !same && readAt <= current.readAt) return false;
+    if (!current || readAt > current.readAt) {
       this.effective.set(key, { login: reader.login, hostId: reader.hostId, readAt });
-      if (current && !same) this.dropOthers(reader, repository, hostChanged);
+      if (current && !same) this.dropOthers(reader, repository);
     }
     return true;
   }
 
-  /** Drop entries the new reader replaces: other logins for the repository, or a gone host's. */
-  private dropOthers(reader: CatalogReader, repository: string, hostChanged: boolean): void {
+  private setSessionHost(sessionId: string, host: SessionHost): void {
+    this.sessionHosts.set(sessionId, host);
+    if (!this.memoryOnly) this.sessionHostsChanged = true;
+  }
+
+  /** The session's answers now come from `host`: every other host's readers and entries go. */
+  private moveSession(sessionId: string, host: SessionHost): void {
+    this.setSessionHost(sessionId, host);
+    for (const [id, entry] of this.entries) {
+      const reader = entry.key.reader;
+      if (reader.sessionId === sessionId && reader.hostId !== host.hostId) this.drop(id, entry);
+    }
+    for (const [key, effective] of this.effective) {
+      const [owner] = JSON.parse(key) as [string];
+      if (owner === sessionId && effective.hostId !== host.hostId) this.effective.delete(key);
+    }
+  }
+
+  /** Take the session hosts another tab or a reload kept: per session, the latest move. */
+  private adoptSessionHosts(hosts: Readonly<Record<string, SessionHost>>): void {
+    for (const [sessionId, host] of Object.entries(hosts)) {
+      const known = this.sessionHosts.get(sessionId);
+      if (known && known.movedAt >= host.movedAt) continue;
+      this.sessionHosts.set(sessionId, host);
+      if (!known || known.hostId !== host.hostId) this.moveSession(sessionId, host);
+    }
+  }
+
+  /** Drop the entries a new reader of a repository replaces: its other logins'. */
+  private dropOthers(reader: CatalogReader, repository: string): void {
     for (const [id, entry] of this.entries) {
       const other = entry.key.reader;
       if (other.sessionId !== reader.sessionId || sameReader(other, reader)) continue;
       const sameRepository =
         other.githubHost.toLowerCase() === reader.githubHost.toLowerCase() &&
         entry.data.repository.toLowerCase() === repository.toLowerCase();
-      if (sameRepository || (hostChanged && other.hostId !== reader.hostId)) this.drop(id, entry);
-    }
-    if (hostChanged) {
-      for (const [key, effective] of this.effective) {
-        const [sessionId] = JSON.parse(key) as [string];
-        if (sessionId === reader.sessionId && effective.hostId !== reader.hostId)
-          this.effective.delete(key);
-      }
+      if (sameRepository) this.drop(id, entry);
     }
   }
 
@@ -351,12 +493,13 @@ export class PullRequestMetadataClient {
     reader: CatalogReader,
     url: string,
     readAt: number,
+    sentAt: number | undefined,
     apply: (entry: CatalogEntry) => boolean,
     create = true,
   ): void {
     if (this.closed) return;
     const identity = this.identity(reader, url);
-    if (!identity || !this.noteReader(reader, identity.repository, readAt)) return;
+    if (!identity || !this.noteReader(reader, identity.repository, readAt, sentAt)) return;
     const key: CatalogKey = { pr: pullRequestKey(identity.url), reader };
     const id = memoryKey(key);
     let entry = this.entries.get(id);
@@ -393,16 +536,16 @@ export class PullRequestMetadataClient {
   }
 
   private adoptReaders(readers: Readonly<Record<string, EffectiveReader>>): void {
-    const merged = mergeEffectiveReaders(Object.fromEntries(this.effective), readers);
+    const hosts = Object.fromEntries(this.sessionHosts);
+    const merged = mergeEffectiveReaders(Object.fromEntries(this.effective), readers, hosts);
     for (const [key, reader] of Object.entries(merged)) {
       const current = this.effective.get(key);
-      if (current && current.readAt >= reader.readAt) continue;
+      if (current && current.hostId === reader.hostId && current.readAt >= reader.readAt) continue;
       this.effective.set(key, reader);
       const [sessionId, githubHost, repository] = JSON.parse(key) as [string, string, string];
       this.dropOthers(
         { sessionId, githubHost, hostId: reader.hostId, login: reader.login },
         repository,
-        false,
       );
     }
   }
@@ -412,9 +555,13 @@ export class PullRequestMetadataClient {
     const max = this.options.maxMemoryEntries ?? MAX_MEMORY_ENTRIES;
     if (this.entries.size <= max) return;
     // An entry still to be written stays until its flush, or the write would be lost.
-    const idle = [...this.entries].filter(
-      ([id]) => !this.listeners.has(id) && !this.pendingUpserts.has(id),
-    );
+    const watched = (id: string) => {
+      const [pr, sessionId, , githubHost] = JSON.parse(id) as [string, string, string, string];
+      return (
+        this.listeners.has(id) || this.targetListeners.has(targetKey(sessionId, githubHost, pr))
+      );
+    };
+    const idle = [...this.entries].filter(([id]) => !watched(id) && !this.pendingUpserts.has(id));
     idle.sort(([, left], [, right]) => left.lastUsedAt - right.lastUsedAt);
     for (const [id] of idle.slice(0, this.entries.size - max)) {
       this.entries.delete(id);
@@ -425,11 +572,19 @@ export class PullRequestMetadataClient {
   private changed(id: string): void {
     this.views.delete(id);
     for (const listener of this.listeners.get(id) ?? []) listener();
+    const [pr, sessionId, , githubHost] = JSON.parse(id) as [string, string, string, string];
+    for (const listener of this.targetListeners.get(targetKey(sessionId, githubHost, pr)) ?? [])
+      listener();
   }
 
   private scheduleFlush(): void {
     if (!this.store || this.flushTimer || this.closed) return;
-    if (this.pendingUpserts.size === 0 && this.pendingDeletes.size === 0) return;
+    if (
+      this.pendingUpserts.size === 0 &&
+      this.pendingDeletes.size === 0 &&
+      !this.sessionHostsChanged
+    )
+      return;
     this.flushTimer = setTimeout(
       () => void this.flush(),
       this.options.flushDelayMs ?? FLUSH_DELAY_MS,
@@ -439,8 +594,10 @@ export class PullRequestMetadataClient {
   private async write(): Promise<void> {
     const store = this.store;
     const generation = this.generation;
-    if (!store || !generation || (this.pendingUpserts.size === 0 && this.pendingDeletes.size === 0))
-      return;
+    const nothing =
+      this.pendingUpserts.size === 0 && this.pendingDeletes.size === 0 && !this.sessionHostsChanged;
+    if (!store || !generation || nothing) return;
+    this.sessionHostsChanged = false;
     const upserts = [...this.pendingUpserts].flatMap((id) => this.entries.get(id) ?? []);
     const deletes = [...this.pendingDeletes.values()];
     this.pendingUpserts.clear();
@@ -452,6 +609,7 @@ export class PullRequestMetadataClient {
         upserts,
         deletes,
         effectiveReaders: Object.fromEntries(this.effective),
+        sessionHosts: Object.fromEntries(this.sessionHosts),
         enabled: this.options.enabled,
       });
     } catch {
@@ -475,6 +633,7 @@ export class PullRequestMetadataClient {
         this.changed(id);
       }
     }
+    this.adoptSessionHosts(result.sessionHosts);
     this.adoptReaders(result.effectiveReaders);
     const namespace = store.namespace.id;
     this.post({
@@ -506,8 +665,9 @@ export class PullRequestMetadataClient {
     }
     const store = this.store;
     if (!store || message.generation !== this.generation) return;
-    const { entries, effectiveReaders } = await store.read(message.ids);
+    const { entries, effectiveReaders, sessionHosts } = await store.read(message.ids);
     if (this.closed) return;
+    this.adoptSessionHosts(sessionHosts);
     this.adoptReaders(effectiveReaders);
     for (const entry of entries.values()) {
       if (this.isEffective(entry.key.reader, entry.data.repository)) this.adopt(entry);

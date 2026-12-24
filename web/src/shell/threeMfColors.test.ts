@@ -221,12 +221,10 @@ const checkTwoColourVariants = (input: ArrayBuffer, neutralFirst: boolean) =>
     neutralFirst ? [2, 1, 1, 1] : [1, 1, 1, 2],
   );
 
-/** A stored (uncompressed) archive whose mesh 1 carries `payloadBytes` of metadata. */
+/** Three UTF-8 bytes per character keep large metadata short for the XML parser. */
 function largePayload(payloadBytes: number, resources: (mesh: string) => string, build?: string) {
-  const payload = mesh(1).replace(
-    "<mesh>",
-    `<metadata name="payload">${"x".repeat(payloadBytes)}</metadata><mesh>`,
-  );
+  const note = "漢".repeat(Math.ceil(payloadBytes / 3));
+  const payload = mesh(1).replace("<mesh>", `<metadata name="payload">${note}</metadata><mesh>`);
   return (overrides: Record<string, string> = {}) =>
     archive({ "3D/root.model": model(resources(payload), build), ...overrides }, false, 0);
 }
@@ -305,17 +303,18 @@ describe("Bambu filament colours through the stock 3MF loader", () => {
             (payload) => payload + mesh(2, 2) + composite(100, component(1) + component(2, 10)),
           )(),
         ),
-      // Three filament copies exceed the ceiling though a three-colour ratio would admit them.
-      rejected: () =>
-        largePayload(
-          Math.floor(MAX_EMITTED_BYTES / 3) + 4096,
+      // Four copies fit the colour ratio but together exceed the absolute byte ceiling.
+      rejected: () => {
+        const ids = [100, 101, 102, 103];
+        return largePayload(
+          Math.floor(MAX_EMITTED_BYTES / ids.length) + 1,
           (payload) =>
-            payload +
-            [100, 101, 102].map((id, index) => composite(id, component(1, index * 10))).join(""),
-          [100, 101, 102].map((id) => `<item objectid="${id}"/>`).join(""),
+            payload + ids.map((id, index) => composite(id, component(1, index * 10))).join(""),
+          ids.map((id) => `<item objectid="${id}"/>`).join(""),
         )({
-          "Metadata/model_settings.config": `<config>${[100, 101, 102].map((id, index) => config(part(1, index + 1), undefined, id)).join("")}</config>`,
-        }),
+          "Metadata/model_settings.config": `<config>${ids.map((id, index) => config(part(1, index + 1), undefined, id)).join("")}</config>`,
+        });
+      },
     },
   ])(
     "bounds emitted $limit",

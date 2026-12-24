@@ -4,10 +4,16 @@ import { isBootFallbackInfo } from "@/lib/bootCapabilities";
 import { getCachedServerInfo, isFeatureEnabled, type ServerInfo } from "@/lib/capabilities";
 import { pullRequestsV2Shown } from "@/lib/workspaceSurfaces";
 
+import { getCurrentUserId } from "@/lib/identity";
+
 import { PullRequestMetadataClient } from "./client";
+import { webLocks } from "./leadership";
+import { PullRequestMetadataScheduler } from "./scheduler";
 import { deletePullRequestMetadataDatabase, pullRequestMetadataNamespace } from "./store";
+import { hostMetadataTransport } from "./transport";
 
 let client: PullRequestMetadataClient | null = null;
+let scheduler: PullRequestMetadataScheduler | null = null;
 let clientUserId: string | null = null;
 let deletedWhileOff = false;
 
@@ -18,8 +24,9 @@ let deletedWhileOff = false;
 export function pullRequestMetadataEnabled(
   serverInfo: ServerInfo | "loading" = getCachedServerInfo() ?? "loading",
 ): boolean {
+  // The flag first: while it's off, nothing else is consulted.
   return (
-    pullRequestsV2Shown(serverInfo) && isFeatureEnabled(serverInfo, "pull_request_metadata_sdk")
+    isFeatureEnabled(serverInfo, "pull_request_metadata_sdk") && pullRequestsV2Shown(serverInfo)
   );
 }
 
@@ -47,9 +54,56 @@ export function pullRequestMetadataClient(userId: string | null): PullRequestMet
 }
 
 function closePullRequestMetadataClient(): void {
+  scheduler?.close();
+  scheduler = null;
   client?.close();
   client = null;
   clientUserId = null;
+}
+
+/**
+ * The scheduler for `userId`'s catalog, created with it on first use while the gate is on; null
+ * while it's off. It sends nothing until a surface asks for a pull request.
+ */
+export function pullRequestMetadataScheduler(
+  userId: string | null,
+): PullRequestMetadataScheduler | null {
+  const catalog = pullRequestMetadataClient(userId);
+  if (!catalog) return null;
+  scheduler ??= new PullRequestMetadataScheduler({
+    client: catalog,
+    transport: hostMetadataTransport,
+    enabled: () => pullRequestMetadataEnabled(),
+    locks: webLocks(),
+  });
+  return scheduler;
+}
+
+/** How long sign-out waits for the catalog to be revoked before it navigates anyway. */
+const REVOKE_TIMEOUT_MS = 1000;
+
+/**
+ * Sign-out: delete the signed-in viewer's kept catalog, give its namespace a new generation so
+ * no other tab can write it again, and tell those tabs (`revoked`). With the gate off there is
+ * nothing to revoke: the database was deleted.
+ */
+export async function revokePullRequestMetadata(): Promise<void> {
+  if (!pullRequestMetadataEnabled()) return;
+  const userId = getCurrentUserId();
+  if (!pullRequestMetadataNamespace(userId)) return;
+  const catalog = client && clientUserId === userId ? client : pullRequestMetadataClient(userId);
+  if (!catalog) return;
+  const revoke = catalog.ready.then(() => catalog.revoke());
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, REVOKE_TIMEOUT_MS);
+  });
+  try {
+    await Promise.race([revoke.catch(() => {}), timeout]);
+  } finally {
+    clearTimeout(timer);
+    closePullRequestMetadataClient();
+  }
 }
 
 /**

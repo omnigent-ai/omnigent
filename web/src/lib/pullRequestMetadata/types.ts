@@ -30,7 +30,12 @@ export interface PullRequestMetadata {
   /** Each reviewer's latest review. */
   reviews?: { login: string; state: ReviewState }[];
   labels?: { name: string; color: string | null }[];
-  ci?: { rollup: "passing" | "failing" | "pending" | null; headSha: string };
+  /** The head's CI, and which source decided it: REST's rollup or GraphQL's. */
+  ci?: {
+    rollup: "passing" | "failing" | "pending" | null;
+    headSha: string;
+    source?: "rest" | "graphql";
+  };
   additions?: number;
   deletions?: number;
   changedFiles?: number;
@@ -38,11 +43,13 @@ export interface PullRequestMetadata {
   updatedAt?: number;
   headSha?: string;
   baseSha?: string;
+  /** The base branch: a revalidation reads CI again when it changes. */
+  baseRef?: string;
 }
 
 /**
  * The fields surfaces ask for and answers set, each a unit of `PullRequestMetadata` keys:
- * `state` holds the draft flag too, `size` the diff stats and `refs` the head and base.
+ * `state` holds the draft flag too, `size` the diff stats and `refs` the head, base and base branch.
  */
 export type CatalogField =
   | "title"
@@ -79,7 +86,7 @@ export const FIELD_KEYS: Readonly<Record<CatalogField, readonly (keyof PullReque
   ci: ["ci"],
   size: ["additions", "deletions", "changedFiles"],
   updatedAt: ["updatedAt"],
-  refs: ["headSha", "baseSha"],
+  refs: ["headSha", "baseSha", "baseRef"],
 };
 
 /**
@@ -125,4 +132,13 @@ export interface EffectiveReader {
   login: string;
   hostId: string;
   readAt: number;
+}
+
+/**
+ * The host a session's answers come from now, and when it became that host: the browser time
+ * the call whose answer moved it was sent. A host's answer to a call sent before then is late.
+ */
+export interface SessionHost {
+  hostId: string;
+  movedAt: number;
 }

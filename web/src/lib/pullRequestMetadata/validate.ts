@@ -50,6 +50,11 @@ export function validEntityTag(value: unknown): value is string {
   return typeof value === "string" && value.length <= MAX_ETAG_CHARACTERS && ENTITY_TAG.test(value);
 }
 
+/** A team reviewer, as `org/team`. */
+export function validTeam(value: unknown): value is string {
+  return typeof value === "string" && TEAM.test(value);
+}
+
 export function validLogin(value: unknown): value is string {
   return typeof value === "string" && LOGIN.test(value);
 }
@@ -93,16 +98,25 @@ const FIELD_CHECKS: Partial<Record<keyof PullRequestMetadata, Check>> = {
     return (
       !!ci &&
       (ci.rollup === null || ROLLUPS.has(ci.rollup as string)) &&
-      SHA.test(String(ci.headSha))
+      SHA.test(String(ci.headSha)) &&
+      (ci.source === undefined || ci.source === "rest" || ci.source === "graphql")
     );
   },
   additions: isCount,
   deletions: isCount,
   changedFiles: isCount,
   updatedAt: isTime,
+  baseRef: (value) =>
+    isString(value) && (value as string).length > 0 && (value as string).length <= 255,
   headSha: (value) => isString(value) && SHA.test(value as string),
   baseSha: (value) => isString(value) && SHA.test(value as string),
 };
+
+/** Whether `value` may be kept as the catalog's `name` field, by the caps a load applies. */
+export function validField(name: keyof PullRequestMetadata, value: unknown): boolean {
+  const check = FIELD_CHECKS[name];
+  return check !== undefined && check(value);
+}
 
 function validData(value: unknown): value is PullRequestMetadata {
   const data = record(value);
