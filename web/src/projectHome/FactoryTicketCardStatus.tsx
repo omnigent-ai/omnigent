@@ -143,8 +143,8 @@ function waitText(
   }
   if (wait.kind === "sign_off") {
     if (wait.reason === "product-ok") return "Waiting on product approval";
-    if (wait.reason === "risk-ok") return "Waiting on risk sign-off";
-    if (wait.reason === "owner-ok") return "Waiting on owner sign-off";
+    if (wait.reason === "risk-ok") return "Waiting on risk approval";
+    if (wait.reason === "owner-ok") return "Waiting on owner approval";
   }
   if (wait.kind === "until" && wait.until !== null && Number.isFinite(wait.until)) {
     return wait.until * 1000 <= serverNow

@@ -1051,7 +1051,7 @@ it("uses sign-off attention wording for a person wait with no responders", () =>
       </CardStatusProvider>
     </QueryClientProvider>,
   );
-  expect(screen.getByTestId("factory-card-status-text")).toHaveTextContent(/^Sign-off needed$/);
+  expect(screen.getByTestId("factory-card-status-text")).toHaveTextContent(/^Approval needed$/);
 });
 
 /** The footer's screen-reader agent summary beside *stack*, not the card's other sr-only text. */

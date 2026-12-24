@@ -39,6 +39,7 @@ import anyio
 import httpx
 
 from omnigent.util.http_retry import bounded_retry_after_seconds
+from omnigent.util.json_serialization import json_value_transport_safe
 
 # How long to keep retrying transient 429 / 499 / 5xx / connect errors on the
 # policy evaluate POST before asking a person or blocking the request.
@@ -800,6 +801,24 @@ def _reauth_before_deadline(
 REQUEST_ENCODING_FAILED_ERROR = "policy request could not be encoded"
 
 
+def evaluation_request_carries_tool_result(eval_request: object) -> bool:
+    """
+    Return whether *eval_request* evaluates a tool result.
+
+    A tool result arrives after the tool ran, so a lone surrogate in it may be
+    replaced to get the result evaluated. Every other phase decides whether
+    something runs, so it is sent as it is or not at all.
+
+    :param eval_request: ``EvaluationRequest`` JSON body,
+        e.g. ``{"event": {"type": "PHASE_TOOL_RESULT", ...}}``.
+    :returns: ``True`` when its event type is ``PHASE_TOOL_RESULT``.
+    """
+    if not isinstance(eval_request, Mapping):
+        return False
+    event = eval_request.get("event")
+    return isinstance(event, Mapping) and event.get("type") == "PHASE_TOOL_RESULT"
+
+
 def is_request_encoding_failure(api_error: str | None) -> bool:
     """Return True when ``post_evaluate_with_retry`` failed to encode the request body."""
     return api_error is not None and api_error.startswith(REQUEST_ENCODING_FAILED_ERROR)
@@ -876,7 +895,15 @@ def post_evaluate_with_retry(
     # a second approval card. The ``elicit_evaluate_`` namespace is validated
     # server-side by ``_EVALUATE_HOOK_ELICITATION_ID_RE``.
     elicitation_id = f"elicit_evaluate_{secrets.token_hex(16)}"
-    request_body = {**eval_request, "_omnigent_elicitation_id": elicitation_id}
+    request_body: dict[str, object] = {**eval_request, "_omnigent_elicitation_id": elicitation_id}
+    if evaluation_request_carries_tool_result(eval_request):
+        try:
+            # Once, not per attempt: a lone surrogate becomes U+FFFD so the result can be
+            # sent. Other phases are sent unchanged, so one that cannot be encoded fails
+            # below and the caller refuses it.
+            request_body = json_value_transport_safe(request_body)
+        except (RecursionError, TypeError, ValueError) as exc:
+            return None, f"{REQUEST_ENCODING_FAILED_ERROR}: {type(exc).__name__}"
     deadline = time.monotonic() + _EVALUATE_POLICY_RETRY_BUDGET_S
     backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
     timeout = httpx.Timeout(read_timeout, connect=_EVALUATE_POLICY_CONNECT_TIMEOUT_S)

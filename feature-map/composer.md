@@ -115,7 +115,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `project-session-defaults`: Project settings store a default agent and, for
   Claude Code, Codex, and Pi, a default model and reasoning effort; the
   new-session composer opened in that project (`/?project=<name>`) starts with
-  them. A project created with a repository seeds its sandbox provider and
+  them. Picking an agent with another harness clears the saved model, effort and
+  default permission mode; another agent on the same harness keeps them. A
+  project created with a repository seeds its sandbox provider and
   repository into a sandbox pick, and a managed create without those fields takes
   them from the project. A malformed saved repository (for example a legacy bare
   string) is ignored. The Fork dialog and CLI, API, and scheduled creates don't apply model
@@ -760,7 +762,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   tools**; on a React page, **Parent component** in Annotate steps the pick out
   to the component around the element. Where they're unavailable (older shells),
   enable Design mode instead, click an element, type an instruction in the
-  floating popup, and use Send or Enter.
+  floating popup, and use Send or Enter. In a read-only sub-agent session (a
+  Claude Code sub-agent, or a closed sub-agent other than a Codex side chat) the
+  send is refused with "This session is read-only."
 - With the `chrome_browser` feature on, the session's **Chrome browser** tab has
   the same Draw (no Annotate) over a still of its page, sent through the same
   outbox; see `chrome-browser-draw` in [the Chrome browser map](chrome-browser.md).
