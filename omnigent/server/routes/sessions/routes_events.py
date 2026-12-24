@@ -1567,6 +1567,16 @@ def register_events_routes(
         entries. Messages count as in flight for the whole request, including
         runner launch.
         """
+        return await _post_events(request, session_id, body, http_status=202)
+
+    async def _post_events(
+        request: Request,
+        session_id: str,
+        body: SessionEventInput | list[SessionEventInput],
+        *,
+        http_status: int | None = None,
+    ) -> dict[str, bool | str] | list[dict[str, bool | str]]:
+        """The events route's work. A caller other than the route has no response of its own."""
         from omnigent.tools.builtins.session_message import (
             INVALID_SESSION_MESSAGE_TARGET,
             SESSION_MESSAGE_ROUTER_ALIASES,
@@ -1624,6 +1634,7 @@ def register_events_routes(
                                     else None,
                                     scope_checked=True,
                                     delta_authorization=delta_authorization,
+                                    http_status=http_status,
                                 )
                             )
                         continue
@@ -1648,6 +1659,7 @@ def register_events_routes(
                 in_flight=in_flight if body.type in _IN_FLIGHT_EVENT_TYPES else None,
                 scope_checked=True,
                 manager_alias=manager_alias,
+                http_status=http_status,
             )
 
     router.include_router(event_router)
@@ -1841,6 +1853,7 @@ def register_events_routes(
         require_confirmed_stop: bool = False,
         interrupt_target: Conversation | None = None,
         before_stop: Callable[[], Awaitable[None]] | None = None,
+        http_status: int | None = None,
     ) -> dict[str, bool | str]:
         """
         Submit a session event (input message, tool output,
@@ -2329,7 +2342,7 @@ def register_events_routes(
                 await report_server_activity(
                     InputReceived(
                         session_id=session_id,
-                        http_status=None if isinstance(request, StartupInputContext) else 202,
+                        http_status=http_status,
                         actor_id=user_id,
                         body=body,
                         conversation=input_conversation,
@@ -5424,7 +5437,7 @@ def register_events_routes(
                     require_confirmed_stop=True,
                     interrupt_target=interrupt_target,
                 )
-            return await post_event(
+            return await _post_events(
                 request, session_id, SessionEventInput(type=_INTERRUPT_TYPE, data={})
             )
 

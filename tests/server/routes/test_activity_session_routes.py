@@ -27,6 +27,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import activity_reporting
 from omnigent.server.activity_reporting import (
     BundledSessionCreated,
+    InputReceived,
     ModelChanged,
     SessionContinued,
     SessionCreated,
@@ -394,6 +395,13 @@ async def test_a_role_restart_reports_its_one_new_session(restart_case: Any) -> 
         assert continued.reason == "role_restart"
         assert continued.response.id == new_id
         assert continued.actor_id is not None
+        # The restart stops its source in process, so that stop has no response of its own.
+        (stop,) = observer.of(InputReceived)
+        assert (stop.body.type, stop.http_status, stop.outcome) == (
+            "stop_session",
+            None,
+            "accepted",
+        )
 
 
 async def test_a_role_start_reports_its_session_with_no_http_request(

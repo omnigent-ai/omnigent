@@ -87,8 +87,9 @@ class SessionCreated(ServerActivity):
 class BundledSessionCreated(ServerActivity):
     """A multipart create that uploads its agent finished, or raised *error*.
 
-    One that fails once its session stands, such as while launching it, is reported
-    with that session.
+    Unlike a JSON create, a bundled create reports every failure of its request, with
+    no session when its undo removed it. One that fails once its session stands, such
+    as while launching it, is reported with that session.
 
     :param actor_id: The authenticated user, or ``None`` with auth off.
     :param request: The create request.
@@ -120,9 +121,11 @@ class SessionForked(ServerActivity):
 
 @dataclass(frozen=True, kw_only=True)
 class SessionContinued(ServerActivity):
-    """A rewind, a clear or a role restart moved a session into a new one.
+    """A rewind, a clear or a role restart the server runs moved a session into a new one.
 
-    The new session is made by a fork, which isn't reported on its own.
+    The new session is made by a fork, which isn't reported on its own. A native
+    terminal's own ``/clear`` or ``/rewind`` goes through the create or fork route
+    instead, and is reported as that.
 
     :param actor_id: The authenticated user, or ``None`` with auth off.
     :param request: The request that asked for it.
@@ -140,8 +143,9 @@ class SessionContinued(ServerActivity):
 class InputReceived(ServerActivity):
     """An event posted to a session, such as a message or an interrupt, had its outcome.
 
-    ``http_status`` is ``None`` for a saved input the server delivers itself, such
-    as a create's first message once its sandbox is up.
+    ``http_status`` is 202 for an event posted to the events route. It's ``None`` for
+    one the server submits itself, such as a create's first message once its sandbox
+    is up, a role restart's stop or a tool's interrupt.
 
     :param actor_id: The authenticated user, or ``None`` with auth off.
     :param body: The posted event.
