@@ -31,7 +31,11 @@ import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
-import { MessageResponse, useIsStreamingText } from "@/components/ai-elements/message";
+import {
+  MessageResponse,
+  openCodeFenceAfter,
+  useIsStreamingText,
+} from "@/components/ai-elements/message";
 import {
   parsePullRequestRefHref,
   pullRequestRefUrl,
@@ -1233,6 +1237,10 @@ function longestUnbrokenRun(text: string): number {
   return max;
 }
 
+function hasLongRun(text: string): boolean {
+  return longestUnbrokenRun(text) > MAX_UNBROKEN_TOKEN_LENGTH;
+}
+
 /**
  * Whether `text` should bypass the markdown pipeline because rendering it
  * there would risk locking the tab. See the constants above for the why.
@@ -1255,6 +1263,172 @@ export function isPathologicalText(text: string): boolean {
   } catch {
     return true;
   }
+}
+
+interface MessagePiece {
+  text: string;
+  plain: boolean;
+}
+
+// Leaves room in each piece for the reply's reference definitions.
+const MAX_PIECE_LENGTH = MAX_MARKDOWN_TEXT_LENGTH / 2;
+// A footnote definition renders only beside its reference, so text with one is never split.
+const FOOTNOTE_DEFINITION = /^ {0,3}\[\^[^\]\n]+\]:/m;
+
+/**
+ * How the guard renders `text`: `null` when it renders as one markdown document,
+ * otherwise as markdown pieces and the blocks that must stay plain. It cuts only
+ * at a blank line followed by an unindented line, outside code fences, display
+ * math and HTML blocks. `isPathologicalText` accepts each markdown piece as it renders.
+ */
+export function guardedTextPieces(text: string): MessagePiece[] | null {
+  if (text.length > MAX_PLAINTEXT_DISPLAY_LENGTH) return [{ text, plain: true }];
+  const checkedWhole = text.length <= MAX_MARKDOWN_TEXT_LENGTH;
+  if (checkedWhole && !isPathologicalText(text)) return null;
+  if (FOOTNOTE_DEFINITION.test(text)) return [{ text, plain: true }];
+  const pieces: MessagePiece[] = [];
+  let group = "";
+  // Checks long runs only as far as one whole message would; later ones stay plain.
+  let longRunBudget = checkedWhole ? 0 : MAX_MARKDOWN_TEXT_LENGTH;
+  const flushGroup = () => {
+    if (group !== "") pieces.push({ text: group, plain: false });
+    group = "";
+  };
+  for (const block of splitAtTopLevelBlankLines(text, scanLines(text).lines)) {
+    const blockHasLongRun = hasLongRun(block);
+    if (blockHasLongRun || block.length > MAX_MARKDOWN_TEXT_LENGTH) {
+      if (blockHasLongRun) longRunBudget -= block.length;
+      flushGroup();
+      // Alone, so neighbors that the cut misjudged can't turn its long link into literal text.
+      pieces.push({ text: block, plain: longRunBudget < 0 || isPathologicalText(block) });
+      continue;
+    }
+    if (group.length + block.length > MAX_PIECE_LENGTH) flushGroup();
+    group += block;
+  }
+  flushGroup();
+  return pieces.length === 1 && !pieces[0].plain ? null : pieces;
+}
+
+// Display math opens like a code fence: 2+ dollars at the line start, no dollar after them.
+const MATH_FENCE_LINE = /^ {0,3}(\${2,})(.*)/;
+const HTML_BLOCK_START = /^ {0,3}<([A-Za-z][\w-]*)(?=[\s/>]|$)/;
+const CLOSING_TAG = /<\/([A-Za-z][\w-]*)\s*>/g;
+
+function openMathFenceAfter(open: string | null, line: string): string | null {
+  const [, fence, rest = ""] = MATH_FENCE_LINE.exec(line) ?? [];
+  if (fence === undefined) return open;
+  if (open === null) return rest.includes("$") ? null : fence;
+  return fence.length >= open.length && rest.trim() === "" ? null : open;
+}
+
+interface ScannedLine {
+  text: string;
+  start: number;
+  /** A code fence or display math is open before this line. */
+  inBlock: boolean;
+  /** The line belongs to a code fence or display math, so tags in it are literal. */
+  literal: boolean;
+}
+
+function scanLines(text: string): { lines: ScannedLine[]; openAtEnd: boolean } {
+  const lines: ScannedLine[] = [];
+  let fence: string | null = null;
+  let math: string | null = null;
+  let start = 0;
+  for (const line of text.split("\n")) {
+    const inBlock = fence !== null || math !== null;
+    if (math !== null) {
+      math = openMathFenceAfter(math, line);
+    } else if (fence !== null) {
+      fence = openCodeFenceAfter(fence, line);
+    } else {
+      fence = openCodeFenceAfter(null, line);
+      if (fence === null) math = openMathFenceAfter(null, line);
+    }
+    lines.push({ text: line, start, inBlock, literal: inBlock || fence !== null || math !== null });
+    start += line.length + 1;
+  }
+  return { lines, openAtEnd: fence !== null || math !== null };
+}
+
+const withoutCodeSpans = (line: string) => line.replace(/`[^`]*`/g, "");
+
+interface OpenHtmlBlock {
+  opens: RegExp;
+  closes: RegExp;
+  depth: number;
+}
+
+function splitAtTopLevelBlankLines(text: string, lines: ScannedLine[]): string[] {
+  const lastClosingTagLine = new Map<string, number>();
+  for (const line of lines) {
+    if (line.literal) continue;
+    for (const match of withoutCodeSpans(line.text).matchAll(CLOSING_TAG)) {
+      lastClosingTagLine.set(match[1].toLowerCase(), line.start);
+    }
+  }
+  const blocks: string[] = [];
+  let html: OpenHtmlBlock | null = null;
+  let afterBlankLine = false;
+  let blockStart = 0;
+  for (const { text: line, start, inBlock, literal } of lines) {
+    if (afterBlankLine && !inBlock && html === null && /^\S/.test(line)) {
+      blocks.push(text.slice(blockStart, start));
+      blockStart = start;
+    }
+    if (!literal) {
+      // Like Streamdown, keep an HTML block whole until its tag closes; one never closed is ignored.
+      const tag: string | undefined = html === null ? HTML_BLOCK_START.exec(line)?.[1] : undefined;
+      if (tag !== undefined && (lastClosingTagLine.get(tag.toLowerCase()) ?? -1) >= start) {
+        html = {
+          opens: new RegExp(`<${tag}(?=[\\s/>]|$)`, "gi"),
+          closes: new RegExp(`</${tag}\\s*>`, "gi"),
+          depth: 0,
+        };
+      }
+      if (html !== null) {
+        const content = withoutCodeSpans(line);
+        html.depth +=
+          (content.match(html.opens)?.length ?? 0) - (content.match(html.closes)?.length ?? 0);
+        if (html.depth <= 0) html = null;
+      }
+    }
+    afterBlankLine = !/\S/.test(line);
+  }
+  blocks.push(text.slice(blockStart));
+  return blocks;
+}
+
+// A top-level definition starts its line with `[`, and its label ends in `]:`.
+const REFERENCE_DEFINITION_START = /^ {0,3}\[/m;
+
+/**
+ * Each piece's text, with every markdown piece also given the top-level link
+ * reference definitions of all of them, so references resolve across pieces as
+ * they do in one static document.
+ */
+export function withReferenceDefinitions(pieces: MessagePiece[]): string[] {
+  const definitions: string[] = [];
+  for (const { text, plain } of pieces) {
+    if (plain || !REFERENCE_DEFINITION_START.test(text) || !text.includes("]:")) continue;
+    for (const node of (linkDestinationParser.parse(text) as PositionedNode).children ?? []) {
+      const from = node.position?.start.offset;
+      const to = node.position?.end.offset;
+      if (node.type === "definition" && from !== undefined && to !== undefined) {
+        definitions.push(text.slice(from, to));
+      }
+    }
+  }
+  if (definitions.length === 0) return pieces.map((piece) => piece.text);
+  return pieces.map(({ text, plain }, index) => {
+    const withDefinitions = `${text}\n\n${definitions.join("\n")}`;
+    // An unclosed fence or display math at the end would show the definitions.
+    const endsOpen = index === pieces.length - 1 && scanLines(text).openAtEnd;
+    // Only text the guard accepts without parsing again.
+    const fits = withDefinitions.length <= MAX_MARKDOWN_TEXT_LENGTH && !hasLongRun(withDefinitions);
+    return plain || endsOpen || !fits ? text : withDefinitions;
+  });
 }
 
 /** Exported only so tests can count parses. */
@@ -1567,6 +1741,14 @@ export function FilePathAwareMessageResponse({
         : undefined,
     [breaks, literalHtml, linkPullRequestRefs, mentionForms, personMentionMarker, leadingCommand],
   );
+  // Only the piece that opens the message can start with its command.
+  const laterPieceRemarkPlugins = useMemo(
+    () =>
+      remarkPlugins?.filter(
+        (plugin) => !(Array.isArray(plugin) && plugin[0] === remarkLeadingCommand),
+      ),
+    [remarkPlugins],
+  );
   const finalRehypePlugins = useMemo(
     () => [
       ...(mentionForms.length > 0
@@ -1596,38 +1778,74 @@ export function FilePathAwareMessageResponse({
   );
   const throttledText = useThrottledValue(normalizedText, STREAM_MARKDOWN_THROTTLE_MS);
 
-  // Defense-in-depth: a string child that is huge or carries a
-  // giant unbroken token (e.g. a base64 data URL serialized into the text
-  // stream) would lock the tab in the markdown pipeline + layout. Render it as
-  // plain break-anywhere text instead. Both call sites (assistant text blocks
-  // and the user bubble) flow through here, so this one guard covers both.
-  // It checks the throttled text, the exact string the renderer gets, so its
-  // parse runs at most once per throttle window.
-  const pathological = useMemo(
-    () => isString && isPathologicalText(throttledText),
+  // Huge text or a giant unbroken token (e.g. a serialized base64 image) would lock the tab, so
+  // offending blocks render as plain text. Checks the throttled text, the exact string rendered.
+  const pieces = useMemo(
+    () => (isString ? guardedTextPieces(throttledText) : null),
     [isString, throttledText],
   );
-  if (pathological) {
+  // The shown text can trail the latest by one interval after the stream ends.
+  const textIsStreaming = isStreaming || throttledText !== normalizedText;
+  // Settled text only, so a stream doesn't parse the whole reply every throttle window.
+  const settledPieceTexts = useMemo(
+    () => (pieces && !textIsStreaming ? withReferenceDefinitions(pieces) : null),
+    [pieces, textIsStreaming],
+  );
+  if (pieces?.length === 1) {
     return <PlainTextFallback text={children as string} className={props.className} />;
   }
 
+  // Streamdown's memo ignores plugin changes, so a command published after
+  // the first render needs a fresh tree.
+  const responseKey = `${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}`;
+  const renderResponse = (
+    text: string | undefined,
+    key: string,
+    streaming: boolean,
+    plugins = remarkPlugins,
+  ) => (
+    <MessageResponse
+      key={key}
+      {...props}
+      components={components}
+      remarkPlugins={plugins}
+      rehypePluginsAfterSanitizing={finalRehypePlugins}
+      markFileLinks
+      isStreaming={streaming}
+    >
+      {text}
+    </MessageResponse>
+  );
+
+  // Keyed by where each piece starts, which stays put as the text grows.
+  let pieceStart = 0;
   return (
     <MessageVideoRowContext.Provider value={videoRow}>
       <div className="contents" onContextMenu={outputPathMenu.onContextMenu}>
-        <MessageResponse
-          // Streamdown's memo ignores plugin changes, so a command published after
-          // the first render needs a fresh tree.
-          key={`${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}`}
-          {...props}
-          components={components}
-          remarkPlugins={remarkPlugins}
-          rehypePluginsAfterSanitizing={finalRehypePlugins}
-          markFileLinks
-          // The shown text can trail the latest by one interval after the stream ends.
-          isStreaming={isStreaming || throttledText !== normalizedText}
-        >
-          {isString ? throttledText : children}
-        </MessageResponse>
+        {pieces ? (
+          <div className="space-y-4">
+            {pieces.map((piece, index) => {
+              const start = pieceStart;
+              pieceStart += piece.text.length;
+              return piece.plain ? (
+                <PlainTextFallback
+                  key={`plain:${start}`}
+                  text={piece.text}
+                  className={props.className}
+                />
+              ) : (
+                renderResponse(
+                  settledPieceTexts?.[index] ?? piece.text,
+                  `${start}:${responseKey}`,
+                  textIsStreaming && index === pieces.length - 1,
+                  start === 0 ? remarkPlugins : laterPieceRemarkPlugins,
+                )
+              );
+            })}
+          </div>
+        ) : (
+          renderResponse(isString ? throttledText : children, responseKey, textIsStreaming)
+        )}
         {outputPathMenu.menu}
       </div>
       {/* Several videos scroll sideways instead of stacking. */}
