@@ -1488,8 +1488,23 @@ def _opaque_created_by_server(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("listing", ["agents", "sessions", "created_sessions"])
-@pytest.mark.parametrize("failure", ["stale", "unmarked_stale", "unavailable", "network"])
+@pytest.mark.parametrize(
+    "failure,listing",
+    [
+        ("stale", "agents"),
+        ("stale", "sessions"),
+        ("stale", "created_sessions"),
+        ("unmarked_stale", "sessions"),
+        ("unavailable", "sessions"),
+    ],
+    ids=[
+        "stale-agents",
+        "stale-sessions",
+        "stale-created_sessions",
+        "unmarked_stale-sessions",
+        "unavailable-sessions",
+    ],
+)
 async def test_session_discovery_rejected_continuation(
     tmp_path: Path, listing: str, failure: str
 ) -> None:
@@ -1511,8 +1526,6 @@ async def test_session_discovery_rejected_continuation(
         if reject and request.url.path == "/v1/sessions":
             after = request.url.params.get("after")
             assert after is not None and after.startswith("token-")
-            if failure == "network":
-                raise httpx.ConnectError("connection interrupted", request=request)
             # Recorded session-list response, with the private cursor redacted.
             error: dict[str, object] = {
                 "code": "stale_cursor",

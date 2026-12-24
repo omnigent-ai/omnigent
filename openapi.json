@@ -24954,7 +24954,7 @@
             }
           },
           {
-            "description": "Backward cursor, from a prior page's `first_id`. Cursors may be opaque and expire; restart when one is stale. Pages may be empty while `has_more` is true. For a private `before` cursor, `has_more` means more pages further back. Raw `before` cursors keep prefix semantics: return the start of the matching prefix, with `has_more` for a longer prefix.",
+            "description": "Backward cursor, from a prior page's `first_id`. Cursors may be opaque and expire; restart when one is stale. After Factory is disabled, previously issued private cursors get unmarked stale errors and require a cursor-free restart. Pages may be empty while `has_more` is true. For a private `before` cursor, `has_more` means more pages further back. Raw `before` cursors keep prefix semantics: return the start of the matching prefix, with `has_more` for a longer prefix.",
             "in": "query",
             "name": "before",
             "required": false,

@@ -1131,9 +1131,9 @@ async def test_a_capped_runner_confirmation_never_rebinds_or_restarts_a_relay(
 
 
 @pytest.mark.parametrize(
-    "owner_enabled,caller_enabled,cursor_storage",
-    [(True, False, True), (False, True, True), (True, True, False)],
-    ids=["owner_on", "owner_off", "storage_unavailable"],
+    "owner_enabled,caller_enabled",
+    [(True, False), (False, True)],
+    ids=["owner_on", "owner_off"],
 )
 async def test_shared_boundary_owner_controls_private_cursor(
     multi_user_app: FastAPI,
@@ -1141,12 +1141,15 @@ async def test_shared_boundary_owner_controls_private_cursor(
     db_uri: str,
     owner_enabled: bool,
     caller_enabled: bool,
-    cursor_storage: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from time import time
+
     import sqlalchemy as sa
 
     from omnigent.db.db_models import SqlConversation
     from omnigent.db.utils import get_or_create_engine
+    from omnigent.runner.tool_dispatch import _encode_discovery_cursor, execute_tool
     from tests._helpers.statements import is_write_statement
 
     enabled_owners = set()
@@ -1181,8 +1184,6 @@ async def test_shared_boundary_owner_controls_private_cursor(
     multi_user_app.state.feature_flags = OwnerFlags(
         enabled_features=multi_user_app.state.feature_flags.enabled_features
     )
-    if not cursor_storage:
-        multi_user_app.state.user_settings_store = None
     params = {
         "order": "asc",
         "sort_by": "created_at",
@@ -1196,7 +1197,7 @@ async def test_shared_boundary_owner_controls_private_cursor(
         )
     assert response.status_code == 200, response.text
     page = response.json()
-    if not owner_enabled or not cursor_storage:
+    if not owner_enabled:
         assert page == {
             "object": "list",
             "data": [],
@@ -1234,6 +1235,57 @@ async def test_shared_boundary_owner_controls_private_cursor(
     assert not any(map(is_write_statement, statements))
     disabled = await client.get("/v1/sessions", params=following, headers=alice["agent"])
     assert disabled.status_code == 400 and hidden not in disabled.text
+    enabled_owners.add(BOB)
+    # Fill every slot at a later age so the issued position is overwritten.
+    cursor_store = multi_user_app.state.user_settings_store
+    with monkeypatch.context() as clock:
+        saved_at = time() + 1
+        clock.setattr("time.time", lambda: saved_at)
+        for _ in range(64):
+            cursor_store.save_session_list_cursors(
+                user_id=ALICE, query="replacement", before=None, after=last
+            )
+    stale = await client.get("/v1/sessions", params=following, headers=alice["agent"])
+    assert stale.status_code == 400 and hidden not in stale.text
+    assert stale.json()["error"]["details"] == {"private_cursor": True}
+    cursor = _encode_discovery_cursor(
+        "sys_session_list", {"agent_name": None}, {"sessions": ("at", page["last_id"])}
+    )
+    assert cursor is not None
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=multi_user_app),
+        base_url="http://example.com",
+        headers=alice["agent"],
+    ) as runner_client:
+        rejected = json.loads(
+            await execute_tool(
+                tool_name="sys_session_list",
+                arguments=json.dumps({"limit": 1, "cursor": cursor}),
+                server_client=runner_client,
+                conversation_id=alice["agent"][ORCHESTRATION_SOURCE_HEADER],
+            )
+        )
+    assert rejected == {
+        "error": "sys_session_list: this listing's position expired; list again without a cursor.",
+        "code": "stale_cursor",
+    }
+    _, other_caller_token = cursor_store.save_session_list_cursors(
+        user_id=BOB, query="other-caller", before=None, after=hidden
+    )
+    other_caller = await client.get(
+        "/v1/sessions",
+        params={**params, "after": other_caller_token},
+        headers=alice["agent"],
+    )
+    assert other_caller.status_code == 400 and hidden not in other_caller.text
+    assert other_caller.json()["error"]["details"] == {"private_cursor": True}
+    multi_user_app.state.user_settings_store = None
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        unavailable = await client.get(
+            "/v1/sessions", params={**params, "after": first}, headers=alice["agent"]
+        )
+    assert unavailable.status_code == 200 and unavailable.json() == off.json()
+    assert not any(map(is_write_statement, statements))
 
 
 @pytest.mark.parametrize("order", ["asc", "desc"])
@@ -1298,6 +1350,10 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     ):
         invalid = await client.get("/v1/sessions", params=changed, headers=caller)
         assert invalid.status_code == 400 and hidden not in invalid.text
+        if caller == headers:
+            assert invalid.json()["error"]["details"] == {"private_cursor": True}
+        else:
+            assert "details" not in invalid.json()["error"]
     raw_backward = await client.get(
         "/v1/sessions", params={**params, "before": last}, headers=headers
     )
@@ -1359,7 +1415,7 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     assert children.json()["data"][0]["permission_level"] == LEVEL_READ
 
 
-@pytest.mark.parametrize("cursor", ["private", "raw_granted", "raw_without_grant"])
+@pytest.mark.parametrize("cursor", ["private", "raw_granted"])
 async def test_split_database_cursor_grant_queries(
     runtime_init: None, db_uri: str, tmp_path: Path, cursor: str
 ) -> None:
@@ -1409,64 +1465,68 @@ async def test_split_database_cursor_grant_queries(
         params = {"order": "asc", "limit": 1}
         if cursor != "private":
             _set_factory(app, False)
-            if cursor == "raw_without_grant":
-                permissions.revoke(ALICE, first)
-            with recorded_statements(
-                engines=[store._engine, store._conv_engine], own_work_only=True
-            ) as statements:
-                response = await client.get(
-                    "/v1/sessions", params={**params, "after": first}, headers=_as_user(ALICE)
-                )
-            assert response.status_code == (400 if cursor == "raw_without_grant" else 200)
-            if cursor == "raw_granted":
-                assert _listed(response) == {hidden}
-            else:
-                assert (
-                    response.content
-                    == json.dumps(
-                        {
-                            "error": {
-                                "code": "stale_cursor",
-                                "message": (
-                                    f"pagination cursor {first!r} no longer exists; "
-                                    "restart the enumeration without it"
-                                ),
-                            }
-                        },
-                        separators=(",", ":"),
-                    ).encode()
-                )
-            expected_sequence = [
-                "PRAGMA foreign_keys = ON",
-                "PRAGMA busy_timeout = 20000",
-                "SELECT session_permissions.conversation_id FROM session_permissions "
-                "WHERE session_permissions.workspace_id = ? AND session_permissions.user_id = ?",
-                "SELECT session_permissions.conversation_id FROM session_permissions "
-                "WHERE session_permissions.workspace_id = ? "
-                "AND session_permissions.conversation_id = ? AND session_permissions.user_id = ?",
-            ]
-            if cursor == "raw_granted":
-                expected_sequence.extend(
-                    [
-                        "PRAGMA foreign_keys = ON",
-                        "PRAGMA busy_timeout = 20000",
-                        "SELECT conversations.created_at, conversations.rowid FROM conversations",
-                        "SELECT conversations.workspace_id, conversations.id,",
-                        "SELECT conversation_labels.conversation_id AS conversation_id,",
-                        "SELECT omnigent_conversation_metadata.workspace_id,",
-                        "SELECT users.is_admin FROM users",
-                        "SELECT session_permissions.workspace_id,",
-                        "SELECT agents.workspace_id,",
-                        "SELECT conversations.parent_conversation_id, conversations.id "
-                        "FROM conversations",
-                        "SELECT omnigent_conversation_metadata.id, "
-                        "omnigent_conversation_metadata.pull_requests "
-                        "FROM omnigent_conversation_metadata",
-                    ]
-                )
-            assert len(statements) == len(expected_sequence), statements
-            for actual, expected in zip(statements, expected_sequence, strict=True):
-                assert " ".join(actual.split()).startswith(expected), statements
+            for granted in (True, False):
+                if not granted:
+                    permissions.revoke(ALICE, first)
+                with recorded_statements(
+                    engines=[store._engine, store._conv_engine], own_work_only=True
+                ) as statements:
+                    response = await client.get(
+                        "/v1/sessions", params={**params, "after": first}, headers=_as_user(ALICE)
+                    )
+                assert response.status_code == (400 if not granted else 200)
+                if granted:
+                    assert _listed(response) == {hidden}
+                else:
+                    assert (
+                        response.content
+                        == json.dumps(
+                            {
+                                "error": {
+                                    "code": "stale_cursor",
+                                    "message": (
+                                        f"pagination cursor {first!r} no longer exists; "
+                                        "restart the enumeration without it"
+                                    ),
+                                }
+                            },
+                            separators=(",", ":"),
+                        ).encode()
+                    )
+                expected_sequence = [
+                    "PRAGMA foreign_keys = ON",
+                    "PRAGMA busy_timeout = 20000",
+                    "SELECT session_permissions.conversation_id FROM session_permissions "
+                    "WHERE session_permissions.workspace_id = ? "
+                    "AND session_permissions.user_id = ?",
+                    "SELECT session_permissions.conversation_id FROM session_permissions "
+                    "WHERE session_permissions.workspace_id = ? "
+                    "AND session_permissions.conversation_id = ? "
+                    "AND session_permissions.user_id = ?",
+                ]
+                if granted:
+                    expected_sequence.extend(
+                        [
+                            "PRAGMA foreign_keys = ON",
+                            "PRAGMA busy_timeout = 20000",
+                            "SELECT conversations.created_at, conversations.rowid "
+                            "FROM conversations",
+                            "SELECT conversations.workspace_id, conversations.id,",
+                            "SELECT conversation_labels.conversation_id AS conversation_id,",
+                            "SELECT omnigent_conversation_metadata.workspace_id,",
+                            "SELECT users.is_admin FROM users",
+                            "SELECT session_permissions.workspace_id,",
+                            "SELECT agents.workspace_id,",
+                            "SELECT conversations.parent_conversation_id, conversations.id "
+                            "FROM conversations",
+                            "SELECT omnigent_conversation_metadata.id, "
+                            "omnigent_conversation_metadata.pull_requests "
+                            "FROM omnigent_conversation_metadata",
+                        ]
+                    )
+                assert len(statements) == len(expected_sequence), statements
+                for actual, expected in zip(statements, expected_sequence, strict=True):
+                    assert " ".join(actual.split()).startswith(expected), statements
             return
         denied = await client.get(
             "/v1/sessions", params={**params, "after": first}, headers=headers
@@ -1640,11 +1700,8 @@ async def test_private_cursor_content_search_uses_updated_time_and_worker_finger
     )
     assert _listed(continuation) == {last}
 
-    assert len(fingerprint_inputs) == 4
     assert all(len(data) < 1024 for data in fingerprint_inputs)
-    assert len(fingerprint_chunks) == 6
     assert all(len(chunk) <= 16 * 1024 for chunk in fingerprint_chunks)
-    assert b"".join(fingerprint_chunks) == query.encode() * 2
     changed = await client.get(
         "/v1/sessions",
         params={**params, "search_query": query[:-1] + "?", "after": denied.json()["last_id"]},

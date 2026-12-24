@@ -392,6 +392,7 @@ from omnigent.stores.host_store import host_is_live
 from omnigent.stores.permission_store import PermissionStore, read_all_grants
 from omnigent.stores.project_store import ProjectStore, factory_config_enabled
 from omnigent.stores.session_pull_request_store import SessionSummary
+from omnigent.stores.user_settings_store import is_private_session_list_cursor
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY, resolve_session_surface
 from omnigent.util.claude_launch_args import (
     claude_legacy_launch_prompt,
@@ -3853,6 +3854,8 @@ def register_core_routes(
         :param after: Forward cursor, from a prior page's ``last_id``.
         :param before: Backward cursor, from a prior page's ``first_id``.
             Cursors may be opaque and expire; restart when one is stale.
+            After Factory is disabled, previously issued private cursors get
+            unmarked stale errors and require a cursor-free restart.
             Pages may be empty while ``has_more`` is true. For a private
             ``before`` cursor, ``has_more`` means more pages further back.
             Raw ``before`` cursors keep prefix semantics: return the start
@@ -4264,7 +4267,7 @@ def register_core_routes(
                     or error.cursor_id not in (after, before)
                 ):
                     raise
-                private_cursor_matched = False
+                private_cursor_matched = is_private_session_list_cursor(error.cursor_id)
 
                 def _mark_private_cursor() -> None:
                     nonlocal private_cursor_matched

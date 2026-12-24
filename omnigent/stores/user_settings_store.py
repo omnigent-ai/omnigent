@@ -51,6 +51,19 @@ _SESSION_LIST_CURSOR_SLOTS = 64
 _SESSION_LIST_CURSOR_TTL_SECONDS = 900
 
 
+def is_private_session_list_cursor(token: str) -> bool:
+    """Recognize an opaque position independently of its evictable slot."""
+    try:
+        token = uuid.UUID(token).hex
+    except (ValueError, AttributeError):
+        return False
+    # Raw ids match this 48-bit check with negligible probability. A forged
+    # match only causes a harmless cursor-free restart, never access to a position.
+    return int(token[:2], 16) < _SESSION_LIST_CURSOR_SLOTS and secrets.compare_digest(
+        token[20:], hashlib.sha256(token[:20].encode()).hexdigest()[:12]
+    )
+
+
 def _decode_main_session_id(raw: bytes | str | memoryview | None) -> str | None:
     """Decode a stored Main session id; ``None`` when missing or unreadable."""
     if raw is None:
@@ -121,10 +134,12 @@ class UserSettingsStore:
             slot = min(
                 range(_SESSION_LIST_CURSOR_SLOTS), key=lambda index: expiries.get(keys[index], 0)
             )
-            tokens = {
-                direction: f"{slot:02x}{secrets.token_hex(15)}" if position else None
-                for direction, position in (("before", before), ("after", after))
-            }
+            tokens = {}
+            for direction, position in (("before", before), ("after", after)):
+                prefix = f"{slot:02x}{secrets.token_hex(9)}"
+                tokens[direction] = (
+                    prefix + hashlib.sha256(prefix.encode()).hexdigest()[:12] if position else None
+                )
             value = json.dumps(
                 {
                     "digests": {

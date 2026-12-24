@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import uuid
 from types import SimpleNamespace
 
 import pytest
@@ -60,6 +61,7 @@ def test_session_list_cursor_slots_are_private_scoped_and_expire(
 
     from omnigent.db.db_models import SqlPreference
     from omnigent.stores.preference_store.sqlalchemy_store import SqlAlchemyPreferenceStore
+    from omnigent.stores.user_settings_store import is_private_session_list_cursor
 
     clock = [1000]
     monkeypatch.setattr("omnigent.stores.user_settings_store.time.time", lambda: clock[0])
@@ -67,6 +69,13 @@ def test_session_list_cursor_slots_are_private_scoped_and_expire(
         user_id=ALICE, query="query-a", before="hidden-first", after="hidden-last"
     )
     assert before and after
+    assert is_private_session_list_cursor(before)
+    assert is_private_session_list_cursor(after.upper())
+    assert is_private_session_list_cursor(str(uuid.UUID(after)))
+    assert not is_private_session_list_cursor(after[:-1] + ("0" if after[-1] != "0" else "1"))
+    assert not is_private_session_list_cursor("00000000000000000000000000000000")
+    assert not is_private_session_list_cursor("00000000000040008000000000000000")
+    assert not is_private_session_list_cursor("not-a-cursor")
     other_replica = UserSettingsStore(db_uri)
     assert (
         other_replica.resolve_session_list_cursor(
@@ -150,6 +159,8 @@ def test_session_list_cursor_slots_serialize_and_evict_oldest(
 ) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
+    from omnigent.stores.user_settings_store import is_private_session_list_cursor
+
     clock = [1000]
     monkeypatch.setattr("omnigent.stores.user_settings_store.time.time", lambda: clock[0])
     store = UserSettingsStore(db_uri)
@@ -183,6 +194,9 @@ def test_session_list_cursor_slots_serialize_and_evict_oldest(
         store.resolve_session_list_cursor(token, user_id=ALICE, query="q", direction="after")
         for token in occupied
     ] == [None, None, *(f"occupied-{index}" for index in range(2, 64))]
+    assert all(is_private_session_list_cursor(token) for token in occupied[:2])
+    clock[0] += 900
+    assert all(is_private_session_list_cursor(token) for token in occupied[:2])
 
 
 def test_save_round_trips_stripped_instructions(store: UserSettingsStore) -> None:
