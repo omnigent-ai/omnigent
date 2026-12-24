@@ -22,11 +22,12 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import threading
 import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from importlib.machinery import all_suffixes
 from pathlib import Path
 from typing import ClassVar, Protocol, cast
@@ -43,6 +44,7 @@ from .datamodel import (
     OSEnvSpec,
     TcpEgressLoopbackBinding,
     TcpEgressRoute,
+    WorkspacePin,
 )
 
 logger = logging.getLogger(__name__)
@@ -531,6 +533,9 @@ class SandboxPolicy:
     # writable directory can still hold entries the helper must not change.
     read_only_paths: list[Path] | None = None
     docker_build: bool = False
+    # The pinned workspace this policy launches into. Every spawn re-checks it.
+    # Excluded from equality so a lease keeps its helper when the pin is attached.
+    workspace_pin: WorkspacePin | None = field(default=None, compare=False)
 
     def to_jsonable(self) -> dict[str, JsonValue]:
         result: dict[str, JsonValue] = {
@@ -603,6 +608,15 @@ class SandboxPolicy:
             ),
             "mask_scan_skip_roots": _json_string_list(self.mask_scan_skip_roots or []),
             "read_only_paths": _json_string_list(self.read_only_paths or []),
+            "workspace_pin": (
+                {
+                    "path": self.workspace_pin.path,
+                    "device": self.workspace_pin.device,
+                    "inode": self.workspace_pin.inode,
+                }
+                if self.workspace_pin is not None
+                else None
+            ),
         }
         if self.docker_build:
             result["docker_build"] = True
@@ -732,7 +746,19 @@ class SandboxPolicy:
             credential_source_paths=credential_source_paths,
             mask_scan_skip_roots=[Path(str(path)) for path in mask_scan_skip_data] or None,
             read_only_paths=[Path(str(path)) for path in read_only_data] or None,
+            workspace_pin=_workspace_pin_from_jsonable(data.get("workspace_pin")),
         )
+
+
+def _workspace_pin_from_jsonable(data: JsonValue) -> WorkspacePin | None:
+    if data is None:
+        return None
+    if not isinstance(data, dict):
+        raise ValueError("Invalid workspace_pin")
+    path, device, inode = data.get("path"), data.get("device"), data.get("inode")
+    if not isinstance(path, str) or not isinstance(device, int) or not isinstance(inode, int):
+        raise ValueError("Invalid workspace_pin")
+    return WorkspacePin(path=path, device=device, inode=inode)
 
 
 class ContainmentHandle(Protocol):
@@ -1001,6 +1027,11 @@ class HarnessSandboxPreparationError(OSError):
         "Check the host sandbox configuration and retry."
     )
 
+    def __init__(self, message: str, *, client_message: str | None = None) -> None:
+        super().__init__(message)
+        if client_message is not None:
+            self.client_message = client_message
+
 
 @contextlib.contextmanager
 def harness_sandbox_preparation() -> Iterator[None]:
@@ -1011,6 +1042,9 @@ def harness_sandbox_preparation() -> Iterator[None]:
         yield
     except (HarnessSandboxValidationError, HarnessSandboxPreparationError, ProviderAuthRequired):
         raise
+    except WorkspaceLinkRefused as exc:
+        # The refusal names the link, its grant and the fix, which is what a harness user needs.
+        raise HarnessSandboxPreparationError(str(exc), client_message=str(exc)) from exc
     except Exception as exc:
         raise HarnessSandboxPreparationError(str(exc)) from exc
 
@@ -1230,7 +1264,7 @@ def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
         from omnigent.sandbox.copy_on_write import attach_shared_environment
 
         attach_shared_environment(policy)
-    return policy
+    return with_registered_workspace_pin(policy, cwd)
 
 
 def _assert_outside_writable_grants(path: Path, sandbox: SandboxPolicy, *, label: str) -> None:
@@ -1720,6 +1754,7 @@ def _clone_policy_with(
             )
         ),
         read_only_paths=list(policy.read_only_paths) if policy.read_only_paths else None,
+        workspace_pin=policy.workspace_pin,
     )
 
 
@@ -2952,6 +2987,7 @@ def run_launcher(
                 _spawn_wrapped=True,
             )
             launcher_argv = [sys.executable, "-I", "-c", inline, *argv]
+            verify_sandbox_workspace(sandbox, cwd)
             wrapped = list(
                 backend.wrap_launcher_argv(
                     launcher_argv,
@@ -3516,6 +3552,381 @@ def _validate_launcher_runtime(sandbox: SandboxPolicy) -> None:
     _validate_trusted_hardlink_aliases(sandbox, set(), isolated_trees - project_roots)
 
 
+# Host-side opt-out for the session-start link check. It is read from the runner's
+# own environment: the sandboxed agent gets its environment from the spawn allowlist, so it can
+# neither set this nor change the runner's environment.
+WORKSPACE_LINK_OPT_OUT_ENV = "OMNIGENT_ALLOW_WORKSPACE_LINKS"
+# Linux's MAXSYMLINKS; a longer chain fails to resolve anyway.
+_MAX_WORKSPACE_LINK_HOPS = 40
+
+
+class WorkspaceLinkRefused(ValueError):
+    """A sandboxed launch whose workspace crosses a link that was re-pointed or swapped in."""
+
+
+@dataclass(frozen=True)
+class RefusedWorkspaceLink:
+    """The first link on a workspace path that the session start refuses."""
+
+    link: Path
+    target: Path
+    grant: Path | None
+    reason: str
+
+
+def _pins_workspace(policy: SandboxPolicy) -> bool:
+    # Only spawn-time-wrap backends confine the filesystem; the Windows job object does not.
+    return policy.active and policy.backend_type in _SPAWN_WRAP_BACKENDS
+
+
+def pins_session_workspace(spec: OSEnvSpec) -> bool:
+    """Whether a launch decided from *spec* alone pins its workspace name.
+
+    :func:`pin_session_workspace` pins exactly when this is true, so a caller that must hand it
+    the name the caller gave can check first which of the two names a launch will bind.
+    """
+    sandbox_spec = spec.sandbox or _default_sandbox_for_platform()
+    return sandbox_spec.type in _SPAWN_WRAP_BACKENDS
+
+
+def _without_extended_prefix(target: str, *, windows: bool) -> str:
+    """Drop the ``\\\\?\\`` prefix that Windows ``os.readlink`` returns, as grants lack it."""
+    if not windows:
+        return target
+    if target.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + target[8:]
+    if target.startswith("\\\\?\\"):
+        return target[4:]
+    return target
+
+
+def _is_under(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def capture_workspace_pin(workspace: Path) -> WorkspacePin:
+    """Pin ``workspace`` by its resolved path and the directory identity behind it."""
+    real = os.path.realpath(workspace)
+    status = os.stat(real)
+    return WorkspacePin(path=real, device=status.st_dev, inode=status.st_ino)
+
+
+def verify_workspace_pin(
+    pin: WorkspacePin,
+    *,
+    raw: Path | None = None,
+    write_roots: Sequence[Path] = (),
+) -> None:
+    """Refuse a launch whose workspace now resolves to a path other than the pinned one.
+
+    A link swapped in at or above the workspace changes what its path resolves to, so it is
+    refused on every later call. A directory replaced in place (re-created, renamed into
+    place, remounted) keeps its resolved path and is accepted: that is ordinary work, and the
+    sandbox cannot use it to move the workspace. ``raw``, the path as the launch names it, is
+    checked as well when given.
+    """
+    grant = next((root for root in write_roots if _is_under(Path(pin.path), root)), None)
+    current = os.path.realpath(pin.path)
+    if current != pin.path:
+        raise WorkspaceLinkRefused(
+            _swapped_workspace_message(pin, f"now resolves to {current}", grant)
+        )
+    if raw is not None:
+        named = os.path.realpath(raw)
+        if named != pin.path:
+            detail = f"is now reached as {raw} and resolves to {named}"
+            raise WorkspaceLinkRefused(_swapped_workspace_message(pin, detail, grant))
+    try:
+        os.stat(pin.path)
+    except OSError as exc:
+        raise WorkspaceLinkRefused(
+            _swapped_workspace_message(pin, f"can no longer be read ({exc.strerror})", grant)
+        ) from exc
+
+
+def _swapped_workspace_message(pin: WorkspacePin, detail: str, grant: Path | None) -> str:
+    where = f" under the write grant {grant}" if grant is not None else ""
+    return (
+        f"os_env workspace {pin.path} {detail}, but the session pinned it{where} when it "
+        "started; the sandbox could have re-pointed that link. Refusing to launch: "
+        "restore the workspace directory. The pin is held by the runner, so a new session "
+        f"does not clear it. To launch anyway, set {WORKSPACE_LINK_OPT_OUT_ENV}=1 in the "
+        "runner's environment so the next launch re-pins it (operator opt-out; the guard is on "
+        "by default)."
+    )
+
+
+def verify_sandbox_workspace(sandbox: SandboxPolicy, cwd: str | os.PathLike[str] | None) -> None:
+    """Re-check the session's pinned workspace before a policy is wrapped or spawned.
+
+    A process cwd that the sandbox binds must resolve inside the pinned workspace or under a
+    root the policy already grants (a terminal's private directory, for example).
+    """
+    pin = sandbox.workspace_pin
+    if pin is None:
+        return
+    verify_workspace_pin(pin, write_roots=sandbox.write_roots)
+    if cwd is None:
+        return
+    real_cwd = Path(os.path.realpath(cwd))
+    granted = [*sandbox.write_roots, *(sandbox.read_roots or [])]
+    if not (
+        _is_under(real_cwd, Path(pin.path))
+        or any(_is_under(real_cwd, Path(os.path.realpath(root))) for root in granted)
+    ):
+        raise WorkspaceLinkRefused(
+            f"os_env cwd {str(cwd)!r} resolves to {real_cwd}, outside the pinned workspace "
+            f"{pin.path} and every granted root; refusing to launch. Start the "
+            "session in its workspace."
+        )
+
+
+def find_refused_workspace_link(
+    raw_cwd: Path, grants: Sequence[Path], *, refuse_links_under_grants: bool = False
+) -> RefusedWorkspaceLink | None:
+    """Return the first link on ``raw_cwd``'s path that a sandboxed session must not start on.
+
+    Walks the path as written and then each link's target, so a link reached through a
+    target is checked too (a user's link above a grant can be re-pointed by the agent). A
+    link whose parent lies under a write grant is refused when its target leaves every
+    grant, or when it lands on a dot-named path under the grant that the dotfile masker
+    hides. Links outside every grant are followed but not refused. With
+    ``refuse_links_under_grants``, any link under a grant is refused, whatever its target,
+    because the sandbox could have written it.
+    """
+    real_grants = [Path(os.path.realpath(grant)) for grant in grants]
+    absolute = Path(os.path.abspath(raw_cwd))
+    prefix = Path(absolute.anchor)
+    pending = list(absolute.parts[1:])
+    hops = 0
+    while pending:
+        part = pending.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            prefix = prefix.parent
+            continue
+        candidate = prefix / part
+        if not candidate.is_symlink():
+            prefix = candidate
+            continue
+        hops += 1
+        try:
+            raw_target = _without_extended_prefix(os.readlink(candidate), windows=os.name == "nt")
+        except OSError:
+            return RefusedWorkspaceLink(candidate, candidate, None, "cannot be read")
+        if hops > _MAX_WORKSPACE_LINK_HOPS:
+            return RefusedWorkspaceLink(
+                candidate, candidate, None, "is part of a link chain too long to resolve"
+            )
+        target = Path(raw_target) if Path(raw_target).is_absolute() else prefix / raw_target
+        holding = [grant for grant in real_grants if _is_under(prefix, grant)]
+        if holding and refuse_links_under_grants:
+            return RefusedWorkspaceLink(candidate, target, holding[0], "sits under a write grant")
+        if holding:
+            resolved = Path(
+                os.path.normpath(os.path.join(os.path.realpath(target.parent), target.name))
+            )
+            staying = [grant for grant in real_grants if _is_under(resolved, grant)]
+            if not staying:
+                return RefusedWorkspaceLink(
+                    candidate,
+                    target,
+                    holding[0],
+                    "its target leaves the write grant",
+                )
+            grant = max(staying, key=lambda item: len(item.parts))
+            relative = resolved.relative_to(grant)
+            if relative.parts and relative.parts[0].startswith("."):
+                return RefusedWorkspaceLink(
+                    candidate,
+                    target,
+                    grant,
+                    f"its target lands on {relative.parts[0]}, a dot-named path the dotfile "
+                    "masker hides",
+                )
+        # Restart from the root of the target, so the rest of the path resolves through it.
+        prefix = Path(target.anchor)
+        pending = [*target.parts[1:], *pending]
+    return None
+
+
+def _declared_write_grants(spec: OSEnvSpec, raw_cwd: Path) -> list[Path]:
+    """Every write grant the spec declares, relative ones joined to the raw path."""
+    grants: list[Path] = []
+    if spec.sandbox is not None:
+        for grant in [
+            *(g.path for g in spec.sandbox.write_path_specs),
+            *(spec.sandbox.write_files or []),
+        ]:
+            expanded = Path(os.path.expanduser(grant))
+            joined = expanded if expanded.is_absolute() else raw_cwd / expanded
+            grants.append(Path(os.path.normpath(joined)))
+    return grants
+
+
+def _session_write_grants(spec: OSEnvSpec, raw_cwd: Path) -> list[Path]:
+    """The write grants that may vouch for a link target, joined to the raw path.
+
+    Each grant is judged against the other grants, never against itself: a grant that
+    the sandbox could have re-pointed (a ``.`` grant whose workspace became a link)
+    must not vouch for its own target. Resolved policy roots are not used at all, because
+    they follow such a swap.
+    """
+    grants = _declared_write_grants(spec, raw_cwd)
+    return [
+        grant
+        for index, grant in enumerate(grants)
+        if find_refused_workspace_link(grant, [*grants[:index], *grants[index + 1 :]]) is None
+    ]
+
+
+# Session workspace pins, keyed by the workspace path as written. A pin records the resolved
+# path a workspace had when a sandboxed launch first bound it. It lives for the runner process,
+# not on any spec object, so a clone, a re-dispatch or a harness encoding cannot drop it.
+_WORKSPACE_PINS: dict[str, WorkspacePin] = {}
+_WORKSPACE_PINS_LOCK = threading.Lock()
+
+
+def _registered_workspace_pin(real_cwd: Path) -> WorkspacePin | None:
+    """The innermost pinned workspace that ``real_cwd`` lies in, if any."""
+    with _WORKSPACE_PINS_LOCK:
+        pins = list(_WORKSPACE_PINS.values())
+    holding = [pin for pin in pins if _is_under(real_cwd, Path(pin.path))]
+    return max(holding, key=lambda pin: len(pin.path), default=None)
+
+
+def with_registered_workspace_pin(
+    policy: SandboxPolicy, cwd: str | os.PathLike[str]
+) -> SandboxPolicy:
+    """Attach the pin of the workspace ``cwd`` lies in, so each spawn verifies it."""
+    if not _pins_workspace(policy):
+        return policy
+    pin = _registered_workspace_pin(Path(os.path.realpath(cwd)))
+    if pin is None:
+        return policy
+    return replace(policy, workspace_pin=pin)
+
+
+def _collapse_dotdot_before_links(path: Path) -> Path:
+    """Drop each ``..`` whose preceding path holds no link, as the kernel resolves it.
+
+    A ``..`` after a link stays: the kernel climbs out of the link's target, which the name
+    does not show, so the caller refuses it. ``path`` must be absolute.
+    """
+    parts: list[str] = []
+    for part in path.parts:
+        if part != "..":
+            parts.append(part)
+        elif len(parts) <= 1:
+            continue
+        elif any(os.path.islink(Path(*parts[: index + 1])) for index in range(len(parts))):
+            parts.append(part)
+        else:
+            parts.pop()
+    return Path(*parts)
+
+
+def _may_repin(spec: OSEnvSpec, workspace: Path) -> bool:
+    """Whether a pinned name that now resolves elsewhere may be pinned to its new target.
+
+    A link on the name's path under a declared write grant could have been re-pointed by the
+    sandbox, so it stays refused unless the runner opts out. A link that no grant covers is
+    one the user re-points, and it is followed as before.
+    """
+    if not workspace.is_dir():
+        return False
+    if _workspace_link_opt_out():
+        return True
+    return (
+        find_refused_workspace_link(
+            workspace, _declared_write_grants(spec, workspace), refuse_links_under_grants=True
+        )
+        is None
+    )
+
+
+def pin_session_workspace(
+    spec: OSEnvSpec, raw_cwd: Path, *, policy: SandboxPolicy | None = None
+) -> Path:
+    """Return the directory a launch at ``raw_cwd`` binds, pinning it on first sandboxed use.
+
+    The first sandboxed launch of a workspace checks its raw path once (refusing links that
+    predate the session, unless the runner opts out) and registers the workspace's resolved
+    path. Every later launch of that workspace verifies the registration and returns the
+    pinned path, so no launch path binds a name that a sandboxed agent may have swapped. When
+    the name now resolves elsewhere, it is re-pinned only if ``_may_repin`` allows it.
+    Sandboxes that are inactive, or whose backend does not wrap spawns, keep resolving the path.
+    """
+    # Inactive sandboxes resolve the path physically, as they always have.
+    physical = Path(raw_cwd).resolve(strict=False)
+    if policy is None:
+        # Decided from the spec alone: a caller may have resolved its policy elsewhere, and the
+        # launch resolves its own policy after this call anyway.
+        pins = pins_session_workspace(spec)
+    else:
+        pins = _pins_workspace(policy)
+    if not pins:
+        return physical
+    # Each workspace is pinned on its own, so an absolute os_env cwd above the session's
+    # workspace, or a sibling checkout, is pinned and verified as the workspace it names.
+    # ``..`` is collapsed first, so only one that follows a link reaches the check below.
+    # Only a relative name reads the process cwd, which a re-cloned checkout may have deleted.
+    named = Path(raw_cwd)
+    absolute = _collapse_dotdot_before_links(
+        named if named.is_absolute() else Path(os.getcwd()) / named
+    )
+    if ".." in absolute.parts:
+        raise WorkspaceLinkRefused(
+            f"os_env cwd {str(raw_cwd)!r} must not contain '..' after a symlink while its "
+            "sandbox is active; give the workspace path without it"
+        )
+    key = str(absolute)
+    with _WORKSPACE_PINS_LOCK:
+        pin = _WORKSPACE_PINS.get(key)
+    if pin is not None:
+        try:
+            verify_workspace_pin(pin, raw=absolute)
+            return Path(pin.path)
+        except WorkspaceLinkRefused:
+            if not _may_repin(spec, absolute):
+                raise
+    elif not _workspace_link_opt_out():
+        link = find_refused_workspace_link(absolute, _session_write_grants(spec, absolute))
+        if link is not None:
+            raise WorkspaceLinkRefused(_pre_session_link_message(absolute, link))
+    if not absolute.is_dir():
+        # Nothing to pin yet; the launch fails on the missing workspace as it always has.
+        return physical
+    captured = capture_workspace_pin(absolute)
+    with _WORKSPACE_PINS_LOCK:
+        if pin is None:
+            captured = _WORKSPACE_PINS.setdefault(key, captured)
+        else:
+            _WORKSPACE_PINS[key] = captured
+    return Path(captured.path)
+
+
+def _workspace_link_opt_out() -> bool:
+    return os.environ.get(WORKSPACE_LINK_OPT_OUT_ENV, "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def _pre_session_link_message(workspace: Path, link: RefusedWorkspaceLink) -> str:
+    grant = f" under the write grant {link.grant}" if link.grant is not None else ""
+    return (
+        f"os_env workspace path crosses {link.link}{grant}: the link {link.reason} "
+        f"({link.target}). Refusing to launch because the sandbox could have re-pointed it "
+        f". Fix: move the link so it stays inside its grant, or point the workspace "
+        f"at its real directory. To launch anyway, set {WORKSPACE_LINK_OPT_OUT_ENV}=1 "
+        "in the runner's environment (operator opt-out; the guard is on by default). "
+        f"Workspace: {workspace}."
+    )
+
+
 def create_exec_launcher(
     target_path: str,
     sandbox: SandboxPolicy,
@@ -3545,6 +3956,7 @@ def create_exec_launcher(
         raise ValueError("Target environment payload path must be absolute")
     if sandbox.tcp_egress and sandbox.tcp_egress_socket_path is None:
         raise ValueError("tcp_egress requires its parent broker before creating a launcher")
+    verify_sandbox_workspace(sandbox, cwd)
     if sandbox.active and sandbox.backend_type in _SPAWN_WRAP_BACKENDS and env_overrides:
         _reject_startup_hook_overrides(env_overrides)
     launcher_dir = Path(tempfile.gettempdir()).resolve(strict=False)

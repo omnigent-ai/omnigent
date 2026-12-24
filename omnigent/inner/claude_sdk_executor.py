@@ -148,6 +148,7 @@ from .sandbox import (
     create_private_tmpdir,
     get_backend,
     harness_sandbox_preparation,
+    pin_session_workspace,
     resolve_sandbox,
     sandbox_hides_workspace_entry,
     validate_harness_sandbox,
@@ -2331,6 +2332,22 @@ def _claude_internal_write_files() -> list[pathlib.Path]:
     return [path for path in candidates if path.exists()]
 
 
+def _sandbox_cwd_path(spec_cwd: str | None, *, selected_cwd: str | None = None) -> pathlib.Path:
+    """The sandbox root as named, before symlinks are resolved."""
+    base = pathlib.Path(os.environ.get("OMNIGENT_RUNNER_WORKSPACE") or os.getcwd()).resolve(
+        strict=False
+    )
+    path = pathlib.Path(selected_cwd if selected_cwd is not None else spec_cwd or base)
+    if (
+        spec_cwd
+        and pathlib.Path(spec_cwd) != pathlib.Path(".")
+        and not pathlib.Path(spec_cwd).is_absolute()
+        and (base / path).resolve(strict=False) == base
+    ):
+        return base / spec_cwd
+    return base / path
+
+
 def _resolve_sandbox_cwd(spec_cwd: str | None, *, selected_cwd: str | None = None) -> pathlib.Path:
     """Resolve the sandbox root, rooting relative paths at the session
     working folder rather than the runner daemon's process cwd.
@@ -2396,7 +2413,7 @@ def prepare_claude_cli_path(
     if spec is None:
         return PreparedClaudeCli(cli_path=real_cli_path, enable_native_tools=False)
     with harness_sandbox_preparation():
-        resolved_cwd = _resolve_sandbox_cwd(spec.cwd, selected_cwd=cwd)
+        resolved_cwd = pin_session_workspace(spec, _sandbox_cwd_path(spec.cwd, selected_cwd=cwd))
         validate_harness_sandbox(
             spec,
             "Claude SDK",
@@ -2635,7 +2652,7 @@ def prepare_tight_cli_process(
             allow_network=True,
         ),
     )
-    resolved_cwd = _resolve_sandbox_cwd(cwd)
+    resolved_cwd = pin_session_workspace(spec, _sandbox_cwd_path(cwd))
     sandbox = resolve_sandbox(spec, resolved_cwd)
     if not sandbox.active:
         raise OSError("Default Claude CLI sandbox resolved to an inactive policy")
@@ -3083,7 +3100,8 @@ class ClaudeSDKExecutor(Executor):
                 prepared = prepare_claude_cli_path(
                     self._cli_path,
                     self._os_env_spec,
-                    cwd=str(effective_cwd),
+                    # The workspace as named: pinning the resolved path would skip the link check.
+                    cwd=str(_sandbox_cwd_path(self._os_env_spec.cwd, selected_cwd=self._cwd)),
                     worker_env=self._extra_env,
                     bundle_dir=self._bundle_dir,
                     agent_name=self._agent_name,

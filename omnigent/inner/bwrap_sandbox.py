@@ -93,6 +93,7 @@ from .sandbox import (
     _check_relative_grant_containment,
     _contained_relative_grant,
     register_backend,
+    verify_sandbox_workspace,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -518,6 +519,7 @@ class BwrapSandboxBackend(SandboxBackend):
         ``SandboxPolicy.spawn_env_allowlist`` prune in
         :func:`omnigent.inner.sandbox.run_launcher`.
         """
+        verify_sandbox_workspace(policy, cwd)
         if _request_fds is not None:
             if not policy.active or policy.backend_type != self.type_name:
                 raise ValueError("Request init requires an active linux_bwrap policy")

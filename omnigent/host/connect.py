@@ -794,6 +794,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # The workspace this host is bound to (cli_auth.load_databricks_org_id),
         # so runners keep routing to it when the stored record changes.
         "OMNIGENT_DATABRICKS_ORG_PIN",
+        # Operator opt-out for the workspace-link check. Read by the runner from its
+        # own environment only: sandboxed agents get the spawn allowlist, not this one.
+        "OMNIGENT_ALLOW_WORKSPACE_LINKS",
         # Auth provider selection. The env-unset default was flipped
         # to "accounts", so the whole CLI → daemon → local-server chain has
         # to agree on the mode. Without this, the daemon strips
