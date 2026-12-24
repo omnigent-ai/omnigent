@@ -2637,11 +2637,7 @@ def enable_agent_mentions(board: _Board) -> None:
         ("worker", "CI is green at abc1234.", None),
         ("worker", "@Lead check the logs.", None),
         ("worker", "@Lead pushed 4f9c2ab.", ("reviewer", _WORKER, _RE_REVIEW)),
-        (
-            "worker",
-            "@Lead @Reliability Reviewer check the logs.",
-            ("reliability", _WORKER, _RE_REVIEW),
-        ),
+        ("worker", "@Lead @Reliability Reviewer check the logs.", None),
         ("worker", "Pushed 4f9c2ab with the fix.", ("reviewer", _WORKER, _RE_REVIEW)),
         ("worker", "@Reviewer the log is attached.", ("reviewer", _WORKER, _RE_REVIEW)),
         (
@@ -2761,10 +2757,35 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
         ("@Reliability Reviewer pushed 4f9c2ab", "refused", ["Reviewer"]),
         ("@Reliability Reviewer", "refused", []),
         ("@QA pushed 4f9c2ab", "live", ["Reviewer", "QA"]),
+        ("@Lead @QA pushed 4f9c2ab", "live", ["Reviewer", "QA"]),
         ("@QA @Design @Docs pushed 4f9c2ab", "live", ["Reviewer", "QA", "Design"]),
         ("@Reliability Reviewer @QA @Design @Docs", "offline", ["QA", "Design"]),
         ("See ``@Reviewer``", "live", []),
-        ("Example:\n\n    @Reviewer", "live", []),
+        ("Example:\n\n    @Reviewer", "live", ["Reviewer"]),
+        pytest.param(
+            "- Gates\n    - @Reliability Reviewer please gate-ok",
+            "live",
+            ["Reliability Reviewer"],
+            id="four-space-bullet",
+        ),
+        pytest.param(
+            "- Gates\n  - @Reliability Reviewer please gate-ok",
+            "live",
+            ["Reliability Reviewer"],
+            id="two-space-bullet",
+        ),
+        pytest.param(
+            "- Gates\n\t- @Reliability Reviewer please gate-ok",
+            "live",
+            ["Reliability Reviewer"],
+            id="tab-bullet",
+        ),
+        pytest.param(
+            "```text\n    - @Reliability Reviewer please gate-ok\n```",
+            "live",
+            [],
+            id="fenced-bullet",
+        ),
         ("Example:\n```text\n@Reviewer", "live", []),
         ("See https://x/@Reviewer", "live", []),
         ("See @Reviewer@example.com", "live", []),
@@ -2783,6 +2804,7 @@ async def test_worker_mentions_in_review(
 ) -> None:
     """Explicit roles share the Reviewer's tier without changing who needs to review."""
     project = board.project()
+    board.lead(project)
     roles = {
         name: board.role(project, name)
         for name in ("Engineer", "Reviewer", "QA", "Design", "Docs")
@@ -2919,6 +2941,53 @@ async def test_agent_mentions_disabled_keep_legacy_relays(
         expected = [(reviewer.active_session_id, turn)]
     assert [(turn.session_id, turn.text) for turn in board.sent.turns] == expected
     assert len(board.worker._relays.get((0, project.id, ticket), ())) == len(expected)
+
+
+async def _assert_review_digest(board: _Board, escalation: str) -> None:
+    project = board.project()
+    board.lead(project)
+    reviewer = board.role(project, "Reviewer")
+    board.role(project, "Tester")
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+    )
+    author = board.session(project)
+    ticket = board.ticket(project, author)
+    tickets.update_ticket(board.factory, board.person(project), ticket, stage_id="review")
+    await board.worker.run_pass()
+    board.sent.turns.clear()
+    # Delivery can see a ticket back in review after a final update was written.
+    payload: dict[str, Any] = {"text": "@Tester the logs are attached."}
+    if escalation == "router":
+        payload["text"] = "@Lead @Tester the logs are attached."
+    else:
+        payload[escalation] = True
+    board.factory.tickets.append_event(
+        project.id,
+        ticket,
+        kind="comment",
+        payload=payload,
+        actor=EventActor(user_id=OWNER, session_id=author),
+    )
+    await board.worker.run_pass()
+    assert board.states(project, ticket) == [NOTIFICATION_DIGEST_PENDING]
+    assert board.sent.turns == []
+    assert not board.worker._relays.get((0, project.id, ticket))
+
+
+@pytest.mark.parametrize("reason", ["ask", "final", "cleared_needs_human", "router"])
+@pytest.mark.asyncio
+async def test_agent_mentions_disabled_review_digest(board: _Board, reason: str) -> None:
+    """An omitted gate preserves the router's digest for informational review escalations."""
+    await _assert_review_digest(board, reason)
+
+
+@pytest.mark.parametrize("reason", ["ask", "final", "cleared_needs_human", "router"])
+@pytest.mark.usefixtures("enable_agent_mentions")
+@pytest.mark.asyncio
+async def test_agent_mentions_preserve_review_digest(board: _Board, reason: str) -> None:
+    """Mentioning a live role must not divert an informational review escalation."""
+    await _assert_review_digest(board, reason)
 
 
 @pytest.mark.parametrize("escalation", ["ask", "router"])

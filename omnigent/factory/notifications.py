@@ -11,8 +11,8 @@ events in pages across workspaces and settles each one:
   the other reviewers. Their comments are relayed to the worker, not to the first Reviewer.
 - In review, roles a worker ``@``-mentions share a tier with the Reviewer when the
   Reviewer is due a relay. Mentioning another role alone doesn't wake the Reviewer.
-  Outside review, mentioned roles get agent comments that would otherwise be skipped.
-  Asks, final updates, comments clearing needs-human and router mentions go to the digest.
+  Without a review relay, mentioned roles get comments that would otherwise be skipped.
+  Asks, final updates, comments clearing needs-human and router mentions keep their digest.
 - Anything else waits for the router's digest (``DIGEST_PENDING``).
 
 Each project's events are read in their workspace and as the project's owner, and only
@@ -372,6 +372,13 @@ def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
 def _agent_authored(event: TicketEvent) -> bool:
     """Whether an agent session, not a person or the board scanner, wrote *event*."""
     return event.actor.session_id is not None and event.actor.agent_id != SYSTEM_ACTOR
+
+
+def _comment_escalates(event: TicketEvent) -> bool:
+    payload = event.payload
+    return payload.get("final") is True or bool(
+        payload.get("ask") or payload.get("cleared_needs_human")
+    )
 
 
 def _routine_stage(settings: Mapping[str, Any], stage_id: object, previous_stage: object) -> bool:
@@ -2385,14 +2392,9 @@ class FactoryNotifications:
         *,
         outside_review: bool,
     ) -> _Plan | int:
-        payload = event.payload
-        if (
-            payload.get("final") is True
-            or payload.get("ask")
-            or payload.get("cleared_needs_human")
-        ):
+        if _comment_escalates(event):
             return NOTIFICATION_DIGEST_PENDING
-        text = str(payload.get("text") or "")
+        text = str(event.payload.get("text") or "")
         if "@" not in text:
             return NOTIFICATION_SKIPPED
         roles = load_roles()
@@ -2903,6 +2905,8 @@ class FactoryNotifications:
             )
             # Asking another role for help doesn't turn a status update into a review ask.
             informational = kind in ("worker", "reviewer") and ask == "info"
+            if informational and (_comment_escalates(event) or router_id in mentions):
+                return NOTIFICATION_DIGEST_PENDING
             targets = (
                 self._mention_targets(
                     roles,
