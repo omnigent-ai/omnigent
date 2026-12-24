@@ -937,8 +937,8 @@ _WEB_ANSWER_CREDIT_TTL_S = 600.0
 # Most credits kept per session and tool; the oldest is dropped first.
 _WEB_ANSWER_CREDITS_PER_TOOL = 16
 
-# Largest permission hook body whose web verdict records a credit, so digests stay
-# small on the event loop. Larger prompts keep plain identity matching only.
+# Largest permission hook body whose web verdict records a digested credit, so digests
+# stay small on the event loop. Larger prompts record an uncertain credit instead.
 _WEB_ANSWER_CREDIT_MAX_INPUT_BYTES = 64 * 1024
 
 # Mirrored arguments are ASCII-escaped JSON: up to 6 characters per body byte, since
@@ -953,10 +953,12 @@ class _WebAnswerCredit:
 
     :param tool_input_digest: SHA-256 hex of the canonical gated tool input, so
         the credit holds no file contents or commands, e.g. ``"9f86d081..."``.
+        ``None`` for an input too large to digest: never spent, it only declines
+        the terminal shortcut while live.
     :param recorded_at: Clock reading when the verdict settled, e.g. ``1234.5``.
     """
 
-    tool_input_digest: str
+    tool_input_digest: str | None
     recorded_at: float
 
 

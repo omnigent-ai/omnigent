@@ -492,6 +492,43 @@ def test_web_answer_credits_are_capped_per_tool_dropping_the_oldest() -> None:
     assert orchestration._consume_web_answer_credit(session, newest) is True
 
 
+def test_oversized_web_answer_declines_the_terminal_shortcut_only_within_its_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    An oversized web answer's result clears nothing until its uncertain credit expires.
+
+    Its input is too large to digest, so no credit can absorb its result. The
+    shortcut stays declined for the window, then an identical result resolves.
+    """
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(orchestration, "_web_answer_clock", lambda: clock["now"])
+    session = "conv_uncertain_window"
+    large_input = {"command": "echo " + "x" * (70 * 1024)}
+    oversized_body_bytes = orchestration._WEB_ANSWER_CREDIT_MAX_INPUT_BYTES + 1
+    orchestration._record_web_answer_credit(
+        session, "Bash", large_input, body_bytes=oversized_body_bytes
+    )
+    parked = _park("e_twin", "Bash", large_input, session_id=session)
+
+    sessions_route._drive_terminal_resolved_elicitation(
+        session, _function_call_item("toolu_web_answered", "Bash", large_input)
+    )
+    sessions_route._drive_terminal_resolved_elicitation(
+        session, _function_call_output_item("toolu_web_answered")
+    )
+    assert not parked.resolved_elsewhere.is_set()
+
+    clock["now"] += orchestration._WEB_ANSWER_CREDIT_TTL_S
+    sessions_route._drive_terminal_resolved_elicitation(
+        session, _function_call_item("toolu_twin", "Bash", large_input)
+    )
+    sessions_route._drive_terminal_resolved_elicitation(
+        session, _function_call_output_item("toolu_twin")
+    )
+    assert parked.resolved_elsewhere.is_set()
+
+
 @pytest.mark.parametrize(
     ("other_calls", "settles"),
     [pytest.param(13, True, id="within-budget"), pytest.param(14, False, id="over-budget")],

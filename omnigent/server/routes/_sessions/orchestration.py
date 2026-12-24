@@ -5676,7 +5676,8 @@ def _resolve_parked_prompt_for_mirrored_result(session_id: str, call_id: str) ->
        claimed once, so a repeated result is a no-op.
     2. A live web-answer credit with the same identity is spent and the
        result clears nothing. The credit belongs to a prompt the web already
-       settled, whose own result this is.
+       settled, whose own result this is. While an uncertain credit is live
+       the result clears nothing either, since it may be that prompt's result.
     3. Exactly one unresolved prompt in the session has the identity, and no
        other unanswered call in the session has it; otherwise the result is
        left to its prompt's web verdict or timeout.
@@ -5689,6 +5690,8 @@ def _resolve_parked_prompt_for_mirrored_result(session_id: str, call_id: str) ->
         return
     identity.answered = True
     if _consume_web_answer_credit(session_id, identity):
+        return
+    if _web_answer_is_uncertain(session_id, identity.tool_name):
         return
     if not any(
         parked.session_id == session_id
@@ -5776,22 +5779,38 @@ def _record_web_answer_credit(
     """
     Record that a web verdict settled a prompt whose tool result is still to come.
 
-    A body over ``_WEB_ANSWER_CREDIT_MAX_INPUT_BYTES`` records nothing, so its
-    input is never encoded here.
+    A body over ``_WEB_ANSWER_CREDIT_MAX_INPUT_BYTES`` records an uncertain credit
+    with no digest, so its input is never encoded here.
 
     :param session_id: Session the prompt belongs to, e.g. ``"conv_abc123"``.
     :param tool_name: Gated tool name, e.g. ``"Bash"``.
     :param tool_input: Gated tool input, or ``None`` when the prompt had none.
     :param body_bytes: Byte length of the hook body carrying the input, e.g. ``412``.
     """
-    if body_bytes > _WEB_ANSWER_CREDIT_MAX_INPUT_BYTES:
-        return
-    live = _unexpired_web_answer_credits(session_id, tool_name)
-    credit = _WebAnswerCredit(
-        tool_input_digest=_tool_input_digest(tool_input), recorded_at=_web_answer_clock()
+    digest = (
+        None if body_bytes > _WEB_ANSWER_CREDIT_MAX_INPUT_BYTES else _tool_input_digest(tool_input)
     )
+    live = _unexpired_web_answer_credits(session_id, tool_name)
+    credit = _WebAnswerCredit(tool_input_digest=digest, recorded_at=_web_answer_clock())
     kept = [*live, credit][-_WEB_ANSWER_CREDITS_PER_TOOL:]
     _web_answered_prompt_credits[(session_id, tool_name)] = kept
+
+
+def _web_answer_is_uncertain(session_id: str, tool_name: str) -> bool:
+    """
+    Whether an oversized web verdict's result may still be to come for this tool.
+
+    Its input could not be digested, so a mirrored result cannot be matched to
+    its prompt; the terminal shortcut then settles nothing until the credit expires.
+
+    :param session_id: Session the result was mirrored into, e.g. ``"conv_abc123"``.
+    :param tool_name: Gated tool name, e.g. ``"AskUserQuestion"``.
+    :returns: ``True`` while an uncertain credit for the tool is live.
+    """
+    return any(
+        credit.tool_input_digest is None
+        for credit in _unexpired_web_answer_credits(session_id, tool_name)
+    )
 
 
 def _consume_web_answer_credit(session_id: str, identity: _MirroredToolCall) -> bool:

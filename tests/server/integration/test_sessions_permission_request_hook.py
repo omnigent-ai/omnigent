@@ -4523,8 +4523,8 @@ async def test_policy_approval_does_not_absorb_the_terminal_answer_to_claudes_ow
 
 
 @pytest.mark.parametrize(
-    ("filler", "command_length", "twin_cleared"),
-    [("x", 16, False), ("\x7f", 60 * 1024, False), ("x", 70 * 1024, True)],
+    ("filler", "command_length"),
+    [("x", 16), ("\x7f", 60 * 1024), ("x", 70 * 1024)],
     ids=[
         "small-input-keeps-twin",
         "escape-heavy-input-under-the-cap-keeps-twin",
@@ -4532,16 +4532,16 @@ async def test_policy_approval_does_not_absorb_the_terminal_answer_to_claudes_ow
     ],
 )
 async def test_web_answer_credit_covers_only_inputs_within_the_size_cap(
-    client: httpx.AsyncClient, filler: str, command_length: int, twin_cleared: bool
+    client: httpx.AsyncClient, filler: str, command_length: int
 ) -> None:
     """
-    Only a prompt within the size cap gets a web-answer credit.
+    Only a prompt within the size cap gets a credit; an oversized one keeps its twin parked.
 
     With two identical Bash prompts parked, the web-answered one's result is
     absorbed by its credit, so the twin stays parked. That holds for an input
     whose mirrored arguments escape to six times its body size (DEL becomes
-    ``\u007f``). An oversized input gets no credit and falls back to identity
-    matching, which clears the twin.
+    ``\u007f``). An oversized input gets no credit, but its uncertain verdict
+    still declines the terminal shortcut, so the twin stays parked too.
     """
     agent = await create_test_agent(client, "test-web-answer-credit-size-cap")
     session_id = await _create_session(client, agent["id"])
@@ -4595,16 +4595,111 @@ async def test_web_answer_credit_covers_only_inputs_within_the_size_cap(
             source_id=f"src_{item_type}_answered_bash",
             response_id="resp_answered_bash",
         )
-    if twin_cleared:
-        response = await asyncio.wait_for(hook_two, timeout=budget(5.0))
-        assert response.headers.get("X-Omnigent-Elicitation-Resolved-Elsewhere") == "1"
-    else:
-        # The twin must stay parked through this window; there is no condition to poll for.
-        await asyncio.sleep(0.3)  # custom-lint: disable=sleep-then-assert -- negative wait window
-        assert not hook_two.done(), "the web-answered prompt's result cleared its twin"
-        verdict = await _post_approval(client, session_id, elicitation_two, "accept")
-        assert verdict.status_code == 202, verdict.text
-        await asyncio.wait_for(hook_two, timeout=budget(5.0))
+    # The twin must stay parked through this window; there is no condition to poll for.
+    await asyncio.sleep(0.3)  # custom-lint: disable=sleep-then-assert -- negative wait window
+    assert not hook_two.done(), "the web-answered prompt's result cleared its twin"
+    verdict = await _post_approval(client, session_id, elicitation_two, "accept")
+    assert verdict.status_code == 202, verdict.text
+    await asyncio.wait_for(hook_two, timeout=budget(5.0))
+    capture_task.cancel()
+
+
+async def test_oversized_question_answered_on_web_leaves_its_identical_twin_its_card(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    An oversized web-answered question must leave its identical twin's card up.
+
+    The answered question's result is mirrored before the twin's call, and its
+    input is too large to credit. Settling the twin as resolved elsewhere would
+    drop its card and skip the chat-text fallback, leaving Claude's picker waiting.
+    """
+    oversized_question = {
+        "questions": [
+            {
+                "question": "Which bridge? " + "x" * (70 * 1024),
+                "header": "Bridge",
+                "options": [{"label": "Keep overlay"}, {"label": "Try PYTHONPATH"}],
+                "multiSelect": False,
+            }
+        ]
+    }
+    agent = await create_test_agent(client, "test-oversized-question-web-answer")
+    session_id = await _create_session(client, agent["id"])
+    captured: list[dict[str, Any]] = []
+    capture_task = asyncio.create_task(_subscribe_into(session_id, captured))
+    await asyncio.sleep(0.05)
+    payload = {
+        **await _claude_permission_payload("AskUserQuestion"),
+        "tool_input": oversized_question,
+    }
+    hook_answered = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    elicitation_answered = (
+        await _wait_for_event(
+            captured,
+            lambda e: e.get("type") == "response.elicitation_request",
+        )
+    )["elicitation_id"]
+    hook_twin = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    elicitation_twin = (
+        await _wait_for_event(
+            captured,
+            lambda e: (
+                e.get("type") == "response.elicitation_request"
+                and e.get("elicitation_id") != elicitation_answered
+            ),
+        )
+    )["elicitation_id"]
+
+    verdict = await _post_approval(client, session_id, elicitation_answered, "accept")
+    assert verdict.status_code == 202, verdict.text
+    answered = await asyncio.wait_for(hook_answered, timeout=budget(5.0))
+    assert answered.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+
+    # Claude runs the answered question's call. The twin's call is not mirrored yet.
+    question_arguments = json.dumps(oversized_question, separators=(",", ":"))
+    for item_type, item_data in (
+        (
+            "function_call",
+            {
+                "agent": "Claude",
+                "name": "AskUserQuestion",
+                "arguments": question_arguments,
+                "call_id": "toolu_question_oversized_answered",
+            },
+        ),
+        (
+            "function_call_output",
+            {"call_id": "toolu_question_oversized_answered", "output": "answered"},
+        ),
+    ):
+        await _post_external_conversation_item(
+            client,
+            session_id,
+            item_type,
+            item_data,
+            source_id=f"src_{item_type}_oversized_answered",
+            response_id="resp_oversized_answered",
+        )
+    # The twin must keep its card through this window; there is no condition to poll for.
+    await asyncio.sleep(0.3)  # custom-lint: disable=sleep-then-assert -- negative wait window
+    assert not hook_twin.done(), "the oversized answered question's result settled its twin"
+    assert not [
+        e
+        for e in captured
+        if e.get("type") == "response.elicitation_resolved"
+        and e.get("elicitation_id") == elicitation_twin
+    ]
+
+    verdict = await _post_approval(client, session_id, elicitation_twin, "accept")
+    assert verdict.status_code == 202, verdict.text
+    response = await asyncio.wait_for(hook_twin, timeout=budget(5.0))
+    assert response.headers.get("X-Omnigent-Elicitation-Resolved-Elsewhere") is None
+    assert response.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
     capture_task.cancel()
 
 
