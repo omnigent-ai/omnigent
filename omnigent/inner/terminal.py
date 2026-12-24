@@ -675,6 +675,10 @@ class _IdleDetector:
         self._last_snapshot: str | None = None
         self._last_change_at: float = time.monotonic()
         self._idle_notified: bool = False
+        # Pane-quiet listener gate. Unlike ``_idle_notified`` it re-arms on
+        # every pane change, including a client-driven repaint.
+        self._quiet_notified: bool = False
+        self._last_pane_change_at: float = time.monotonic()
         self._marker_first_seen_at: dict[str, float] = {}
         self._marker_notified: dict[str, bool] = {}
         # Per-watcher idle-threshold override; ``None`` means "read the
@@ -686,6 +690,9 @@ class _IdleDetector:
         # PTY produced output" signal that powers the web activity badge,
         # without any browser client attached.
         self.changed_this_tick: bool = False
+        # Set by ``tick`` when the pane has settled since its last change,
+        # suppressed or not. Drives the idle listeners only.
+        self.quiet_edge_this_tick: bool = False
 
     def quiescent_for(self, seconds: float) -> bool:
         """Whether the pane has been unchanged for at least *seconds*.
@@ -719,9 +726,10 @@ class _IdleDetector:
             new output that mutates the snapshot).
         """
         now = time.monotonic()
-        # Reset the per-tick activity edge; set True below only when the
-        # diff track sees the pane content actually change this tick.
+        # Reset the per-tick edges; set True below only when the matching
+        # condition holds this tick.
         self.changed_this_tick = False
+        self.quiet_edge_this_tick = False
         stripped = _strip_ansi(snapshot) if _IDLE_MARKER_SUBSTRINGS else ""
 
         # Marker pass 1: update per-marker timers and cleanup absent
@@ -749,6 +757,7 @@ class _IdleDetector:
                     and now - self._marker_first_seen_at[marker] >= _IDLE_MARKER_THRESHOLD_SECONDS
                 ):
                     self._idle_notified = True
+                    self._quiet_notified = True
                     for other in _IDLE_MARKER_SUBSTRINGS:
                         if other in stripped:
                             self._marker_notified[other] = True
@@ -756,25 +765,34 @@ class _IdleDetector:
 
         # Diff track: shares ``idle_notified`` with the marker track
         # so we never double-fire.
+        idle_threshold_s = (
+            self._idle_threshold_s
+            if self._idle_threshold_s is not None
+            else _IDLE_THRESHOLD_SECONDS
+        )
         if self._last_snapshot is None:
             self._last_snapshot = snapshot
             self._last_change_at = now
+            self._last_pane_change_at = now
             return False
 
         if snapshot != self._last_snapshot:
             self._last_snapshot = snapshot
+            self._last_pane_change_at = now
+            self._quiet_notified = False
             if suppress_activity:
-                # A web client interacted within the recent window, so this
-                # change is a client-driven repaint (attach/detach reflow,
-                # focus, mouse, keystroke), not agent output. Re-baseline to
-                # the new snapshot, but leave the change timer and idle
-                # state untouched so it neither reads as ``running`` nor
-                # re-arms an idle edge.
+                # A client-driven repaint: re-arms the listener edge only, so
+                # it neither reads as ``running`` nor re-arms ``on_idle``.
                 return False
             self._last_change_at = now
             self._idle_notified = False
             self.changed_this_tick = True
             return False
+
+        # The listener edge ignores suppression, so a settled repaint is still reported.
+        if not self._quiet_notified and now - self._last_pane_change_at >= idle_threshold_s:
+            self._quiet_notified = True
+            self.quiet_edge_this_tick = True
 
         if self._idle_notified:
             return False
@@ -782,11 +800,6 @@ class _IdleDetector:
         visible_notified_marker = any(
             marker in stripped and self._marker_notified.get(marker, False)
             for marker in _IDLE_MARKER_SUBSTRINGS
-        )
-        idle_threshold_s = (
-            self._idle_threshold_s
-            if self._idle_threshold_s is not None
-            else _IDLE_THRESHOLD_SECONDS
         )
         if now - self._last_change_at >= idle_threshold_s:
             self._idle_notified = True
@@ -1424,10 +1437,11 @@ class TerminalInstance:
         """
         Call *callback* on the watcher thread each time the pane goes quiet.
 
-        Fires on the same edge as the threaded watcher's ``on_idle``, whether
-        or not that callback was registered, so a caller can react to a
-        finished screen draw without a poll of its own. Keep it cheap and
-        non-blocking; a raising callback is logged and skipped.
+        Fires whether or not an ``on_idle`` callback was registered, so a caller
+        can react to a finished screen draw without a poll of its own. Unlike
+        ``on_idle``, it also fires once a repaint discounted for client
+        interaction settles. Keep it cheap and non-blocking; a raising callback
+        is logged and skipped.
 
         :param callback: Zero-argument callable, e.g. one that schedules an
             ``asyncio.Event.set`` on the caller's loop.
@@ -2952,7 +2966,7 @@ class TerminalInstance:
                 and not self._fire_watch_callback(on_idle, "idle")
             ):
                 return
-            if idle_fired:
+            if idle_fired or detector.quiet_edge_this_tick:
                 for listener in self._idle_listeners:
                     self._fire_watch_callback(listener, "idle")
 

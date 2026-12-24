@@ -111,8 +111,9 @@ def test_threaded_idle_watcher_notifies_idle_listeners_until_removed(tmp_path: P
     )
     kept_fired = threading.Event()
     removed_fired = threading.Event()
-    instance._capture_pane_state_or_none = (  # type: ignore[method-assign]
-        lambda: (False, "idle screen\n")
+    # Fake the tmux boundary; the real capture parses the list-panes header.
+    instance._tmux_output_sync = (  # type: ignore[method-assign]
+        lambda *_args: "0 0\nidle screen\n"
     )
     remove = instance.add_idle_listener(removed_fired.set)
     remove()
@@ -128,6 +129,71 @@ def test_threaded_idle_watcher_notifies_idle_listeners_until_removed(tmp_path: P
         assert not removed_fired.is_set()
     finally:
         instance._stop_idle_watcher_thread()
+
+
+def test_threaded_idle_watcher_listener_hears_a_repaint_that_settles_after_client_interaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A review drawn during a client interaction still reaches the idle listeners.
+
+    The Codex hook-review mirror waits on the pane-quiet listener after its
+    startup window. The review lands inside the client-interaction window, so
+    user-facing ``on_idle`` and ``on_activity`` stay suppressed, but the
+    listener must still hear the pane settle. Only the clock and the tmux
+    output are faked.
+
+    :param tmp_path: Temporary directory used for placeholder tmux paths.
+    :param monkeypatch: Pytest fixture that fakes the monotonic clock.
+    """
+    # Pin the base poll cadence so each scripted tick is one fake step.
+    monkeypatch.setenv(terminal_mod._IDLE_POLL_BACKOFF_ENV_VAR, "0")
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(terminal_mod, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
+    instance = _idle_watch_instance(tmp_path)
+    idle_frame = "idle prompt\n"
+    review_frame = "Hook review: approve this hook?\n"
+    ticks = {"n": 0}
+    idle_edges: list[str] = []
+    activity_edges: list[str] = []
+    listener_edges: list[str] = []
+    second_listener_edge = threading.Event()
+
+    def _listener() -> None:
+        listener_edges.append("quiet")
+        if len(listener_edges) == 2:
+            second_listener_edge.set()
+
+    def _tmux_output(*_args: str) -> str:
+        # Each tick advances the clock half a second. A client interacts at
+        # tick 10; the review is drawn at tick 11, 0.5 s later (inside the
+        # 0.75 s window), and the pane then stays unchanged.
+        tick = ticks["n"]
+        ticks["n"] += 1
+        clock["now"] += 0.5
+        if tick == 10:
+            instance.note_client_interaction()
+        return f"0 0\n{review_frame if tick >= 11 else idle_frame}"
+
+    instance._tmux_output_sync = _tmux_output  # type: ignore[method-assign]
+    instance.add_idle_listener(_listener)
+    instance.start_idle_watcher_thread(
+        on_idle=lambda: idle_edges.append("idle"),
+        on_activity=lambda: activity_edges.append("activity"),
+        poll_interval_s=0.01,
+        idle_threshold_s=2.0,
+    )
+    try:
+        assert second_listener_edge.wait(timeout=2.0), (
+            "the idle listener never heard the pane settle after the suppressed review"
+        )
+    finally:
+        instance._stop_idle_watcher_thread()
+    # The suppressed repaint is not user-facing activity, and ``on_idle``
+    # fired once for the initial idle episode and never re-fired.
+    assert idle_edges == ["idle"]
+    assert activity_edges == []
+    assert listener_edges == ["quiet", "quiet"]
 
 
 def test_threaded_idle_watcher_reports_terminal_exit(
