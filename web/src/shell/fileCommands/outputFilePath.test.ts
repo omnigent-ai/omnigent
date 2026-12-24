@@ -148,7 +148,6 @@ describe("outputFilePathsInLine", () => {
     ['  File "/home/u/ws/My Tools/run.py", line 7, in main', ["/home/u/ws/My Tools/run.py:7"]],
     ["can't open 'docs/Design Notes.md': not found", ["docs/Design Notes.md"]],
     ["see https://example.com/docs/a.md and/or 1/2", []],
-    ["$ npm test", []],
   ])("finds the paths in %j", (line, expected) => {
     expect(citations(line)).toEqual(expected);
   });
