@@ -189,6 +189,7 @@ def _subagent_id_from_meta_path(meta_path: Path) -> str:
 
 
 _DEFAULT_POLL_INTERVAL_S = 0.25
+_CHANGE_CHECK_INTERVAL_S = 0.05
 # An observer hook can legitimately report late — Claude Code's own startup and
 # first tool call sit in front of it — so a slow start is not a failure. Notice
 # it early at WARNING and only call it broken once the hook has stayed silent
@@ -1553,6 +1554,34 @@ async def _forward_claude_diagnostics(
                 raise
 
 
+def _forward_change_signature(
+    bridge_dir: Path, transcript_path: Path | None
+) -> tuple[tuple[int, int] | None, ...]:
+    signature: list[tuple[int, int] | None] = []
+    for path in (bridge_dir / _HOOKS_FILE, bridge_dir / MESSAGE_DELTAS_FILE, transcript_path):
+        try:
+            stat_result = os.stat(path) if path is not None else None
+        except OSError:
+            stat_result = None
+        signature.append(
+            None if stat_result is None else (stat_result.st_size, stat_result.st_mtime_ns)
+        )
+    return tuple(signature)
+
+
+async def _sleep_until_changed(
+    bridge_dir: Path,
+    transcript_path: Path | None,
+    signature: tuple[tuple[int, int] | None, ...],
+    seconds: float,
+) -> None:
+    deadline = time.monotonic() + seconds
+    while (remaining := deadline - time.monotonic()) > 0:
+        await asyncio.sleep(min(remaining, _CHANGE_CHECK_INTERVAL_S))
+        if _forward_change_signature(bridge_dir, transcript_path) != signature:
+            return
+
+
 async def forward_claude_transcript_to_session(
     *,
     base_url: str,
@@ -1676,7 +1705,9 @@ async def forward_claude_transcript_to_session(
         loop_failures = 0
         loop_failure_logged_at = 0.0
         forward_task = asyncio.current_task()
+        transcript_path: Path | None = None
         while True:
+            watched_signature = _forward_change_signature(bridge_dir, transcript_path)
             try:
                 # A transport cancel scope can consume CancelledError while
                 # leaving the caller's cancellation request pending.
@@ -2144,7 +2175,12 @@ async def forward_claude_transcript_to_session(
                     )
                 loop_failures = 0
             try:
-                await asyncio.sleep(_loop_retry_delay_s(poll_interval_s, loop_failures))
+                if loop_failures or item_retries.draining or rate_limit_gate.remaining_s():
+                    await asyncio.sleep(_loop_retry_delay_s(poll_interval_s, loop_failures))
+                else:
+                    await _sleep_until_changed(
+                        bridge_dir, transcript_path, watched_signature, poll_interval_s
+                    )
             except asyncio.CancelledError:
                 await _cancel_subagent_forward_task(subagent_task)
                 raise
