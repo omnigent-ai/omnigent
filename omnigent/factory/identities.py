@@ -618,6 +618,8 @@ def list_identities(
     after: str | None,
     limit: int,
     launch_request: Request | None = None,
+    sandbox_placements: dict[str, bool] | None = None,
+    loaded_hosts: dict[str, Host] | None = None,
 ) -> dict[str, Any]:
     """One page of the project's identities, oldest first, and its router."""
     project = caller.project
@@ -630,7 +632,16 @@ def list_identities(
     )
     router_id = router_identity(factory, project, all_identities)
     settings = factory_settings(project.config)
-    return {
+    if sandbox_placements is not None:
+        sandbox_placements.update(
+            {
+                api_identity_id(item.id): uses_sandbox_placement(
+                    item.session_overrides, project.config
+                )
+                for item in page.items
+            }
+        )
+    result = {
         "object": "list",
         "data": [
             {
@@ -654,6 +665,9 @@ def list_identities(
             present=[item.id for item in all_identities],
         ),
     }
+    if loaded_hosts is not None:
+        loaded_hosts.update(agents.hosts or {})
+    return result
 
 
 def _reviewers_view(

@@ -226,6 +226,15 @@ function useSidebarRosterSessionUpdates(
             return {
               ...role,
               active_session: {
+                ...summary,
+                ...Object.fromEntries(
+                  ["host_id", "harness", "sandbox_status", "is_sandbox"]
+                    .filter(
+                      (key) =>
+                        Object.hasOwn(item, key) && (key !== "harness" || item.harness !== "auto"),
+                    )
+                    .map((key) => [key, Reflect.get(item, key)]),
+                ),
                 id: row.id,
                 title: row.title ?? null,
                 state:

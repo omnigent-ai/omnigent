@@ -301,7 +301,15 @@ the header menu), and each place is a separate entry point.
   or **Unpin from sidebar**. Pins belong to the viewer and project in this browser,
   including for Viewers; toggling a pin does not open the session. The Lead is pinned
   by default, and unpinning it is remembered. A role with no session says **No session** and opens
-  in the Team dialog, where it starts. On desktop the
+  in the Team dialog, where it starts. Roles with a session show a small line below
+  their name: the harness icon and name, then an environment icon, matching the sidebar
+  session metadata. Hover the harness or the environment icon to see its tooltip: the
+  harness product name (for example **Claude Code**), and the local machine, sandbox provider or connected
+  host name. The icons aren't separate tab stops. Starting or failed sandboxes show
+  that state; unavailable host details fall back to **Sandbox** or **Remote host**.
+  The row's accessible description includes the harness, environment and live status.
+  Roles without a session have no metadata line.
+  On desktop the
   rail and its open tool run the window's full height, beside the project header.
   **Edit team**, in the tool's header beside close, opens the roles and role-session controls,
   starting on the Lead, whose instructions are its **Charter**. Its list runs

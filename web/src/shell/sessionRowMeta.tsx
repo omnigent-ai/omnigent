@@ -32,7 +32,7 @@ import { ProjectRowIcon } from "./ProjectPicker";
 
 /** Where a session runs: local machine, a sandbox provider, or the host's name (id while unresolved). */
 export function sessionLocationLabel(
-  conversation: Conversation,
+  conversation: Pick<Conversation, "host_id">,
   hostsById: ReadonlyMap<string, Host>,
 ): string {
   if (!conversation.host_id) return "Local machine";
