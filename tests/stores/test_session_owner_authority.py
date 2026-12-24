@@ -87,11 +87,27 @@ def _grant(db_uri: str, conv_id: str, prefix: str, grants: Grants) -> dict[str, 
         name: name if name == RESERVED_USER_PUBLIC else f"{prefix}{name}@example.test"
         for name in grants
     }
-    for name, (_, state) in grants.items():
-        if state == LIVE and name != RESERVED_USER_PUBLIC:
-            permissions.ensure_user(ids[name])
+    live = [
+        ids[name]
+        for name, (_, state) in grants.items()
+        if state == LIVE and name != RESERVED_USER_PUBLIC
+    ]
+    for user_id in live:
+        permissions.ensure_user(user_id)
     deleted = [ids[name] for name, (_, state) in grants.items() if state == DELETED]
     with get_or_create_engine(db_uri).begin() as connection:
+        if live:
+            # Each live grantee gets its own account generation, so a lookup that
+            # returns the wrong one, or none, fails the generation checks.
+            connection.execute(
+                sa.update(SqlUser)
+                .where(
+                    SqlUser.workspace_id == current_workspace_id(),
+                    SqlUser.id == sa.bindparam("live_id"),
+                )
+                .values(account_generation=sa.bindparam("live_generation")),
+                [{"live_id": user_id, "live_generation": uuid.uuid4().hex} for user_id in live],
+            )
         if deleted:
             # One statement, so a test can afford a grant budget's worth of them.
             connection.execute(
@@ -579,6 +595,23 @@ def test_owner_read_with_comment_sharing_off_has_no_grant_budget(db_uri: str) ->
     conversations.comment_sharing_enabled = lambda: True
     with pytest.raises(ValueError, match="budget"):
         conversations.get_session_owner(conv_id)
+
+
+@pytest.mark.usefixtures("small_budget")
+def test_owner_read_without_a_comment_sharing_gate_reads_as_with_it_off(db_uri: str) -> None:
+    # Past the budget for the bounded reads, as in the test above.
+    grants: Grants = {**_DELETED_OWNERS, "z1": (LEVEL_OWNER, LIVE), "b1": (LEVEL_MANAGE, LIVE)}
+    _, conv_id, ids = _seed(db_uri, grants, comment_sharing=False)
+    ungated = SqlAlchemyConversationStore(db_uri)
+    assert ungated.comment_sharing_enabled is None
+    for owner_only in (False, True):
+        owner, reads = _owner_reads(db_uri, ungated, conv_id, owner_only=owner_only)
+        assert owner == ids["z1"]
+        assert len(reads) == 1, reads
+    found = ungated.get_session_owner_authority(conv_id)
+    assert found is not None
+    assert found.generation is not None
+    assert found.generation == _generation(db_uri, ids["z1"])
 
 
 def _stored_level_owner(

@@ -146,10 +146,12 @@ more than owner (4), so writes wait for a later step.
    level constraint, which fails if a level-5 grant was moved in behind it.
    Older builds refuse to start until the downgrade has finished.
 
-With `comment_sharing` on, a Comment grant can read the session's workspace
-files without the owner's file-sharing opt-in, as an Edit grant can, because
-commenting needs them. The read-only sharing modes allow the comment level, so
-in those modes too, an owner who grants Comment shares the workspace files.
+A Comment grant can read the session's workspace files without the owner's
+file-sharing opt-in, as an Edit grant can, because commenting needs them. So
+with `comment_sharing` on, an owner who grants Comment shares the workspace
+files. The read-only sharing modes allow the comment level, so this holds in
+those modes too. With the flag off, no new Comment grant is made, but a stored
+one keeps this access until it is revoked.
 
 A client that can show the comment level sends the request header
 `X-Omnigent-Permission-Levels: comment`, or the query parameter
