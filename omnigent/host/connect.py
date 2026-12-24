@@ -2922,7 +2922,7 @@ class HostProcess:
         return await self._finish_stop(frame, self._claim_runner_for_stop(frame))
 
     def _claim_runner_for_stop(self, frame: HostStopRunnerFrame) -> _RunnerHandle | None:
-        """Retain the runner through teardown, marking its exit as intentional.
+        """Untrack the runner a stop names, marking its exit as intentional.
 
         This is the only part of a stop that must keep arrival order with
         launches, so the frame dispatcher runs it under the lifecycle lock.
@@ -2930,7 +2930,7 @@ class HostProcess:
         :param frame: The stop request frame.
         :returns: The claimed handle, or ``None`` for an unknown runner.
         """
-        handle = self._runners.get(frame.runner_id)
+        handle = self._runners.pop(frame.runner_id, None)
         if handle is not None:
             if handle.stop_in_progress:
                 return None
@@ -2969,8 +2969,6 @@ class HostProcess:
             )
             return result
         finally:
-            if self._runners.get(frame.runner_id) is handle:
-                self._runners.pop(frame.runner_id)
             handle.stop_in_progress = False
 
     async def _finish_claimed_stop(
@@ -2986,7 +2984,7 @@ class HostProcess:
             # Sessions whose current runner this was end; their tabs go with them. A
             # session's latest launch decides, so a relaunch keeps its session's tabs.
             launches = sorted(
-                self._runners.items(),
+                [*self._runners.items(), (frame.runner_id, handle)],
                 key=lambda item: item[1].launch_order,
             )
             latest_launches = {
@@ -3014,8 +3012,10 @@ class HostProcess:
         """
         Terminate a superseded runner as a retained background task.
 
-        The handle stays tracked until termination completes.
+        Untrack the handle before scheduling termination under the lifecycle lock.
         """
+        if self._runners.get(runner_id) is handle:
+            self._runners.pop(runner_id)
 
         async def _stop_and_log() -> None:
             try:
@@ -3040,8 +3040,6 @@ class HostProcess:
                     exc_info=True,
                 )
             finally:
-                if self._runners.get(runner_id) is handle:
-                    self._runners.pop(runner_id)
                 handle.stop_in_progress = False
 
         task = asyncio.create_task(_stop_and_log())
@@ -3191,7 +3189,7 @@ class HostProcess:
         while await asyncio.to_thread(handle.proc.poll) is None:
             await asyncio.sleep(_RUNNER_WATCH_INTERVAL_S)
         if self._runners.get(runner_id) is not handle:
-            # Completed teardown or shutdown removed it first —
+            # A stop or shutdown removed it first —
             # an intentional termination, not a crash to report.
             return
         if handle.stop_requested:

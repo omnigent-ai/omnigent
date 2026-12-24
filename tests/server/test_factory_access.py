@@ -1581,13 +1581,24 @@ async def test_cleanup_shared_runner_accepts_owner_stopped_without_receipt(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("project_opted_in", [True, False], ids=["factory", "plain"])
-async def test_ordinary_archive_does_not_write_cleanup_receipt_when_owner_flag_off(
+@pytest.mark.parametrize(
+    ("project_opted_in", "caller_id", "owner_enabled"),
+    [
+        (True, ALICE, False),
+        (False, ALICE, False),
+        (True, BOB, False),
+        (True, BOB, True),
+    ],
+    ids=["factory", "plain", "sharer-owner-off", "sharer-owner-on"],
+)
+async def test_ordinary_archive_cleanup_receipt_requires_owner_flag(
     runtime_init: None,
     db_uri: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     project_opted_in: bool,
+    caller_id: str,
+    owner_enabled: bool,
 ) -> None:
     import json
     from types import SimpleNamespace
@@ -1597,7 +1608,9 @@ async def test_ordinary_archive_does_not_write_cleanup_receipt_when_owner_flag_o
 
     class LiveFlags(FeatureFlags):
         def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
-            return False
+            return feature is Feature.FACTORY and (
+                user_id == BOB or (user_id == ALICE and owner_enabled)
+            )
 
     app, _ = _app(db_uri, tmp_path, LiveFlags())
     stores = SqlAlchemyConversationStore(db_uri)
@@ -1613,7 +1626,12 @@ async def test_ordinary_archive_does_not_write_cleanup_receipt_when_owner_flag_o
     monkeypatch.setattr(app.state.host_registry, "send_text", send)
     try:
         async with _client(app) as client:
-            parent, _ = await _seed(db_uri, client, opted_in=project_opted_in, level=None)
+            parent, _ = await _seed(
+                db_uri,
+                client,
+                opted_in=project_opted_in,
+                level=LEVEL_EDIT if caller_id == BOB else None,
+            )
             stores.set_host_id(parent, host_id, workspace="/tmp/demo")
             stores.set_runner_id(parent, runner_id)
             stores.update_conversation(parent, archived=True)
@@ -1624,11 +1642,17 @@ async def test_ordinary_archive_does_not_write_cleanup_receipt_when_owner_flag_o
                     app.state.runner_router,
                     app.state.host_registry,
                     cleanup_factory=app.state.factory,
-                    cleanup_owner_id=ALICE,
+                    cleanup_caller_id=caller_id,
                 )
-            assert len(statements) == 11, statements
-            assert not any("from projects" in sql.lower() for sql in statements)
-            assert _STOP_RECEIPT_LABEL not in stores.get_conversation(parent).labels
-            assert not any("INSERT INTO conversation_labels" in sql for sql in statements)
+            if caller_id == ALICE:
+                assert len(statements) == 11, statements
+                assert not any("from projects" in sql.lower() for sql in statements)
+            else:
+                assert any("from projects" in sql.lower() for sql in statements)
+            assert (_STOP_RECEIPT_LABEL in stores.get_conversation(parent).labels) is owner_enabled
+            assert (
+                any("INSERT INTO conversation_labels" in sql for sql in statements)
+                is owner_enabled
+            )
     finally:
         app.state.factory.close()

@@ -5322,7 +5322,7 @@ def register_core_routes(
         withdraw_startup: bool = False,
         cleanup_project_id: str | None = None,
         wait_for_stop: bool = False,
-        cleanup_owner_id: str | None = None,
+        cleanup_caller_id: str | None = None,
     ) -> bool:
         """Persist archive state and schedule teardown only after a successful write."""
         if expected_runner is not None:
@@ -5379,7 +5379,7 @@ def register_core_routes(
                 "after_turn": normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
                 == lifecycle_id,
                 "cleanup_factory": getattr(request.app.state, "factory", None),
-                "cleanup_owner_id": cleanup_owner_id,
+                "cleanup_caller_id": cleanup_caller_id,
             }
             if wait_for_stop:
                 from omnigent.db.db_models import current_workspace_id
@@ -5490,7 +5490,7 @@ def register_core_routes(
             withdraw_startup=withdraw_startup,
             cleanup_project_id=cleanup_project.id if cleanup_project is not None else None,
             wait_for_stop=wait_for_stop,
-            cleanup_owner_id=user_id if permission_store is not None else None,
+            cleanup_caller_id=user_id if permission_store is not None else None,
         ):
             return False
         await asyncio.to_thread(
@@ -6810,7 +6810,7 @@ def register_core_routes(
                 session_id,
                 body.archived,
                 delete_worktree=body.delete_worktree,
-                cleanup_owner_id=user_id if permission_store is not None else None,
+                cleanup_caller_id=user_id if permission_store is not None else None,
             )
             if body.archived is True and not archived_before:
                 session_triggers.notify("session.archived", session_id)

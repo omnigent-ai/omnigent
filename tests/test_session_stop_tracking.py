@@ -2,6 +2,7 @@
 
 import logging
 import subprocess
+import threading
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -100,10 +101,22 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
     import asyncio
 
     from omnigent.host.connect import HostProcess, _RunnerHandle
-    from omnigent.host.frames import HostStopRunnerFrame, HostStopRunnerResultFrame
+    from omnigent.host.frames import (
+        HostRunnerStatusFrame,
+        HostStopRunnerFrame,
+        HostStopRunnerResultFrame,
+    )
+
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def terminate() -> None:
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(timeout=10)
 
     process = Mock(spec=subprocess.Popen)
     process.poll.return_value = None
+    process.terminate.side_effect = terminate
     process.wait.side_effect = [
         subprocess.TimeoutExpired(cmd="runner stop", timeout=5.0),
         subprocess.TimeoutExpired(cmd="runner stop", timeout=5.0) if timed_out else 0,
@@ -116,18 +129,32 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
     host._maintenance_janitor = None
     host._chrome_browser = None
     host._runner_stop_tasks = set()
+    host._pending_runner_launches = {}
 
+    with caplog.at_level(logging.INFO, logger="omnigent.host.connect"):
+        if stop_kind == "ordinary":
+            task = asyncio.create_task(
+                host._handle_stop(HostStopRunnerFrame(request_id="stop", runner_id="runner"))
+            )
+        else:
+            handle.stop_requested = handle.stop_in_progress = True
+            host._session_stops.stopping("session", "runner")
+            host._spawn_superseded_stop("runner", handle, "session")
+            task = next(iter(host._runner_stop_tasks))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            status = await host._handle_runner_status(
+                HostRunnerStatusFrame(request_id="status", runner_id="runner")
+            )
+            assert status.status == "unknown"
+            assert "runner" not in host._alive_runner_ids()
+            assert host._session_stops.status("session", "runner") == "teardown_in_progress"
+        finally:
+            release.set()
+            result = await task
     if stop_kind == "ordinary":
-        result = await host._handle_stop(
-            HostStopRunnerFrame(request_id="stop", runner_id="runner")
-        )
         assert result == HostStopRunnerResultFrame(request_id="stop", status="stopped")
     else:
-        handle.stop_requested = handle.stop_in_progress = True
-        host._session_stops.stopping("session", "runner")
-        with caplog.at_level(logging.INFO, logger="omnigent.host.connect"):
-            host._spawn_superseded_stop("runner", handle, "session")
-            await asyncio.gather(*host._runner_stop_tasks)
         assert "Stopped superseded runner runner for session session" in caplog.text
 
     assert "runner" not in host._runners
