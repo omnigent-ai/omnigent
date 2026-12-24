@@ -41,11 +41,34 @@ export function nextReconnectDelay(
   return Math.max(ownReconnectDelay(failedAttempts, hidden, stretch), rateLimitWaitMs());
 }
 
+/**
+ * Delay before a reconnect on the caller's own schedule, with the shared
+ * jitter, hidden-page stretch and rate-limit window.
+ *
+ * @param scheduledMs - The caller's delay for this attempt, before jitter.
+ * @param hidden - Whether the page is hidden; defaults to the live document state.
+ * @returns The jittered delay in milliseconds, never shorter than the page's
+ *   open rate-limit window.
+ */
+export function scheduledReconnectDelay(scheduledMs: number, hidden = isPageHidden()): number {
+  return Math.max(
+    hidden ? hiddenReconnectDelay() : jitterReconnectDelay(scheduledMs),
+    rateLimitWaitMs(),
+  );
+}
+
 function ownReconnectDelay(failedAttempts: number, hidden: boolean, stretch: boolean): number {
-  if (hidden) return HIDDEN_RECONNECT_MS - Math.random() * HIDDEN_RECONNECT_JITTER_MS;
+  if (hidden) return hiddenReconnectDelay();
   const beyond = stretch ? Math.max(0, failedAttempts - RECONNECT_STRETCH_AFTER) : 0;
   const cap = Math.min(RECONNECT_MAX_MS * 2 ** beyond, RECONNECT_STRETCHED_MAX_MS);
-  const base = Math.min(RECONNECT_BASE_MS * 2 ** (failedAttempts - 1), cap);
+  return jitterReconnectDelay(Math.min(RECONNECT_BASE_MS * 2 ** (failedAttempts - 1), cap));
+}
+
+function hiddenReconnectDelay(): number {
+  return HIDDEN_RECONNECT_MS - Math.random() * HIDDEN_RECONNECT_JITTER_MS;
+}
+
+function jitterReconnectDelay(base: number): number {
   return base / 2 + Math.random() * (base / 2);
 }
 

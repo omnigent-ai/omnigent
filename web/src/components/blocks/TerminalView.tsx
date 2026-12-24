@@ -66,6 +66,8 @@ import {
 } from "@/lib/terminals";
 import { getSessionHost, markHostKeyless, isHostKeyless } from "@/lib/sessionHost";
 import { noteTerminalInput } from "@/lib/terminalInputTimes";
+import { scheduledReconnectDelay } from "@/lib/reconnectBackoff";
+import { closeReasonRetryAfterMs, noteRateLimited } from "@/lib/throttleWindow";
 import {
   TerminalClipboardPrompt,
   type TerminalClipboardDecision,
@@ -972,6 +974,10 @@ export function TerminalView({
       setReconnectPending(false);
       return;
     }
+    if (state.code === 1013) {
+      const retryAfterMs = closeReasonRetryAfterMs(state.reason);
+      if (retryAfterMs !== null) noteRateLimited(retryAfterMs);
+    }
     // A connection that survived RECONNECT_STABLE_MS before dropping
     // is a fresh outage — restore the full retry budget before
     // charging this attempt.
@@ -986,7 +992,7 @@ export function TerminalView({
       setReconnectPending(false);
       return;
     }
-    const delay = RECONNECT_BACKOFF_MS[reconnectAttemptsRef.current];
+    const delay = scheduledReconnectDelay(RECONNECT_BACKOFF_MS[reconnectAttemptsRef.current]);
     reconnectAttemptsRef.current += 1;
     setReconnectPending(true);
     // Re-dial on whichever fires first: the backoff timer (visible
