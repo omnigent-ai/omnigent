@@ -445,6 +445,7 @@ RoleSessionReplace = Callable[
     Awaitable[tuple[str, bool]],
 ]
 _SESSION_LIST_BATCH_SIZE = 1000
+_SESSION_GRANT_BATCH_SIZE = 500
 # Four UTF-8 bytes per character keep each encoded slice within 16 KiB.
 _CURSOR_FILTER_CHUNK_CHARS = 4 * 1024
 # How many exact label keys one labels read may ask for.
@@ -4226,16 +4227,20 @@ def register_core_routes(
                                 and (owner := owners.get(row_id)) is not None
                                 and owner.grants
                             }
-                            perms_by_conv.update(
-                                permission_store.list_for_sessions(
-                                    [row_id for row_id in conv_ids if row_id not in perms_by_conv],
-                                    after_user_ids={
-                                        row_id: owner.grants[-1].user_id
-                                        for row_id, owner in partial_owners.items()
-                                        if owner.grants
-                                    },
+                            uncached_ids = [
+                                row_id for row_id in conv_ids if row_id not in perms_by_conv
+                            ]
+                            for permission_ids in batched(uncached_ids, _SESSION_GRANT_BATCH_SIZE):
+                                perms_by_conv.update(
+                                    permission_store.list_for_sessions(
+                                        list(permission_ids),
+                                        after_user_ids={
+                                            row_id: owner.grants[-1].user_id
+                                            for row_id, owner in partial_owners.items()
+                                            if row_id in permission_ids and owner.grants
+                                        },
+                                    )
                                 )
-                            )
                             for row_id, owner in partial_owners.items():
                                 perms_by_conv[row_id].extend(owner.grants or ())
                         else:
@@ -4280,8 +4285,13 @@ def register_core_routes(
                 reads = await asyncio.to_thread(_read_page)
                 break
             except StaleCursorError as error:
-                if error.cursor_id in private_cursors:
-                    private_error = StaleCursorError(private_cursors[error.cursor_id])
+                if error.cursor_id in private_cursors or (
+                    (not scope_can_filter or cursor_store is None)
+                    and is_private_session_list_cursor(error.cursor_id)
+                ):
+                    private_error = StaleCursorError(
+                        private_cursors.get(error.cursor_id, error.cursor_id)
+                    )
                     private_error.details = {"private_cursor": True}
                     raise private_error from None
                 direction = "after" if error.cursor_id == after else "before"

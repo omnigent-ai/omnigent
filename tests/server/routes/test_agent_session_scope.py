@@ -1286,18 +1286,7 @@ async def test_shared_boundary_owner_controls_private_cursor(
     disabled = await client.get("/v1/sessions", params=following, headers=alice["agent"])
     assert disabled.status_code == 400 and hidden not in disabled.text
     enabled_owners.add(BOB)
-    # Fill every slot at a later age so the issued position is overwritten.
     cursor_store = multi_user_app.state.user_settings_store
-    with monkeypatch.context() as clock:
-        saved_at = time() + 1
-        clock.setattr("time.time", lambda: saved_at)
-        for _ in range(64):
-            cursor_store.save_session_list_cursors(
-                user_id=ALICE, query="replacement", before=None, after=last
-            )
-    stale = await client.get("/v1/sessions", params=following, headers=alice["agent"])
-    assert stale.status_code == 400 and hidden not in stale.text
-    assert stale.json()["error"]["details"] == {"private_cursor": True}
     cursor = _encode_discovery_cursor(
         "sys_session_list", {"agent_name": None}, {"sessions": ("at", page["last_id"])}
     )
@@ -1307,18 +1296,57 @@ async def test_shared_boundary_owner_controls_private_cursor(
         base_url="http://example.com",
         headers=alice["agent"],
     ) as runner_client:
-        rejected = json.loads(
-            await execute_tool(
-                tool_name="sys_session_list",
-                arguments=json.dumps({"limit": 1, "cursor": cursor}),
-                server_client=runner_client,
-                conversation_id=alice["agent"][ORCHESTRATION_SOURCE_HEADER],
-            )
-        )
-    assert rejected == {
-        "error": "sys_session_list: this listing's position expired; list again without a cursor.",
-        "code": "stale_cursor",
-    }
+        for failure in ("factory_off", "store_unavailable", "evicted"):
+            with monkeypatch.context() as fault:
+                if failure == "factory_off":
+                    fault.setattr(
+                        multi_user_app.state,
+                        "feature_flags",
+                        _CallerFactoryOffFlags(
+                            enabled_features=multi_user_app.state.feature_flags.enabled_features
+                        ),
+                    )
+                elif failure == "store_unavailable":
+                    fault.setattr(multi_user_app.state, "user_settings_store", None)
+                else:
+                    # Fill every slot at a later age so the issued position is overwritten.
+                    with monkeypatch.context() as clock:
+                        saved_at = time() + 1
+                        clock.setattr("time.time", lambda saved_at=saved_at: saved_at)
+                        for _ in range(64):
+                            cursor_store.save_session_list_cursors(
+                                user_id=ALICE, query="replacement", before=None, after=last
+                            )
+                    stale = await client.get(
+                        "/v1/sessions", params=following, headers=alice["agent"]
+                    )
+                    assert stale.status_code == 400 and hidden not in stale.text
+                    assert stale.json()["error"]["details"] == {"private_cursor": True}
+                rejected = json.loads(
+                    await execute_tool(
+                        tool_name="sys_session_list",
+                        arguments=json.dumps({"limit": 1, "cursor": cursor}),
+                        server_client=runner_client,
+                        conversation_id=alice["agent"][ORCHESTRATION_SOURCE_HEADER],
+                    )
+                )
+                assert rejected == {
+                    "error": (
+                        "sys_session_list: this listing's position expired; "
+                        "list again without a cursor."
+                    ),
+                    "code": "stale_cursor",
+                }, failure
+                restarted = json.loads(
+                    await execute_tool(
+                        tool_name="sys_session_list",
+                        arguments=json.dumps({"limit": 1}),
+                        server_client=runner_client,
+                        conversation_id=alice["agent"][ORCHESTRATION_SOURCE_HEADER],
+                    )
+                )
+                assert "error" not in restarted and "sessions" in restarted, restarted
+                assert restarted["page"]["next_cursor"] != cursor, restarted
     _, other_caller_token = cursor_store.save_session_list_cursors(
         user_id=BOB, query="other-caller", before=None, after=hidden
     )
@@ -1403,10 +1431,7 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     ):
         invalid = await client.get("/v1/sessions", params=changed, headers=caller)
         assert invalid.status_code == 400 and hidden not in invalid.text
-        if caller == headers:
-            assert invalid.json()["error"]["details"] == {"private_cursor": True}
-        else:
-            assert "details" not in invalid.json()["error"]
+        assert invalid.json()["error"]["details"] == {"private_cursor": True}
 
     # Side chats disappear before agent scope, so their boundary rows must be checked too.
     store = SqlAlchemyConversationStore(db_uri)
