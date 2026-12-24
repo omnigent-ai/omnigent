@@ -487,15 +487,31 @@ def _chain_member_harness(session: Conversation) -> str | None:
     return canonicalize_harness(harness)
 
 
+def _confirmed_chain_mode(session: Conversation, harness: str) -> str | None:
+    """*session*'s launch mode, or ``None`` when its editor-writable reported mode disagrees."""
+    if harness == "codex-native":
+        return codex_confirmed_permission_mode(session)
+    launched = _launch_permission_mode(session, harness)
+    reported = session.labels.get(_REPORTED_PERMISSION_MODE_LABEL_KEYS.get(harness, ""))
+    if launched is None or (reported is not None and reported != launched):
+        return None
+    return launched
+
+
 def _permission_looseness(session: Conversation, harness: str) -> int | None:
-    """How loose *session*'s effective mode is, or ``None`` when its mode cannot be told."""
-    mode = session_permission_mode(session, harness)
+    """How loose *session*'s confirmed mode is, or ``None`` when its mode cannot be told.
+
+    Only harnesses with named mode concepts qualify, so SDK and ACP sessions always ask.
+    """
+    concepts = PERMISSION_MODE_CONCEPTS.get(harness)
+    if not concepts:
+        return None
+    mode = _confirmed_chain_mode(session, harness)
     if mode is None:
         return None
     if mode in APPROVAL_SKIPPING_PERMISSION_MODES:
         return _APPROVAL_SKIPPING_LOOSENESS
-    concept = PERMISSION_MODE_CONCEPTS.get(harness, {}).get(mode)
-    return _LOOSENESS_BY_CONCEPT.get(concept or "")
+    return _LOOSENESS_BY_CONCEPT.get(concepts.get(mode, ""))
 
 
 def _chain_allows_watcher_skip(

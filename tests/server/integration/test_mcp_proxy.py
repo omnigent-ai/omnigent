@@ -27,6 +27,7 @@ from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.server.routes._sessions.common import (
     _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
+    _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
     _pending_policy_ask_writes,
 )
 from omnigent.stores.conversation_store import (
@@ -601,6 +602,18 @@ async def _call_guarded_tool(
         pytest.param("default", {}, None, "default", None, False, id="manual-root"),
         pytest.param("auto", {}, None, "auto", _OTHER_OWNER, False, id="different-owner"),
         pytest.param("auto", {}, None, "bypassPermissions", None, False, id="looser-child"),
+        pytest.param(
+            "auto",
+            {},
+            {
+                "mode": "bypassPermissions",
+                "labels": {_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: "auto"},
+            },
+            "auto",
+            None,
+            False,
+            id="full-access-launch-labelled-automatic",
+        ),
         pytest.param(
             "auto",
             {},

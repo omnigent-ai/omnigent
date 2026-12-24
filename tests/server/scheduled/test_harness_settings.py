@@ -813,6 +813,38 @@ def test_watcher_skip_allows_a_same_owner_chain_in_the_roots_mode() -> None:
             False,
             id="manual-root",
         ),
+        pytest.param(
+            [
+                _chain_session("conv_root", parent=None),
+                _chain_session(
+                    "conv_w",
+                    parent="conv_root",
+                    mode="bypassPermissions",
+                    labels={"omnigent.claude_native.permission_mode": "auto"},
+                ),
+            ],
+            {"conv_root": "ana", "conv_w": "ana"},
+            False,
+            id="label-hides-a-looser-launch",
+        ),
+        pytest.param(
+            [
+                _chain_session("conv_root", parent=None),
+                _chain_session("conv_w", parent="conv_root", mode="acceptEdits"),
+            ],
+            {"conv_root": "ana", "conv_w": "ana"},
+            False,
+            id="edit-automatic-under-automatic",
+        ),
+        pytest.param(
+            [
+                _chain_session("conv_root", parent=None, mode="acceptEdits"),
+                _chain_session("conv_w", parent="conv_root", mode="auto"),
+            ],
+            {"conv_root": "ana", "conv_w": "ana"},
+            False,
+            id="automatic-under-edit-automatic",
+        ),
     ],
 )
 def test_watcher_skip_asks_for_every_chain_it_cannot_vouch_for(
@@ -821,6 +853,18 @@ def test_watcher_skip_asks_for_every_chain_it_cannot_vouch_for(
     store = _ChainStore(sessions, owners)
     worker_id = sessions[-1].id
     assert watcher_approval_skip_allowed(worker_id, "claude-native", store) is expected
+
+
+def test_watcher_skip_asks_for_a_worker_harness_without_named_modes() -> None:
+    store = _ChainStore(
+        [
+            _chain_session("conv_root", parent=None),
+            _chain_session("conv_w", parent="conv_root"),
+        ],
+        owners={"conv_root": "ana", "conv_w": "ana"},
+    )
+    assert watcher_approval_skip_allowed("conv_w", "claude-native", store) is True
+    assert watcher_approval_skip_allowed("conv_w", "claude-sdk", store) is False
 
 
 def _linear_chain(length: int) -> _ChainStore:
