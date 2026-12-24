@@ -850,6 +850,8 @@ describe("FilesPageViewer", () => {
     try {
       const commenter = await showComments(LEVEL_COMMENT);
       expect(captured.editor!.commentOptions!.canComment).toBe(true);
+      // Nor may a commenter attach a selection to the agent.
+      expect(captured.editor!.commentOptions!.canMessageAgent).toBe(false);
       expect(within(commenter).getByRole("button", { name: /Address All/ })).toBeDisabled();
       act(() =>
         captured.editor!.commentOptions!.onSetActiveSelection({
@@ -863,10 +865,12 @@ describe("FilesPageViewer", () => {
 
       const editor = await showComments(LEVEL_EDIT);
       expect(within(editor).getByRole("button", { name: /Address All/ })).toBeEnabled();
+      expect(captured.editor!.commentOptions!.canMessageAgent).toBe(true);
       cleanup();
 
       await showComments(LEVEL_READ);
       expect(captured.editor!.commentOptions!.canComment).toBe(false);
+      expect(captured.editor!.commentOptions!.canMessageAgent).toBe(false);
     } finally {
       useChatStore.setState({ boundAgentId: null });
     }

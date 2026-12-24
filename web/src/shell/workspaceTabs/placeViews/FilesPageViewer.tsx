@@ -462,8 +462,10 @@ function TextFile({
       onSetActiveSelection: (next: ActiveSelection | null) =>
         next ? selectText(next) : setSelection(null),
       canComment,
+      // Attaching a selection feeds the agent, which a commenter can't message.
+      canMessageAgent: canEdit,
     }),
-    [comments, shownSelection, pendingBodyRef, selectText, canComment],
+    [comments, shownSelection, pendingBodyRef, selectText, canComment, canEdit],
   );
   const stickyScroll = useStickyScroll();
   const leave = useLeaveQuestion(UNSAVED_EDITS);

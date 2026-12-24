@@ -518,6 +518,7 @@ describe("CodeMirrorFileViewer selection actions from the keyboard", () => {
         activeSelection: null,
         onSetActiveSelection,
         canComment: true,
+        canMessageAgent: true,
         ...overrides,
       },
     });
@@ -540,6 +541,30 @@ describe("CodeMirrorFileViewer selection actions from the keyboard", () => {
     return Object.values(usePaletteCommandsStore.getState().groups)
       .filter((group) => group.heading === "Selection")
       .flatMap((group) => group.commands);
+  }
+
+  const SELECTION_ACTIONS = ["Add comment", "Attach to agent"];
+
+  /** The selection actions `entry` offers for the selection in `view`. */
+  async function offeredActions(entry: "toolbar" | "context menu" | "palette", view: EditorView) {
+    if (entry === "palette") return selectionCommands().map((command) => command.label);
+    if (entry === "toolbar") {
+      await screen.findByRole("button", { name: "Add comment" });
+      return SELECTION_ACTIONS.filter((name) => screen.queryByRole("button", { name }));
+    }
+    // Shift+F10 opens the menu at the selection; a right-click would land outside it.
+    act(() => {
+      view.contentDOM.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "F10",
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await screen.findByRole("menuitem", { name: "Add comment" });
+    return SELECTION_ACTIONS.filter((name) => screen.queryByRole("menuitem", { name }));
   }
 
   it("keeps the toolbar when focus moves onto it, and Escape returns to the selection", async () => {
@@ -617,6 +642,22 @@ describe("CodeMirrorFileViewer selection actions from the keyboard", () => {
     fireEvent.click(button);
     expect(attachments).toHaveBeenCalledTimes(2);
   });
+
+  it.each(["toolbar", "context menu", "palette"] as const)(
+    "offers a commenter Add comment but not Attach to agent from the %s, where an editor gets both",
+    async (entry) => {
+      useChatStore.setState({ sessionHarness: "codex-native" });
+      const editor = renderNotes({ canMessageAgent: true });
+      editor.select();
+      expect(await offeredActions(entry, editor.view)).toEqual(SELECTION_ACTIONS);
+      editor.unmount();
+
+      // Attaching feeds the agent, which a commenter can't message.
+      const commenter = renderNotes({ canMessageAgent: false });
+      commenter.select();
+      expect(await offeredActions(entry, commenter.view)).toEqual(["Add comment"]);
+    },
+  );
 
   it("offers nothing where the file can't take comments or the viewer is hidden", () => {
     useChatStore.setState({ sessionHarness: "codex-native" });

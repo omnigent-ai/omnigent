@@ -535,6 +535,44 @@ describe("PermissionsModal", () => {
       ).toHaveTextContent(/^Commenter$/);
     });
 
+    it("puts a picked Commenter back to Viewer when the server turns comment sharing off", async () => {
+      listMock.mockResolvedValue(grantList([]));
+      grantMock.mockResolvedValue({
+        user_id: "carol@example.com",
+        conversation_id: "conv_abc",
+        level: 1,
+      });
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+      });
+      const modal = (commentSharing: boolean) => (
+        <QueryClientProvider client={qc}>
+          <TooltipProvider>
+            <CapabilitiesProvider info={serverInfo({ comment_sharing_enabled: commentSharing })}>
+              <PermissionsModal sessionId="conv_abc" open={true} onOpenChange={() => {}} />
+            </CapabilitiesProvider>
+          </TooltipProvider>
+        </QueryClientProvider>
+      );
+      const { rerender } = render(modal(true));
+      await waitFor(() => expect(listMock).toHaveBeenCalledWith("conv_abc"));
+      const trigger = screen.getByRole("combobox", { name: "New user permission" });
+      trigger.focus();
+      fireEvent.keyDown(trigger, { key: "Enter" });
+      fireEvent.click(await screen.findByRole("option", { name: "Commenter" }));
+      expect(trigger).toHaveTextContent(/^Commenter$/);
+
+      rerender(modal(false));
+      expect(trigger).toHaveTextContent(/^Viewer$/);
+      fireEvent.change(screen.getByLabelText("User ID"), {
+        target: { value: "carol@example.com" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Invite" }));
+      await waitFor(() =>
+        expect(grantMock).toHaveBeenCalledWith("conv_abc", "carol@example.com", 1),
+      );
+    });
+
     it("offers Viewer and Commenter (not Editor) under read-only sharing", async () => {
       listMock.mockResolvedValue(grantList([]));
       render(<PermissionsModal sessionId="conv_abc" open={true} onOpenChange={() => {}} />, {

@@ -2917,11 +2917,11 @@ class UpdateSessionRequest(BaseModel):
         it can be changed at any point in a session.
     :param share_workspace_files: Opt-in that lets people with *view*
         (read-only) access browse the session's workspace files. ``True``
-        turns sharing on, ``False`` turns it off (back to edit-only, the
-        default), ``None`` leaves it unchanged. Manage-gated — it sits with
-        the grant/revoke and public-access controls that decide who can see
-        the session. Never widens absolute-path browsing, which stays
-        owner-only.
+        turns sharing on, ``False`` turns it off (back to the default, where
+        browsing needs comment access), ``None`` leaves it unchanged.
+        Manage-gated — it sits with the grant/revoke and public-access
+        controls that decide who can see the session. Never widens
+        absolute-path browsing, which stays owner-only.
     :param external_session_id: Runtime-native session id captured
         by a wrapper bridge (e.g. Claude Code's session uuid for
         ``omnigent claude`` sessions). Idempotent on same-value

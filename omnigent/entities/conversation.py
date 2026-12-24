@@ -219,8 +219,8 @@ class Conversation:
         people with *view* (read-only) access browse the session's
         workspace files — the Files/Changes/GitHub-diff surfaces and the
         file contents behind them. ``False`` (the default) keeps those
-        surfaces edit-only, so a plain read grant shares the conversation
-        without exposing the workspace (which routinely holds secrets like
+        surfaces to commenters and editors, so a plain read grant shares the
+        conversation without exposing the workspace (which routinely holds secrets like
         ``.env`` / key files). Set from the share dialog (manage-gated) via
         ``PATCH /v1/sessions/{id}``; never widens absolute-path browsing,
         which stays owner-only. See ``designs/SESSIONS_AUTH.md``.

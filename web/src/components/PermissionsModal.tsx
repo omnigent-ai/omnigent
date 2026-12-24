@@ -316,6 +316,9 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   const [newLevel, setNewLevel] = useState(String(LEVEL_READ));
   // The level a new grant starts at follows the mode: template use is the only one there.
   useEffect(() => setNewLevel(templateMode ? "0" : String(LEVEL_READ)), [templateMode]);
+  // Comment sharing can turn off while Commenter is picked. The picker then leaves Commenter
+  // out, so a new grant goes back to Viewer rather than ask for a level the server refuses.
+  if (newLevel === String(LEVEL_COMMENT) && !commentSharingEnabled) setNewLevel(String(LEVEL_READ));
   const [error, setError] = useState<string | null>(null);
   const [showQr, setShowQr] = useState(false);
   const [checkingPermissions, setCheckingPermissions] = useState(false);
