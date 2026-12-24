@@ -19,7 +19,7 @@ from omnigent.inner._subprocess_lifecycle import await_joined
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.routing import ROUTING_LABEL_KEYS
 from omnigent.server.session_orchestration import require_archive_outside_source_lineage
-from omnigent.stores.conversation_store import ConversationStore
+from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS, ConversationStore
 from omnigent.stores.project_store import factory_config_enabled
 
 if TYPE_CHECKING:
@@ -32,6 +32,75 @@ _ARCHIVE_CONCURRENCY = 32
 # This prefix is already protected from client writes by older replicas.
 _STOP_RECEIPT_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.stopped_runner.v2"
 _MEMBER_TEARDOWN_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.member.v1"
+_COMPLETION_CERTIFICATE_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.completed.v1"
+CLEANUP_LABEL_KEYS = (*ROUTING_LABEL_KEYS, _COMPLETION_CERTIFICATE_LABEL)
+
+
+def require_cleanup_family_size(count: int) -> None:
+    if count > MAX_SESSION_FAMILY_MEMBERS:
+        raise OmnigentError(
+            "Session nest exceeds the 100-member cleanup limit; "
+            "repair its nest membership before retrying project cleanup.",
+            code=ErrorCode.CONFLICT,
+            fields={"cleanup_code": "cleanup_family_too_large", "retryable": False},
+        )
+
+
+def _completion_certificate_value(targets: Mapping[str, Conversation | None]) -> str | None:
+    if any(target is None for target in targets.values()):
+        return None
+    bindings = [
+        [
+            target.id,
+            target.parent_conversation_id,
+            target.side_chat_parent_id,
+            target.project_id,
+            target.host_id,
+            target.runner_id,
+            target.workspace,
+            target.git_branch,
+            target.archived,
+            target.next_position,
+        ]
+        for _, target in sorted(targets.items())
+        if target is not None
+    ]
+    return hashlib.sha256(json.dumps(bindings).encode()).hexdigest()
+
+
+async def _completion_certificate_matches(
+    member: Conversation, conversation_store: ConversationStore
+) -> bool:
+    from omnigent.server.project_cleanup_walks import current_cleanup_budget, discard_cleanup_walks
+    from omnigent.server.routes._sessions.helpers import _collect_descendant_conversation_ids
+
+    budget = current_cleanup_budget()
+    assert budget is not None
+    discard_cleanup_walks(member.id)
+    descendants = await _collect_descendant_conversation_ids(
+        conversation_store, member.id, cleanup=True
+    )
+    ids = [member.id, *descendants]
+    # Seventeen indexed child pages plus three batched SELECTs; at most 33 keys.
+    budget.take(0)
+    budget.take(0)
+    budget.take(len(ids))
+    targets = await asyncio.to_thread(
+        conversation_store.get_conversations, ids, label_keys=(_COMPLETION_CERTIFICATE_LABEL,)
+    )
+    walk = budget.descendant_snapshots[member.id]
+    walk.targets = {target_id: targets.get(target_id) for target_id in ids}
+    current = targets.get(member.id)
+    return (
+        current is not None
+        and current.archived
+        and current.project_id == member.project_id
+        and current.runner_id == member.runner_id
+        and current.host_id == member.host_id
+        and current.labels.get(_COMPLETION_CERTIFICATE_LABEL) is not None
+        and current.labels[_COMPLETION_CERTIFICATE_LABEL]
+        == _completion_certificate_value(walk.targets)
+    )
 
 
 def _member_teardown_value(member: Conversation) -> str:
@@ -213,8 +282,27 @@ async def archive_project_member(
         discard_cleanup_walks,
     )
 
+    certificate = bool(
+        wait_for_stop and member.archived and member.labels.get(_COMPLETION_CERTIFICATE_LABEL)
+    )
     with cleanup_walk_scope() if current_cleanup_budget() is None else nullcontext():
-        async with cleanup_teardown_scope() if wait_for_stop else nullcontext():
+        parent = current_cleanup_budget()
+        prepared = (
+            parent.prepared_teardowns.pop(member.id, None) if wait_for_stop and parent else None
+        )
+        async with (
+            cleanup_teardown_scope(certificate=certificate, prepared=prepared)
+            if wait_for_stop
+            else nullcontext()
+        ) as budget:
+            if prepared is not None:
+                assert budget is not None
+                budget.reserve_full_preparation()
+            elif wait_for_stop and certificate:
+                if await _completion_certificate_matches(member, conversation_store):
+                    return
+                assert budget is not None
+                budget.reserve_full_preparation()
             try:
                 if not await await_joined(
                     request.app.state.session_archive(request, user_id, member.id, **options)
@@ -229,12 +317,6 @@ async def archive_project_member(
             else:
                 if wait_for_stop:
                     discard_cleanup_walks(member.id, member.runner_id)
-    if wait_for_stop and member.runner_id is None:
-        await asyncio.to_thread(
-            conversation_store.set_labels,
-            member.id,
-            {_MEMBER_TEARDOWN_LABEL: _member_teardown_value(member)},
-        )
 
 
 async def unfile_archived_project_family(
@@ -274,6 +356,16 @@ async def preflight_project_family_archive(
 
     local = []
     remote: list[tuple[Conversation, WrongReplicaError]] = []
+    # A fresh allowance fits one uncertified member, advancing durable completion.
+    if reconcile_archived:
+        require_cleanup_family_size(len(members))
+        members = sorted(
+            members,
+            key=lambda member: (
+                bool(member.archived and member.labels.get(_COMPLETION_CERTIFICATE_LABEL)),
+                member.archived,
+            ),
+        )
     for member in members:
         if reconcile_archived and member.host_id is not None and member.runner_id is None:
             raise OmnigentError(
@@ -286,7 +378,25 @@ async def preflight_project_family_archive(
                     "retryable": False,
                 },
             )
-        if member.archived:
+        if (
+            reconcile_archived
+            and member.archived
+            and member.labels.get(_COMPLETION_CERTIFICATE_LABEL)
+        ):
+            from omnigent.server.project_cleanup_walks import (
+                cleanup_teardown_scope,
+                current_cleanup_budget,
+            )
+
+            parent = current_cleanup_budget()
+            assert parent is not None
+            async with cleanup_teardown_scope(certificate=True) as prepared:
+                if await _completion_certificate_matches(member, conversation_store):
+                    continue
+                # Keep the reservation and snapshot for a single full-teardown upgrade.
+                prepared.retain_reservation = True
+                parent.prepared_teardowns[member.id] = prepared
+        elif member.archived:
             if not reconcile_archived:
                 continue
             from omnigent.server.project_cleanup_walks import current_cleanup_budget
@@ -388,6 +498,14 @@ async def apply_project_family_cleanup(
             raise error
         remote_host_ids.add(error.host_id)
     if wait_for_stop:
+        require_cleanup_family_size(len(expected_members or local))
+        local = sorted(
+            local,
+            key=lambda member: (
+                bool(member.archived and member.labels.get(_COMPLETION_CERTIFICATE_LABEL)),
+                member.archived,
+            ),
+        )
         semaphore = asyncio.Semaphore(_ARCHIVE_CONCURRENCY)
 
         async def archive(member: Conversation) -> None:

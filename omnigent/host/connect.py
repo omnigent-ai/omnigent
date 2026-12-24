@@ -3018,6 +3018,8 @@ class HostProcess:
         # zygote-forked one — run them off the loop so a wedged zygote can't
         # freeze the daemon's control handler.
         confirmed = await self._stop_runner_and_trigger(handle.proc, "runner_stopped")
+        if confirmed and handle.stop_evidence and not frame.stop_evidence:
+            self._session_stops.completed(handle.session_id or "", frame.runner_id)
         _logger.info("Stopped runner %s", frame.runner_id)
         if self._chrome_browser is not None:
             # Sessions whose current runner this was end; their tabs go with them. A
@@ -3165,7 +3167,7 @@ class HostProcess:
     async def _session_stop_status(self, session_id: str, runner_id: str) -> str:
         """Recover exact-generation exit evidence, including across host restarts."""
         status = self._session_stops.status(session_id, runner_id)
-        # A legacy stop leaves launch tracking unchanged; require exit proof below.
+        # Tracking may outlive a claimed handle; require exit proof below.
         if status != "unknown" and (status != "running" or runner_id in self._runners):
             return status
         if (
@@ -3264,6 +3266,12 @@ class HostProcess:
         while await asyncio.to_thread(handle.proc.poll) is None:
             await asyncio.sleep(_RUNNER_WATCH_INTERVAL_S)
         if self._runners.get(runner_id) is not handle:
+            if (
+                handle.stop_evidence
+                and not handle.stop_in_progress
+                and runner_id not in self._runners
+            ):
+                self._session_stops.completed(handle.session_id or "", runner_id)
             # A stop or shutdown removed it first —
             # an intentional termination, not a crash to report.
             return

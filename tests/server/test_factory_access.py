@@ -793,6 +793,13 @@ async def test_factory_project_session_cleanup_and_delete(
                 assert error["cleanup_code"] == "partly_completed" and error["retryable"] is True
                 assert "partly run" in error["message"]
                 assert projects.get(project_id, user_id=ALICE) is not None
+                from omnigent.server.project_session_cleanup import _COMPLETION_CERTIFICATE_LABEL
+
+                assert all(
+                    _COMPLETION_CERTIFICATE_LABEL
+                    not in sessions.get_conversation(member_id).labels
+                    for member_id in (session_id, member_ids[1])
+                )
                 return
             cleaned = await client.post(cleanup_url, headers=AS_ALICE)
             assert cleaned.status_code == 200, cleaned.text
@@ -1547,6 +1554,14 @@ async def test_cleanup_shared_runner_uses_owner_stop_receipt(
 
     for replica in (app, other):
         monkeypatch.setattr(replica.state.host_registry, "send_text", send)
+    from omnigent.runtime import get_runner_client, set_runner_client
+
+    previous_client = get_runner_client()
+    runner_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200)),
+        base_url="https://runner.example.com",
+    )
+    set_runner_client(runner_client)
     try:
         async with _client(app) as client:
             root, project_id = await _seed(db_uri, client, opted_in=True, level=None)
@@ -1677,6 +1692,8 @@ async def test_cleanup_shared_runner_uses_owner_stop_receipt(
             deleted = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
             assert deleted.status_code == 200, deleted.text
     finally:
+        set_runner_client(previous_client)
+        await runner_client.aclose()
         app.state.factory.close()
         other.state.factory.close()
 

@@ -7,25 +7,56 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from cachetools import LRUCache
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
+
+if TYPE_CHECKING:
+    from omnigent.entities import Conversation
 
 # Collection caps apply independently to descendants and runner sharers.
 CLEANUP_WALK_MEMBER_CAP = 16
 CLEANUP_WALK_PAYLOAD_BYTES = 16 * 1024
 CLEANUP_CONSUMER_STATEMENTS_PER_MEMBER = 24
 # All member teardowns in a request draw from this one allowance.
-CLEANUP_TEARDOWN_KEYS = 2048
-CLEANUP_TEARDOWN_STATEMENTS = 2048
-CLEANUP_MEMBER_TEARDOWN_KEYS = 1317
-CLEANUP_MEMBER_TEARDOWN_STATEMENTS = 1936
+CLEANUP_TEARDOWN_KEYS = 4584
+CLEANUP_TEARDOWN_STATEMENTS = 3916
+CLEANUP_CERTIFICATE_KEYS = 33
+CLEANUP_CERTIFICATE_STATEMENTS = 20
+_PREPARATION_KEYS = 593
+_PREPARATION_STATEMENTS = 339
+_REVALIDATION_KEYS = 577
+_REVALIDATION_STATEMENTS = 323
+_REMAINING_CONTROL_UNITS = 98
+_MAX_CONSUMERS = 3 * CLEANUP_WALK_MEMBER_CAP + 1
+CLEANUP_MEMBER_TEARDOWN_KEYS = (
+    _PREPARATION_KEYS + _REVALIDATION_KEYS + _MAX_CONSUMERS + _REMAINING_CONTROL_UNITS
+)
+CLEANUP_MEMBER_TEARDOWN_STATEMENTS = (
+    _PREPARATION_STATEMENTS
+    + _REVALIDATION_STATEMENTS
+    + _MAX_CONSUMERS * CLEANUP_CONSUMER_STATEMENTS_PER_MEMBER
+    + _REMAINING_CONTROL_UNITS
+)
 
-# Admission reserves a whole member before mutation; one must fit a fresh request.
+# Preparation plus the largest remaining reservation must fit a fresh request.
 assert CLEANUP_MEMBER_TEARDOWN_KEYS <= CLEANUP_TEARDOWN_KEYS
 assert CLEANUP_MEMBER_TEARDOWN_STATEMENTS <= CLEANUP_TEARDOWN_STATEMENTS
+
+# One full teardown and every other member's recheck fit the largest accepted nest.
+assert (
+    CLEANUP_MEMBER_TEARDOWN_KEYS + (MAX_SESSION_FAMILY_MEMBERS - 1) * CLEANUP_CERTIFICATE_KEYS
+    <= CLEANUP_TEARDOWN_KEYS
+)
+assert (
+    CLEANUP_MEMBER_TEARDOWN_STATEMENTS
+    + (MAX_SESSION_FAMILY_MEMBERS - 1) * CLEANUP_CERTIFICATE_STATEMENTS
+    <= CLEANUP_TEARDOWN_STATEMENTS
+)
 
 
 class CleanupCollectionTooLarge(OmnigentError):
@@ -61,9 +92,23 @@ class CleanupBudget:
     keys_left: int = 500
     statements_left: int = 1024
     progressed: bool = False
+    retain_reservation: bool = False
+    prepared_teardowns: dict[str, CleanupBudget] = field(default_factory=dict)
     descendant_snapshots: dict[str, DescendantWalk] = field(default_factory=dict)
     runner_snapshots: dict[str, RunnerStatusWalk] = field(default_factory=dict)
     teardown_allowance: CleanupTeardownAllowance = field(default_factory=CleanupTeardownAllowance)
+
+    def reserve_full_preparation(self) -> None:
+        """Upgrade a failed certificate check, reusing its descendant snapshot."""
+        keys = _PREPARATION_KEYS - CLEANUP_CERTIFICATE_KEYS
+        statements = _PREPARATION_STATEMENTS - CLEANUP_CERTIFICATE_STATEMENTS
+        allowance = self.teardown_allowance
+        if keys > allowance.keys_left or statements > allowance.statements_left:
+            raise CleanupPending
+        allowance.keys_left -= keys
+        allowance.statements_left -= statements
+        self.keys_left += keys
+        self.statements_left += statements
 
     def reserve_consumer(self, count: int) -> None:
         statements = count * CLEANUP_CONSUMER_STATEMENTS_PER_MEMBER
@@ -71,6 +116,25 @@ class CleanupBudget:
             raise CleanupPending
         self.keys_left -= count
         self.statements_left -= statements
+
+    def reserve_remaining_teardown(self, descendant_count: int) -> None:
+        # Revalidation may replace every descendant and fill the runner-sharing cap.
+        consumers = descendant_count + 1 + 2 * CLEANUP_WALK_MEMBER_CAP
+        keys = max(0, _REVALIDATION_KEYS + consumers + _REMAINING_CONTROL_UNITS - self.keys_left)
+        statements = max(
+            0,
+            _REVALIDATION_STATEMENTS
+            + consumers * CLEANUP_CONSUMER_STATEMENTS_PER_MEMBER
+            + _REMAINING_CONTROL_UNITS
+            - self.statements_left,
+        )
+        allowance = self.teardown_allowance
+        if keys > allowance.keys_left or statements > allowance.statements_left:
+            raise CleanupPending
+        allowance.keys_left -= keys
+        allowance.statements_left -= statements
+        self.keys_left += keys
+        self.statements_left += statements
 
     def take(self, maximum: int = 128) -> int:
         if self.keys_left <= 0 or self.statements_left <= 0:
@@ -93,6 +157,7 @@ class DescendantWalk:
     complete: bool = False
     payload_bytes: int = 0
     runner_ids: set[str] = field(default_factory=set)
+    targets: dict[str, Conversation | None] = field(default_factory=dict)
 
 
 @dataclass
@@ -148,23 +213,40 @@ def cleanup_walk_scope(*, budget: CleanupBudget | None = None) -> Iterator[Clean
 
 
 @asynccontextmanager
-async def cleanup_teardown_scope() -> AsyncIterator[CleanupBudget]:
+async def cleanup_teardown_scope(
+    *, certificate: bool = False, prepared: CleanupBudget | None = None
+) -> AsyncIterator[CleanupBudget]:
     parent = current_cleanup_budget()
     assert parent is not None
     allowance = parent.teardown_allowance
+    keys = (
+        0
+        if prepared is not None
+        else (CLEANUP_CERTIFICATE_KEYS if certificate else _PREPARATION_KEYS)
+    )
+    statements = (
+        0
+        if prepared is not None
+        else (CLEANUP_CERTIFICATE_STATEMENTS if certificate else _PREPARATION_STATEMENTS)
+    )
     async with allowance.lock:
-        if (
-            allowance.keys_left < CLEANUP_MEMBER_TEARDOWN_KEYS
-            or allowance.statements_left < CLEANUP_MEMBER_TEARDOWN_STATEMENTS
-        ):
+        if allowance.keys_left < keys or allowance.statements_left < statements:
             raise CleanupPending
-        allowance.keys_left -= CLEANUP_MEMBER_TEARDOWN_KEYS
-        allowance.statements_left -= CLEANUP_MEMBER_TEARDOWN_STATEMENTS
-        member = CleanupBudget(
-            keys_left=CLEANUP_MEMBER_TEARDOWN_KEYS,
-            statements_left=CLEANUP_MEMBER_TEARDOWN_STATEMENTS,
-            teardown_allowance=allowance,
+        allowance.keys_left -= keys
+        allowance.statements_left -= statements
+        member = (
+            prepared
+            if prepared is not None
+            else CleanupBudget(
+                keys_left=keys,
+                statements_left=statements,
+                teardown_allowance=allowance,
+            )
         )
+        member.retain_reservation = False
+        if prepared is not None:
+            for key, walk in member.descendant_snapshots.items():
+                descendant_walks[key] = walk
         completed = False
         with cleanup_walk_scope(budget=member):
             try:
@@ -172,7 +254,7 @@ async def cleanup_teardown_scope() -> AsyncIterator[CleanupBudget]:
                 completed = True
             finally:
                 parent.progressed = parent.progressed or member.progressed
-                # Failed teardown may outlive its waiter; keep its reservation charged.
-                if completed:
+                # Retained stop work remains charged to its originating request.
+                if completed and not member.retain_reservation:
                     allowance.keys_left += member.keys_left
                     allowance.statements_left += member.statements_left

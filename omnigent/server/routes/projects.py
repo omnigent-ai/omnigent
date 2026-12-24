@@ -28,14 +28,15 @@ from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.project_settings import factory_enabled, project_config_view
 from omnigent.factory.session_overlay import auto_compact_window_value
 from omnigent.runner.identity import PROJECT_MOVE_TARGET_HEADER
-from omnigent.runner.routing import ROUTING_LABEL_KEYS
 from omnigent.server.agent_session_scope import agent_scope_enabled
 from omnigent.server.auth import AuthProvider
 from omnigent.server.project_session_cleanup import (
+    CLEANUP_LABEL_KEYS,
     HostUpgradeRequired,
     apply_project_family_cleanup,
     preflight_project_family_archive,
     project_uses_factory,
+    require_cleanup_family_size,
     require_family_in_project,
 )
 from omnigent.server.routes._auth_helpers import require_user
@@ -52,7 +53,11 @@ from omnigent.server.schemas import (
     UpdateProjectRequest,
 )
 from omnigent.server.session_orchestration import require_named_source_private
-from omnigent.stores.conversation_store import PROJECT_MEMBER_COUNT_CAP, ConversationStore
+from omnigent.stores.conversation_store import (
+    MAX_SESSION_FAMILY_MEMBERS,
+    PROJECT_MEMBER_COUNT_CAP,
+    ConversationStore,
+)
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import (
     FACTORY_CONFIG_KEY,
@@ -446,7 +451,11 @@ def create_projects_router(
         if conversation_store is None:
             raise OmnigentError("Session cleanup unavailable", code=ErrorCode.CONFLICT)
         after = None
-        remaining_members = _PROJECT_DELETE_PAGE_SIZE * _PROJECT_DELETE_PAGES_PER_REQUEST
+        # Certificate preflight must leave room for one full teardown across all nests.
+        remaining_members = min(
+            MAX_SESSION_FAMILY_MEMBERS,
+            _PROJECT_DELETE_PAGE_SIZE * _PROJECT_DELETE_PAGES_PER_REQUEST,
+        )
         batches: list[tuple[str, list[Conversation]]] = []
         selected: set[str] = set()
         for _ in range(_PROJECT_DELETE_PAGES_PER_REQUEST):
@@ -461,14 +470,20 @@ def create_projects_router(
             for session_id in member_ids:
                 if session_id in selected:
                     continue
-                members = await asyncio.to_thread(
-                    conversation_store.get_project_cleanup_family,
-                    session_id,
-                    label_keys=ROUTING_LABEL_KEYS,
-                )
-                placements = await asyncio.to_thread(
-                    conversation_store.get_session_family_placements, session_id
-                )
+                try:
+                    members = await asyncio.to_thread(
+                        conversation_store.get_project_cleanup_family,
+                        session_id,
+                        label_keys=CLEANUP_LABEL_KEYS,
+                    )
+                    placements = await asyncio.to_thread(
+                        conversation_store.get_session_family_placements, session_id
+                    )
+                except OmnigentError as error:
+                    if error.message == "Session family is too large":
+                        require_cleanup_family_size(MAX_SESSION_FAMILY_MEMBERS + 1)
+                    raise
+                require_cleanup_family_size(len(placements))
                 if not placements:
                     continue
                 require_family_in_project(members, project.id, placements)

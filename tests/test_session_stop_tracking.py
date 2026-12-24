@@ -154,7 +154,10 @@ async def _unconfirmed_teardown() -> bool:
         for stop_kind in ("ordinary", "superseded", "abandoned")
         for outcome in ("reaped", "timeout", "error")
     ]
-    + [pytest.param("ordinary", "cancelled", False, id="ordinary-evidence-off-cancelled")],
+    + [
+        pytest.param("ordinary", "cancelled", False, id="ordinary-evidence-off-cancelled"),
+        pytest.param("ordinary", "reaped", False, id="ordinary-stop-after-tracked-launch"),
+    ],
 )
 async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
     tmp_path: Path,
@@ -191,11 +194,14 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
         subprocess.TimeoutExpired(cmd="runner stop", timeout=5.0),
         subprocess.TimeoutExpired(cmd="runner stop", timeout=5.0) if outcome == "timeout" else 0,
     ]
-    handle = _RunnerHandle(process, tmp_path / "runner.log", session_id="session")
+    launch_evidence = stop_evidence or outcome == "reaped"
+    handle = _RunnerHandle(
+        process, tmp_path / "runner.log", session_id="session", stop_evidence=launch_evidence
+    )
     host = HostProcess.__new__(HostProcess)
     host._runners = {} if stop_kind == "abandoned" else {"runner": handle}
     host._session_stops = SessionStopTracking()
-    if stop_kind != "abandoned" and stop_evidence:
+    if stop_kind != "abandoned" and launch_evidence:
         host._session_stops.started("session", "runner")
     host._maintenance_janitor = None
     host._chrome_browser = None
@@ -204,7 +210,7 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
     if stop_kind != "abandoned":
         assert await host._session_stop_status("other", "runner") == "unknown"
 
-    if not stop_evidence:
+    if outcome == "cancelled":
         from types import SimpleNamespace
 
         close_released, close_cancelled = asyncio.Event(), asyncio.Event()
@@ -246,7 +252,7 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
                     decode_host_frame(
                         encode_host_frame(
                             HostStopRunnerFrame(
-                                request_id="stop", runner_id="runner", stop_evidence=True
+                                request_id="stop", runner_id="runner", stop_evidence=stop_evidence
                             )
                         )
                     )
@@ -272,8 +278,12 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
             )
             assert status.status == "unknown"
             assert "runner" not in host._alive_runner_ids()
-            assert host._session_stops.status("session", "runner") == "teardown_in_progress"
-            assert await host._session_stop_status("session", "runner") == "teardown_in_progress"
+            assert host._session_stops.status("session", "runner") == (
+                "teardown_in_progress" if stop_evidence else "running"
+            )
+            assert await host._session_stop_status("session", "runner") == (
+                "teardown_in_progress" if stop_evidence else "unknown"
+            )
             if stop_kind != "ordinary":
                 assert await host._session_stop_status("other", "absent") == "unknown"
         finally:
@@ -286,7 +296,9 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
                 result = await task
     if stop_kind == "ordinary" and outcome != "error":
         assert result == HostStopRunnerResultFrame(
-            request_id="stop", status="stopped", exit_confirmed=outcome == "reaped"
+            request_id="stop",
+            status="stopped",
+            exit_confirmed=(outcome == "reaped") if stop_evidence else None,
         )
         assert decode_host_frame(encode_host_frame(result)) == result
         legacy = HostStopRunnerResultFrame(request_id="stop", status="stopped")
@@ -306,6 +318,9 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
     assert "runner" not in host._runners
     assert not host._runner_stop_tasks
     assert not handle.stop_in_progress
+    assert ("session", "runner") not in host._session_stops._active
+    assert "runner" not in host._session_stops._active_sessions_by_runner
+    assert host._session_stops.runner_may_be_running("runner") is (outcome != "reaped")
     assert host._session_stops.status("session", "runner") == (
         "stopped" if outcome == "reaped" else "unknown"
     )

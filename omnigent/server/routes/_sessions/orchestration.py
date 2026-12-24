@@ -1078,10 +1078,12 @@ async def _prepare_cleanup_descendant_stop(
     walk = budget.descendant_snapshots[session_id]
     checked_runners: set[str] = set()
     for target_id in [session_id, *descendant_ids]:
-        budget.take(1)
-        target = await asyncio.to_thread(
-            conversation_store.get_conversation, target_id, label_keys=()
-        )
+        if target_id not in walk.targets:
+            budget.take(1)
+            walk.targets[target_id] = await asyncio.to_thread(
+                conversation_store.get_conversation, target_id, label_keys=()
+            )
+        target = walk.targets[target_id]
         if (
             target is not None
             and target.runner_id is not None
@@ -1119,6 +1121,8 @@ async def _best_effort_stop(
     best-effort, so one runner being unreachable does not skip stopping
     the others, and none of this may block the caller from archiving or
     deleting the session.
+
+    Cleanup requires confirmed child stops or a wholly detached stored tree.
 
     :param session_id: Session/conversation identifier.
     :param conversation_store: Store for descendant-id lookup.
@@ -1165,16 +1169,31 @@ async def _best_effort_stop(
     has_background_tasks = (
         own_status != "failed" and _session_background_task_count_cache.get(session_id, 0) > 0
     )
-    if status != "running" and not has_background_tasks:
+    if not cleanup and status != "running" and not has_background_tasks:
         return descendant_ids
 
-    async def _stop(target_id: str) -> None:
+    async def _stop(target_id: str, *, require_ack: bool = False) -> None:
         try:
             if cleanup:
-                await _stop_session_via_runner(target_id, runner_router, cleanup=True)
+                budget = current_cleanup_budget()
+                assert budget is not None
+                target = budget.descendant_snapshots[session_id].targets.get(target_id)
+                from omnigent.runtime import get_runner_client
+
+                control_router = None if get_runner_client() is not None else runner_router
+                stopped = await _stop_session_via_runner(
+                    target_id, control_router, conversation=target, cleanup=True
+                )
+                if require_ack and not stopped:
+                    raise OmnigentError(
+                        "Descendant stop was not confirmed; retry project cleanup.",
+                        code=ErrorCode.CONFLICT,
+                    )
             else:
                 await _stop_session_via_runner(target_id, runner_router)
-        except Exception:  # noqa: BLE001
+        except Exception:
+            if require_ack:
+                raise
             _logger.debug(
                 "Best-effort stop failed for %s; proceeding anyway",
                 target_id,
@@ -1182,10 +1201,34 @@ async def _best_effort_stop(
                 extra={"session_id": target_id},
             )
 
+    detached_tree = False
+    if cleanup:
+        from omnigent.runtime import get_runner_client
+
+        budget = current_cleanup_budget()
+        assert budget is not None
+        targets = budget.descendant_snapshots[session_id].targets
+        root = targets.get(session_id)
+        # Without any binding or ancestor, this whole tree has no runner to stop.
+        detached_tree = (
+            root is not None
+            and root.parent_conversation_id is None
+            and get_runner_client() is None
+            and all(
+                target is not None
+                and target.host_id is None
+                and target.runner_id is None
+                and target.side_chat_parent_id is None
+                for target in targets.values()
+            )
+        )
     if own_status == "running" or has_background_tasks:
         await _stop(session_id)
     for descendant_id in descendant_ids:
-        if _session_status_cache.get(descendant_id) in ("running", "waiting"):
+        if cleanup:
+            if not detached_tree:
+                await _stop(descendant_id, require_ack=True)
+        elif _session_status_cache.get(descendant_id) in ("running", "waiting"):
             await _stop(descendant_id)
     return descendant_ids
 
@@ -1596,6 +1639,7 @@ async def _archive_stop(
         query_session_stop_status,
     )
 
+    completion_labels: dict[str, str] = {}
     receipt_host = None
     if require_stop_ack and conv.runner_id:
         from omnigent.server.project_session_cleanup import runner_stop_receipt_host
@@ -1698,15 +1742,17 @@ async def _archive_stop(
                         _stop_receipt_value,
                     )
 
-                    await asyncio.to_thread(
-                        conversation_store.set_labels,
-                        session_id,
-                        {
-                            _STOP_RECEIPT_LABEL: _stop_receipt_value(
-                                session_id, conv.host_id, conv.runner_id
-                            )
-                        },
-                    )
+                    receipt_labels = {
+                        _STOP_RECEIPT_LABEL: _stop_receipt_value(
+                            session_id, conv.host_id, conv.runner_id
+                        )
+                    }
+                    if require_stop_ack:
+                        completion_labels.update(receipt_labels)
+                    else:
+                        await asyncio.to_thread(
+                            conversation_store.set_labels, session_id, receipt_labels
+                        )
         except (CleanupPending, CleanupCollectionTooLarge, HostUpgradeRequired):
             raise
         except Exception:  # noqa: BLE001
@@ -1758,6 +1804,32 @@ async def _archive_stop(
     # Last: the worktree cleanup above needs the sandbox's host online.
     if host_store is not None:
         await stop_archived_session_sandbox(conv, host_store, conversation_store, sandbox_config)
+    if require_stop_ack and runner_teardown_ok:
+        from omnigent.server.project_cleanup_walks import current_cleanup_budget
+        from omnigent.server.project_session_cleanup import (
+            _COMPLETION_CERTIFICATE_LABEL,
+            _MEMBER_TEARDOWN_LABEL,
+            _completion_certificate_value,
+            _member_teardown_value,
+        )
+
+        budget = current_cleanup_budget()
+        assert budget is not None
+        walk = budget.descendant_snapshots.get(session_id)
+        if walk is None or not walk.complete:
+            return False
+        certificate = _completion_certificate_value(walk.targets)
+        if certificate is None:
+            return False
+        if cleanup_factory is None or (
+            cleanup_factory.may_be_enabled() and cleanup_factory.enabled_for(cleanup_caller_id)
+        ):
+            completion_labels[_COMPLETION_CERTIFICATE_LABEL] = certificate
+        if conv.runner_id is None:
+            completion_labels[_MEMBER_TEARDOWN_LABEL] = _member_teardown_value(conv)
+        # One write also carries the owning runner's receipt, when present.
+        await asyncio.to_thread(conversation_store.set_labels, session_id, completion_labels)
+        budget.progressed = True
     return runner_teardown_ok
 
 

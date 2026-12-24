@@ -5349,6 +5349,7 @@ def register_core_routes(
 
             budget = current_cleanup_budget()
             assert budget is not None
+            budget.reserve_remaining_teardown(len(cleanup_descendant_ids))
             budget.reserve_consumer(len(cleanup_descendant_ids) + 1)
             cleanup_walk = budget.descendant_snapshots[normalize_uuid(session_id) or session_id]
             cleanup_runner_ids = set(cleanup_walk.runner_ids)

@@ -169,7 +169,25 @@ async def test_cleanup_does_not_archive_a_session_moved_before_write(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "race", ["spawn", "pause", "overflow", "reserve", "combined", "two_members"]
+    ("race", "sibling_child_count"),
+    [
+        pytest.param(race, 4, id=race)
+        for race in (
+            "spawn",
+            "pause",
+            "overflow",
+            "reserve",
+            "combined",
+            "two_members",
+            "sibling_children",
+        )
+    ]
+    + [
+        pytest.param("sibling_children", 16, id="sibling_children_cap"),
+        pytest.param("sibling_children_changed", 4, id="changed_descendants"),
+        pytest.param("certificate_forgery", 4, id="certificate_forgery"),
+        pytest.param("oversized_nest", 4, id="oversized_nest"),
+    ],
 )
 async def test_cleanup_rechecks_descendants_after_archive_write(
     runtime_init: None,
@@ -177,6 +195,7 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     race: str,
+    sibling_child_count: int,
 ) -> None:
     import httpx
 
@@ -201,11 +220,23 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
     children: list[str] = []
     stopped: list[str] = []
     injected = False
+    failed_child = False
+    sibling_case = race.startswith("sibling_children")
+    from omnigent.server.project_session_cleanup import _COMPLETION_CERTIFICATE_LABEL
 
     def handle_stop(request: httpx.Request) -> httpx.Response:
+        nonlocal failed_child
         if request.method == "POST":
             assert request.url.path.endswith("/events")
-            stopped.append(request.url.path.split("/")[3])
+            target = request.url.path.split("/")[3]
+            if (
+                sibling_case
+                and (sibling_child_count == 16 or race.endswith("changed"))
+                and (target == children[sibling_child_count] and not failed_child)
+            ):
+                failed_child = True
+                return httpx.Response(503)
+            stopped.append(target)
         else:
             assert request.method == "DELETE"
             assert request.url.path in {f"/v1/sessions/{member_id}" for member_id in roots}
@@ -227,6 +258,7 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
                 return
             injected = True
             budget.statements_left = 23
+            budget.teardown_allowance.statements_left = 0
             return
         if statement.upper() != "BEGIN IMMEDIATE" or not operation.endswith(
             "archive_project_member"
@@ -255,29 +287,72 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
             root, project = await _seed(db_uri, client, opted_in=True, level=None)
             set_runner_client(runner_client)
             roots.append(root)
-            if race in {"combined", "two_members"}:
+            if race == "certificate_forgery":
+                response = await client.patch(
+                    f"/v1/sessions/{root}",
+                    headers=AS_ALICE,
+                    json={"labels": {_COMPLETION_CERTIFICATE_LABEL: "forged"}},
+                )
+                assert response.status_code == 400, response.text
+                assert "server-internal" in response.json()["error"]["message"]
+                assert _COMPLETION_CERTIFICATE_LABEL not in store.get_conversation(root).labels
+                return
+            if race == "oversized_nest":
+                from omnigent.db.db_models import SqlConversationMetadata
+                from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
+
+                siblings = [
+                    store.create_conversation(agent_id=AGENT_ID, project_id=project).id
+                    for _ in range(MAX_SESSION_FAMILY_MEMBERS)
+                ]
+                with store._engine.begin() as db:
+                    db.execute(
+                        sa.update(SqlConversationMetadata)
+                        .where(SqlConversationMetadata.id.in_([root, *siblings]))
+                        .values(family_id=root)
+                    )
+                from tests._helpers.statements import is_write_statement, recorded_statements
+
+                with recorded_statements(db_uri, own_work_only=True) as statements:
+                    response = await client.post(
+                        f"/v1/projects/{project}/sessions:cleanup", headers=AS_ALICE
+                    )
+                assert response.status_code == 409, response.text
+                assert response.json()["error"]["cleanup_code"] == "cleanup_family_too_large"
+                assert response.json()["error"]["retryable"] is False
+                assert "100-member" in response.json()["error"]["message"]
+                assert not any(is_write_statement(sql) for sql in statements)
+                assert all(
+                    not member.archived and member.project_id == project
+                    for member in store.get_conversations([root, *siblings]).values()
+                )
+                return
+            if race in {"combined", "two_members"} or sibling_case:
                 import json
                 from types import SimpleNamespace
 
-                if race == "two_members":
+                if race == "two_members" or sibling_case:
                     second = store.create_conversation(
                         agent_id=AGENT_ID, project_id=project, conversation_id="f" * 32
                     )
                     assert root < second.id
                     roots.append(second.id)
+                    if sibling_case:
+                        store.add_new_sibling(root, second.id, user_id=ALICE, move_existing=True)
                 host_id = "a" * 32
                 runner_ids = [letter * 32 for letter in "bc"[: len(roots)]]
                 sharers: list[str] = []
+                child_count = sibling_child_count if sibling_case else CLEANUP_WALK_MEMBER_CAP
                 for group_index, (member_id, runner_id) in enumerate(
                     zip(roots, runner_ids, strict=True)
                 ):
                     store.set_host_id(member_id, host_id, workspace="/tmp/demo")
                     store.set_runner_id(member_id, runner_id)
                     parent_id = member_id
-                    for index in range(CLEANUP_WALK_MEMBER_CAP):
+                    for index in range(child_count):
                         child = store.create_conversation(
                             agent_id=AGENT_ID,
-                            parent_conversation_id=parent_id,
+                            parent_conversation_id=member_id if sibling_case else parent_id,
                             runner_id=f"{group_index * CLEANUP_WALK_MEMBER_CAP + index + 1:032x}",
                         )
                         store.set_host_id(child.id, host_id, workspace="/tmp/demo")
@@ -286,17 +361,22 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
                         parent_id = child.id
                     group_sharers = [
                         store.create_conversation(agent_id=AGENT_ID, runner_id=runner_id).id
-                        for _ in range(CLEANUP_WALK_MEMBER_CAP - 1)
+                        for _ in range(0 if sibling_case else CLEANUP_WALK_MEMBER_CAP - 1)
                     ]
                     sharers.extend(group_sharers)
                     for session_id in [member_id, *group_sharers]:
                         store.set_session_live_status(session_id, "running")
                     common._session_status_cache[member_id] = "running"
-                connection = SimpleNamespace(pending_stops={})
+                connection = SimpleNamespace(pending_stops={}, pending_runner_status={})
                 host_stops = []
 
                 def acknowledge_stop(conn, text):
                     frame = json.loads(text)
+                    if frame["kind"] == "host.runner_status":
+                        conn.pending_runner_status[frame["request_id"]].set_result(
+                            {"status": "dead"}
+                        )
+                        return
                     assert frame["kind"] == "host.stop_runner"
                     assert frame["runner_id"] in runner_ids and frame["stop_evidence"] is True
                     host_stops.append(frame)
@@ -312,7 +392,22 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
                 monkeypatch.setattr(app.state.host_registry, "send_text", acknowledge_stop)
                 url = f"/v1/projects/{project}/sessions:cleanup"
                 if race == "two_members":
-                    response = await client.post(url, headers=AS_ALICE)
+
+                    def use_earlier_request_allowance(_conn, _cursor, _sql, _params, _ctx, _many):
+                        nonlocal injected
+                        budget = current_cleanup_budget()
+                        if budget is not None and not injected:
+                            injected = True
+                            budget.teardown_allowance.statements_left = 2048
+                            budget.teardown_allowance.keys_left = 2048
+
+                    sa.event.listen(engine, "before_cursor_execute", use_earlier_request_allowance)
+                    try:
+                        response = await client.post(url, headers=AS_ALICE)
+                    finally:
+                        sa.event.remove(
+                            engine, "before_cursor_execute", use_earlier_request_allowance
+                        )
                     assert response.status_code == 200 and response.json()["remaining"], (
                         response.text
                     )
@@ -323,11 +418,104 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
                     assert not pending.archived and pending.project_id == project
                     assert len(host_stops) == 1
                     assert set(stopped) == {root, *children[:CLEANUP_WALK_MEMBER_CAP]}
-                for _ in range(3 if race == "combined" else 1):
-                    response = await client.post(url, headers=AS_ALICE)
+                previous_remaining = len(roots)
+                previous_certified = 0
+                request_limit = 2 if sibling_case else 3 if race == "combined" else 1
+                for attempt in range(request_limit):
+                    queries: list[tuple[str, str, str]] = []
+                    checked_budgets = []
+
+                    def record_member_work(
+                        _conn,
+                        _cursor,
+                        statement,
+                        params,
+                        _ctx,
+                        _many,
+                        *,
+                        queries=queries,
+                        checked_budgets=checked_budgets,
+                    ):
+                        budget = current_cleanup_budget()
+                        snapshots = tuple(budget.descendant_snapshots) if budget else ()
+                        if (
+                            root in snapshots
+                            and (current_query_name() or "").endswith("get_conversations")
+                            and budget not in checked_budgets
+                        ):
+                            checked_budgets.append(budget)
+                        queries.append(
+                            (current_query_name() or "", statement, repr((snapshots, params)))
+                        )
+
+                    sa.event.listen(engine, "before_cursor_execute", record_member_work)
+                    try:
+                        response = await client.post(url, headers=AS_ALICE)
+                    finally:
+                        sa.event.remove(engine, "before_cursor_execute", record_member_work)
+                    if sibling_case:
+                        remaining = store.count_project_members(project)
+                        certified = sum(
+                            bool(
+                                store.get_conversation(member_id).labels.get(
+                                    _COMPLETION_CERTIFICATE_LABEL
+                                )
+                            )
+                            for member_id in roots
+                        )
+                        assert certified > previous_certified or remaining < previous_remaining
+                        previous_certified, previous_remaining = certified, remaining
+                        if attempt == 0 and (
+                            sibling_child_count == 16 or race.endswith("changed")
+                        ):
+                            assert response.status_code == 409, response.text
+                            assert remaining == 2 and certified == 1 and failed_child
+                            assert (
+                                _COMPLETION_CERTIFICATE_LABEL
+                                not in store.get_conversation(roots[1]).labels
+                            )
+                            if race.endswith("changed"):
+                                child = store.create_conversation(
+                                    agent_id=AGENT_ID,
+                                    parent_conversation_id=root,
+                                    runner_id="e" * 32,
+                                )
+                                store.set_host_id(child.id, host_id, workspace="/tmp/demo")
+                                children.append(child.id)
+                                common._session_status_cache[child.id] = "running"
+                            continue
+                        assert response.status_code == 200, response.text
+                        if attempt == 1:
+                            root_archives = [
+                                sql
+                                for operation, sql, params in queries
+                                if operation.endswith("archive_project_member") and root in params
+                            ]
+                            if race.endswith("changed"):
+                                assert root_archives
+                            else:
+                                assert not root_archives, (
+                                    "certified sibling charged a full teardown"
+                                )
+                                root_reads = [
+                                    sql
+                                    for operation, sql, params in queries
+                                    if root in params
+                                    and operation.rsplit(".", 1)[-1]
+                                    in {"list_child_conversation_ids_page", "get_conversations"}
+                                    and sql.lstrip().upper().startswith("SELECT")
+                                ]
+                                assert len(root_reads) == 20
+                                assert checked_budgets[-1].keys_left == 0
+                                assert checked_budgets[-1].statements_left == 0
+                        assert remaining == 0
+                        break
                     assert response.status_code == 200 and not response.json()["remaining"], (
                         response.text
                     )
+                assert response.status_code == 200 and not response.json()["remaining"], (
+                    response.text
+                )
                 assert len(host_stops) == len(roots)
                 assert set(stopped) == {*roots, *children}
                 for member_id in roots:
@@ -553,6 +741,8 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(
     import json
     from types import SimpleNamespace
 
+    import httpx
+
     from omnigent.runner.routing import RunnerRouter
     from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
     from omnigent.server.host_session_recovery import HostSessionRecoverer
@@ -616,7 +806,7 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(
 
     async def consume():
         if walk_kind == "descendants":
-            return await orchestration._best_effort_stop(root.id, store, router, cleanup=True)
+            return await orchestration._best_effort_stop(root.id, store, None, cleanup=True)
         return await orchestration._stop_host_runner_intentionally(
             root.id,
             host_id,
@@ -627,6 +817,14 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(
             cleanup_ack=walk_kind != "factory_off_rejected",
         )
 
+    from omnigent.runtime import get_runner_client, set_runner_client
+
+    previous_client = get_runner_client()
+    runner_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200)),
+        base_url="https://runner.example.com",
+    )
+    set_runner_client(runner_client)
     try:
         if walk_kind == "failed_restart":
             store.update_conversation(root.id, archived=True)
@@ -635,7 +833,7 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(
                 assert not await orchestration._archive_stop(
                     root.id,
                     store,
-                    router,
+                    None,
                     registry,
                     require_stop_ack=True,
                     cleanup_descendant_ids=prepared,
@@ -803,6 +1001,8 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(
         )
         assert root.id not in descendant_walks and runner_id not in runner_status_walks
     finally:
+        set_runner_client(previous_client)
+        await runner_client.aclose()
         for session_id in {root.id, *children}:
             common._session_status_cache.pop(session_id, None)
         descendant_walks.pop(root.id, None)
@@ -1431,10 +1631,14 @@ async def test_cleanup_preview_counts_collaborator_activity_across_pages(
             current = store.get_conversation(collaborator)
             assert current is not None and current.project_id == project
             status = "stopped"
-            response = await client.post(cleanup, headers=AS_ALICE)
-            assert response.status_code == 200 and response.json()["remaining"] is False, (
-                response.text
-            )
+            # The 130 members fit in two passes at the request's 100-member cap.
+            for _ in range(2):
+                response = await client.post(cleanup, headers=AS_ALICE)
+                assert response.status_code == 200, response.text
+                if not response.json()["remaining"]:
+                    break
+                assert response.json()["progressed"] is True
+            assert response.json()["remaining"] is False, response.text
             current = store.get_conversation(collaborator)
             assert current is not None and current.project_id is None
             deleted = await client.delete(f"/v1/projects/{project}", headers=AS_ALICE)
