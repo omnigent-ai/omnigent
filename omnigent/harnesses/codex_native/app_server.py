@@ -2477,7 +2477,11 @@ class CodexLaunchModels:
 
 
 async def codex_launch_models(
-    *, codex_path: str | None = None, launch: NativeCodexLaunch, reload: bool = False
+    *,
+    codex_path: str | None = None,
+    launch: NativeCodexLaunch,
+    reload: bool = False,
+    outcome: ProfileListingOutcome | None = None,
 ) -> CodexLaunchModels | None:
     """
     Resolve the models one launch shape can run.
@@ -2490,6 +2494,7 @@ async def codex_launch_models(
     :param codex_path: Optional Codex executable override.
     :param launch: An already-resolved ``model=None`` launch shape.
     :param reload: Await a fresh list instead of reading the store.
+    :param outcome: Records how a profile launch's listing went, for its builder.
     :returns: The shape's models, or ``None`` when the list is unknown. A
         profile whose workspace answered with no models returns empty rows.
     """
@@ -2497,7 +2502,9 @@ async def codex_launch_models(
         host = await asyncio.to_thread(_profile_gateway_host, launch.profile)
         if host is None:
             return None
-        return await _profile_codex_launch_models(launch.profile, host, reload=reload)
+        return await _profile_codex_launch_models(
+            launch.profile, host, reload=reload, outcome=outcome or ProfileListingOutcome()
+        )
     if reload:
         fresh = await codex_reprobed_launch_catalog(codex_path=codex_path, launch=launch)
         return CodexLaunchModels(rows=fresh, stale=False) if fresh else None
@@ -2521,8 +2528,33 @@ class _ProfileListingUnavailable(Exception):
         self.listing = listing
 
 
+@dataclass
+class ProfileListingOutcome:
+    """
+    What a profile launch's workspace listing established, filled in as it runs.
+
+    :param listed: Whether a live listing ran for this launch.
+    :param failed: Whether that listing failed.
+    :param fallback_ids: Ids of the cached copy read after a failed listing, in
+        launch order; empty when none could be read.
+    """
+
+    listed: bool = False
+    failed: bool = False
+    fallback_ids: tuple[str, ...] = ()
+
+
+def _fallback_launch_models(model_ids: tuple[str, ...]) -> CodexLaunchModels | None:
+    """Models served from a cached copy after a failed listing, or ``None`` when it has none."""
+    if not model_ids:
+        return None
+    return CodexLaunchModels(
+        rows=_profile_model_rows(model_ids), stale=False, cached_fallback=True
+    )
+
+
 async def _profile_codex_launch_models(
-    profile: str, host: str, *, reload: bool
+    profile: str, host: str, *, reload: bool, outcome: ProfileListingOutcome
 ) -> CodexLaunchModels | None:
     """
     Serve a Databricks profile's workspace listing through the shared store.
@@ -2537,6 +2569,7 @@ async def _profile_codex_launch_models(
     :param profile: ``~/.databrickscfg`` profile name, e.g. ``"oss"``.
     :param host: Workspace origin the profile's launch posts to.
     :param reload: Re-list the workspace instead of reading the store.
+    :param outcome: Records whether a listing ran in this launch and how it went.
     :returns: The workspace's models, default first; empty rows when it serves
         none; ``None`` when no list could be read.
     """
@@ -2545,10 +2578,13 @@ async def _profile_codex_launch_models(
     fingerprint = model_catalog_store.fingerprint_of(profile, host)
 
     def _probe_for(carry_fallback: bool) -> Callable[[], Awaitable[list[_JsonObject] | None]]:
-        # Only a miss can use the fallback; a refresh or reload just keeps the stored list.
+        # Only a miss can carry the fallback; a refresh or reload keeps the stored list.
         async def _probe() -> list[_JsonObject] | None:
             listing = await asyncio.to_thread(_databricks_servable_codex_models, host, profile)
+            outcome.listed = True
             if listing.failed:
+                outcome.failed = True
+                outcome.fallback_ids = listing.ids
                 if carry_fallback:
                     raise _ProfileListingUnavailable(listing)
                 return None
@@ -2560,7 +2596,9 @@ async def _profile_codex_launch_models(
         rows = await model_catalog_store.reprobe_catalog(
             _PROFILE_CATALOG_HARNESS, fingerprint, _probe_for(carry_fallback=False)
         )
-        return CodexLaunchModels(rows=rows, stale=False) if rows is not None else None
+        if rows is not None:
+            return CodexLaunchModels(rows=rows, stale=False)
+        return _fallback_launch_models(outcome.fallback_ids) if outcome.failed else None
     # Read staleness and presence before ensure_catalog can start a background refresh.
     stale = await asyncio.to_thread(
         model_catalog_store.catalog_is_stale, _PROFILE_CATALOG_HARNESS, fingerprint
@@ -2575,13 +2613,10 @@ async def _profile_codex_launch_models(
             _PROFILE_CATALOG_HARNESS, fingerprint, _probe_for(carry_fallback=not from_store)
         )
     except _ProfileListingUnavailable as unavailable:
-        if not unavailable.listing.ids:
-            return None
-        return CodexLaunchModels(
-            rows=_profile_model_rows(unavailable.listing.ids),
-            stale=False,
-            cached_fallback=True,
-        )
+        outcome.listed = True
+        outcome.failed = True
+        outcome.fallback_ids = unavailable.listing.ids
+        return _fallback_launch_models(unavailable.listing.ids)
     if rows is None:
         return None
     return CodexLaunchModels(rows=rows, stale=stale, from_store=from_store)
@@ -2589,17 +2624,18 @@ async def _profile_codex_launch_models(
 
 async def codex_profile_servable_models(profile: str) -> tuple[str, ...] | None:
     """
-    List the ids a profile launch can pin, from the shared store, for its builder.
+    List the ids a profile launch's builder may pin, from the shared store.
 
-    A stale stored list is not launch authority for the default model, so it is
-    re-listed; if that re-listing fails, the stored list, which the workspace
-    answered earlier, stands in. A failed or empty listing returns ``()`` and is
-    not listed again in the same launch.
+    An answered listing gives its ids, ``()`` when the workspace serves none. A
+    failed listing gives its cached copy's ids, or ``()`` when there is none, so
+    the builder does not list the workspace again. A stale stored list is
+    re-listed first, since it is not launch authority for the default model; if
+    that re-listing fails, the stored list stands in.
 
     :param profile: ``~/.databrickscfg`` profile name, e.g. ``"oss"``.
-    :returns: Servable ids in launch preference order; ``()`` when the workspace
-        answered with none; ``None`` when no listing could be read or the profile
-        resolves no workspace host.
+    :returns: Servable ids in launch preference order; ``None`` when the profile
+        resolves no workspace host, or when no listing ran and its outcome is
+        unknown, so the builder lists live.
     """
     from omnigent.models import model_catalog_store
 
@@ -2607,20 +2643,23 @@ async def codex_profile_servable_models(profile: str) -> tuple[str, ...] | None:
     if host is None:
         return None
     fingerprint = model_catalog_store.fingerprint_of(profile, host)
+    outcome = ProfileListingOutcome()
     if await asyncio.to_thread(
         model_catalog_store.catalog_is_stale, _PROFILE_CATALOG_HARNESS, fingerprint
     ):
-        models = await _profile_codex_launch_models(profile, host, reload=True)
+        models = await _profile_codex_launch_models(profile, host, reload=True, outcome=outcome)
         if models is None:
             stored = await asyncio.to_thread(
                 model_catalog_store.read_catalog, _PROFILE_CATALOG_HARNESS, fingerprint
             )
             return tuple(str(row["id"]) for row in stored or [])
     else:
-        models = await _profile_codex_launch_models(profile, host, reload=False)
-    if models is None:
-        return None
-    return tuple(str(row["id"]) for row in models.rows)
+        models = await _profile_codex_launch_models(profile, host, reload=False, outcome=outcome)
+    if models is not None:
+        return tuple(str(row["id"]) for row in models.rows)
+    if outcome.listed and outcome.failed:
+        return ()
+    return None
 
 
 def _profile_model_rows(model_ids: tuple[str, ...]) -> list[_JsonObject]:

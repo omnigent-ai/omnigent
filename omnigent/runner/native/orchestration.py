@@ -5868,6 +5868,7 @@ async def _auto_create_codex_terminal(
     from omnigent.harnesses.codex_native.app_server import (
         CodexAppServerClient,
         CodexAppServerResponseError,
+        ProfileListingOutcome,
         apply_codex_thread_effort,
         build_codex_native_server,
         codex_profile_servable_models,
@@ -6008,6 +6009,7 @@ async def _auto_create_codex_terminal(
     _profile_listing_attempted = False
     _profile_listing_raised = False
     _profile_listed_empty = False
+    _profile_outcome = ProfileListingOutcome()
     _launch_models = None
     if codex_binding is None and (
         launch_config.model_override
@@ -6032,7 +6034,7 @@ async def _auto_create_codex_terminal(
                 )
             # The list and any reload must use this session's provider.
             _launch_models = await codex_launch_models(
-                codex_path=_codex_cli_path, launch=_catalog_launch
+                codex_path=_codex_cli_path, launch=_catalog_launch, outcome=_profile_outcome
             )
             # An authoritative empty profile list reads as no list for the pick checks.
             _profile_listed_empty = _launch_models is not None and not _launch_models.rows
@@ -6060,7 +6062,10 @@ async def _auto_create_codex_terminal(
                 and _catalog_launch is not None
             ):
                 _launch_models = await codex_launch_models(
-                    codex_path=_codex_cli_path, launch=_catalog_launch, reload=True
+                    codex_path=_codex_cli_path,
+                    launch=_catalog_launch,
+                    reload=True,
+                    outcome=_profile_outcome,
                 )
                 _profile_listed_empty = _launch_models is not None and not _launch_models.rows
                 if _profile_listed_empty:
@@ -6476,16 +6481,11 @@ async def _auto_create_codex_terminal(
     # The builder takes its profile's ids without listing the workspace again: reuse
     # the override path's listing when it ran, else read the shared store.
     _servable_models: tuple[str, ...] | None = None
-    # Only a listing that answered may decide the builder's ids: an unsuccessful one
-    # leaves the builder to list live, so its provider-state fallback still applies.
+    # The builder's ids come from a listing that answered, or from a failed listing's
+    # cached copy. A failed listing with no copy means the builder would fail the same
+    # way, so it gets none; only an unknown outcome leaves the builder to list live.
     if _codex_launch.profile is not None and not _profile_listing_raised:
-        if _profile_listing_attempted and _launch_models is None:
-            _servable_models = () if _profile_listed_empty else None
-        elif (
-            _profile_listing_attempted and _launch_models is not None and not _launch_models.stale
-        ):
-            _servable_models = tuple(str(row["id"]) for row in _launch_models.rows)
-        else:
+        if not _profile_listing_attempted:
             try:
                 _servable_models = await codex_profile_servable_models(_codex_launch.profile)
             except Exception:  # the builder lists the workspace itself when this fails
@@ -6495,6 +6495,20 @@ async def _auto_create_codex_terminal(
                     exc_info=True,
                     extra={"session_id": session_id},
                 )
+        elif _launch_models is not None and not _launch_models.stale:
+            _servable_models = tuple(str(row["id"]) for row in _launch_models.rows)
+        elif _launch_models is not None:
+            try:
+                _servable_models = await codex_profile_servable_models(_codex_launch.profile)
+            except Exception:  # the builder lists the workspace itself when this fails
+                _logger.warning(
+                    "codex profile model list unavailable for session=%s",
+                    session_id,
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
+        elif _profile_listed_empty or (_profile_outcome.listed and _profile_outcome.failed):
+            _servable_models = ()
     # SDK initialization can block on DNS/auth before model discovery times out.
     # Keep it off the runner loop so heartbeats and other sessions can progress.
     app_server = await asyncio.to_thread(

@@ -24,6 +24,7 @@ from omnigent.models import model_catalog_store
 from omnigent.models.databricks_model_discovery import (
     discover_databricks_codex_models as _REAL_DISCOVER_CODEX_MODELS,
 )
+from omnigent.models.model_resolver import ModelResolutionError
 from omnigent.runner.app import ResolvedSpec
 from omnigent.runner.native import orchestration as runner_native
 from omnigent.runner.resource_registry import SessionResourceRegistry
@@ -426,29 +427,55 @@ async def test_codex_launch_opt_out_matches_feature_off(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("live_listing", "cached_listing", "kept"),
+    ("pick", "live_listing", "cached_listing", "kept", "wire_served_id"),
     [
         pytest.param(
-            ("system.ai.gpt-5-6-sol", "system.ai.gpt-6-1-sol"), None, True, id="live-serves"
+            "gpt-6.1-sol",
+            ("system.ai.gpt-5-6-sol", "system.ai.gpt-6-1-sol"),
+            None,
+            True,
+            None,
+            id="live-serves",
         ),
         pytest.param(
-            ("system.ai.gpt-5-6-sol",), ["system.ai.gpt-6-1-sol"], False, id="live-lacks"
+            "gpt-6.1-sol",
+            ("system.ai.gpt-5-6-sol",),
+            ["system.ai.gpt-6-1-sol"],
+            False,
+            None,
+            id="live-lacks",
         ),
-        pytest.param(OSError("listing failed"), ["system.ai.gpt-5-6-sol"], True, id="cache-lacks"),
-        pytest.param(OSError("listing failed"), None, True, id="no-listing"),
+        pytest.param(
+            "gpt-6.1-sol",
+            OSError("listing failed"),
+            ["system.ai.gpt-5-6-sol"],
+            True,
+            None,
+            id="cache-lacks",
+        ),
+        pytest.param("gpt-6.1-sol", OSError("listing failed"), None, True, None, id="no-listing"),
+        pytest.param(
+            "databricks-gpt-6-2-sol",
+            OSError("listing failed"),
+            ["system.ai.gpt-6-2-sol"],
+            True,
+            "system.ai.gpt-6-2-sol",
+            id="stored-lacks-legacy-alias",
+        ),
     ],
 )
 async def test_profile_launch_validates_the_pick_against_its_workspace_listing(
+    pick: str,
     live_listing: tuple[str, ...] | Exception,
     cached_listing: list[str] | None,
     kept: bool,
+    wire_served_id: str | None,
     codex_launch_harness: _LaunchHarness,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The live workspace listing decides; a miss in ucode's copy or no listing keeps the pick."""
+    """A live listing decides; a failed one falls back to its cached copy."""
     harness = codex_launch_harness
     harness.routing["databricks_profile"] = True
-    pick = "gpt-6.1-sol"
     harness.snapshot["model_override"] = pick
     # Codex's own list disagrees with the workspace, so only the workspace can decide.
     harness.seed_catalog(
@@ -458,14 +485,59 @@ async def test_profile_launch_validates_the_pick_against_its_workspace_listing(
         harness.workspace_models.side_effect = live_listing
     else:
         harness.workspace_models.return_value = live_listing
-    cached_state = None if cached_listing is None else SimpleNamespace(codex_models=cached_listing)
+    cached_state = (
+        None
+        if cached_listing is None
+        else SimpleNamespace(codex_models=cached_listing, agent=lambda _name: None)
+    )
     monkeypatch.setattr(
         "omnigent.onboarding.ucode_state.read_ucode_state", lambda _host: cached_state
     )
+    requests: list[httpx.Request] = []
+    stored = [{"id": "system.ai.gpt-5-5", "model": "system.ai.gpt-5-5", "isDefault": True}]
+    fingerprint = model_catalog_store.fingerprint_of(
+        "session-provider", "https://workspace.example.com"
+    )
+    if wire_served_id is not None:
+        # The wire case runs the real builder over HTTP, with the stored list lacking the alias.
+        assert isinstance(harness.agent_spec, AgentSpec)
+        harness.agent_spec.executor.config["profile"] = "session-provider"
+        harness.use_real_launch_building(monkeypatch)
+        monkeypatch.setattr(
+            codex_app,
+            "build_codex_remote_args",
+            lambda **_kwargs: ["--remote", "ws://runner.test"],
+        )
+        model_catalog_store.write_catalog("codex-native-databricks-profile", fingerprint, stored)
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(500, json={"error_code": "INTERNAL_ERROR"})
+
+        transport = httpx.MockTransport(answer)
+        real_client = httpx.Client
+        monkeypatch.setattr(
+            httpx, "Client", lambda **kwargs: real_client(**{**kwargs, "transport": transport})
+        )
+        monkeypatch.setattr(
+            "omnigent.models.databricks_model_discovery.discover_databricks_codex_models",
+            _REAL_DISCOVER_CODEX_MODELS,
+        )
 
     await harness.launch()
 
     assert harness.builds[0]["profile"] == "session-provider"
+    if wire_served_id is not None:
+        assert len(requests) == 1
+        assert f'model="{wire_served_id}"' in harness.servers[0].config_overrides
+        assert harness.resets == []
+        assert harness.snapshot["model_override"] == pick
+        assert (
+            model_catalog_store.read_catalog("codex-native-databricks-profile", fingerprint)
+            == stored
+        )
+        harness.probe.assert_not_awaited()
+        return
     if kept:
         assert harness.builds[0]["model"] == pick
         assert harness.resets == []
@@ -1470,7 +1542,7 @@ async def test_builder_lists_live_when_the_override_path_listing_raises(
 @pytest.mark.parametrize(
     ("served", "expected_servable", "expected_stored"),
     [
-        pytest.param(None, None, "kept", id="confirmation-failed-builder-lists-live"),
+        pytest.param(None, (), "kept", id="confirmation-failed-no-cache-pins-default"),
         pytest.param((), (), [], id="confirmation-empty-pins-default"),
     ],
 )
@@ -1481,7 +1553,7 @@ async def test_unconfirmed_stored_list_hands_the_builder_no_ids(
     codex_launch_harness: _LaunchHarness,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A pick the stored list lacks is confirmed live; only a listing that answered decides ids."""
+    """A pick the stored list lacks is confirmed live; a failed confirmation gives no ids."""
     harness = codex_launch_harness
     harness.routing["databricks_profile"] = True
     pick = "system.ai.gpt-6-2-sol"
@@ -1523,3 +1595,44 @@ async def test_unconfirmed_stored_list_hands_the_builder_no_ids(
         == expected
     )
     assert harness.resets == []
+
+
+@pytest.mark.asyncio
+async def test_unpinned_profile_launch_whose_listing_fails_lists_once(
+    codex_launch_harness: _LaunchHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed profile listing with no cached copy costs one listing; the builder gets no ids."""
+    harness = codex_launch_harness
+    assert isinstance(harness.agent_spec, AgentSpec)
+    harness.agent_spec.executor.config["profile"] = "session-provider"
+    harness.snapshot["model_override"] = None
+    harness.use_real_launch_building(monkeypatch)
+    monkeypatch.setattr(
+        codex_app,
+        "build_codex_remote_args",
+        lambda **_kwargs: ["--remote", "ws://runner.test"],
+    )
+    requests: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(500, json={"error_code": "INTERNAL_ERROR"})
+
+    transport = httpx.MockTransport(answer)
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kwargs: real_client(**{**kwargs, "transport": transport})
+    )
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_codex_models",
+        _REAL_DISCOVER_CODEX_MODELS,
+    )
+
+    # The test environment ships no bundled catalog, so the builder's default resolution
+    # raises after the one listing; with a catalog it pins the bundled default.
+    with pytest.raises(ModelResolutionError, match="no compatible model resolved"):
+        await harness.launch()
+
+    assert len(requests) == 1
+    assert harness.builds[0]["servable_models"] == ()
