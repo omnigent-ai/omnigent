@@ -1,6 +1,6 @@
-"""The comment level (3fd1939f09ed) and the grant level index (5b8ebbc6c7be) extend main.
+"""The comment level (3fd1939f09ed) and grant level index (5b8ebbc6c7be) revisions.
 
-``3fd1939f09ed`` revises main's ``4ba762d9ce13`` (saved-input index), and the level
+``3fd1939f09ed`` revises ``4ba762d9ce13`` (saved-input index), and the level
 index revises the comment level, so every database follows one chain to the head.
 """
 
@@ -83,7 +83,7 @@ def _grants(engine: sa.Engine) -> set[tuple[int, str, int]]:
 
 
 def _assert_head_schema(engine: sa.Engine) -> None:
-    """Main's schema, the comment level and the level index, under one version row."""
+    """The earlier schema, the comment level and the level index, under one version row."""
     assert _versions(engine) == {_get_head_db_revision(engine.url.render_as_string(False))}
     indexes = _indexes(engine, _TABLE)
     assert indexes[_INDEX] == _COLUMNS
@@ -103,7 +103,7 @@ def engine(db_uri: str) -> Iterator[sa.Engine]:
         _migrate_on_one_connection(engine, "head")
 
 
-def test_the_level_revisions_extend_mains_chain() -> None:
+def test_the_level_revisions_follow_the_saved_input_index() -> None:
     config = Config()
     config.set_main_option("script_location", os.path.join("omnigent", "db", "migrations"))
     script = ScriptDirectory.from_config(config)
@@ -137,7 +137,7 @@ def test_a_fresh_database_reaches_one_head(fresh_database: tuple[str, sa.Engine]
 
 @pytest.mark.parametrize("deployed", [_BEFORE_SAVED_INPUTS, _SAVED_INPUTS])
 def test_each_deployed_revision_upgrades_to_one_head(engine: sa.Engine, deployed: str) -> None:
-    """A database at main's head, or at its parent from before the saved-input index."""
+    """A database at the saved-input index, or at its parent from before it."""
     _migrate_on_one_connection(engine, _BEFORE_SAVED_INPUTS, downgrade=True)
     if deployed != _BEFORE_SAVED_INPUTS:
         _migrate_on_one_connection(engine, deployed)
@@ -150,7 +150,7 @@ def test_each_deployed_revision_upgrades_to_one_head(engine: sa.Engine, deployed
     assert set(_GRANTS) <= _grants(engine)
 
 
-def test_downgrade_to_mains_head_keeps_its_schema(engine: sa.Engine) -> None:
+def test_downgrade_to_the_saved_input_index_keeps_its_schema(engine: sa.Engine) -> None:
     commenter = (0, "commenter@example.com", 5)
     _insert(engine, [*_GRANTS, commenter])
 
@@ -159,7 +159,7 @@ def test_downgrade_to_mains_head_keeps_its_schema(engine: sa.Engine) -> None:
     assert _INDEX not in _indexes(engine, _TABLE)
     assert _grants(engine) == {*_GRANTS, commenter}
 
-    # Leaving the comment level demotes its grants to read; main's schema stays.
+    # Leaving the comment level demotes its grants to read; the earlier schema stays.
     reader = (0, "commenter@example.com", 1)
     _migrate_on_one_connection(engine, _SAVED_INPUTS, downgrade=True)
     assert _versions(engine) == {_SAVED_INPUTS}
