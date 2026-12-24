@@ -6262,6 +6262,53 @@ def test_only_a_continuation_keeps_the_shared_workspace_files(
     assert forked.share_workspace_files is continue_source
 
 
+def test_update_conversation_sharing_disabled_round_trips(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A session's refusal of new shares persists as a two-state flag, off by default."""
+    conv_id = conversation_store.create_conversation().id
+    created = conversation_store.get_conversation(conv_id)
+    assert created is not None
+    assert created.sharing_disabled is False
+
+    disabled = conversation_store.update_conversation(conv_id, sharing_disabled=True)
+    assert disabled is not None
+    assert disabled.sharing_disabled is True
+    reloaded = conversation_store.get_conversation(conv_id)
+    assert reloaded is not None
+    assert reloaded.sharing_disabled is True
+
+    # None leaves it on, and it does not touch the file-sharing opt-in.
+    untouched = conversation_store.update_conversation(conv_id, title="renamed")
+    assert untouched is not None
+    assert untouched.sharing_disabled is True
+    assert untouched.share_workspace_files is False
+
+    enabled = conversation_store.update_conversation(conv_id, sharing_disabled=False)
+    assert enabled is not None
+    assert enabled.sharing_disabled is False
+    reloaded = conversation_store.get_conversation(conv_id)
+    assert reloaded is not None
+    assert reloaded.sharing_disabled is False
+
+
+@pytest.mark.parametrize("continue_source", [True, False])
+def test_only_a_continuation_keeps_refusing_new_shares(
+    conversation_store: SqlAlchemyConversationStore, continue_source: bool
+) -> None:
+    """A continuation is the same chat, so it refuses shares as its source does; a fork is new."""
+    source = conversation_store.create_conversation(host_id=uuid.uuid4().hex, workspace="/work")
+    conversation_store.update_conversation(source.id, sharing_disabled=True)
+
+    fork = conversation_store.fork_conversation(
+        source.id, copy_items=False, continue_source=continue_source
+    )
+
+    forked = conversation_store.get_conversation(fork.id)
+    assert forked is not None
+    assert forked.sharing_disabled is continue_source
+
+
 def test_set_host_id_no_workspace_fails_when_row_has_none(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:

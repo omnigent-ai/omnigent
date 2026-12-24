@@ -66,6 +66,7 @@ from omnigent.server.schemas import (
 )
 from omnigent.server.session_sharing import (
     require_public_grant_allowed,
+    require_session_sharing_enabled,
     require_sharing_mode_allows_grant,
 )
 from omnigent.spec.types import (
@@ -135,9 +136,17 @@ def register_permissions_routes(
             401 if unauthenticated.
         """
         user_id = _require_user(request, auth_provider)
-        await _require_access(
-            user_id, session_id, LEVEL_MANAGE, permission_store, conversation_store
+        # The access check's read of the session also gives the session's own setting.
+        session = await _require_access(
+            user_id,
+            session_id,
+            LEVEL_MANAGE,
+            permission_store,
+            conversation_store,
+            read_conversation=True,
         )
+        if session is not None:
+            require_session_sharing_enabled(session.sharing_disabled)
         # Server-wide sharing policy (see SharingMode), for new grants only. Runs off
         # the event loop in every mode: the mode callable can read a file, and
         # RESTRICTED_READ_ONLY also loads the session's workspace from the store.

@@ -439,6 +439,8 @@ export interface Session {
    * file surfaces for a view-only viewer.
    */
   shareWorkspaceFiles?: boolean;
+  /** Whether the session refuses new shares; shares made earlier can still be removed. */
+  sharingDisabled?: boolean;
   /** Model context window size in tokens as looked up server-side. */
   contextWindow?: number | null;
   /**

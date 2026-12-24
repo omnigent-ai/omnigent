@@ -14831,6 +14831,12 @@
             "title": "Share Workspace Files",
             "type": "boolean"
           },
+          "sharing_disabled": {
+            "default": false,
+            "description": "Whether the session refuses new shares. `False` by default. The web share dialog reads this to say so instead of offering a share the server would refuse.",
+            "title": "Sharing Disabled",
+            "type": "boolean"
+          },
           "side_chat_allowed": {
             "anyOf": [
               {
@@ -18189,6 +18195,18 @@
             ],
             "description": "Opt-in that lets people with *view* (read-only) access browse the session's workspace files. `True` turns sharing on, `False` turns it off (back to edit-only, the default), `None` leaves it unchanged. Manage-gated \u2014 it sits with the grant/revoke and public-access controls that decide who can see the session. Never widens absolute-path browsing, which stays owner-only.",
             "title": "Share Workspace Files"
+          },
+          "sharing_disabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`True` makes the session refuse new shares, the public one included; `False` lets it be shared again; `None` leaves it unchanged. Shares made earlier stay and can still be revoked. Manage-gated, like the other sharing controls.",
+            "title": "Sharing Disabled"
           },
           "silent": {
             "default": false,

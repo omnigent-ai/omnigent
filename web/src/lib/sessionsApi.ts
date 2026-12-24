@@ -219,6 +219,8 @@ interface SessionResponseWire {
   subagent_routing_override?: "on" | "off" | null;
   /** Owner opt-in: view-level collaborators may browse workspace files. */
   share_workspace_files?: boolean;
+  /** The session refuses new shares. */
+  sharing_disabled?: boolean;
   context_window?: number | null;
   last_total_tokens?: number | null;
   usage_included?: boolean;
@@ -424,6 +426,7 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     costControlModeOverride: wire.cost_control_mode_override,
     subagentRoutingOverride: wire.subagent_routing_override,
     shareWorkspaceFiles: wire.share_workspace_files ?? false,
+    sharingDisabled: wire.sharing_disabled ?? false,
     contextWindow: wire.context_window,
     lastTotalTokens: wire.last_total_tokens,
     usageIncluded: wire.usage_included ?? true,

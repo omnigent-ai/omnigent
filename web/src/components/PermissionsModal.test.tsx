@@ -280,6 +280,35 @@ describe("PermissionsModal", () => {
     });
   });
 
+  it("offers no new share, only removal, for a session that refuses new shares", async () => {
+    useSessionMock.mockReturnValue({
+      session: sessionWith({ sharingDisabled: true }),
+      isLoading: false,
+      error: null,
+    });
+    listMock.mockResolvedValue(
+      grantList([{ user_id: "bob@example.com", conversation_id: "conv_abc", level: 1 }]),
+    );
+    revokeMock.mockResolvedValue(undefined);
+
+    render(<PermissionsModal sessionId="conv_abc" open={true} onOpenChange={() => {}} />, {
+      wrapper: createWrapper(),
+    });
+
+    await waitFor(() => expect(screen.getByText("bob@example.com")).toBeInTheDocument());
+    expect(screen.getByText(/Sharing is disabled for this session/)).toBeInTheDocument();
+    // Nothing to add a person or the public with.
+    expect(screen.queryByPlaceholderText("alice@example.com")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /invite/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: "General access" })).not.toBeInTheDocument();
+    // The earlier share can still be taken away.
+    fireEvent.click(screen.getByRole("button", { name: /revoke/i }));
+    await waitFor(() => {
+      expect(revokeMock).toHaveBeenCalledWith("conv_abc", "bob@example.com");
+    });
+    expect(grantMock).not.toHaveBeenCalled();
+  });
+
   it("calls revokePermission when the revoke button is clicked", async () => {
     listMock.mockResolvedValue(
       grantList([{ user_id: "bob@example.com", conversation_id: "conv_abc", level: 1 }]),

@@ -1867,6 +1867,7 @@ class ConversationStore(ABC):
         harness_override: str | None = None,
         _unset_harness_override: bool = False,
         share_workspace_files: bool | None = None,
+        sharing_disabled: bool | None = None,
         terminal_launch_args: list[str] | None = None,
         archived: bool | None = None,
         reported_model: str | None = None,
@@ -1916,6 +1917,8 @@ class ConversationStore(ABC):
         :param share_workspace_files: Whether view-level collaborators may
             browse the workspace. ``True`` stores the share, ``False``
             clears it (edit-only again), ``None`` leaves it unchanged.
+        :param sharing_disabled: Whether the session refuses new shares.
+            ``True`` stores it, ``False`` clears it, ``None`` leaves it unchanged.
         :param terminal_launch_args: Per-session native-terminal
             pass-through args, e.g.
             ``["--dangerously-skip-permissions"]``. ``None`` leaves
@@ -1967,6 +1970,7 @@ class ConversationStore(ABC):
         harness_override: str | None = None,
         _unset_harness_override: bool = False,
         share_workspace_files: bool | None = None,
+        sharing_disabled: bool | None = None,
         terminal_launch_args: list[str] | None = None,
         archived: bool | None = None,
         reported_model: str | None = None,

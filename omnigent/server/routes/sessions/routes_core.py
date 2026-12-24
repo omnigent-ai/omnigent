@@ -1194,10 +1194,20 @@ def register_core_routes(
         """
         if permission_store is None:
             return
+        source_grants = await _list_session_grants(source_id)
+        source = await asyncio.to_thread(
+            conversation_store.get_conversation, source_id, label_keys=()
+        )
+        if source is not None and source.sharing_disabled:
+            # A session that refuses new shares gives its continuation none: only the
+            # owner's grant moves, so the continuation stays owned.
+            source_grants = {
+                grantee: level for grantee, level in source_grants.items() if level == LEVEL_OWNER
+            }
         grants = await asyncio.to_thread(
             drop_disallowed_continuation_grants,
             state,
-            await _list_session_grants(source_id),
+            source_grants,
             load_workspace=lambda: workspace,
         )
         for user_id, level in grants.items():
@@ -5091,6 +5101,8 @@ def register_core_routes(
         #   with the same tier that already controls who is granted access
         #   (grant/revoke, public toggle) — the share dialog is manage-gated.
         #   Presence is the signal (the flag's own True/False is the value).
+        #   Refusing new shares (``sharing_disabled``) is the same kind of
+        #   decision, at the same tier.
         # * EDIT — every other field.
         #
         # A higher tier implies the lower ones, so a single check at the
@@ -5110,6 +5122,7 @@ def register_core_routes(
             or _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in (body.labels or {})
         )
         set_share_workspace = "share_workspace_files" in body.model_fields_set
+        set_sharing_disabled = body.sharing_disabled is not None
         # Mute is a per-viewer preference like a pin, so it needs only READ too.
         viewer_preference_only = (
             body.model_fields_set == {"labels"}
@@ -5120,7 +5133,7 @@ def register_core_routes(
             required_level = LEVEL_READ
         elif body.archived is not None or set_project or set_nest or set_launch_args:
             required_level = LEVEL_OWNER
-        elif set_share_workspace:
+        elif set_share_workspace or set_sharing_disabled:
             required_level = LEVEL_MANAGE
         else:
             required_level = LEVEL_EDIT
@@ -6000,6 +6013,9 @@ def register_core_routes(
             # Owner opt-in for workspace-file browsing. Presence is the signal:
             # an omitted field leaves it unchanged; True/False set or clear it.
             share_workspace_files=(body.share_workspace_files if set_share_workspace else None),
+            # Passed only when asked for, so a store written before this setting
+            # existed keeps taking every other update.
+            **({"sharing_disabled": body.sharing_disabled} if set_sharing_disabled else {}),
             terminal_launch_args=terminal_launch_args,
             label_updates=(
                 {EFFORT_RESET_LABEL: "true" if clear_effort else "false"}

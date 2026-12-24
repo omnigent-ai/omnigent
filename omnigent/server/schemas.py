@@ -2620,6 +2620,9 @@ class SessionResponse(BaseModel):
         only. The web share dialog reads this to render the toggle, and the
         rail reads it to decide whether to mount the file surfaces for a
         view-only viewer.
+    :param sharing_disabled: Whether the session refuses new shares. ``False``
+        by default. The web share dialog reads this to say so instead of
+        offering a share the server would refuse.
     :param context_window: The model's context window size in tokens
         as looked up server-side from litellm's registry (or from the
         ``AP_CONTEXT_WINDOW_OVERRIDE`` env var), e.g. ``200_000``.
@@ -2803,6 +2806,7 @@ class SessionResponse(BaseModel):
     cost_control_mode_override: str | None = None
     subagent_routing_override: str | None = None
     share_workspace_files: bool = False
+    sharing_disabled: bool = False
     context_window: int | None = None
     last_total_tokens: int | None = None
     total_cost_usd: float | None = None
@@ -2927,6 +2931,10 @@ class UpdateSessionRequest(BaseModel):
         the grant/revoke and public-access controls that decide who can see
         the session. Never widens absolute-path browsing, which stays
         owner-only.
+    :param sharing_disabled: ``True`` makes the session refuse new shares,
+        the public one included; ``False`` lets it be shared again; ``None``
+        leaves it unchanged. Shares made earlier stay and can still be
+        revoked. Manage-gated, like the other sharing controls.
     :param external_session_id: Runtime-native session id captured
         by a wrapper bridge (e.g. Claude Code's session uuid for
         ``omnigent claude`` sessions). Idempotent on same-value
@@ -2981,6 +2989,7 @@ class UpdateSessionRequest(BaseModel):
     cost_control_mode_override: str | None = None
     subagent_routing_override: str | None = None
     share_workspace_files: bool | None = None
+    sharing_disabled: bool | None = None
     external_session_id: str | None = None
     terminal_launch_args: list[str] | None = None
     archived: bool | None = None
