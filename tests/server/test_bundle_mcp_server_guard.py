@@ -13,8 +13,10 @@ parent's routed host; for an agent replacement, when every session on the row, a
 included, routes to such a machine. That walk runs only with the reject flag on and a caller-owned
 replacing host, pages through the row's sessions, and stops at the first session elsewhere. With
 neither ``reject_unsafe_mcp_servers`` nor ``count_unsafe_mcp_servers`` set, the upload inspects no
-MCP server and resolves no host. The routes read the two gates a host installs with
-``set_bundle_mcp_server_guard_gate``, which default off.
+MCP server and resolves no host. The routes read two gates that default to the
+``OMNIGENT_REJECT_UNSAFE_BUNDLE_MCP_SERVERS`` and ``OMNIGENT_COUNT_UNSAFE_BUNDLE_MCP_SERVERS``
+switches, both off when unset. A host may install its own with
+``set_bundle_mcp_server_guard_gate``.
 """
 
 from __future__ import annotations
@@ -64,6 +66,8 @@ def _multi_tenant_server(monkeypatch: pytest.MonkeyPatch) -> None:
     # The suite's conftest sets the single-user marker; these tests assert the multi-tenant rule
     # unless they set it themselves.
     monkeypatch.delenv(_LOCAL_SINGLE_USER, raising=False)
+    monkeypatch.delenv(bundles.REJECT_UNSAFE_BUNDLE_MCP_SERVERS_ENV, raising=False)
+    monkeypatch.delenv(bundles.COUNT_UNSAFE_BUNDLE_MCP_SERVERS_ENV, raising=False)
 
 
 def _bundle(files: dict[str, bytes]) -> bytes:
@@ -622,12 +626,13 @@ def _gate_off() -> bool:
 
 
 def _replace_agent(stores: _Stores, session_id: str, bundle: bytes, *, reject: bool = True):
-    # The route reads the installed gates; restore the default-off pair afterwards.
+    # The route reads the installed gates; restore the previous pair afterwards.
+    previous = bundles._bundle_mcp_server_gates
     bundles.set_bundle_mcp_server_guard_gate(_gate_on if reject else _gate_off, _gate_off)
     try:
         return _replace_agent_request(stores, session_id, bundle)
     finally:
-        bundles.set_bundle_mcp_server_guard_gate(_gate_off, _gate_off)
+        bundles.set_bundle_mcp_server_guard_gate(*previous)
 
 
 def _replace_agent_request(stores: _Stores, session_id: str, bundle: bytes):
@@ -913,3 +918,55 @@ def test_routes_default_to_off_gates(counter, session_on_host) -> None:
 
     assert response.status_code == 200, response.text
     assert counter.calls == []
+
+
+@pytest.mark.parametrize(
+    ("reject_value", "count_value", "expected"),
+    [
+        (None, None, (False, False)),
+        ("", "", (False, False)),
+        ("0", "false", (False, False)),
+        ("1", None, (True, False)),
+        (None, "true", (False, True)),
+        ("yes", "1", (True, True)),
+    ],
+)
+def test_default_gates_read_the_env_switches(
+    monkeypatch: pytest.MonkeyPatch,
+    reject_value: str | None,
+    count_value: str | None,
+    expected: tuple[bool, bool],
+) -> None:
+    for name, value in (
+        (bundles.REJECT_UNSAFE_BUNDLE_MCP_SERVERS_ENV, reject_value),
+        (bundles.COUNT_UNSAFE_BUNDLE_MCP_SERVERS_ENV, count_value),
+    ):
+        if value is not None:
+            monkeypatch.setenv(name, value)
+
+    assert bundles.bundle_mcp_server_guard_flags() == expected
+
+
+def test_reject_switch_refuses_an_unsafe_replacement(
+    counter, session_on_host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(bundles.REJECT_UNSAFE_BUNDLE_MCP_SERVERS_ENV, "1")
+    stores, session_id = session_on_host(_OTHER_MACHINE)
+
+    response = _replace_agent_request(stores, session_id, _UNSAFE_USER_AGENT_BUNDLE)
+
+    assert response.status_code == 403, response.text
+    assert {call["action"] for call in counter.calls} == {"rejected"}
+
+
+def test_count_switch_counts_an_unsafe_replacement_and_accepts_it(
+    counter, session_on_host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(bundles.COUNT_UNSAFE_BUNDLE_MCP_SERVERS_ENV, "1")
+    stores, session_id = session_on_host(_OTHER_MACHINE)
+
+    response = _replace_agent_request(stores, session_id, _UNSAFE_USER_AGENT_BUNDLE)
+
+    assert response.status_code == 200, response.text
+    assert counter.calls
+    assert {call["action"] for call in counter.calls} == {"allowed"}

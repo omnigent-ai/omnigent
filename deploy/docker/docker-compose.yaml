@@ -71,6 +71,9 @@ services:
       OMNIGENT_SEEDED_AGENTS:
       # "1" hides USD cost in the session view; token counts stay. See README.
       OMNIGENT_HIDE_COST: "${OMNIGENT_HIDE_COST:-}"
+      # "1" checks MCP servers in uploaded bundles; see .env.example.
+      OMNIGENT_COUNT_UNSAFE_BUNDLE_MCP_SERVERS:
+      OMNIGENT_REJECT_UNSAFE_BUNDLE_MCP_SERVERS:
       # Anchor the server's data dir on the persistent volume so
       # file-backed operator config survives container restarts:
       # the admin roster (/data/admins) and allowed-domains file

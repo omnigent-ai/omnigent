@@ -29,7 +29,7 @@ from sqlalchemy.exc import IntegrityError
 from omnigent.db.utils import generate_agent_id, uploaded_agent_id
 from omnigent.errors import SESSION_AGENT_BUNDLE_MISSING_MESSAGE, ErrorCode, OmnigentError
 from omnigent.inner.datamodel import OSEnvSpec
-from omnigent.server.auth import local_single_user_enabled
+from omnigent.server.auth import env_var_is_truthy, local_single_user_enabled
 from omnigent.spec import AgentSpec, ExtractionError, ToolRuntime, is_omnigent_yaml, load, parse
 from omnigent.spec.parser import _url_authority_references_env
 from omnigent.util.ssrf import host_is_internal
@@ -389,13 +389,24 @@ def _unsafe_bundle_mcp_servers_counter():
     )
 
 
-def _gate_off() -> bool:
-    return False
+REJECT_UNSAFE_BUNDLE_MCP_SERVERS_ENV = "OMNIGENT_REJECT_UNSAFE_BUNDLE_MCP_SERVERS"
+COUNT_UNSAFE_BUNDLE_MCP_SERVERS_ENV = "OMNIGENT_COUNT_UNSAFE_BUNDLE_MCP_SERVERS"
 
 
-# The host installs the two rollout gates: ``reject`` refuses an unsafe declaration and ``count``
-# only counts it. Both default off, so no upload walks its MCP servers until a host installs them.
-_bundle_mcp_server_gates: tuple[Callable[[], bool], Callable[[], bool]] = (_gate_off, _gate_off)
+def _reject_gate_from_env() -> bool:
+    return env_var_is_truthy(REJECT_UNSAFE_BUNDLE_MCP_SERVERS_ENV)
+
+
+def _count_gate_from_env() -> bool:
+    return env_var_is_truthy(COUNT_UNSAFE_BUNDLE_MCP_SERVERS_ENV)
+
+
+# ``reject`` refuses an unsafe declaration and ``count`` only counts it. Both read their env
+# switch on each upload and default off; a host may install its own gates instead.
+_bundle_mcp_server_gates: tuple[Callable[[], bool], Callable[[], bool]] = (
+    _reject_gate_from_env,
+    _count_gate_from_env,
+)
 
 
 def set_bundle_mcp_server_guard_gate(
