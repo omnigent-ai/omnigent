@@ -528,8 +528,8 @@ def test_managed_list_batches_distinct_documents(
             ownership = request_managed_tasks(request, page_tasks)
     finally:
         event.remove(Engine, "before_cursor_execute", record_parameters)
-    # Past the cap ownership isn't read, so a rule watcher there is unverified.
-    assert ownership == {owned[0][0].id: owned[0][1], beyond.id: UNVERIFIED_OWNER}
+    assert ownership == {owned[0][0].id: owned[0][1]}
+    assert beyond.id not in ownership
     responses = [
         _to_response(
             task, shareable=False, hide_trigger_rrule=False, managed_by=ownership.get(task.id)
@@ -537,7 +537,7 @@ def test_managed_list_batches_distinct_documents(
         for task in page_tasks
     ]
     assert len(responses) == len(page_tasks) == MAX_MANAGED_LOOKUPS + 1
-    assert responses[-1]["id"] == beyond.id and responses[-1]["managed_by"] == UNVERIFIED_OWNER
+    assert responses[-1]["id"] == beyond.id and responses[-1]["managed_by"] is None
     assert owned[1][1]["connection_id"].encode() not in parameters
     capped_reads = [
         sql for sql in capped_statements if not sql.lstrip().upper().startswith("PRAGMA")
@@ -558,7 +558,8 @@ def test_managed_list_batches_distinct_documents(
             mixed_ownership = request_managed_tasks(request, [*ordinary, beyond])
     finally:
         event.remove(Engine, "before_cursor_execute", record_parameters)
-    assert mixed_ownership == {owned[0][0].id: owned[0][1], beyond.id: UNVERIFIED_OWNER}
+    assert mixed_ownership == {owned[0][0].id: owned[0][1]}
+    assert beyond.id not in mixed_ownership
     assert owned[1][1]["connection_id"].encode() not in parameters
     mixed_reads = [
         sql for sql in mixed_statements if not sql.lstrip().upper().startswith("PRAGMA")

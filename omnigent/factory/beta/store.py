@@ -568,14 +568,14 @@ def _opened(stored: bytes, *, domain: str = FACTORY_ENVELOPE_DOMAIN) -> dict[str
         return None
 
 
-def _readable(stored: bytes) -> dict[str, Any]:
+def _readable(stored: bytes, *, max_decoded_bytes: int | None = None) -> dict[str, Any]:
     """The stored payload, or ``{}`` when it's damaged for good.
 
     :raises EnvelopeCipherUnavailableError: When it's encrypted and can't be opened now,
         so nothing is known about it yet.
     """
     try:
-        return _payload(stored)
+        return _payload(stored, max_decoded_bytes=max_decoded_bytes)
     except EnvelopeCipherUnavailableError:
         raise
     except _UNREADABLE:
@@ -713,6 +713,8 @@ def _doc_pk(workspace: int, project: str, code: int, key: bytes) -> tuple[Any, .
 
 
 _RAW_DOC_PAYLOAD = type_coerce(SqlBetaFactoryDoc.payload, LargeBinary)
+#: Each document kind's decoded limit, by stored kind code.
+DECODED_LIMITS = {kind.code: kind.max_decoded_bytes for kind in DOC_KINDS.values()}
 _DOC_COLUMNS = (
     SqlBetaFactoryDoc.doc_key,
     _RAW_DOC_PAYLOAD,
@@ -733,8 +735,10 @@ def _locked_payload(session: Session, pk: tuple[Any, ...]) -> dict[str, Any] | N
 
     :raises EnvelopeCipherUnavailableError: When the payload can't be opened now.
     """
-    row = session.execute(select(_RAW_DOC_PAYLOAD).where(*pk).with_for_update()).first()
-    return None if row is None else _readable(row[0])
+    row = session.execute(
+        select(_RAW_DOC_PAYLOAD, SqlBetaFactoryDoc.kind).where(*pk).with_for_update()
+    ).first()
+    return None if row is None else _readable(row[0], max_decoded_bytes=DECODED_LIMITS.get(row[1]))
 
 
 class SqlAlchemyBetaFactoryStore:
@@ -1325,7 +1329,7 @@ class SqlAlchemyBetaFactoryStore:
             row = session.execute(select(_RAW_DOC_PAYLOAD).where(*pk).with_for_update()).first()
             reserved_payload = payload
             if row is not None:
-                current = _readable(row[0])
+                current = _readable(row[0], max_decoded_bytes=spec.max_decoded_bytes)
                 replacement = reopen(current) if reopen is not None and current else None
                 if replacement is None:
                     return DocReservation(created=False, existing=current)

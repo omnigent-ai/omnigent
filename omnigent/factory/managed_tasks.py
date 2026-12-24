@@ -149,21 +149,18 @@ def request_managed_tasks(request: Any, tasks: list[Any]) -> dict[str, dict[str,
     skipped = len(tasks) - len(candidates)
     if skipped:
         _logger.warning("Factory ownership candidate limit: %d tasks not examined", skipped)
-    unverified = unverified_rule_watchers(
-        [task for task in tasks[MAX_MANAGED_LOOKUPS:] if factory.enabled_for(task.user_id)]
-    )
     selected = [
         task
         for task in candidates
         if watcher_target(task.prompt) is not None and factory.enabled_for(task.user_id)
     ]
     if not selected:
-        return unverified
+        return {}
     if not factory.beta_ready():
-        return {**unverified_rule_watchers(selected), **unverified}
+        return unverified_rule_watchers(selected)
     from omnigent.factory.beta.watcher_ownership import resolve_managed_tasks
 
-    return {**resolve_managed_tasks(factory, selected), **unverified}
+    return resolve_managed_tasks(factory, selected)
 
 
 def managed_task_header_message(prompt: str, operation: str) -> str | None:

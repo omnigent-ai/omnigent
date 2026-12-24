@@ -20,7 +20,7 @@ from omnigent.db.envelope import (
 )
 from omnigent.factory.beta.connection_rules import ConnectionRule
 from omnigent.factory.beta.kinds import DOC_KINDS
-from omnigent.factory.beta.store import BetaStoreError, _open_page
+from omnigent.factory.beta.store import DECODED_LIMITS, BetaStoreError, _open_page
 from omnigent.factory.managed_tasks import (
     UNVERIFIED,
     WatcherTarget,
@@ -42,10 +42,6 @@ OWNERSHIP_READ_ERRORS = (
     EnvelopeWorkspaceError,
     json.JSONDecodeError,
 )
-
-
-# Each watcher document kind's decoded limit, by stored kind code.
-_DECODED_LIMITS = {kind.code: kind.max_decoded_bytes for kind in DOC_KINDS.values()}
 
 
 def management_documents(
@@ -86,7 +82,7 @@ def management_documents(
         payloads = _open_page(
             current_workspace_id(),
             [row[3] for row in rows],
-            max_decoded_bytes=[_DECODED_LIMITS.get(row[1]) for row in rows],
+            max_decoded_bytes=[DECODED_LIMITS.get(row[1]) for row in rows],
         )
         for (project, kind, key, _), payload in zip(rows, payloads, strict=True):
             documents[(project, kind, key)] = payload
