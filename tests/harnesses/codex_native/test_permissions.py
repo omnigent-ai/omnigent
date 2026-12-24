@@ -34,6 +34,12 @@ class _Client:
         return self.response
 
 
+@pytest.fixture(autouse=True)
+def fast_late_card_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep card-resolution polls quick for tests that start past the startup window."""
+    monkeypatch.setattr(permissions, "_LATE_CARD_POLL_INTERVAL_S", 0.01)
+
+
 def test_parse_hook_review_screen_with_options_and_count() -> None:
     prompt = parse_codex_hook_review_prompt(HOOK_REVIEW_SCREEN)
     assert prompt is not None
@@ -356,3 +362,69 @@ async def test_review_after_the_startup_window_still_gets_a_card(
     assert len(cards) == 1
     assert "3 new or changed hooks" in cards[0]["message"]
     assert terminal.sent == ["Down", "Enter"]
+
+
+async def test_retrust_that_never_answers_times_out_to_a_card(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A re-trust that never returns does not stall the mirror; the card goes up instead.
+
+    The card then covers the menu as shown, since no re-trust result is known.
+    """
+    monkeypatch.setattr(permissions, "_RETRUST_TIMEOUT_S", 0.01)
+    never_answers = asyncio.Event()
+
+    async def retrust() -> list[str]:
+        await never_answers.wait()
+        return []
+
+    terminal = HookReviewTerminal(HOOK_REVIEW_SCREEN)
+    client = _Client(httpx.Response(200, json={"action": "accept"}))
+    await run_hook_review_mirror_until(
+        terminal.answered.is_set,
+        client=client,  # type: ignore[arg-type]
+        session_id="conv_test",
+        terminal=terminal,  # type: ignore[arg-type]
+        poll_interval_s=0.01,
+        retrust=retrust,
+    )
+
+    cards = [
+        payload for url, payload in client.posts if url.endswith("/native-permission-request")
+    ]
+    assert len(cards) == 1
+    assert "3 new or changed hooks" in cards[0]["message"]
+    assert terminal.sent == ["Down", "Enter"]
+
+
+async def test_review_gone_after_a_failed_key_press_gets_no_card() -> None:
+    """
+    Nothing is left untrusted, the key press fails, and the menu then closes.
+
+    The runner must not mirror the stale menu as a card. The next pass re-reads
+    the screen, finds it closed, and posts nothing.
+    """
+
+    class RefusedKeysTerminal(HookReviewTerminal):
+        async def send(self, *, keys: str) -> dict[str, str]:
+            self.sent.append(keys)
+            return {"error": "key not delivered"}
+
+    async def nothing_untrusted() -> list[str]:
+        return []
+
+    terminal = RefusedKeysTerminal(HOOK_REVIEW_SCREEN, HOOK_REVIEW_SCREEN, "Codex is ready")
+    client = _Client(httpx.Response(200, json={"action": "accept"}))
+    await run_hook_review_mirror_until(
+        lambda: terminal.reads >= 4,
+        client=client,  # type: ignore[arg-type]
+        session_id="conv_test",
+        terminal=terminal,  # type: ignore[arg-type]
+        poll_interval_s=0.01,
+        retrust=nothing_untrusted,
+    )
+
+    cards = [url for url, _ in client.posts if url.endswith("/native-permission-request")]
+    assert cards == []
+    assert terminal.sent == ["Down"]

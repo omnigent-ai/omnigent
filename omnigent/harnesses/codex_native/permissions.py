@@ -26,6 +26,10 @@ _POLL_INTERVAL_S = 0.75
 # The screen is polled every _POLL_INTERVAL_S only this long after launch; each
 # poll is a terminal capture, so later reviews wait for the pane's quiet edge.
 _STARTUP_OBSERVATION_WINDOW_S = 60.0
+# A card posted after the window is watched for resolution at this slower rate.
+_LATE_CARD_POLL_INTERVAL_S = 2.0
+# Bounds the re-trust round trip; an app-server that never answers must not stall the mirror.
+_RETRUST_TIMEOUT_S = 15.0
 _SELECTION_POLL_S = 0.05
 _SELECTION_POLLS = 10
 _HOOK_COUNT_RE = re.compile(r"(?im)^\s*(\d+)\s+(?:hook is|hooks are)\s+new\s+or\s+changed\.")
@@ -313,12 +317,12 @@ async def _select_hook_review_action(
 async def _retrust_for_review(
     retrust: Callable[[], Awaitable[list[str]]], session_id: str
 ) -> list[str] | None:
-    """Re-run trust for hooks that appeared after startup; ``None`` when that attempt failed."""
+    """Re-run trust for hooks that appeared after startup; ``None`` when it failed or timed out."""
     try:
-        return await retrust()
+        return await asyncio.wait_for(retrust(), timeout=_RETRUST_TIMEOUT_S)
     except Exception:
         _logger.warning(
-            "codex hook re-trust before the review card failed; session=%s",
+            "codex hook re-trust before the review card failed or timed out; session=%s",
             session_id,
             exc_info=True,
         )
@@ -372,11 +376,14 @@ async def supervise_codex_hook_review_mirror(
             if retrust is not None and not already_answered:
                 still_untrusted = await _retrust_for_review(retrust, session_id)
                 if still_untrusted is not None and not still_untrusted:
+                    # Nothing is left to trust, so answer in the terminal. Whatever
+                    # the key press did, the next pass re-reads the screen and decides;
+                    # a review still showing then gets its card without another re-trust.
                     answered_without_card = prompt
-                    if await _select_hook_review_action(terminal, prompt, "accept", session_id):
-                        await asyncio.sleep(poll_interval_s)
-                        continue
-                elif still_untrusted:
+                    await _select_hook_review_action(terminal, prompt, "accept", session_id)
+                    await asyncio.sleep(poll_interval_s)
+                    continue
+                if still_untrusted:
                     card_message = hook_review_message(len(still_untrusted))
 
             # Only the terminal can end a review. A finished request (including a
@@ -395,7 +402,11 @@ async def supervise_codex_hook_review_mirror(
                 )
                 try:
                     while True:
-                        await asyncio.sleep(poll_interval_s)
+                        await asyncio.sleep(
+                            poll_interval_s
+                            if loop.time() < deadline
+                            else _LATE_CARD_POLL_INTERVAL_S
+                        )
                         screen = await _read_screen(terminal)
                         if screen is not None and not prompt.same_review(
                             parse_codex_hook_review_prompt(screen)

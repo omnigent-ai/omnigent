@@ -3409,8 +3409,8 @@ class CodexNativeAppServer:
             write fails; the caller decides the fallback.
         """
         client = self._transient_trust_client()
-        await client.connect()
         try:
+            await client.connect()
             return await trust_all_codex_hooks(client.request, cwd=str(self.cwd))
         finally:
             await client.close()
