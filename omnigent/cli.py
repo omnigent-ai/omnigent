@@ -1709,6 +1709,53 @@ def _create_artifact_store(location: str) -> Any:  # type: ignore[explicit-any] 
     return LocalArtifactStore(location)
 
 
+# ``--agent`` registers a server agent, whose bundle every runner loading it receives as written,
+# including the runner of a user who starts a session on it. Literal MCP credentials are logged
+# (omnigent.spec.literal_credentials.LOG_PREFIX); setting this variable to 1 skips an agent with a
+# high-confidence finding (a URL password, or a credential-named value shaped like a token).
+REFUSE_OPERATOR_MCP_LITERAL_CREDENTIALS_ENV = "OMNIGENT_REFUSE_OPERATOR_MCP_LITERAL_CREDENTIALS"
+
+
+def _check_operator_mcp_literal_credentials(bundle_dir: Path, agent_name: str) -> str | None:
+    """Logs literal MCP credentials in the agent at *bundle_dir*; returns why to skip it, if any.
+
+    With the refusal switch on, only high-confidence findings refuse, and only this agent: the
+    caller skips it and keeps registering the others. A check that fails only warns, unless the
+    switch is on, so the default count-only mode never stops an agent from registering.
+
+    :param bundle_dir: The agent's materialized bundle directory.
+    :param agent_name: The agent's name, for the log line.
+    :returns: The refusal reason, or ``None`` when the agent may register.
+    """
+    from omnigent.spec import load
+    from omnigent.spec.literal_credentials import report_literal_credentials
+
+    enforced = os.environ.get(REFUSE_OPERATOR_MCP_LITERAL_CREDENTIALS_ENV, "").strip() == "1"
+    try:
+        raw_spec = load(bundle_dir, expand_env=False)
+        findings = report_literal_credentials(raw_spec, agent_name, enforced=enforced)
+    except Exception as exc:  # noqa: BLE001 - a count-only check must not stop registration
+        failure = (
+            f"the literal MCP credential check for agent {agent_name!r} failed"
+            f" ({type(exc).__name__})"
+        )
+        if enforced:
+            return failure
+        click.echo(f"  warning: {failure}", err=True)
+        return None
+    refused = [finding for finding in findings if finding.high_confidence]
+    if not enforced or not refused:
+        return None
+    hint = "use a ${VAR} reference in url, headers or env instead"
+    if any(finding.field == "args" for finding in refused):
+        # stdio args reach the server as written, so a ${VAR} there is never expanded.
+        hint += "; move a credential in args to env, which is expanded"
+    return (
+        f"agent {agent_name!r} writes an MCP credential literally "
+        f"({', '.join(f'{f.server}.{f.field}' for f in refused)}); {hint}"
+    )
+
+
 def _preregister_agent(  # type: ignore[explicit-any]  # agent_store / artifact_store / agent_cache typed Any to avoid import cycle
     agent_source: Path,
     agent_store: Any,
@@ -1766,6 +1813,15 @@ def _preregister_agent(  # type: ignore[explicit-any]  # agent_store / artifact_
         # Validate via the materialized directory directly — cheaper
         # than round-tripping through extract.
         spec = load(bundle_dir)
+        if spec.name is not None:
+            refusal = _check_operator_mcp_literal_credentials(bundle_dir, spec.name)
+            if refusal is not None:
+                click.echo(
+                    f"  error: {refusal}; skipping {agent_source}"
+                    " (an earlier registration of this agent, if any, stays in use)",
+                    err=True,
+                )
+                return None
 
     if spec.name is None:
         click.echo(f"  warning: {agent_source} has no name, skipping")
