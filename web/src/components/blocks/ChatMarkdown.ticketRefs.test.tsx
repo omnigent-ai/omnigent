@@ -99,8 +99,10 @@ function renderChat({
   text = MESSAGE,
   shared = false,
   sideChat = false,
+  separatePanes = false,
 } = {}) {
   client.setQueryData(["session", "chat-a"], { projectId });
+  if (separatePanes) client.setQueryData(["session", "chat-b"], { projectId });
   client.setQueryData(
     ["projects"],
     shared
@@ -129,11 +131,26 @@ function renderChat({
                 />
               ) : (
                 <BlockRenderer
-                  items={[{ kind: "text", itemId: "reply-a", text, final: true }]}
+                  items={[
+                    {
+                      kind: "text",
+                      itemId: "reply-a",
+                      text: separatePanes ? "Check T-5." : text,
+                      final: true,
+                    },
+                  ]}
                   sessionStatus="idle"
                 />
               ))}
           </FactoryTicketLinksProvider>
+          {separatePanes && (
+            <FactoryTicketLinksProvider sessionId="chat-b">
+              <BlockRenderer
+                items={[{ kind: "text", itemId: "reply-b", text: "Check T-6.", final: true }]}
+                sessionStatus="idle"
+              />
+            </FactoryTicketLinksProvider>
+          )}
           <Location />
         </MemoryRouter>
       </CapabilitiesProvider>
@@ -196,21 +213,28 @@ it("uses the side chat's project instead of its parent's Factory scope", async (
   expect(requests).toEqual([]);
 });
 
-it("updates settled replies when Factory turns on and off", async () => {
-  const view = renderChat({ enabled: false });
-  expect(screen.queryAllByRole("link")).toHaveLength(0);
-  await act(async () => {
-    client.setQueryData(["projects"], [{ id: "project-a", factory_enabled: true }]);
-  });
-  expect(await screen.findByRole("link", { name: "T-5" })).toHaveAttribute(
-    "href",
-    "/projects/project-a/T-5",
-  );
-  expect(requests).toEqual([]);
-  view.setFactoryAvailable(false);
-  expect(screen.queryAllByRole("link")).toHaveLength(0);
-  expect(requests).toEqual([]);
-});
+it.each(["project", "server"])(
+  "updates settled replies when the %s Factory gate turns off",
+  async (gate) => {
+    const view = renderChat({ enabled: false });
+    expect(screen.queryAllByRole("link")).toHaveLength(0);
+    await act(async () => {
+      client.setQueryData(["projects"], [{ id: "project-a", factory_enabled: true }]);
+    });
+    expect(await screen.findByRole("link", { name: "T-5" })).toHaveAttribute(
+      "href",
+      "/projects/project-a/T-5",
+    );
+    expect(requests).toEqual([]);
+    if (gate === "project")
+      await act(async () => {
+        client.setQueryData(["projects"], [{ id: "project-a", factory_enabled: false }]);
+      });
+    else view.setFactoryAvailable(false);
+    await waitFor(() => expect(screen.queryAllByRole("link")).toHaveLength(0));
+    expect(requests).toEqual([]);
+  },
+);
 
 it.each([
   { enabled: false },
@@ -405,20 +429,25 @@ it("consumes repeated clicks as one pending navigation and one history entry", a
   ]);
 });
 
-it.each(["T-5", "T-6"])(
-  "honors the latest link activation when %s resolves first",
-  async (first) => {
+it.each([
+  { first: "T-5", separatePanes: false },
+  { first: "T-6", separatePanes: false },
+  { first: "T-5", separatePanes: true },
+])(
+  "honors the latest link activation when $first resolves first (separate panes: $separatePanes)",
+  async ({ first, separatePanes }) => {
     const releases = { "T-5": holdNumber("T-5"), "T-6": holdNumber("T-6") };
-    renderChat();
+    renderChat({ separatePanes });
     fireEvent.click(screen.getByRole("link", { name: "T-5" }));
     fireEvent.click(screen.getByRole("link", { name: "T-6" }));
     const second = first === "T-5" ? "T-6" : "T-5";
     await act(async () => {
       releases[first as keyof typeof releases]();
     });
-    expect(screen.getByTestId("location")).toHaveTextContent(
-      first === "T-5" ? "/c/chat-a" : "/projects/project-a/T-6",
-    );
+    if (!separatePanes)
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        first === "T-5" ? "/c/chat-a" : "/projects/project-a/T-6",
+      );
     await act(async () => {
       releases[second]();
     });
@@ -429,6 +458,7 @@ it.each(["T-5", "T-6"])(
       `${PROJECT}/tickets/${first === "T-5" ? "ticket-a" : "ticket-b"}`,
       `${PROJECT}/factory`,
       `${PROJECT}/tickets/${second === "T-5" ? "ticket-a" : "ticket-b"}`,
+      ...(separatePanes ? [`${PROJECT}/factory`] : []),
     ]);
   },
 );

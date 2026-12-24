@@ -101,13 +101,15 @@ fingerprint omit this optional section and keep the ordinary panel available.
 In main and side chats, `T-<number>` in an assistant message links to the session's
 Factory project. Hover or keyboard focus loads the ticket's title, stage and
 assignee. A normal click or Enter waits for the lookup before opening the ticket.
-Modified and middle clicks are available after the lookup finishes. An unknown
+Modified and middle clicks before the summary loads do nothing; after the lookup
+finishes they use the browser's normal behavior. An unknown
 number says `No ticket T-<number> in this project` and stays in the chat. Other
 chats and user messages keep plain references. Code, authored links and URL text
 stay unchanged.
 
-Switching routes, closing the message or activating another ticket cancels the
-older pending navigation. Repeated clicks during a lookup create one history entry.
+Switching routes, closing the message or activating another ticket in any chat
+pane on screen cancels the older pending navigation. Repeated clicks during a
+lookup create one history entry.
 
 ## Driving it with the repro environment
 

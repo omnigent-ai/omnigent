@@ -7,7 +7,6 @@ import {
   useRef,
   useState,
   type MouseEvent,
-  type MutableRefObject,
   type ReactNode,
 } from "react";
 import { useProjects } from "@/hooks/useConversations";
@@ -34,10 +33,12 @@ const SUMMARY_QUERY_OPTIONS = {
   refetchOnReconnect: false,
 } as const;
 
+// Main and side chats share navigation even though their summary caches are separate.
+let latestActivation: symbol | null = null;
+
 const FactoryTicketLinksContext = createContext<{
   projectId: string;
   summaries: QueryClient;
-  latestActivation: MutableRefObject<symbol | null>;
 } | null>(null);
 
 export function FactoryTicketLinksProvider({
@@ -61,9 +62,8 @@ export function FactoryTicketLinksProvider({
   const enabled = project?.factory_enabled ?? settings.data?.enabled;
   // Keep summaries across message unmounts and chat switches; their keys include the project.
   const [summaries] = useState(() => new QueryClient());
-  const latestActivation = useRef<symbol | null>(null);
   const value = useMemo(
-    () => (projectId && enabled === true ? { projectId, summaries, latestActivation } : null),
+    () => (projectId && enabled === true ? { projectId, summaries } : null),
     [projectId, enabled, summaries],
   );
   return (
@@ -147,7 +147,7 @@ export function FactoryTicketLink({ reference }: { reference: string }) {
       return;
     }
     const intent = Symbol();
-    scope.latestActivation.current = intent;
+    latestActivation = intent;
     if (missing) {
       event.preventDefault();
       return;
@@ -169,7 +169,7 @@ export function FactoryTicketLink({ reference }: { reference: string }) {
           primary &&
           result.kind !== "missing" &&
           currentLocation.current === activatedAt &&
-          scope.latestActivation.current === intent
+          latestActivation === intent
         )
           void navigate(path);
       });

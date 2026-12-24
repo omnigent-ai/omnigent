@@ -23,6 +23,7 @@ describe("Factory ticket references", () => {
     ["example.com/T-5 and T-6", ["T-6"]],
     ["<code>T-5</code> T-6", ["T-6"]],
     ['<a href="https://example.com">T-5</a> T-6', ["T-6"]],
+    ["<kbd>T-5</kbd> <samp>T-6</samp> <pre>T-7</pre> T-8", ["T-8"]],
     ["[T-5](https://example.com/T-6) T-7", ["T-7"]],
     ["[T-5][docs]\n\n[docs]: https://example.com", []],
   ])("matches only prose references in %s", (markdown, expected) => {
