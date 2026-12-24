@@ -73,6 +73,11 @@ def test_merge_fields_shape_state_and_auto_merge() -> None:
     assert github._merge_fields({"autoMergeRequest": {"enabledBy": None}}) == {
         "auto_merge": {"merge_method": None, "enabled_by": None, "enabled_at": None}
     }
+    assert github._merge_fields({"reviewDecision": "review_required"}) == {
+        "review_decision": "REVIEW_REQUIRED"
+    }
+    # gh reports "" for a PR no review rule applies to.
+    assert github._merge_fields({"reviewDecision": ""}) == {"review_decision": None}
     # A field an older gh dropped stays out of the payload.
     assert github._merge_fields({}) == {}
 
@@ -104,14 +109,23 @@ def test_both_read_paths_report_merge_state(monkeypatch: pytest.MonkeyPatch, pat
     assert info["pr"]["auto_merge"] is None
 
 
-def test_an_old_gh_without_merge_fields_keeps_the_pr(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "refused, shaped",
+    [
+        ("mergeStateStatus", {"auto_merge": None, "review_decision": None}),
+        ("reviewDecision", {"merge_state_status": None, "auto_merge": None}),
+    ],
+)
+def test_an_old_gh_without_merge_fields_keeps_the_pr(
+    monkeypatch: pytest.MonkeyPatch, refused: str, shaped: dict[str, None]
+) -> None:
     calls: list[list[str]] = []
 
     def gh(argv: list[str], **_kwargs: object) -> tuple[int, str, str]:
         calls.append(argv)
         fields = argv[-1].split(",")
-        if "mergeStateStatus" in fields:
-            return 1, "", 'Unknown JSON field: "mergeStateStatus"\nAvailable fields:\n  title'
+        if refused in fields:
+            return 1, "", f'Unknown JSON field: "{refused}"\nAvailable fields:\n  title'
         return 0, json.dumps(dict.fromkeys(fields) | {"title": "t"}), ""
 
     monkeypatch.setattr(github, "_gh", gh)
@@ -119,10 +133,10 @@ def test_an_old_gh_without_merge_fields_keeps_the_pr(monkeypatch: pytest.MonkeyP
     data = github._gh_pr_view([], github._PR_VIEW_FIELDS, cwd="/workspace")
 
     assert data is not None and data["title"] == "t"
-    assert "mergeStateStatus" not in data
-    # Only the refused field is dropped; auto-merge is still read.
-    assert "autoMergeRequest" in calls[-1][-1].split(",")
-    assert github._merge_fields(data) == {"auto_merge": None}
+    assert refused not in data
+    # Only the refused field is dropped; the other merge fields are still read.
+    assert github._PR_MERGE_FIELDS - {refused} <= set(calls[-1][-1].split(","))
+    assert github._merge_fields(data) == shaped
 
 
 @pytest.mark.parametrize(

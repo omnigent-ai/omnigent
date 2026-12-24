@@ -372,13 +372,15 @@ it.each(["shared", "owned"] as const)(
       sharing.ownedProjectSessions = [];
     }
     await screen.findByText(mine.title);
-    await act(() => client.invalidateQueries({ queryKey: ["conversations"] }));
     const expandFolder = async () => {
       if (scope === "shared") {
+        const folder = (await screen.findByTitle(`Shared project: ${other.name}`)).closest(
+          "section",
+        )!;
         fireEvent.click(
-          await screen.findByRole("button", { name: `Expand shared project ${other.name}` }),
+          within(folder).getByRole("button", { name: `Expand shared project ${other.name}` }),
         );
-        return screen.getByTitle(`Shared project: ${other.name}`).closest("section")!;
+        return folder;
       }
       const header = await screen.findByRole("button", { name: namesake.name });
       fireEvent.click(header.querySelector("[data-section-toggle]")!);
@@ -396,10 +398,10 @@ it.each(["shared", "owned"] as const)(
     ).toEqual([]);
     const locationBeforePin = screen.getByTestId("opened-location").textContent;
     // Keyboard activation changes pins without opening the session.
-    act(() => team.getByRole("button", { name: "Pin Reviewer" }).focus());
-    expect(team.getByRole("button", { name: "Pin Reviewer" })).toHaveFocus();
+    act(() => team.getByLabelText("Pin Reviewer", { selector: "button" }).focus());
+    expect(team.getByLabelText("Pin Reviewer", { selector: "button" })).toHaveFocus();
     await userEvent.keyboard("{Enter}");
-    expect(team.getByRole("button", { name: "Pin Reviewer" })).toHaveAttribute(
+    expect(team.getByLabelText("Pin Reviewer", { selector: "button" })).toHaveAttribute(
       "aria-pressed",
       "true",
     );
@@ -409,10 +411,10 @@ it.each(["shared", "owned"] as const)(
     fireEvent.click(reviewerTitle.closest("a")!);
     expect(screen.getByTestId("opened-location")).toHaveTextContent("/c/reviewer-session");
     // Return to the pin to verify Space after following the session link.
-    act(() => team.getByRole("button", { name: "Pin Reviewer" }).focus());
+    act(() => team.getByLabelText("Pin Reviewer", { selector: "button" }).focus());
     await userEvent.keyboard(" ");
     await waitFor(() => expect(within(folder).queryByText("Reviewer session")).toBeNull());
-    fireEvent.click(team.getByRole("button", { name: "Pin Reviewer" }));
+    fireEvent.click(team.getByLabelText("Pin Reviewer", { selector: "button" }));
     const awaiting = roster.map((member) =>
       member.id === reviewer.id
         ? {
@@ -429,20 +431,20 @@ it.each(["shared", "owned"] as const)(
       const row = within(folder).getByText("Reviewer session").closest("li")!;
       expect(within(row).getByText("Needs response")).toBeVisible();
     });
-    fireEvent.click(team.getByRole("button", { name: "Pin Reviewer" }));
+    fireEvent.click(team.getByLabelText("Pin Reviewer", { selector: "button" }));
     expect(within(folder).getAllByText("Reviewer session")).toHaveLength(1);
-    fireEvent.click(team.getByRole("button", { name: "Pin Writer" }));
-    expect(team.getByRole("button", { name: "Pin Writer" })).toHaveAttribute(
+    fireEvent.click(team.getByLabelText("Pin Writer", { selector: "button" }));
+    expect(team.getByLabelText("Pin Writer", { selector: "button" })).toHaveAttribute(
       "aria-pressed",
       "true",
     );
     expect(within(folder).queryByText("Writer session")).toBeNull();
-    fireEvent.click(team.getByRole("button", { name: "Pin Reviewer" }));
-    expect(team.getByRole("button", { name: "Pin Reviewer" })).toHaveAttribute(
+    fireEvent.click(team.getByLabelText("Pin Reviewer", { selector: "button" }));
+    expect(team.getByLabelText("Pin Reviewer", { selector: "button" })).toHaveAttribute(
       "aria-pressed",
       "true",
     );
-    fireEvent.click(team.getByRole("button", { name: "Pin Lead" }));
+    fireEvent.click(team.getByLabelText("Pin Lead", { selector: "button" }));
     await waitFor(() => expect(within(folder).queryByText("Lead session")).toBeNull());
     if (scope === "shared") {
       const checkCollapsedMarker = async (runningRole: ProjectIdentity) => {
@@ -484,11 +486,11 @@ it.each(["shared", "owned"] as const)(
         : (await screen.findByRole("button", { name: namesake.name })).closest("section")!;
     fireEvent.click(screen.getByText("Open pin controls", { selector: "button" }));
     team = within(screen.getByRole("list", { name: "Team members" }));
-    expect(await team.findByRole("button", { name: "Pin Lead" })).toHaveAttribute(
+    expect(await team.findByLabelText("Pin Lead", { selector: "button" })).toHaveAttribute(
       "aria-pressed",
       "false",
     );
-    expect(team.getByRole("button", { name: "Pin Reviewer" })).toHaveAttribute(
+    expect(team.getByLabelText("Pin Reviewer", { selector: "button" })).toHaveAttribute(
       "aria-pressed",
       "true",
     );

@@ -377,6 +377,58 @@ def test_process_create_time_is_stable_for_a_live_process() -> None:
         proc.wait(timeout=5)
 
 
+def _machine_wide_scan(*_args: object, **_kwargs: object) -> list[psutil.Process]:
+    raise AssertionError("listed children by scanning every process on the machine")
+
+
+@pytest.mark.skipif(
+    not os.path.exists(f"/proc/{os.getpid()}/task/{os.getpid()}/children"),
+    reason="needs Linux per-thread children lists",
+)
+def test_direct_child_pids_reads_only_this_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Children spawned from the main and a worker thread are listed without a machine scan."""
+    import threading
+
+    procs = [subprocess.Popen(_spin_cmd())]
+    worker = threading.Thread(target=lambda: procs.append(subprocess.Popen(["true"])))
+    worker.start()
+    worker.join()
+    procs[1].wait(timeout=5)  # an exited, reaped child must drop out
+    zombie = subprocess.Popen(["true"])
+    deadline = time.monotonic() + 5
+    while psutil.Process(zombie.pid).status() != psutil.STATUS_ZOMBIE:
+        assert time.monotonic() < deadline, "child never exited"
+        time.sleep(0.01)
+    monkeypatch.setattr(psutil.Process, "children", _machine_wide_scan)
+    try:
+        child_pids = _proc.direct_child_pids()
+        assert procs[0].pid in child_pids
+        assert zombie.pid in child_pids
+        assert procs[1].pid not in child_pids
+    finally:
+        procs[0].kill()
+        procs[0].wait(timeout=5)
+        zombie.wait(timeout=5)
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize("unreadable", ["no_children_lists", "read_error"])
+def test_direct_child_pids_falls_back_to_psutil(
+    monkeypatch: pytest.MonkeyPatch, unreadable: str
+) -> None:
+    if unreadable == "no_children_lists":
+        monkeypatch.setattr(_proc, "_proc_children_root", lambda: None)
+    else:
+        monkeypatch.setattr(_proc, "_proc_children_root", lambda: "/proc")
+        monkeypatch.setattr(_proc, "_proc_child_pids", lambda _procfs, _pid: None)
+    proc = subprocess.Popen(_spin_cmd())
+    try:
+        assert proc.pid in _proc.direct_child_pids()
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
 def test_process_create_time_is_none_for_a_bogus_pid() -> None:
     assert _proc.process_create_time(2_000_000_000) is None
 
