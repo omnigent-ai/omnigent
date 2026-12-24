@@ -5,8 +5,8 @@ stands, with the request, its body and the response in hand; a failed create
 reports the error it raised once what it stored is undone. A rewind, a clear and a
 role restart each report the one session they continue in, and never as a fork. A
 model set or cleared reports once its whole PATCH succeeds, with the session as it
-was and as it is. With the default observer these routes run the statements they
-always ran, and an observer adds none.
+was and as it is. With the default observer these routes build no report and run
+the statements they always ran, and an observer adds none.
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.session_journal_store import SessionJournalStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
-from tests.server._activity_capture import RecordingObserver
+from tests.server._activity_capture import RecordingObserver, no_report_built
 from tests.server.helpers import (
     all_session_ids,
     build_agent_bundle,
@@ -772,9 +772,16 @@ async def _prepared(
     if operation == "fork":
         source_id = await create_placed_session(client, store, host=False, runner_id=None)
         return lambda: client.post(f"/v1/sessions/{source_id}/fork", json={})
-    if operation == "rewind":
+    if operation in ("rewind", "clear"):
         source_id = await create_placed_session(client, store, executor=_CLAUDE_SDK)
-        return lambda: continue_session(client, store, source_id, "rewind")
+        return lambda: continue_session(client, store, source_id, operation)
+    if operation == "failed-create":
+        agent = await create_test_agent(client)
+        return lambda: client.post(
+            "/v1/sessions", json={"agent_id": agent["id"], "host_id": "no-such-host"}
+        )
+    if operation == "failed-bundled":
+        return lambda: _bundled_create(client, b"not a bundle")
     session_id = await _session(client, db_uri)
     return lambda: client.patch(
         f"/v1/sessions/{session_id}", json={"model_override": "gpt-5.6-sol"}
@@ -815,3 +822,85 @@ async def test_an_observer_adds_no_statement(
     assert default, "no statement was recorded"
     assert observer.activities, "the observed request reported nothing"
     assert _added(observed, default) == Counter()
+
+
+# -- the default ----------------------------------------------------------------------
+
+
+def _refused(*_args: Any, **_kwargs: Any) -> None:
+    raise OmnigentError("store unavailable", code=ErrorCode.INTERNAL_ERROR)
+
+
+async def _unavailable(*args: Any, **kwargs: Any) -> None:
+    _refused(*args, **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("operation", "fails"),
+    [
+        ("create", False),
+        ("bundled", False),
+        ("fork", False),
+        ("rewind", False),
+        ("clear", False),
+        ("model", False),
+        ("failed-create", True),
+        ("failed-bundled", True),
+        pytest.param("bundled", True, id="bundled-failed-once-stored"),
+    ],
+)
+async def test_with_the_default_a_session_route_builds_no_report(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    live_runner: LiveRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    fails: bool,
+) -> None:
+    del live_runner
+    send = await _prepared(operation, client, SqlAlchemyConversationStore(db_uri), db_uri)
+    if operation == "bundled" and fails:
+        monkeypatch.setattr(routes_core, "record_profile", _unavailable)
+
+    with no_report_built():
+        resp = await send()
+
+    assert (resp.status_code >= 400) is fails, resp.text
+
+
+async def test_with_the_default_a_role_start_builds_no_report(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+
+    with no_report_built():
+        started = await _start(client, project_id, identity_id)
+
+    assert started.status_code == 200, started.text
+
+
+@pytest.mark.parametrize("step", ["launch", "grant"])
+async def test_with_the_default_a_create_failing_once_its_session_stands_builds_no_report(
+    client_for: Any, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    client = client_for("factory")
+    if step == "launch":
+        client._transport.app.state.sandbox_config = parse_sandbox_config(_SANDBOXES)
+        monkeypatch.setattr(routes_core, "_start_managed_launch_task", _refused)
+    else:
+        monkeypatch.setattr(routes_core, "_grant_default_public", _unavailable)
+    body = {"agent_id": PROJECT_AGENT_ID, **({"host_type": "managed"} if step == "launch" else {})}
+
+    with no_report_built():
+        resp = await client.post("/v1/sessions", json=body, headers=HEADERS)
+
+    assert resp.status_code == 500, resp.text
+
+
+async def test_with_the_default_a_role_restart_builds_no_report(restart_case: Any) -> None:
+    async with restart_case() as case:
+        with no_report_built():
+            failed, result = await case.replace()
+
+        assert not failed, result

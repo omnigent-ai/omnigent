@@ -35,7 +35,7 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.statements import recorded_statements
-from tests.server._activity_capture import RecordingObserver
+from tests.server._activity_capture import RecordingObserver, no_report_built
 from tests.server.routes.test_session_resources import (  # noqa: F401 — runner_globals_reset is a fixture
     _FakeRunnerClient,
     _FakeRunnerRouter,
@@ -195,7 +195,7 @@ async def test_a_permission_change_reports_and_adds_no_statement(
     default_session = _owned_session(db_uri, grantee=grantee)
     observed_session = _owned_session(db_uri, grantee=grantee)
 
-    with recorded_statements(db_uri, own_work_only=True) as default:
+    with recorded_statements(db_uri, own_work_only=True) as default, no_report_built():
         assert (
             await _change_permission(auth_client, default_session, change)
         ).status_code == status
@@ -336,7 +336,7 @@ async def test_with_the_default_a_comment_runs_the_statements_it_runs_observed(
     assert (await _comment(auth_client, _owned_session(db_uri))).status_code == 200
     default_session, observed_session = _owned_session(db_uri), _owned_session(db_uri)
 
-    with recorded_statements(db_uri, own_work_only=True) as default:
+    with recorded_statements(db_uri, own_work_only=True) as default, no_report_built():
         assert (await _comment(auth_client, default_session)).status_code == 200
     _observe(RecordingObserver())
     with recorded_statements(db_uri, own_work_only=True) as observed:
@@ -353,7 +353,7 @@ def test_with_the_default_an_upload_runs_the_statements_it_runs_observed(
     client, session_id = upload_client
     assert _upload(client, session_id).status_code == 201
 
-    with recorded_statements(db_uri) as default:
+    with recorded_statements(db_uri) as default, no_report_built():
         assert _upload(client, session_id).status_code == 201
     _observe(RecordingObserver())
     with recorded_statements(db_uri) as observed:
@@ -369,7 +369,7 @@ async def test_with_the_default_a_shell_command_runs_the_statements_it_runs_obse
     client, session_id = shell_client
     assert (await _shell(client, session_id)).status_code == 200
 
-    with recorded_statements(db_uri, own_work_only=True) as default:
+    with recorded_statements(db_uri, own_work_only=True) as default, no_report_built():
         assert (await _shell(client, session_id)).status_code == 200
     _observe(RecordingObserver())
     with recorded_statements(db_uri, own_work_only=True) as observed:
@@ -377,3 +377,14 @@ async def test_with_the_default_a_shell_command_runs_the_statements_it_runs_obse
 
     assert default
     assert _added(observed, default) == Counter()
+
+
+async def test_with_the_default_a_refused_shell_command_builds_no_report(
+    shell_client: tuple[httpx.AsyncClient, str],
+) -> None:
+    client, session_id = shell_client
+
+    with no_report_built():
+        refused = await _shell(client, session_id, runner_status=409)
+
+    assert refused.status_code == 409

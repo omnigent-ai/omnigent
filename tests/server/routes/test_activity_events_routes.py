@@ -38,7 +38,7 @@ from omnigent.tools.builtins.load_skill import format_skill_meta_text
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
-from tests.server._activity_capture import RecordingObserver
+from tests.server._activity_capture import RecordingObserver, no_report_built
 from tests.server.helpers import (
     create_session_for_agent,
     create_test_agent,
@@ -491,7 +491,7 @@ async def test_with_the_default_an_input_runs_the_statements_it_runs_observed(
     assert (await _post(client, sessions[0], {"type": "interrupt"})).status_code == 202
 
     await _settle_live_state()
-    with recorded_statements(db_uri, own_work_only=True) as default:
+    with recorded_statements(db_uri, own_work_only=True) as default, no_report_built():
         assert (await _post(client, sessions[1], {"type": "interrupt"})).status_code == 202
         await _settle_live_state()
     observer = RecordingObserver()
@@ -658,7 +658,7 @@ async def test_a_status_runs_mains_statements_with_and_without_an_observer(
     assert (await _post(client, sessions[0], edge)).status_code == 202
     await _settle_live_state()
 
-    with recorded_statements(db_uri, own_work_only=True) as default:
+    with recorded_statements(db_uri, own_work_only=True) as default, no_report_built():
         assert (await _post(client, sessions[1], edge)).status_code == 202
         await _settle_live_state()
     observer = RecordingObserver()

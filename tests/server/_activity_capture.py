@@ -3,11 +3,13 @@
 ``activity_reports`` installs a recording observer the way an embedding
 application does, through ``install_server_activity_observer``.
 ``tests/server/conftest.py`` imports it, so every server test can request it,
-and its autouse fixture puts the do-nothing observer back.
+and its autouse fixture puts the do-nothing observer back. ``no_report_built``
+checks that, with the do-nothing observer, a route builds no report.
 """
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Iterator, Mapping
 from typing import Any, TypeVar
 
@@ -65,6 +67,26 @@ class RecordingObserver:
     def of(self, activity_type: type[ActivityT]) -> list[ActivityT]:
         """The recorded activities of *activity_type*, in report order."""
         return [a for a in self.activities if isinstance(a, activity_type)]
+
+
+@contextlib.contextmanager
+def no_report_built() -> Iterator[None]:
+    """Make building a report raise, and check none was built, with no observer installed.
+
+    The check also catches a report whose error the route swallowed.
+    """
+    assert not activity_reporting.server_activity_observed()
+    built: list[str] = []
+
+    def refuse(self: ServerActivity, *_args: Any, **_kwargs: Any) -> None:
+        built.append(type(self).__name__)
+        raise AssertionError(f"{type(self).__name__} was built with no observer installed")
+
+    with pytest.MonkeyPatch.context() as patch:
+        for kind in ServerActivity.__subclasses__():
+            patch.setattr(kind, "__init__", refuse)
+        yield
+    assert built == [], f"built with no observer installed: {built}"
 
 
 @pytest.fixture

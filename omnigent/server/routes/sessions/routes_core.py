@@ -8584,7 +8584,7 @@ def register_core_routes(
                         exc_info=True,
                         extra={"session_id": source.id, "replacement_session_id": fork_id},
                     )
-                # Reported once the stopped source is archived, so an observer can't skip it.
+                # Reported once the source's archive was tried, so an observer can't skip it.
                 for report in reports:
                     await activity_reporting.report_server_activity(report)
                 return fork_id, archived
