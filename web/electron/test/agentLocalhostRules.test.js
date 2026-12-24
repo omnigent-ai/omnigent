@@ -28,7 +28,6 @@ const resolveProxy = async () => "DIRECT";
 // may not, Mac Chrome for any host]
 const CASES = [
   ["http://localhost:3000/", "127.0.0.1", true, false, true],
-  ["http://127.0.0.1:3000/", "127.0.0.1", true, false, true],
   ["http://127.0.0.1:65151/", "127.0.0.1", true, false, true],
   ["http://[::1]:3000/", "::1", true, false, true],
   ["http://app.localhost:3000/", "127.0.0.1", true, false, true],

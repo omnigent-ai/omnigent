@@ -194,7 +194,9 @@ def test_permission_parent_reads_use_an_empty_label_projection(policy, monkeypat
     permissions.is_admin.return_value = False
     permissions.check_access.return_value = True
     scope._permission_store = permissions
-    monkeypatch.setattr(scope, "_calling_sessions", lambda connection, cache: [sessions["source"]])
+    monkeypatch.setattr(
+        scope, "_calling_sessions", lambda connection, cache, **_: [sessions["source"]]
+    )
     scope.require(connection("named"), child.id)
     store.get_conversation.assert_any_call(sessions["peer"].id, label_keys=())
     assert all(
@@ -290,6 +292,8 @@ def test_automation_targets_keep_the_callers_scope(policy, actor, target, status
         ("named_broken", "broken_source", None, False, 403),
         ("unknown", None, None, False, 403),
         ("invalid_named", None, None, False, 403),
+        ("unknown", "foreign", "Q", True, 404),
+        ("named_broken", "foreign", "Q", True, 404),
         ("named_unfiled", None, "Q", True, "Q"),
         ("unfiled", None, "Q", True, "Q"),
         ("named_unfiled", "foreign", None, False, "Q"),
@@ -322,6 +326,9 @@ def test_unresolved_ancestry_is_bounded(policy, shape):
             parent = session(f"ancestor_{index}")
             node.parent_conversation_id = parent.id
             node = parent
+    assert not scope.ordinary_fork(connection("named"), target)
+    assert store.get_conversation.call_count <= _MAX_LINEAGE + 3
+    store.get_conversation.reset_mock()
     with pytest.raises(OmnigentError) as error:
         scope.require(connection("named"), target.id, "read")
     assert error.value.http_status == 404
@@ -332,6 +339,43 @@ def test_hosted_target_does_not_enumerate_runner_origins(policy):
     scope, sessions, store, connection, _ = policy
     store.list_conversations_by_runner_id.side_effect = AssertionError("must check target first")
     scope.require(connection("overflow"), sessions["overflow_0"].id, "own")
+
+
+@pytest.mark.parametrize("check", ["create", "placement"])
+async def test_an_ordinary_check_verifies_its_origin_and_reads_each_session_once(policy, check):
+    """Naming another ordinary project costs no second lookup of the caller or the target."""
+    import json
+    from collections import Counter
+
+    from starlette.requests import Request
+
+    scope, sessions, store, connection, create = policy
+    scope._projects = Mock()
+    scope._projects.get_for_access.side_effect = lambda ids: {
+        project_id: SimpleNamespace(config={}) for project_id in ids
+    }
+    caller = connection("named")
+    if check == "create":
+        # A session under the caller itself, filed in another ordinary project.
+        assert scope.project_for_create(caller, sessions["source"].id, "Q", True) == "Q"
+    else:
+        child = create("child", parent=sessions["peer"].id)
+        state = dict(caller.scope)
+        state.update(
+            method="PATCH",
+            path=f"/v1/sessions/{child.id}",
+            query_string=b"",
+            path_params={"session_id": child.id},
+        )
+
+        async def receive():
+            return {"type": "http.request", "body": json.dumps({"project_id": "Q"}).encode()}
+
+        await scope.dependency()(Request(state, receive))
+    reads = Counter(
+        (call.args[0], call.kwargs["label_keys"]) for call in store.get_conversation.call_args_list
+    )
+    assert set(reads.values()) == {1}, reads
 
 
 def test_factory_off_never_reads_storage(policy):
@@ -351,6 +395,7 @@ def test_factory_off_never_reads_storage(policy):
     [
         ("/items", "GET", {}, "read"),
         ("/mcp", "POST", {}, "own"),
+        ("/mcp/pi-ask", "POST", {}, "own"),
         ("/policies/evaluate", "POST", {}, "own"),
         ("/hooks/route-turn", "POST", {}, "own"),
         ("/recovery/admit", "POST", {}, "own"),
@@ -392,6 +437,33 @@ async def test_route_classification(policy, path, method, body, expected, monkey
     monkeypatch.setattr(scope, "require", checked)
     await scope.dependency()(request)
     checked.assert_called_once_with(request, sessions["source"].id, expected)
+
+
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/pi-ask"])
+@pytest.mark.parametrize(("target", "status"), [("source", 200), ("peer", 403)])
+async def test_a_session_runs_tools_only_as_itself(policy, path, target, status):
+    """A session can change a peer in its project, but can't run that peer's tools."""
+    from starlette.requests import Request
+
+    scope, sessions, _, connection, _ = policy
+    session_id = sessions[target].id
+    state = dict(connection("named").scope)
+    state.update(
+        method="POST",
+        path=f"/v1/sessions/{session_id}{path}",
+        query_string=b"",
+        path_params={"session_id": session_id},
+    )
+
+    async def receive():
+        return {"type": "http.request", "body": b"{}"}
+
+    try:
+        await scope.dependency()(Request(state, receive))
+        answered = 200
+    except OmnigentError as exc:
+        answered = exc.http_status
+    assert answered == status
 
 
 @pytest.mark.parametrize(
@@ -491,7 +563,7 @@ def test_event_classification_uses_explicit_contract_examples(policy, monkeypatc
         ("external_conversation_item", "own"),
         ("external_btw_dismiss", "own"),
         ("message", "change"),
-        ("session_message", "change"),
+        ("session_message", "peer_message"),
         ("unrecognized_event", "change"),
     ]:
         checked.reset_mock()

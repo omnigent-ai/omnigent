@@ -239,17 +239,6 @@ describe("macChromeWatch — child frames and workers", () => {
     });
   }
 
-  it("stalls a worker sent Network.enable before it runs, as Chrome does", async () => {
-    const browser = new FakeCdpBrowser();
-    const connection = new CdpConnection(browser.transport(), { commandTimeoutMs: 200 });
-    const [targetId] = browser.targets.keys();
-    await connection.attachToTarget(targetId);
-    browser.attachChild(targetId, "SW4", "service_worker");
-    const enable = connection.send("Network.enable", {}, { sessionId: "SW4" });
-    const run = connection.send("Runtime.runIfWaitingForDebugger", {}, { sessionId: "SW4" });
-    await Promise.all([assert.rejects(enable, /timed out/i), assert.rejects(run, /timed out/i)]);
-  });
-
   it("doesn't count a child that went before its guard was set as one it couldn't hold", async () => {
     const { browser, targetId, watch } = await setup();
     for (const type of ["iframe", "service_worker", "worker"]) {

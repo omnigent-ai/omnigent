@@ -4641,13 +4641,14 @@ async def test_antigravity_elicitation_hook_accept_persist_round_trip(
 
 async def test_antigravity_elicitation_hook_decline_round_trip(
     client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """
-    Antigravity elicitation hook: decline path returns the verdict.
-
-    :param client: Test HTTP client.
-    :returns: None.
-    """
+    """A rejected tool is returned to agy without interrupting the turn."""
+    forwarded = AsyncMock()
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_hooks._forward_session_change_to_runner",
+        forwarded,
+    )
     agent = await create_test_agent(client, "test-agy-elicit-decline")
     session_id = await _create_session(client, agent["id"])
     elicitation_id = "elicit_agy_00000000000000000000000000000002"
@@ -4676,6 +4677,7 @@ async def test_antigravity_elicitation_hook_decline_round_trip(
     resp = await hook_task
     assert resp.status_code == 200, resp.text
     assert resp.json() == {"action": "decline", "content": None}
+    forwarded.assert_not_awaited()
 
 
 async def test_antigravity_elicitation_hook_timeout_returns_empty_200(
@@ -4740,6 +4742,85 @@ async def test_antigravity_elicitation_hook_timeout_returns_empty_200(
     await drain_task
     assert pending_elicitations.count_for(session_id) == 0
     pending_elicitations.reset_for_tests()
+
+
+async def test_antigravity_elicitation_hook_rejects_malformed_id(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    Antigravity elicitation hook: an id outside the bridge's shape returns 400.
+
+    :param client: Test HTTP client.
+    :returns: None.
+    """
+    agent = await create_test_agent(client, "test-agy-elicit-badid")
+    session_id = await _create_session(client, agent["id"])
+
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/hooks/antigravity-elicitation-request",
+        json={
+            "elicitation_id": "elicit_agy_not-hex",
+            "params": {"mode": "form", "message": "Antigravity needs your input"},
+        },
+    )
+
+    assert resp.status_code == 400, resp.text
+
+
+async def test_antigravity_elicitation_hook_refuses_id_pending_for_another_session(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A hook call may not park on an id another session has pending.
+
+    The refused call gets 400 and leaves the owning session's waiter in place,
+    so that session's verdict still resolves its own hook.
+
+    :param client: Test HTTP client.
+    :returns: None.
+    """
+    agent = await create_test_agent(client, "test-agy-elicit-foreign")
+    owner_session_id = await _create_session(client, agent["id"])
+    other_session_id = await _create_session(client, agent["id"])
+    elicitation_id = "elicit_agy_00000000000000000000000000000004"
+    params_body = {
+        "mode": "form",
+        "message": "Antigravity needs your input",
+        "phase": "agy_ask_question",
+        "policy_name": "agy_native_ask_question",
+    }
+    hook_path = "/hooks/antigravity-elicitation-request"
+
+    drain_task = asyncio.create_task(_drain_until_elicitation(owner_session_id))
+    await asyncio.sleep(0.05)
+    owner_hook_task = asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{owner_session_id}{hook_path}",
+            json={"elicitation_id": elicitation_id, "params": params_body},
+        )
+    )
+    await drain_task
+
+    refused = await client.post(
+        f"/v1/sessions/{other_session_id}{hook_path}",
+        json={"elicitation_id": elicitation_id, "params": params_body},
+    )
+    assert refused.status_code == 400, refused.text
+
+    verdict = await _post_approval(
+        client,
+        owner_session_id,
+        elicitation_id,
+        "accept",
+        content={"selectedOptionIds": ["1"]},
+    )
+    assert verdict.status_code == 202, verdict.text
+    owner_resp = await owner_hook_task
+    assert owner_resp.status_code == 200, owner_resp.text
+    assert owner_resp.json() == {
+        "action": "accept",
+        "content": {"selectedOptionIds": ["1"]},
+    }
 
 
 async def test_antigravity_elicitation_hook_rejects_invalid_json(

@@ -48,6 +48,8 @@ class MacChromePageContents extends EventEmitter {
     this.loading = false;
     this.mainFrameId = null;
     this.loaderId = null;
+    // Main-frame documents committed since the tab was attached.
+    this.commits = 0;
     this.destroyed = false;
     page.on("message", (_event, method, params, sessionId) => {
       if (!sessionId || sessionId === page.sessionId) this.onEvent(method, params);
@@ -78,6 +80,7 @@ class MacChromePageContents extends EventEmitter {
       this.loading = false;
       void this.refreshTitle();
     } else if (method === "Page.frameNavigated" && !params.frame.parentId) {
+      this.commits += 1;
       this.mainFrameId = params.frame.id;
       this.loaderId = params.frame.loaderId;
       this.url = params.frame.url + (params.frame.urlFragment ?? "");
@@ -184,6 +187,63 @@ function refusedNavigation(verdict) {
 
 class ActionRefusal extends Error {}
 
+// Actions whose result main itself builds, from no page script's answer: trusted input
+// (agentBrowserActions.js), whose bare acknowledgement says nothing of a page. Others' results
+// (a snapshot, a script's) are made in the page's own realm, where a page can shape them.
+const PAGE_FREE_ACTIONS = new Set(["click", "hover", "press_key", "drag"]);
+const ACKNOWLEDGEMENTS = new Set([undefined, "{}", '{"ok":true}']);
+
+/**
+ * Whether a result is known to say nothing of a page: decided by the action the desktop sent,
+ * and then only for its exact acknowledgement. Anything else counts as page data.
+ */
+function pageFreeResult(action, params, result) {
+  const mainBuilt =
+    PAGE_FREE_ACTIONS.has(action) || (action === "type" && params?.provenance?.realInput === true);
+  return mainBuilt && result?.ok === true && !result.dataUrl && ACKNOWLEDGEMENTS.has(result.result);
+}
+
+const CHANGED_DURING_READ_ERROR =
+  "the page changed more than once while the action read it; take a snapshot to see where it is";
+
+// An idle tab that still hasn't moved this long after a history step didn't take it.
+const HISTORY_UNMOVED_MS = 1000;
+const HISTORY_STAYED_ERROR = "the page stayed where it was; take a snapshot to see where it is";
+const HISTORY_SLOW_ERROR =
+  "the page didn't finish loading in time; take a snapshot to see where it is";
+
+/** Whether the tab's current history entry is `entryId`. */
+async function atHistoryEntry(page, entryId) {
+  const history = await page.sendCommand("Page.getNavigationHistory").catch(() => null);
+  return history?.entries?.[history.currentIndex]?.id === entryId;
+}
+
+/**
+ * Evidence a history step happened, not just an idle page, as the in-app browser asks
+ * (agentNavigation.js): the tab is at the entry it was sent to, or for a reload a new document
+ * committed, and it has stopped loading. Otherwise the step failed, and says how.
+ */
+async function historyStepCommitted(page, contents, { entryId, beforeLoader }, deadlineAt) {
+  const startedAt = Date.now();
+  while (Date.now() < deadlineAt) {
+    if (contents.isDestroyed()) return { ok: false, error: TAB_GONE_ERROR };
+    if (!contents.isLoading() && Date.now() - startedAt >= NAVIGATION_START_MS) {
+      const moved =
+        entryId === null
+          ? contents.loaderId !== beforeLoader
+          : // oxlint-disable-next-line no-await-in-loop -- asked again until it moves
+            await atHistoryEntry(page, entryId);
+      if (moved) return { ok: true };
+      if (Date.now() - startedAt >= HISTORY_UNMOVED_MS) {
+        return { ok: false, error: HISTORY_STAYED_ERROR };
+      }
+    }
+    // oxlint-disable-next-line no-await-in-loop -- polls until the step shows
+    await sleep(LOAD_POLL_MS);
+  }
+  return { ok: false, error: HISTORY_SLOW_ERROR };
+}
+
 /** One agent tab: its page contents, watch and the registry methods agentBrowserActions.js calls. */
 async function guardAgentPage(page, { resolveHost, resolveProxy, onBlocked, log, paused = false }) {
   const targetId = page.targetId;
@@ -239,10 +299,17 @@ async function guardAgentPage(page, { resolveHost, resolveProxy, onBlocked, log,
         const verdict = await watch.verdictFor(destination);
         if (!verdict.ok) return refusedNavigation(verdict);
       }
+      const beforeLoader = contents.loaderId;
       live(deadlineAt);
       if (entryId === null) await page.sendCommand("Page.reload");
       else await page.sendCommand("Page.navigateToHistoryEntry", { entryId });
-      await contents.settled(deadlineAt, { atLeastMs: NAVIGATION_START_MS });
+      const step = await historyStepCommitted(
+        page,
+        contents,
+        { entryId, beforeLoader },
+        deadlineAt,
+      );
+      if (!step.ok) return step;
       // Page data: the agent gets it only once the document it loaded may be read (pageResult).
       return { ok: true, url: contents.getURL(), title: contents.getTitle() };
     },
@@ -464,13 +531,21 @@ function createMacChromeAgent(
    * of the page. `navigation`: the result is the document the action loads, so the page the
    * tab showed before needn't be readable.
    */
-  async function pageResult(tab, read, { navigation = false } = {}) {
+  async function pageResult(tab, read, { navigation = false, pageFree = () => false } = {}) {
     const from = tab.watch.currentLoaderId;
+    const commitsBefore = tab.contents.commits;
     if (!navigation) {
       const refused = readRefusal(tab);
       if (refused) return withDialogs(tab, { ok: false, error: refused });
     }
-    const refusalNow = () =>
+    // A read that saw the page change more than once may hold a document in between, which
+    // neither check below is about: it is withheld whole.
+    // An action whose result says nothing of a page (a click's bare ok) stays done; only what
+    // it read is withheld.
+    const refusalNow = (result) =>
+      (!navigation && tab.contents.commits - commitsBefore > 1 && !pageFree(result)
+        ? CHANGED_DURING_READ_ERROR
+        : null) ??
       readRefusal(tab) ??
       (navigation || from === tab.watch.currentLoaderId ? null : readRefusal(tab, from));
     let result;
@@ -489,7 +564,7 @@ function createMacChromeAgent(
       if (refused) return withDialogs(tab, { ok: false, error: refused });
       throw error;
     }
-    const refused = refusalNow();
+    const refused = refusalNow(result);
     return withDialogs(tab, refused ? { ok: false, error: refused } : result);
   }
 
@@ -744,7 +819,10 @@ function createMacChromeAgent(
         );
         return { ok: true, result: typeof result === "string" ? result : JSON.stringify(result) };
       },
-      { navigation: HISTORY_ACTIONS.has(action) },
+      {
+        navigation: HISTORY_ACTIONS.has(action),
+        pageFree: (result) => pageFreeResult(action, params, result),
+      },
     );
   }
 
