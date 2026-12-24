@@ -24,6 +24,8 @@ migration after establishing that values are dispensable, renaming the column
 and observing it, and validating queries before staged index removal.
 """
 
+from typing import Any
+
 import sqlalchemy as sa
 from alembic import op
 
@@ -46,21 +48,36 @@ def _publish_schema_changes() -> None:
         bind.execute(sa.text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
 
 
-def _postgres_index() -> tuple[bool, str] | None:
-    return (
+def _validate_index(columns: list[str | None], unique: bool, *, partial: bool = False) -> None:
+    actual = (columns, unique, partial)
+    expected = (_INDEX_COLUMNS, False, False)
+    if actual != expected:
+        raise RuntimeError(f"{_INDEX} has definition {actual!r}; expected {expected!r}")
+
+
+def _postgres_index() -> dict[str, Any] | None:
+    row = (
         op.get_bind()
         .execute(
             sa.text(
-                "SELECT i.indisvalid, n.nspname FROM pg_index i "
+                "SELECT i.indisvalid, n.nspname, i.indisunique, "
+                "i.indpred IS NOT NULL AS partial, "
+                "array_agg(a.attname ORDER BY k.ordinality) AS columns "
+                "FROM pg_index i "
                 "JOIN pg_class c ON c.oid = i.indexrelid "
                 "JOIN pg_namespace n ON n.oid = c.relnamespace "
-                "WHERE i.indrelid = to_regclass(:table) AND c.relname = :name"
+                "JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(attnum, ordinality) "
+                "ON k.ordinality <= i.indnkeyatts "
+                "LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum "
+                "WHERE i.indrelid = to_regclass(:table) AND c.relname = :name "
+                "GROUP BY i.indisvalid, n.nspname, i.indisunique, i.indpred IS NOT NULL"
             ),
             {"table": _TABLE, "name": _INDEX},
         )
-        .tuples()
+        .mappings()
         .one_or_none()
     )
+    return dict(row) if row is not None else None
 
 
 def upgrade() -> None:
@@ -83,15 +100,36 @@ def upgrade() -> None:
         # Inspect inside the block so the read cannot start an unowned transaction.
         with op.get_context().autocommit_block():
             index = _postgres_index()
-            if index is not None and not index[0]:
-                op.drop_index(
-                    _INDEX, table_name=_TABLE, schema=index[1], postgresql_concurrently=True
+            if index is not None and index["indisvalid"]:
+                _validate_index(
+                    list(index["columns"]), index["indisunique"], partial=index["partial"]
                 )
-            if index is None or not index[0]:
+            if index is not None and not index["indisvalid"]:
+                op.drop_index(
+                    _INDEX,
+                    table_name=_TABLE,
+                    schema=index["nspname"],
+                    postgresql_concurrently=True,
+                )
+            if index is None or not index["indisvalid"]:
                 op.create_index(_INDEX, _TABLE, _INDEX_COLUMNS, postgresql_concurrently=True)
-    elif not sa.inspect(op.get_bind()).has_index(_TABLE, _INDEX):
-        op.create_index(_INDEX, _TABLE, _INDEX_COLUMNS)
-        _publish_schema_changes()
+    else:
+        index = next(
+            (i for i in sa.inspect(op.get_bind()).get_indexes(_TABLE) if i["name"] == _INDEX),
+            None,
+        )
+        if index is None:
+            op.create_index(_INDEX, _TABLE, _INDEX_COLUMNS)
+            _publish_schema_changes()
+        else:
+            _validate_index(
+                index["column_names"],
+                bool(index["unique"]),
+                partial=any(
+                    name.endswith("_where") and value is not None
+                    for name, value in (index.get("dialect_options") or {}).items()
+                ),
+            )
 
 
 def downgrade() -> None:

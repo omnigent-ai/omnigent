@@ -1166,7 +1166,7 @@ class SqlProjectTicket(OmnigentBase):
             "created_at",
             "id",
         ),
-        # One board column by priority: Urgent to Low, then none, newest first within a level.
+        # Serves stage pages by priority: levels 1–4, then 0, each newest first.
         Index(
             "ix_project_tickets_stage_priority",
             "workspace_id",
