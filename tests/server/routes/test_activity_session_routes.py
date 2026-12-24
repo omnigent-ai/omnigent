@@ -24,6 +24,8 @@ from fastapi import FastAPI
 
 from omnigent.db.utils import now_epoch
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
+from omnigent.native._native_supersession import clear_replacement_create_body
 from omnigent.server import activity_reporting
 from omnigent.server.activity_reporting import (
     BundledSessionCreated,
@@ -33,24 +35,39 @@ from omnigent.server.activity_reporting import (
     SessionCreated,
     SessionForked,
 )
+from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from omnigent.server.managed_hosts import parse_sandbox_config
+from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.server.routes.sessions import routes_core
+from omnigent.server.schemas import ProjectSessionCreateRequest
+from omnigent.session_level_cap import FORWARDED_INPUTS_CLOSED_LABEL
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.host_store import HostStore
 from omnigent.stores.session_journal_store import SessionJournalStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.server._activity_capture import RecordingObserver
-from tests.server.helpers import build_agent_bundle, create_test_agent
+from tests.server.helpers import (
+    all_session_ids,
+    build_agent_bundle,
+    create_test_agent,
+    session_create_request,
+)
 from tests.server.integration._session_continuation import (
+    _HOST_ID,
+    _OWNER,
     LiveRunner,
     continue_session,
     create_placed_session,
+    resolve_harness_as,
 )
 from tests.server.integration._session_continuation import (
     live_runner as live_runner,
 )
+from tests.server.integration.test_sessions_continuation import factory_app as factory_app
 from tests.server.routes.test_factory_identity_sessions import (
+    ALICE,
     HEADERS,
     PROJECT_AGENT_ID,
     _project_with_identity,
@@ -59,6 +76,7 @@ from tests.server.routes.test_factory_identity_sessions import (
 from tests.server.routes.test_factory_identity_sessions import (
     client_for as client_for,
 )
+from tests.server.test_factory_tools import _rpc
 from tests.server.test_factory_tools import restart_case as restart_case
 
 pytestmark = pytest.mark.asyncio
@@ -190,11 +208,18 @@ async def test_a_failed_create_reports_the_error_it_raised(
 
 
 class _CancelledByReport(RecordingObserver):
-    """Records each report, then is cancelled."""
+    """Records each report, then is cancelled by each one of *kind*."""
+
+    def __init__(
+        self, kind: type[activity_reporting.ServerActivity] = activity_reporting.ServerActivity
+    ) -> None:
+        super().__init__()
+        self.kind = kind
 
     async def handle(self, activity: activity_reporting.ServerActivity) -> None:
         await super().handle(activity)
-        raise asyncio.CancelledError
+        if isinstance(activity, self.kind):
+            raise asyncio.CancelledError
 
 
 async def test_a_create_that_fails_once_stored_is_undone_before_it_is_reported(
@@ -391,7 +416,8 @@ async def test_a_role_restart_reports_its_one_new_session(restart_case: Any) -> 
         assert not failed, result
         new_id = result["session_id"]
         (continued,) = observer.of(SessionContinued)
-        assert (continued.session_id, continued.http_status) == (new_id, 200)
+        # The restart answers its caller's own request, so it has no response of its own.
+        assert (continued.session_id, continued.http_status) == (new_id, None)
         assert continued.reason == "role_restart"
         assert continued.response.id == new_id
         assert continued.actor_id is not None
@@ -508,6 +534,120 @@ async def test_a_create_cancelled_once_its_session_stands_keeps_it_and_reports_n
     kept = await client.get(f"/v1/sessions/{session_id}", headers=HEADERS)
     assert kept.status_code == 200, kept.text
     assert observer.of(SessionCreated) == []
+
+
+async def test_a_sandbox_role_start_cancelled_by_its_report_keeps_its_session_bound(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A sandbox role's create binds the role itself. The report comes once a failure can
+    # no longer release that binding, so a cancelled observer leaves the role on its
+    # live session.
+    client = client_for("factory")
+    client._transport.app.state.sandbox_config = parse_sandbox_config(_SANDBOXES)
+    launched: list[str] = []
+
+    async def launch(**kwargs: Any) -> None:
+        launched.append(kwargs["session_id"])
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
+    repository = {"url": "https://git.example.com/team/app.git", "branch": "main"}
+    config = {"agent_id": PROJECT_AGENT_ID, "repository": repository, "host_id": "__sandbox__"}
+    created = await client.post(
+        "/v1/projects", json={"name": "P", "config": config}, headers=HEADERS
+    )
+    project_id = created.json()["id"]
+    enabled = await client.put(
+        f"/v1/projects/{project_id}/factory", json={"enabled": True}, headers=HEADERS
+    )
+    assert enabled.status_code == 200, enabled.text
+    observer = _observe(_CancelledByReport(SessionCreated))
+
+    started = await _start(client, project_id, "orchestrator")
+
+    assert started.status_code == _CANCELLED_REQUEST, started.text
+    (reported,) = observer.of(SessionCreated)
+    assert reported.error is None and reported.session_id is not None
+    await poll_until_async(lambda: launched == [reported.session_id], timeout_s=5)
+    session = SqlAlchemyConversationStore(db_uri).get_conversation(reported.session_id)
+    assert session is not None and not session.archived
+    lead = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, LEAD_IDENTITY_UUID)
+    assert lead is not None and lead.active_session_id == reported.session_id
+
+
+@pytest.mark.parametrize("factory_app", [True], indirect=True)
+async def test_a_native_continuation_cancelled_by_its_report_keeps_its_source_closed(
+    factory_app: tuple[FastAPI, httpx.AsyncClient, LiveRunner],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The report comes once the create is kept, so a cancelled observer can't reopen the
+    # source's queue to the capped inputs its successor must not take over.
+    app, client, _runner = factory_app
+    resolve_harness_as(monkeypatch, "claude-native")
+    store = SqlAlchemyConversationStore(db_uri)
+    app.state.host_store = HostStore(db_uri)
+    app.state.host_store.upsert_on_connect(host_id=_HOST_ID, name="laptop", user_id=_OWNER)
+    source_id = await create_placed_session(client, store)
+    store.set_labels(source_id, {_TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+    app.state.factory_forwarded_caps_enabled = lambda: True
+    snapshot = (await client.get(f"/v1/sessions/{source_id}")).json()
+    before = all_session_ids(db_uri)
+    observer = _observe(_CancelledByReport(SessionCreated))
+
+    resp = await client.post(
+        "/v1/sessions",
+        json=clear_replacement_create_body(
+            snapshot, agent_id=snapshot["agent_id"], labels=dict(snapshot["labels"])
+        ),
+    )
+
+    assert resp.status_code == _CANCELLED_REQUEST, resp.text
+    (created,) = observer.activities
+    assert isinstance(created, SessionCreated) and created.error is None
+    assert all_session_ids(db_uri) == before | {created.session_id}
+    assert store.get_labels(source_id, (FORWARDED_INPUTS_CLOSED_LABEL,))
+
+
+async def test_a_role_restart_cancelled_by_its_report_still_archives_its_source(
+    restart_case: Any,
+) -> None:
+    # The report comes once the stopped source is archived, so a cancelled observer
+    # can't leave it unarchived beside its successor.
+    async with restart_case() as case:
+        observer = _observe(_CancelledByReport(SessionContinued))
+
+        restart = {"identity_id": case.role, "restart": True, "session_id": case.source}
+        resp = await _rpc(
+            case.client,
+            case.lead,
+            "tools/call",
+            {"name": "identity_session", "arguments": restart},
+        )
+
+        assert resp.status_code == _CANCELLED_REQUEST, resp.text
+
+        (continued,) = observer.of(SessionContinued)
+        assert case.ids() - case.before == {continued.session_id}
+        assert case.store.get_conversation(continued.session_id) is not None
+        assert case.store.get_conversation(case.source).archived
+
+
+async def test_a_server_create_given_no_report_list_reports_before_it_returns(
+    client_for: Any, db_uri: str
+) -> None:
+    # Only a caller that collects the report makes it itself.
+    client = client_for("factory")
+    project_id, _identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    app = client._transport.app
+    observer = _observe(RecordingObserver())
+    body = ProjectSessionCreateRequest(
+        project_id=project_id, agent_id=PROJECT_AGENT_ID, title="Intake"
+    )
+
+    created = await app.state.session_create(session_create_request(app), ALICE, body)
+
+    (reported,) = observer.of(SessionCreated)
+    assert (reported.session_id, reported.http_status, reported.error) == (created.id, 201, None)
 
 
 # -- model changes --------------------------------------------------------------------

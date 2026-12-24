@@ -2525,20 +2525,37 @@ def register_core_routes(
         return await _finish_despite_cancellation(create, name="create-session")
 
     async def _create_validated_session(
-        request: Request, user_id: str | None, body: SessionCreateInput, **options: Any
+        request: Request,
+        user_id: str | None,
+        body: SessionCreateInput,
+        *,
+        deferred_reports: list[activity_reporting.ServerActivity] | None = None,
+        **options: Any,
     ) -> SessionResponse:
         """Create a session as :func:`_create_validated_session_inner` does.
 
         A native continuation closes its source's queue to capped inputs while it is
         created (see ``close_request_for_continuation``). Unless the create returns,
         whether it was refused, failed or cancelled, the queue is reopened here.
+
+        :param deferred_reports: Gets the create's success report, for a caller that
+            makes it once its own cleanup can no longer run. ``None`` makes it here,
+            once the queue stays closed.
         """
         from omnigent.server.factory_turn_cap import release_request_closure
 
+        reports: list[activity_reporting.ServerActivity] = (
+            [] if deferred_reports is None else deferred_reports
+        )
         created = False
         try:
-            resp = await _create_validated_session_inner(request, user_id, body, **options)
+            resp = await _create_validated_session_inner(
+                request, user_id, body, deferred_reports=reports, **options
+            )
             created = True
+            if deferred_reports is None:
+                for report in reports:
+                    await activity_reporting.report_server_activity(report)
             return resp
         finally:
             if not created:
@@ -2559,6 +2576,7 @@ def register_core_routes(
         propagate_identity_race: bool = False,
         level_cap: int | None = None,
         role_session: RoleSessionRequest | None = None,
+        deferred_reports: list[activity_reporting.ServerActivity],
     ) -> SessionResponse:
         """Store, grant, and launch a session from a validated JSON create *body*.
 
@@ -2572,6 +2590,8 @@ def register_core_routes(
             project identity's session for.
         :param level_cap: The most the session may ever do in its project, set only by
             the server.
+        :param deferred_reports: Gets the create's success report, which the caller
+            makes once the create is kept.
         """
         creation_metadata(parent_session_id=body.parent_session_id, host_type=body.host_type)
         user_authored = (
@@ -2973,10 +2993,10 @@ def register_core_routes(
                     )
                 )
             raise
-        # Reported once the create stands, after a role start is ready. A role start
-        # has no HTTP request or response of its own.
+        # Reported by the caller once the create is kept, after a role start is ready.
+        # A role start has no HTTP request or response of its own.
         if activity_reporting.server_activity_observed():
-            await activity_reporting.report_server_activity(
+            deferred_reports.append(
                 activity_reporting.SessionCreated(
                     session_id=resp.id,
                     http_status=201 if role_session is None else None,
@@ -2997,6 +3017,7 @@ def register_core_routes(
         identity_source: str | None = None,
         level_cap: int | None = None,
         role_session: RoleSessionRequest | None = None,
+        deferred_reports: list[activity_reporting.ServerActivity] | None = None,
     ) -> SessionResponse:
         """Create a top-level session from *body* for *user_id*'s own request.
 
@@ -3008,6 +3029,9 @@ def register_core_routes(
             *user_id*'s own level, such as ``LEVEL_EDIT`` for a session that works for
             people outside the project. Only server code passes it: no request field
             sets it, and nothing changes it once the session exists.
+        :param deferred_reports: Gets the create's success report, for a caller that
+            makes it once its own cleanup can no longer run. ``None`` makes it before
+            this returns.
         """
         if request_from_agent(request) and identity_source is None:
             raise OmnigentError(
@@ -3025,6 +3049,7 @@ def register_core_routes(
             propagate_identity_race=True,
             level_cap=level_cap,
             role_session=role_session,
+            deferred_reports=deferred_reports,
         )
         if role_session is not None:
             # The receiver shields request cancellation and owns cancellation at shutdown.
@@ -8069,6 +8094,7 @@ def register_core_routes(
         prepare_stops_source: bool = False,
         model_override: str | None = None,
         source_agent: Agent | None = None,
+        deferred_reports: list[activity_reporting.ServerActivity] | None = None,
     ) -> str:
         """
         Continue *source* in a fork on the same placement, superseding it.
@@ -8098,6 +8124,8 @@ def register_core_routes(
         :param prepare_stops_source: Allow an active source only when *prepare*
             confirms its runner accepted a Stop before the fork is created.
         :param model_override: Current role model; ``None`` inherits the source.
+        :param deferred_reports: Gets the continuation's report, for a caller that
+            makes it once its own next step is done; ``None`` makes it here.
         :returns: The fork's session id.
         :raises OmnigentError: When the caller does not own *source*, it is a
             sub-agent, a side chat or running a turn, or no runner or host can take the fork;
@@ -8475,16 +8503,19 @@ def register_core_routes(
                 )
                 # The one report of this continuation; its fork is not reported as one.
                 if activity_reporting.server_activity_observed():
-                    await activity_reporting.report_server_activity(
-                        activity_reporting.SessionContinued(
-                            session_id=fork.id,
-                            http_status=202 if reason == "clear" else 200,
-                            actor_id=user_id,
-                            request=request,
-                            reason=reason,
-                            response=fork,
-                        )
+                    continued = activity_reporting.SessionContinued(
+                        session_id=fork.id,
+                        # A role restart has no response of its own.
+                        http_status={"rewind": 200, "clear": 202}.get(reason),
+                        actor_id=user_id,
+                        request=request,
+                        reason=reason,
+                        response=fork,
                     )
+                    if deferred_reports is None:
+                        await activity_reporting.report_server_activity(continued)
+                    else:
+                        deferred_reports.append(continued)
                 return fork.id
 
         # Shielded: once allowed, the move runs to its end (placed, or rolled
@@ -8527,6 +8558,7 @@ def register_core_routes(
                     await stop_source()
                     await revalidate()
 
+                reports: list[activity_reporting.ServerActivity] = []
                 fork_id = await _continue_session_in_fork(
                     request,
                     source,
@@ -8541,6 +8573,7 @@ def register_core_routes(
                     prepare_stops_source=True,
                     model_override=model_override,
                     source_agent=source_agent,
+                    deferred_reports=reports,
                 )
                 try:
                     archived = await archive_session_for_person(request, user_id, source.id)
@@ -8551,6 +8584,9 @@ def register_core_routes(
                         exc_info=True,
                         extra={"session_id": source.id, "replacement_session_id": fork_id},
                     )
+                # Reported once the stopped source is archived, so an observer can't skip it.
+                for report in reports:
+                    await activity_reporting.report_server_activity(report)
                 return fork_id, archived
             finally:
                 if claimed:

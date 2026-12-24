@@ -128,7 +128,8 @@ class SessionContinued(ServerActivity):
 
     The new session is made by a fork, which isn't reported on its own. A native
     terminal's own ``/clear`` or ``/rewind`` goes through the create or fork route
-    instead, and is reported as that.
+    instead, and is reported as that. ``http_status`` is 200 for a rewind and 202 for
+    a clear. It's ``None`` for a role restart, which has no response of its own.
 
     :param actor_id: The authenticated user, or ``None`` with auth off.
     :param request: The request that asked for it.
@@ -148,7 +149,9 @@ class InputReceived(ServerActivity):
 
     ``http_status`` is 202 for an event posted to the events route. It's ``None`` for
     one the server submits itself, such as a create's first message once its sandbox
-    is up, a role restart's stop or a tool's interrupt.
+    is up, a role restart's stop or a tool's interrupt. An event posted while its
+    session starts is saved and answered 202, then reported with ``None`` when it's
+    delivered.
 
     :param actor_id: The authenticated user, or ``None`` with auth off.
     :param body: The posted event.
