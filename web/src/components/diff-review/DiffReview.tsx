@@ -66,6 +66,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { cn } from "@/lib/utils";
+import { TranscriptScrollbar } from "@/pages/TranscriptScrollbar";
 import { useRememberedPaneWidth } from "@/hooks/useRememberedPaneWidth";
 import {
   codeFontFamilyForEditor,
@@ -164,6 +165,7 @@ import {
   type ReviewScrollAnchor,
 } from "./reviewNavigation";
 import {
+  DIFF_REVIEW_SCROLLBAR,
   reviewCanSplit,
   reviewShowsTreeColumn,
   reviewToolbarIsCompact,
@@ -358,6 +360,36 @@ const SHADOW_CSS = `
   /* A renamed file's old path gives way before its new name in a narrow header. */
   [data-header-content] > [data-prev-name] { flex-shrink: 1000; min-width: 2.5rem; }
   ::slotted([slot="header-metadata"]) { flex: none; }
+  /* The title's copy button shows while its header is hovered or holds focus; touch always shows it. */
+  ::slotted([slot="header-filename-suffix"]) { --review-title-copy-opacity: 0; }
+  [data-diffs-header]:is(:hover, :focus-within) ::slotted([slot="header-filename-suffix"]) {
+    --review-title-copy-opacity: 1;
+  }
+  @media (hover: none) {
+    ::slotted([slot="header-filename-suffix"]) { --review-title-copy-opacity: 1; }
+  }
+  /* A hairline above and below each file's header; a shadow keeps the header's measured height. */
+  [data-diffs-header] { box-shadow: inset 0 1px var(--border), inset 0 -1px var(--border); }
+  /* A bar at each changed line's edge, as the library's "bars" indicators draw it, beside the +/- signs. */
+  [data-column-number]:is([data-line-type="change-addition"], [data-line-type="change-deletion"])::before {
+    content: "";
+    user-select: none;
+    contain: strict;
+    width: 3px;
+    height: 100%;
+    display: block;
+    position: absolute;
+    top: 0;
+    left: 0;
+  }
+  [data-column-number][data-line-type="change-addition"]::before {
+    background-color: var(--diffs-addition-base);
+  }
+  [data-column-number][data-line-type="change-deletion"]::before {
+    background-image: linear-gradient(0deg, var(--diffs-bg-deletion) 50%, var(--diffs-deletion-base) 50%);
+    background-repeat: repeat;
+    background-size: calc(1lh / round(1lh / 2px)) calc(1lh / round(1lh / 2px));
+  }
   /* A narrow rail keeps room for the name: the toolbar totals the line counts, and
      the title's copy button gives way to the same action in the ⋯ menu. */
   [data-diffs-header] { container-type: inline-size; }
@@ -376,6 +408,9 @@ const SHADOW_CSS = `
   ${CONTEXT_LOAD_CSS}
   ${FILE_HEADER_FLASH_CSS}
 `;
+
+/** How long the diff's scrollbar stays after its last scroll; hovering the diff also shows it. */
+const SCROLLBAR_HIDE_DELAY_MS = 700;
 
 const NO_HIGHLIGHTS: readonly ReviewTextHighlight[] = [];
 const NO_COMMANDS: PaletteCommand[] = [];
@@ -1645,6 +1680,14 @@ export function DiffReview<A = undefined>({
     },
     [],
   );
+  const scrollbarHideTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  // The chat's overlay scrollbar stands in for the native one, so no gutter is reserved.
+  const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null);
+  const overlayScroller = useMemo(
+    () => (scrollElement ? { el: scrollElement, stopScroll: () => undefined } : null),
+    [scrollElement],
+  );
+  useEffect(() => () => clearTimeout(scrollbarHideTimer.current), []);
   const { onScroll: onTextLayerScroll } = textLayer;
   const handleScroll = useCallback(
     (
@@ -1654,6 +1697,16 @@ export function DiffReview<A = undefined>({
       details?: Parameters<CodeViewScrollListener<A>>[2],
     ) => {
       onTextLayerScroll();
+      // An attribute rather than state, so scrolling doesn't re-render the review.
+      const scroller = viewer.current?.getInstance()?.getContainerElement();
+      if (scroller) {
+        scroller.setAttribute("data-scrolling", "");
+        clearTimeout(scrollbarHideTimer.current);
+        scrollbarHideTimer.current = setTimeout(
+          () => scroller.removeAttribute("data-scrolling"),
+          SCROLLBAR_HIDE_DELAY_MS,
+        );
+      }
       // A scroll the width restore's own correction or the view's own made is theirs; any other,
       // a script's, find in page's or assistive technology's, takes the view from the restore.
       if (isForeignScroll(ownScrollWrite, view, details)) {
@@ -2434,27 +2487,31 @@ export function DiffReview<A = undefined>({
   };
 
   const codeView = (
-    <CodeView
-      ref={viewer}
-      items={items}
-      options={options}
-      className="diff-review-scroll h-full"
-      style={{
-        width: "100%",
-        height: "100%",
-        overflowY: "scroll",
-        scrollbarGutter: "stable",
-      }}
-      disableWorkerPool={workers.kind === "none"}
-      renderHeaderPrefix={renderHeaderPrefix}
-      renderHeaderFilenameSuffix={renderHeaderFilenameSuffix}
-      renderHeaderMetadata={renderHeaderMetadata}
-      renderAnnotation={renderAnnotation}
-      renderGutterUtility={renderGutterUtility}
-      renderCodeViewFooter={renderFooter}
-      selectedLines={selectedLines}
-      onScroll={handleScroll}
-    />
+    <div className="diff-review-scroll-host relative h-full">
+      <CodeView
+        ref={viewer}
+        containerRef={setScrollElement}
+        items={items}
+        options={options}
+        className="diff-review-scroll transcript-hide-native-scrollbar h-full"
+        style={{ width: "100%", height: "100%", overflowY: "scroll" }}
+        disableWorkerPool={workers.kind === "none"}
+        renderHeaderPrefix={renderHeaderPrefix}
+        renderHeaderFilenameSuffix={renderHeaderFilenameSuffix}
+        renderHeaderMetadata={renderHeaderMetadata}
+        renderAnnotation={renderAnnotation}
+        renderGutterUtility={renderGutterUtility}
+        renderCodeViewFooter={renderFooter}
+        selectedLines={selectedLines}
+        onScroll={handleScroll}
+      />
+      <TranscriptScrollbar
+        scroller={overlayScroller}
+        topInset={4}
+        marker={DIFF_REVIEW_SCROLLBAR.marker}
+        testId={DIFF_REVIEW_SCROLLBAR.testId}
+      />
+    </div>
   );
   let body;
   if (files.length === 0) {
@@ -2664,7 +2721,7 @@ function ReviewFileTitle({
               variant="ghost"
               size="icon-xs"
               ref={copyButtonRef}
-              className="shrink-0 text-muted-foreground @max-[360px]:hidden"
+              className="shrink-0 text-muted-foreground opacity-(--review-title-copy-opacity) transition-opacity focus-visible:opacity-100 @max-[360px]:hidden"
               aria-label={`${copyPath.label} ${path}`}
               // The header toggles its file; copying shouldn't.
               onClick={(event) => {

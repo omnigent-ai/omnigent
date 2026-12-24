@@ -5,9 +5,7 @@ user's machine through a link with the app's own scheme (Okta Verify's
 ``com-okta-authenticator:``), which headless Chrome can't ask about, or refuse
 any Chrome profile but a managed one, with a message on the page. The viewer
 hands the app link to the pane and tells it about the message, so the pane can
-open the app or offer the sign-in window. A device check (Okta FastPass) also
-calls an agent on the machine's loopback, which the host's Chrome lets only
-these sites' pages do.
+open the app or offer the sign-in window.
 
 The desktop's Mac Chrome keeps the same lists in ``web/electron/src/oktaVerify.js``;
 change both together.
@@ -23,18 +21,12 @@ from urllib.parse import urlsplit
 OKTA_VERIFY_SCHEME = "com-okta-authenticator"
 _MAX_APP_LINK = 8192
 
-_OKTA_SITE = "okta.com"
-
-# Sites whose https pages, in the host's Chrome, may reach the host's loopback: Okta's
-# device check calls Okta Verify there. Granted per origin; every other page is refused.
-LOOPBACK_SITES: tuple[str, ...] = (_OKTA_SITE,)
-
 # A page that refuses this Chrome profile, by the site it's on and the text it shows.
 # ``reason`` is what the pane offers for it.
 SIGN_IN_WALLS: tuple[dict[str, object], ...] = (
     {
         "reason": "managed_profile",
-        "site": _OKTA_SITE,
+        "site": "okta.com",
         "texts": ("You must be on a Managed Chrome Profile",),
     },
 )
@@ -51,21 +43,6 @@ def is_okta_verify_link(url: object) -> bool:
 def _on_site(url: str, site: str) -> bool:
     host = (urlsplit(url).hostname or "").lower()
     return urlsplit(url).scheme == "https" and (host == site or host.endswith(f".{site}"))
-
-
-def loopback_origin_for(url: object) -> str | None:
-    """The origin of *url* when it may reach the host's loopback, else None."""
-    if not isinstance(url, str) or len(url) > _MAX_APP_LINK:
-        return None
-    try:
-        parts = urlsplit(url)
-        port = parts.port
-    except ValueError:
-        return None
-    host = (parts.hostname or "").lower()
-    if not any(_on_site(url, site) for site in LOOPBACK_SITES):
-        return None
-    return f"https://{host}" if port in (None, 443) else f"https://{host}:{port}"
 
 
 def sign_in_walls_for(url: str) -> list[dict[str, object]]:

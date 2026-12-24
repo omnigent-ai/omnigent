@@ -1,18 +1,16 @@
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  MemoryManager,
+  type MemoryEntry,
+  type MemoryPage,
+  type MemoryOperations,
+  type MemoryDeleteResult,
+} from "@/components/memory/MemoryManager";
 import { SettingsGroup } from "@/components/SettingsGroup";
 import { SettingsLabel } from "@/components/SettingsLabel";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Switch } from "@/components/ui/switch";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { getOmnigentHostGeneration, getOmnigentServerIdentity } from "@/lib/host";
@@ -24,22 +22,7 @@ import {
   settingsDescriptionId,
   settingsLabelId,
 } from "@/pages/settings/search/settingsControl";
-import {
-  SettingsDataRegion,
-  settingsOverlayProps,
-} from "@/pages/settings/search/settingsOwnership";
-
-interface MemoryEntry {
-  entry_id?: string | null;
-  path: string;
-  description: string | null;
-  content: string;
-}
-
-interface MemoryPage {
-  entries: MemoryEntry[];
-  next_page_token: string | null;
-}
+import { settingsOverlayProps } from "@/pages/settings/search/settingsOwnership";
 
 async function readResponse<T>(response: Response): Promise<T> {
   if (!response.ok) throw new Error(`Request failed (${response.status})`);
@@ -53,6 +36,126 @@ async function deleteMemory(path: string): Promise<void> {
   });
   await readResponse<{ deleted: boolean }>(response);
 }
+
+async function deleteSelectedMemories(
+  selected: ReadonlyMap<string, string | null>,
+  isActive: () => boolean,
+): Promise<MemoryDeleteResult> {
+  const paths = [...selected.keys()];
+  const batches: { paths: string[]; byId: boolean }[] = [];
+  for (const byId of [true, false]) {
+    const group = paths.filter((path) => (selected.get(path) !== null) === byId);
+    for (let offset = 0; offset < group.length; offset += 100) {
+      batches.push({ paths: group.slice(offset, offset + 100), byId });
+    }
+  }
+  const failed: string[] = [];
+  let succeeded = 0;
+  for (const { paths: chunk, byId } of batches) {
+    if (!isActive()) break;
+    const ids = chunk.map((path) => selected.get(path));
+    try {
+      // oxlint-disable-next-line no-await-in-loop -- each batch is bounded.
+      const response = await authenticatedFetch("/v1/memory/entries:batchDelete", {
+        method: "POST",
+        retryRateLimited: false,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(byId ? { entry_ids: ids } : { paths: chunk }),
+      });
+      let missingRoute = false;
+      if (response.status === 404 || response.status === 405) {
+        // oxlint-disable-next-line no-await-in-loop -- only an explicit missing route allows fallback.
+        const error = (await response
+          .clone()
+          .json()
+          .catch(() => null)) as {
+          detail?: unknown;
+          error?: { code?: unknown; message?: unknown };
+        } | null;
+        missingRoute =
+          (response.status === 404 && error?.detail === "Not Found") ||
+          (response.status === 404 &&
+            error?.error?.code === "not_found" &&
+            error.error.message === "Not found") ||
+          (response.status === 405 && error?.detail === "Method Not Allowed");
+      }
+      // A replacement may now occupy the selected entry's path.
+      if (missingRoute && !byId) {
+        let cursor = 0;
+        const worker = async () => {
+          while (isActive() && cursor < chunk.length) {
+            const path = chunk[cursor++];
+            try {
+              // oxlint-disable-next-line no-await-in-loop -- workers bound concurrent deletes.
+              await deleteMemory(path);
+              succeeded++;
+            } catch {
+              failed.push(path);
+            }
+          }
+        };
+        // oxlint-disable-next-line no-await-in-loop -- finish this chunk before the next.
+        await Promise.all(Array.from({ length: Math.min(4, chunk.length) }, worker));
+      } else {
+        // oxlint-disable-next-line no-await-in-loop -- finish this chunk before the next.
+        const body = await readResponse<{
+          results: {
+            path?: string;
+            entry_id?: string;
+            status: "deleted" | "missing" | "failed";
+          }[];
+        }>(response);
+        if (
+          !Array.isArray(body.results) ||
+          body.results.length !== chunk.length ||
+          body.results.some(
+            (result, index) =>
+              (byId ? result.entry_id !== ids[index] : result.path !== chunk[index]) ||
+              !["deleted", "missing", "failed"].includes(result.status),
+          )
+        ) {
+          throw new Error("Invalid batch delete response");
+        }
+        for (const [index, result] of body.results.entries()) {
+          if (result.status === "failed") failed.push(chunk[index]);
+          else succeeded++;
+        }
+      }
+    } catch {
+      failed.push(...chunk);
+    }
+  }
+  return { failed, succeeded };
+}
+
+const personalMemoryOperations: MemoryOperations = {
+  list: async ({ prefix, pageToken, signal }) => {
+    const params = new URLSearchParams({ page_size: "25" });
+    if (prefix) params.set("prefix", prefix);
+    if (pageToken) params.set("page_token", pageToken);
+    return readResponse<MemoryPage>(
+      await authenticatedFetch(`/v1/memory/entries?${params}`, { signal }),
+    );
+  },
+  read: async (path, signal) =>
+    readResponse<MemoryEntry & { content: string }>(
+      await authenticatedFetch(`/v1/memory/entry?${new URLSearchParams({ path })}`, { signal }),
+    ),
+  delete: deleteSelectedMemories,
+};
+
+const searchPersonalMemories: MemoryOperations["search"] = async ({ query, signal }) => {
+  const result = await readResponse<{ hits: { entry: MemoryEntry; score: number }[] }>(
+    await authenticatedFetch("/v1/memory/search", {
+      method: "POST",
+      retryRateLimited: true,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query, limit: 25 }),
+      signal,
+    }),
+  );
+  return { entries: result.hits.map((hit) => hit.entry), next_page_token: null };
+};
 
 export function ManagedMemorySettingsGroup() {
   const info = useServerInfo();
@@ -77,34 +180,7 @@ export interface MemorySettingsProps {
 
 function MemorySettings({ server, viewer, searchAvailable }: MemorySettingsProps) {
   const client = useQueryClient();
-  const [tokens, setTokens] = useState<(string | null)[]>([null]);
-  const [pageIndex, setPageIndex] = useState(0);
-  const [prefixInput, setPrefixInput] = useState("");
-  const [prefix, setPrefix] = useState("");
-  const [selected, setSelected] = useState<Map<string, string | null>>(() => new Map());
-  const [viewed, setViewed] = useState<string | null>(null);
-  const [confirm, setConfirm] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
   const [preferenceUnknown, setPreferenceUnknown] = useState(false);
-  const active = useRef(true);
-  useEffect(() => {
-    active.current = true;
-    return () => {
-      active.current = false;
-    };
-  }, []);
-  useEffect(() => {
-    if (!searchAvailable) return;
-    const next = prefixInput.trim();
-    if (!next) {
-      setPrefix("");
-      return;
-    }
-    const timer = setTimeout(() => setPrefix(next), 400);
-    return () => clearTimeout(timer);
-  }, [prefixInput, searchAvailable]);
-
   const baseKey = ["managed-memory", server, viewer];
   const preferenceKey = [...baseKey, "preference"];
   const preference = useQuery({
@@ -138,165 +214,6 @@ function MemorySettings({ server, viewer, searchAvailable }: MemorySettingsProps
       }
     },
   });
-  const searching = searchAvailable && prefix !== "" && !prefix.startsWith("/");
-  const settled = !searchAvailable || prefixInput.trim() === prefix;
-  const page = useQuery({
-    queryKey: [...baseKey, "page", searching ? "search" : "list", prefix, tokens[pageIndex]],
-    enabled: settled,
-    queryFn: async ({ signal }) => {
-      if (searching) {
-        const result = await readResponse<{ hits: { entry: MemoryEntry; score: number }[] }>(
-          await authenticatedFetch("/v1/memory/search", {
-            method: "POST",
-            retryRateLimited: true,
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ query: prefix, limit: 25 }),
-            signal,
-          }),
-        );
-        return { entries: result.hits.map((hit) => hit.entry), next_page_token: null };
-      }
-      const params = new URLSearchParams({ page_size: "25" });
-      if (prefix) params.set("prefix", prefix);
-      const token = tokens[pageIndex];
-      if (token) params.set("page_token", token);
-      return readResponse<MemoryPage>(
-        await authenticatedFetch(`/v1/memory/entries?${params}`, { signal }),
-      );
-    },
-  });
-  const detail = useQuery({
-    queryKey: [...baseKey, "entry", viewed],
-    enabled: viewed !== null,
-    queryFn: async ({ signal }) =>
-      readResponse<MemoryEntry>(
-        await authenticatedFetch(`/v1/memory/entry?${new URLSearchParams({ path: viewed! })}`, {
-          signal,
-        }),
-      ),
-  });
-  const entries = page.data?.entries ?? [];
-  const isSelected = (entry: MemoryEntry) => selected.get(entry.path) === (entry.entry_id ?? null);
-  const allOnPage = entries.length > 0 && entries.every(isSelected);
-
-  function selectPage() {
-    setSelected((previous) => {
-      const next = new Map(previous);
-      for (const entry of entries) {
-        if (allOnPage) next.delete(entry.path);
-        else next.set(entry.path, entry.entry_id ?? null);
-      }
-      return next;
-    });
-  }
-
-  async function removeSelected() {
-    if (busy) return;
-    setBusy(true);
-    setMessage(null);
-    const paths = [...selected.keys()];
-    const batches: { paths: string[]; byId: boolean }[] = [];
-    for (const byId of [true, false]) {
-      const group = paths.filter((path) => (selected.get(path) !== null) === byId);
-      for (let offset = 0; offset < group.length; offset += 100) {
-        batches.push({ paths: group.slice(offset, offset + 100), byId });
-      }
-    }
-    const failed: string[] = [];
-    let succeeded = 0;
-    for (const { paths: chunk, byId } of batches) {
-      if (!active.current) return;
-      const ids = chunk.map((path) => selected.get(path));
-      try {
-        // oxlint-disable-next-line no-await-in-loop -- each batch is bounded.
-        const response = await authenticatedFetch("/v1/memory/entries:batchDelete", {
-          method: "POST",
-          retryRateLimited: false,
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(byId ? { entry_ids: ids } : { paths: chunk }),
-        });
-        let missingRoute = false;
-        if (response.status === 404 || response.status === 405) {
-          // oxlint-disable-next-line no-await-in-loop -- only an explicit missing route allows fallback.
-          const error = (await response
-            .clone()
-            .json()
-            .catch(() => null)) as {
-            detail?: unknown;
-            error?: { code?: unknown; message?: unknown };
-          } | null;
-          missingRoute =
-            (response.status === 404 && error?.detail === "Not Found") ||
-            (response.status === 404 &&
-              error?.error?.code === "not_found" &&
-              error.error.message === "Not found") ||
-            (response.status === 405 && error?.detail === "Method Not Allowed");
-        }
-        // A replacement may now occupy the selected entry's path.
-        if (missingRoute && !byId) {
-          let cursor = 0;
-          const worker = async () => {
-            while (active.current && cursor < chunk.length) {
-              const path = chunk[cursor++];
-              try {
-                // oxlint-disable-next-line no-await-in-loop -- workers bound concurrent deletes.
-                await deleteMemory(path);
-                succeeded++;
-              } catch {
-                failed.push(path);
-              }
-            }
-          };
-          // oxlint-disable-next-line no-await-in-loop -- finish this chunk before the next.
-          await Promise.all(Array.from({ length: Math.min(4, chunk.length) }, worker));
-        } else {
-          // oxlint-disable-next-line no-await-in-loop -- finish this chunk before the next.
-          const body = await readResponse<{
-            results: {
-              path?: string;
-              entry_id?: string;
-              status: "deleted" | "missing" | "failed";
-            }[];
-          }>(response);
-          if (
-            !Array.isArray(body.results) ||
-            body.results.length !== chunk.length ||
-            body.results.some(
-              (result, index) =>
-                (byId ? result.entry_id !== ids[index] : result.path !== chunk[index]) ||
-                !["deleted", "missing", "failed"].includes(result.status),
-            )
-          ) {
-            throw new Error("Invalid batch delete response");
-          }
-          for (const [index, result] of body.results.entries()) {
-            if (result.status === "failed") failed.push(chunk[index]);
-            else succeeded++;
-          }
-        }
-      } catch {
-        failed.push(...chunk);
-      }
-    }
-    if (!active.current) return;
-    setSelected(new Map(failed.map((path) => [path, selected.get(path)!])));
-    setViewed(null);
-    setTokens([null]);
-    setPageIndex(0);
-    await Promise.all([
-      client.invalidateQueries({ queryKey: [...baseKey, "page"] }),
-      client.invalidateQueries({ queryKey: [...baseKey, "entry"] }),
-    ]);
-    if (!active.current) return;
-    setMessage(
-      failed.length
-        ? `${succeeded} removed or already absent. ${failed.length} could not be deleted; they remain selected for retry.`
-        : `${succeeded} removed or already absent.`,
-    );
-    setConfirm(false);
-    setBusy(false);
-  }
-
   return (
     <SettingsGroup title="Managed memory" testId="settings-group-managed-memory">
       <SettingsItem entry={MANAGED_MEMORY_ENTRY}>
@@ -351,236 +268,23 @@ function MemorySettings({ server, viewer, searchAvailable }: MemorySettingsProps
           To import existing memories, use the /import-memory skill or ask Omnigent to import them
           in a session on a connected, running host with your files.
         </p>
-        <form
-          className="mt-4 flex flex-wrap items-end gap-2"
-          onSubmit={(event) => {
-            event.preventDefault();
-            setTokens([null]);
-            setPageIndex(0);
-            setViewed(null);
-            if (!searchAvailable) setPrefix(prefixInput.trim());
+        <MemoryManager
+          scopeKey={baseKey}
+          canEdit
+          operations={{
+            ...personalMemoryOperations,
+            search: searchAvailable ? searchPersonalMemories : undefined,
           }}
-        >
-          <label className="flex flex-col gap-1 text-sm">
-            {searchAvailable ? "Search memories" : "Path prefix"}
-            <input
-              {...settingsControlProps(
-                MANAGED_MEMORY_ENTRY,
-                searchAvailable ? "search" : "pathPrefix",
-              )}
-              className="rounded border border-input bg-background px-2 py-1"
-              value={prefixInput}
-              onChange={(event) => {
-                const value = event.target.value;
-                setPrefixInput(value);
-                if (searchAvailable || !value.trim()) {
-                  setTokens([null]);
-                  setPageIndex(0);
-                  setViewed(null);
-                }
-                if (!value.trim()) setPrefix("");
-              }}
-              placeholder={searchAvailable ? "Search or enter /path" : "/projects"}
-              maxLength={searchAvailable ? 1000 : undefined}
-              disabled={busy}
-            />
-          </label>
-          {!searchAvailable && (
-            <Button
-              {...settingsControlProps(MANAGED_MEMORY_ENTRY, "filter")}
-              type="submit"
-              variant="outline"
-              size="sm"
-              disabled={busy}
-            >
-              Filter
-            </Button>
-          )}
-        </form>
-        {(!settled || page.isPending) && <p className="mt-4 text-sm">Loading memories...</p>}
-        {settled && page.isError && (
-          <div className="mt-4 text-sm" role="alert">
-            Could not load memories.{" "}
-            <Button
-              variant="ghost"
-              size="sm"
-              {...settingsControlProps(MANAGED_MEMORY_ENTRY, "retryList")}
-              onClick={() => void page.refetch()}
-            >
-              Retry
-            </Button>
-          </div>
-        )}
-        {settled && page.data && (
-          <div className="mt-4">
-            {searching && <p className="mb-2 text-sm text-muted-foreground">Top matches</p>}
-            <div className="flex flex-wrap items-center gap-3">
-              <label className="flex items-center gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  {...settingsControlProps(MANAGED_MEMORY_ENTRY, "selectPage")}
-                  checked={allOnPage}
-                  disabled={!entries.length || busy}
-                  onChange={selectPage}
-                />
-                Select all on this page
-              </label>
-              <span className="text-sm text-muted-foreground">
-                {selected.size} selected across pages
-              </span>
-              <Button
-                variant="destructive"
-                size="sm"
-                {...settingsControlProps(MANAGED_MEMORY_ENTRY, "delete")}
-                disabled={!selected.size || busy}
-                onClick={() => setConfirm(true)}
-              >
-                Delete selected
-              </Button>
-            </div>
-            {entries.length === 0 && (
-              <p className="mt-3 text-sm text-muted-foreground">No memories on this page.</p>
-            )}
-            <SettingsDataRegion
-              entry={MANAGED_MEMORY_ENTRY}
-              region="entries"
-              className="mt-3 divide-y divide-border"
-            >
-              {entries.map((entry) => (
-                <div
-                  key={entry.path}
-                  data-settings-region-row
-                  className="flex items-start gap-3 py-3"
-                >
-                  <Checkbox
-                    data-settings-row-action="select"
-                    aria-label={`Select ${entry.path}`}
-                    checked={isSelected(entry)}
-                    disabled={busy}
-                    onCheckedChange={(checked) =>
-                      setSelected((previous) => {
-                        const next = new Map(previous);
-                        if (checked === true) next.set(entry.path, entry.entry_id ?? null);
-                        else next.delete(entry.path);
-                        return next;
-                      })
-                    }
-                  />
-                  <div className="min-w-0 flex-1">
-                    <p className="break-all text-sm font-medium">{entry.path}</p>
-                    {entry.description && (
-                      <p className="mt-1 break-words text-sm text-muted-foreground">
-                        {entry.description}
-                      </p>
-                    )}
-                    {viewed === entry.path && (
-                      <div className="mt-2 text-sm">
-                        {detail.isPending && <p>Loading memory...</p>}
-                        {detail.isError && (
-                          <p role="alert">
-                            Could not load memory.{" "}
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              {...settingsControlProps(MANAGED_MEMORY_ENTRY, "retryDetail")}
-                              onClick={() => void detail.refetch()}
-                            >
-                              Retry
-                            </Button>
-                          </p>
-                        )}
-                        {detail.data && (
-                          <pre className="whitespace-pre-wrap break-words font-sans">
-                            {detail.data.content}
-                          </pre>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    data-settings-row-action="view"
-                    aria-label="View memory"
-                    onClick={() => setViewed(viewed === entry.path ? null : entry.path)}
-                  >
-                    {viewed === entry.path ? "Hide" : "View"}
-                  </Button>
-                </div>
-              ))}
-            </SettingsDataRegion>
-            {!searching && (
-              <div className="mt-3 flex flex-wrap gap-2">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  {...settingsControlProps(MANAGED_MEMORY_ENTRY, "previous")}
-                  disabled={pageIndex === 0 || busy}
-                  onClick={() => {
-                    setViewed(null);
-                    setPageIndex(pageIndex - 1);
-                  }}
-                >
-                  Previous
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  {...settingsControlProps(MANAGED_MEMORY_ENTRY, "next")}
-                  disabled={!page.data.next_page_token || busy}
-                  onClick={() => {
-                    setViewed(null);
-                    setTokens([...tokens.slice(0, pageIndex + 1), page.data.next_page_token]);
-                    setPageIndex(pageIndex + 1);
-                  }}
-                >
-                  Next
-                </Button>
-              </div>
-            )}
-          </div>
-        )}
-        {message && (
-          <p role="status" className="mt-3 text-sm">
-            {message}
-          </p>
-        )}
-        <Dialog
-          open={confirm}
-          onOpenChange={(open) => {
-            if (!busy) setConfirm(open);
+          attributes={{
+            control: (part) => ({ ...settingsControlProps(MANAGED_MEMORY_ENTRY, part) }),
+            entries: { "data-settings-region": `${MANAGED_MEMORY_ENTRY.id}:entries` },
+            row: { "data-settings-region-row": true },
+            select: { "data-settings-row-action": "select" },
+            view: { "data-settings-row-action": "view" },
+            deleteDialog: settingsOverlayProps(MANAGED_MEMORY_ENTRY, "delete"),
+            cancelDelete: { "data-settings-dialog-action": "Cancel" },
           }}
-        >
-          <DialogContent
-            {...settingsOverlayProps(MANAGED_MEMORY_ENTRY, "delete")}
-            showCloseButton={!busy}
-          >
-            <DialogHeader>
-              <DialogTitle>Delete selected memories?</DialogTitle>
-              <DialogDescription>
-                Delete {selected.size} selected memories across pages? This cannot be undone.
-              </DialogDescription>
-            </DialogHeader>
-            <DialogFooter>
-              <Button
-                variant="ghost"
-                data-settings-dialog-action="Cancel"
-                disabled={busy}
-                onClick={() => setConfirm(false)}
-              >
-                Cancel
-              </Button>
-              <Button
-                variant="destructive"
-                {...settingsControlProps(MANAGED_MEMORY_ENTRY, "confirmDelete")}
-                loading={busy}
-                onClick={() => void removeSelected()}
-              >
-                Delete memories
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
+        />
       </SettingsItem>
     </SettingsGroup>
   );

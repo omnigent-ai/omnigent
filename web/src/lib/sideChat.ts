@@ -60,6 +60,27 @@ export function usesNativeSideChatFork(harness: string | null | undefined): bool
 }
 
 /**
+ * Whether a session is a Codex native side chat or sub-agent child whose turns
+ * run on the parent's app-server thread, which takes text only.
+ *
+ * Mirrors the server's `_codex_side_chat_thread_id`: a sub-agent child with a
+ * parent and a sub-agent thread id label. A main Codex session is not one.
+ */
+export function isCodexSideChatChild(
+  session:
+    | { kind?: string | null; parentSessionId?: string | null; labels?: Record<string, string> }
+    | null
+    | undefined,
+): boolean {
+  return (
+    session?.kind === "sub_agent" &&
+    !!session.parentSessionId &&
+    session.labels?.["omnigent.wrapper"] === "codex-native-ui-subagent" &&
+    !!session.labels["omnigent.codex_native.subagent_thread_id"]
+  );
+}
+
+/**
  * Whether `text` is a `/side <question>` command.
  *
  * Mirrors `side_chat_question_from_text` in

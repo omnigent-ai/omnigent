@@ -16,6 +16,8 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import errno
+import ipaddress
 import json
 import logging
 import math
@@ -51,6 +53,7 @@ from omnigent.runner.identity import (
 from omnigent.runner.transports.ws_tunnel.diagnostics import TunnelDiagnostics
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.runner.transports.ws_tunnel.frames import (
+    CAP_NATIVE_STREAM_RECOVERY,
     CAP_REQUEST_BODY_CHUNKS,
     CHUNKED_BODY_ENCODING,
     EVENT_INGEST_CAPABILITY,
@@ -274,6 +277,58 @@ def _tunnel_renewal_delay_s(interval_s: float) -> float:
     """
     jitter_s = min(300.0, interval_s * 0.01)
     return random.uniform(interval_s - jitter_s, interval_s)
+
+
+def _targets_recorded_local_server(server_url: str) -> bool:
+    """Whether the runner's tunnel goes to this user's pidfile-recorded local server.
+
+    The upgrade carries the runner's bearer and binding token. If that server exited and another
+    user took its port, connecting would hand both to them, so connects to it check the listener's
+    owner. Other loopback servers (a Docker-published port, a shared server under a service
+    account) and remote servers connect as before, as do Windows runners, which have no listener
+    owner to read.
+
+    :param server_url: The runner's server URL, e.g. ``"http://127.0.0.1:6767"``.
+    :returns: ``True`` when connects must check the listener's owner.
+    """
+    if sys.platform == "win32" or not _is_loopback_url(server_url):
+        return False
+    from omnigent.host.local_server import local_url_is_recorded_server
+
+    return local_url_is_recorded_server(server_url)
+
+
+def _is_loopback_url(server_url: str) -> bool:
+    """Whether *server_url* names a loopback host, so a remote runner skips importing the check.
+
+    :param server_url: The runner's server URL, e.g. ``"http://127.0.0.1:6767"``.
+    :returns: ``True`` for ``localhost``, ``*.localhost`` and loopback IP literals.
+    """
+    try:
+        host = urlsplit(server_url).hostname
+    except ValueError:
+        return False
+    if host is None:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _local_listener_is_foreign(server_url: str) -> bool:
+    """Whether *server_url*'s loopback listener is another uid's or unidentified.
+
+    ``OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK=0`` turns the check off.
+
+    :param server_url: The runner's server URL, e.g. ``"http://127.0.0.1:6767"``.
+    :returns: ``True`` when connecting could hand the tokens to another user.
+    """
+    from omnigent.host.local_server import local_url_has_foreign_listener
+
+    return local_url_has_foreign_listener(server_url)
 
 
 async def dispatch_via_asgi(
@@ -514,6 +569,11 @@ async def serve_tunnel(
     renewal_interval_s = _tunnel_renewal_interval_s()
     auth_prepared = False
     tunnel_url = _tunnel_url(server_url, runner_id)
+    # Decided once, at start, when the host that spawned this runner has just reached the
+    # recorded server. A stopped server's pidfile is removed or rewritten for a new port, which
+    # is exactly when another user can take this one.
+    check_listener_owner = _targets_recorded_local_server(server_url)
+    foreign_listener_logged = False
     # Set on the first accepted WS upgrade. Distinguishes a runner that
     # never authenticated (login redirects turn fatal after a short
     # streak; no catch-up scan) from a live runner whose bearer expired
@@ -691,6 +751,26 @@ async def serve_tunnel(
 
         diagnostics = TunnelDiagnostics()
         try:
+            # Linux reads /proc; macOS runs netstat and lsof, so it checks off the event loop.
+            foreign = check_listener_owner and (
+                _local_listener_is_foreign(server_url)
+                if sys.platform.startswith("linux")
+                else await asyncio.to_thread(_local_listener_is_foreign, server_url)
+            )
+            if foreign:
+                if not foreign_listener_logged:
+                    foreign_listener_logged = True
+                    _logger.warning(
+                        "Not connecting the runner tunnel: the listener at %s is not verifiably "
+                        "this user's local Omnigent server; retrying. If that server was stopped "
+                        "and its pidfile is stale, run `omnigent server stop`, or set "
+                        "OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK=0.",
+                        server_url,
+                    )
+                raise ConnectionRefusedError(
+                    errno.ECONNREFUSED,
+                    f"the listener at {server_url} is not verifiably this user's local server",
+                )
             activity_kwargs: _TunnelActivityKwargs = {}
             if on_activity is not None:
                 activity_kwargs["on_activity"] = on_activity
@@ -1842,6 +1922,7 @@ async def _send_hello(
                 runner_version=runner_version,
                 frame_protocol_version=1,
                 capabilities=[
+                    CAP_NATIVE_STREAM_RECOVERY,
                     CAP_REQUEST_BODY_CHUNKS,
                     CAP_FILESYSTEM_ATTACHMENTS,
                     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,

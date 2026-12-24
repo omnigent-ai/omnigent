@@ -1121,6 +1121,8 @@ interface DirListingPage {
   /** True when the listing was truncated (`has_more`), so a file missing
    * from `files` may simply live past the page limit — absence unproven. */
   truncated: boolean;
+  /** True when kept from an earlier listing while the runner was unavailable. */
+  fromCache?: true;
 }
 
 const FILE_EXISTENCE_SCAN_LIMIT = 10_000;
@@ -1195,7 +1197,8 @@ export interface WorkspaceFileExistence {
    * unavailable runner, skipped because the candidate isn't path-shaped, or
    * when a truncated (`has_more`) page missed the file (it may live past the
    * page limit) — in all of those the check never ran to a verified answer,
-   * so callers must not treat the file as known-missing.
+   * so callers must not treat the file as known-missing. An earlier completed
+   * listing still answers while the workspace is unavailable.
    */
   settled: boolean;
 }
@@ -1228,6 +1231,7 @@ export function useWorkspaceFileExists(
   trusted = false,
 ): WorkspaceFileExistence {
   const serveable = useWorkspaceServeable(conversationId);
+  const runnerOnline = useSessionRunnerOnline(conversationId);
   const candidate = path && (trusted || looksLikeWorkspaceFilePath(path)) ? path : null;
   // Parent of a root-level file (no slash) is "" — the workspace root
   // listing. For an absolute candidate the parent keeps its leading slash
@@ -1239,17 +1243,25 @@ export function useWorkspaceFileExists(
         ? candidate.slice(0, candidate.lastIndexOf("/"))
         : ""
     : null;
+  const queryClient = useQueryClient();
+  const queryKey = ["workspace-dir-listing", conversationId, parentDir];
   const query = useQuery({
     // Distinct prefix from `useWorkspaceDirectory` ("workspace-dir") because
     // this query tolerates 404 and that one throws — they must not share a
     // cache entry with conflicting queryFns.
-    queryKey: ["workspace-dir-listing", conversationId, parentDir],
-    queryFn: () => fetchDirEntriesTolerant(conversationId!, parentDir!),
+    queryKey,
+    queryFn: async () => {
+      const listing = await fetchDirEntriesTolerant(conversationId!, parentDir!);
+      if (listing) return listing;
+      // An unavailable runner keeps the last listing's hits, so a verified file stays a
+      // link; marked truncated, its misses no longer prove absence.
+      const cached = queryClient.getQueryData<DirListingPage | null>(queryKey);
+      return cached ? { ...cached, truncated: true, fromCache: true } : null;
+    },
     enabled: !!conversationId && parentDir !== null && serveable !== false,
-    // Longer TTL than the root/changed-files queries (5s): a referenced file's
-    // existence rarely changes mid-conversation, and this fires per inline
-    // path span, so a 30s cache keeps repeated mentions from re-listing.
-    staleTime: 30_000,
+    // 30s, as existence rarely changes and this fires per path span. A kept listing goes
+    // stale once the runner reports online and re-lists at the next natural trigger.
+    staleTime: (q) => (q.state.data?.fromCache && runnerOnline === true ? 0 : 30_000),
   });
   // No candidate = the check was SKIPPED (not path-shaped and untrusted),
   // not run-and-found-nothing — it must never read as "verified absent".
