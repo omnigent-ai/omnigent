@@ -529,8 +529,7 @@ function WorkspaceTabsPanelImpl({
       if (showChrome(fromNewTab)) setChromeAddressFocus(true);
       return;
     }
-    const joined = current.opening.some((tab) => tab.blank);
-    if (!joined && !fromNewTab) {
+    if (!fromNewTab) {
       const plan = store.planOpen(
         { place: { kind: "chrome", opening: "new" } },
         { opener: "user", disposition: "new" },
@@ -540,20 +539,16 @@ function WorkspaceTabsPanelImpl({
         return;
       }
     }
+    // A blank tab may join one still opening; its settle then finds the tab already settled.
     let opening = "";
-    opening = current.openTab(
-      {},
-      joined
-        ? undefined
-        : (result) => {
-            if (result.ok) store.settleChromeOpening(opening, result.tabId);
-            else if (result.reason !== "cancelled") {
-              toast.error("Couldn't open the Chrome browser tab.", {
-                id: `chrome-open:${conversationId}`,
-              });
-            }
-          },
-    );
+    opening = current.openTab({}, (result) => {
+      if (result.ok) store.settleChromeOpening(opening, result.tabId);
+      else if (result.reason !== "cancelled") {
+        toast.error("Couldn't open the Chrome browser tab.", {
+          id: `chrome-open:${conversationId}`,
+        });
+      }
+    });
     selectChromePlace({ kind: "chrome", opening }, fromNewTab);
   };
   const showChromeRef = useRef(showChrome);
@@ -1082,8 +1077,7 @@ function WorkspaceTabsPanelImpl({
     "new-browser-tab",
     commandsActive && chromeAllowed
       ? () => {
-          if (chromeAllowed && (!showBrowserTab || effectiveDefaultBrowser() === "chrome"))
-            openNewChrome();
+          if (!showBrowserTab || effectiveDefaultBrowser() === "chrome") openNewChrome();
           else if (showBrowserTab) addBrowser();
         }
       : null,

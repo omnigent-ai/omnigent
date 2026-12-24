@@ -1983,6 +1983,22 @@ describe("the Chrome rail mirror", () => {
     expect(store.selectedTabId()).toBe("F");
   });
 
+  it("settles onto the tab the mirror added for the same host tab, keeping Back in step", async () => {
+    const { store } = makeStore({ initial: initial([files, chrome("B", opening)], "F") });
+    // The host listed the new tab before it answered the request.
+    store.mirrorChromeTabs([opening, { kind: "chrome", tab: "host-b" }], null, true);
+    const duplicate = store.tabs().find((tab) => tab.id !== "F" && tab.id !== "B")!.id;
+    store.select(duplicate);
+    store.settleChromeOpening("request-b", "host-b");
+    expect(store.findTab(duplicate)).toBeUndefined();
+    expect(store.selectedTab()).toMatchObject({
+      id: "B",
+      place: { kind: "chrome", tab: "host-b" },
+    });
+    await store.go("back");
+    expect(store.selectedTabId()).toBe("F");
+  });
+
   it("reopens an older tab past a Chrome one while Chrome tabs can't open", async () => {
     const { store } = makeStore({ initial: initial([files, chrome("A", hostA)], "A") });
     let allowed = false;

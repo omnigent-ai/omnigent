@@ -1187,6 +1187,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     );
     if (!joined) return reopenClosedEntry(index, { opening });
     markSelected(joined.id);
+    history.recordStep(visitOf(joined));
     commit();
     return joined.id;
   }
@@ -1683,7 +1684,10 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     try {
       if (duplicate) {
         // Both stand for the same host tab, so Draw has nothing to hold.
-        if (selectedTabId === duplicate.id) markSelected(tab.id, false);
+        if (selectedTabId === duplicate.id) {
+          markSelected(tab.id, false);
+          history.recordStep(visitOf(tab));
+        }
         removeTab(duplicate.id, false);
       }
       const place: ChromePlace = { kind: "chrome", tab: tabId };
