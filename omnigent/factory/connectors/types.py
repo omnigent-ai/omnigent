@@ -13,25 +13,31 @@ Provider = Literal["jira", "linear", "github", "pagerduty"]
 class Capability:
     history_available: bool
     label: str
+    # Attribute keys the event's parser emits with event-time meaning. Creation events
+    # omit poll-time status, assignee and label, which cannot show creation-time state.
+    filters: frozenset[str] = frozenset()
 
 
 CAPABILITIES: dict[Provider, dict[str, Capability]] = {
     "jira": {
         "issue_created": Capability(True, "Visible issue creation"),
-        "assignee_changed": Capability(True, "Complete issue changelog required"),
+        "assignee_changed": Capability(
+            True, "Complete issue changelog required", frozenset({"assignee_id"})
+        ),
     },
     "linear": {"issue_created": Capability(True, "Visible team issue creation")},
     "github": {
-        "issue_opened": Capability(True, "Visible issue creation"),
-        "pr_opened": Capability(True, "Visible pull request creation"),
-        "review_requested": Capability(True, "Review request event history required"),
-        "review_requested_outstanding": Capability(False, "Outstanding review requests only"),
+        "issue_opened": Capability(True, "Visible issue creation", frozenset({"author_id"})),
+        "pr_opened": Capability(True, "Visible pull request creation", frozenset({"author_id"})),
+        "review_requested": Capability(
+            True, "Review request event history required", frozenset({"reviewer_id"})
+        ),
+        "review_requested_outstanding": Capability(
+            False, "Outstanding review requests only", frozenset({"reviewer_id"})
+        ),
     },
     "pagerduty": {"incident_created": Capability(True, "Incident creation, all statuses")},
 }
-
-
-CREATION_EVENTS = frozenset({"issue_created", "issue_opened", "pr_opened", "incident_created"})
 
 
 @dataclass(frozen=True)
@@ -43,24 +49,18 @@ class WatchSpec:
     filters: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if not self.events <= CAPABILITIES[self.provider].keys():
+        capabilities = CAPABILITIES[self.provider]
+        if not self.events <= capabilities.keys():
             raise ValueError("Unsupported event")
-        if self.events & CREATION_EVENTS and self.filters.keys() & {
-            "status",
-            "assignee_id",
-            "label",
-        }:
+        # Every selected event must support every filter; an empty selection supports none.
+        if self.filters and not (
+            self.events
+            and all(self.filters.keys() <= capabilities[event].filters for event in self.events)
+        ):
             raise ValueError(
-                "Creation events cannot filter poll-time status, assignee_id or label"
+                "Unsupported filter for the selected events; "
+                "resolve account-relative filters at setup"
             )
-        if not self.filters.keys() <= {
-            "assignee_id",
-            "author_id",
-            "label",
-            "status",
-            "reviewer_id",
-        }:
-            raise ValueError("Unsupported filter; resolve account-relative filters at setup")
 
 
 @dataclass(frozen=True)

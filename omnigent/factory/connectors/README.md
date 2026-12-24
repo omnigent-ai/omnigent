@@ -47,11 +47,17 @@ same cursor. These parsers never sleep or retry requests. Use interrupted_page
 for rate limits, not a successful empty page.
 
 Call matching_occurrences with a WatchSpec and parsed occurrences. Filters are
-exact values: account ids are stable ids, while status and label values are
-provider text or ids as supplied in attributes. All filters must match. Creation
-events reject status, assignee and label filters because poll-time state cannot
-establish creation-time state. Source selection remains available. Assignment-change
-filters use the historical target assignee, not the issue's current assignee.
+exact stable ids, and all filters must match. WatchSpec rejects a filter
+that any selected event does not support:
+
+- Jira issue_created, Linear issue_created and PagerDuty incident_created: none.
+- Jira assignee_changed: assignee_id, the historical target assignee rather than
+  the issue's current assignee.
+- GitHub issue_opened and pr_opened: author_id.
+- GitHub review_requested and review_requested_outstanding: reviewer_id.
+
+Creation events have no status, assignee or label filters because poll-time state
+cannot establish creation-time state. Source selection remains available.
 Resolve account-relative choices at setup. Deduplicate with unseen_occurrences
 against accepted identities; persist new identities and page effects atomically.
 Only then call confirmed_cursor with durably_accepted=True. The caller owns
@@ -61,7 +67,8 @@ checkpoint. Every occurrence identity uses provider, provider instance, immutabl
 item id, event and occurrence id. Source ids remain available for scope matching;
 moving an item does not repeat its creation or historical occurrences. Reviewer filter values
 use user:<id> or team:<id> to keep the two namespaces distinct.
-HTTP 429 and GraphQL RATELIMITED responses return a rate_limited retry result.
+HTTP 429 responses and GraphQL RATELIMITED errors in a 2xx response return a
+rate_limited retry result.
 Only explicit forbidden or not-found GraphQL codes are scope denials; transient
 server errors return retry results and other failures raise ProviderResponseError.
 

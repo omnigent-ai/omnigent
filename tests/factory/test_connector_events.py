@@ -127,11 +127,16 @@ def test_provider_scope_matching_and_replay(provider: Any) -> None:
         replace(watch, source_ids=frozenset({"other-source"})),
         replace(watch, source_ids=frozenset()),
         replace(watch, events=frozenset()),
-        replace(watch, filters={"author_id": "other-person"}),
     ):
         assert matching_occurrences(mismatch, page.occurrences) == ()
-    for key in ("status", "assignee_id", "label"):
-        with pytest.raises(ValueError, match="Creation events cannot filter poll-time"):
+    rejected = ["status", "assignee_id", "label"]
+    if provider == "github":
+        author_mismatch = replace(watch, filters={"author_id": "other-person"})
+        assert matching_occurrences(author_mismatch, page.occurrences) == ()
+    else:
+        rejected.append("author_id")
+    for key in rejected:
+        with pytest.raises(ValueError, match="Unsupported filter"):
             replace(watch, filters={key: "poll-state"})
     assert provider_page(provider, status=429).retry_reason == "rate_limited"
     accepted = frozenset(item.identity for item in page.occurrences)
@@ -398,17 +403,32 @@ def test_checkpoint_confirmation_and_retry(reason: Any) -> None:
 
 
 def test_filter_validation_and_timezones() -> None:
-    """Unsupported account-relative filters and ambiguous timestamps fail explicitly."""
+    """Filters a selected event cannot emit, and ambiguous timestamps, fail explicitly."""
     with pytest.raises(ValueError, match="setup"):
         WatchSpec("jira", "tenant-1", frozenset(), frozenset(), {"assigned_to_me": "true"})
     with pytest.raises(ValueError, match="Unsupported event"):
         WatchSpec("linear", "tenant-1", frozenset(), frozenset({"assignee_changed"}))
-    for event in ("issue_opened", "pr_opened"):
-        for key in ("status", "assignee_id", "label"):
-            with pytest.raises(ValueError, match="Creation events cannot filter poll-time"):
-                WatchSpec(
-                    "github", "tenant-1", frozenset({"1"}), frozenset({event}), {key: "poll-state"}
-                )
+    creation_poll_state = [
+        ("github", {event}, key)
+        for event in ("issue_opened", "pr_opened")
+        for key in ("status", "assignee_id", "label")
+    ]
+    for provider, events, key in [
+        *creation_poll_state,
+        ("jira", {"assignee_changed"}, "status"),
+        ("github", {"review_requested"}, "label"),
+        ("github", {"issue_opened", "review_requested"}, "author_id"),
+        ("github", {"pr_opened", "review_requested"}, "reviewer_id"),
+    ]:
+        with pytest.raises(ValueError, match="Unsupported filter"):
+            WatchSpec(provider, "tenant-1", frozenset({"1"}), frozenset(events), {key: "value"})
+    for provider, events, key in [
+        ("jira", {"assignee_changed"}, "assignee_id"),
+        ("github", {"issue_opened", "pr_opened"}, "author_id"),
+        ("github", {"review_requested", "review_requested_outstanding"}, "reviewer_id"),
+    ]:
+        watch = WatchSpec(provider, "tenant-1", frozenset({"1"}), frozenset(events), {key: "1"})
+        assert watch.filters == {key: "1"}
     with pytest.raises(ValueError, match="timezone"):
         timestamp("2026-01-01T00:00:00")
 
