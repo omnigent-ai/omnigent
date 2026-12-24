@@ -6538,6 +6538,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         pinned_owner: str | None = None,
         title: str | None = None,
         cursor_positions: Mapping[str, SessionListCursor] | None = None,
+        cursor_grants: Mapping[str, Sequence[SessionPermission]] | None = None,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
@@ -6652,7 +6653,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         if cursor_viewer is not None and cursor_positions is not None:
             for cursor_id in (after, before):
                 if cursor_id:
-                    self._require_cursor_grant(cursor_id, cursor_viewer)
+                    self._require_cursor_grant(
+                        cursor_id, cursor_viewer, grants=(cursor_grants or {}).get(cursor_id)
+                    )
 
         qualifying_ids: list[str] | None = None
         if needs_meta_filter and not acl_pushdown:
@@ -7009,7 +7012,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             has_more=has_more,
         )
 
-    def _require_cursor_grant(self, cursor_id: str, viewer: str) -> None:
+    def _require_cursor_grant(
+        self, cursor_id: str, viewer: str, *, grants: Sequence[SessionPermission] | None = None
+    ) -> None:
         """
         Reject a list cursor naming a session the viewer has no grant on.
 
@@ -7018,8 +7023,13 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         :param cursor_id: The ``after`` or ``before`` session ID.
         :param viewer: The user whose listing the cursor pages.
+        :param grants: A complete grant snapshot, or None to read the database.
         :raises StaleCursorError: If the viewer has no grant on the session.
         """
+        if grants is not None:
+            if not any(grant.user_id == viewer for grant in grants):
+                raise StaleCursorError(cursor_id)
+            return
         with self._session("authorize_session_list_cursor") as meta_sess:
             granted = meta_sess.execute(
                 select(SqlSessionPermission.conversation_id).where(

@@ -959,6 +959,7 @@ def _unsupported_model_detail(result: _RunnerForwardResult | None) -> str | None
 
 class _SessionListCursorOptions(TypedDict, total=False):
     cursor_positions: Mapping[str, SessionListCursor]
+    cursor_grants: Mapping[str, Sequence[SessionPermission]]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -4053,7 +4054,7 @@ def register_core_routes(
                 owners[root_id] = conversation_store.get_session_owner_bounded(root_id)
             owner = owners[root_id]
             return (
-                owner.complete and owner.user_id is not None and factory.enabled_for(owner.user_id)
+                not owner.complete or owner.user_id is None or factory.enabled_for(owner.user_id)
             )
 
         def _private_cursor_query(position: str) -> str | None:
@@ -4069,6 +4070,9 @@ def register_core_routes(
             cursor_options: _SessionListCursorOptions = {}
             if scope_can_filter:
                 cursor_options["cursor_positions"] = cursor_positions
+                cursor_options["cursor_grants"] = _cached_root_grants(
+                    [cursor_id for cursor_id in (after, before) if cursor_id is not None]
+                )
             page = conversation_store.list_conversations(
                 limit=page_limit,
                 after=before if backwards else after,

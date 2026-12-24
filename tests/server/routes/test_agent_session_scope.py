@@ -1191,6 +1191,29 @@ async def test_shared_boundary_owner_controls_private_cursor(
         "search_query": "Owner selection",
         "search_scope": "title",
     }
+    extra_grantees = [f"reader-{index}@example.com" for index in range(100)]
+    for grantee in extra_grantees:
+        permissions.grant(grantee, hidden, LEVEL_READ)
+    overflow = await client.get(
+        "/v1/sessions", params={**params, "after": first}, headers=alice["agent"]
+    )
+    assert overflow.status_code == 200, overflow.text
+    overflow_page = overflow.json()
+    assert overflow_page["data"] == [] and overflow_page["has_more"] is True
+    assert hidden not in overflow.text and overflow_page["page_boundary"] is None
+    for direction, field, expected in (
+        ("after", "last_id", last),
+        ("before", "first_id", first),
+    ):
+        assert _listed(
+            await client.get(
+                "/v1/sessions",
+                params={**params, direction: overflow_page[field]},
+                headers=alice["agent"],
+            )
+        ) == {expected}
+    for grantee in extra_grantees:
+        permissions.revoke(grantee, hidden)
     with recorded_statements(db_uri, own_work_only=True) as statements:
         response = await client.get(
             "/v1/sessions", params={**params, "after": first}, headers=alice["agent"]
@@ -1344,7 +1367,7 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     with recorded_statements(db_uri, own_work_only=True) as statements:
         continuation = await client.get("/v1/sessions", params=following, headers=headers)
     assert _listed(continuation) == {last}
-    assert len(statements) == 36, statements
+    assert len(statements) == 35, statements
     for changed, caller in (
         (following, _as_user(BOB)),
         ({**following, "order": "desc" if order == "asc" else "asc"}, headers),
@@ -1591,7 +1614,15 @@ async def test_split_database_cursor_grant_queries(
             and "session_permissions.conversation_id =" not in sql
         ]
         assert len(grant_enumerations) == 1, grant_enumerations
-        assert len(statements) == 43, statements
+        cursor_grant_reads = [
+            sql
+            for sql in statements
+            if "SELECT session_permissions.conversation_id" in sql
+            and "FROM session_permissions" in sql
+            and "session_permissions.conversation_id =" in sql
+        ]
+        assert len(cursor_grant_reads) == 1, cursor_grant_reads
+        assert len(statements) == 42, statements
         permissions.revoke(ALICE, hidden)
         stale = await client.get("/v1/sessions", params=following, headers=headers)
         assert stale.status_code == 400 and hidden not in stale.text
@@ -1694,7 +1725,7 @@ async def test_private_cursor_content_search_uses_updated_time_and_worker_finger
     _set_factory(multi_user_app, True)
     alice = await _alice_with_two_projects(multi_user_client, db_uri, factory_source=True)
     first, hidden, last = (alice[key] for key in ("own_session", "other_session", "started"))
-    query = "kestrel " * 4_999 + "kestrel!"
+    query = "kestrel " * 599 + "kestrel!"
     store = SqlAlchemyConversationStore(db_uri)
     for session_id in (first, hidden, last):
         store.append(
@@ -1766,7 +1797,7 @@ async def test_private_cursor_content_search_uses_updated_time_and_worker_finger
     fingerprint_chunks.clear()
     changed_filter = await client.get(
         "/v1/sessions",
-        params={**params, "agent_name": "n" * 20_000, "after": denied.json()["last_id"]},
+        params={**params, "agent_name": "\U0001f642" * 4_097, "after": denied.json()["last_id"]},
         headers=alice["agent"],
     )
     assert changed_filter.status_code == 400 and hidden not in changed_filter.text
