@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TextIO, cast
@@ -17,7 +17,11 @@ from tests._helpers.stdio_jsonrpc import read_json_line
 
 @contextmanager
 def runner_lifetime_process(
-    log_directory: Path, runner_id: str, *, bootstrap: str
+    log_directory: Path,
+    runner_id: str,
+    *,
+    bootstrap: str,
+    env: Mapping[str, str | None] | None = None,
 ) -> Iterator[subprocess.Popen[str]]:
     """Wait for startup, then retain the child until caller input or teardown."""
     log_directory.mkdir(parents=True, exist_ok=True)
@@ -26,6 +30,11 @@ def runner_lifetime_process(
         RUNNER_ID_ENV_VAR: runner_id,
         RUNNER_CONNECT_MARKER_ENV_VAR: str(log_directory / f"runner-{runner_id}.connected"),
     }
+    for name, value in (env or {}).items():
+        if value is None:
+            environment.pop(name, None)
+        else:
+            environment[name] = value
     script = bootstrap + "\nimport sys\nprint('{\"ready\": true}', flush=True)\nsys.stdin.read()\n"
     with subprocess.Popen(
         [sys.executable, "-c", script],

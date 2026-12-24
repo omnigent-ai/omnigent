@@ -412,6 +412,10 @@ async def test_cleanup_acknowledgements_preserve_default_stop_contract(
         "host_restarted_exited",
         "host_restarted_live_lock",
         "host_restarted_lost_reply",
+        "host_restarted_symlink_lock",
+        "host_restarted_fifo_lock",
+        "host_restarted_replaced_lock",
+        "host_restarted_preexisting_lock",
         "teardown_in_progress",
         "generation_mismatch",
         "generation_changed",
@@ -434,6 +438,7 @@ async def test_cleanup_recovers_exact_session_stop_status(
     state: str,
 ) -> None:
     import json
+    import os
     from contextlib import ExitStack
     from types import SimpleNamespace
 
@@ -496,7 +501,15 @@ async def test_cleanup_recovers_exact_session_stop_status(
         "host_restarted_exited",
         "host_restarted_live_lock",
         "host_restarted_lost_reply",
+        "host_restarted_symlink_lock",
+        "host_restarted_fifo_lock",
+        "host_restarted_replaced_lock",
+        "host_restarted_preexisting_lock",
     }
+    lock_bootstrap = (
+        "from omnigent.runner.lifetime_lock import acquire_runner_lifetime_lock\n"
+        "acquire_runner_lifetime_lock()\n"
+    )
 
     async def answer_status(conn, frame):
         nonlocal reply_sent
@@ -624,18 +637,32 @@ async def test_cleanup_recovers_exact_session_stop_status(
                 host._session_stops = tracking
                 assert previous_tracking.status(root, runner_id) == "running"
             elif state in lock_states:
+                lock_path = runner_lifetime_lock_path(process_log_dir("runner"), runner_id)
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                if state == "host_restarted_preexisting_lock":
+                    lock_path.touch()
                 lock_process = processes.enter_context(
                     runner_lifetime_process(
                         process_log_dir("runner"),
                         runner_id,
-                        bootstrap=(
-                            "from omnigent.runner.lifetime_lock import "
-                            "acquire_runner_lifetime_lock\n"
-                            "acquire_runner_lifetime_lock()\n"
-                        ),
+                        bootstrap=lock_bootstrap,
                     )
                 )
-                if state != "host_restarted_live_lock":
+                if state in {
+                    "host_restarted_replaced_lock",
+                    "host_restarted_fifo_lock",
+                    "host_restarted_symlink_lock",
+                }:
+                    lock_path.unlink()
+                    if state == "host_restarted_replaced_lock":
+                        lock_path.touch()
+                    elif state == "host_restarted_fifo_lock":
+                        os.mkfifo(lock_path)
+                    else:
+                        target = lock_path.with_suffix(".other")
+                        target.write_text("1 0\n")
+                        lock_path.symlink_to(target)
+                if state in {"host_restarted_exited", "host_restarted_lost_reply"}:
                     lock_process.kill()
                     lock_process.wait(timeout=5)
                 tracking = SessionStopTracking(timer=lambda: now[0])
@@ -652,6 +679,14 @@ async def test_cleanup_recovers_exact_session_stop_status(
                         .values(runner_id=None)
                     )
             url = f"/v1/projects/{project}/sessions:cleanup"
+            if state in lock_states:
+                assert await asyncio.wait_for(
+                    host._session_stop_status(root, runner_id), timeout=2
+                ) == (
+                    "stopped"
+                    if state in {"host_restarted_exited", "host_restarted_lost_reply"}
+                    else "unknown"
+                )
             response = await client.post(url, headers=AS_ALICE)
             if state in {
                 "normal_exit",
@@ -689,10 +724,34 @@ async def test_cleanup_recovers_exact_session_stop_status(
                 if state in lock_states:
                     assert _STOP_RECEIPT_LABEL not in current.labels
                     assert lock_process is not None
-                    if state == "host_restarted_live_lock":
+                    if state not in {"host_restarted_exited", "host_restarted_lost_reply"}:
                         assert lock_process.poll() is None
                         lock_process.kill()
                         lock_process.wait(timeout=5)
+                        if state in {
+                            "host_restarted_replaced_lock",
+                            "host_restarted_fifo_lock",
+                            "host_restarted_symlink_lock",
+                        }:
+                            # Replacement evidence is unusable even after the old process exits.
+                            assert (
+                                await asyncio.wait_for(
+                                    host._session_stop_status(root, runner_id), timeout=2
+                                )
+                                == "unknown"
+                            )
+                            lock_path.unlink()
+                            runner_id = "f" * 32
+                            store.replace_runner_id(root, runner_id)
+                            replacement = processes.enter_context(
+                                runner_lifetime_process(
+                                    process_log_dir("runner"),
+                                    runner_id,
+                                    bootstrap=lock_bootstrap,
+                                )
+                            )
+                            replacement.kill()
+                            replacement.wait(timeout=5)
                     tracking = SessionStopTracking(timer=lambda: now[0])
                     host._session_stops = tracking
                 else:

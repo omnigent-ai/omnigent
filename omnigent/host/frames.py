@@ -541,6 +541,8 @@ class HostLaunchRunnerFrame:
         falls back to stopping every runner launched for ``session_id``; an
         empty tuple stops none, e.g. after /clear moved the old runner to
         another session.
+    :param stop_evidence: Hold persistent runner exit evidence for this launch.
+        Absent or false preserves startup without a lifetime lock.
     :param session_env_handoff_id: Opaque ID of the launching CLI's local
         forwarded-environment handoff, e.g. ``"3qA0x_7Kp2..."``. ``None`` when
         no CLI handed values to this launch, as for a server-driven restart.
@@ -557,6 +559,7 @@ class HostLaunchRunnerFrame:
     mcp_disabled_servers_active_harnesses: list[str] | None = None
     session_env_handoff_id: str | None = None
     recovery: bool = False
+    stop_evidence: bool = False
 
 
 @dataclass
@@ -2397,6 +2400,8 @@ def encode_host_frame(frame: HostFrame) -> str:
             )
         if frame.scheduled_run is not None:
             payload["scheduled_run"] = frame.scheduled_run.model_dump()
+        if frame.stop_evidence:
+            payload["stop_evidence"] = True
         if frame.recovery:
             payload["recovery"] = True
         if frame.superseded_runner_ids is not None:
@@ -4064,6 +4069,7 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
     return HostLaunchRunnerFrame(
         request_id=_required_str(msg, "request_id"),
         recovery=_optional_bool(msg, "recovery"),
+        stop_evidence=_optional_bool(msg, "stop_evidence"),
         binding_token=_required_str(msg, "binding_token"),
         workspace=_required_str(msg, "workspace"),
         session_id=_optional_nullable_str(msg, "session_id"),

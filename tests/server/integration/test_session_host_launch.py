@@ -61,6 +61,7 @@ from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.scheduled_context import scheduled_run_scope
 from omnigent.server.app import create_app
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostConnection
 from omnigent.server.routes._host_launch import (
     LAUNCH_TIMEOUT_ENV_VAR,
@@ -146,7 +147,7 @@ def _runner_hello() -> HelloFrame:
 
 
 @pytest.fixture()
-def app(runtime_init: None, db_uri: str, tmp_path) -> FastAPI:
+def app(runtime_init: None, db_uri: str, tmp_path, request: pytest.FixtureRequest) -> FastAPI:
     """FastAPI app wired WITH ``host_store`` so the inline host-launch
     branch of ``POST /v1/sessions`` is active.
 
@@ -160,7 +161,7 @@ def app(runtime_init: None, db_uri: str, tmp_path) -> FastAPI:
     :param tmp_path: Pytest temp dir for artifacts and cache.
     :returns: A configured FastAPI app with host routes mounted.
     """
-    return _host_app(db_uri, tmp_path)
+    return _host_app(db_uri, tmp_path, feature_flags=getattr(request, "param", None))
 
 
 def _host_app(db_uri: str, tmp_path: Path, **options: Any) -> FastAPI:
@@ -522,6 +523,12 @@ async def _answer_runner_status_then_wait_for_launch(
     return None
 
 
+@pytest.mark.parametrize(
+    "app",
+    [FeatureFlags(), FeatureFlags(frozenset({Feature.FACTORY}))],
+    indirect=True,
+    ids=["factory_off", "factory_on"],
+)
 async def test_inline_launch_binds_runner_and_returns_host(
     client: httpx.AsyncClient,
     app: FastAPI,
@@ -543,7 +550,12 @@ async def test_inline_launch_binds_runner_and_returns_host(
             "/v1/sessions",
             json={"agent_id": agent["id"], "host_id": _HOST_ID, "workspace": _WORKSPACE},
         )
-    await responder
+    launch = await responder
+    factory_on = app.state.feature_flags.enabled(Feature.FACTORY)
+    assert launch.stop_evidence is factory_on
+    payload = json.loads(encode_host_frame(launch))
+    assert ("stop_evidence" in payload) is factory_on
+    assert isinstance(decode_host_frame(json.dumps(payload)), HostLaunchRunnerFrame)
 
     assert resp.status_code == 201, f"expected 201, got {resp.status_code}: {resp.text}"
     accepted = next(row for row in rows if row["event_name"] == "session_creation_accepted")

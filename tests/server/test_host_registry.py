@@ -769,3 +769,19 @@ async def test_registration_signal_ignores_other_hosts() -> None:
         await asyncio.sleep(0)
         assert not registered.is_set()
     assert registry._registration_waiters == {}
+
+
+def test_runner_stop_evidence_reads_live_factory_flag() -> None:
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+
+    enabled = False
+
+    class LiveFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return feature is Feature.FACTORY and enabled
+
+    registry = HostRegistry(feature_flags=LiveFlags())
+    for value in (False, True, False):
+        enabled = value
+        assert registry.runner_stop_evidence_enabled() is value
+    assert not HostRegistry().runner_stop_evidence_enabled()

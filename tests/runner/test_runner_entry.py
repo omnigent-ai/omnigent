@@ -4527,12 +4527,27 @@ def test_main_reports_tunnel_rejection_without_traceback(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="runner lifetime evidence uses flock")
-@pytest.mark.parametrize("lock_failure", [False, True], ids=["retained", "creation_failures"])
+@pytest.mark.parametrize(
+    "state",
+    [
+        "retained",
+        "creation_failures",
+        "factory_off",
+        "preexisting",
+        "replaced",
+        "fifo",
+        "symlink",
+        "released_live_identity",
+    ],
+)
 def test_main_retains_lifetime_lock_until_process_exit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lock_failure: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
 ) -> None:
+    import subprocess
     from textwrap import indent
 
+    from omnigent.host.connect import _build_runner_env
+    from omnigent.runner.identity import RUNNER_STOP_EVIDENCE_ENV_VAR
     from omnigent.runner.lifetime_lock import (
         runner_lifetime_lock_path,
         runner_lifetime_lock_proves_exit,
@@ -4562,6 +4577,28 @@ def test_main_retains_lifetime_lock_until_process_exit(
         "else:\n"
         "    raise AssertionError('missing server URL must stop startup')\n"
     )
+    lock_failure = state == "creation_failures"
+    if state == "preexisting":
+        lock_path.touch()
+    if state == "released_live_identity":
+        bootstrap = (
+            "import os\n"
+            "from omnigent.runner.lifetime_lock import acquire_runner_lifetime_lock\n"
+            "descriptor = acquire_runner_lifetime_lock()\n"
+            "assert descriptor is not None\n"
+            "os.close(descriptor)\n"
+        )
+    environment = _build_runner_env(
+        {RUNNER_STOP_EVIDENCE_ENV_VAR: "1"},
+        server_url="",
+        runner_id=runner_id,
+        binding_token="token",
+        workspace=str(tmp_path),
+        parent_pid=os.getpid(),
+        session_env={RUNNER_STOP_EVIDENCE_ENV_VAR: "1"},
+        stop_evidence=state != "factory_off",
+    )
+    assert (RUNNER_STOP_EVIDENCE_ENV_VAR in environment) is (state != "factory_off")
     if lock_failure:
         if os.geteuid() == 0:
             pytest.skip("root can write to directories without write permission")
@@ -4594,18 +4631,71 @@ def test_main_retains_lifetime_lock_until_process_exit(
         log_directory,
         runner_id,
         bootstrap=bootstrap,
+        env={RUNNER_STOP_EVIDENCE_ENV_VAR: environment.get(RUNNER_STOP_EVIDENCE_ENV_VAR)},
     ) as process:
-        assert lock_path.exists() is not lock_failure
+        assert lock_path.exists() is (not lock_failure and state != "factory_off")
+        if state in {"replaced", "fifo", "symlink"}:
+            lock_path.unlink()
+            if state == "replaced":
+                lock_path.touch()
+            elif state == "fifo":
+                os.mkfifo(lock_path)
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        "from pathlib import Path; "
+                        "from omnigent.runner.lifetime_lock import "
+                        "runner_lifetime_lock_proves_exit; "
+                        f"assert not runner_lifetime_lock_proves_exit("
+                        f"Path({str(log_directory)!r}), {runner_id!r})",
+                    ],
+                    check=True,
+                    timeout=2,
+                )
+            else:
+                target = log_directory / "other.lock"
+                target.write_text("1 0\n")
+                lock_path.symlink_to(target)
+        if state in {"preexisting", "released_live_identity"}:
+            from omnigent.inner._proc import process_create_time
+
+            pid, create_time = lock_path.read_text().split()
+            assert int(pid) == process.pid
+            assert float(create_time) == process_create_time(process.pid)
         assert not runner_lifetime_lock_proves_exit(log_directory, runner_id)
         process.kill()
         process.wait(timeout=5)
-    if lock_failure:
+    if lock_failure or state == "factory_off":
         assert not runner_lifetime_lock_proves_exit(log_directory, runner_id)
         assert not lock_path.exists()
+        return
+    if state in {"replaced", "fifo", "symlink"}:
+        assert not runner_lifetime_lock_proves_exit(log_directory, runner_id)
         return
     assert runner_lifetime_lock_proves_exit(log_directory, runner_id)
     assert runner_lifetime_lock_proves_exit(log_directory, runner_id)
     assert lock_path.exists()
+    if state == "released_live_identity":
+        identity = lock_path.read_bytes()
+        for invalid in (
+            b"",
+            b"invalid",
+            b"1 nan",
+            b"1 inf",
+            b"-1 0",
+            b"1 -1",
+            b"1 0 " + b" " * 256,
+            b"\xff",
+        ):
+            lock_path.write_bytes(invalid)
+            assert not runner_lifetime_lock_proves_exit(log_directory, runner_id)
+        lock_path.write_bytes(identity)
+        alias_path = log_directory / "alias.lock"
+        os.link(lock_path, alias_path)
+        assert not runner_lifetime_lock_proves_exit(log_directory, runner_id)
+        alias_path.unlink()
+        assert runner_lifetime_lock_proves_exit(log_directory, runner_id)
     lock_path.unlink()
     assert not runner_lifetime_lock_proves_exit(log_directory, runner_id)
     assert not lock_path.exists()

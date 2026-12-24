@@ -8011,6 +8011,7 @@ async def _launch_runner_on_host_locked(
                 workspace=conv.workspace,
                 session_id=conv.id,
                 harness=harness,
+                stop_evidence=host_registry.runner_stop_evidence_enabled(),
                 mcp_disabled_servers_active_harnesses=host_registry.mcp_disabled_servers_active_harnesses(),
                 inference_config=(
                     conv.inference_snapshot["runtime_config"] if conv.inference_snapshot else None

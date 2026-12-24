@@ -258,6 +258,7 @@ from omnigent.runner.identity import (
     RUNNER_PARENT_PID_ENV_VAR,
     RUNNER_SESSION_ENV_NAMES_ENV_VAR,
     RUNNER_SLICE_KEY_ENV_VAR,
+    RUNNER_STOP_EVIDENCE_ENV_VAR,
     RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
     RUNNER_WORKSPACE_ENV_VAR,
     runner_sign_in_is_pending,
@@ -1195,6 +1196,7 @@ def _build_runner_env(
     harness_tmp_parent: Path | None = None,
     inference_config: dict[str, object] | None = None,
     session_env: Mapping[str, str] | None = None,
+    stop_evidence: bool = False,
 ) -> dict[str, str]:
     """
     Build the environment for a spawned runner subprocess.
@@ -1228,6 +1230,7 @@ def _build_runner_env(
         machine-global cleanup that standalone runners perform synchronously.
     :param harness_tmp_parent: Absolute harness socket root shared with the
         host janitor. ``None`` preserves the standalone runner default.
+    :param stop_evidence: Whether this launch should retain runner exit evidence.
     :param session_env: Variables the launching CLI forwarded for this
         session only. They bypass the allowlist but not the runner wiring.
     :returns: The runner subprocess environment.
@@ -1271,6 +1274,9 @@ def _build_runner_env(
     if session_env:
         env.update(session_env)
         env[RUNNER_SESSION_ENV_NAMES_ENV_VAR] = ",".join(sorted(session_env))
+    env.pop(RUNNER_STOP_EVIDENCE_ENV_VAR, None)
+    if stop_evidence:
+        env[RUNNER_STOP_EVIDENCE_ENV_VAR] = "1"
     env["RUNNER_SERVER_URL"] = server_url
     env[RUNNER_ID_ENV_VAR] = runner_id
     env[RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR] = binding_token
@@ -2561,6 +2567,7 @@ class HostProcess:
             harness_tmp_parent=self._harness_tmp_parent,
             inference_config=frame.inference_config,
             session_env=session_env,
+            stop_evidence=frame.stop_evidence,
         )
         # Only a setting with a sign-in start page guides the runner; one that just
         # lists sites to copy never replaces the next one down.

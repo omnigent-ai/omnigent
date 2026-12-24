@@ -63,7 +63,12 @@ from omnigent.runner.transports.ws_tunnel.registry import (
     runner_workspace_scope_enforced,
     warn_workspace_mismatch,
 )
-from omnigent.server.feature_flags import FeatureFlags, McpDisabledServersGate, active_harnesses
+from omnigent.server.feature_flags import (
+    FeatureFlags,
+    McpDisabledServersGate,
+    active_harnesses,
+    factory_enabled,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -805,6 +810,10 @@ class HostRegistry:
     def mcp_disabled_servers_active_harnesses(self) -> list[str] | None:
         """Resolve launch activation; omit the wire field when no harness is active."""
         return active_harnesses(self._mcp_disabled_servers, self._feature_flags) or None
+
+    def runner_stop_evidence_enabled(self) -> bool:
+        """Read the live Factory gate at launch without adding store reads."""
+        return factory_enabled(self._feature_flags)
 
     def live_newer_duplicate(
         self,
