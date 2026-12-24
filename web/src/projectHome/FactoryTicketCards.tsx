@@ -207,6 +207,8 @@ export interface TicketCardProps {
   >;
   dragging?: boolean;
   desktopPresentation?: boolean;
+  /** The drag overlay's copy: its chips and agents take no pointer, so they show no tooltip. */
+  dragPreview?: boolean;
 }
 
 /** A compact board card using only data already included in the ticket list response. */
@@ -222,8 +224,12 @@ export function TicketCard({
   linkProps,
   dragging = false,
   desktopPresentation = false,
+  dragPreview = false,
 }: TicketCardProps) {
   const [searchParams] = useSearchParams();
+  const overlayLinkProps = dragPreview
+    ? undefined
+    : { ...linkProps, to: projectTicketPanelSearch(ticket.id, searchParams) };
   const descriptionId = useId();
   const metadataId = (part: string) => `${descriptionId}-${part}`;
   const statusContext = useCardStatus();
@@ -332,7 +338,7 @@ export function TicketCard({
         ticket={ticket}
         askShown={Boolean(chipAsk)}
         descriptionId={descriptionId}
-        chipLinkProps={{ ...linkProps, to: projectTicketPanelSearch(ticket.id, searchParams) }}
+        chipLinkProps={overlayLinkProps}
       />
       <TicketCardStall
         ticketId={ticket.id}
@@ -356,7 +362,7 @@ export function TicketCard({
             <TicketCardAgents
               status={ticket.card_status}
               activityMark={!needsYou}
-              linkProps={{ ...linkProps, to: projectTicketPanelSearch(ticket.id, searchParams) }}
+              linkProps={overlayLinkProps}
             />
           </span>
           {(ticket.comment_count > 0 || unread) && (
@@ -446,7 +452,7 @@ function TicketCardChips({
   ticket: Ticket;
   askShown: boolean;
   descriptionId: string;
-  chipLinkProps: TicketCardChipLinkProps;
+  chipLinkProps: TicketCardChipLinkProps | undefined;
 }) {
   const labels = useMemo(() => {
     const kind = ticket.labels.find((label) => label.key === "kind");
@@ -499,6 +505,7 @@ const LABEL_OVERFLOW_CLASS =
 type TicketCardChipLinkProps = Pick<ComponentProps<typeof Link>, "to"> &
   NonNullable<TicketCardProps["linkProps"]>;
 
+/** A label chip; with the card's link it also opens the ticket and shows its full text on hover. */
 function TicketCardLabelChip({
   label,
   chipLinkProps,
@@ -506,35 +513,37 @@ function TicketCardLabelChip({
   label: TicketLabel;
   chipLinkProps?: TicketCardChipLinkProps;
 }) {
+  const badge = (
+    <Badge
+      variant="secondary"
+      className={cn(LABEL_CHIP_CLASS, chipLinkProps && "pointer-events-auto relative z-10")}
+      style={{ maxWidth: `${TICKET_LABEL_MAX_WIDTH_RATIO * 100}%` }}
+    >
+      <span className="truncate">
+        {label.key === "kind" ? (
+          <>
+            {label.value || label.key}
+            {label.retired && " (retired)"}
+          </>
+        ) : (
+          ticketCardLabelText(label)
+        )}
+      </span>
+      {chipLinkProps && (
+        <Link
+          {...chipLinkProps}
+          aria-hidden
+          tabIndex={-1}
+          className="pointer-events-auto absolute inset-0 z-10"
+        />
+      )}
+    </Badge>
+  );
+  if (!chipLinkProps) return badge;
   return (
     <TooltipProvider delayDuration={0}>
       <Tooltip>
-        <TooltipTrigger asChild>
-          <Badge
-            variant="secondary"
-            className={cn(LABEL_CHIP_CLASS, chipLinkProps && "pointer-events-auto relative z-10")}
-            style={{ maxWidth: `${TICKET_LABEL_MAX_WIDTH_RATIO * 100}%` }}
-          >
-            <span className="truncate">
-              {label.key === "kind" ? (
-                <>
-                  {label.value || label.key}
-                  {label.retired && " (retired)"}
-                </>
-              ) : (
-                ticketCardLabelText(label)
-              )}
-            </span>
-            {chipLinkProps && (
-              <Link
-                {...chipLinkProps}
-                aria-hidden
-                tabIndex={-1}
-                className="pointer-events-auto absolute inset-0 z-10"
-              />
-            )}
-          </Badge>
-        </TooltipTrigger>
+        <TooltipTrigger asChild>{badge}</TooltipTrigger>
         <TooltipContent
           {...CARD_TOOLTIP_GUARDS}
           className="max-w-72 whitespace-pre-wrap wrap-anywhere"
@@ -551,7 +560,7 @@ function TicketCardFittedLabels({
   chipLinkProps,
 }: {
   labels: TicketLabel[];
-  chipLinkProps: TicketCardChipLinkProps;
+  chipLinkProps: TicketCardChipLinkProps | undefined;
 }) {
   const rowRef = useRef<HTMLSpanElement>(null);
   const measureRef = useRef<HTMLSpanElement>(null);

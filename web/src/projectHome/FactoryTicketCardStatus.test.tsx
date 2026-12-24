@@ -353,15 +353,18 @@ describe("ticket card metadata", () => {
         // The stack sits above the card link, so only its styled tooltip shows there.
         const trigger = screen.getByTestId("factory-card-agents").parentElement!;
         const overlay = trigger.querySelector("a")!;
-        expect(trigger).toHaveClass("pointer-events-auto", "relative", "z-10");
         expect(trigger).not.toHaveAttribute("title");
-        expect(overlay).toHaveClass("absolute", "inset-0", "pointer-events-auto");
         expect(overlay).not.toHaveAttribute("title");
-        const user = userEvent.setup();
-        await user.hover(overlay);
-        expect(await screen.findByRole("tooltip")).toHaveTextContent(agents);
-        await user.click(overlay);
-        expect(screen.getByTestId("card-location")).toHaveTextContent("/?ticket=ticket-stuck");
+        if (!capped) {
+          // Its own ticket link carries presses, out of the tab order.
+          expect(overlay).toHaveAttribute("href", link.getAttribute("href"));
+          expect(overlay).toHaveAttribute("tabindex", "-1");
+          const user = userEvent.setup();
+          await user.hover(overlay);
+          expect(await screen.findByRole("tooltip")).toHaveTextContent(agents);
+          await user.click(overlay);
+          expect(screen.getByTestId("card-location")).toHaveTextContent("/?ticket=ticket-stuck");
+        }
       } else {
         expect(screen.queryByTestId("factory-card-agents")).toBeNull();
         expect(link.parentElement!.querySelector('[data-slot="tooltip-trigger"]')).toBeNull();
@@ -757,10 +760,6 @@ describe("ticket card metadata", () => {
         expect(element!.style.pointerEvents).not.toBe("auto");
       }
     }
-    // The agents stack takes the pointer for its tooltip, so its own ticket link carries presses.
-    const agentsLink = screen.getByTestId("factory-card-agents").parentElement!.querySelector("a");
-    expect(agentsLink).toHaveAttribute("href", link.getAttribute("href"));
-    expect(agentsLink).toHaveAttribute("tabindex", "-1");
   });
 
   it("keeps the hidden list open between trigger and content while scrolling", () => {

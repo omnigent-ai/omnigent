@@ -11735,6 +11735,89 @@ describe("Factory board controls", () => {
     expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
   });
 
+  it.each(["agents", "label chip"])(
+    "drags a card from its %s, with no tooltip on the drag preview",
+    async (start) => {
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        betaAvailable: true,
+        override: (method, path, _body, url) => {
+          if (method !== "GET" || path !== `/v1/projects/${PROJECT_ID}/tickets`) return;
+          const card_status = {
+            observed_at: Math.floor(Date.now() / 1000),
+            wait: null,
+            agents: [
+              {
+                session_id: "builder",
+                name: "Builder",
+                identity_id: null,
+                state: "idle",
+                last_update: null,
+                raised_ask: false,
+                can_respond: false,
+              },
+            ],
+            agents_total: 1,
+            agents_total_capped: false,
+          };
+          const labeled = ticket({ card_status, labels: [{ key: "area", value: "accounts" }] });
+          const open = url.searchParams.get("stage_id") === "open";
+          return [200, { data: open ? [labeled] : [], next_cursor: null }];
+        },
+      });
+      renderHome(true);
+      const lane = await screen.findByRole("region", { name: "Open" });
+      const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+      // The chip's or the stack's own overlay link, which forwards the card's drag handlers.
+      const startOn = (link: HTMLElement) => {
+        const root = link.closest<HTMLElement>('[data-slot="ticket-card"]')!;
+        return start === "agents"
+          ? within(root).getByTestId("factory-card-agents").parentElement!.querySelector("a")!
+          : root.querySelector<HTMLElement>('[data-slot="ticket-card-label-rows"] a')!;
+      };
+      const target = startOn(card);
+      layOutLanes();
+      const droppedAt = Date.now();
+      vi.spyOn(Date, "now").mockReturnValue(droppedAt);
+      const triggersPerCard = () =>
+        screen
+          .getAllByTestId("factory-ticket-card")
+          .map(
+            (link) =>
+              link
+                .closest('[data-slot="ticket-card"]')!
+                .querySelectorAll('[data-slot="tooltip-trigger"]').length,
+          );
+      await act(async () => {
+        fireEvent.mouseDown(target, { button: 0, clientX: 20, clientY: 70 });
+      });
+      await act(async () => {
+        fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
+      });
+      // The board card keeps its chip and agents tooltips; the preview under the pointer has none.
+      expect(triggersPerCard()).toEqual([2, 0]);
+      await act(async () => {
+        fireEvent.mouseMove(document, { clientX: 340, clientY: 80 });
+      });
+      await act(async () => {
+        fireEvent.mouseUp(document, { clientX: 340, clientY: 80 });
+      });
+      await dragSettled();
+      await waitFor(() =>
+        expect(recorded).toContainEqual({
+          method: "PATCH",
+          path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
+          body: { stage_id: "done" },
+        }),
+      );
+      expect(screen.queryByRole("tooltip")).toBeNull();
+      // The click a drop ends with doesn't open the card it moved.
+      fireEvent.click(startOn(screen.getByRole("link", { name: /Fix the login redirect/ })));
+      expect(screen.getByTestId("location")).not.toHaveTextContent("ticket=");
+    },
+  );
+
   it("doesn't let a Viewer drag cards", async () => {
     const recorded = serve({ owned: false, level: LEVEL_READ });
     renderHome(true);

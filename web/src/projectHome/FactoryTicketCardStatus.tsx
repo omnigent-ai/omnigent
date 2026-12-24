@@ -557,6 +557,7 @@ export function TicketCardAgents({
   activityMark = true,
   linkProps,
 }: {
+  /** The card's link: with it the stack opens the ticket and shows the agents on hover. */
   linkProps?: Omit<ComponentProps<typeof Link>, "ref" | "title">;
   status: TicketCardStatus | null | undefined;
   /** The card shows its activity mark, whose label names each working session. */
@@ -586,6 +587,33 @@ export function TicketCardAgents({
   const working = named.find((agent) =>
     activity?.lines.some((line) => line.id === agent.session_id && line.stalled === false),
   );
+  const stack = (
+    <span
+      className={cn(
+        "inline-flex shrink-0 items-center",
+        linkProps && "pointer-events-auto relative z-10",
+      )}
+    >
+      <AvatarStack
+        overlap
+        aria-hidden
+        data-testid="factory-card-agents"
+        overflowTestId="factory-card-agents-more"
+        countClassName="size-5 w-auto min-w-5 px-0.5 text-[0.5625rem] font-semibold"
+        items={avatars}
+        more={Math.max(0, total - avatars.length)}
+        tooltip={false}
+      />
+      {linkProps && (
+        <Link
+          {...linkProps}
+          aria-hidden
+          tabIndex={-1}
+          className="pointer-events-auto absolute inset-0 z-10"
+        />
+      )}
+    </span>
+  );
   return (
     <span className="flex min-w-0 items-center gap-1 tabular-nums">
       {working && (
@@ -596,38 +624,21 @@ export function TicketCardAgents({
           <FactoryCachedHarnessLabel sessionId={working.session_id} working />
         </span>
       )}
-      <TooltipProvider delayDuration={0}>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <span className="pointer-events-auto relative z-10 inline-flex shrink-0 items-center">
-              <AvatarStack
-                overlap
-                aria-hidden
-                data-testid="factory-card-agents"
-                overflowTestId="factory-card-agents-more"
-                countClassName="size-5 w-auto min-w-5 px-0.5 text-[0.5625rem] font-semibold"
-                items={avatars}
-                more={Math.max(0, total - avatars.length)}
-                tooltip={false}
-              />
-              {linkProps && (
-                <Link
-                  {...linkProps}
-                  aria-hidden
-                  tabIndex={-1}
-                  className="pointer-events-auto absolute inset-0 z-10"
-                />
-              )}
-            </span>
-          </TooltipTrigger>
-          <TooltipContent
-            {...CARD_TOOLTIP_GUARDS}
-            className="max-w-72 whitespace-pre-wrap wrap-anywhere"
-          >
-            {cardAgentsText(status)}
-          </TooltipContent>
-        </Tooltip>
-      </TooltipProvider>
+      {linkProps ? (
+        <TooltipProvider delayDuration={0}>
+          <Tooltip>
+            <TooltipTrigger asChild>{stack}</TooltipTrigger>
+            <TooltipContent
+              {...CARD_TOOLTIP_GUARDS}
+              className="max-w-72 whitespace-pre-wrap wrap-anywhere"
+            >
+              {cardAgentsText(status)}
+            </TooltipContent>
+          </Tooltip>
+        </TooltipProvider>
+      ) : (
+        stack
+      )}
       <span className="sr-only">
         {`${count}. `}
         {agents?.map((agent) => {
