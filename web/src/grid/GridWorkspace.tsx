@@ -38,6 +38,7 @@ import { SidebarOpenButton } from "@/shell/SidebarOpenButton";
 import { Button } from "@/components/ui/button";
 import { useChatStore } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
+import { useDocumentTitle } from "@/lib/documentTitle";
 import { cn } from "@/lib/utils";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { readDefaultWorkspacePanelOpen } from "@/lib/workspacePanelPreferences";
@@ -221,14 +222,7 @@ export function RearrangeableGrid({
     if (cellTitles[index]) titles.set(id, cellTitles[index]);
   });
   const title = gridTitle(grid, titles);
-  useEffect(() => {
-    // Leaving the grid restores the title the page had before it.
-    const previous = document.title;
-    document.title = title;
-    return () => {
-      document.title = previous;
-    };
-  }, [title]);
+  useDocumentTitle(title);
   const workspaceKey = `grid:${grid.id}`;
   const [workspace, setWorkspace] = useState(() => {
     const saved = readSessionWorkspaceState(workspaceKey);

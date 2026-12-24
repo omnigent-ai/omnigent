@@ -28,6 +28,7 @@ import {
   UsersIcon,
   VectorSquareIcon,
 } from "lucide-react";
+import { joinTitle } from "@/lib/documentTitle";
 import { Link, useLocation } from "@/lib/routing";
 import { Button } from "@/components/ui/button";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -200,6 +201,30 @@ export function settingsNavGroups(
     items: [{ id: "archived", label: "Archived sessions", icon: ArchiveIcon }],
   });
   return groups;
+}
+
+/** A Settings section's tab title, e.g. "Appearance · Settings" or "Members · Admin settings". */
+export function settingsSectionTitle(section: SettingsSectionId): string {
+  // Every flag is on except isSingleUser (the fourth), which hides Members and Sharing,
+  // so each id finds its label and group.
+  const groups = settingsNavGroups(
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+  );
+  for (const group of groups) {
+    const item = group.items.find((entry) => entry.id === section);
+    if (item) return joinTitle(item.label, group.title === "Admin" ? "Admin settings" : "Settings");
+  }
+  return "Settings";
 }
 
 /**

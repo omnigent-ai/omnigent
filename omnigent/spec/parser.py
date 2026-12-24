@@ -11,6 +11,7 @@ from collections.abc import Collection, Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal, TypedDict, cast
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import (
@@ -770,7 +771,14 @@ def _parse_sandbox_config(
             f"Unsupported container_runtime {raw_runtime!r}; "
             f"expected one of {sorted(SandboxConfig.ALLOWED_RUNTIMES)}."
         )
-    return SandboxConfig(container_image=image, container_runtime=runtime)
+    raw_uv_project = raw.get("uv_project")
+    if raw_uv_project is not None and (
+        not isinstance(raw_uv_project, str) or not os.path.isabs(raw_uv_project)
+    ):
+        raise ValueError("tools.sandbox.uv_project must be an absolute path")
+    return SandboxConfig(
+        container_image=image, container_runtime=runtime, uv_project=raw_uv_project
+    )
 
 
 def _parse_builtin_tools(
@@ -3180,6 +3188,59 @@ def check_unresolved_env_vars(key: str, value: str) -> None:
 _TOOLS_CONFIG_KEYS = frozenset({"agents", "builtins", "timeout", "retry", "sandbox"})
 
 
+def _url_authority_references_env(url: str) -> bool:
+    """
+    Whether an unexpanded MCP URL takes any of its origin from a ``${VAR}``.
+
+    The origin is the scheme and the ``host[:port]`` after any userinfo. A URL
+    with no ``://`` (``${MCP_URL}``) is all origin.
+
+    :param url: URL as written, e.g. ``"https://${MCP_HOST}/sse"``.
+    :returns: ``True`` when the origin contains ``$``.
+    """
+    if "://" not in url:
+        return "$" in url
+    scheme, _, rest = url.partition("://")
+    host_port = re.split(r"[/?#]", rest, maxsplit=1)[0].rpartition("@")[2]
+    return "$" in scheme or "$" in host_port
+
+
+def _url_origin_parts(url: str) -> tuple[str, str | None, int | None]:
+    """
+    The scheme, hostname and port a URL resolves to.
+
+    :param url: URL, e.g. ``"https://mcp.example.com:8443/sse"``.
+    :returns: E.g. ``("https", "mcp.example.com", 8443)``.
+    :raises ValueError: If the URL or its port cannot be parsed.
+    """
+    parts = urlsplit(url)
+    return parts.scheme.lower(), parts.hostname, parts.port
+
+
+def _expand_mcp_url(url: str, *, expand_env: bool) -> tuple[str, bool]:
+    """
+    Expand an MCP URL and say whether its origin may come from the server environment.
+
+    A ``${VAR}`` outside the origin can still move it once expanded, e.g.
+    ``https://${TOKEN}@mcp.example.com/sse`` with a token holding ``/`` makes the
+    host part of the token. So the origin also counts as from env when expansion
+    changes its scheme, host or port, or when either form fails to parse.
+
+    :param url: URL as written, e.g. ``"https://${MCP_HOST}/sse"``.
+    :param expand_env: Whether to expand ``${VAR}`` against the server environment.
+    :returns: The (expanded) URL and whether summaries must hide its origin.
+    """
+    if not expand_env:
+        return url, False
+    expanded = expand_env_vars({"url": url})["url"]
+    if _url_authority_references_env(url):
+        return expanded, True
+    try:
+        return expanded, _url_origin_parts(url) != _url_origin_parts(expanded)
+    except ValueError:
+        return expanded, True
+
+
 def _parse_inline_mcp_servers(
     raw_tools: object,
     *,
@@ -3257,8 +3318,9 @@ def _parse_inline_mcp_servers(
                 code=ErrorCode.INVALID_INPUT,
             )
         headers = expand_env_vars(raw_headers) if expand_env and raw_headers else raw_headers
+        url_host_from_env = False
         if url is not None:
-            url = expand_env_vars({"url": str(url)})["url"] if expand_env else str(url)
+            url, url_host_from_env = _expand_mcp_url(str(url), expand_env=expand_env)
         raw_env = val.get("env", {})
         if raw_env and not isinstance(raw_env, dict):
             raise OmnigentError(
@@ -3288,12 +3350,14 @@ def _parse_inline_mcp_servers(
                 if (raw_desc := val.get("description")) is not None
                 else None,
                 url=url if url is not None else None,
+                url_host_from_env=url_host_from_env,
                 command=str(command) if command is not None else None,
                 args=args,
                 headers=headers,
                 env=env,
                 databricks_profile=databricks_profile,
                 tools=_parse_mcp_tool_allowlist(name, val, "inline MCP server"),
+                cwd=str(raw_cwd) if transport == "stdio" and (raw_cwd := val.get("cwd")) else None,
             )
         )
     return servers
@@ -3415,6 +3479,9 @@ def _parse_registry_mcp_server(name: str, raw: dict, source: str) -> MCPServerCo
             f"Registry MCP {name!r} cannot override its server configuration: {source}",
             code=ErrorCode.INVALID_INPUT,
         )
+    if "cwd" in raw:
+        # Only a stdio server has a working directory; older bundles may carry the key.
+        _log.warning("Registry MCP %r: ignoring 'cwd': %s", name, source)
     return MCPServerConfig(
         name=name,
         transport="registry",
@@ -3458,15 +3525,16 @@ def _parse_http_mcp_server(
         disallowed=("command", "args", "env", "sandbox"),
         transport_name="http",
     )
+    if "cwd" in raw:
+        # Only a stdio server has a working directory.
+        _log.warning("MCP server %r (transport='http'): ignoring 'cwd': %s", name, yaml_file)
     url = raw.get("url")
     if url is None:
         raise OmnigentError(
             f"MCP server {name!r} missing required field 'url': {yaml_file}",
             code=ErrorCode.INVALID_INPUT,
         )
-    url_str = str(url)
-    if expand_env:
-        url_str = expand_env_vars({"url": url_str})["url"]
+    url_str, url_host_from_env = _expand_mcp_url(str(url), expand_env=expand_env)
     raw_headers = raw.get("headers", {})
     if not isinstance(raw_headers, dict):
         raise OmnigentError(
@@ -3479,6 +3547,7 @@ def _parse_http_mcp_server(
         name=str(name),
         transport="http",
         url=url_str,
+        url_host_from_env=url_host_from_env,
         headers=expand_env_vars(headers) if expand_env else headers,
         description=str(raw_description) if raw_description is not None else None,
         tools=_parse_mcp_tool_allowlist(name, raw, yaml_file),
@@ -3572,6 +3641,14 @@ def _parse_stdio_mcp_server(
             f"per-MCP outbound-host allowlist with a different schema.",
             code=ErrorCode.INVALID_INPUT,
         )
+    raw_cwd = raw.get("cwd")
+    if raw_cwd is not None and not isinstance(raw_cwd, str):
+        # A relative or ``~`` path is resolved when the server starts; RunnerMcpManager decides
+        # whether a declared cwd is allowed.
+        _log.warning(
+            "MCP server %r (transport='stdio'): ignoring non-string 'cwd': %s", name, yaml_file
+        )
+        raw_cwd = None
     raw_description = raw.get("description")
     return MCPServerConfig(
         name=str(name),
@@ -3579,6 +3656,7 @@ def _parse_stdio_mcp_server(
         command=str(command),
         args=[str(a) for a in raw_args],
         env=env,
+        cwd=raw_cwd,
         description=str(raw_description) if raw_description is not None else None,
         tools=_parse_mcp_tool_allowlist(name, raw, yaml_file),
         timeout=(

@@ -245,6 +245,7 @@ class _CapturingResourceRegistry:
         sandbox_override: str | None = None,
         parent_os_env: Any | None = None,
         resource_role: str | None = None,
+        agent_accessible: bool = False,
     ) -> SessionResourceView:
         """Capture an auxiliary terminal launch."""
         return await self._launch(

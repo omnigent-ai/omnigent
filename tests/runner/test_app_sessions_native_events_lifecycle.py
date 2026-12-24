@@ -8,9 +8,11 @@ import json
 import logging
 import os
 import sys
+import threading
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -3483,6 +3485,571 @@ async def test_events_interrupt_on_codex_native_before_its_thread_cancels_the_he
         assert app_server.requests == []
 
 
+@pytest.mark.asyncio
+async def test_events_interrupt_before_an_antigravity_turn_reaches_harness_fences_delivery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A confirmed idle Stop fences an accepted input still in external metadata lookup."""
+    from omnigent.harnesses.antigravity_native import bridge as antigravity_native_bridge
+    from omnigent.harnesses.antigravity_native import rpc as antigravity_rpc
+    from omnigent.inner import antigravity_native_executor as antigravity_native_executor_module
+    from omnigent.inner.antigravity_native_executor import AntigravityNativeExecutor
+    from omnigent.inner.executor import InterruptOutcome, TurnComplete
+    from omnigent.runner import app as runner_app_module
+    from tests.runner.conftest import _sse
+
+    conv_id = "9c4e2a6b8d0f4a1c3e5b7d9f1a3c5e7b"
+    monkeypatch.setattr(antigravity_native_bridge, "_BRIDGE_ROOT", tmp_path / "agy-bridge")
+    bridge_dir = antigravity_native_bridge.bridge_dir_for_bridge_id(conv_id)
+    antigravity_native_bridge.write_bridge_state(
+        bridge_dir,
+        antigravity_native_bridge.AntigravityNativeBridgeState(
+            session_id=conv_id,
+            conversation_id="90468e33-38c3-4e48-ae9f-03c843196227",
+        ),
+    )
+    rpc_statuses = ["RUNNING", "IDLE", "IDLE"]
+    status_lock = threading.Lock()
+    input_at = (datetime.now(UTC) + timedelta(days=1)).isoformat().replace("+00:00", "Z")
+
+    def _rpc_response(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/GetCascadeTrajectorySteps"):
+            return httpx.Response(
+                200,
+                json={
+                    "steps": [
+                        {
+                            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                            "status": "CORTEX_STEP_STATUS_DONE",
+                        },
+                        {
+                            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                            "status": "CORTEX_STEP_STATUS_DONE",
+                        },
+                    ]
+                },
+            )
+        assert request.url.path.endswith("/GetAllCascadeTrajectories")
+        with status_lock:
+            status = rpc_statuses.pop(0) if rpc_statuses else "IDLE"
+        return httpx.Response(
+            200,
+            json={
+                "trajectorySummaries": {
+                    "90468e33-38c3-4e48-ae9f-03c843196227": {
+                        "status": f"CASCADE_RUN_STATUS_{status}",
+                        "lastUserInputTime": input_at,
+                        "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
+                    }
+                }
+            },
+        )
+
+    monkeypatch.setattr(antigravity_rpc, "_HTTP_TRANSPORT", httpx.MockTransport(_rpc_response))
+    monkeypatch.setattr(antigravity_rpc, "_csrf_token_for_port", lambda _port: "test-token")
+    monkeypatch.setattr(
+        antigravity_native_executor_module,
+        "resolve_language_server_port",
+        lambda _conversation_id, **_kwargs: 52548,
+    )
+    monkeypatch.setattr(
+        antigravity_native_executor_module,
+        "inject_user_message_via_tui",
+        lambda *_args, **_kwargs: None,
+    )
+    executor = AntigravityNativeExecutor(bridge_dir=bridge_dir)
+
+    async def _finish_previous_turn() -> list[Any]:
+        return [
+            event
+            async for event in executor.run_turn(
+                messages=[{"role": "user", "content": "finish the earlier turn"}],
+                tools=[],
+                system_prompt="",
+            )
+        ]
+
+    prior_events = await _finish_previous_turn()
+    assert len(prior_events) == 1 and isinstance(prior_events[0], TurnComplete)
+
+    metadata_waiting = asyncio.Event()
+    release_metadata = asyncio.Event()
+    delay_metadata = False
+
+    async def _labels(*, server_client: Any, session_id: str) -> dict[str, str]:
+        del server_client
+        assert session_id == conv_id
+        if delay_metadata:
+            metadata_waiting.set()
+            await release_metadata.wait()
+        return {}
+
+    monkeypatch.setattr(runner_app_module, "_session_labels_for_runner_spawn", _labels)
+    monkeypatch.setattr(runner_app_module, "_launch_native_terminal", AsyncMock(return_value=True))
+
+    class _RetainedExecutorHarness(_ScriptedHarnessClient):
+        async def post(self, url: str, *, json: dict[str, Any], timeout: Any = None) -> Any:
+            if json == {"type": "interrupt"}:
+                outcome = await executor.interrupt_session_outcome("main")
+                self.interrupt_outcomes.append(outcome)
+                status = {
+                    InterruptOutcome.ALREADY_FINISHED: 200,
+                    InterruptOutcome.INTERRUPTED: 204,
+                    InterruptOutcome.FAILED: 503,
+                }[outcome]
+                return httpx.Response(status)
+            return await super().post(url, json=json, timeout=timeout)
+
+        def __init__(self) -> None:
+            super().__init__([_sse({"type": "response.completed", "response": {"id": "resp"}})])
+            self.interrupt_outcomes: list[InterruptOutcome] = []
+
+    harness = _RetainedExecutorHarness()
+    manager = _FakeProcessManager(harness)
+    spec = _harness_spec("antigravity-native")
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec
+
+    app = create_runner_app(
+        process_manager=manager,  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions",
+            json={"session_id": conv_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert created.status_code == 201, created.text
+        delay_metadata = True
+        sent = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "delete the build dir"}],
+            },
+        )
+        assert sent.status_code == 202, sent.text
+        await asyncio.wait_for(metadata_waiting.wait(), timeout=5)
+        turn = app.state.active_turns[conv_id]
+        stopped = await client.post(f"/v1/sessions/{conv_id}/events", json={"type": "interrupt"})
+        assert stopped.status_code == 204, stopped.text
+        assert harness.interrupt_outcomes == [InterruptOutcome.ALREADY_FINISHED]
+        release_metadata.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(turn, timeout=5)
+
+    assert harness.posted_bodies == []
+
+
+@pytest.mark.parametrize("control", ["interrupt", "stop_session"])
+@pytest.mark.parametrize("harness_status", [404, 503], ids=["no-executor-yet", "unconfirmed"])
+@pytest.mark.asyncio
+async def test_events_stop_on_a_fresh_antigravity_session_fences_the_first_message(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, control: str, harness_status: int
+) -> None:
+    """An unconfirmed Stop still fences a first message that has not reached the harness."""
+    from omnigent.harnesses.antigravity_native import bridge as antigravity_native_bridge
+    from omnigent.runner import app as runner_app_module
+    from tests.runner.conftest import _sse
+
+    conv_id = uuid.uuid4().hex
+    monkeypatch.setattr(antigravity_native_bridge, "_BRIDGE_ROOT", tmp_path / "agy-bridge")
+    metadata_waiting = asyncio.Event()
+    release_metadata = asyncio.Event()
+    delay_metadata = False
+
+    async def _labels(*, server_client: Any, session_id: str) -> dict[str, str]:
+        del server_client
+        assert session_id == conv_id
+        if delay_metadata:
+            metadata_waiting.set()
+            await release_metadata.wait()
+        return {}
+
+    monkeypatch.setattr(runner_app_module, "_session_labels_for_runner_spawn", _labels)
+    monkeypatch.setattr(runner_app_module, "_launch_native_terminal", AsyncMock(return_value=True))
+
+    class _FreshHarness(_ScriptedHarnessClient):
+        # The adapter builds its executor on the first turn, so a Stop before that
+        # turn reaches it finds nothing in flight (404) or cannot confirm agy (503).
+        async def post(self, url: str, *, json: dict[str, Any], timeout: Any = None) -> Any:
+            if json == {"type": "interrupt"}:
+                self.interrupts += 1
+                return httpx.Response(harness_status)
+            return await super().post(url, json=json, timeout=timeout)
+
+        def __init__(self) -> None:
+            super().__init__([_sse({"type": "response.completed", "response": {"id": "resp"}})])
+            self.interrupts = 0
+
+    harness = _FreshHarness()
+    spec = _harness_spec("antigravity-native")
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions",
+            json={"session_id": conv_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert created.status_code == 201, created.text
+        delay_metadata = True
+        sent = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "delete the build dir"}],
+            },
+        )
+        assert sent.status_code == 202, sent.text
+        await asyncio.wait_for(metadata_waiting.wait(), timeout=5)
+        turn = app.state.active_turns[conv_id]
+        stopped = await client.post(f"/v1/sessions/{conv_id}/events", json={"type": control})
+        # agy is not confirmed idle, so the Stop still reports failure.
+        assert stopped.status_code == 503, stopped.text
+        assert harness.interrupts == 1
+        release_metadata.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(turn, timeout=5)
+
+    # The stopped first message was never handed to agy's harness.
+    assert turn.done()
+    assert harness.posted_bodies == []
+
+
+@pytest.mark.parametrize("control", ["interrupt", "stop_session"])
+@pytest.mark.parametrize(
+    ("agy_stops", "status_code"), [(False, 503), (True, 204)], ids=["agy-still-runs", "agy-stops"]
+)
+@pytest.mark.asyncio
+async def test_events_interrupt_on_antigravity_native_checks_agy_after_the_turn_ends(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    agy_stops: bool,
+    status_code: int,
+    control: str,
+) -> None:
+    """Only a confirmed native stop may persist an interruption item."""
+    from omnigent.harnesses.antigravity_native import bridge as antigravity_native_bridge
+    from omnigent.runner.app import _session_histories_ref
+    from tests._helpers.polling import poll_until_async
+    from tests.runner.conftest import _BlockingHarnessClient, _sse
+
+    conv_id = uuid.uuid4().hex
+    monkeypatch.setattr(antigravity_native_bridge, "_BRIDGE_ROOT", tmp_path / "agy-bridge")
+    reached, resolve = asyncio.Event(), asyncio.Event()
+
+    class _HarnessConfirmingStop(_BlockingHarnessClient):
+        async def post(self, url: str, *, json: dict[str, Any], timeout: Any = None) -> Any:
+            if json == {"type": "interrupt"}:
+                reached.set()
+                await resolve.wait()
+                if agy_stops:
+                    self._gate.set()
+                return httpx.Response(204 if agy_stops else 503)
+            return await super().post(url, json=json, timeout=timeout)
+
+    terminal_type = "response.cancelled" if agy_stops else "response.completed"
+    harness = _HarnessConfirmingStop(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_held"}}),
+            _sse({"type": terminal_type, "response": {"id": "resp_held"}}),
+        ],
+        asyncio.Event(),
+    )
+    spec = _harness_spec("antigravity-native")
+
+    async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec
+
+    server = _EventRecordingServerClient()
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=resolver,
+        server_client=server,  # type: ignore[arg-type]
+    )
+
+    def markers() -> list[str]:
+        return [
+            block.get("text", "")
+            for item in server.posted_items
+            for block in (item.get("item_data") or {}).get("content", [])
+            if isinstance(block, dict) and "[System: interrupted]" in block.get("text", "")
+        ]
+
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions",
+            json={"session_id": conv_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert created.status_code == 201
+        sent = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "count"}],
+            },
+        )
+        assert sent.status_code == 202
+        await asyncio.wait_for(harness.post_seen.wait(), timeout=5)
+        turn = app.state.active_turns[conv_id]
+        stop = asyncio.create_task(
+            client.post(f"/v1/sessions/{conv_id}/events", json={"type": control})
+        )
+        await asyncio.wait_for(reached.wait(), timeout=5)
+        assert not markers()
+        assert not any(
+            "[System: interrupted]" in str(item)
+            for item in _session_histories_ref.get(conv_id, [])
+        )
+        resolve.set()
+        response = await asyncio.wait_for(stop, timeout=5)
+        assert response.status_code == status_code, response.text
+        if agy_stops:
+            await poll_until_async(lambda: bool(markers()), timeout_s=5)
+        else:
+            harness._gate.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(turn, timeout=5)
+        await asyncio.sleep(0)
+        assert bool(markers()) is agy_stops
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("control", ["interrupt", "stop_session"])
+async def test_antigravity_stop_after_natural_completion_does_not_mark_interrupted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, control: str
+) -> None:
+    """A finished agy turn may still have an open runner stream when Stop arrives."""
+    from omnigent.harnesses.antigravity_native import bridge as antigravity_native_bridge
+    from omnigent.runner.app import _session_histories_ref
+    from tests.runner.conftest import _BlockingHarnessClient, _sse
+
+    conv_id = uuid.uuid4().hex
+    monkeypatch.setattr(antigravity_native_bridge, "_BRIDGE_ROOT", tmp_path / "agy-bridge")
+
+    class _FinishedHarness(_BlockingHarnessClient):
+        async def post(self, url: str, *, json: dict[str, Any], timeout: Any = None) -> Any:
+            if json == {"type": "interrupt"}:
+                return httpx.Response(200)
+            return await super().post(url, json=json, timeout=timeout)
+
+    harness = _FinishedHarness(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_held"}}),
+            _sse({"type": "response.completed", "response": {"id": "resp_held"}}),
+        ],
+        asyncio.Event(),
+    )
+    spec = _harness_spec("antigravity-native")
+
+    async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec
+
+    server = _EventRecordingServerClient()
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=resolver,
+        server_client=server,  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": conv_id, "agent_id": uuid.uuid4().hex}
+        )
+        assert created.status_code == 201
+        sent = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "count"}],
+            },
+        )
+        assert sent.status_code == 202
+        await asyncio.wait_for(harness.post_seen.wait(), timeout=5)
+        turn = app.state.active_turns[conv_id]
+        stopped = await client.post(f"/v1/sessions/{conv_id}/events", json={"type": control})
+        assert stopped.status_code == 204, stopped.text
+        assert not turn.done()
+        assert conv_id not in app.state.interrupted_sessions
+        harness._gate.set()
+        await asyncio.wait_for(turn, timeout=5)
+        await asyncio.sleep(0)
+        assert not any(
+            "[System: interrupted]" in str(item)
+            for item in _session_histories_ref.get(conv_id, [])
+        )
+        assert not any("[System: interrupted]" in str(item) for item in server.posted_items)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("control", ["interrupt", "stop_session"])
+@pytest.mark.parametrize(
+    ("scenario", "outcome", "expected_status"),
+    [
+        ("idle", "idle", 200),
+        ("finished", "idle", 200),
+        ("terminal-turn", "stopped", 204),
+        ("unconfirmed", "still-running", 503),
+    ],
+)
+async def test_antigravity_idle_and_terminal_turn_control_history(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    control: str,
+    scenario: str,
+    outcome: str,
+    expected_status: int,
+) -> None:
+    """Only an RPC-confirmed cancellation of a running terminal turn leaves a marker.
+
+    Every confirmed stop still settles the session's status to idle.
+    """
+    from omnigent.harnesses.antigravity_native import bridge as agy_bridge
+    from omnigent.runner import app as runner_app
+    from omnigent.runner.app import _session_event_queues_ref, _session_histories_ref
+    from tests._helpers.native_bridge import isolate_native_bridge_roots
+    from tests._helpers.polling import poll_until_async
+    from tests.runner.conftest import _sse
+    from tests.runner.test_native_interrupt_runner import _install_agy_rpc, _seed_agy_bridge
+
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    # This test exercises an existing terminal through mocked RPC, not terminal launch.
+    monkeypatch.setattr(runner_app, "_launch_native_terminal", AsyncMock(return_value=True))
+    conv_id = uuid.uuid4().hex
+    _seed_agy_bridge(agy_bridge.bridge_dir_for_bridge_id(conv_id), session_id=conv_id)
+    methods = _install_agy_rpc(monkeypatch, outcome=outcome)
+    harness = _ScriptedHarnessClient(
+        [_sse({"type": "response.completed", "response": {"id": "finished"}})]
+    )
+    spec = _harness_spec("antigravity-native")
+
+    async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec
+
+    server = _EventRecordingServerClient()
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=resolver,
+        server_client=server,  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": conv_id, "agent_id": uuid.uuid4().hex}
+        )
+        assert created.status_code == 201
+        if scenario == "finished":
+            sent = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "count"}],
+                },
+            )
+            assert sent.status_code == 202
+            turn = app.state.active_turns.get(conv_id)
+            if turn is not None:
+                await asyncio.wait_for(turn, timeout=5)
+        queue = _session_event_queues_ref.setdefault(conv_id, asyncio.Queue())
+        _drain_session_event_queue(queue)
+        response = await client.post(f"/v1/sessions/{conv_id}/events", json={"type": control})
+        assert response.status_code == expected_status, response.text
+        # A confirmed idle Stop with no runner turn clears a stale ``running`` on the
+        # status stream the server persists; an unconfirmed one leaves it running.
+        statuses = [
+            event.get("status")
+            for event in _drain_session_event_queue(queue)
+            if event.get("type") == "session.status"
+        ]
+        assert statuses == ([] if outcome == "still-running" else ["idle"]), statuses
+        if outcome == "stopped":
+            await poll_until_async(
+                lambda: any("[System: interrupted]" in str(item) for item in server.posted_items),
+                timeout_s=5,
+            )
+        assert (methods.count("CancelCascadeInvocation") == 1) is (outcome != "idle")
+        assert any(
+            "[System: interrupted]" in str(item)
+            for item in _session_histories_ref.get(conv_id, [])
+        ) is (outcome == "stopped")
+        assert any("[System: interrupted]" in str(item) for item in server.posted_items) is (
+            outcome == "stopped"
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("control", ["interrupt", "stop_session"])
+@pytest.mark.parametrize("native_response", [True, False])
+async def test_antigravity_stop_does_not_mark_a_newer_turn(
+    monkeypatch: pytest.MonkeyPatch, control: str, native_response: bool
+) -> None:
+    """A confirmed old stop must not append its marker to a newer turn."""
+    from fastapi.responses import Response
+
+    from omnigent.runner.app import _session_histories_ref
+    from omnigent.runner.native.interrupt import NativeInterruptRunner
+
+    reached, resolve = asyncio.Event(), asyncio.Event()
+
+    async def stop(_self: Any, _harness: str, _session: str) -> Response | None:
+        reached.set()
+        await resolve.wait()
+        return Response(status_code=204) if native_response else None
+
+    monkeypatch.setattr(
+        NativeInterruptRunner, "interrupt" if control == "interrupt" else "stop", stop
+    )
+    session_id = uuid.uuid4().hex
+    server = _EventRecordingServerClient()
+    spec = _harness_spec("antigravity-native")
+
+    async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        spec_resolver=resolver,
+        server_client=server,  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": session_id, "agent_id": uuid.uuid4().hex}
+        )
+        assert created.status_code == 201
+        request = asyncio.create_task(
+            client.post(f"/v1/sessions/{session_id}/events", json={"type": control})
+        )
+        await asyncio.wait_for(reached.wait(), timeout=5)
+        app.state.turn_bind_epoch[session_id] = app.state.turn_bind_epoch.get(session_id, 0) + 1
+        resolve.set()
+        response = await asyncio.wait_for(request, timeout=5)
+        assert response.status_code == (204 if native_response else 503)
+        await asyncio.sleep(0)
+        assert not any(
+            "[System: interrupted]" in str(item)
+            for item in _session_histories_ref.get(session_id, [])
+        )
+        assert not any("[System: interrupted]" in str(item) for item in server.posted_items)
+
+
 class _StaleTurnCodexAppServerClient(_RecordingCodexAppServerClient):
     """Codex app-server double that faults the recorded-turn interrupt.
 
@@ -4278,6 +4845,87 @@ def test_interrupted_sessions_isolated_per_app_instance() -> None:
         "_interrupted_sessions is shared process-global state and a stale flag "
         "would fire a bogus [System: interrupted] marker on app2's next turn."
     )
+
+
+@pytest.mark.parametrize(
+    ("reader_before", "reader_statuses", "runner_idle"),
+    [
+        ([], [], True),
+        ([], ["running"], False),
+        ([], ["running", "idle"], True),
+        # The web turn steers into a turn agy's reader already had open.
+        (["running"], [], False),
+    ],
+    ids=["agy-never-ran", "reader-closes-it", "reader-already-closed", "steered-into-open-turn"],
+)
+@pytest.mark.asyncio
+async def test_antigravity_native_turn_end_publishes_idle_only_when_agy_reader_has_no_turn(
+    reader_before: list[str], reader_statuses: list[str], runner_idle: bool
+) -> None:
+    """
+    A web turn agy never ran, such as ``/clear``, still ends with the session idle.
+
+    agy's reader closes a turn it saw start, so the runner leaves that idle to it.
+    """
+    from omnigent.runner.app import _session_event_queues_ref
+    from tests.runner.conftest import _BlockingHarnessClient, _sse
+
+    conv_id = "7d3f1a9c2b4e4f6a8c0e2d4b6f8a1c3e"
+    harness = _BlockingHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_agy"}}),
+            _sse({"type": "response.completed", "response": {"id": "resp_agy"}}),
+        ],
+        asyncio.Event(),
+    )
+    spec = _harness_spec("antigravity-native")
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions",
+            json={"session_id": conv_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert created.status_code == 201, created.text
+        for status in reader_before:
+            relayed = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={"type": "external_session_status", "data": {"status": status}},
+            )
+            assert relayed.status_code < 300, relayed.text
+        sent = await client.post(
+            f"/v1/sessions/{conv_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "/clear"}],
+            },
+        )
+        assert sent.status_code == 202, sent.text
+        await asyncio.wait_for(harness.post_seen.wait(), timeout=5)
+        turn = app.state.active_turns[conv_id]
+        queue = _session_event_queues_ref.get(conv_id)
+        _drain_session_event_queue(queue)
+        for status in reader_statuses:
+            relayed = await client.post(
+                f"/v1/sessions/{conv_id}/events",
+                json={"type": "external_session_status", "data": {"status": status}},
+            )
+            assert relayed.status_code < 300, relayed.text
+        harness._gate.set()
+        await asyncio.wait_for(turn, timeout=5)
+        events = _drain_session_event_queue(queue)
+
+    statuses = [e.get("status") for e in events if e.get("type") == "session.status"]
+    assert ("idle" in statuses) is runner_idle, events
 
 
 @pytest.mark.asyncio

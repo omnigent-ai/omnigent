@@ -55,10 +55,23 @@ prompt: |
   - Internal bugfixes that do NOT change documented behavior
   - Refactors, performance, dependency/lockfile bumps, typo fixes
   - Tests, CI, build, and internal tooling / dev scripts
-  - Anything still behind an off-by-default flag or otherwise not user-visible yet
+  - Anything not user-visible yet for a reason other than a release flag
 
   **Exception:** a bugfix that changes **documented behavior or a documented
   default** IS doc-worthy.
+
+  ## Release flags
+  Judge a change behind a release flag as if the flag were on. The drafter
+  decides whether it's documented yet (an off-by-default feature is documented
+  only once a release post announces it), so don't choose no-doc-update just
+  because a flag is off. The run prompt lists the flags that are off by default.
+  These are **needs-doc-update** when the feature is user-facing:
+  - a change to `omnigent/server/feature_flags.py` that turns the feature on by
+    default (`default_enabled=True`), or deletes its `FeatureDefinition` so the
+    feature is always on;
+  - a change that removes an off-by-default flag's gate from the feature.
+  Turning on or deleting an internal flag (storage, polling, delivery
+  mechanics) stays no-doc-update.
 
   ## How to judge
   Reason from the changed files and the diff. Most PRs are internal and should be
