@@ -30,7 +30,12 @@ vi.mock("sonner", () => ({ toast: { error: toastError } }));
 
 import { captureDownloads } from "@/test/downloadTestHelpers";
 import { act } from "react";
-import { closeLightboxShowing, ImageLightboxProvider, ZoomableImage } from "./ImageLightbox";
+import {
+  closeLightboxShowing,
+  ImageLightboxProvider,
+  ZoomableImage,
+  ZoomViewer,
+} from "./ImageLightbox";
 
 afterEach(cleanup);
 
@@ -338,6 +343,98 @@ describe("pinch-to-zoom", () => {
 
     expect(move).toBe(true);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+});
+
+describe("wheel zoom", () => {
+  // jsdom lays the stage out at 0x0, so its center is the origin; the image gets a real size.
+  function openSized(width: number, height: number) {
+    renderWithProvider();
+    fireEvent.click(screen.getByRole("button", { name: "Zoom image: diagram" }));
+    const previewImg = screen.getAllByRole("img", { name: "diagram" }).at(-1)!;
+    Object.defineProperties(previewImg, {
+      offsetWidth: { value: width },
+      offsetHeight: { value: height },
+    });
+    return { previewImg, stage: previewImg.parentElement! };
+  }
+
+  it("zooms by the wheel's travel and keeps the point under the cursor in place", () => {
+    const { previewImg, stage } = openSized(400, 300);
+
+    fireEvent.wheel(stage, { deltaY: -100, clientX: 200, clientY: -50 });
+
+    // A 100px notch is e^0.2; the cursor's image point (200, -50) stays under it.
+    const zoom = Math.exp(0.2);
+    expect(screen.getByRole("button", { name: "Reset zoom" })).toHaveTextContent("122%");
+    expect(previewImg).toHaveStyle({
+      transform: `translate(${(1 - zoom) * 200}px, ${(1 - zoom) * -50}px) scale(${zoom})`,
+    });
+
+    // Back out past fit: the zoom stops at 100% and the image re-centers.
+    fireEvent.wheel(stage, { deltaY: 400, clientX: 200, clientY: -50 });
+    expect(previewImg).toHaveStyle({ transform: "translate(0px, 0px) scale(1)" });
+  });
+
+  it("holds the nearest edge when the cursor is beside the image", () => {
+    const { previewImg, stage } = openSized(100, 100);
+
+    // Far right of a 100px image: its right edge (x = 50) stays where it is.
+    fireEvent.wheel(stage, { deltaY: -500, clientX: 400, clientY: 0 });
+
+    const zoom = Math.E;
+    expect(previewImg).toHaveStyle({
+      transform: `translate(${(1 - zoom) * 50}px, 0px) scale(${zoom})`,
+    });
+  });
+
+  it("zooms faster for a trackpad pinch, which arrives as ctrl+wheel", () => {
+    const { stage } = openSized(400, 300);
+
+    fireEvent.wheel(stage, { deltaY: -20, ctrlKey: true });
+
+    expect(screen.getByRole("button", { name: "Reset zoom" })).toHaveTextContent("122%");
+  });
+
+  it("counts a wheel that reports lines as 16px a line", () => {
+    const { stage } = openSized(400, 300);
+
+    fireEvent.wheel(stage, { deltaY: -6.25, deltaMode: WheelEvent.DOM_DELTA_LINE });
+
+    expect(screen.getByRole("button", { name: "Reset zoom" })).toHaveTextContent("122%");
+  });
+});
+
+describe("inline ZoomViewer", () => {
+  const twoFingers = (gap: number) => {
+    const touches = [
+      { clientX: -gap, clientY: 0 },
+      { clientX: gap, clientY: 0 },
+    ];
+    return { touches, changedTouches: touches };
+  };
+
+  it("zooms for a pinch on itself but leaves the rest of the page its touches", () => {
+    render(<ZoomViewer inline image={{ src: "/pic.png", alt: "diagram" }} />);
+    const stage = screen.getByRole("img", { name: "diagram" }).parentElement!;
+
+    fireEvent.touchStart(document.body, twoFingers(50));
+    expect(fireEvent.touchMove(document.body, twoFingers(100))).toBe(true);
+    expect(screen.getByRole("button", { name: "Reset zoom" })).toHaveTextContent("100%");
+
+    fireEvent.touchStart(stage, twoFingers(50));
+    fireEvent.touchMove(stage, twoFingers(100));
+    expect(screen.getByRole("button", { name: "Reset zoom" })).toHaveTextContent("200%");
+  });
+
+  it("has nothing to dismiss: a click beside the image is ignored", () => {
+    render(<ZoomViewer inline image={{ src: "/pic.png", alt: "diagram" }} />);
+    const image = screen.getByRole("img", { name: "diagram" });
+
+    fireEvent.click(image.parentElement!);
+
+    expect(image).toBeInTheDocument();
+    expect(image).toHaveClass("max-h-full", "max-w-full");
   });
 });
 

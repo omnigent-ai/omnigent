@@ -178,6 +178,7 @@ import {
   detectLang,
   hasNoTextDiff,
   hasPreviewSourceToggle,
+  isDrawioPath,
   isBinaryPath,
   isImageFile,
   isMarkdownTooLargeForPreview,
@@ -515,7 +516,7 @@ function withMatchingComment(
 
 /** The preview can't show comment anchors, so a linked or picked comment opens Source. */
 function previewHidesComments(path: string): boolean {
-  return isDataTablePath(path) || isVegaLitePath(path);
+  return isDataTablePath(path) || isVegaLitePath(path) || isDrawioPath(path);
 }
 
 /**
@@ -1773,7 +1774,7 @@ function FileViewerBody({
             ? "source"
             : fileViewMode;
   const diffViewActive = viewMode === "diff";
-  // Keep cited chart and large Markdown source for the visit so clearing the
+  // Keep cited chart, diagram and large Markdown source for the visit so clearing the
   // citation cannot drop unsaved edits by returning to Preview.
   const citedPreviewSource = viewMode === "source" && fileViewMode === "preview";
   // A citation into medium Markdown opens its editable Source; pin it so clearing the
@@ -1787,7 +1788,7 @@ function FileViewerBody({
     if (citedPreviewSource) {
       if (markdownSourceFallback || markdownOverCommentLimit) {
         setMarkdownMode({ conversationId, path, mode: "source" });
-      } else if (isChartFile) setDeepLinkBiasPath(path);
+      } else if (isChartFile || isDrawioPath(path)) setDeepLinkBiasPath(path);
     } else if (citedMediumSource) {
       setMarkdownMode({ conversationId, path, mode: "source" });
     }

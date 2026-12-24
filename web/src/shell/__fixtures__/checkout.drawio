@@ -1,0 +1,62 @@
+<mxfile host="app.diagrams.net">
+  <diagram name="Checkout" id="checkout">
+    <mxGraphModel dx="800" dy="600" grid="1" gridSize="10" page="1" pageWidth="850" pageHeight="1100">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="canvas" value="" style="rounded=1;arcSize=2;fillColor=#f8f9fa;strokeColor=#d0d7de;" vertex="1" parent="1">
+          <mxGeometry x="2" y="2" width="620" height="560" as="geometry"/>
+        </mxCell>
+        <mxCell id="head" value="" style="rounded=0;fillColor=#1f4e79;strokeColor=none;" vertex="1" parent="1">
+          <mxGeometry x="3" y="3" width="618" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="head-icon" value="" style="shape=image;aspect=fixed;image=data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2048%2048%22%3E%3Ccircle%20cx%3D%2224%22%20cy%3D%2224%22%20r%3D%2222%22%20fill%3D%22%231f4e79%22%2F%3E%3Cpath%20d%3D%22M14%2025l7%207%2014-15%22%20fill%3D%22none%22%20stroke%3D%22%23fff%22%20stroke-width%3D%225%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%3C%2Fsvg%3E;" vertex="1" parent="1">
+          <mxGeometry x="17" y="12" width="52" height="52" as="geometry"/>
+        </mxCell>
+        <mxCell id="kind" value="OVERVIEW" style="text;html=0;fontColor=#cfe2f3;fontSize=10;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="80" y="10" width="525" height="20" as="geometry"/>
+        </mxCell>
+        <mxCell id="name" value="Order checkout" style="text;html=0;fontColor=#ffffff;fontSize=20;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="80" y="28" width="525" height="36" as="geometry"/>
+        </mxCell>
+        <mxCell id="cart" value="&lt;b&gt;Cart&lt;/b&gt;&lt;br&gt;Shopper reviews the items and confirms" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;" vertex="1" parent="1">
+          <mxGeometry x="40" y="110" width="200" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="payment" value="&lt;b&gt;Payment&lt;/b&gt;&lt;br&gt;&lt;font color=&quot;#b85450&quot;&gt;Card is charged by the provider&lt;/font&gt;" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;" vertex="1" parent="1">
+          <mxGeometry x="380" y="110" width="200" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="paid" value="Paid?" style="rhombus;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;" vertex="1" parent="1">
+          <mxGeometry x="420" y="250" width="120" height="90" as="geometry"/>
+        </mxCell>
+        <mxCell id="pack" value="&lt;b&gt;Pack&lt;/b&gt;&lt;br&gt;Warehouse picks and packs the order for shipping" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;" vertex="1" parent="1">
+          <mxGeometry x="380" y="420" width="200" height="80" as="geometry"/>
+        </mxCell>
+        <mxCell id="ship" value="Ship order" style="ellipse;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;" vertex="1" parent="1">
+          <mxGeometry x="70" y="425" width="140" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="notes" value="" style="group" vertex="1" parent="1">
+          <mxGeometry x="40" y="305" width="220" height="100" as="geometry"/>
+        </mxCell>
+        <mxCell id="note" value="A plain label keeps &lt;tags&gt; as text&#xa;and its line breaks." style="shape=note;whiteSpace=wrap;html=0;fillColor=#f5f5f5;strokeColor=#666666;align=left;spacingLeft=8;" vertex="1" parent="notes">
+          <mxGeometry x="10" y="10" width="200" height="80" as="geometry"/>
+        </mxCell>
+        <mxCell id="e1" value="confirm" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;strokeColor=#1f4e79;strokeWidth=2;" edge="1" parent="1" source="cart" target="payment">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e2" value="" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;strokeColor=#1f4e79;strokeWidth=2;" edge="1" parent="1" source="payment" target="paid">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e3" value="yes" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;strokeColor=#1f4e79;strokeWidth=2;" edge="1" parent="1" source="paid" target="pack">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e4" value="packed" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;strokeColor=#1f4e79;strokeWidth=2;" edge="1" parent="1" source="pack" target="ship">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e5" value="no: retry" style="edgeStyle=orthogonalEdgeStyle;html=1;endArrow=block;endFill=1;strokeColor=#008080;strokeWidth=2;dashed=1;" edge="1" parent="1" source="paid" target="cart">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram name="Legend" id="legend">3ZXBUoMwEIafhjsQrfVosfXkxR48B7IhmQa2s4TS+vQGSCmV6jjqTGccLtn/z26yHwkELCn2T8S36hkFmCAOU55tcsK6FAF7DOI4iJmUMoVZO2bLgCWEaPtRsU/AtEnaTw67hNUnbtS54ZYTlPY7CRKp4ST6tB03NfT66qi7Wlb1dmUPxtvd7qGtEQVswSlb67fWilwDi0ZpC+stz1qlcZ07TdnC+NlSG5OgQepKMcFhLjOnV5ZwAyNnls0hlc7xuwOysP+0z2ig53ADFmDp4Kb4BI8hPJyHjRauuz5/5jUFOle+6K3XeNXH+VD4xNQNPNbLiAlsTeWE8IuX/wlgdkXCcgJ3whNEDmsfIlmFOZbcLE/qGCCU4oEIGxemBrNNL620OU6YkIzkDdzdD86rbzoe2Lbrf03WbRdryuDCvbSccrAfT9P0VRAYbvXufKFfHd2rgw3DuXsughW8UsMN+Rnl8dUcQx7R/3vKLjx93ztv9Hdgy3c=</diagram>
+</mxfile>

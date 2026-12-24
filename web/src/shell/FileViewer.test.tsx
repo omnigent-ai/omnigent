@@ -2534,6 +2534,12 @@ describe("FileViewer markdown preview/edit/source modes", () => {
       other: "charts/other.vl.json",
       wrap: withCharts,
     },
+    {
+      label: "diagram",
+      path: "docs/flow.drawio",
+      other: "docs/other.drawio",
+      wrap: (tree: React.ReactElement) => tree,
+    },
   ];
 
   it.each(commentPreviews)(

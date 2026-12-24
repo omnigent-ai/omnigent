@@ -256,6 +256,12 @@ export function isNotebookPath(path: string): boolean {
   return path.toLowerCase().endsWith(".ipynb");
 }
 
+/** draw.io diagrams preview as a drawing, with their XML as the source. */
+export function isDrawioPath(path: string): boolean {
+  const lower = path.toLowerCase();
+  return lower.endsWith(".drawio") || lower.endsWith(".dio");
+}
+
 // Image formats the browser can render directly via an <img> tag. SVG is
 // included but is only ever rendered through a blob URL (never inlined into
 // the DOM), so scripts embedded in it cannot execute.
@@ -369,7 +375,7 @@ export interface RichPreviewOptions {
   chartsEnabled: boolean;
 }
 
-/** HTML, notebooks, delimited tables and Vega-Lite charts: a preview with a Preview/Source toggle. */
+/** HTML, notebooks, delimited tables, draw.io diagrams and Vega-Lite charts: a preview with a Preview/Source toggle. */
 export function hasPreviewSourceToggle(
   path: string,
   { chartsEnabled }: RichPreviewOptions,
@@ -378,6 +384,7 @@ export function hasPreviewSourceToggle(
     detectLang(path) === "html" ||
     isNotebookPath(path) ||
     isDataTablePath(path) ||
+    isDrawioPath(path) ||
     (chartsEnabled && isVegaLitePath(path))
   );
 }
@@ -505,6 +512,8 @@ export const LANGUAGE_BY_EXTENSION: Readonly<Record<string, BundledLanguage>> = 
   htm: "html",
   xml: "xml",
   svg: "xml",
+  drawio: "xml",
+  dio: "xml",
   vue: "vue",
   svelte: "svelte",
   astro: "astro",
