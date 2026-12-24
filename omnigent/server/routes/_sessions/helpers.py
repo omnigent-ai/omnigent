@@ -1193,6 +1193,7 @@ def _signal_terminal_resolved_harness_elicitation_impl(
     tool_input: dict[str, Any] | None,
     *,
     arguments_length: int | None = None,
+    may_resolve: Callable[[], bool] | None = None,
 ) -> None:
     """
     Resolve the parked prompt a mirrored tool result belongs to,
@@ -1239,6 +1240,8 @@ def _signal_terminal_resolved_harness_elicitation_impl(
         parked prompt compared costs this much of
         ``MIRRORED_MATCH_MAX_ARGUMENTS_LENGTH``; past it, nothing resolves.
         ``None`` compares without a budget.
+    :param may_resolve: Asked only once exactly one prompt matches; ``False`` leaves
+        it pending. ``None`` resolves it.
     """
     candidates = [
         parked
@@ -1268,7 +1271,8 @@ def _signal_terminal_resolved_harness_elicitation_impl(
             if len(matches) > 1:
                 break
     if len(matches) == 1:
-        matches[0].resolved_elsewhere.set()
+        if may_resolve is None or may_resolve():
+            matches[0].resolved_elsewhere.set()
         return
     if len(matches) > 1:
         # Identical prompts cannot be told apart by identity; leave all of them pending.

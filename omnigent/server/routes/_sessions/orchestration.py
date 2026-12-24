@@ -5692,20 +5692,12 @@ def _resolve_parked_prompt_for_mirrored_result(session_id: str, call_id: str) ->
         return
     if _web_answer_is_uncertain(session_id, identity.tool_name):
         return
-    if not any(
-        parked.session_id == session_id
-        and parked.tool_name == identity.tool_name
-        and not parked.resolved_elsewhere.is_set()
-        for parked in _harness_parked_elicitations.values()
-    ):
-        return
-    if _has_unanswered_twin(session_id, identity):
-        return
     _signal_terminal_resolved_harness_elicitation(
         session_id,
         identity.tool_name,
         identity.tool_input,
         arguments_length=identity.arguments_length,
+        may_resolve=lambda: not _has_unanswered_twin(session_id, identity),
     )
 
 

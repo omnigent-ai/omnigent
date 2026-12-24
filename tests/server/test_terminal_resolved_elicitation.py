@@ -105,10 +105,12 @@ async def test_deferred_clear_closes_coroutine_when_task_factory_rejects(
 
 @pytest.fixture(autouse=True)
 def _clear_mirrored_tool_calls() -> Iterator[None]:
-    """Clear the call-id cache so call_ids don't leak across tests."""
+    """Clear the call-id cache and web-answer credits so neither leaks across tests."""
     sessions_route._recent_mirrored_tool_calls.clear()
+    orchestration._web_answered_prompt_credits.clear()
     yield
     sessions_route._recent_mirrored_tool_calls.clear()
+    orchestration._web_answered_prompt_credits.clear()
 
 
 def _park(
@@ -286,24 +288,37 @@ def test_already_resolved_candidate_is_skipped() -> None:
     assert b.resolved_elsewhere.is_set()
 
 
-def test_drive_mirrored_output_resolves_matching_parked_prompt() -> None:
+def test_drive_mirrored_output_resolves_matching_parked_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """
     End-to-end server path: a mirrored ``function_call`` caches the tool
     identity by ``call_id`` and the matching ``function_call_output``
-    resolves the exact-input prompt, leaving the sibling pending.
+    resolves the exact-input prompt, leaving the sibling pending. The result
+    copies the workspace's parked-prompt registry only once.
     """
     a = _park("e_a", "Bash", {"command": "ls"})
     b = _park("e_b", "Bash", {"command": "pwd"})
-
     sessions_route._drive_terminal_resolved_elicitation(
         SESSION, _function_call_item("toolu_a", "Bash", {"command": "ls"})
     )
+    registry_copies = 0
+    copy_registry = _harness_parked_elicitations.values
+
+    def counting_copy() -> list[_ParkedHarnessElicitation]:
+        nonlocal registry_copies
+        registry_copies += 1
+        return copy_registry()
+
+    monkeypatch.setattr(_harness_parked_elicitations, "values", counting_copy)
+
     sessions_route._drive_terminal_resolved_elicitation(
         SESSION, _function_call_output_item("toolu_a")
     )
 
     assert a.resolved_elsewhere.is_set()
     assert not b.resolved_elsewhere.is_set()
+    assert registry_copies == 1
 
 
 def test_drive_output_without_known_call_id_is_noop() -> None:
