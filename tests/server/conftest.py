@@ -456,7 +456,11 @@ def _reset_elicitation_state() -> Iterator[None]:
     don't implement ``list_conversations`` and adds spurious DB walks
     to everything else.
     """
+    from omnigent.server.routes._sessions.common import _intentional_stop_sessions
+
+    _intentional_stop_sessions.clear()
     yield
+    _intentional_stop_sessions.clear()
     pending_elicitations.reset_for_tests()
     _elicitation_registry.reset_for_tests()
     # Presence is likewise module-global (keyed by conversation/user)

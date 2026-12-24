@@ -1303,7 +1303,12 @@ async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
     stores = SqlAlchemyConversationStore(db_uri)
     trigger_stores = _Stores(db_uri)
     session_triggers.configure(trigger_stores.tasks, stores, trigger_stores.permissions)
-    archive_trigger = trigger_stores.task(events=["session.archived"], labels={"env": "archive"})
+
+    async def drain_archive_deliveries() -> None:
+        # flush shuts down the worker; restart delivery before the next request.
+        await asyncio.to_thread(session_triggers.flush)
+        session_triggers.configure(trigger_stores.tasks, stores, trigger_stores.permissions)
+
     hosts = HostStore(db_uri)
     host_a, host_b, runner_a, runner_b = (x * 32 for x in "abcd")
     hosts.upsert_on_connect(host_a, "first", ALICE)
@@ -1391,7 +1396,8 @@ async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
     try:
         async with _client(first) as client:
             root, project_id = await _seed(db_uri, client, opted_in=True, level=None)
-            stores.set_labels(root, {pinned_label_key(ALICE): "true", "env": "archive"})
+            archive_trigger = trigger_stores.task(events=["session.archived"], session_ids=[root])
+            stores.set_labels(root, {pinned_label_key(ALICE): "true"})
             sibling = stores.create_conversation(agent_id=AGENT_ID, project_id=project_id)
             stores.add_new_sibling(root, sibling.id, user_id=ALICE, move_existing=True)
             for session_id, host_id, runner_id in (
@@ -1408,10 +1414,12 @@ async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
             assert stores.get_conversation(root).archived
             assert stores.get_conversation(root).project_id == project_id
             assert pinned_label_key(ALICE) not in stores.get_conversation(root).labels
-            await asyncio.to_thread(session_triggers.flush)
+            await drain_archive_deliveries()
             assert trigger_stores.events(archive_trigger) == [
                 {"type": "session.archived", "session_id": root}
             ]
+            runs, _ = trigger_stores.tasks.list_runs(archive_trigger.id)
+            assert len(runs) == 1
             async with _client(second) as peer:
                 progress = await peer.post(url, headers=AS_ALICE)
                 assert progress.status_code == 200 and progress.json()["remaining"] is True
@@ -1427,15 +1435,20 @@ async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
                 failed = await owner.post(url, headers=AS_ALICE)
                 assert failed.status_code == 409, failed.text
                 assert stores.get_conversation(root).project_id == project_id
+                await drain_archive_deliveries()
+                runs, _ = trigger_stores.tasks.list_runs(archive_trigger.id)
+                assert len(runs) == 1
                 replies[host_a] = {"status": "stopped"}
                 completed = await owner.post(url, headers=AS_ALICE)
                 assert completed.status_code == 200 and completed.json()["remaining"] is False
             assert stores.get_conversation(root).project_id is None
             assert stores.get_conversation(sibling.id).project_id is None
-            await asyncio.to_thread(session_triggers.flush)
+            await drain_archive_deliveries()
             assert trigger_stores.events(archive_trigger) == [
                 {"type": "session.archived", "session_id": root}
             ]
+            runs, _ = trigger_stores.tasks.list_runs(archive_trigger.id)
+            assert len(runs) == 1
             assert [host for host, _ in sent] == (
                 [host_b, host_a, host_a]
                 if pause_after_archive

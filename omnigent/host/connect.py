@@ -1463,6 +1463,7 @@ class _RunnerHandle:
     connect_marker: Path | None = None
     stop_requested: bool = False
     stop_in_progress: bool = False
+    stop_evidence: bool = False
     create_time: float | None = None
     launch_order: int = dataclass_field(default_factory=lambda: next(_RUNNER_LAUNCH_ORDER))
 
@@ -2636,14 +2637,17 @@ class HostProcess:
             )
             try:
                 proc, log_path = await asyncio.shield(spawn)
-                self._session_stops.started(frame.session_id or "", runner_id)
+                if frame.stop_evidence:
+                    self._session_stops.started(frame.session_id or "", runner_id)
                 # A runner now exists and may connect on its own.
                 self._spawned_launch_requests.add(frame.request_id)
                 # Forkserver polls block on control IPC, just like spawning.
                 returncode = await asyncio.to_thread(proc.poll)
             except asyncio.CancelledError:
                 task = asyncio.create_task(
-                    self._stop_abandoned_spawn(spawn, frame.session_id or "", runner_id),
+                    self._stop_abandoned_spawn(
+                        spawn, frame.session_id or "", runner_id, stop_evidence=frame.stop_evidence
+                    ),
                     name="host-stop-abandoned-runner-spawn",
                 )
                 self._runner_stop_tasks.add(task)
@@ -2657,7 +2661,8 @@ class HostProcess:
                     f"failed to spawn runner: {exc}",
                 )
         if returncode is not None:
-            self._session_stops.completed(frame.session_id or "", runner_id)
+            if frame.stop_evidence:
+                self._session_stops.completed(frame.session_id or "", runner_id)
             # The runner exited before launch acknowledgement — its actual error
             # is in the captured log, so ship the tail with the result
             # instead of making the user go find the file on the host.
@@ -2683,27 +2688,34 @@ class HostProcess:
             superseded = [
                 (rid, handle)
                 for rid, handle in self._runners.items()
-                if rid in named and not handle.stop_in_progress
+                if rid in named and (not frame.stop_evidence or not handle.stop_in_progress)
             ]
         elif frame.session_id:
             superseded = [
                 (rid, handle)
                 for rid, handle in self._runners.items()
-                if handle.session_id == frame.session_id and not handle.stop_in_progress
+                if handle.session_id == frame.session_id
+                and (not frame.stop_evidence or not handle.stop_in_progress)
             ]
         else:
             superseded = []
         for rid, handle in superseded:
+            self._runners.pop(rid, None)
             handle.stop_requested = True
-            handle.stop_in_progress = True
-            self._session_stops.stopping(handle.session_id or "", rid)
-            self._spawn_superseded_stop(rid, handle, frame.session_id or "")
+            if frame.stop_evidence:
+                handle.stop_in_progress = True
+                self._session_stops.started(handle.session_id or "", rid)
+                self._session_stops.stopping(handle.session_id or "", rid)
+            self._spawn_superseded_stop(
+                rid, handle, frame.session_id or "", stop_evidence=frame.stop_evidence
+            )
         self._runners[runner_id] = _RunnerHandle(
             proc=proc,
             log_path=log_path,
             session_id=frame.session_id or None,
             connect_marker=_connect_marker_path(log_path),
             create_time=_proc.process_create_time(proc.pid),
+            stop_evidence=frame.stop_evidence,
         )
         launch_context = current_scheduled_run()
         with scheduled_run_scope(None, session_id=frame.session_id):
@@ -2885,6 +2897,8 @@ class HostProcess:
         spawn: asyncio.Future[tuple[subprocess.Popen[bytes] | ZygoteRunnerProc, Path]],
         session_id: str,
         runner_id: str,
+        *,
+        stop_evidence: bool = False,
     ) -> None:
         """Tear down a runner whose launch was cancelled before registration.
 
@@ -2897,6 +2911,7 @@ class HostProcess:
         :param spawn: The retained spawn future.
         :param session_id: Session whose cancelled launch spawned the runner.
         :param runner_id: Exact generation being terminated.
+        :param stop_evidence: Retain completion only for an opted-in launch.
         """
         try:
             proc, _log_path = await asyncio.shield(spawn)
@@ -2908,15 +2923,18 @@ class HostProcess:
             "Launch cancelled after runner spawn (pid=%s); terminating the orphan",
             proc.pid,
         )
-        self._session_stops.started(session_id, runner_id)
-        self._session_stops.stopping(session_id, runner_id)
         try:
-            await self._session_stops.finish(
-                session_id,
-                runner_id,
-                self._stop_runner_and_trigger(proc, "runner_spawn_abandoned"),
-                confirmed=bool,
-            )
+            if stop_evidence:
+                self._session_stops.started(session_id, runner_id)
+                self._session_stops.stopping(session_id, runner_id)
+                await self._session_stops.finish(
+                    session_id,
+                    runner_id,
+                    self._stop_runner_and_trigger(proc, "runner_spawn_abandoned"),
+                    confirmed=bool,
+                )
+            else:
+                await self._stop_runner_and_trigger(proc, "runner_spawn_abandoned")
             if isinstance(proc, ZygoteRunnerProc):
                 # No watcher owns an abandoned spawn's retained exit status.
                 await asyncio.to_thread(proc.wait, timeout=5.0)
@@ -2951,11 +2969,7 @@ class HostProcess:
         """
         handle = self._runners.pop(frame.runner_id, None)
         if handle is not None:
-            if handle.stop_in_progress:
-                return None
             handle.stop_requested = True
-            handle.stop_in_progress = True
-            self._session_stops.stopping(handle.session_id or "", frame.runner_id)
         return handle
 
     async def _finish_stop(
@@ -2979,6 +2993,12 @@ class HostProcess:
                 status="failed",
                 error=f"unknown runner: {frame.runner_id}",
             )
+        if not frame.stop_evidence:
+            result, _ = await self._finish_claimed_stop(frame, handle)
+            return result
+        handle.stop_in_progress = True
+        self._session_stops.started(handle.session_id or "", frame.runner_id)
+        self._session_stops.stopping(handle.session_id or "", frame.runner_id)
         try:
             result, _ = await self._session_stops.finish(
                 handle.session_id or "",
@@ -3030,24 +3050,32 @@ class HostProcess:
         )
 
     def _spawn_superseded_stop(
-        self, runner_id: str, handle: _RunnerHandle, session_id: str
+        self,
+        runner_id: str,
+        handle: _RunnerHandle,
+        session_id: str,
+        *,
+        stop_evidence: bool = False,
     ) -> None:
         """
         Terminate a superseded runner as a retained background task.
 
         Untrack the handle before scheduling termination under the lifecycle lock.
         """
-        if self._runners.get(runner_id) is handle:
+        if stop_evidence and self._runners.get(runner_id) is handle:
             self._runners.pop(runner_id)
 
         async def _stop_and_log() -> None:
             try:
-                await self._session_stops.finish(
-                    handle.session_id or "",
-                    runner_id,
-                    self._stop_runner_and_trigger(handle.proc, "runner_superseded"),
-                    confirmed=bool,
-                )
+                if stop_evidence:
+                    await self._session_stops.finish(
+                        handle.session_id or "",
+                        runner_id,
+                        self._stop_runner_and_trigger(handle.proc, "runner_superseded"),
+                        confirmed=bool,
+                    )
+                else:
+                    await self._stop_runner_and_trigger(handle.proc, "runner_superseded")
                 _logger.info(
                     "Stopped superseded runner %s for session %s",
                     runner_id,
@@ -3062,14 +3090,16 @@ class HostProcess:
                     exc_info=True,
                 )
             finally:
-                handle.stop_in_progress = False
+                if stop_evidence:
+                    handle.stop_in_progress = False
 
         task = asyncio.create_task(_stop_and_log())
         self._runner_stop_tasks.add(task)
         task.add_done_callback(self._runner_stop_tasks.discard)
 
     def _complete_runner_stop(self, runner_id: str, handle: _RunnerHandle) -> None:
-        self._session_stops.completed(handle.session_id or "", runner_id)
+        if handle.stop_evidence:
+            self._session_stops.completed(handle.session_id or "", runner_id)
         if self._runners.get(runner_id) is handle:
             self._runners.pop(runner_id)
 
@@ -3135,7 +3165,8 @@ class HostProcess:
     async def _session_stop_status(self, session_id: str, runner_id: str) -> str:
         """Recover exact-generation exit evidence, including across host restarts."""
         status = self._session_stops.status(session_id, runner_id)
-        if status != "unknown":
+        # A legacy stop leaves launch tracking unchanged; require exit proof below.
+        if status != "unknown" and (status != "running" or runner_id in self._runners):
             return status
         if (
             runner_id in self._runners
@@ -3236,7 +3267,7 @@ class HostProcess:
             # A stop or shutdown removed it first —
             # an intentional termination, not a crash to report.
             return
-        if handle.stop_requested:
+        if handle.stop_evidence and handle.stop_requested:
             return
         self._complete_runner_stop(runner_id, handle)
         self._trigger_maintenance("runner_exited")

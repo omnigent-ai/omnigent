@@ -139,6 +139,7 @@ async def test_failed_teardown_retains_uncertainty_without_stop_evidence(raises:
     assert not tracking._unconfirmed
     assert await host._session_stop_status("session", "0") == "unknown"
     assert tracking.status("session", "replacement") == "running"
+    assert await host._session_stop_status("session", "replacement") == "unknown"
 
 
 async def _unconfirmed_teardown() -> bool:
@@ -146,10 +147,21 @@ async def _unconfirmed_teardown() -> bool:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop_kind", ["ordinary", "superseded", "abandoned"])
-@pytest.mark.parametrize("outcome", ["reaped", "timeout", "error"])
+@pytest.mark.parametrize(
+    ("stop_kind", "outcome", "stop_evidence"),
+    [
+        (stop_kind, outcome, True)
+        for stop_kind in ("ordinary", "superseded", "abandoned")
+        for outcome in ("reaped", "timeout", "error")
+    ]
+    + [pytest.param("ordinary", "cancelled", False, id="ordinary-evidence-off-cancelled")],
+)
 async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, stop_kind: str, outcome: str
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    stop_kind: str,
+    outcome: str,
+    stop_evidence: bool,
 ) -> None:
     import asyncio
 
@@ -183,7 +195,7 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
     host = HostProcess.__new__(HostProcess)
     host._runners = {} if stop_kind == "abandoned" else {"runner": handle}
     host._session_stops = SessionStopTracking()
-    if stop_kind != "abandoned":
+    if stop_kind != "abandoned" and stop_evidence:
         host._session_stops.started("session", "runner")
     host._maintenance_janitor = None
     host._chrome_browser = None
@@ -191,6 +203,41 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
     host._pending_runner_launches = {}
     if stop_kind != "abandoned":
         assert await host._session_stop_status("other", "runner") == "unknown"
+
+    if not stop_evidence:
+        from types import SimpleNamespace
+
+        close_released, close_cancelled = asyncio.Event(), asyncio.Event()
+
+        async def close_tabs(*_args: object) -> None:
+            entered.set()
+            try:
+                await close_released.wait()
+            except asyncio.CancelledError:
+                close_cancelled.set()
+                raise
+
+        process.poll.return_value = 0
+        host._chrome_browser = SimpleNamespace(close_runner_tabs=close_tabs)
+        task = asyncio.create_task(
+            host._handle_stop(HostStopRunnerFrame(request_id="stop", runner_id="runner"))
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert not handle.stop_in_progress
+            task.cancel()
+            await asyncio.wait_for(close_cancelled.wait(), timeout=5)
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not host._session_stops._active
+            assert not host._session_stops._active_sessions_by_runner
+            assert not host._session_stops._stopped
+            assert not host._session_stops._confirmed_exits
+            assert not host._session_stops._unconfirmed
+        finally:
+            close_released.set()
+            await asyncio.gather(task, return_exceptions=True)
+        return
 
     with caplog.at_level(logging.INFO, logger="omnigent.host.connect"):
         if stop_kind == "ordinary":
@@ -208,12 +255,14 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
         elif stop_kind == "superseded":
             handle.stop_requested = handle.stop_in_progress = True
             host._session_stops.stopping("session", "runner")
-            host._spawn_superseded_stop("runner", handle, "session")
+            host._spawn_superseded_stop("runner", handle, "session", stop_evidence=True)
             task = next(iter(host._runner_stop_tasks))
         else:
             spawn = loop.create_future()
             spawn.set_result((process, tmp_path / "runner.log"))
-            task = asyncio.create_task(host._stop_abandoned_spawn(spawn, "session", "runner"))
+            task = asyncio.create_task(
+                host._stop_abandoned_spawn(spawn, "session", "runner", stop_evidence=True)
+            )
             host._runner_stop_tasks.add(task)
             task.add_done_callback(host._runner_stop_tasks.discard)
         try:
