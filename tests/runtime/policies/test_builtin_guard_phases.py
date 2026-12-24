@@ -17,10 +17,15 @@ from typing import Any
 
 import pytest
 
-from omnigent.policies.builtins.safety import SCHEDULED_TASK_APPROVAL_TOOLS
+from omnigent.policies.builtins.safety import (
+    PI_NATIVE_ASK_BRIDGED_TOOLS,
+    SCHEDULED_TASK_APPROVAL_TOOLS,
+)
 from omnigent.policies.function import resolve_function_policy
 from omnigent.policies.types import EvaluationContext, PolicyResult
 from omnigent.runtime.policies.builder import (
+    _ASK_BEFORE_PI_BRIDGED_CHANGES_SPEC,
+    _ASK_BEFORE_PI_CHANGES_SPEC,
     _ASK_ON_ADD_POLICY_SPEC,
     _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC,
     _CHECK_SCHEDULED_TASK_CHANGE_SPEC,
@@ -30,6 +35,8 @@ from omnigent.spec.types import FunctionPolicySpec, Phase, PhaseSelector, Policy
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
 _GUARDS = [
+    _ASK_BEFORE_PI_BRIDGED_CHANGES_SPEC,
+    _ASK_BEFORE_PI_CHANGES_SPEC,
     _ASK_ON_ADD_POLICY_SPEC,
     _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC,
     _CHECK_SCHEDULED_TASK_CHANGE_SPEC,
@@ -56,6 +63,7 @@ _CALLS: list[tuple[str | None, dict[str, Any]]] = [
         for tool in sorted(SCHEDULED_TASK_APPROVAL_TOOLS)
     ],
     *[(tool, {}) for tool in sorted(SCHEDULED_TASK_APPROVAL_TOOLS)],
+    *[(tool, {"project_id": "p2"}) for tool in sorted(PI_NATIVE_ASK_BRIDGED_TOOLS)],
     ("github__search", {"q": "is:open"}),
     (None, {}),
 ]
@@ -119,9 +127,15 @@ async def test_guard_decides_the_same_on_every_phase(
     assert compared == len(list(Phase)) * len(_CALLS) * 3
     # The table isn't vacuous: each guard gates its tools' calls, reminders included.
     assert gated_on_tool_calls > 0, spec.name
-    expected = (
-        {"sys_add_policy"}
-        if spec is _ASK_ON_ADD_POLICY_SPEC
-        else set(SCHEDULED_TASK_APPROVAL_TOOLS)
-    )
+    if spec is _ASK_ON_ADD_POLICY_SPEC:
+        expected = {"sys_add_policy"}
+    elif spec is _ASK_BEFORE_PI_BRIDGED_CHANGES_SPEC:
+        expected = set(PI_NATIVE_ASK_BRIDGED_TOOLS)
+        # Only these: a scheduled-task change gets the review's card alone.
+        assert gated_tools == expected, sorted(gated_tools)
+    elif spec in (_ASK_ON_SCHEDULED_TASK_CHANGE_SPEC, _CHECK_SCHEDULED_TASK_CHANGE_SPEC):
+        # A plain delete is allowed.
+        expected = set(SCHEDULED_TASK_APPROVAL_TOOLS) - {"sys_scheduled_task_delete"}
+    else:
+        expected = set(SCHEDULED_TASK_APPROVAL_TOOLS)
     assert expected <= gated_tools, (spec.name, sorted(expected - gated_tools))
