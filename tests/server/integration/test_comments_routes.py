@@ -13,6 +13,7 @@ from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_READ
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.statements import recorded_statements
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -678,6 +679,46 @@ async def test_authorless_comment_editable_by_any_editor(
         f"An editor could not delete an authorless comment: {bob_delete.status_code} "
         f"{bob_delete.text}."
     )
+
+
+async def test_authorless_comment_mutations_authorize_once(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """An editor's body edit and delete of an unattributed comment authorize once.
+
+    They need edit access where the editor's own comment needs only comment
+    access, but the session is still checked once, at the level the comment
+    needs. So they run the same statements as the editor's mutations of their
+    own comment; a second access check would add its grant and session reads.
+    """
+    session_id = _seed_session_with_grants(db_uri, {"bob@example.com": LEVEL_EDIT})
+    bob = {"X-Forwarded-Email": "bob@example.com"}
+    comments = SqlAlchemyCommentStore(db_uri)
+    recorded: list[list[list[str]]] = []
+    # The first pass opens connections and fills caches that later ones reuse.
+    for author in ("bob@example.com", "bob@example.com", None):
+        comment = comments.add(
+            conversation_id=session_id,
+            path="src/note.py",
+            body="Note",
+            start_index=0,
+            end_index=4,
+            created_by=author,
+        )
+        url = f"/v1/sessions/{session_id}/comments/{comment.id}"
+        with recorded_statements(db_uri, own_work_only=True) as edit:
+            edited = await auth_client.patch(url, json={"body": "Edited"}, headers=bob)
+        assert edited.status_code == 200, edited.text
+        with recorded_statements(db_uri, own_work_only=True) as delete:
+            deleted = await auth_client.delete(url, headers=bob)
+        assert deleted.status_code == 200, deleted.text
+        recorded.append([list(edit), list(delete)])
+
+    _, own, unattributed = recorded
+    for statements in own:
+        assert any("session_permissions" in statement for statement in statements), statements
+    assert unattributed == own
 
 
 async def test_commenter_can_write_own_comments_but_not_drive_the_agent(
