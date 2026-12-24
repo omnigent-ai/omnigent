@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
 
 from omnigent.onboarding.sandboxes.types import SandboxError
 
@@ -26,6 +27,26 @@ class ProviderSandboxProfile(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     description: str = Field(default="", max_length=500)
     revision: str = Field(min_length=1, max_length=64)
+    # Harness ids the image ships; None = undeclared (no gating). Checked only at session
+    # create; select_profile always receives None, so match on id and revision.
+    # Each id is bounded too: the count alone would still let one provider send huge strings.
+    harnesses: tuple[Annotated[str, Field(min_length=1, max_length=100)], ...] | None = Field(
+        default=None, max_length=64
+    )
+
+    @field_validator("harnesses", mode="before")
+    @classmethod
+    def _harnesses_from_list(cls, value: object) -> object:
+        # Strict mode rejects list -> tuple, and catalogs and JSON round trips use lists.
+        return tuple(value) if isinstance(value, list) else value
+
+    @model_serializer(mode="wrap")
+    def _omit_undeclared_harnesses(self, handler):  # type: ignore[no-untyped-def]
+        # Every dump path omits an undeclared list, so saved and public references stay unchanged.
+        data = handler(self)
+        if isinstance(data, dict) and data.get("harnesses") is None:
+            data.pop("harnesses", None)
+        return data
 
 
 class SandboxProfileSummary(ProviderSandboxProfile):
