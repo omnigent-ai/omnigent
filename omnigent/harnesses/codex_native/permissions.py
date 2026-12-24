@@ -8,6 +8,7 @@ import logging
 import re
 import secrets
 from dataclasses import dataclass
+from enum import Enum
 from typing import TYPE_CHECKING
 
 import httpx
@@ -64,18 +65,74 @@ class CodexHookReviewPrompt:
         return hook_review_message(self.hook_count)
 
 
-def hook_review_message(hook_count: int | None) -> str:
-    """Return the chat card text for *hook_count* hooks, e.g. ``3``; ``None`` when unknown."""
+class HookTrustStatus(Enum):
+    """What Omnigent's own trust write is known to have done when a card is posted."""
+
+    # The listed hooks are untrusted; nothing Omnigent wrote is pending.
+    UNTRUSTED = "untrusted"
+    # Re-trust found every discovered hook trusted.
+    COMMITTED = "committed"
+    # Re-trust timed out or failed after its write may have been sent.
+    INDETERMINATE = "indeterminate"
+
+
+@dataclass(frozen=True)
+class HookReviewCard:
+    """Chat card text and the content preview that goes with it."""
+
+    message: str
+    content_preview: str
+
+
+def _hook_count_text(hook_count: int | None) -> str:
     if hook_count is None:
-        count = "new or changed hooks"
-    elif hook_count == 1:
-        count = "1 new or changed hook"
-    else:
-        count = f"{hook_count} new or changed hooks"
+        return "new or changed hooks"
+    if hook_count == 1:
+        return "1 new or changed hook"
+    return f"{hook_count} new or changed hooks"
+
+
+def hook_review_message(hook_count: int | None) -> str:
+    """Return the untrusted-hooks card text for *hook_count* hooks; ``None`` when unknown."""
     return (
-        f"Codex needs a decision about {count}. Review the hook definitions in the terminal "
-        "before deciding. Approve trusts the listed hooks; reject continues without "
-        "trusting them."
+        f"Codex needs a decision about {_hook_count_text(hook_count)}. Review the hook "
+        "definitions in the terminal before deciding. Approve trusts the listed hooks; "
+        "reject continues without trusting them."
+    )
+
+
+def hook_review_card(
+    hook_count: int | None, trust: HookTrustStatus = HookTrustStatus.UNTRUSTED
+) -> HookReviewCard:
+    """Return the card text for a review, given what Omnigent's own trust write has done."""
+    count = _hook_count_text(hook_count)
+    if trust is HookTrustStatus.COMMITTED:
+        return HookReviewCard(
+            message=(
+                f"Codex needs a decision about {count}. Omnigent already trusted the plugin "
+                "hooks in this review, so either choice only closes Codex's review in the "
+                "terminal. Review the hook definitions in the terminal before deciding."
+            ),
+            content_preview=(
+                "Trust all and continue, or continue. The listed hooks are already trusted."
+            ),
+        )
+    if trust is HookTrustStatus.INDETERMINATE:
+        return HookReviewCard(
+            message=(
+                f"Codex needs a decision about {count}. Omnigent's trust request for plugin "
+                "hooks didn't finish, so some may already be trusted. Review the hook "
+                "definitions in the terminal before deciding. Approve trusts the listed hooks; "
+                "reject continues without trusting any that aren't already trusted."
+            ),
+            content_preview=(
+                "Trust all and continue, or continue without trusting any hook "
+                "not already trusted."
+            ),
+        )
+    return HookReviewCard(
+        message=hook_review_message(hook_count),
+        content_preview="Trust all and continue, or continue without trusting the hooks.",
     )
 
 
@@ -170,7 +227,7 @@ async def _wait_for_hook_review_action(
     terminal: TerminalInstance,
     prompt: CodexHookReviewPrompt,
     elicitation_id: str,
-    message: str,
+    card: HookReviewCard,
 ) -> str | None:
     """Reconnect a severed wait with the same ID so it can collect a verdict made in the gap."""
     attempts = 0
@@ -190,10 +247,8 @@ async def _wait_for_hook_review_action(
                 "agent": "Codex",
                 "policy_name": "codex_native_hook_review",
                 "operation_type": "hook trust",
-                "message": message,
-                "content_preview": (
-                    "Trust all and continue, or continue without trusting the hooks."
-                ),
+                "message": card.message,
+                "content_preview": card.content_preview,
             },
             timeout=httpx.Timeout(HELD_POLL_READ_TIMEOUT_S, connect=10.0),
         )
@@ -242,7 +297,7 @@ async def _request_hook_review(
     terminal: TerminalInstance,
     prompt: CodexHookReviewPrompt,
     elicitation_id: str,
-    message: str | None = None,
+    card: HookReviewCard | None = None,
 ) -> str | None:
     """Park the prompt in chat, select the choice in the TUI and return the delivered action."""
     action = await _wait_for_hook_review_action(
@@ -251,7 +306,7 @@ async def _request_hook_review(
         terminal=terminal,
         prompt=prompt,
         elicitation_id=elicitation_id,
-        message=prompt.message if message is None else message,
+        card=hook_review_card(prompt.hook_count) if card is None else card,
     )
     if action is None or not await _select_hook_review_action(
         terminal, prompt, action, session_id
@@ -319,7 +374,11 @@ async def _select_hook_review_action(
 async def _retrust_for_review(
     retrust: Callable[[], Awaitable[list[str]]], session_id: str
 ) -> list[str] | None:
-    """Re-run trust for plugin hooks added after startup; ``None`` when it failed or timed out."""
+    """
+    Re-run trust for plugin hooks added after startup.
+
+    ``None`` when it failed or timed out. Its trust write may still have committed.
+    """
     try:
         return await asyncio.wait_for(retrust(), timeout=_RETRUST_TIMEOUT_S)
     except Exception:
@@ -362,6 +421,9 @@ async def supervise_codex_hook_review_mirror(
 
     remove_listener = terminal.add_idle_listener(_wake_on_pane_quiet)
     answered_without_card: CodexHookReviewPrompt | None = None
+    # Stays set after a failed re-trust, whose write may still commit, so later
+    # cards never claim that trust is settled.
+    trust_indeterminate = False
     try:
         while True:
             prompt = parse_codex_hook_review_prompt(await _read_screen(terminal) or "")
@@ -374,11 +436,14 @@ async def supervise_codex_hook_review_mirror(
                     pane_quiet.clear()
                 continue
 
-            card_message: str | None = None
+            card: HookReviewCard | None = None
             already_answered = answered_without_card is not None and (
                 answered_without_card.same_review(prompt)
             )
-            if retrust is not None and not already_answered:
+            if already_answered:
+                # Re-trust already found nothing left; only the terminal's answer is missing.
+                card = hook_review_card(prompt.hook_count, HookTrustStatus.COMMITTED)
+            elif retrust is not None:
                 still_untrusted = await _retrust_for_review(retrust, session_id)
                 if still_untrusted is not None and not still_untrusted:
                     # Nothing is left to trust, so answer in the terminal. Whatever
@@ -388,8 +453,14 @@ async def supervise_codex_hook_review_mirror(
                     await _select_hook_review_action(terminal, prompt, "accept", session_id)
                     await asyncio.sleep(poll_interval_s)
                     continue
-                if still_untrusted:
-                    card_message = hook_review_message(len(still_untrusted))
+                if still_untrusted is None:
+                    trust_indeterminate = True
+                elif still_untrusted:
+                    card = hook_review_card(len(still_untrusted))
+            if card is None and trust_indeterminate:
+                # A timed-out write may still commit, so this card must not promise that
+                # declining prevents trust.
+                card = hook_review_card(prompt.hook_count, HookTrustStatus.INDETERMINATE)
 
             # Only the terminal can end a review. A finished request (including a
             # failed key submission) must not mint a second card for this menu.
@@ -402,7 +473,7 @@ async def supervise_codex_hook_review_mirror(
                         terminal=terminal,
                         prompt=prompt,
                         elicitation_id=elicitation_id,
-                        message=card_message,
+                        card=card,
                     )
                 )
                 try:

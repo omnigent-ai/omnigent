@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 import omnigent.harnesses.codex_native.permissions as permissions
+from omnigent.harnesses.codex_native.app_server import trust_plugin_codex_hooks
 from omnigent.harnesses.codex_native.permissions import (
     _post_external_elicitation_resolved,
     _request_hook_review,
@@ -22,6 +23,7 @@ from tests.harnesses.codex_native._hook_review_support import (
     HookReviewTerminal,
     run_hook_review_mirror_until,
 )
+from tests.harnesses.codex_native.app_server._support import _CWD, _FakeCodexClient, _hook
 
 
 class _Client:
@@ -168,7 +170,7 @@ async def test_rate_limited_review_retries_only_while_prompt_is_present(
             prompt=prompt,
             elicitation_id="elicit_test",
         )
-    assert delivered is not stale
+    assert delivered == (None if stale else "accept")
     assert calls == (1 if stale else 2)
     assert terminal.sent == ([] if stale else ["Down", "Enter"])
 
@@ -454,7 +456,9 @@ async def test_declined_card_stops_later_reviews_from_retrusting(
         return sum(url.endswith("/native-permission-request") for url, _ in client.posts)
 
     async def review_returns_after_the_decline() -> None:
-        await terminal.answered.wait()
+        # Show the next menu only once the first card has released its request;
+        # before that, the first card's poll could read the menu and never finish.
+        await poll_until_async(lambda: any(url.endswith("/events") for url, _ in client.posts))
         terminal.selected_option = 1
         terminal.screens = [HOOK_REVIEW_SCREEN]
         terminal.pane_went_quiet()
@@ -472,3 +476,102 @@ async def test_declined_card_stops_later_reviews_from_retrusting(
 
     assert retrust_calls == 1
     assert card_count() == 2
+
+
+_PLUGIN_COMMAND = "bash /home/user/.codex/plugins/refresh/hook.sh"
+
+
+def _plugin_hook() -> dict[str, Any]:
+    return _hook("plugin", _PLUGIN_COMMAND, "untrusted", "sha256:plugin", source="plugin")
+
+
+def _cards(client: _Client) -> list[dict[str, Any]]:
+    return [payload for url, payload in client.posts if url.endswith("/native-permission-request")]
+
+
+def _trust_states(codex: _FakeCodexClient) -> dict[str, str]:
+    return {hook["key"]: hook["trustStatus"] for hook in codex.hooks}
+
+
+class _FirstKeyRefusedTerminal(HookReviewTerminal):
+    """Refuses the first key press, as tmux does when the pane isn't taking input."""
+
+    async def send(self, *, keys: str) -> dict[str, str]:
+        if not self.sent:
+            self.sent.append(keys)
+            return {"error": "key not delivered"}
+        return await super().send(keys=keys)
+
+
+async def test_committed_trust_card_does_not_promise_that_decline_blocks_trust(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Trust committed, then the accept key press was refused and the menu stayed up.
+
+    The next pass posts a card without re-trusting. Declining that card cannot undo
+    the committed trust, so the card must not say it can.
+    """
+    monkeypatch.setattr(permissions, "_STARTUP_OBSERVATION_WINDOW_S", 0)
+    codex = _FakeCodexClient(hooks=[], late_hooks=[_plugin_hook()])
+    codex.reveal_late_hooks()
+    terminal = _FirstKeyRefusedTerminal(HOOK_REVIEW_SCREEN)
+    client = _Client(httpx.Response(200, json={"action": "decline"}))
+
+    await run_hook_review_mirror_until(
+        terminal.answered.is_set,
+        client=client,  # type: ignore[arg-type]
+        session_id="conv_test",
+        terminal=terminal,  # type: ignore[arg-type]
+        poll_interval_s=0.01,
+        retrust=lambda: trust_plugin_codex_hooks(codex.request, cwd=_CWD),
+    )
+
+    cards = _cards(client)
+    assert len(cards) == 1
+    assert "already trusted" in cards[0]["message"]
+    assert "continues without trusting them" not in cards[0]["message"]
+    assert "continue without trusting" not in cards[0]["content_preview"]
+    assert _trust_states(codex) == {"plugin": "trusted"}
+    assert terminal.sent == ["Down", "Down", "Down", "Enter"]
+
+
+async def test_timed_out_trust_card_does_not_promise_that_decline_blocks_trust(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The re-trust write reached the app-server, but its response never came back.
+
+    The fake commits the write before it stalls, so the card shows the worst case:
+    the plugin hook is already trusted. A later review, after the card is declined
+    and re-trust has stopped, must still say so, since the write may land late.
+    """
+    monkeypatch.setattr(permissions, "_STARTUP_OBSERVATION_WINDOW_S", 0)
+    monkeypatch.setattr(permissions, "_RETRUST_TIMEOUT_S", 0.01)
+    codex = _FakeCodexClient(hooks=[], late_hooks=[_plugin_hook()], stall_on_trust=True)
+    codex.reveal_late_hooks()
+    terminal = HookReviewTerminal(HOOK_REVIEW_SCREEN)
+    client = _Client(httpx.Response(200, json={"action": "decline"}))
+
+    async def review_returns_after_the_decline() -> None:
+        await poll_until_async(lambda: any(url.endswith("/events") for url, _ in client.posts))
+        terminal.selected_option = 1
+        terminal.screens = [HOOK_REVIEW_SCREEN]
+        terminal.pane_went_quiet()
+
+    reviewer = asyncio.create_task(review_returns_after_the_decline())
+    await run_hook_review_mirror_until(
+        lambda: len(_cards(client)) >= 2,
+        client=client,  # type: ignore[arg-type]
+        session_id="conv_test",
+        terminal=terminal,  # type: ignore[arg-type]
+        poll_interval_s=0.01,
+        retrust=lambda: trust_plugin_codex_hooks(codex.request, cwd=_CWD),
+    )
+    await reviewer
+
+    first, second = _cards(client)[:2]
+    for card in (first, second):
+        assert "some may already be trusted" in card["message"]
+        assert "reject continues without trusting them" not in card["message"]
+    assert _trust_states(codex) == {"plugin": "trusted"}

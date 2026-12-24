@@ -94,5 +94,5 @@ async def run_hook_review_mirror_until(done: Callable[[], object], **kwargs: Any
             supervisor.result()
     finally:
         supervisor.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
+        with contextlib.suppress(asyncio.CancelledError):
             await supervisor

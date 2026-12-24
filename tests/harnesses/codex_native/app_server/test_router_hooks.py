@@ -239,6 +239,13 @@ async def test_hook_review_after_startup_trust_is_answered_only_when_retrust_run
         }
 
 
+def _unsourced_hook(key: str, command: str, current_hash: str) -> dict[str, Any]:
+    """A hook from an older Codex whose ``hooks/list`` entry has no ``source`` field."""
+    hook = _hook(key, command, "untrusted", current_hash)
+    del hook["source"]
+    return hook
+
+
 async def test_mid_session_review_trusts_plugin_hooks_and_cards_project_hooks() -> None:
     """
     A plugin hook that appears mid-session is trusted; a project hook still gets a card.
@@ -252,6 +259,7 @@ async def test_mid_session_review_trusts_plugin_hooks_and_cards_project_hooks() 
         late_hooks=[
             _hook("plugin", _PLUGIN_COMMAND, "untrusted", "sha256:plugin", source="plugin"),
             _hook("project", _PROJECT_COMMAND, "untrusted", "sha256:project", source="project"),
+            _unsourced_hook("legacy", _PLUGIN_COMMAND, "sha256:legacy"),
         ],
     )
     assert await trust_all_codex_hooks(codex.request, cwd=_CWD) == []
@@ -277,11 +285,12 @@ async def test_mid_session_review_trusts_plugin_hooks_and_cards_project_hooks() 
         )
 
     assert len(cards) == 1
-    assert "about 1 new or changed hook." in cards[0]["message"]
+    assert "about 2 new or changed hooks." in cards[0]["message"]
     assert {hook["key"]: hook["trustStatus"] for hook in codex.hooks} == {
         "theirs": "trusted",
         "plugin": "trusted",
         "project": "untrusted",
+        "legacy": "untrusted",
     }
     assert terminal.sent == ["Down", "Enter"]
 

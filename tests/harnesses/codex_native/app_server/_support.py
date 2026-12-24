@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -136,12 +138,15 @@ class _FakeCodexClient:
 
     :param hooks: Initial hook metadata (mutated as trust is written).
     :param flip_on_trust: Whether a matching trusted_hash flips trust.
+    :param stall_on_trust: Whether ``config/batchWrite`` commits trust and then
+        never answers, as when the response is lost after the write lands.
     :param late_hooks: Hook metadata that is not listed until
         :meth:`reveal_late_hooks`, e.g. a plugin hook that lands after startup.
     """
 
     hooks: list[dict[str, Any]]
     flip_on_trust: bool = True
+    stall_on_trust: bool = False
     late_hooks: list[dict[str, Any]] = field(default_factory=list)
     requests: list[_Req] = field(default_factory=list)
 
@@ -161,7 +166,8 @@ class _FakeCodexClient:
         """
         self.requests.append(_Req(method=method, params=params))
         if method == "hooks/list":
-            return {"result": {"data": [{"cwd": _CWD, "hooks": self.hooks}]}}
+            # A snapshot: a caller that kept an earlier response must not see later writes.
+            return {"result": {"data": [{"cwd": _CWD, "hooks": copy.deepcopy(self.hooks)}]}}
         if method == "config/batchWrite":
             if self.flip_on_trust:
                 written = params["edits"][0]["value"]
@@ -169,6 +175,8 @@ class _FakeCodexClient:
                     update = written.get(hook["key"])
                     if update and update.get("trusted_hash") == hook["currentHash"]:
                         hook["trustStatus"] = "trusted"
+            if self.stall_on_trust:
+                await asyncio.Event().wait()
             return {"result": {"status": "ok"}}
         raise AssertionError(f"unexpected RPC method {method!r}")
 
