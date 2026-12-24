@@ -711,6 +711,73 @@ def test_inbound_claude_transfer_starts_a_relay_the_helper_then_uses(
     assert executed == [(CURRENT, "sys_session_list")]
 
 
+def test_inbound_claude_transfer_retries_after_a_start_that_raises(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A start that raises (e.g. a failed agent-spec fetch) must not end the retries.
+    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path / "claude-native")
+    monkeypatch.setattr(runner_app, "_CLAUDE_TRANSFER_RELAY_RETRY_BACKOFF_S", 0.01)
+    labels = {claude_bridge.BRIDGE_ID_LABEL_KEY: "bridge_shared"}
+    bridge_dir = claude_bridge.bridge_dir_for_bridge_id("bridge_shared")
+    bridge_dir.mkdir(parents=True)
+    _set_active(bridge_dir, CURRENT)
+    attempts: list[str] = []
+
+    async def start_relay(session_id, *, explicit_bridge_dir, await_notify):  # type: ignore[no-untyped-def]
+        attempts.append(session_id)
+        if len(attempts) == 1:
+            raise RuntimeError("agent spec fetch failed")
+        _advertise(explicit_bridge_dir, "http://127.0.0.1:9/relay", session_id)
+
+    asyncio.run(
+        runner_app._start_claude_relay_for_inbound_transfer(
+            CURRENT,
+            server_client=None,
+            session_labels=labels,
+            ensure_comment_relay=start_relay,
+        )
+    )
+    assert attempts == [CURRENT, CURRENT]
+    assert claude_bridge.tool_relay_session_id(bridge_dir) == CURRENT
+
+
+def test_helper_uses_the_advertisement_whose_session_it_checked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The previous relay's advertisement is read, then replaced by the current one before
+    # anything else reads it; the helper must not pair the old URL with the new session.
+    monkeypatch.setattr(claude_bridge, "_RELAY_SESSION_SETTLE_TIMEOUT_S", 5.0)
+    _set_active(tmp_path, CURRENT)
+    executed: list[tuple[str | None, str]] = []
+
+    async def exercise() -> dict[str, Any]:
+        old_httpd, old_url = await _serve_relay(tmp_path, PREVIOUS, executed, [])
+        new_httpd, new_url = await _serve_relay(tmp_path, CURRENT, executed, [])
+        _advertise(tmp_path, old_url, PREVIOUS)
+        read_json_file = claude_bridge._read_json_file
+        replaced: list[bool] = []
+
+        def read_then_replace(path: Path) -> dict[str, Any]:
+            data = read_json_file(path)
+            if path.name == "tool_relay.json" and not replaced:
+                replaced.append(True)
+                _advertise(tmp_path, new_url, CURRENT)
+            return data
+
+        monkeypatch.setattr(claude_bridge, "_read_json_file", read_then_replace)
+        try:
+            return await asyncio.to_thread(
+                claude_bridge._call_relay_tool, tmp_path, "sys_session_list", {}
+            )
+        finally:
+            await _close_relay(old_httpd)
+            await _close_relay(new_httpd)
+
+    answer = asyncio.run(exercise())
+    assert not answer.get("isError")
+    assert executed == [(CURRENT, "sys_session_list")]
+
+
 def test_cancelled_call_stops_waiting_for_a_lagging_relay(tmp_path: Path) -> None:
     # A cancelled MCP call must not sit out the settle timeout, nor reach the relay it names.
     _set_active(tmp_path, CURRENT)

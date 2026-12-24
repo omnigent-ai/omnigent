@@ -11055,7 +11055,17 @@ def tool_relay_session_id(bridge_dir: Path) -> str | None:
     :returns: Session id, e.g. ``"conv_abc123"``, or ``None`` when the relay
         file is absent or names no session.
     """
-    session_id = _read_json_file(bridge_dir / _TOOL_RELAY_FILE).get("session_id")
+    return _relay_advertised_session_id(_read_json_file(bridge_dir / _TOOL_RELAY_FILE))
+
+
+def _relay_advertised_session_id(relay: _JsonObject) -> str | None:
+    """
+    Return the session id named by one ``tool_relay.json`` advertisement.
+
+    :param relay: Parsed ``tool_relay.json`` contents.
+    :returns: Session id, e.g. ``"conv_abc123"``, or ``None`` when it names none.
+    """
+    session_id = relay.get("session_id")
     return session_id if isinstance(session_id, str) and session_id else None
 
 
@@ -11080,8 +11090,10 @@ def _await_relay_serving_bridge_session(
     while True:
         if cancelled is not None and cancelled.is_set():
             return None
+        # Check the session of the same advertisement that is returned, so a relay
+        # replaced between two reads cannot pair one relay's URL with another's session.
         relay = _read_json_file(bridge_dir / _TOOL_RELAY_FILE)
-        relay_session_id = tool_relay_session_id(bridge_dir)
+        relay_session_id = _relay_advertised_session_id(relay)
         active_session_id = read_active_session_id(bridge_dir)
         if relay_session_id is None or active_session_id == relay_session_id:
             return relay

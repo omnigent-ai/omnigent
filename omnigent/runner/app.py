@@ -797,7 +797,21 @@ async def _start_claude_relay_for_inbound_transfer(
         extra={"session_id": session_id},
     )
     for attempt in range(1, _CLAUDE_TRANSFER_RELAY_ATTEMPTS + 1):
-        await ensure_comment_relay(session_id, explicit_bridge_dir=bridge_dir, await_notify=False)
+        try:
+            await ensure_comment_relay(
+                session_id, explicit_bridge_dir=bridge_dir, await_notify=False
+            )
+        except Exception:
+            # A start can still raise, e.g. when the agent spec is fetched again
+            # and the fetch fails; that attempt counts and the next one retries.
+            # Cancellation is not an Exception and still propagates.
+            _logger.warning(
+                "Claude tool relay start for a transferred session failed: session=%s attempt=%d",
+                session_id,
+                attempt,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
         if tool_relay_session_id(bridge_dir) == session_id:
             return
         if attempt < _CLAUDE_TRANSFER_RELAY_ATTEMPTS:
