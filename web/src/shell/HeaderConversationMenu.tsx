@@ -51,7 +51,10 @@ import {
 import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isIndentedSibling, isSessionPinned } from "@/lib/sessionFamilies";
-import { useFactorySessionProjectFixed } from "@/projectHome/useFactorySessionRole";
+import {
+  useFactoryRoleSessionActionsHidden,
+  useFactorySessionProjectFixed,
+} from "@/projectHome/useFactorySessionRole";
 import { PIN_WRITE_MUTATION_KEY } from "@/lib/sessionListCache";
 import { canFlagUnread } from "@/lib/sessionMute";
 import { exportSessionTranscript } from "@/lib/sessionsApi";
@@ -173,6 +176,8 @@ export function HeaderConversationMenu({
   const previousConversationId = useRef(conversation.id);
   const isPinned = isSessionPinned(conversation);
   const canPin = !isIndentedSibling(conversation);
+  // A Factory role's current session pins on its team, and Stop pauses it instead of Archive.
+  const roleActionsHidden = useFactoryRoleSessionActionsHidden(conversation);
   const isArchived = conversation.archived === true;
   const canAddAgent = !isArchived && info !== "loading" && info.sibling_sessions;
   const addAgentPath = `/?sibling=${encodeURIComponent(conversation.id)}`;
@@ -367,7 +372,7 @@ export function HeaderConversationMenu({
           Open in new window
         </DropdownMenuItem>
       )}
-      {canPin && (
+      {canPin && !roleActionsHidden && (
         <DropdownMenuItem
           data-testid="header-pin-conversation"
           className={itemClass}
@@ -529,21 +534,23 @@ export function HeaderConversationMenu({
         </>
       )}
       <DropdownMenuSeparator />
-      <DropdownMenuItem
-        data-testid="header-archive-conversation"
-        className={itemClass}
-        onSelect={archiveConversation}
-      >
-        {isArchived ? (
-          <ArchiveRestoreIcon className="size-3.5" />
-        ) : (
-          <ArchiveIcon className="size-3.5" />
-        )}
-        {isArchived ? "Unarchive" : "Archive"}
-        {desktopShortcuts && (
-          <CompactShortcutKeys keys={ARCHIVE_SESSION_KEYS} className="ml-auto pl-4" />
-        )}
-      </DropdownMenuItem>
+      {!roleActionsHidden && (
+        <DropdownMenuItem
+          data-testid="header-archive-conversation"
+          className={itemClass}
+          onSelect={archiveConversation}
+        >
+          {isArchived ? (
+            <ArchiveRestoreIcon className="size-3.5" />
+          ) : (
+            <ArchiveIcon className="size-3.5" />
+          )}
+          {isArchived ? "Unarchive" : "Archive"}
+          {desktopShortcuts && (
+            <CompactShortcutKeys keys={ARCHIVE_SESSION_KEYS} className="ml-auto pl-4" />
+          )}
+        </DropdownMenuItem>
+      )}
       <DropdownMenuItem
         data-testid="header-delete-conversation"
         className={itemClass}
