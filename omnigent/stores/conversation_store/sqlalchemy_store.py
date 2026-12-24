@@ -6647,6 +6647,13 @@ class SqlAlchemyConversationStore(ConversationStore):
         # prefetch fallback.
         acl_pushdown = needs_meta_filter and self._conv_engine is self._engine
 
+        # A permission-scoped cursor must have a grant before any split-DB prefetch.
+        cursor_viewer = accessible_by if accessible_by is not None else owned_by
+        if cursor_viewer is not None:
+            for cursor_id in (after, before):
+                if cursor_id:
+                    self._require_cursor_grant(cursor_id, cursor_viewer)
+
         qualifying_ids: list[str] | None = None
         if needs_meta_filter and not acl_pushdown:
             # Pre-fetch permission-qualifying IDs from the Omnigent DB
@@ -6689,15 +6696,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                     qualifying_ids = list(
                         accessible_set if accessible_set is not None else owned_set or set()
                     )
-
-        # A permission-scoped page only lists sessions the viewer has a grant
-        # on, so a cursor without one didn't come from a page. Resolving it
-        # anyway would reveal where that session sorts.
-        cursor_viewer = accessible_by if accessible_by is not None else owned_by
-        if cursor_viewer is not None:
-            for cursor_id in (after, before):
-                if cursor_id:
-                    self._require_cursor_grant(cursor_id, cursor_viewer)
 
         # Split databases can't join to agents. Resolve the IDs before opening
         # the conversation session so the lookups don't overlap.

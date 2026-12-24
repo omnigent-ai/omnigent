@@ -14,7 +14,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from itertools import batched
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, TypedDict
 
 import httpx
 from fastapi import (
@@ -943,6 +943,10 @@ def _unsupported_model_detail(result: _RunnerForwardResult | None) -> str | None
         return None
     detail = _runner_reply_field(result.body, "detail")
     return detail if isinstance(detail, str) and detail else "This terminal cannot use that model."
+
+
+class _SessionListCursorOptions(TypedDict, total=False):
+    cursor_positions: Mapping[str, SessionListCursor]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -4013,6 +4017,15 @@ def register_core_routes(
         cursor_positions: dict[str, SessionListCursor] = {}
         live_boundary_ids: set[str] = set()
 
+        def _cached_root_grants(session_ids: Sequence[str]) -> dict[str, list[SessionPermission]]:
+            return {
+                session_id: list(owner.grants)
+                for session_id in session_ids
+                if (owner := owners.get(session_id)) is not None
+                and owner.complete
+                and owner.grants is not None
+            }
+
         def _owner_policy_enabled(root_id: str) -> bool:
             if not scope_can_filter:
                 return False
@@ -4035,6 +4048,9 @@ def register_core_routes(
             return _cursor_fingerprint()
 
         def _list_store_page(page_limit: int) -> PagedList[Conversation]:
+            cursor_options: _SessionListCursorOptions = {}
+            if cursor_positions:
+                cursor_options["cursor_positions"] = cursor_positions
             page = conversation_store.list_conversations(
                 limit=page_limit,
                 after=before if backwards else after,
@@ -4059,7 +4075,7 @@ def register_core_routes(
                 pinned=pinned,
                 # Pins are per-user: filter to the caller's own pin key.
                 pinned_owner=user_id,
-                cursor_positions=cursor_positions,
+                **cursor_options,
             )
             if backwards:
                 page.data.reverse()
@@ -4135,20 +4151,25 @@ def register_core_routes(
                 )
                 denied_side_boundaries: set[str] = set()
                 if side_boundaries and permission_store is not None and policy_can_filter:
-                    boundary_ids = [row.id for row in side_boundaries]
+                    boundary_grants = _cached_root_grants(
+                        [row.id for row in side_boundaries if row.id == row.root_conversation_id]
+                    )
+                    uncached_boundaries = [
+                        row for row in side_boundaries if row.id not in boundary_grants
+                    ]
+                    boundary_ids = [row.id for row in uncached_boundaries]
                     grantees = {user_id, RESERVED_USER_PUBLIC}
-                    for row in side_boundaries:
+                    for row in uncached_boundaries:
                         owner = owners[row.root_conversation_id]
                         if owner.complete and owner.user_id is not None:
                             grantees.add(owner.user_id)
-                    boundary_grants: dict[str, list[SessionPermission]] = {
-                        row_id: [] for row_id in boundary_ids
-                    }
-                    for grantee in grantees - {None}:
-                        for row_id, grants in permission_store.list_for_sessions(
-                            boundary_ids, user_id=grantee
-                        ).items():
-                            boundary_grants[row_id].extend(grants)
+                    boundary_grants.update({row_id: [] for row_id in boundary_ids})
+                    if boundary_ids:
+                        for grantee in grantees - {None}:
+                            for row_id, grants in permission_store.list_for_sessions(
+                                boundary_ids, user_id=grantee
+                            ).items():
+                                boundary_grants[row_id].extend(grants)
                     levels = _project_levels(
                         user_id, side_boundaries, boundary_grants, user_is_admin
                     )
@@ -4172,14 +4193,7 @@ def register_core_routes(
                     perms_by_conv: dict[str, list[SessionPermission]] = {}
                     if permission_store is not None:
                         if scope_can_filter:
-                            for row_id in conv_ids:
-                                owner = owners.get(row_id)
-                                if (
-                                    owner is not None
-                                    and owner.complete
-                                    and owner.grants is not None
-                                ):
-                                    perms_by_conv[row_id] = list(owner.grants)
+                            perms_by_conv = _cached_root_grants(conv_ids)
                             perms_by_conv.update(
                                 permission_store.list_for_sessions(
                                     [row_id for row_id in conv_ids if row_id not in perms_by_conv]

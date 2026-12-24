@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -1310,7 +1311,8 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
         and "session_permissions.conversation_id IN (" in statement
         and "SELECT session_permissions.workspace_id" in statement
     ]
-    assert grant_reads and all("session_permissions.user_id =" in query for query in grant_reads)
+    assert grant_reads == []
+    assert len(statements) == 32, statements
     store.delete_label(hidden, "omnigent.side_chat")
     with get_or_create_engine(db_uri).begin() as connection:
         connection.execute(
@@ -1341,6 +1343,78 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     SqlAlchemyPermissionStore(db_uri).revoke(ALICE, hidden)
     stale = await client.get("/v1/sessions", params=following, headers=headers)
     assert stale.status_code == 400 and hidden not in stale.text
+
+
+async def test_private_cursor_split_database_enumerates_grants_once(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.app import create_app
+    from omnigent.server.auth import UnifiedAuthProvider
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+    store = SqlAlchemyConversationStore(db_uri, f"sqlite:///{tmp_path / 'conversations.db'}")
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=store,
+        artifact_store=artifacts,
+        agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
+        project_store=SqlAlchemyProjectStore(db_uri),
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=permissions,
+    )
+    _set_factory(app, True)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://example.com"
+    ) as client:
+        agent_id = (await create_test_agent(client, user=ALICE))["id"]
+        own = await _project_id(client, "Own")
+        other = await _project_id(client, "Other")
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            own, actor_user_id=ALICE, changes={"enabled": True}
+        )
+        first, hidden, last = [
+            store.create_conversation(agent_id=agent_id, project_id=project_id).id
+            for project_id in (own, other, own)
+        ]
+        for session_id in (first, hidden, last):
+            permissions.grant(ALICE, session_id, LEVEL_OWNER)
+        runner_token = "cursor-runner-token"
+        assert store.set_runner_id(first, token_bound_runner_id(runner_token))
+        headers = {
+            **_as_user(ALICE),
+            RUNNER_TUNNEL_TOKEN_HEADER: runner_token,
+            ORCHESTRATION_SOURCE_HEADER: first,
+        }
+        params = {"order": "asc", "limit": 1}
+        denied = await client.get(
+            "/v1/sessions", params={**params, "after": first}, headers=headers
+        )
+        assert denied.status_code == 200, denied.text
+        assert denied.json()["data"] == [] and hidden not in denied.text
+        following = {**params, "after": denied.json()["last_id"]}
+        with recorded_statements(
+            engines=[store._engine, store._conv_engine], own_work_only=True
+        ) as statements:
+            continuation = await client.get("/v1/sessions", params=following, headers=headers)
+        assert _listed(continuation) == {last}
+        grant_enumerations = [
+            sql
+            for sql in statements
+            if "SELECT session_permissions.conversation_id" in sql
+            and "FROM session_permissions" in sql
+            and "session_permissions.conversation_id =" not in sql
+        ]
+        assert len(grant_enumerations) == 1, grant_enumerations
+        assert len(statements) == 43, statements
+        permissions.revoke(ALICE, hidden)
+        stale = await client.get("/v1/sessions", params=following, headers=headers)
+        assert stale.status_code == 400 and hidden not in stale.text
 
 
 @pytest.mark.parametrize("order", ["asc", "desc"])

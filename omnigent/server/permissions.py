@@ -52,10 +52,6 @@ def session_memory_owner_id(
 class ProjectSessionAccess(Protocol):
     """Session access a server's projects confer, beyond the sessions' own grants."""
 
-    def may_be_enabled(self) -> bool: ...
-
-    def enabled_for(self, owner_id: str | None) -> bool: ...
-
     def session_levels(
         self, user_id: str | None, sessions: Sequence[Conversation]
     ) -> dict[str, int]: ...
