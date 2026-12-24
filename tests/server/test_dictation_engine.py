@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from omnigent import state_layout
 from omnigent.server import dictation
 
 _FETCH_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "fetch-dictation-models.sh"
@@ -68,14 +69,15 @@ def test_availability_with_models(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the fetch script needs bash")
 @pytest.mark.parametrize(
-    ("data_dir", "existing", "expected"),
+    ("data_dir", "existing", "system", "expected"),
     [
-        ("{home}/state", None, "state"),
-        ("~/state", None, "state"),
-        ("~", None, "."),
-        (None, None, ".local/share/omnigent"),
-        (None, ".omnigent", ".omnigent"),
-        (None, ".omnigents", ".omnigent"),
+        ("{home}/state", None, "Linux", "state"),
+        ("~/state", None, "Linux", "state"),
+        ("~", None, "Linux", "."),
+        (None, None, "Linux", ".local/share/omnigent"),
+        (None, ".omnigent", "Linux", ".omnigent"),
+        (None, ".omnigents", "Linux", ".omnigent"),
+        (None, None, "MINGW64_NT-10.0-26100", ".omnigent"),
     ],
 )
 def test_fetch_script_and_server_use_the_same_data_dir(
@@ -83,6 +85,7 @@ def test_fetch_script_and_server_use_the_same_data_dir(
     tmp_path: Path,
     data_dir: str | None,
     existing: str | None,
+    system: str,
     expected: str,
 ) -> None:
     """Models the script finds in place are the ones the server loads, without a download."""
@@ -96,6 +99,9 @@ def test_fetch_script_and_server_use_the_same_data_dir(
     for name in ("wget", "curl"):
         (downloaders / name).write_text("#!/bin/sh\nexit 1\n")
         (downloaders / name).chmod(0o755)
+    (downloaders / "uname").write_text(f"#!/bin/sh\necho {system}\n")
+    (downloaders / "uname").chmod(0o755)
+    monkeypatch.setattr(state_layout, "IS_POSIX", system == "Linux")
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PATH", f"{downloaders}{os.pathsep}{os.environ['PATH']}")
     if data_dir is None:

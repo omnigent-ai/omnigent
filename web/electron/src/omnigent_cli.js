@@ -598,10 +598,10 @@ function runCli(command, args, { timeoutMs = DEFAULT_TIMEOUT_MS, signal } = {}) 
 
 /**
  * Whether the CLI holds valid stored credentials for a server — read straight
- * from `~/.omnigent/auth_tokens.json` (no subprocess), mirroring
+ * from `auth_tokens.json` in {@link stateDir} (no subprocess), mirroring
  * omnigent/cli_auth.py: keyed by the trailing-slash-stripped URL, a record is
  * valid if it's a Databricks pointer (has `workspace_host`) or a non-expired
- * session token. The CLI's `state_dir()` is hardcoded to `~/.omnigent`.
+ * session token.
  *
  * @param {string} serverUrl
  * @returns {boolean}
@@ -1072,7 +1072,7 @@ function parseDaemonRecord(raw) {
 
 /**
  * Read the records of running dedicated loopback servers
- * (`~/.omnigent/dedicated_servers/<pid>.json`, written by
+ * (`dedicated_servers/<pid>.json` in {@link localDataDir}, written by
  * `register_dedicated_server()` in omnigent/host/local_server.py): servers
  * started with an explicit port, database or artifact location, which stay out
  * of `local_server.pid`. Returns [] when there are none.
@@ -1108,7 +1108,7 @@ function readDedicatedServerRecords() {
 }
 
 /**
- * Read every daemon registry record from disk (`~/.omnigent/daemons/*.json`).
+ * Read every daemon registry record (`daemons/*.json` in {@link stateDir}).
  * This is the fast substitute for `omnigent host status --json`: it gives the
  * daemon metadata and (with a pid-liveness check) process state without the
  * per-session runner probes that make the CLI command slow. Tunnel health
@@ -1169,7 +1169,7 @@ function daemonServerUrl(record) {
  * authenticates to whatever URL it's sent to — and this function's only caller
  * (the status probe) targets a URL adjacent to an on-disk daemon record, so a
  * destination-blind token there could be sent to an attacker URL planted in
- * `~/.omnigent/daemons/`. The desktop never needs it: it's not inherited by a
+ * the `daemons` directory. The desktop never needs it: it's not inherited by a
  * GUI launch and the per-URL stored token below covers the real auth path. A
  * desktop started with the env var set just falls to the optimistic/unverified
  * status path — already the behavior for SDK / Databricks-pointer auth.

@@ -18,6 +18,12 @@ default_data_dir() {
   local data="$HOME/.local/share" config="$HOME/.config"
   [[ "${XDG_DATA_HOME:-}" == /* ]] && data="$XDG_DATA_HOME"
   [[ "${XDG_CONFIG_HOME:-}" == /* ]] && config="$XDG_CONFIG_HOME"
+  case "$(uname -s)" in
+    MINGW* | MSYS*) # Windows always keeps ~/.omnigent.
+      printf '%s\n' "$HOME/.omnigent"
+      return
+      ;;
+  esac
   if [[ -d "$data/omnigent" || -f "$config/omnigent/config.yaml" ]]; then
     printf '%s\n' "$data/omnigent"
   elif [[ -d "$HOME/.omnigent" || -d "$HOME/.omnigents" || -d "$HOME/.omniagents" ]]; then

@@ -64,7 +64,7 @@ def resolve_data_dir() -> Path:
        ``/data/admin-credentials`` purely to anchor the data dir at
        ``/data``; no credentials file is written there). The name is
        retained for compatibility — see #2832 for the rename.
-    2. ``~/.omnigent`` for a laptop deploy.
+    2. The default data directory for a laptop deploy.
 
     :returns: The resolved data directory. Not created here — callers
         that only read tolerate a missing directory.
