@@ -240,7 +240,12 @@ export function StripTab({
         {tab}
       </ContextMenuTrigger>
       {!leaving && (
-        <ContextMenuContent {...menuContentProps} onCloseAutoFocus={onMenuCloseAutoFocus}>
+        // A filter menu's width, so a long tab title in a row truncates rather than widening it.
+        <ContextMenuContent
+          {...menuContentProps}
+          className="max-w-80"
+          onCloseAutoFocus={onMenuCloseAutoFocus}
+        >
           <SuppressBrowserView />
           {menu}
         </ContextMenuContent>
@@ -279,9 +284,14 @@ export function StripTabMenu({
         description={item.description}
         onSelect={item.onSelect}
       >
-        {item.label}
+        <span className="min-w-0 truncate" title={item.label}>
+          {item.label}
+        </span>
         {item.shortcut && (
-          <CompactShortcutKeys keys={shortcutKeys(item.shortcut)} className="ml-auto pl-4" />
+          <CompactShortcutKeys
+            keys={shortcutKeys(item.shortcut)}
+            className="ml-auto shrink-0 pl-4"
+          />
         )}
       </ContextMenuItem>
     </Fragment>
@@ -305,7 +315,7 @@ export function NewTabButton({
   divider = true,
 }: {
   onClick: () => void;
-  /** Off where the strip draws its divider elsewhere: floating panes put it before All tabs. */
+  /** Off where the strip draws its divider elsewhere: the wide strip puts it before All tabs. */
   divider?: boolean;
 }) {
   return (

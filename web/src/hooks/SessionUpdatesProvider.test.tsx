@@ -13,13 +13,20 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 
 import {
   clearSessionTombstones,
+  keepStreamedLiveness,
   useArchiveConversation,
   useConversations,
   useMoveToProject,
+  useRenameConversation,
   useSetConversationMuted,
   type Conversation,
   type ConversationsPage,
 } from "@/hooks/useConversations";
+import {
+  currentLivenessOrder,
+  resetLivenessLedgerForTests,
+  streamLiveness,
+} from "@/lib/livenessLedger";
 import { clearRecentlyCreated, type ConversationsInfiniteData } from "@/lib/sessionListCache";
 import {
   beginMuteSave,
@@ -29,6 +36,7 @@ import {
   settleMuteSave,
 } from "@/lib/sessionMute";
 import { childSessionsQueryKey } from "@/hooks/useChildSessions";
+import { commentsQueryKey } from "@/hooks/useComments";
 
 // Mock the socket transport so setWatched is observable and start/stop are
 // inert. subscribe/subscribeStatus return no-op unsubscribers.
@@ -186,6 +194,7 @@ afterEach(() => {
   cleanup();
   clearSessionTombstones();
   clearRecentlyCreated();
+  resetLivenessLedgerForTests();
   vi.unstubAllGlobals();
 });
 
@@ -610,6 +619,61 @@ describe("SessionUpdatesProvider host changes", () => {
 });
 
 describe("SessionUpdatesProvider comments fingerprint", () => {
+  it("applies a page of watched rows without scanning the query cache per session", () => {
+    const client = new QueryClient();
+    const ids = Array.from({ length: sidebarConfig.sessionPageSize }, (_, i) => `conv_${i}`);
+    seedConversations(client, ids);
+    const key = ["conversation-backfill", ids[1]];
+    client.setQueryData(key, conv(ids[1]));
+    renderProvider(client, ["/"]);
+    const handler = frameHandler();
+    const items = ids.map((id) => wireItem(id, 1, 1_000));
+    const scans = vi.spyOn(client.getQueryCache(), "getAll");
+    onTestFinished(() => scans.mockRestore());
+
+    act(() => handler({ type: "snapshot", items: items.slice(0, 1) }));
+    const singleRowScans = scans.mock.calls.length;
+    scans.mockClear();
+    act(() => handler({ type: "snapshot", items }));
+
+    expect(client.getQueryData<Conversation>(key)?.comments_count).toBe(1);
+    expect(client.getQueryState(["conversation-backfill", ids[2]])).toBeUndefined();
+    expect(scans.mock.calls.length).toBeLessThanOrEqual(singleRowScans);
+  });
+
+  it("refreshes only the changed sessions' comments, including per-file queries", () => {
+    const client = new QueryClient();
+    const ids = ["conv_a", "conv_b", "conv_c"];
+    seedConversations(client, ids);
+    renderProvider(client, ["/"]);
+    const handler = frameHandler();
+    const items = ids.map((id) => wireItem(id, 1, 1_000));
+    act(() => handler({ type: "snapshot", items }));
+    const fetchComments = vi.fn(async () => []);
+    const stop = new QueryObserver(client, {
+      queryKey: commentsQueryKey("conv_a"),
+      queryFn: fetchComments,
+      initialData: [],
+      staleTime: Infinity,
+    }).subscribe(() => {});
+    onTestFinished(stop);
+    const file = commentsQueryKey("conv_b", "file.txt");
+    const unchanged = commentsQueryKey("conv_c");
+    client.setQueryData(file, []);
+    client.setQueryData(unchanged, []);
+
+    act(() =>
+      handler({
+        type: "changed",
+        items: [wireItem("conv_a", 2, 2_000), wireItem("conv_b", 1, 2_000), items[2]],
+      }),
+    );
+
+    expect(fetchComments).toHaveBeenCalledTimes(1);
+    expect(client.getQueryState(file)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(unchanged)?.isInvalidated).toBe(false);
+  });
+
   it("invalidates the comments cache when a changed frame moves the fingerprint", () => {
     const client = new QueryClient();
     seedConversations(client, ["conv_a"]);
@@ -618,8 +682,7 @@ describe("SessionUpdatesProvider comments fingerprint", () => {
     const handler = frameHandler();
 
     // First sight also invalidates: a mutation between the comments
-    // query's fetch and this first frame would otherwise be swallowed as
-    // baseline (no-op when no comments query is mounted, so it's free).
+    // query's fetch and this first frame would otherwise be swallowed as baseline.
     act(() => handler({ type: "snapshot", items: [wireItem("conv_a", 0, null)] }));
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["comments", "conv_a"] });
     invalidate.mockClear();
@@ -830,6 +893,57 @@ describe("SessionUpdatesProvider archive tombstone", () => {
         .pages[0].data.find((row) => row.id === "conv_a"),
     ).toMatchObject({ title: "Late edit", archived: true });
     await waitFor(() => expect(archive.result.current.isSuccess).toBe(true));
+  });
+});
+
+describe("SessionUpdatesProvider rename in flight", () => {
+  it("keeps a pending rename's title over a stale frame, then takes a later one once it lands", async () => {
+    let resolvePatch: (value: unknown) => void = () => {};
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolvePatch = resolve;
+        }),
+      ),
+    );
+    const client = new QueryClient();
+    const renaming = { ...conv("conv_a"), title: "Old name" };
+    client.setQueryData<ConversationsInfiniteData>(["conversations", "", false], {
+      pages: [{ data: [renaming], first_id: "conv_a", last_id: "conv_a", has_more: false }],
+      pageParams: [undefined],
+    });
+    renderProvider(client, ["/"]);
+    const handler = frameHandler();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const rename = renderHook(() => useRenameConversation(), { wrapper });
+    const row = () =>
+      client
+        .getQueryData<ConversationsInfiniteData>(["conversations", "", false])!
+        .pages[0].data.find((c) => c.id === "conv_a");
+
+    rename.result.current.mutate({ id: "conv_a", title: "New name" });
+    await waitFor(() => expect(row()?.title).toBe("New name"));
+    // Built from a read before the rename landed.
+    act(() => handler({ type: "changed", items: [{ ...renaming, updated_at: 5 }] }));
+    expect(row()?.title).toBe("New name");
+
+    resolvePatch({
+      ok: true,
+      status: 200,
+      json: async () => ({ ...renaming, title: "New name", updated_at: 10 }),
+    });
+    await waitFor(() => expect(rename.result.current.isSuccess).toBe(true));
+    // Once it has settled, a later title from elsewhere shows.
+    act(() =>
+      handler({
+        type: "changed",
+        items: [{ ...renaming, title: "Edited elsewhere", updated_at: 20 }],
+      }),
+    );
+    expect(row()?.title).toBe("Edited elsewhere");
   });
 });
 
@@ -1346,7 +1460,7 @@ describe("SessionUpdatesProvider list invalidation", () => {
       act(() =>
         handler({
           type: "changed",
-          items: [{ ...conv("conv_new"), labels: { omni_project: "Sprint 42" } }],
+          items: [{ ...conv("conv_new"), project_id: "proj_42", labels: {} }],
         }),
       );
       act(() => vi.advanceTimersByTime(300)); // past the debounce
@@ -2246,5 +2360,89 @@ describe("SessionUpdatesProvider sub-agent list refetches that must keep working
     }
     // Two windows: one re-read at 5 min, one at 10 min, not one per snapshot.
     expect(fetchChildren.mock.calls.length - before).toBe(2);
+  });
+});
+
+describe("SessionUpdatesProvider liveness ledger", () => {
+  it("records streamed liveness before null-stripping and forgets removed sessions", () => {
+    const client = new QueryClient();
+    seedConversations(client, ["conv_asleep", "conv_local"]);
+    renderProvider(client, ["/"]);
+    const handler = frameHandler();
+
+    act(() =>
+      handler({
+        type: "snapshot",
+        items: [
+          {
+            ...conv("conv_asleep"),
+            runner_online: false,
+            host_online: true,
+            runner_id: "runner_1",
+            host_id: "host_1",
+          },
+          {
+            ...conv("conv_local"),
+            runner_online: true,
+            host_online: null,
+            runner_id: "runner_2",
+            host_id: null,
+          },
+        ],
+      }),
+    );
+
+    expect(streamLiveness("conv_asleep")).toMatchObject({
+      runnerOnline: false,
+      hasHostOnline: true,
+      hostOnline: true,
+      runnerId: "runner_1",
+      hostId: "host_1",
+    });
+    expect(streamLiveness("conv_local")).toMatchObject({
+      runnerOnline: true,
+      hasHostOnline: true,
+      hostOnline: null,
+      runnerId: "runner_2",
+      hostId: null,
+    });
+
+    act(() => handler({ type: "removed", ids: ["conv_asleep"] }));
+    expect(streamLiveness("conv_asleep")).toBeUndefined();
+    expect(streamLiveness("conv_local")).toBeDefined();
+    const reconciled = keepStreamedLiveness(
+      {
+        data: [conv("conv_asleep"), conv("conv_local")],
+        first_id: "conv_asleep",
+        last_id: "conv_local",
+        has_more: false,
+      },
+      0,
+    );
+    expect(reconciled.data[0]?.runner_online).toBeUndefined();
+    expect(reconciled.data[0]?.host_online).toBeUndefined();
+    expect(reconciled.data[1]?.runner_online).toBe(true);
+    expect(reconciled.data[1]?.host_online).toBeNull();
+  });
+
+  it("caches a streamed null host_online as a list read fills it, so a refetch leaves rows unchanged", () => {
+    const client = new QueryClient();
+    seedConversations(client, ["conv_local"]);
+    renderProvider(client, ["/"]);
+    const local = { ...conv("conv_local"), runner_online: true, runner_id: "runner_2" };
+    act(() =>
+      frameHandler()({ type: "snapshot", items: [{ ...local, host_online: null, host_id: null }] }),
+    );
+    const cached = client.getQueryData<ConversationsInfiniteData>(["conversations", "", false])!
+      .pages[0].data[0];
+    expect(cached?.host_online).toBeNull();
+
+    // `GET /v1/sessions` omits null fields; the reconcile fills them from the ledger.
+    const refetched = keepStreamedLiveness(
+      { data: [local], first_id: "conv_local", last_id: "conv_local", has_more: false },
+      currentLivenessOrder(),
+    ).data[0];
+    expect(refetched?.host_online).toBe(cached?.host_online);
+    expect(refetched?.runner_online).toBe(cached?.runner_online);
   });
 });

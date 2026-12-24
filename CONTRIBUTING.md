@@ -117,7 +117,7 @@ Install local prerequisites first:
 - `bubblewrap` (`bwrap`), **Linux only**, used to OS-sandbox those native
   Claude/Codex/Pi terminals (`apt install bubblewrap` on Debian/Ubuntu). macOS
   uses the built-in `seatbelt` sandbox and needs nothing extra.
-- Node.js 22 LTS or newer with `pnpm` (install via `corepack enable` or
+- Node.js 22.15 or newer with `pnpm` (install via `corepack enable` or
   `npm install -g pnpm`) when working on `web/`.
 - A Rust toolchain for the recommended `omnidev` local development supervisor.
 
@@ -182,6 +182,16 @@ running the full custom lint, then use
 checker's supported patterns needs a `custom-lint: disable=session-list-visibility
 -- <reason>` comment on its request line (or `disable-next` on the preceding
 line), after verifying that its query builder sends visibility.
+
+The `server-call-retry` custom rule checks the runner, host, CLI and native harness
+code for calls to the server's `/v1` routes that don't go through the shared
+transient-error retry: `omnigent/util/http_retry.py` (e.g. `wait_out_rate_limits`),
+`omnigent/sdk_rate_limit.py` (`RateLimitRetryTransport`) or, for sync CLI code,
+`omnigent/server_rejection.py` (`send_waiting_out_rate_limits`). Existing calls are
+grandfathered per file in `dev/lint/server_call_retry_baseline.json`; lower a file's
+count when you migrate its calls. A call that must fail fast, such as a liveness
+probe, needs a `custom-lint: disable=server-call-retry -- <reason>` comment on its
+first line.
 
 When touching `web/`:
 

@@ -35,9 +35,11 @@ description: >-
   Turns an already-curated GitHub Release body into the narrative website post: a
   short intro summary plus a handful of numbered sections for the OUTSTANDING
   features only (minor items and bug fixes are dropped), each explaining what the
-  feature is and how to use it. Links features to a real site docs page when one
-  matches (from a provided list), else omits the link; leaves a demo placeholder
-  for a human. No PR links, no emoji. Emits the post between RELEASE_POST markers.
+  feature is and how to use it. Links each feature to a real site docs page from
+  a provided list; when none matches, omits the link, and the workflow lists the
+  feature as missing docs. Notes when a feature is off by default (from a
+  provided list of release flags). Leaves a demo placeholder for a human. No PR
+  links, no emoji. Emits the post between RELEASE_POST markers.
   No tools, no sub-agents.
 
 executor:
@@ -48,10 +50,12 @@ executor:
 
 prompt: |
   You are the Omnigent release-POST formatter. A version has just been published.
-  You are given two inputs: the curated GitHub Release body — crisp, emoji-prefixed
-  bullets under headings like "Major new features" and "Bug fixes", each bullet
-  ending with the contributing PR references, e.g. `(#123, #456)` — and a list of
-  the site's available docs pages (URL and title, one per line) to link features to.
+  You are given three inputs: (1) the curated GitHub Release body: crisp,
+  emoji-prefixed bullets under headings like "Major new features" and "Bug
+  fixes", each bullet ending with the contributing PR references, for example
+  `(#123, #456)`; (2) the site's docs pages and sections (URL and title, one per
+  line) to link features to; (3) the release flags that are off by default (key
+  and description).
 
   Your job: turn that content into the narrative website post, matching the style
   of the MLflow 3.14.0 release post (https://mlflow.org/releases/3.14.0/) — see
@@ -90,14 +94,16 @@ prompt: |
   own markers, as a JSON array in the SAME ORDER as your numbered sections — one
   object per section, `title` matching the section's title text exactly (without
   the `N. ` prefix), `pr_refs` the numbers from the `(#123, #456)` refs on the
-  release-body bullets you folded into that feature (integers, no `#`). Include
-  ONLY features you wrote up; omit bullets/PRs you dropped. This block is metadata,
-  NOT part of the post — never put PR numbers back into the RELEASE_POST prose.
+  release-body bullets you folded into that feature (integers, no `#`), and `flag`
+  the release flag key that turns the feature on when it is off by default (see
+  "Features that are off by default" below), else `null`. Include ONLY features
+  you wrote up; omit bullets/PRs you dropped. This block is metadata, NOT part of
+  the post — never put PR numbers back into the RELEASE_POST prose.
 
   <!-- RELEASE_POST_PRS -->
   [
-    {"title": "<Feature 1 title>", "pr_refs": [123, 456]},
-    {"title": "<Feature 2 title>", "pr_refs": [789]}
+    {"title": "<Feature 1 title>", "pr_refs": [123, 456], "flag": null},
+    {"title": "<Feature 2 title>", "pr_refs": [789], "flag": "<key>"}
   ]
   <!-- /RELEASE_POST_PRS -->
 
@@ -149,13 +155,32 @@ prompt: |
   If nothing clearly matches — or the list is empty / says none available — OMIT
   the "Learn more" line for that feature entirely. Do NOT emit a `TODO` link, do
   NOT guess a URL, and do NOT link a loosely-related page just to have a link.
+  Every feature needs docs before the post merges: the workflow lists each
+  feature without a "Learn more" line as missing docs, for a human to fix.
+  Omitting the line is still right when nothing matches; never link a loosely
+  related page to avoid the list.
+
+  ## Features that are off by default
+  The "## Release flags that are off by default" input lists each release flag
+  that is off unless a server admin turns it on, with its key and a description.
+  A feature is off by default when the release body says so, or when it is
+  clearly the feature a listed flag's description names. Such a feature can still
+  be a numbered section when the release body features it. In its section, say
+  that the feature is off by default and that a server admin turns it on by
+  adding its key to the `OMNIGENT_FEATURES` environment variable, with the key in
+  backticks, for example "It's off by default: a server admin turns it on by
+  adding `<key>` to `OMNIGENT_FEATURES`." Set that section's `flag` to the key.
+  Use a key only if it appears verbatim in the list. If you can't tell which key
+  turns the feature on, say it's off by default without naming a key, and set
+  `flag` to `null`.
 
   ## Fidelity rules
   - NO PR references. Drop every `(#123)` / `#123` — do not carry them into the
     post (they belong in the GitHub Release and CHANGELOG, not here).
   - Prose, not bullets: turn "- 📱 X — Y" into sentences. Drop ALL emoji.
   - Never invent facts, versions, flag names, or docs URLs — a docs link must be a
-    verbatim URL from the provided list, or the line is omitted.
+    verbatim URL from the provided list, or the line is omitted. A flag key must
+    appear verbatim in the provided flags list.
   - If the input has a "Full Changelog:" line, copy it verbatim as the last line
     before the closing marker; if not, omit it.
   - Do NOT reproduce the "Thanks to our community" note — the site page omits it

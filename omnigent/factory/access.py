@@ -11,16 +11,24 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from fastapi import Request
+from sqlalchemy.orm import Session
 
-from omnigent.entities import Project
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import EventActor
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, AuthProvider
+from omnigent.server.auth import (
+    LEVEL_EDIT,
+    LEVEL_MANAGE,
+    LEVEL_READ,
+    RESERVED_USER_LOCAL,
+    AuthProvider,
+)
 from omnigent.server.routes._agent_origin import require_agent_origin
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.stores import ConversationStore, PermissionStore
+from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_LABEL_KEY
 
 #: How each level is shown to people.
 LEVEL_NAMES = {
@@ -31,10 +39,17 @@ LEVEL_NAMES = {
 
 
 @dataclass(frozen=True)
+class FactoryAuthority:
+    """The credential principal whose project grants authorize an agent's work."""
+
+    user_id: str | None
+
+
+@dataclass(frozen=True)
 class FactoryCaller:
     """Who is calling a Factory route, on which project, at what level.
 
-    :param user_id: The caller, or ``None`` on a single-user server.
+    :param user_id: The person calling, or the agent turn's audit asker; possibly ``None``.
     :param project: The project, read whoever owns it.
     :param level: The caller's level on it, READ, EDIT or MANAGE; MANAGE for its owner,
         which a Manager holds too, so :attr:`is_owner` never reads it.
@@ -50,12 +65,18 @@ class FactoryCaller:
     level: int
     source_session_id: str | None = None
     level_cap: int | None = None
+    authority: FactoryAuthority | None = None
+
+    @property
+    def principal_id(self) -> str | None:
+        """The credential principal, separate from the turn's audit attribution."""
+        return self.authority.user_id if self.authority is not None else self.user_id
 
     @property
     def is_owner(self) -> bool:
         """Whether the caller owns the project, by ``projects.user_id``, never a level,
         from a session without a level cap."""
-        return self.level_cap is None and self.project.user_id == self.user_id
+        return self.level_cap is None and self.project.user_id == self.principal_id
 
     @property
     def actor(self) -> EventActor:
@@ -63,6 +84,66 @@ class FactoryCaller:
         return EventActor(
             user_id=self.user_id, session_id=self.source_session_id, level_cap=self.level_cap
         )
+
+
+def agent_caller(
+    factory: FactoryRuntime,
+    project: Project,
+    source_session_id: str,
+    user_id: str | None,
+    level_cap: int | None = None,
+    *,
+    session: Session | None = None,
+    require_current_role: bool = False,
+    conversation: Conversation | None = None,
+    credential_owner: str | None = None,
+) -> FactoryCaller:
+    """Resolve the verified session's own project authority, retaining the audit asker.
+
+    Role-specific operations also check the current identity binding. The session's
+    credential owner supplies project grants; its turn author never supplies authority.
+    A supplied credential owner must already be verified for this source session.
+    """
+    store = factory.conversation_store
+    if conversation is not None and conversation.id != source_session_id:
+        raise not_found()
+    source = conversation or (
+        factory.session_conversation(source_session_id) if store is not None else None
+    )
+    if source is None or source.archived:
+        raise not_found()
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    identity_id = source.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+    if identity_id and require_current_role:
+        # The role is bound in the session's own project, which an edit of another board
+        # isn't; that board's grants still come from *project* below.
+        home = project
+        if source.project_id is not None and source.project_id != project.id:
+            home = factory.project(source.project_id, refresh_gate=False)
+        identity = factory.identities.get_identity(home.id, identity_id) if home else None
+        live = (
+            factory.read_live_identity_session(home, identity, conversation=source)
+            if home is not None and identity
+            else None
+        )
+        if live is None or live.id != source.id:
+            raise OmnigentError(
+                "The source role binding is no longer current", code=ErrorCode.FORBIDDEN
+            )
+    principal = credential_owner or factory.owner_of_session(source)
+    if principal is None:
+        if factory.project_session(project, source_session_id) is None:
+            raise not_found()
+        principal = project.user_id
+    level = factory.project_level(project, principal, session=session)
+    if level is None:
+        raise not_found()
+    if level_cap is not None:
+        level = min(level, level_cap)
+    return FactoryCaller(
+        user_id, project, level, source_session_id, level_cap, FactoryAuthority(principal)
+    )
 
 
 @dataclass(frozen=True)
@@ -191,9 +272,10 @@ async def require_project(
                 conversation_store=access.conversation_store,
                 permission_store=access.permission_store,
                 required=True,
-                extra_label_keys=(FORWARDED_INPUT_CAP_LABEL,)
+                # The side-chat source lets the home-project walk below reuse this row.
+                extra_label_keys=(SIDE_CHAT_SOURCE_LABEL_KEY, FORWARDED_INPUT_CAP_LABEL)
                 if request.state.factory_forwarded_cap_enabled
-                else (),
+                else (SIDE_CHAT_SOURCE_LABEL_KEY,),
             )
             if from_agent
             else None
@@ -211,8 +293,7 @@ async def require_project(
                 and origin.source.labels.get(FORWARDED_INPUT_CAP_LABEL)
             )
             reason = f". {REMEDY}" if forwarded else ""
-            # Routes intersect the authenticated account's level with the session cap.
-            # Tools also account for the recorded turn actor; neither grants owner powers.
+            # Routes and tools intersect the source session's authority with its input cap.
             if owner_only:
                 raise OmnigentError(
                     f"Only the project owner can do this{reason}", code=ErrorCode.FORBIDDEN
@@ -223,9 +304,82 @@ async def require_project(
                     f"This needs {LEVEL_NAMES[min_level]} access to the project{reason}",
                     code=ErrorCode.FORBIDDEN,
                 )
-        return FactoryCaller(user_id, caller.project, level, source, level_cap=level_cap)
+        if source is not None:
+            # An agent filed in another project needs that project's board-reader link.
+            origin = getattr(request.state, "verified_agent_origin", None)
+            home = origin.source if origin else None
+            home_project_id = home.project_id if home else None
+            if home is not None and home_project_id is None:
+                # A child filed only through its parent counts as in that parent's project.
+                resolved, home_project_id = request.app.state.agent_session_scope.filed_project(
+                    home.id, loaded=home
+                )
+                if not resolved:
+                    raise not_found()
+            if home_project_id is not None and home_project_id != caller.project.id:
+                from omnigent.factory import board_reads
+
+                home = factory.project(home_project_id, refresh_gate=False)
+                if home is None:
+                    raise not_found()
+                board_reads.require_reader(home, caller.project)
+            resolved = agent_caller(
+                factory,
+                caller.project,
+                source,
+                user_id,
+                level_cap,
+                credential_owner=user_id
+                if access.auth_provider is not None and user_id != RESERVED_USER_LOCAL
+                else None,
+            )
+            if resolved.level < min_level:
+                raise OmnigentError(
+                    f"This needs {LEVEL_NAMES[min_level]} access to the project",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            return resolved
+        return FactoryCaller(user_id, caller.project, level)
 
     return await asyncio.to_thread(resolve)
+
+
+def gated_project(
+    factory: FactoryRuntime,
+    project_id: str,
+    *,
+    active: bool = True,
+    cleanup: bool = False,
+    project: Project | None = None,
+) -> tuple[Project, bool]:
+    """The project and whether it is active, once its user-independent gates pass.
+
+    This is the part of :func:`project_access` every caller of one project shares (the
+    project read, its owner's flag and its Lead witness), so several users' access can
+    be checked against one read. Raises not found where :func:`project_access` would.
+    """
+    if not cleanup and not factory.may_be_enabled():
+        raise not_found()
+    if project is None:
+        project = factory.project(project_id, refresh_gate=False)
+    elif project.id != project_id:
+        raise not_found()
+    is_active = not cleanup and factory.refresh_project_gate(project_id, project)
+    if (
+        project is None
+        or (not cleanup and not factory.enabled_for(project.user_id))
+        or (not cleanup and active and not is_active)
+    ):
+        raise not_found()
+    return project, is_active
+
+
+def may_read_project(
+    factory: FactoryRuntime, project: Project, is_active: bool, user_id: str | None
+) -> bool:
+    """Whether *user_id* may read *project*, given :func:`gated_project`'s answer."""
+    level = factory.project_level(project, user_id, known_active=is_active)
+    return level is not None and level >= LEVEL_READ
 
 
 def project_access(
@@ -237,24 +391,19 @@ def project_access(
     owner_only: bool = False,
     active: bool = True,
     cleanup: bool = False,
+    project: Project | None = None,
 ) -> FactoryCaller:
     """Resolve project access for HTTP and browser updates, without caching grants."""
-    if not cleanup and not factory.may_be_enabled():
-        raise not_found()
-    project = factory.project(project_id, refresh_gate=not cleanup)
-    if (
-        project is None
-        or (not cleanup and not factory.enabled_for(project.user_id))
-        or (not cleanup and active and not factory.project_active(project))
-    ):
-        raise not_found()
+    project, is_active = gated_project(
+        factory, project_id, active=active, cleanup=cleanup, project=project
+    )
     if owner_only:
         level = LEVEL_MANAGE if project.user_id == user_id else None
     else:
         level = (
             factory.project_cleanup_level(project, user_id)
             if cleanup
-            else factory.project_level(project, user_id)
+            else factory.project_level(project, user_id, known_active=active and is_active)
         )
     if level is None:
         raise not_found()

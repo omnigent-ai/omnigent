@@ -21,6 +21,14 @@ Daytona pulls and snapshots it.
 pip install 'omnigent[daytona]'   # installs the daytona SDK extra
 ```
 
+Omnigent uses the v0 namespace of Daytona SDK 2.x, which connects only to
+Daytona Cloud. For a self-hosted Daytona, use Omnigent 0.25, the last release
+on Daytona SDK 0.x, which honors `DAYTONA_API_URL`:
+
+```bash
+pip install 'omnigent[daytona]>=0.25,<0.26'
+```
+
 > [!IMPORTANT]
 > **Egress on Daytona is allowlisted, which shapes how you run hosts
 > (CLI-launched and managed alike).** Daytona
@@ -54,8 +62,7 @@ sandboxes:
 
 ```bash
 export DAYTONA_API_KEY=dtn_…
-# Optional: a non-default API endpoint or target region
-# export DAYTONA_API_URL=https://app.daytona.io/api
+# Optional: a target region
 # export DAYTONA_TARGET=us
 # export DAYTONA_OUTBOUND_PROXY_URL=https://user:pass@proxy.example.com:28431
 ```
@@ -343,7 +350,7 @@ the Modal guide.
 | Variable | Where it's read | Purpose |
 |---|---|---|
 | `DAYTONA_API_KEY` | CLI machine / server | Daytona API credentials (required) |
-| `DAYTONA_API_URL` | CLI machine / server | Non-default Daytona API endpoint |
+| `DAYTONA_API_URL` | CLI machine / server | Not supported: a value other than `https://app.daytona.io/api` stops the launch. For a self-hosted Daytona, use Omnigent 0.25 |
 | `DAYTONA_TARGET` | CLI machine / server | Target region for new sandboxes |
 | `DAYTONA_OUTBOUND_PROXY_URL` | CLI machine / server | Upstream HTTP(S) proxy for new sandboxes and their runners. The URL may embed credentials. Resumed sandboxes keep their original proxy |
 | `OMNIGENT_DAYTONA_HOST_IMAGE` | CLI machine / server | Override the host image ref (`sandbox.daytona.image` takes precedence) |

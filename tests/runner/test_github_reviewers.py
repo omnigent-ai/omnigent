@@ -11,6 +11,12 @@ from omnigent.runner import github_resource
 from omnigent.runner.session_prs import PullRequestRef
 
 
+@pytest.fixture(autouse=True)
+def _no_active_account(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These fakes answer only PR and API reads; gh names no active account, so nothing is kept."""
+    monkeypatch.setattr(github_resource, "_gh_active_token", lambda _root, _host: None)
+
+
 def _review(login: str | None, state: str) -> dict[str, object]:
     return {"author": {"login": login} if login is not None else None, "state": state}
 
@@ -126,8 +132,11 @@ def _pr_data() -> dict[str, object]:
             {"id": "LA_1", "name": "size/XS", "color": "EDEDED", "description": "Tiny"},
             {"id": "LA_2", "name": "bug", "color": "d73a4a", "description": ""},
         ],
+        "projectItems": [],
+        "milestone": None,
         "mergeStateStatus": "CLEAN",
         "autoMergeRequest": None,
+        "reviewDecision": "REVIEW_REQUIRED",
         "additions": 120,
         "deletions": 7,
         "changedFiles": 4,
@@ -156,6 +165,7 @@ def _assert_reviewer_fields(argv: list[str]) -> None:
     fields = argv[argv.index("--json") + 1].split(",")
     assert "latestReviews" in fields
     assert "reviewRequests" in fields
+    assert "reviewDecision" in fields
     assert "labels" in fields
 
 
@@ -186,6 +196,7 @@ def test_workspace_info_shapes_reviewers_with_conversation_read() -> None:
         {"login": "alice", "kind": "user", "state": "APPROVED"},
         {"login": "platform", "kind": "team", "state": "PENDING"},
     ]
+    assert payload["pr"]["review_decision"] == "REVIEW_REQUIRED"
     assert payload["pr"]["labels"] == _PR_LABELS
     # The diff size and last update come with the title, so the page shows them first.
     assert {key: payload["pr"][key] for key in _SIZE_KEYS} == _PR_SIZE
@@ -228,6 +239,7 @@ def test_reference_info_shapes_reviewers_with_conversation_read() -> None:
         {"login": "alice", "kind": "user", "state": "APPROVED"},
         {"login": "platform", "kind": "team", "state": "PENDING"},
     ]
+    assert payload["pr"]["review_decision"] == "REVIEW_REQUIRED"
     assert payload["pr"]["labels"] == _PR_LABELS
     # The diff size and last update come with the title, so the page shows them first.
     assert {key: payload["pr"][key] for key in _SIZE_KEYS} == _PR_SIZE

@@ -23,14 +23,15 @@ from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 
-from omnigent.inner.executor import Executor, ExecutorRuntimeConnection
+from omnigent.inner.executor import Executor, ExecutorRuntimeConnection, TurnComplete
 from omnigent.runtime.harnesses import _HARNESS_MODULES
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+from tests._helpers.polling import poll_until_async
 
 _TEST_HARNESS_NAME = "executor_adapter_fixture"
 _TEST_HARNESS_MODULE = "tests.runtime.harnesses._test_executor_adapter_harness"
@@ -1586,6 +1587,123 @@ class _StubExecutor(Executor):
     """
 
 
+@pytest.mark.parametrize(
+    ("input_value", "expected"),
+    [
+        ("plain input", "plain input"),
+        ([], ""),
+        ([{"role": "assistant", "content": "ignore"}], ""),
+        ([{"text": "first"}, {"text": "last"}, {"type": "input_image"}], "last"),
+        ([{"role": "user", "content": "older"}, {"text": "legacy"}], "legacy"),
+        ([{"text": "older"}, {"role": None, "text": ""}], ""),
+    ],
+)
+def test_extract_last_user_message_input_shapes(
+    input_value: str | list[dict[str, Any]], expected: str
+) -> None:
+    from omnigent.runtime.harnesses._executor_adapter import _extract_last_user_message
+
+    assert _extract_last_user_message(input_value) == expected
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (None, "older"),
+        (42, "older"),
+        ({}, "older"),
+        ([], "older"),
+        ([{"type": "input_image"}], "older"),
+        ([{"text": None}], "older"),
+        ("", ""),
+        ([{"text": ""}], ""),
+        ("newest", "newest"),
+        ([{"text": "first"}, {"type": "input_image"}, {"text": "last"}], "first\nlast"),
+    ],
+)
+def test_extract_last_user_message_history_fallbacks(content: Any, expected: str) -> None:
+    from omnigent.runtime.harnesses._executor_adapter import _extract_last_user_message
+
+    history = [
+        {"role": "user", "content": "older"},
+        {"role": "user", "content": content},
+        {"role": "assistant", "content": "ignore"},
+        {"type": "function_call_output", "output": "ignore"},
+    ]
+
+    assert _extract_last_user_message(history) == expected
+
+
+@pytest.mark.parametrize("history_length", [1, 1000, 10000])
+def test_extract_last_user_message_does_not_read_older_history(history_length: int) -> None:
+    from omnigent.runtime.harnesses._executor_adapter import _extract_last_user_message
+
+    reads: list[str] = []
+
+    class CountedMessage(dict[str, Any]):
+        def get(self, key: str, default: Any = None) -> Any:
+            reads.append(key)
+            return super().get(key, default)
+
+    history: list[dict[str, Any]] = [CountedMessage(role="user", content="older")] * history_length
+    history.extend(
+        [
+            {"role": "user", "content": [{"text": "newest"}, {"text": "input"}]},
+            {"role": "assistant", "content": "ignore"},
+            {"type": "function_call_output", "output": "ignore"},
+        ]
+    )
+
+    assert _extract_last_user_message(history) == "newest\ninput"
+    assert reads == []
+
+
+@pytest.mark.parametrize("tracing_enabled", [False, True])
+async def test_adapter_extracts_trace_input_only_when_tracing(
+    monkeypatch: pytest.MonkeyPatch, tracing_enabled: bool
+) -> None:
+    """Use a local trace sink to verify lazy extraction without exporting spans."""
+    from omnigent.inner.executor import MockExecutor
+    from omnigent.runtime.harnesses import _executor_adapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    tracing_context = Mock(spec=_executor_adapter.TracingContext)
+    extract = Mock(wraps=_executor_adapter._extract_last_user_message)
+    monkeypatch.setattr(_executor_adapter, "is_tracing_enabled", lambda: tracing_enabled)
+    monkeypatch.setattr(_executor_adapter, "TracingContext", Mock(return_value=tracing_context))
+    monkeypatch.setattr(_executor_adapter, "_extract_last_user_message", extract)
+    executor = MockExecutor()
+    executor.enqueue_response("done")
+    adapter = _executor_adapter.ExecutorAdapter(executor_factory=lambda: executor)
+    request = CreateResponseRequest(
+        model="test-agent",
+        input=[
+            {"type": "message", "role": "user", "content": "older"},
+            {"type": "message", "role": "user", "content": "newest"},
+        ],
+    )
+    ctx = TurnContext(
+        response_id=f"resp_{uuid.uuid4().hex}",
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+    )
+
+    try:
+        await adapter.run_turn(request, ctx)
+    finally:
+        await adapter.on_shutdown()
+
+    if tracing_enabled:
+        extract.assert_called_once_with(request.input)
+        tracing_context.start_agent_span.assert_called_once_with(
+            agent_name="test-agent", user_message="newest", model="test-agent"
+        )
+    else:
+        extract.assert_not_called()
+        tracing_context.start_agent_span.assert_not_called()
+
+
 def test_translate_input_to_messages_reconstructs_full_history() -> None:
     """
     Role-keyed message items in ``input`` must round-trip back
@@ -2653,13 +2771,17 @@ async def test_executor_adapter_builds_config_from_request() -> None:
             assert config is not None
             captured["model"] = config.model
             captured["extra"] = dict(config.extra)
+            captured["factory_role_automation"] = config.factory_role_automation
             yield TurnComplete(response="ok")
 
     adapter = ExecutorAdapter(executor_factory=lambda: _CaptureExecutor())
     import asyncio
 
     ctx = TurnContext(
-        response_id="resp_reason", event_queue=asyncio.Queue(), cancelled=asyncio.Event()
+        response_id="resp_reason",
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+        factory_role_automation=True,
     )
     request = CreateResponseRequest(
         model="my_coding_agent",  # agent routing name, not an LLM
@@ -2668,8 +2790,52 @@ async def test_executor_adapter_builds_config_from_request() -> None:
         max_output_tokens=65536,
     )
     await adapter.run_turn(request, ctx)
+    # The role signal stays out of extra, which providers splat into the request body.
     assert captured["extra"] == {"reasoning_effort": "medium", "max_tokens": 65536}
+    assert captured["factory_role_automation"] is True
     assert captured["model"] is None
+
+
+@pytest.mark.asyncio
+async def test_executor_adapter_forwards_conversation_id_not_session_key() -> None:
+    """The turn's server conversation id reaches the executor, not the local session key."""
+    import asyncio
+
+    from omnigent.inner.executor import (
+        CONVERSATION_ID_EXTRA_KEY,
+        Executor,
+        ExecutorConfig,
+        Message,
+        ToolSpec,
+        TurnComplete,
+    )
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    captured: dict[str, object] = {}
+
+    class _CaptureExecutor(Executor):
+        async def run_turn(
+            self,
+            messages: list[Message],
+            tools: list[ToolSpec],
+            system_prompt: str,
+            config: ExecutorConfig | None = None,
+        ):
+            assert config is not None
+            captured["extra"] = dict(config.extra)
+            yield TurnComplete(response="ok")
+
+    adapter = ExecutorAdapter(executor_factory=lambda: _CaptureExecutor(), session_key="local-key")
+    ctx = TurnContext(
+        response_id="resp_conv",
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+        session_id="conv_server_id",
+    )
+    await adapter.run_turn(CreateResponseRequest(model="agent", input="hi"), ctx)
+    assert captured["extra"][CONVERSATION_ID_EXTRA_KEY] == "conv_server_id"
 
 
 @pytest.mark.asyncio
@@ -3404,6 +3570,19 @@ async def test_watch_injections_marks_ambiguous_delivery_consumed(
     assert finished == [logged]
     markers = [event for event in ctx.emitted if isinstance(event, InjectionConsumedEvent)]
     assert [marker.injection_id for marker in markers] == (["inj_x"] if consumed else [])
+    # The runner tells the person about a steer the harness may not have taken.
+    assert [marker.delivery_unconfirmed for marker in markers] == (
+        [outcome is None] if consumed else []
+    )
+    # Nobody sees an ambiguous steer, so it is logged, by type only: its text can quote the screen.
+    ambiguous_warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "InjectionDeliveryAmbiguous" in record.getMessage()
+    ]
+    assert bool(ambiguous_warnings) is (outcome is None)
+    assert not [record for record in caplog.records if "reply lost" in record.getMessage()]
 
 
 @pytest.mark.asyncio
@@ -3525,6 +3704,98 @@ async def test_interrupt_drops_inner_session_synchronously() -> None:
         "interrupt must drop the inner session so the next turn rebuilds fresh "
         f"instead of resuming the abandoned generation; got {executor.interrupted!r}"
     )
+
+
+class _ConfirmedStopExecutor(Executor):
+    """Executor stub whose interrupt outcome is required by its adapter."""
+
+    def __init__(self, confirmed: bool) -> None:
+        super().__init__()
+        self.confirmed = confirmed
+
+    def interrupt_requires_confirmation(self) -> bool:
+        return True
+
+    async def interrupt_session(self, session_key: str) -> bool:
+        del session_key
+        return self.confirmed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("confirmed", "expected_status"), [(True, 204), (False, 503)])
+async def test_interrupt_response_requires_confirmed_executor_stop(
+    confirmed: bool, expected_status: int
+) -> None:
+    """A harness that requires stop proof returns an error when it cannot confirm."""
+    import asyncio as _aio
+
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+
+    executor = _ConfirmedStopExecutor(confirmed)
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk")
+    adapter._executor = executor  # type: ignore[assignment]
+    ctx = TurnContext(response_id="resp_1", event_queue=_aio.Queue(), cancelled=_aio.Event())
+    adapter._in_flight["resp_1"] = ctx
+
+    response = await adapter._handle_interrupt_event()
+
+    assert response.status_code == expected_status
+    assert ctx.cancelled.is_set() is confirmed
+
+
+@pytest.mark.asyncio
+async def test_confirmed_already_finished_turn_is_not_cancelled() -> None:
+    """Natural completion reaches the runner without cancelling the turn context."""
+    import asyncio as _aio
+
+    from omnigent.inner.executor import InterruptOutcome
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+
+    class _FinishedStop(_ConfirmedStopExecutor):
+        async def interrupt_session_outcome(self, session_key: str) -> InterruptOutcome:
+            return InterruptOutcome.ALREADY_FINISHED
+
+    executor = _FinishedStop(True)
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk")
+    adapter._executor = executor
+    ctx = TurnContext(response_id="resp_1", event_queue=_aio.Queue(), cancelled=_aio.Event())
+    adapter._in_flight["resp_1"] = ctx
+
+    response = await adapter._handle_interrupt_event()
+
+    assert response.status_code == 200
+    assert not ctx.cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_confirmation_required_does_not_cancel_context_before_stop() -> None:
+    """An RPC failure must not mark the active response cancelled prematurely."""
+    import asyncio as _aio
+
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+
+    reached, release = _aio.Event(), _aio.Event()
+
+    class _BlockedStop(_ConfirmedStopExecutor):
+        async def interrupt_session(self, session_key: str) -> bool:
+            reached.set()
+            await release.wait()
+            return False
+
+    executor = _BlockedStop(False)
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk")
+    adapter._executor = executor
+    ctx = TurnContext(response_id="resp_1", event_queue=_aio.Queue(), cancelled=_aio.Event())
+    adapter._in_flight["resp_1"] = ctx
+    task = _aio.create_task(adapter._handle_interrupt_event())
+    await reached.wait()
+    assert not ctx.cancelled.is_set()
+    release.set()
+    assert (await task).status_code == 503
+    assert not ctx.cancelled.is_set()
 
 
 # Usage that an interrupted native turn reports as it ends, e.g. the Claude CLI's final result.
@@ -3903,6 +4174,70 @@ async def test_turn_failing_after_later_unconfirmed_interrupt_reaps_only_its_exe
     second_task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await second_task
+
+
+class _BlockedTurnExecutor(Executor):
+    """Executor whose turns run until cancelled, recording interrupts and closes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.turns_started = 0
+        self.interrupted: list[str] = []
+        self.closed: list[str] = []
+
+    async def run_turn(self, messages, tools, system_prompt, config=None):  # type: ignore[override]
+        self.turns_started += 1
+        await asyncio.Event().wait()
+        yield TurnComplete(response=None)
+
+    async def interrupt_session(self, session_key: str) -> bool:
+        self.interrupted.append(session_key)
+        return True
+
+    async def close_session(self, session_key: str) -> None:
+        self.closed.append(session_key)
+
+
+@pytest.mark.asyncio
+async def test_earlier_turn_ending_abnormally_leaves_a_later_turn_its_executor() -> None:
+    """
+    An earlier turn that unwinds after a later turn started does not reap their executor.
+
+    After an interrupt the next message starts a turn while the interrupted one unwinds.
+    """
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    executor = _BlockedTurnExecutor()
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk")
+
+    async def start_turn(response_id: str, turns_started: int) -> asyncio.Task[None]:
+        ctx = TurnContext(
+            response_id=response_id, event_queue=asyncio.Queue(), cancelled=asyncio.Event()
+        )
+        adapter._in_flight[response_id] = ctx
+        task = asyncio.create_task(
+            adapter.run_turn(CreateResponseRequest(model="test-agent", input="hello"), ctx)
+        )
+        await poll_until_async(lambda: executor.turns_started == turns_started, timeout_s=5)
+        return task
+
+    earlier = await start_turn("resp_1", 1)
+    later = await start_turn("resp_2", 2)
+    earlier.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await earlier
+    cleanup = adapter._abandoned_executor_cleanup
+    if cleanup is not None:
+        await asyncio.wait_for(cleanup, timeout=5)
+
+    assert adapter._executor is executor
+    assert executor.interrupted == []
+    assert executor.closed == []
+    later.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await later
 
 
 @pytest.mark.asyncio
@@ -4698,6 +5033,7 @@ async def test_safety_check_retry_reaches_the_turn_as_a_tool_retry_event() -> No
 
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor, _ClaudeClientState
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import _format_sse_event
     from omnigent.server.schemas import RetryEvent
     from omnigent.spec.types import RetryPolicy
 
@@ -4732,6 +5068,24 @@ async def test_safety_check_retry_reaches_the_turn_as_a_tool_retry_event() -> No
     )
     assert event.error.code == "safety_check_unavailable"
     assert "safety check" in event.error.message
+    # The web retry indicator keys its safety-check state off this exact frame.
+    frame = _format_sse_event(event).decode()
+    header, data_line, *_ = frame.split("\n")
+    assert header == "event: response.retry"
+    assert json.loads(data_line.removeprefix("data: ")) == {
+        "type": "response.retry",
+        "source": "tool",
+        "tool_name": "mcp__omnigent__sys_os_read",
+        "attempt": 2,
+        "max_attempts": 4,
+        "delay_seconds": event.delay_seconds,
+        "error": {
+            "code": "safety_check_unavailable",
+            "message": "Waiting for Claude Code's auto-mode safety check to approve "
+            "mcp__omnigent__sys_os_read; the check is temporarily unavailable "
+            "(for example, rate limited).",
+        },
+    }
 
 
 @pytest.mark.asyncio

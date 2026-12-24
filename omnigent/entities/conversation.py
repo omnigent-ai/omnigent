@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -357,12 +358,31 @@ class StartupInputOptions(BaseModel):
     scheduled_run: ScheduledRunLogContext | None = None
     #: What sent the input without anyone typing it, e.g. ``"ticket_update"``.
     automatic: str | None = None
+    #: Server-owned person provenance, excluded from retry identity.
+    user_authored: SkipJsonSchema[bool] = False
     #: Server-only cap retained with a forwarded input, never copied from client options.
     factory_level_cap: SkipJsonSchema[int | None] = None
+    factory_source_session_id: SkipJsonSchema[str | None] = None
+    factory_delivery: SkipJsonSchema[bool] = False
 
 
 # Longest message phase or origin label kept, e.g. Codex ``"partial_answer"``.
 _MAX_MESSAGE_LABEL_LENGTH = 64
+
+# Origin the server stamps on user messages a runner posts (e.g. sub-agent wake
+# notices). Only runner posts may carry it; the events route refuses it otherwise.
+RUNTIME_MESSAGE_ORIGIN = "runtime"
+
+
+def without_runtime_origin(data: Any) -> Any:
+    """Drop the server-only runtime origin from client-supplied item data.
+
+    Paths that replay transcripts (imports, seeded items, transcript mirrors)
+    strip it rather than refusing it, so exported sessions still import.
+    """
+    if isinstance(data, Mapping) and data.get("origin") == RUNTIME_MESSAGE_ORIGIN:
+        return {key: value for key, value in data.items() if key != "origin"}
+    return data
 
 
 def message_label(label: object) -> str | None:
@@ -537,11 +557,13 @@ class FunctionCallOutputData(BaseModel):
         e.g. ``"call_abc123"``.
     :param output: The tool's string result.
     :param subagent_return_id: Native task id of an explicitly completed child.
+    :param cancelled: Whether the tool was interrupted before completing.
     """
 
     call_id: str
     output: str
     subagent_return_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    cancelled: bool | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ErrorData(BaseModel):
@@ -730,6 +752,13 @@ class NativeToolData(BaseModel):
     """
 
     item: dict[str, Any]
+
+    @field_validator("item")
+    @classmethod
+    def reject_framework_blocks(cls, item: dict[str, Any]) -> dict[str, Any]:
+        """Replayed as-is, so it can't carry the notice blocks only the server writes."""
+        reject_authored_framework_notices(item)
+        return item
 
 
 class ResourceEventData(BaseModel):

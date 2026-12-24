@@ -1031,9 +1031,9 @@ const PAGE_SCRIPT = `
           v.updated_at ? h("span", { class: "muted small-text" }, "· updated " + rel(v.updated_at)) : null),
         h("h2", { style: "margin-top:6px" }, v.title),
         v.description ? md(v.description, "sub") : null),
-      stepper(v.stage),
+      climbing ? null : stepper(v.stage),
       climbing ? renderClimbing(c) : renderPre(c),
-      otherSuggestions(),
+      climbing ? null : otherSuggestions(),
     ];
   }
   function evidenceCard(v) {

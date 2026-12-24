@@ -349,6 +349,37 @@ async def _ping_health(client) -> None:  # type: ignore[no-untyped-def]
     assert response.json() == {"status": "ok"}
 
 
+@pytest.mark.parametrize(
+    ("mode", "preapproved"),
+    [(None, True), ("bypassPermissions", True), ("plan", False), ("unknown", False)],
+)
+async def test_registered_sdk_mode_uses_the_spawn_environment(
+    manager: HarnessProcessManager,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str | None,
+    preapproved: bool,
+) -> None:
+    # The lightweight worker exercises the real launcher without starting a model session.
+    monkeypatch.setitem(_HARNESS_MODULES, "claude-sdk", _TEST_HARNESS_MODULE)
+    key = "HARNESS_CLAUDE_SDK_PERMISSION_MODE"
+    monkeypatch.delenv(key, raising=False)
+    if mode == "plan":
+        monkeypatch.setenv(key, mode)
+    await manager.start()
+    try:
+        env = {key: mode} if mode and mode != "plan" else {}
+        client = await manager.get_client("conv_sdk", "claude-sdk", env=env)
+        monkeypatch.setenv(key, "default" if preapproved else "auto")
+        assert manager.claude_sdk_preapproved("conv_sdk", client) is preapproved
+        await manager.release("conv_sdk")
+        assert not manager.claude_sdk_preapproved("conv_sdk", client)
+        replacement = await manager.get_client("conv_sdk", "claude-sdk", env={key: "auto"})
+        assert manager.claude_sdk_preapproved("conv_sdk", replacement)
+        assert not manager.claude_sdk_preapproved("conv_sdk", client)
+    finally:
+        await manager.shutdown()
+
+
 @pytest.mark.parametrize("removed_directory", [None, "instance", "root"])
 async def test_get_client_spawns_and_serves(
     manager: HarnessProcessManager,
@@ -828,12 +859,7 @@ async def test_get_client_respawns_after_crash(
             assert await manager.get_client("conv_a", _TEST_HARNESS_NAME) is client
             assert manager.has_active_turn("conv_a")
         os.kill(original_pid, signal.SIGKILL)
-        # Wait for the OS to mark the process dead so the next
-        # get_client's ``returncode`` check sees it.
-        for _ in range(40):
-            if not _pid_alive(original_pid):
-                break
-            await asyncio.sleep(0.05)
+        await asyncio.wait_for(manager._entries["conv_a"].process.wait(), timeout=2.0)
         # Now get_client should detect the corpse and respawn.
         new_client = await manager.get_client("conv_a", _TEST_HARNESS_NAME)
         new_pid = (await new_client.get("/pid")).json()["pid"]
@@ -1298,6 +1324,62 @@ async def test_get_client_seeds_model_and_reuses_without_respawn(
         pid_second = (await client_second.get("/pid")).json()["pid"]
         # Same PID proves no respawn happened on the second identical call.
         assert pid_second == pid_first
+    finally:
+        await manager.shutdown()
+
+
+async def test_get_client_respawns_when_the_genie_permission_mode_changes(
+    manager: HarnessProcessManager,
+) -> None:
+    """A Genie mode is fixed at spawn, so a later turn with another mode respawns.
+
+    Without this, a launch-args change or a catch-up turn would keep the first
+    spawn's mode for the harness's whole life.
+    """
+    mode_key = "HARNESS_GENIE_PERMISSION_MODE"
+    await manager.start()
+    try:
+        await manager.get_client("conv_a", "genie", env={mode_key: "ask-for-approval"})
+        first = manager._entries["conv_a"]
+
+        await manager.get_client("conv_a", "genie", env={mode_key: "ask-for-approval"})
+        assert manager._entries["conv_a"] is first
+
+        await manager.get_client("conv_a", "genie", env={mode_key: "full-access"})
+        assert manager._entries["conv_a"] is not first
+        assert manager._entries["conv_a"].permission_identity == ("full-access", False)
+    finally:
+        await manager.shutdown()
+
+
+async def test_get_client_respawns_genie_when_an_automation_continues_the_session(
+    manager: HarnessProcessManager,
+) -> None:
+    """Genie decides at spawn whether Approve for me without a reviewer asks or refuses.
+
+    An automation that continues a live interactive session in the same mode must get a
+    Genie that refuses: the warm one would send its approvals to a person nobody is.
+    """
+    mode_key = "HARNESS_GENIE_PERMISSION_MODE"
+    source_key = "OMNIGENT_EXECUTION_SOURCE"
+    await manager.start()
+    try:
+        await manager.get_client(
+            "conv_a", "genie", env={mode_key: "approve-for-me", source_key: "interactive"}
+        )
+        interactive = manager._entries["conv_a"]
+
+        # A source that isn't an automation's changes nothing Genie reads.
+        await manager.get_client(
+            "conv_a", "genie", env={mode_key: "approve-for-me", source_key: "unknown"}
+        )
+        assert manager._entries["conv_a"] is interactive
+
+        await manager.get_client(
+            "conv_a", "genie", env={mode_key: "approve-for-me", source_key: "automation"}
+        )
+        assert manager._entries["conv_a"] is not interactive
+        assert manager._entries["conv_a"].permission_identity == ("approve-for-me", True)
     finally:
         await manager.shutdown()
 

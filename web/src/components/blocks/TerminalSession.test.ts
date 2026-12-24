@@ -385,12 +385,40 @@ describe("terminalKeyEventPayload", () => {
   });
 
   it("maps macOS Cmd line shortcuts to their readline control bytes", () => {
-    // WHY: Option+key works because xterm encodes Alt as ESC-prefixes, but
-    // Cmd (metaKey) combos reach neither xterm nor the PTY — native-terminal
+    // WHY: Cmd (metaKey) combos reach neither xterm nor the PTY — native-terminal
     // line editing (delete to start / home / end) silently did nothing.
     expect(terminalKeyEventPayload(keyEvent({ key: "Backspace", metaKey: true }))).toBe("\x15");
     expect(terminalKeyEventPayload(keyEvent({ key: "ArrowLeft", metaKey: true }))).toBe("\x01");
     expect(terminalKeyEventPayload(keyEvent({ key: "ArrowRight", metaKey: true }))).toBe("\x05");
+  });
+
+  it("moves a word on macOS Option+Left/Right, as Ghostty and iTerm send ESC b and ESC f", () => {
+    // xterm.js encodes Option+Left as ESC [1;3D, which a default zsh or bash prompt doesn't bind.
+    const mac = true;
+    expect(terminalKeyEventPayload(keyEvent({ key: "ArrowLeft", altKey: true }), mac)).toBe(
+      "\x1bb",
+    );
+    expect(terminalKeyEventPayload(keyEvent({ key: "ArrowRight", altKey: true }), mac)).toBe(
+      "\x1bf",
+    );
+  });
+
+  it("leaves Option+arrows with another modifier, and Alt+arrows off macOS, to xterm", () => {
+    const mac = true;
+    // Option+Shift+Left/Right move a workspace tab; Option+Up/Down have no word meaning.
+    for (const init of [
+      { key: "ArrowLeft", altKey: true, shiftKey: true },
+      { key: "ArrowRight", altKey: true, ctrlKey: true },
+      { key: "ArrowUp", altKey: true },
+      { key: "ArrowDown", altKey: true },
+    ]) {
+      expect(terminalKeyEventPayload(keyEvent(init), mac)).toBeNull();
+    }
+    // Linux and Windows terminals send the modified cursor key, as xterm.js does.
+    expect(terminalKeyEventPayload(keyEvent({ key: "ArrowLeft", altKey: true }), false)).toBeNull();
+    expect(
+      terminalKeyEventPayload(keyEvent({ key: "ArrowRight", altKey: true }), false),
+    ).toBeNull();
   });
 
   it("keeps browser-owned Cmd combos off the mapping", () => {
@@ -902,6 +930,45 @@ describe("TerminalSession", () => {
     session.dispose();
   });
 
+  it("gives emoji the two columns tmux and the TUIs give them, so redraws line up", async () => {
+    // tmux holds the pane at these widths and the TUI positions its redraws by them.
+    const { socket, session } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    const widths = (texts: string[]) =>
+      Promise.all(
+        texts.map(
+          (text) =>
+            new Promise<[string, number]>((resolve) => {
+              term.write(`\x1b[H\x1b[2K${text}`, () => resolve([text, term.buffer.active.cursorX]));
+            }),
+        ),
+      );
+    // Widths tmux 3.6a reports through #{cursor_x}, including VS16, skin tone, flag and ZWJ.
+    const wide = ["😀", "✅", "⚡", "⚠️", "❤️", "👍🏽", "🇮🇳", "👨‍👩‍👧", "中"];
+    expect(await widths(wide)).toEqual(wide.map((text) => [text, 2]));
+    const narrow = ["a", "é", "─", "❯", "⏺"];
+    expect(await widths(narrow)).toEqual(narrow.map((text) => [text, 1]));
+
+    // A status update that moves to its column and rewrites the value in place.
+    await new Promise<void>((resolve) => {
+      term.write("\x1b[H\x1b[2K😀✅⚡ status: idle\x1b[1;16Hbusy", resolve);
+    });
+    expect(session.readScreen().rows[0].trimEnd()).toBe("😀✅⚡ status: busy");
+
+    // Pane output frames can end inside a cluster, so send one code point per frame.
+    for (const codePoint of "\x1b[H\x1b[2K⚠️❤️👍🏽🇮🇳👨‍👩‍👧 status: idle\x1b[1;20Hbusy") {
+      const bytes = new TextEncoder().encode(codePoint);
+      const data = new ArrayBuffer(bytes.length);
+      new Uint8Array(data).set(bytes);
+      socket.emit("message", { data });
+    }
+    await new Promise<void>((resolve) => {
+      term.write("", resolve);
+    });
+    expect(session.readScreen().rows[0].trimEnd()).toBe("⚠️❤️👍🏽🇮🇳👨‍👩‍👧 status: busy");
+    session.dispose();
+  });
+
   describe("pasteCommand", () => {
     function inputFrames(socket: FakeWebSocket) {
       return socket.sent.flatMap((frame) =>
@@ -926,6 +993,22 @@ describe("TerminalSession", () => {
       socket.close();
       session.pasteCommand("pwd", onResult);
       expect(inputFrames(socket)).toHaveLength(1);
+      session.dispose();
+    });
+
+    it("presses Enter after the paste when submitting", async () => {
+      const { socket, session } = makeSession();
+      const term = (session as unknown as { term: Terminal }).term;
+      const onResult = vi.fn();
+      socket.open();
+      session.pasteCommand("pwd\n", onResult, { submit: true });
+      expect(inputFrames(socket)).toEqual(["pwd", "\r"]);
+      session.pasteCommand("printf hello\npwd", onResult, { submit: true });
+      await new Promise<void>((resolve) => {
+        term.write("\x1b[?2004h", resolve);
+      });
+      expect(inputFrames(socket).slice(2)).toEqual(["\x1b[200~printf hello\rpwd\x1b[201~", "\r"]);
+      expect(onResult).toHaveBeenCalledTimes(2);
       session.dispose();
     });
 

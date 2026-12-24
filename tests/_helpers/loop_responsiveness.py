@@ -15,7 +15,8 @@ The probe issues one call at a time from its own thread, so a loop stall of S
 seconds shows up as one sample of roughly S seconds. Each call's timeout is far
 above any threshold, so a stalled server yields a slow sample, not a lost one.
 The client never times the server's internals: what it measures is what a user
-waiting on the same request would see.
+waiting on the same request would see. An :func:`out_of_process_probe` records
+REST timings with a separate GIL and heap to distinguish client-side pauses.
 """
 
 from __future__ import annotations
@@ -23,14 +24,20 @@ from __future__ import annotations
 import inspect
 import json
 import math
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 
 import httpx
 from websockets.sync.client import ClientConnection, connect
+
+from tests._helpers.live_server import terminate_process
+from tests._helpers.polling import poll_until
 
 ProbeCall = Callable[[], None]
 
@@ -47,6 +54,11 @@ class ProbeSample:
     started: float
     latency_s: float
     error: str | None = None
+    sent: float | None = None
+    headers: float | None = None
+    body: float | None = None
+    cpu_s: float | None = None
+    gc_pauses: tuple[tuple[str, float, float], ...] = ()
 
     @property
     def finished(self) -> float:
@@ -203,6 +215,109 @@ class ResponsivenessProbe:
         return ProbeWindow(label, start, end, overlapping)
 
 
+class GCRecorder:
+    """Record collection intervals on the same monotonic clock as the samples."""
+
+    def __init__(self) -> None:
+        self.pauses: list[tuple[str, float, float]] = []
+        self.started = 0.0
+
+    def __call__(self, phase: str, info: dict[str, int]) -> None:
+        now = time.monotonic()
+        if phase == "start":
+            self.started = now
+        else:
+            self.pauses.append((f"GC gen{info['generation']}", self.started, now))
+
+
+# Neither the isolated probe nor a pinned server can import checkout helpers.
+GC_BOOTSTRAP = "import gc, time\n" + inspect.getsource(GCRecorder)
+_OUT_OF_PROCESS_PROBE = (
+    GC_BOOTSTRAP
+    + """
+import http.client
+import json
+import select
+import sys
+from urllib.parse import urlsplit
+
+url = urlsplit(sys.argv[1])
+connection_type = (
+    http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+)
+connection = connection_type(url.hostname, url.port, timeout=60)
+recorder = GCRecorder()
+gc.callbacks.append(recorder)
+with open(sys.argv[2], "w", buffering=1) as output:
+    while True:
+        recorder.pauses.clear()
+        sent = headers = body = None
+        cpu_start = time.process_time()
+        started = time.monotonic()
+        error = None
+        try:
+            connection.request("GET", url.path or "/")
+            sent = time.monotonic()
+            response = connection.getresponse()
+            headers = time.monotonic()
+            response.read()
+            body = time.monotonic()
+            if response.status != 200:
+                error = f"HTTP {response.status}"
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"[:300]
+            connection.close()
+        latency = time.monotonic() - started
+        cpu = time.process_time() - cpu_start
+        output.write(json.dumps(dict(
+            started=started, latency_s=latency, error=error, sent=sent, headers=headers,
+            body=body, cpu_s=cpu, gc_pauses=recorder.pauses,
+        )) + "\\n")
+        if select.select([sys.stdin], [], [], float(sys.argv[3]))[0]:
+            break
+connection.close()
+"""
+)
+
+
+@contextmanager
+def out_of_process_probe(
+    url: str, output: Path, *, interval_s: float = 0.025
+) -> Iterator[list[ProbeSample]]:
+    """Probe a REST URL independently of pytest; populate samples on context exit.
+
+    Wait for the first completed call before yielding. Closing stdin stops the
+    child after its current call, retaining samples that outlast the load window.
+    """
+    # 25 ms gaps still catch any block over ~75 ms; shorter ones may fall between requests.
+    samples: list[ProbeSample] = []
+    with subprocess.Popen(
+        [sys.executable, "-I", "-c", _OUT_OF_PROCESS_PROBE, url, str(output), str(interval_s)],
+        stdin=subprocess.PIPE,
+    ) as process:
+        try:
+            poll_until(
+                lambda: (
+                    (output.exists() and output.stat().st_size > 0) or process.poll() is not None
+                ),
+                timeout_s=65,
+                interval_s=0.01,
+            )
+            assert process.poll() is None, f"probe subprocess exited: {process.returncode}"
+            yield samples
+        finally:
+            assert process.stdin is not None
+            process.stdin.close()
+            try:
+                process.wait(timeout=65)
+            finally:
+                terminate_process(process)
+            for line in output.read_text().splitlines():
+                record = json.loads(line)
+                record["gc_pauses"] = tuple(map(tuple, record["gc_pauses"]))
+                samples.append(ProbeSample(**record))
+
+
 def assert_responsive(window: ProbeWindow, *, max_latency_s: float, min_samples: int) -> None:
     """Fail unless the probe stayed fast for the whole window.
 
@@ -215,12 +330,15 @@ def assert_responsive(window: ProbeWindow, *, max_latency_s: float, min_samples:
     """
     assert not window.errors, f"probe calls failed during {window.label!r}\n{window.describe()}"
     # A stall also starves the call count, so report it as the stall it is.
-    assert window.max_s <= max_latency_s, (
-        f"server stalled for {window.max_s:.2f}s (limit {max_latency_s:.2f}s) during "
-        f"{window.label!r}\n{window.describe()}"
-    )
-    assert len(window.samples) >= min_samples, (
-        f"only {len(window.samples)} probe calls overlapped {window.label!r}; "
+    if window.samples:
+        assert window.max_s <= max_latency_s, (
+            f"server stalled for {window.max_s:.2f}s (limit {max_latency_s:.2f}s) during "
+            f"{window.label!r}\n{window.describe()}"
+        )
+    assert window.samples and len(window.samples) >= min_samples, (
+        f"probe recorded no samples during {window.label!r}"
+        if not window.samples
+        else f"only {len(window.samples)} probe calls overlapped {window.label!r}; "
         f"expected at least {min_samples}\n{window.describe()}"
     )
 

@@ -12,7 +12,6 @@ import {
   DEFAULT_PAGE_DISPLAY,
   effectivePageSort,
   pageSortAvailable,
-  githubAvatarUrl,
   groupPageRows,
   initials,
   isDefaultDisplay,
@@ -393,12 +392,17 @@ describe("pageStatus", () => {
       ["approved", "approved", "approved"],
       ["changes_requested", "changes_requested", "changes-requested"],
       ["review_requested", "review_required", "review-requested"],
+      ["review_required", "review_required", "review-requested"],
     ] as const) {
       expect(status(entry({ review })).meaning).toBe(meaning);
       expect(status(entry({ mergeReadinessView: readiness(readinessStatus) })).meaning).toBe(
         meaning,
       );
     }
+    expect(status(entry({ review: "review_required" }))).toMatchObject({
+      label: "Review Required",
+      tone: "warning",
+    });
   });
 
   it("names every page state's meaning, so each draws its own icon", () => {
@@ -506,16 +510,6 @@ describe("pageCi", () => {
 });
 
 describe("avatars", () => {
-  it("reads GitHub's public picture only for github.com logins", () => {
-    expect(githubAvatarUrl("ada-l", "github.com")).toBe(
-      "https://avatars.githubusercontent.com/ada-l?s=64",
-    );
-    expect(githubAvatarUrl("ada", "github.example.com")).toBeUndefined();
-    expect(githubAvatarUrl("ada", null)).toBeUndefined();
-    expect(githubAvatarUrl("renovate[bot]", "github.com")).toBeUndefined();
-    expect(githubAvatarUrl("org/team", "github.com")).toBeUndefined();
-  });
-
   it.each([
     ["Ada Lovelace", "AL"],
     ["olaf-geirsson_data", "OG"],

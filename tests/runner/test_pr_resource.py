@@ -712,3 +712,140 @@ def test_the_github_facet_loads_without_the_panel_module() -> None:
     )
 
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("stamp", "on"),
+    [
+        (None, True),
+        (True, True),
+        ("true", True),
+        ("1", True),
+        (False, False),
+        ("false", False),
+        ("False", False),
+        ("0", False),
+    ],
+)
+def test_the_read_budget_scope_is_on_unless_the_server_says_off(stamp: object, on: bool) -> None:
+    assert pr_resource.github_read_budget_on() is True
+    with pr_resource.github_read_budget_scope(stamp):
+        assert pr_resource.github_read_budget_on() is on
+    # Work no request started follows the last stamp a request brought; an older server's
+    # unstamped request leaves it as it was.
+    assert pr_resource.github_read_budget_on() is (True if stamp is None else on)
+
+
+def test_work_outside_a_request_follows_the_last_stamp() -> None:
+    with pr_resource.github_read_budget_scope(False):
+        pass
+    assert pr_resource.github_read_budget_on() is False
+    with pr_resource.github_read_budget_scope(None):
+        # An older server's request is on, whatever came before.
+        assert pr_resource.github_read_budget_on() is True
+    assert pr_resource.github_read_budget_on() is False
+    with pr_resource.github_read_budget_scope("true"):
+        pass
+    assert pr_resource.github_read_budget_on() is True
+
+
+@pytest.mark.parametrize(
+    ("path", "query", "on"),
+    [
+        ("/v1/sessions/s/resources/github", b"", True),
+        ("/v1/sessions/s/resources/github", b"pr_url=x&github_read_budget=false", False),
+        ("/v1/sessions/s/resources/github/changes", b"github_read_budget=true", True),
+        # Only GitHub resource requests take the stamp.
+        ("/v1/sessions/s/resources/files", b"github_read_budget=false", True),
+    ],
+    ids=["older-server", "off", "on", "not-github"],
+)
+async def test_the_runner_serves_each_github_request_under_its_read_budget_stamp(
+    path: str, query: bytes, on: bool
+) -> None:
+    from omnigent.runner.resource_routes import _GitHubReadBudget
+    from omnigent.runner.slow_io import run_provider_cli
+
+    seen: list[bool] = []
+
+    async def route(_scope: object, _receive: object, _send: object) -> None:
+        # The route runs gh on a worker thread, which must see the stamp too.
+        seen.append(await run_provider_cli(pr_resource.github_read_budget_on))
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request"}
+
+    async def send(_message: object) -> None:
+        return None
+
+    scope = {"type": "http", "path": path, "query_string": query}
+    await _GitHubReadBudget(route)(scope, receive, send)  # type: ignore[arg-type]
+    assert seen == [on]
+
+
+@pytest.mark.parametrize(
+    ("query", "on"),
+    [
+        (b"github_read_budget=true", False),
+        (b"github_read_budget=true&github_etag_reads=true", True),
+        (b"github_etag_reads=true", True),
+        (b"github_read_budget=false&github_etag_reads=true", False),
+        (b"github_read_budget=true&github_etag_reads=false", False),
+    ],
+    ids=["older-server", "on", "budget-unstamped", "budget-off", "off"],
+)
+async def test_the_runner_serves_each_github_request_under_its_etag_reads_stamp(
+    query: bytes, on: bool
+) -> None:
+    from omnigent.runner import github_etag_reads
+    from omnigent.runner.resource_routes import _GitHubReadBudget
+    from omnigent.runner.slow_io import run_provider_cli
+
+    seen: list[bool] = []
+
+    async def route(_scope: object, _receive: object, _send: object) -> None:
+        seen.append(await run_provider_cli(github_etag_reads.enabled))
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request"}
+
+    async def send(_message: object) -> None:
+        return None
+
+    scope = {"type": "http", "path": "/v1/sessions/s/resources/github", "query_string": query}
+    await _GitHubReadBudget(route)(scope, receive, send)  # type: ignore[arg-type]
+    assert seen == [on]
+    assert github_etag_reads.enabled() is False
+
+
+@pytest.mark.parametrize(("method", "forgets"), [("GET", False), ("POST", True), ("DELETE", True)])
+async def test_a_github_write_through_the_runner_drops_kept_etag_reads(
+    method: str, forgets: bool
+) -> None:
+    from omnigent.runner import github_etag_reads
+    from omnigent.runner.resource_routes import _GitHubReadBudget
+
+    github_etag_reads.forget_all()
+    read = github_etag_reads.Pass((_ETAG_PR, ""), github_etag_reads.generation(), None, {}, None)
+    github_etag_reads.keep(read, {"number": 7}, "a" * 40)
+
+    async def route(_scope: object, _receive: object, _send: object) -> None:
+        return None
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request"}
+
+    async def send(_message: object) -> None:
+        return None
+
+    scope = {
+        "type": "http",
+        "method": method,
+        "path": "/v1/sessions/s/resources/github/labels",
+        "query_string": b"github_read_budget=true&github_etag_reads=true",
+    }
+    await _GitHubReadBudget(route)(scope, receive, send)  # type: ignore[arg-type]
+    assert (not github_etag_reads._kept) is forgets
+
+
+_ETAG_PR = "https://github.com/example/app/pull/7"

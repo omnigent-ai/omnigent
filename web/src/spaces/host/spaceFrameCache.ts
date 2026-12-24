@@ -241,15 +241,20 @@ export function sameSpaceViewer(left: SpaceViewer, right: SpaceViewer): boolean 
 /**
  * The content of a kept frame of `space` whose page this viewer has used, with the access they
  * have now. Its place shows that page again, with what they typed, and asks before a newer
- * revision replaces it.
+ * revision replaces it. A project's Home has pages of its own: `ticketsProjectId` names the Home
+ * asking, and a place outside one leaves it out.
  */
-export function usedSpaceFrameContent(space: SpaceViewer): SpaceFrameProps["content"] | undefined {
+export function usedSpaceFrameContent(
+  space: SpaceViewer,
+  ticketsProjectId?: string,
+): SpaceFrameProps["content"] | undefined {
   return records.find(
     (record) =>
       !record.shown &&
       !record.stopped &&
       record.used &&
       record.spaceId === space.id &&
+      record.props.ticketsProject?.id === ticketsProjectId &&
       sameSpaceViewer(record.props.app, space),
   )?.props.content;
 }

@@ -76,11 +76,17 @@ Additive fields:
   may be null.
 - ``pr`` may carry ``labels`` of ``{name, color, description}``; ``color`` is six
   lowercase hex digits or null, and ``description`` may be null.
+- ``pr`` may carry ``projects`` of ``{title, status}``, where ``status`` may be null, and
+  ``milestone``, null when unset, else ``{title, due_on, url}`` with nullable ``due_on``
+  and ``url``. Each is omitted when the provider or its CLI cannot report it.
 - ``pr`` may carry ``merge_state_status``, GitHub's ``mergeStateStatus`` (e.g.
   ``"CLEAN"``, ``"BLOCKED"``, ``"UNKNOWN"``) or null, and ``auto_merge``, null
   when auto-merge is off, else ``{merge_method, enabled_by, enabled_at}`` with
   ``merge_method`` ``"MERGE"``, ``"SQUASH"``, or ``"REBASE"``. Both are omitted
   when the provider or its CLI cannot report them.
+- ``pr`` may carry ``review_decision``, GitHub's ``reviewDecision`` (``"APPROVED"``,
+  ``"CHANGES_REQUESTED"`` or ``"REVIEW_REQUIRED"``), null when no review rule applies;
+  omitted when the provider or its CLI cannot report it.
 - A changed file's ``lines_added`` and ``lines_removed`` may be null.
 - Report lookup failures in ``warnings``. Mark incomplete checks/comments with
   ``checks.partial`` / ``comments_partial``; changed files use ``has_more`` or ``warning``.
