@@ -2494,7 +2494,12 @@ async def codex_launch_models(
         (it failed or came back empty).
     """
     if launch.profile is not None:
-        return await _profile_codex_launch_models(launch.profile, reload=reload)
+        host = await asyncio.to_thread(_profile_gateway_host, launch.profile)
+        if host is None:
+            return None
+        models = await _profile_codex_launch_models(launch.profile, host, reload=reload)
+        # A workspace that serves nothing reads as no list, as it did before.
+        return models if models is not None and models.rows else None
     if reload:
         fresh = await codex_reprobed_launch_catalog(codex_path=codex_path, launch=launch)
         return CodexLaunchModels(rows=fresh, stale=False) if fresh else None
@@ -2518,7 +2523,9 @@ class _ProfileListingUnavailable(Exception):
         self.listing = listing
 
 
-async def _profile_codex_launch_models(profile: str, *, reload: bool) -> CodexLaunchModels | None:
+async def _profile_codex_launch_models(
+    profile: str, host: str, *, reload: bool
+) -> CodexLaunchModels | None:
     """
     Serve a Databricks profile's workspace listing through the shared store.
 
@@ -2526,31 +2533,36 @@ async def _profile_codex_launch_models(profile: str, *, reload: bool) -> CodexLa
     later launches read the store. A stale entry serves at once and refreshes
     in the background. A failed live listing is never stored: this launch uses
     the locally cached copy, marked as a fallback, and the next launch lists
-    the workspace again. A reload re-lists the workspace.
+    the workspace again. A reload re-lists the workspace. A successful empty
+    listing is stored as an empty list.
 
     :param profile: ``~/.databrickscfg`` profile name, e.g. ``"oss"``.
+    :param host: Workspace origin the profile's launch posts to.
     :param reload: Re-list the workspace instead of reading the store.
-    :returns: The workspace's models, default first, or ``None`` when the
-        workspace serves none, no host resolves, or a reload fails.
+    :returns: The workspace's models, default first; empty rows when it serves
+        none; ``None`` when no list could be read.
     """
     from omnigent.models import model_catalog_store
 
-    host = await asyncio.to_thread(_profile_gateway_host, profile)
-    if host is None:
-        return None
     fingerprint = model_catalog_store.fingerprint_of(profile, host)
 
-    async def _probe() -> list[_JsonObject] | None:
-        listing = await asyncio.to_thread(_databricks_servable_codex_models, host, profile)
-        if listing.cached:
-            raise _ProfileListingUnavailable(listing)
-        return _profile_model_rows(listing.ids) if listing.ids else None
+    def _probe_for(carry_fallback: bool) -> Callable[[], Awaitable[list[_JsonObject] | None]]:
+        # Only a miss can use the fallback; a refresh or reload just keeps the stored list.
+        async def _probe() -> list[_JsonObject] | None:
+            listing = await asyncio.to_thread(_databricks_servable_codex_models, host, profile)
+            if listing.failed:
+                if carry_fallback:
+                    raise _ProfileListingUnavailable(listing)
+                return None
+            return _profile_model_rows(listing.ids) if listing.ids else []
+
+        return _probe
 
     if reload:
         rows = await model_catalog_store.reprobe_catalog(
-            _PROFILE_CATALOG_HARNESS, fingerprint, _probe
+            _PROFILE_CATALOG_HARNESS, fingerprint, _probe_for(carry_fallback=False)
         )
-        return CodexLaunchModels(rows=rows, stale=False) if rows else None
+        return CodexLaunchModels(rows=rows, stale=False) if rows is not None else None
     # Read staleness and presence before ensure_catalog can start a background refresh.
     stale = await asyncio.to_thread(
         model_catalog_store.catalog_is_stale, _PROFILE_CATALOG_HARNESS, fingerprint
@@ -2562,7 +2574,7 @@ async def _profile_codex_launch_models(profile: str, *, reload: bool) -> CodexLa
     ) is not None
     try:
         rows = await model_catalog_store.ensure_catalog(
-            _PROFILE_CATALOG_HARNESS, fingerprint, _probe
+            _PROFILE_CATALOG_HARNESS, fingerprint, _probe_for(carry_fallback=not from_store)
         )
     except _ProfileListingUnavailable as unavailable:
         if not unavailable.listing.ids:
@@ -2572,7 +2584,9 @@ async def _profile_codex_launch_models(profile: str, *, reload: bool) -> CodexLa
             stale=False,
             cached_fallback=True,
         )
-    return CodexLaunchModels(rows=rows, stale=stale, from_store=from_store) if rows else None
+    if rows is None:
+        return None
+    return CodexLaunchModels(rows=rows, stale=stale, from_store=from_store)
 
 
 async def codex_profile_servable_models(profile: str) -> tuple[str, ...] | None:
@@ -2597,14 +2611,14 @@ async def codex_profile_servable_models(profile: str) -> tuple[str, ...] | None:
     if await asyncio.to_thread(
         model_catalog_store.catalog_is_stale, _PROFILE_CATALOG_HARNESS, fingerprint
     ):
-        models = await _profile_codex_launch_models(profile, reload=True)
+        models = await _profile_codex_launch_models(profile, host, reload=True)
         if models is None:
             stored = await asyncio.to_thread(
                 model_catalog_store.read_catalog, _PROFILE_CATALOG_HARNESS, fingerprint
             )
             return tuple(str(row["id"]) for row in stored or [])
     else:
-        models = await _profile_codex_launch_models(profile, reload=False)
+        models = await _profile_codex_launch_models(profile, host, reload=False)
     return tuple(str(row["id"]) for row in models.rows) if models is not None else ()
 
 
@@ -4559,26 +4573,13 @@ class DatabricksCodexModelListing:
         empty when no listing could be read.
     :param cached: Whether *ids* are ucode's cached copy, read because live
         discovery failed.
+    :param failed: Whether live discovery failed. An empty listing with this
+        unset is an authoritative answer; with it set, nothing was learned.
     """
 
     ids: tuple[str, ...] = ()
     cached: bool = False
-
-
-def databricks_profile_codex_models(profile: str) -> DatabricksCodexModelListing:
-    """
-    List the codex-servable ids a Databricks profile's workspace serves.
-
-    Reads the same listing a profile launch resolves its model from.
-
-    :param profile: ``~/.databrickscfg`` profile name, e.g. ``"oss"``.
-    :returns: The workspace's listing; its ids are empty when the profile
-        resolves no host or no listing could be read.
-    """
-    host = _profile_gateway_host(profile)
-    if not host:
-        return DatabricksCodexModelListing()
-    return _databricks_servable_codex_models(host, profile)
+    failed: bool = False
 
 
 def _profile_gateway_host(profile: str) -> str | None:
@@ -4609,7 +4610,9 @@ def _databricks_servable_codex_models(host: str, profile: str) -> DatabricksCode
     if not listing.ids:
         return listing
     return DatabricksCodexModelListing(
-        order_by_codex_catalog(listing.ids, _codex_catalog_models()), cached=listing.cached
+        order_by_codex_catalog(listing.ids, _codex_catalog_models()),
+        cached=listing.cached,
+        failed=listing.failed,
     )
 
 
@@ -4657,13 +4660,13 @@ def _databricks_listed_codex_models(host: str, profile: str) -> DatabricksCodexM
             workspace_state = read_ucode_state(host)
             if workspace_state is not None:
                 return DatabricksCodexModelListing(
-                    tuple(workspace_state.codex_models), cached=True
+                    tuple(workspace_state.codex_models), cached=True, failed=True
                 )
         except Exception:
             _logger.warning(
                 "native-codex: could not read ucode state for %r", profile, exc_info=True
             )
-    return DatabricksCodexModelListing()
+    return DatabricksCodexModelListing(failed=True)
 
 
 def build_codex_native_server(

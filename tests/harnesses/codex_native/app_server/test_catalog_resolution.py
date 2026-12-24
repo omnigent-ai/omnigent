@@ -13,7 +13,6 @@ import pytest
 
 from omnigent.harnesses.codex_native.app_server import (
     CodexLaunchModels,
-    DatabricksCodexModelListing,
     NativeCodexLaunch,
     build_codex_native_server,
     codex_launch_models,
@@ -174,25 +173,61 @@ def test_build_codex_native_server_pins_the_listed_models_without_listing(
     assert workspace.requests == []
 
 
+def _age_store_entry() -> None:
+    """Backdate the profile's stored list past its freshness budget."""
+    path = model_catalog_store.catalog_path(_PROFILE_STORE_HARNESS, _profile_fingerprint())
+    aged = path.stat().st_mtime - model_catalog_store.CATALOG_STALE_AFTER_S - 60
+    os.utime(path, (aged, aged))
+
+
 @pytest.mark.parametrize(
-    ("failing", "expected"),
+    ("failing", "served", "expected"),
     [
-        pytest.param(False, ("system.ai.gpt-5-6-sol", "system.ai.gpt-5-5"), id="relisted"),
-        pytest.param(True, ("system.ai.gpt-5-5",), id="relist-failed-serves-stored"),
+        pytest.param(
+            False,
+            ("system.ai.gpt-5-6-sol", "system.ai.gpt-5-5"),
+            ("system.ai.gpt-5-6-sol", "system.ai.gpt-5-5"),
+            id="relisted",
+        ),
+        pytest.param(False, (), (), id="relisted-empty-pins-nothing"),
+        pytest.param(True, (), ("system.ai.gpt-5-5",), id="relist-failed-serves-stored"),
     ],
 )
 async def test_profile_servable_models_relists_a_stale_store_before_pinning(
-    workspace: _Workspace, failing: bool, expected: tuple[str, ...]
+    workspace: _Workspace,
+    failing: bool,
+    served: tuple[str, ...],
+    expected: tuple[str, ...],
 ) -> None:
-    """A stale stored list is re-listed for the default pick, or kept when that fails."""
-    fingerprint = _profile_fingerprint()
-    model_catalog_store.write_catalog(_PROFILE_STORE_HARNESS, fingerprint, _GPT_5_ROWS)
-    path = model_catalog_store.catalog_path(_PROFILE_STORE_HARNESS, fingerprint)
-    aged = path.stat().st_mtime - model_catalog_store.CATALOG_STALE_AFTER_S - 60
-    os.utime(path, (aged, aged))
+    """A stale stored list is re-listed for the default pick; a failed one keeps it."""
+    model_catalog_store.write_catalog(_PROFILE_STORE_HARNESS, _profile_fingerprint(), _GPT_5_ROWS)
+    _age_store_entry()
     workspace.failing = failing
+    workspace.served = served
 
     assert await codex_profile_servable_models(_PROFILE) == expected
+    assert len(workspace.requests) == 1
+
+
+async def test_empty_listing_replaces_a_stale_entry_so_later_launches_stop_relisting(
+    workspace: _Workspace,
+) -> None:
+    """A stored empty listing ends the re-listing of a stale entry."""
+    model_catalog_store.write_catalog(_PROFILE_STORE_HARNESS, _profile_fingerprint(), _GPT_5_ROWS)
+    _age_store_entry()
+    workspace.served = ()
+
+    stale_launch = await _launch_models()
+
+    assert stale_launch is not None
+    assert (stale_launch.rows, stale_launch.stale) == (_GPT_5_ROWS, True)
+    await poll_until_async(
+        lambda: (
+            model_catalog_store.read_catalog(_PROFILE_STORE_HARNESS, _profile_fingerprint()) == []
+        )
+    )
+    assert await _launch_models() is None
+    assert await _launch_models() is None
     assert len(workspace.requests) == 1
 
 
@@ -284,62 +319,50 @@ async def test_profile_reload_relists_the_workspace_and_replaces_the_stored_list
     assert len(workspace.requests) == 2
 
 
-_LAUNCH_ROWS_GPT_6_1_FIRST = [
+_GPT_6_1_FIRST_ROWS = [
     {"id": "system.ai.gpt-6-1-sol", "model": "system.ai.gpt-6-1-sol", "isDefault": True},
     {"id": "system.ai.gpt-5-6-sol", "model": "system.ai.gpt-5-6-sol"},
-    {"id": "system.ai.glm-5-2", "model": "system.ai.glm-5-2"},
 ]
 
 
 @pytest.mark.parametrize(
-    ("live_listing", "cached_listing", "expected_rows", "stored_rows", "cached_fallback"),
+    ("served", "cached_listing", "expected_rows", "stored_rows", "cached_fallback"),
     [
         pytest.param(
-            ("system.ai.gpt-5-6-sol", "system.ai.gpt-6-1-sol", "system.ai.glm-5-2"),
-            ["system.ai.gpt-5-6-sol"],
-            _LAUNCH_ROWS_GPT_6_1_FIRST,
-            _LAUNCH_ROWS_GPT_6_1_FIRST,
+            ("system.ai.gpt-5-6-sol", "system.ai.gpt-6-1-sol"),
+            None,
+            _GPT_6_1_FIRST_ROWS,
+            _GPT_6_1_FIRST_ROWS,
             False,
             id="live",
         ),
-        pytest.param((), ["system.ai.gpt-5-6-sol"], None, None, False, id="empty-live"),
         pytest.param(
-            OSError("listing failed"),
+            (), ["system.ai.gpt-5-6-sol"], None, [], False, id="empty-live-ignores-cache"
+        ),
+        pytest.param(
+            None,
             ["system.ai.gpt-5-6-sol", "system.ai.gpt-6-1-sol"],
-            _LAUNCH_ROWS_GPT_6_1_FIRST[:2],
+            _GPT_6_1_FIRST_ROWS,
             None,
             True,
             id="cache",
         ),
-        pytest.param(OSError("listing failed"), None, None, None, False, id="no-listing"),
-        pytest.param(
-            OSError("listing failed"),
-            ValueError("bad state"),
-            None,
-            None,
-            False,
-            id="cache-unreadable",
-        ),
+        pytest.param(None, None, None, None, False, id="no-listing"),
+        pytest.param(None, ValueError("bad state"), None, None, False, id="cache-unreadable"),
     ],
 )
-async def test_databricks_profile_codex_models_reads_live_then_cached_listing(
-    tmp_path: Path,
+async def test_codex_launch_models_reads_live_then_cached_listing(
+    workspace: _Workspace,
     monkeypatch: pytest.MonkeyPatch,
-    live_listing: tuple[str, ...] | Exception,
-    cached_listing: list[str] | Exception | None,
+    served: tuple[str, ...] | None,
+    cached_listing: list[str] | ValueError | None,
     expected_rows: list[dict[str, object]] | None,
     stored_rows: list[dict[str, object]] | None,
     cached_fallback: bool,
 ) -> None:
-    """A live listing decides; a failed read serves the cached copy without storing it."""
-    from types import SimpleNamespace
-
+    """A live listing decides, even when empty; a failed read serves the cache, unstored."""
     from omnigent.harnesses.codex_native import app_server
 
-    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
-    monkeypatch.setattr(
-        app_server, "_databricks_gateway_host", Mock(return_value="https://h.example.com/")
-    )
     # Either listing comes back in the installed Codex's catalog order.
     monkeypatch.setattr(
         app_server,
@@ -349,16 +372,8 @@ async def test_databricks_profile_codex_models_reads_live_then_cached_listing(
             {"slug": "gpt-5.6-sol", "priority": 5, "visibility": "list"},
         ],
     )
-    monkeypatch.setattr(
-        "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
-        Mock(return_value=SimpleNamespace(token="tok")),
-    )
-    discover = Mock(return_value=live_listing)
-    if isinstance(live_listing, Exception):
-        discover.side_effect = live_listing
-    monkeypatch.setattr(
-        "omnigent.models.databricks_model_discovery.discover_databricks_codex_models", discover
-    )
+    workspace.failing = served is None
+    workspace.served = served or ()
     read_cached_state = Mock(return_value=None)
     if isinstance(cached_listing, Exception):
         read_cached_state.side_effect = cached_listing
@@ -366,18 +381,17 @@ async def test_databricks_profile_codex_models_reads_live_then_cached_listing(
         read_cached_state.return_value = SimpleNamespace(codex_models=cached_listing)
     monkeypatch.setattr("omnigent.onboarding.ucode_state.read_ucode_state", read_cached_state)
 
-    models = await app_server.codex_launch_models(launch=NativeCodexLaunch([], None, "prof"))
+    models = await _launch_models()
 
     assert (models.rows if models is not None else None) == expected_rows
     assert models is None or models.cached_fallback is cached_fallback
-    fingerprint = model_catalog_store.fingerprint_of("prof", "https://h.example.com")
     assert (
-        model_catalog_store.read_catalog("codex-native-databricks-profile", fingerprint)
+        model_catalog_store.read_catalog(_PROFILE_STORE_HARNESS, _profile_fingerprint())
         == stored_rows
     )
-    discover.assert_called_once_with("https://h.example.com", "tok")
-    if isinstance(live_listing, Exception):
-        read_cached_state.assert_called_once_with("https://h.example.com")
+    assert len(workspace.requests) == 1
+    if served is None:
+        read_cached_state.assert_called_once_with(_PROFILE_HOST)
     else:
         read_cached_state.assert_not_called()
 
@@ -419,20 +433,16 @@ def test_codex_catalog_models_reads_the_installed_codex(
         pytest.param(Mock(return_value=None), id="no-host"),
     ],
 )
-def test_databricks_profile_codex_models_is_empty_without_a_host(
-    monkeypatch: pytest.MonkeyPatch, gateway_host: Mock
+async def test_codex_launch_models_is_none_without_a_profile_host(
+    workspace: _Workspace, monkeypatch: pytest.MonkeyPatch, gateway_host: Mock
 ) -> None:
     """A profile whose workspace host cannot resolve has no listing to read."""
     from omnigent.harnesses.codex_native import app_server
 
     monkeypatch.setattr(app_server, "_databricks_gateway_host", gateway_host)
-    discover = Mock(side_effect=AssertionError("no host means no listing"))
-    monkeypatch.setattr(
-        "omnigent.models.databricks_model_discovery.discover_databricks_codex_models", discover
-    )
 
-    assert app_server.databricks_profile_codex_models("prof") == DatabricksCodexModelListing()
-    discover.assert_not_called()
+    assert await _launch_models() is None
+    assert workspace.requests == []
 
 
 def test_resolve_databricks_codex_model_matches_servable_ids(

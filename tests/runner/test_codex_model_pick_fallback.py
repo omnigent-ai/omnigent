@@ -1431,3 +1431,23 @@ async def test_fresh_stored_profile_list_is_confirmed_once_before_retiring_a_pic
     else:
         assert harness.resets == [{"expected_model_override": pick}]
     harness.probe.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_builder_lists_live_when_the_override_path_listing_raises(
+    codex_launch_harness: _LaunchHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A raised override-path listing leaves the builder to list the workspace itself."""
+    harness = codex_launch_harness
+    harness.routing["databricks_profile"] = True
+    harness.snapshot["model_override"] = _RETIRED_PICK
+
+    async def raising_listing(**_kwargs: Any) -> None:
+        raise RuntimeError("listing unavailable")
+
+    monkeypatch.setattr(codex_app, "codex_launch_models", raising_listing)
+
+    await harness.launch()
+
+    assert harness.builds[0]["servable_models"] is None

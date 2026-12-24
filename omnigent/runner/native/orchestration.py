@@ -6006,6 +6006,7 @@ async def _auto_create_codex_terminal(
     # shared config never governs it. Profile shapes resolve their default when built.
     # Whether this launch already listed its profile's models, and the result, for the builder.
     _profile_listing_attempted = False
+    _profile_listing_raised = False
     _launch_models = None
     if codex_binding is None and (
         launch_config.model_override
@@ -6029,13 +6030,14 @@ async def _auto_create_codex_terminal(
                     terminal_launch_args=_codex_terminal_args,
                 )
             # The list and any reload must use this session's provider.
-            _profile_listing_attempted = (
-                _catalog_launch is not None and _catalog_launch.profile is not None
-            )
             _launch_models = await codex_launch_models(
                 codex_path=_codex_cli_path, launch=_catalog_launch
             )
+            _profile_listing_attempted = (
+                _catalog_launch is not None and _catalog_launch.profile is not None
+            )
         except Exception:  # discovery must not prevent a launch
+            _profile_listing_raised = True
             _logger.warning(
                 "codex launch model list unavailable for session=%s",
                 session_id,
@@ -6466,7 +6468,8 @@ async def _auto_create_codex_terminal(
     # The builder takes its profile's ids without listing the workspace again: reuse
     # the override path's listing when it ran, else read the shared store.
     _servable_models: tuple[str, ...] | None = None
-    if _codex_launch.profile is not None:
+    # A failed override-path listing leaves the builder to list live, as before.
+    if _codex_launch.profile is not None and not _profile_listing_raised:
         if _profile_listing_attempted and _launch_models is None:
             _servable_models = ()
         elif (
