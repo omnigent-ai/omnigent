@@ -427,12 +427,6 @@ def _check_identity_settings(session: Session, project_id: str, settings: dict[s
     if RETIRED_SETTING in settings:
         settings[RETIRED_SETTING] = validate_retired_roles(settings[RETIRED_SETTING])
     present = set(identity_ids(session, project_id))
-    for identity_id in extras:
-        identity = get_envelope_row(
-            session, SqlProjectIdentity, (current_workspace_id(), project_id, identity_id)
-        )
-        if identity is not None and identity.created_by_session_id is not None:
-            raise _invalid("Extra reviewers must be identities created by a person")
     retired = retired_identities(settings)
     named = set(retired) | reviewers | ({router} if router else set())
     if named - present:
