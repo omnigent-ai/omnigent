@@ -15,14 +15,15 @@ import {
   type TicketSignOffs,
 } from "@/lib/factoryApi";
 
-/** The keys the sign-off POST accepts; any other requirement stays read-only here. */
-const SIGN_OFF_KEY = /^(product-ok|risk-ok|[0-9a-f]{32})$/;
-
 function signable(requirement: TicketSignOffs["pending"][number]): boolean {
+  return requirement.eligible && requirement.action === "approve";
+}
+
+// Deprecated pending-only response actions; remove in 0.30.0.
+function legacySignable(requirement: TicketSignOffs["pending"][number]): boolean {
   return (
-    requirement.eligible &&
-    requirement.action === "approve" &&
-    (SIGN_OFF_KEY.test(requirement.key) || "approvers" in requirement)
+    signable(requirement) &&
+    (/^(product-ok|risk-ok|[0-9a-f]{32})$/.test(requirement.id) || "approvers" in requirement)
   );
 }
 
@@ -64,7 +65,7 @@ export function FactoryTicketSignOffs({
     refetchOnWindowFocus: false,
   });
   const [signedSnapshot, setSignedSnapshot] = useState<string | null>(null);
-  const [commitInput, setCommitInput] = useState<{ snapshot: string; key: string; sha: string }>();
+  const [commitInput, setCommitInput] = useState<{ snapshot: string; id: string; sha: string }>();
   const data = query.data;
   const ahead = data !== undefined && data.last_position > ticket.last_position;
   useEffect(() => {
@@ -88,7 +89,7 @@ export function FactoryTicketSignOffs({
       <>
         {renderAsk?.()}
         <p role="status" className="text-sm text-muted-foreground">
-          Loading sign-offs…
+          Loading approvals…
         </p>
       </>
     );
@@ -104,24 +105,26 @@ export function FactoryTicketSignOffs({
     <>
       {query.isError ? (
         <div role="alert">
-          <p>Sign-offs unavailable. {writeErrorMessage(query.error)}</p>
+          <p>Approvals unavailable. {writeErrorMessage(query.error)}</p>
           <Button type="button" size="sm" variant="outline" onClick={() => void query.refetch()}>
-            Reload sign-offs
+            Reload approvals
           </Button>
         </div>
       ) : data?.approvals ? (
         data.approvals.map((row) => {
-          const commit = data.stored_commits.find((stored) => stored.key === row.key);
+          const commit = data.stored_commits.find((stored) => stored.id === row.id);
           const needsCommit = row.scope === "commit" && row.action === "approve";
           const sha =
-            commitInput?.snapshot === data.snapshot && commitInput.key === row.key
+            commitInput?.snapshot === data.snapshot && commitInput.id === row.id
               ? commitInput.sha
               : "";
           return (
-            <div key={row.key} className="flex flex-wrap items-center justify-between gap-2">
+            <div key={row.id} className="flex flex-wrap items-center justify-between gap-2">
               <div className="min-w-0 break-words">
-                <strong>{row.name}</strong> ·{" "}
-                {commit ? "Commit recorded" : row.recorded ? "Approved" : "Pending"}
+                <strong>{row.name}</strong>
+                {(commit || row.recorded || row.required !== false) && (
+                  <> · {commit ? "Commit recorded" : row.recorded ? "Approved" : "Pending"}</>
+                )}
                 {row.approvers && (
                   <p className="text-xs text-muted-foreground">
                     Approvers · {describeApprovers(row.approvers)}
@@ -138,7 +141,7 @@ export function FactoryTicketSignOffs({
                     onChange={(event) =>
                       setCommitInput({
                         snapshot: data.snapshot,
-                        key: row.key,
+                        id: row.id,
                         sha: event.target.value.trim(),
                       })
                     }
@@ -147,11 +150,15 @@ export function FactoryTicketSignOffs({
                 <p className="text-xs text-muted-foreground">
                   {!row.applies
                     ? "No longer applies"
-                    : row.required
-                      ? row.ask_at === "start"
-                        ? "Before starting"
-                        : "Before completing"
-                      : "Informational"}
+                    : row.required === false
+                      ? "Informational"
+                      : row.ask_at === "start"
+                        ? row.stages.length
+                          ? "Before starting this stage"
+                          : "Before starting"
+                        : row.stages.length
+                          ? "Before leaving this stage"
+                          : "Before completing"}
                   {commit ? (
                     <span className="break-all">
                       {" "}
@@ -173,7 +180,7 @@ export function FactoryTicketSignOffs({
                   onClick={() =>
                     approve.mutate(
                       {
-                        key: row.key,
+                        id: row.id,
                         ...(needsCommit ? { sha } : {}),
                         snapshot: data.snapshot,
                         ...(row.action === "withdraw" ? { withdraw: true } : {}),
@@ -196,12 +203,9 @@ export function FactoryTicketSignOffs({
       ) : (
         <>
           {data?.pending.map((requirement) => (
-            <div
-              key={requirement.key}
-              className="flex flex-wrap items-center justify-between gap-2"
-            >
+            <div key={requirement.id} className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <p>{requirement.key} · pending</p>
+                <p>{requirement.id} · pending</p>
                 <p className="text-xs text-muted-foreground">
                   {requirement.scope === "ticket"
                     ? "Applies to this ticket, without accepting a pull request commit."
@@ -209,7 +213,7 @@ export function FactoryTicketSignOffs({
                   {requirement.unavailable_reason && ` ${requirement.unavailable_reason}`}
                 </p>
               </div>
-              {signable(requirement) && (
+              {legacySignable(requirement) && (
                 <Button
                   type="button"
                   size="sm"
@@ -217,7 +221,7 @@ export function FactoryTicketSignOffs({
                   disabled={!ready || approve.isPending}
                   onClick={() =>
                     approve.mutate(
-                      { key: requirement.key, snapshot: data.snapshot },
+                      { id: requirement.id, snapshot: data.snapshot },
                       {
                         onSuccess: () => setSignedSnapshot(data.snapshot),
                         onError: () => {
@@ -227,21 +231,21 @@ export function FactoryTicketSignOffs({
                     )
                   }
                 >
-                  Give {requirement.key}
+                  Give {requirement.id}
                 </Button>
               )}
             </div>
           ))}
           {data?.stored_commits.map((stored) => (
-            <p key={stored.key} className="break-all text-xs text-muted-foreground">
-              {stored.key} names <code>{stored.sha}</code>. Current pull request head not verified.
+            <p key={stored.id} className="break-all text-xs text-muted-foreground">
+              {stored.id} names <code>{stored.sha}</code>. Current pull request head not verified.
             </p>
           ))}
         </>
       )}
       {approve.isSuccess && (
         <p role="status">
-          {approve.variables?.withdraw ? "Approval withdrawn." : "Sign-off recorded."}
+          {approve.variables?.withdraw ? "Approval withdrawn." : "Approval recorded."}
         </p>
       )}
       {approve.isError && (
@@ -253,11 +257,11 @@ export function FactoryTicketSignOffs({
   );
   // Only pending requirements in a successful read block; stored SHAs, results and errors don't.
   if (!query.isError && data?.pending.length) {
-    const hasSignableApproval = data.pending.some(signable);
+    const hasSignableApproval = data.pending.some(data.approvals ? signable : legacySignable);
     if (renderAsk) return renderAsk(body, hasSignableApproval);
     return (
       <TicketAttentionCard
-        title={hasSignableApproval ? "Your sign-off is needed" : "Sign-offs are needed"}
+        title={hasSignableApproval ? "Your approval is needed" : "Approvals are needed"}
         className="text-sm"
       >
         {body}
@@ -267,11 +271,8 @@ export function FactoryTicketSignOffs({
   return (
     <>
       {renderAsk?.()}
-      <section
-        aria-label={data?.approvals ? "Approvals" : "Formal sign-offs"}
-        className="flex flex-col gap-2 rounded-md border p-3 text-sm"
-      >
-        <p className="font-medium">{data?.approvals ? "Approvals" : "Sign-offs"}</p>
+      <section aria-label="Approvals" className="flex flex-col gap-2 rounded-md border p-3 text-sm">
+        <p className="font-medium">Approvals</p>
         {body}
       </section>
     </>
