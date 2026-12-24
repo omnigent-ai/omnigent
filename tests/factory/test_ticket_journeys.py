@@ -2933,6 +2933,11 @@ async def test_board_action_filters_page_and_count_the_same_asks(
                 "GET", "/counts?group=owner&value=" + ALICE + "&needs=you", user=user
             )
             assert grouped["lanes"][0]["stages"][0]["count"] == 1
+        if reason == "approved":
+            # The HTTP card projection, not list_tickets, is what names the approval's decider.
+            board_rows = (await call("GET", "?needs=you", user=AS_ALICE))["data"]
+            deciders = [row["ask"]["deciders"] for row in board_rows if row["id"] == asked["id"]]
+            assert deciders == [[ALICE]]
     await call("POST", "/" + asked["id"] + "/comments", text="Answered")
     assert [row["id"] for row in (await call("GET", "?needs=input"))["data"]] == [second["id"]]
     # Exact owner matching excludes an unowned ticket even when its requester is the viewer.
