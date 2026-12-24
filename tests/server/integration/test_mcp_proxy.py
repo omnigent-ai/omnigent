@@ -28,6 +28,7 @@ from omnigent.server.routes import sessions as sessions_routes
 from omnigent.server.routes._sessions.common import (
     _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
     _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+    _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
     _pending_policy_ask_writes,
 )
 from omnigent.stores.conversation_store import (
@@ -505,6 +506,10 @@ def _configure_claude_session(
     permissions.grant(owner, session_id, LEVEL_OWNER)
 
 
+# A worker mode naming a Codex worker with no launch args and an approve-for-me label.
+_CODEX_LABEL_ONLY_WORKER = "codex-label-only"
+
+
 def _build_person_chain(
     db_uri: str,
     root_id: str,
@@ -542,6 +547,11 @@ def _build_person_chain(
     worker = store.create_conversation(agent_id=root.agent_id, parent_conversation_id=parent_id)
     if worker_owner is not None:
         permissions.ensure_user(worker_owner)
+    if worker_mode == _CODEX_LABEL_ONLY_WORKER:
+        store.update_conversation(worker.id, harness_override="codex-native")
+        store.set_labels(worker.id, {_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY: "approve-for-me"})
+        permissions.grant(worker_owner or owner, worker.id, LEVEL_OWNER)
+        return worker.id
     _configure_claude_session(
         store,
         permissions,
@@ -613,6 +623,9 @@ async def _call_guarded_tool(
             None,
             False,
             id="full-access-launch-labelled-automatic",
+        ),
+        pytest.param(
+            "auto", {}, None, _CODEX_LABEL_ONLY_WORKER, None, False, id="codex-worker-label-only"
         ),
         pytest.param(
             "auto",

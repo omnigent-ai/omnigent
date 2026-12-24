@@ -867,6 +867,32 @@ def test_watcher_skip_asks_for_a_worker_harness_without_named_modes() -> None:
     assert watcher_approval_skip_allowed("conv_w", "claude-sdk", store) is False
 
 
+@pytest.mark.parametrize(
+    ("launch_args", "expected"),
+    [
+        pytest.param(
+            PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"], True, id="launched"
+        ),
+        pytest.param([], False, id="label-only"),
+    ],
+)
+def test_watcher_skip_needs_a_codex_workers_launch_to_name_its_mode(
+    launch_args: list[str], expected: bool
+) -> None:
+    worker = SimpleNamespace(
+        id="conv_w",
+        parent_conversation_id="conv_root",
+        harness_override="codex-native",
+        terminal_launch_args=launch_args,
+        labels={"omnigent.codex_native.approval_mode": "approve-for-me"},
+    )
+    store = _ChainStore(
+        [_chain_session("conv_root", parent=None), worker],
+        owners={"conv_root": "ana", "conv_w": "ana"},
+    )
+    assert watcher_approval_skip_allowed("conv_w", "codex-native", store) is expected
+
+
 def _linear_chain(length: int) -> _ChainStore:
     """A chain of *length* same-owner automatic sessions, the root first."""
     sessions = [_chain_session("conv_0", parent=None)]

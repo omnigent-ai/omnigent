@@ -488,9 +488,10 @@ def _chain_member_harness(session: Conversation) -> str | None:
 
 
 def _confirmed_chain_mode(session: Conversation, harness: str) -> str | None:
-    """*session*'s launch mode, or ``None`` when its editor-writable reported mode disagrees."""
-    if harness == "codex-native":
-        return codex_confirmed_permission_mode(session)
+    """*session*'s launch mode, or ``None`` when its editor-writable reported mode disagrees.
+
+    A reported mode alone never confirms one, even for Codex, whose args may name none.
+    """
     launched = _launch_permission_mode(session, harness)
     reported = session.labels.get(_REPORTED_PERMISSION_MODE_LABEL_KEYS.get(harness, ""))
     if launched is None or (reported is not None and reported != launched):
