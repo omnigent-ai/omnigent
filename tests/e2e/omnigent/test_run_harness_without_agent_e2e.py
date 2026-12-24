@@ -261,6 +261,12 @@ def test_run_harness_live_matrix_covers_registered_coding_harnesses() -> None:
     this matrix to drive. Its coverage is the dedicated devin-native
     bridge/forwarder/executor unit tests plus the Devin picker e2e_ui suite.
 
+    ``omp-native`` is excluded for the same reason as ``pi-native``: it is a
+    terminal-first TUI launched via ``omnigent omp`` (runner-owned tmux pane +
+    pi bridge dir), not ``omnigent run --harness omp-native``. omp rides the
+    pi-native bridge protocol, so its coverage is the pi-native bridge/executor
+    unit tests plus the dedicated omp-native readiness/launch tests.
+
     ``genie`` (Databricks Genie Code CLI) is excluded because it wraps the
     separately distributed ``genie`` binary, which CI does not install, and it
     reads its workspace and model from its own onboarding, which CI cannot run.
@@ -277,6 +283,7 @@ def test_run_harness_live_matrix_covers_registered_coding_harnesses() -> None:
         "claude-native",
         "codex-native",
         "pi-native",
+        "omp-native",
         "opencode-native",
         "cursor",
         "cursor-native",

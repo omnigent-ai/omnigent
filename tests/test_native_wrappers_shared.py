@@ -511,7 +511,8 @@ async def test_wait_for_terminal_polls_until_it_appears(
     results = iter([None, None, _launched(w)])
     polls: list[str] = []
 
-    async def fake_find(client: object, session_id: str) -> Any:
+    async def fake_find(client: object, session_id: str, *, identity: Any = None) -> Any:
+        del identity  # the real finder takes an identity; the fake ignores it
         polls.append(session_id)
         return next(results)
 
@@ -576,8 +577,13 @@ class _Recorder:
             yield _Client()
 
         async def create(
-            client: object, bundle: bytes, *, terminal_launch_args: Any = None
+            client: object,
+            bundle: bytes,
+            *,
+            terminal_launch_args: Any = None,
+            identity: Any = None,
         ) -> str:
+            del identity  # the real creator takes an identity; the fake ignores it
             rec.events.append(("create", bundle, terminal_launch_args))
             return "conv_new"
 
@@ -585,7 +591,8 @@ class _Recorder:
             rec.events.append(("fetch", session_id))
             return rec.session_payload
 
-        async def find(client: object, session_id: str) -> Any:
+        async def find(client: object, session_id: str, *, identity: Any = None) -> Any:
+            del identity  # the real finder takes an identity; the fake ignores it
             rec.events.append(("find", session_id))
             return rec.running
 
@@ -604,10 +611,14 @@ class _Recorder:
         async def bind(client: object, session_id: str, runner_id: str) -> None:
             rec.events.append(("bind", session_id, runner_id))
 
-        async def ensure(client: object, session_id: str) -> None:
+        async def ensure(client: object, session_id: str, *, identity: Any = None) -> None:
+            del identity  # the real ensure takes an identity; the fake ignores it
             rec.events.append(("ensure", session_id))
 
-        async def ready(client: object, session_id: str, *, timeout_s: float) -> Any:
+        async def ready(
+            client: object, session_id: str, *, timeout_s: float, identity: Any = None
+        ) -> Any:
+            del identity  # the real ready wait takes an identity; the fake ignores it
             rec.events.append(("ready", session_id))
             return _launched(self.w, "terminal_ready")
 
@@ -680,7 +691,10 @@ async def test_prepare_rejects_sessions_from_other_wrappers(
 ) -> None:
     daemon.session_payload = {"labels": {w.module._WRAPPER_LABEL_KEY: "someone-else"}}
 
-    with pytest.raises(click.ClickException, match=f"is not a {w.key}-native session"):
+    # The message names the session's wrapper label (e.g. ``pi-native-ui``),
+    # not the bare harness key, so a cross-wrapper session is rejected with the
+    # label a user would recognise.
+    with pytest.raises(click.ClickException, match=r"is not a .*-native(-ui)? session"):
         await daemon.prepare(session_id="conv_1")
 
 

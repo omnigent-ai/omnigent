@@ -17,7 +17,7 @@ from omnigent.server.schemas import ElicitationResult
 @pytest.mark.parametrize(
     "methods, dialog, notification",
     [
-        (["confirm", "select", "input", "editor"], True, False),
+        (["confirm", "select", "input", "editor", "ask"], True, False),
         (["notify", "setStatus", "setWidget", "setTitle", "set_editor_text"], False, True),
         (["custom"], False, False),
     ],
@@ -131,6 +131,70 @@ def test_text_answer(method: str, action: str, content: dict | None, expected: d
         "prefill": "one\ntwo",
     }
     assert to_ui_response(dialog_request, ElicitationResult(action=action, content=content)) == {
+        "type": "extension_ui_response",
+        "id": "dialog",
+        **expected,
+    }
+
+
+def test_ask_schema() -> None:
+    request = {
+        "id": "dialog",
+        "method": "ask",
+        "questions": [
+            {
+                "id": "q0",
+                "question": "Which color?",
+                "options": [{"value": "Red"}, {"value": "Blue"}],
+                "multi": False,
+            },
+            {
+                "id": "q1",
+                "question": "Pick toppings",
+                "options": [{"value": "Cheese"}],
+                "multi": True,
+            },
+        ],
+    }
+    params = to_elicitation_params(request)
+    assert (params.mode, params.phase, params.policy_name) == ("form", PHASE, POLICY_NAME)
+    assert params.message == "Which color?"
+    assert params.model_extra["pi_extension_ui"] == request
+    assert params.model_extra["ask_user_question"]["questions"] == [
+        {
+            "id": "q0",
+            "question": "Which color?",
+            "options": [{"label": "Red"}, {"label": "Blue"}],
+            "multiSelect": False,
+            "isOther": True,
+        },
+        {
+            "id": "q1",
+            "question": "Pick toppings",
+            "options": [{"label": "Cheese"}],
+            "multiSelect": True,
+            "isOther": True,
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    "action, content, expected",
+    [
+        ("accept", {"q0": "Red", "q1": ["Cheese", "Olive"]}, {"data": {"q0": "Red", "q1": ["Cheese", "Olive"]}}),
+        ("accept", {"q0": ""}, {"data": {}}),
+        ("decline", None, {"cancelled": True}),
+        (None, None, {"cancelled": True}),
+    ],
+)
+def test_ask_answer(action: str | None, content: dict | None, expected: dict) -> None:
+    request = {
+        "id": "dialog",
+        "method": "ask",
+        "questions": [{"id": "q0", "question": "Which color?", "options": [], "multi": False}],
+    }
+    result = ElicitationResult(action=action, content=content) if action else None
+    assert to_ui_response(request, result) == {
         "type": "extension_ui_response",
         "id": "dialog",
         **expected,

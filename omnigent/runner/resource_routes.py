@@ -227,6 +227,7 @@ def register_resource_routes(
     _kimi_terminal_ensure_locks: dict[str, asyncio.Lock],
     _kiro_terminal_ensure_locks: dict[str, asyncio.Lock],
     _native_pane_names: Callable[[str], set[str]],
+    _omp_terminal_ensure_locks: dict[str, asyncio.Lock],
     _opencode_terminal_ensure_locks: dict[str, asyncio.Lock],
     _pi_terminal_ensure_locks: dict[str, asyncio.Lock],
     _publish_event: Callable[[str, Mapping[str, object]], None],
@@ -490,6 +491,7 @@ def register_resource_routes(
                     "qwen": _qwen_terminal_ensure_locks,
                     "kimi": _kimi_terminal_ensure_locks,
                     "devin": _devin_terminal_ensure_locks,
+                    "omp": _omp_terminal_ensure_locks,
                 }
             )[_ensure_agent.key]
             persist_resource_event = body.get("persist_resource_event") is not False
@@ -575,10 +577,10 @@ def register_resource_routes(
                     "and could not be closed."
                 )
 
-            elif terminal_name in ("pi", "opencode"):
-                # pi/opencode resolve the spec unwrapped — a resolution error
-                # surfaces as a terminal-start error (the resolver does not
-                # swallow it).
+            elif terminal_name in ("pi", "opencode", "omp"):
+                # pi/opencode/omp resolve the spec unwrapped — a resolution
+                # error surfaces as a terminal-start error (the resolver does
+                # not swallow it).
                 async def _spec_ensure_build(
                     ctx: NativeLaunchContext,
                 ) -> NativeLaunchContext:

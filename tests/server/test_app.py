@@ -1627,9 +1627,15 @@ def test_ensure_default_native_agents_seeds_every_native_agent(
     registered as a session-scope-NULL built-in, keyed by its name-derived
     :func:`builtin_agent_id`, with a retrievable bundle. A harness dropped from
     the loop — or seeded under the wrong name/id — is caught here.
+
+    Seeding is fail-loud: every entry must have a provider row and a materializer
+    that produces a bundle. A harness whose materializer raises is a startup
+    error, not a silent skip — that keeps a broken materializer from masquerading
+    as a healthy seed. All current entries (including omp) are seedable.
     """
     from omnigent.db.utils import builtin_agent_id
     from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
+    from omnigent.server.app import native_provider_for_key
 
     server_app._ensure_default_native_agents(
         seed_stores.agent_store,
@@ -1638,6 +1644,8 @@ def test_ensure_default_native_agents_seeds_every_native_agent(
     )
 
     for agent in NATIVE_CODING_AGENTS:
+        provider = native_provider_for_key(agent.key)
+        assert provider is not None, f"{agent.agent_name} lost its provider row"
         seeded = seed_stores.agent_store.get_by_name(agent.agent_name)
         assert seeded is not None, f"{agent.agent_name} was not registered"
         assert seeded.id == builtin_agent_id(agent.agent_name)

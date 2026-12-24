@@ -76,6 +76,12 @@ _DEFAULT_WORKSPACE_PARENT = os.environ.get("TMPDIR", None if IS_WINDOWS else "/t
 CODEX_NATIVE_TERMINAL_ROLE = "codex-native"
 CLAUDE_NATIVE_TERMINAL_ROLE = "claude-native"
 PI_NATIVE_TERMINAL_ROLE = "pi-native"
+# omp (oh-my-pi) rides the pi-native bridge but is a distinct harness: its
+# terminal resource is keyed under its own name ("omp"), so the role must be
+# its own too. Sharing pi's role would register the pane as terminal_pi_main
+# while the CLI ensure path waits for terminal_omp_main (see OMP_IDENTITY),
+# so every omp resume would hang on a terminal that exists under the wrong id.
+OMP_NATIVE_TERMINAL_ROLE = "omp-native"
 OPENCODE_NATIVE_TERMINAL_ROLE = "opencode-native"
 CURSOR_NATIVE_TERMINAL_ROLE = "cursor-native"
 KIRO_NATIVE_TERMINAL_ROLE = "kiro-native"
@@ -104,6 +110,7 @@ _STATUS_EMITTING_TERMINAL_ROLES: frozenset[str] = frozenset(
     {
         CLAUDE_NATIVE_TERMINAL_ROLE,
         PI_NATIVE_TERMINAL_ROLE,
+        OMP_NATIVE_TERMINAL_ROLE,
         CURSOR_NATIVE_TERMINAL_ROLE,
         KIRO_NATIVE_TERMINAL_ROLE,
         GOOSE_NATIVE_TERMINAL_ROLE,

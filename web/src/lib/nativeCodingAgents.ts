@@ -67,6 +67,7 @@ export type NativeCodingAgentIconKind =
   | "codex"
   | "opencode"
   | "pi"
+  | "omp"
   | "cursor"
   | "kiro"
   | "goose"
@@ -198,6 +199,16 @@ export const NATIVE_CODING_AGENTS = [
     wrapperLabel: "pi-native-ui",
     displayName: "Pi",
     iconKind: "pi",
+    sortRank: 40,
+    capabilities: ["modelPicker"],
+  },
+  {
+    key: "omp",
+    agentName: "omp-native-ui",
+    harness: "omp-native",
+    wrapperLabel: "omp-native-ui",
+    displayName: "omp",
+    iconKind: "omp",
     sortRank: 40,
     capabilities: ["modelPicker"],
   },

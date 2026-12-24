@@ -12,6 +12,7 @@ from omnigent.errors import OmnigentError
 from omnigent.onboarding.provider_config import (
     ANTHROPIC_FAMILY,
     GEMINI_FAMILY,
+    OMP_SURFACE,
     OPENAI_FAMILY,
     PI_SURFACE,
     FamilyConfig,
@@ -1122,3 +1123,64 @@ def test_resolve_model_tier_without_models_map_is_passthrough() -> None:
     """No ``models:`` map → nothing to resolve."""
     family = FamilyConfig(base_url="http://bifrost.example.com/v1")
     assert family.resolve_model_tier("gpt-5") == "gpt-5"
+
+
+def test_omp_scope_defaults_independently_of_pi() -> None:
+    """An explicit omp default drives omp-native without touching pi.
+
+    omp speaks pi's RPC protocol but is a distinct harness, so a deployment can
+    default omp to one provider and pi to another; each resolves through its own
+    scope instead of omp silently inheriting pi's.
+    """
+    config = {
+        "providers": {
+            "omp_gw": {
+                "kind": "gateway",
+                "anthropic": {"base_url": "https://omp/anthropic", "api_key_ref": "env:O"},
+                "openai": {"base_url": "https://omp/v1", "api_key_ref": "env:O"},
+                "default": ["anthropic", "omp"],
+            },
+            "pi_gw": {
+                "kind": "gateway",
+                "anthropic": {"base_url": "https://pi/anthropic", "api_key_ref": "env:P"},
+                "openai": {"base_url": "https://pi/v1", "api_key_ref": "env:P"},
+                "default": ["anthropic", "pi"],
+            },
+        }
+    }
+    assert default_provider_for_harness(config, "omp-native").name == "omp_gw"
+    assert default_provider_for_harness(config, "pi-native").name == "pi_gw"
+    # The bare "omp" spelling resolves through the same scope.
+    assert default_provider_for_harness(config, "omp").name == "omp_gw"
+
+
+def test_omp_falls_back_to_family_defaults_without_omp_default() -> None:
+    """With no explicit omp default, omp-native falls back like pi does."""
+    config = {
+        "providers": {
+            "anthropic_only": {
+                "kind": "gateway",
+                "anthropic": {"base_url": "https://a/anthropic", "api_key_ref": "env:A"},
+                "default": "anthropic",
+            },
+        }
+    }
+    resolved = default_provider_for_harness(config, "omp-native")
+    assert resolved is not None and resolved.name == "anthropic_only"
+
+
+def test_omp_default_scope_parses_and_round_trips() -> None:
+    """A provider may name the omp scope in ``default:`` and it round-trips."""
+    raw = {
+        "kind": "gateway",
+        "anthropic": {"base_url": "https://g/anthropic", "api_key_ref": "env:G"},
+        "openai": {"base_url": "https://g/v1", "api_key_ref": "env:G"},
+        "default": ["anthropic", "omp"],
+    }
+    entry = load_providers({"providers": {"g": raw}})["g"]
+    assert OMP_SURFACE in entry.default_families
+    # Rendering back keeps the omp scope explicit (never collapses to True).
+    from omnigent.onboarding.provider_config import _default_raw_value
+
+    rendered = _default_raw_value(entry.default_families, set(provider_families(entry)))
+    assert rendered == ["anthropic", "omp"] or rendered == sorted(["anthropic", "omp"])

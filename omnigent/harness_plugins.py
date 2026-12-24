@@ -26,6 +26,7 @@ from omnigent._wrapper_labels import (
     HERMES_NATIVE_WRAPPER_VALUE,
     KIMI_NATIVE_WRAPPER_VALUE,
     KIRO_NATIVE_WRAPPER_VALUE,
+    OMP_NATIVE_WRAPPER_VALUE,
     OPENCODE_NATIVE_WRAPPER_VALUE,
     PI_NATIVE_WRAPPER_VALUE,
     QWEN_NATIVE_WRAPPER_VALUE,
@@ -259,6 +260,15 @@ KIMI_NATIVE_CODING_AGENT = NativeCodingAgent(
     terminal_name="kimi",
 )
 
+OMP_NATIVE_CODING_AGENT = NativeCodingAgent(
+    key="omp",
+    display_name="omp",
+    agent_name="omp-native-ui",
+    harness="omp-native",
+    wrapper_label=OMP_NATIVE_WRAPPER_VALUE,
+    terminal_name="omp",
+)
+
 HERMES_NATIVE_CODING_AGENT = NativeCodingAgent(
     key="hermes",
     display_name="Hermes",
@@ -327,6 +337,23 @@ _BUILTIN_NATIVE_PROVIDERS: tuple[NativeHarnessProvider, ...] = tuple(
         HERMES_NATIVE_CODING_AGENT,
         DEVIN_NATIVE_CODING_AGENT,
     )
+)
+
+# omp (oh-my-pi) rides the pi-native bridge protocol, but its hooks
+# live in their own modules: the terminal adapter reuses the
+# pi-native launcher with harness="omp-native" (executable resolved
+# from OMNIGENT_OMP_PATH), and the bridge/main hooks re-export or
+# implement as appropriate. Not built via _builtin_native_provider
+# because omp's hook layout differs from the shared builder's shape
+# (its CLI entry, ``omnigent omp``, lives in
+# omnigent.harnesses.omp_native.main:run_omp_native).
+_OMP_NATIVE_PROVIDER = NativeHarnessProvider(
+    key="omp",
+    run_native="omnigent.harnesses.omp_native.main:run_omp_native",
+    auto_create_terminal="omnigent.runner.native.orchestration:_launch_omp",
+    spawn_env_builder="omnigent.harnesses.omp_native.bridge:build_omp_native_spawn_env",
+    input_ready_probe="omnigent.harnesses.omp_native.bridge:native_input_ready",
+    materialize_agent_spec="omnigent.harnesses.omp_native.main:_materialize_omp_agent_spec",
 )
 
 
@@ -425,6 +452,25 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
         workspace_file_mentions=True,
         factory_role_mode="ask",
+    ),
+    # omp (oh-my-pi) rides pi's RPC protocol and bridge extension, so its
+    # capability shape is pi-native's: same effort family, multi-model,
+    # session-scoped config, agent-startup instruction delivery.
+    "omp-native": _C(
+        _IM.NATIVE_TUI,
+        _EL.NONE,
+        _RS.WARM_REATTACH,
+        _EF.PI,
+        _MF.MULTI,
+        _AU.SESSION_SCOPED_CONFIG,
+        subagents=False,
+        interrupt=True,
+        streaming=True,
+        fork_history=_FH.REBUILD,
+        shell_tool_name="Bash",
+        shell_tool_prompt=_BASH_PROMPT,
+        instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
+        workspace_file_mentions=True,
     ),
     # streaming=False is LIVE-VERIFIED: a bench run observed 0 text deltas.
     "cursor-native": _C(
@@ -846,6 +892,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
             "open-responses",
             "openai-agents",
             "opencode-native",
+            "omp-native",
             "pi",
             "pi-native",
             "qwen",
@@ -877,6 +924,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "kimi": "omnigent.inner.kimi_harness",
         "kimi-native": "omnigent.inner.kimi_native_harness",
         "kiro-native": "omnigent.inner.kiro_native_harness",
+        "omp-native": "omnigent.inner.omp_native_harness",
         "openai-agents": "omnigent.inner.openai_agents_sdk_harness",
         "opencode-native": "omnigent.inner.opencode_native_harness",
         "pi": "omnigent.inner.pi_harness",
@@ -910,6 +958,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "native-kimi": "kimi-native",
         "native-kiro": "kiro-native",
         "native-opencode": "opencode-native",
+        "native-omp": "omp-native",
         "native-pi": "pi-native",
         "native-qwen": "qwen-native",
         "opencode": "opencode-native",
@@ -939,9 +988,11 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
             "native-kimi",
             "native-kiro",
             "native-opencode",
+            "native-omp",
             "native-pi",
             "native-qwen",
             "opencode-native",
+            "omp-native",
             "pi-native",
             "qwen-native",
         }
@@ -957,10 +1008,11 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         ANTIGRAVITY_NATIVE_CODING_AGENT,
         QWEN_NATIVE_CODING_AGENT,
         KIMI_NATIVE_CODING_AGENT,
+        OMP_NATIVE_CODING_AGENT,
         HERMES_NATIVE_CODING_AGENT,
         DEVIN_NATIVE_CODING_AGENT,
     ),
-    native_providers=_BUILTIN_NATIVE_PROVIDERS,
+    native_providers=(*_BUILTIN_NATIVE_PROVIDERS, _OMP_NATIVE_PROVIDER),
     # Catalog rows gate readiness on their vendor binary; the install spec also
     # feeds setup steps and (for npm rows) the one-click install path.
     install_specs={name: row.install for name, row in ACP_CLI_HARNESSES.items()},

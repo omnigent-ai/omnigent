@@ -41,6 +41,7 @@ from omnigent.harness_plugins import (
     CURSOR_NATIVE_CODING_AGENT,
     DEVIN_NATIVE_CODING_AGENT,
     KIRO_NATIVE_CODING_AGENT,
+    OMP_NATIVE_CODING_AGENT,
     OPENCODE_NATIVE_CODING_AGENT,
     PI_NATIVE_CODING_AGENT,
     harness_capabilities,
@@ -438,6 +439,11 @@ _DEVIN_NATIVE_SUBAGENT_DISPLAY_FALLBACK = "Devin"
 
 
 _PI_NATIVE_WRAPPER_LABEL_VALUE = PI_NATIVE_CODING_AGENT.wrapper_label
+
+# omp (oh-my-pi) rides pi's RPC bridge and pushes its catalog through the same
+# ``external_model_options`` seam, so the server-side picker gates that key off
+# pi's wrapper label must accept omp's own wrapper label too.
+_OMP_NATIVE_WRAPPER_LABEL_VALUE = OMP_NATIVE_CODING_AGENT.wrapper_label
 
 
 _CLAUDE_NATIVE_MESSAGE_TIMEOUT_S = 30.0
