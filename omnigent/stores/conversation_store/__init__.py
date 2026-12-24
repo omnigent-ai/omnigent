@@ -92,7 +92,7 @@ class DeliveryClaim:
 
 @dataclass(frozen=True)
 class BoundedSessionOwner:
-    """Owner resolution and reusable grants when the bounded scan is complete."""
+    """Owner resolution and the reusable prefix of a bounded grant scan."""
 
     user_id: str | None
     complete: bool

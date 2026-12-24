@@ -1150,6 +1150,7 @@ async def test_shared_boundary_owner_controls_private_cursor(
     from omnigent.db.db_models import SqlConversation
     from omnigent.db.utils import get_or_create_engine
     from omnigent.runner.tool_dispatch import _encode_discovery_cursor, execute_tool
+    from omnigent.util.uuid import uuid_to_bytes
     from tests._helpers.statements import is_write_statement
 
     enabled_owners = set()
@@ -1194,10 +1195,36 @@ async def test_shared_boundary_owner_controls_private_cursor(
     extra_grantees = [f"reader-{index}@example.com" for index in range(100)]
     for grantee in extra_grantees:
         permissions.grant(grantee, hidden, LEVEL_READ)
-    overflow = await client.get(
-        "/v1/sessions", params={**params, "after": first}, headers=alice["agent"]
-    )
+    grant_reads: list[tuple[str, tuple[Any, ...]]] = []
+    hidden_key = uuid_to_bytes(hidden)
+
+    def record_grant_read(
+        _connection: Any, _cursor: Any, statement: str, parameters: Any, *_args: Any
+    ) -> None:
+        if "FROM session_permissions" in statement and hidden_key in parameters:
+            grant_reads.append((statement, parameters))
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", record_grant_read)
+    try:
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            overflow = await client.get(
+                "/v1/sessions", params={**params, "after": first}, headers=alice["agent"]
+            )
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record_grant_read)
     assert overflow.status_code == 200, overflow.text
+    assert len(statements) == 37, statements
+    assert len(grant_reads) == 2, grant_reads
+    (probe_sql, _), (enrichment_sql, enrichment_parameters) = grant_reads
+    assert "LIMIT" in probe_sql and "NOT IN" not in probe_sql
+    assert (
+        "(session_permissions.conversation_id, session_permissions.user_id) NOT IN"
+        in enrichment_sql
+    )
+    assert set(zip(enrichment_parameters[2::2], enrichment_parameters[3::2], strict=True)) == {
+        (hidden_key, grantee) for grantee in sorted([ALICE, BOB, *extra_grantees])[:101]
+    }
     overflow_page = overflow.json()
     assert overflow_page["data"] == [] and overflow_page["has_more"] is True
     assert hidden not in overflow.text and overflow_page["page_boundary"] is None

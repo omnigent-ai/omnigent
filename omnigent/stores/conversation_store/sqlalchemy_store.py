@@ -4475,8 +4475,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         with self._session("select_session_owner_bounded") as session:
             rows = session.execute(query).all()
+        snapshot = tuple(
+            SessionPermission(row.user_id, conversation_id, row.level) for row in rows
+        )
         if len(rows) > max_grants:
-            return BoundedSessionOwner(user_id=None, complete=False)
+            return BoundedSessionOwner(user_id=None, complete=False, grants=snapshot)
         return BoundedSessionOwner(
             user_id=next(
                 (
@@ -4489,9 +4492,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 None,
             ),
             complete=True,
-            grants=tuple(
-                SessionPermission(row.user_id, conversation_id, row.level) for row in rows
-            ),
+            grants=snapshot,
         )
 
     def get_session_owner_authority(

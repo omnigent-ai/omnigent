@@ -11,7 +11,18 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TypeVar, cast
 
-from sqlalchemy import String, case, delete, exists, func, literal, select, union_all, update
+from sqlalchemy import (
+    String,
+    case,
+    delete,
+    exists,
+    func,
+    literal,
+    select,
+    tuple_,
+    union_all,
+    update,
+)
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -1013,7 +1024,11 @@ class SqlAlchemyPermissionStore(PermissionStore):
             )
 
     def list_for_sessions(
-        self, conversation_ids: list[str], *, user_id: str | None = None
+        self,
+        conversation_ids: list[str],
+        *,
+        user_id: str | None = None,
+        exclude_grants: Sequence[SessionPermission] = (),
     ) -> dict[str, list[SessionPermission]]:
         """Return all grants for multiple sessions.  See base class for contract."""
         if not conversation_ids:
@@ -1030,6 +1045,21 @@ class SqlAlchemyPermissionStore(PermissionStore):
                         *(
                             [SqlSessionPermission.user_id == user_id]
                             if user_id is not None
+                            else []
+                        ),
+                        *(
+                            [
+                                tuple_(
+                                    SqlSessionPermission.conversation_id,
+                                    SqlSessionPermission.user_id,
+                                ).not_in(
+                                    [
+                                        (grant.conversation_id, grant.user_id)
+                                        for grant in exclude_grants
+                                    ]
+                                )
+                            ]
+                            if exclude_grants
                             else []
                         ),
                     )

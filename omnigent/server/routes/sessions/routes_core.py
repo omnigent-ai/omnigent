@@ -4214,11 +4214,21 @@ def register_core_routes(
                     if permission_store is not None:
                         if scope_can_filter:
                             perms_by_conv = _cached_root_grants(conv_ids)
+                            partial_grants = [
+                                grant
+                                for row_id in conv_ids
+                                if row_id not in perms_by_conv
+                                and (owner := owners.get(row_id)) is not None
+                                for grant in owner.grants or ()
+                            ]
                             perms_by_conv.update(
                                 permission_store.list_for_sessions(
-                                    [row_id for row_id in conv_ids if row_id not in perms_by_conv]
+                                    [row_id for row_id in conv_ids if row_id not in perms_by_conv],
+                                    exclude_grants=partial_grants,
                                 )
                             )
+                            for grant in partial_grants:
+                                perms_by_conv[grant.conversation_id].append(grant)
                         else:
                             perms_by_conv = permission_store.list_for_sessions(conv_ids)
                     batches.append(
