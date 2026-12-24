@@ -271,12 +271,44 @@ const RUN_FAILURES: Readonly<Record<string, RunFailure>> = {
     stage: "Session",
     reason: "Couldn't give the owner access to the session.",
   },
+  session_policies_failed: {
+    stage: "Session",
+    reason: "Couldn't give the session the automation's policies, so it didn't run.",
+  },
+  automation_policies_disabled: {
+    stage: "Session",
+    reason:
+      "This automation has policies, and automation policies are turned off on this server. Remove its policies, or ask an administrator to turn them back on.",
+  },
+  continued_session_policy_conflict: {
+    stage: "Session",
+    reason:
+      "The session has its own policy with the name of one of the automation's. Remove it from the session, or start a new session on the next run.",
+  },
   sandbox_create_failed: { stage: "Sandbox", reason: "Couldn't create the sandbox." },
   sandbox_registration_timeout: { stage: "Sandbox", reason: "The sandbox didn't connect in time." },
   runner_start_failed: { stage: "Runner", reason: "The agent didn't start." },
   launch_failed: { stage: "Launch", reason: "The agent session failed to launch." },
   startup_expired: { stage: "Startup", reason: "The run stopped before the agent started." },
   incomplete: { stage: "Running", reason: "The agent stopped reporting before the run finished." },
+  retry_superseded: {
+    stage: "Retry",
+    reason: "The automation's next run came due before this retry started.",
+  },
+  task_paused: { stage: "Schedule", reason: "The automation was paused before this run started." },
+  retry_cancelled: {
+    stage: "Retry",
+    reason: "The automation's retries were turned off or reduced before this retry started.",
+  },
+  previous_run_active: { stage: "Schedule", reason: "The previous run was still going." },
+  queue_full: {
+    stage: "Schedule",
+    reason: "Another run was already queued behind the previous run.",
+  },
+  session_awaiting_answer: {
+    stage: "Schedule",
+    reason: "The session was waiting for an approval or an answer, so this run was skipped.",
+  },
 };
 
 /**

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
+import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -257,6 +260,28 @@ def test_stored_v2_credentials_empty_without_db_or_table(tmp_path: Path) -> None
     path.parent.mkdir(parents=True, exist_ok=True)
     sqlite3.connect(path).close()  # a v1 DB without the credential table
     assert oc.stored_v2_credentials() == {}
+
+
+def test_host_imports_and_reads_no_stored_credentials_without_sqlite(tmp_path: Path) -> None:
+    """The host daemon imports on a Python without ``_sqlite3``; stored credentials read empty."""
+    database = tmp_path / "opencode.db"
+    database.write_text("not a db", encoding="utf-8")
+    script = textwrap.dedent(
+        f"""
+        import sys
+        sys.modules["_sqlite3"] = None  # import _sqlite3 -> ImportError
+        from pathlib import Path
+        import omnigent.host.connect  # the host daemon's import path
+        from omnigent.onboarding.opencode_auth import stored_v2_credentials
+        assert stored_v2_credentials(Path({str(database)!r})) == {{}}
+        print("ok")
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=300, check=False
+    )
+    assert result.returncode == 0, result.stderr[-4000:]
+    assert result.stdout.strip().endswith("ok")
 
 
 def test_opencode_db_path_honors_opencode_db(

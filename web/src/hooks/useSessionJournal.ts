@@ -4,6 +4,7 @@
 // older pages exist, the newest plan and statuses are read too, so every step
 // of the plan shows where it stands.
 
+import { startVisibleInterval } from "@/lib/visibleInterval";
 import {
   useInfiniteQuery,
   useQuery,
@@ -213,8 +214,11 @@ export function useSessionJournal(
   }, [active, conversationId, queryClient, catchUp]);
   useEffect(() => {
     if (!active || (streamOpen && !catchUpError) || query.status !== "success") return;
-    const timer = window.setInterval(() => void catchUp(), JOURNAL_FALLBACK_REFETCH_MS);
-    return () => window.clearInterval(timer);
+    return startVisibleInterval(
+      () => void catchUp(),
+      JOURNAL_FALLBACK_REFETCH_MS,
+      () => void catchUp({ cancelRefetch: false }),
+    );
   }, [active, streamOpen, catchUpError, catchUp, query.status]);
 
   // When older pages exist, the current plan and its steps' statuses may be

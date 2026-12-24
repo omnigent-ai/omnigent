@@ -3,7 +3,8 @@
 ``sys_scheduled_task_create`` / ``sys_scheduled_task_update`` are held to the
 ``sys_add_policy`` bar even on a guardrail-free agent: the chat shows a pending
 approval card before the task exists or changes, and the Automations page
-reflects the change only after the user approves.
+reflects the change only after the user approves. A create that names no
+project shows and saves the default automation project.
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ _UPDATE_REPLY = "Paused the automation."
 _BROWSER_TIMEZONE = "America/Los_Angeles"
 _TURN_TIMEOUT_MS = 90_000
 _RECORD_HOLD_MS = 2_500
+_DEFAULT_PROJECT = "Omnigent Automation"
 
 _AGENT_YAML = """\
 spec_version: 1
@@ -249,6 +251,7 @@ def test_agent_scheduled_task_create_requires_approval(
             expect(card).to_contain_text("timezone=UTC")
         expect(card).to_contain_text(_PROMPT)
         expect(card).to_contain_text("Task permission setting: agent default (no task override)")
+        expect(card).to_contain_text(f"Project: {_DEFAULT_PROJECT} (default")
         assert not _tasks_named(base_url, task_name), "task was created before approval"
 
     requested_time = "9:00 AM local time" if approve else "09:00 UTC"
@@ -277,6 +280,9 @@ def test_agent_scheduled_task_create_requires_approval(
             f"automation requested for 9:00 AM from a {_BROWSER_TIMEZONE} browser was stored in "
             f"{task['timezone']!r}; its next run is {next_run:%Y-%m-%d %H:%M %Z}"
         )
+        projects = httpx.get(f"{base_url}/v1/projects", timeout=10.0).json()["data"]
+        default_ids = [p["id"] for p in projects if p["name"] == _DEFAULT_PROJECT]
+        assert task["project_id"] in default_ids, (task["project_id"], projects)
     else:
         assert not _tasks_named(base_url, task_name), "rejected create changed automations"
 

@@ -525,7 +525,13 @@ def test_read_contained_file_windows_boundary(
     )
     realpath = Mock(side_effect=[resolved_root, resolved_candidate])
     windows_os = SimpleNamespace(
-        path=SimpleNamespace(realpath=realpath, join=ntpath.join), sep=ntpath.sep
+        path=SimpleNamespace(
+            realpath=realpath,
+            join=ntpath.join,
+            islink=lambda _path: False,
+            dirname=ntpath.dirname,
+        ),
+        sep=ntpath.sep,
     )
     candidate = Mock(spec=Path)
     candidate.is_file.return_value = True
@@ -1948,6 +1954,70 @@ def test_parse_inline_mcp_url_expanded(tmp_path: Path, monkeypatch: pytest.Monke
 
     http_srv = next(s for s in spec.mcp_servers if s.name == "svc")
     assert http_srv.url == "https://internal.example.com/mcp"
+
+
+_ENV_HOST_URL_CASES = [
+    # (url as written, server environment, origin comes from the environment)
+    ("https://${EXAMPLE_MCP_HOST}/sse", {"EXAMPLE_MCP_HOST": "mcp.internal.example"}, True),
+    ("https://mcp.example.com:${EXAMPLE_MCP_PORT}/sse", {"EXAMPLE_MCP_PORT": "9443"}, True),
+    ("${EXAMPLE_MCP_URL}", {"EXAMPLE_MCP_URL": "https://mcp.internal.example/sse"}, True),
+    ("https://$EXAMPLE_MCP_HOST/sse", {"EXAMPLE_MCP_HOST": "mcp.internal.example"}, True),
+    ("https://${EXAMPLE_USER}@mcp.example.com/sse", {"EXAMPLE_USER": "alice"}, False),
+    ("https://mcp.example.com/sse?key=${EXAMPLE_KEY}", {"EXAMPLE_KEY": "k/?#@x"}, False),
+    ("https://mcp.example.com/${EXAMPLE_PATH}", {"EXAMPLE_PATH": "a@b/c"}, False),
+    ("https://mcp.example.com/sse", {}, False),
+    # A userinfo value holding "/", "?" or "#" moves the host once expanded.
+    ("https://${EXAMPLE_TOKEN}@mcp.example.com/sse", {"EXAMPLE_TOKEN": "aB3/xyz"}, True),
+    ("https://${EXAMPLE_TOKEN}@mcp.example.com/sse", {"EXAMPLE_TOKEN": "aB3?xyz"}, True),
+    ("https://${EXAMPLE_TOKEN}@mcp.example.com/sse", {"EXAMPLE_TOKEN": "aB3#xyz"}, True),
+    # Unparseable after expansion, or as written: fails closed.
+    ("https://${EXAMPLE_TOKEN}@mcp.example.com/sse", {"EXAMPLE_TOKEN": "[aB3"}, True),
+    ("https://mcp.example.com:99999/sse", {}, True),
+]
+
+
+@pytest.mark.parametrize(("url", "env", "from_env"), _ENV_HOST_URL_CASES)
+def test_mcp_url_origin_from_environment_detection(
+    url: str,
+    env: dict[str, str],
+    from_env: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The origin is marked env-derived when expansion can change or hide it."""
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert parser._expand_mcp_url(url, expand_env=True)[1] is from_env
+    assert parser._expand_mcp_url(url, expand_env=False) == (url, False)
+
+
+def test_mcp_url_host_from_environment_marks_parsed_servers(
+    agent_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """File-based and inline MCP servers both carry the env-origin flag."""
+    monkeypatch.setenv("EXAMPLE_MCP_HOST", "mcp.internal.example")
+    monkeypatch.setenv("EXAMPLE_MCP_KEY", "k")
+    mcp_dir = agent_dir / "tools" / "mcp"
+    mcp_dir.mkdir(parents=True)
+    (mcp_dir / "from_env.yaml").write_text(
+        yaml.dump(
+            {"name": "from-env", "transport": "http", "url": "https://${EXAMPLE_MCP_HOST}/sse"}
+        )
+    )
+    (mcp_dir / "query_only.yaml").write_text(
+        yaml.dump(
+            {
+                "name": "query-only",
+                "transport": "http",
+                "url": "https://mcp.example.com/sse?key=${EXAMPLE_MCP_KEY}",
+            }
+        )
+    )
+    spec = parse(agent_dir)
+    by_name = {server.name: server for server in spec.mcp_servers}
+    assert by_name["from-env"].url == "https://mcp.internal.example/sse"
+    assert by_name["from-env"].url_host_from_env is True
+    assert by_name["query-only"].url_host_from_env is False
 
 
 def test_parse_inline_mcp_rejects_non_dict_headers(tmp_path: Path) -> None:
@@ -3446,38 +3516,34 @@ def test_parse_mcp_unknown_transport_raises(agent_dir: Path) -> None:
 # ─── Top-level ``timers:`` flag (step 10 of harness contract) ─
 
 
-def test_parse_timers_defaults_to_false_when_omitted(agent_dir: Path) -> None:
+def test_parse_timers_defaults_to_true_when_omitted(agent_dir: Path) -> None:
     """
     Without a top-level ``timers:`` key the parsed ``AgentSpec.timers``
-    is ``False``.
-
-    Default-off matches the inner stack (``AgentDef.timers`` is also
-    ``False`` by default) — agents authored before step 10 must keep
-    their pre-step-10 tool surface unchanged. A regression that
-    flipped the default to ``True`` would silently expose the timer
-    builtins to every agent.
+    is ``True``, as ``AgentDef.timers`` is in the inner stack, so every
+    agent can set timers, e.g. a workflow run's progress timer.
 
     :param agent_dir: Temporary agent directory fixture.
     """
     spec = parse(agent_dir)
-    assert spec.timers is False
+    assert spec.timers is True
 
 
-def test_parse_timers_true_sets_flag(tmp_path: Path) -> None:
+@pytest.mark.parametrize("timers", [True, False])
+def test_parse_timers_sets_flag(tmp_path: Path, timers: bool) -> None:
     """
-    ``timers: true`` in config.yaml round-trips to
-    ``AgentSpec.timers == True``.
+    ``timers:`` in config.yaml round-trips to ``AgentSpec.timers``.
 
     The flag is the gate for ``ToolManager._register_timer_tools``
     (see step 10) — a regression where the parser dropped the
-    field would mean the YAML opt-in had no effect at runtime.
+    field would mean ``timers: false`` no longer removed the tools.
 
     :param tmp_path: pytest-provided temporary directory.
+    :param timers: The YAML value, e.g. ``False`` to turn the tools off.
     """
-    config = {"spec_version": 1, "name": "timer-agent", "timers": True}
+    config = {"spec_version": 1, "name": "timer-agent", "timers": timers}
     (tmp_path / "config.yaml").write_text(yaml.dump(config))
     spec = parse(tmp_path)
-    assert spec.timers is True
+    assert spec.timers is timers
 
 
 # ─── Top-level ``tool_groups:`` block (framework tool opt-out) ─
@@ -3530,6 +3596,22 @@ def test_parse_tool_groups_rejects_unknown_group(tmp_path: Path) -> None:
     with pytest.raises(OmnigentError, match=r"unknown group\(s\) \['scheduled-tasks'\]") as exc:
         parse(tmp_path)
     assert exc.value.code == ErrorCode.INVALID_INPUT
+
+
+def test_parse_tool_groups_ignores_retired_gadgets_group(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """
+    The removed ``gadgets`` group (renamed to ``spaces``) keeps an old spec
+    loading: it is ignored with a warning and never mapped to ``spaces``,
+    so a pre-rename opt-out no longer turns the space tools off.
+    """
+    config = {"spec_version": 1, "name": "old-opt-out", "tool_groups": {"gadgets": False}}
+    (tmp_path / "config.yaml").write_text(yaml.dump(config))
+    with caplog.at_level("WARNING", logger="omnigent.spec.parser"):
+        spec = parse(tmp_path)
+    assert spec.tool_groups.spaces is True
+    assert "tool_groups.gadgets has been retired; ignoring it" in caplog.text
 
 
 def test_parse_tool_groups_rejects_non_boolean_value(tmp_path: Path) -> None:

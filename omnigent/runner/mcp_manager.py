@@ -7,21 +7,176 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
+import shutil
+import tempfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
-from mcp.types import ElicitRequestParams, ElicitResult
+from mcp.types import INTERNAL_ERROR, ElicitRequestParams, ElicitResult, ErrorData
 from mcp.types import Tool as McpToolDef
 
 from omnigent.debug_logging import runner_primary_session_id
+from omnigent.runner.mcp_metrics import record_connection_outcome
+from omnigent.server.feature_flags import host_tool_isolation_enabled, host_tools_isolated_for_spec
 from omnigent.spec.types import AgentSpec, MCPServerConfig, RetryPolicy
 from omnigent.tools.base import is_valid_tool_name
 from omnigent.tools.mcp import McpServerConnection
+from omnigent.util.http_retry import wait_out_rate_limits
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
+
+
+_SCRIPT_SUFFIXES = (".py", ".js", ".mjs", ".cjs", ".ts", ".sh")
+
+
+def _workspace_relative_stdio_tokens(config: MCPServerConfig, workspace: Path | None) -> list[str]:
+    """Stdio MCP command and arguments that name a file or module in the workspace.
+
+    An isolated stdio server starts outside the workspace, so these tokens, such as
+    ``.venv/bin/python``, ``server.py`` or ``-m notes_server``, no longer resolve. A bare command
+    resolves on ``PATH`` and is never listed, nor is a bare argument that only shares a name with a
+    workspace entry, such as ``run`` in ``uv run``.
+    """
+    if workspace is None:
+        return []
+    command = getattr(config, "command", None)
+    args = [arg for arg in (getattr(config, "args", None) or []) if isinstance(arg, str)]
+    refused: list[str] = []
+    if isinstance(command, str) and _is_workspace_relative_path(command, workspace):
+        refused.append(command)
+    package_bin = _npx_package_bin(command, args)
+    npx = package_bin is not None
+    for index, token in enumerate(args):
+        previous = args[index - 1] if index > 0 else None
+        # ``--opt=value`` names a path as surely as a positional argument does.
+        value = token.split("=", 1)[1] if token.startswith("-") and "=" in token else token
+        if (
+            _is_workspace_relative_path(value, workspace)
+            or _is_workspace_root(value, workspace)
+            or (previous == "-m" and _is_workspace_module(token, workspace))
+            or _is_workspace_script(value, workspace)
+            or (index == package_bin and _is_workspace_node_package(token, workspace))
+            or (
+                npx
+                and _npx_package_option(previous, token)
+                and _is_workspace_node_package(value, workspace)
+            )
+        ):
+            refused.append(token)
+    return refused
+
+
+def _npx_package_option(previous: str | None, token: str) -> bool:
+    """Whether *token* is the package of npx's ``-p <pkg>`` or ``--package[=<pkg>]``."""
+    return previous in ("-p", "--package") or token.startswith("--package=")
+
+
+def _npx_package_bin(command: object, args: list[str]) -> int | None:
+    """Index in *args* of the package ``npx <bin>`` or ``npm exec <bin>`` runs, or ``None``.
+
+    npx runs a bin from the cwd's ``node_modules/.bin`` first; outside the workspace it falls back
+    to the registry, which stalls each MCP listing for npm's timeout and then fails.
+    """
+    if not isinstance(command, str):
+        return None
+    name = os.path.basename(command)
+    start = 0
+    if name == "npm":
+        if not args or args[0] != "exec":
+            return None
+        start = 1
+    elif name != "npx":
+        return None
+    for index in range(start, len(args)):
+        if args[index] == "--":
+            return index + 1 if index + 1 < len(args) else None
+        if not args[index].startswith("-"):
+            return index
+    return None
+
+
+def _is_workspace_node_package(token: str, workspace: Path) -> bool:
+    """Whether npx would have run *token* from the workspace's ``node_modules``.
+
+    Outside the workspace npx fetches it from the registry instead, which stalls each MCP listing
+    for npm's timeout and then fails. That covers a bin in ``node_modules/.bin`` and an installed
+    package, scoped or not, whose bin may have another name. A pinned ``pkg@version`` asks for the
+    registry copy, so it is not refused.
+    """
+    if not token or token.startswith("-") or "://" in token or os.path.isabs(token):
+        return False
+    modules = workspace / "node_modules"
+    if "/" not in token and (modules / ".bin" / token).exists():
+        return True
+    scoped = token.startswith("@")
+    if "@" in (token[1:] if scoped else token):
+        return False
+    parts = token.split("/")
+    if len(parts) != (2 if scoped else 1) or any(part in ("", ".", "..") for part in parts):
+        return False
+    return (modules / token / "package.json").is_file()
+
+
+def _is_workspace_root(token: str, workspace: Path) -> bool:
+    if not _is_relative_token(token):
+        return False
+    with contextlib.suppress(OSError):
+        return (workspace / token).resolve() == workspace.resolve()
+    return False
+
+
+def _is_relative_token(token: str) -> bool:
+    # npm scoped names (@scope/name) and URLs contain a slash but are not paths.
+    return (
+        bool(token)
+        and not token.startswith(("-", "@"))
+        and "://" not in token
+        and not os.path.isabs(token)
+    )
+
+
+def _is_workspace_relative_path(token: str, workspace: Path) -> bool:
+    if not _is_relative_token(token) or not ("/" in token or os.sep in token):
+        return False
+    return (workspace / token).exists()
+
+
+def _is_workspace_script(token: str, workspace: Path) -> bool:
+    return (
+        _is_relative_token(token)
+        and token.endswith(_SCRIPT_SUFFIXES)
+        and (workspace / token).is_file()
+    )
+
+
+def _is_workspace_module(name: str, workspace: Path) -> bool:
+    if not name or name.startswith("-"):
+        return False
+    package = workspace / name.replace(".", "/")
+    return package.is_dir() or package.with_name(package.name + ".py").is_file()
+
+
+def _declared_cwd_error(declared: str, workspace: Path | None) -> str | None:
+    """Why an operator-declared stdio ``cwd`` cannot be used, or ``None`` when it can.
+
+    The server runs outside the agent sandbox, so its cwd must not be agent-writable. The
+    workspace is the write root checked here; other sandbox write grants are not resolved.
+    """
+    path = Path(declared)
+    if not path.is_absolute():
+        return f"declared cwd {declared!r} is not an absolute path"
+    if not path.is_dir():
+        return f"declared cwd {declared!r} is not a directory"
+    if workspace is not None:
+        resolved = path.resolve()
+        root = workspace.resolve()
+        if resolved == root or root in resolved.parents:
+            return f"declared cwd {declared!r} is inside the agent workspace"
+    return None
 
 
 def _schema_requires_fields(params: ElicitRequestParams) -> bool:
@@ -90,6 +245,15 @@ class _SharedServerEntry:
 
     server_hash: str
     config: MCPServerConfig
+    # Working directory the stdio process starts in, and whether it is the runner-private
+    # directory of an isolated spec.
+    cwd: Path | None = None
+    isolated: bool = False
+    # The operator-declared cwd of an isolated agent's server, which must be outside the workspace.
+    checks_declared_cwd: bool = False
+    # Refused before spawn. The refusal depends only on the config and cwd, which the entry is
+    # keyed by, so it isn't retried on every listing.
+    refused: bool = False
     connection: McpServerConnection | None = None
     tools: list[McpToolDef] = field(default_factory=list)
     error: str | None = None
@@ -141,6 +305,8 @@ def compute_spec_hash(configs: list[MCPServerConfig], cwd: Path | None = None) -
                     "tools": list(getattr(c, "tools", None) or []),
                     "timeout": c.timeout,
                     "retry": _retry_payload(c.retry),
+                    # Only when declared, so specs without one keep their hash.
+                    **({"server_cwd": c.cwd} if getattr(c, "cwd", None) else {}),
                 }
                 for c in configs
             ],
@@ -159,15 +325,19 @@ def _retry_payload(retry: RetryPolicy | None) -> object:
     return payload
 
 
-def compute_server_hash(config: MCPServerConfig, cwd: Path | None = None) -> str:
+def compute_server_hash(
+    config: MCPServerConfig, cwd: Path | None = None, *, isolated: bool = False
+) -> str:
     """Stable content hash over fields that determine one MCP connection.
 
     ``name`` and ``tools`` are intentionally excluded: two specs can expose
     the same underlying server with different namespaces or allow-lists while
-    sharing one transport/subprocess.
+    sharing one transport/subprocess. ``isolated`` keeps a server whose declared cwd was checked
+    for an isolated agent apart from an unchecked one with the same cwd.
     """
     payload = json.dumps(
         {
+            **({"isolated": True} if isolated else {}),
             "cwd": str(cwd) if config.transport == "stdio" and cwd is not None else None,
             "transport": config.transport,
             "url": config.url,
@@ -238,6 +408,19 @@ def _mcp_tool_schema(
     }
 
 
+def _unreachable(reason: str) -> ErrorData:
+    """An error for an MCP question that never reached the user.
+
+    A decline would tell the MCP server the user refused, which nobody did.
+
+    :param reason: Why it didn't reach them, e.g. ``"rate limited"``.
+    """
+    return ErrorData(
+        code=INTERNAL_ERROR,
+        message=f"Couldn't reach the user: {reason}. The question was not asked; try again later.",
+    )
+
+
 class RunnerMcpManager:
     """Per-runner MCP pool. Async methods run on the runner's loop.
 
@@ -255,11 +438,15 @@ class RunnerMcpManager:
     ) -> None:
         """
         :param stdio_cwd: Working directory for spawned stdio MCP
-            subprocesses.
+            subprocesses: the session workspace. Under
+            isolate_host_tool_processes a sandboxed spec's servers start
+            in a runner-private directory instead.
         :param server_client: ``httpx.AsyncClient`` pointed at the
             Omnigent server. When provided, inline MCP elicitations are
             surfaced to the user via the Omnigent server's session events
             API. When ``None``, inline elicitations are declined.
+        :raises ValueError: If ``OMNIGENT_FEATURES`` is malformed, so the
+            runner fails at startup rather than spawning unisolated.
         """
         self._specs: dict[str, _SpecEntry] = {}
         self._servers: dict[str, _SharedServerEntry] = {}
@@ -269,11 +456,26 @@ class RunnerMcpManager:
         # the GC doesn't cancel them mid-flight (RUF006).
         self._evict_tasks: set[asyncio.Task[None]] = set()
         self._stdio_cwd = stdio_cwd
+        self._isolated_cwd: Path | None = None
         self._server_client = server_client
+        host_tool_isolation_enabled()
+
+    def _spec_stdio_cwd(self, spec: AgentSpec) -> tuple[Path | None, bool]:
+        """Working directory for *spec*'s stdio servers, and whether it is the private one.
+
+        Stdio servers run outside the agent sandbox. For a sandboxed agent the workspace is
+        agent-writable, and launchers such as uv, npx or ``python -m`` load code and config from
+        their working directory, so they start in a runner-private directory instead.
+        """
+        if not host_tools_isolated_for_spec(spec):
+            return self._stdio_cwd, False
+        if self._isolated_cwd is None:
+            self._isolated_cwd = Path(tempfile.mkdtemp(prefix="omnigent-stdio-mcp-"))
+        return self._isolated_cwd, True
 
     def _build_elicitation_callback(
         self,
-    ) -> Callable[[str, ElicitRequestParams], Awaitable[ElicitResult]]:
+    ) -> Callable[[str, ElicitRequestParams], Awaitable[ElicitResult | ErrorData]]:
         """
         Build an inline elicitation callback for MCP connections.
 
@@ -291,7 +493,7 @@ class RunnerMcpManager:
         async def _elicit(
             session_id: str,
             params: ElicitRequestParams,
-        ) -> ElicitResult:
+        ) -> ElicitResult | ErrorData:
             """
             Handle an inline ``elicitation/create`` from the MCP
             server.
@@ -303,7 +505,8 @@ class RunnerMcpManager:
 
             :param session_id: Omnigent session id, e.g. ``"conv_abc123"``.
             :param params: MCP elicitation params from the gateway.
-            :returns: User verdict as an :class:`ElicitResult`.
+            :returns: User verdict as an :class:`ElicitResult`, or ``ErrorData``
+                when the question couldn't reach the user, so nobody was asked.
             """
             if server_client is None:
                 _logger.warning(
@@ -324,31 +527,42 @@ class RunnerMcpManager:
             if requested_schema is not None:
                 event_data["requestedSchema"] = requested_schema
 
+            client = server_client
             while True:
                 try:
-                    resp = await server_client.post(
-                        f"/v1/sessions/{session_id}/events",
-                        json=body,
-                        timeout=30.0,
+                    # A rate limiter refuses before the server takes the question,
+                    # so it is safe to wait the limit out and send it again.
+                    resp = await wait_out_rate_limits(
+                        lambda: client.post(
+                            f"/v1/sessions/{session_id}/events", json=body, timeout=30.0
+                        )
                     )
+                    if resp.status_code == 429:
+                        _logger.warning(
+                            "MCP elicitation callback: still rate limited after waiting — "
+                            "the question did not reach the user",
+                            extra={"session_id": session_id},
+                        )
+                        return _unreachable("rate limited")
                     resp.raise_for_status()
                     data: object = resp.json()
                 except Exception as exc:  # noqa: BLE001
                     _logger.warning(
-                        "MCP elicitation callback: Omnigent server POST failed (%s) — declining",
+                        "MCP elicitation callback: Omnigent server POST failed (%s) — "
+                        "the question did not reach the user",
                         exc,
                         extra={"session_id": session_id},
                     )
-                    return ElicitResult(action="decline")
+                    return _unreachable(f"the server failed the request ({type(exc).__name__})")
 
                 elicitation_id = data.get("elicitation_id") if isinstance(data, dict) else None
                 if not isinstance(elicitation_id, str) or not elicitation_id:
                     _logger.warning(
                         "MCP elicitation callback: Omnigent server returned no "
-                        "elicitation_id — declining",
+                        "elicitation_id — the question did not reach the user",
                         extra={"session_id": session_id},
                     )
-                    return ElicitResult(action="decline")
+                    return _unreachable("the server's answer had no elicitation_id")
 
                 # The runner-owned MCP execution is suspended in this callback.
                 # A reconnect re-publishes the same question under a fresh id;
@@ -409,9 +623,10 @@ class RunnerMcpManager:
         configs = [c for c in (spec.mcp_servers or []) if c.transport != "registry"]
         if not configs:
             return
-        spec_hash = compute_spec_hash(configs, self._stdio_cwd)
+        spec_cwd, isolated = self._spec_stdio_cwd(spec)
+        spec_hash = compute_spec_hash(configs, spec_cwd)
         async with self._lock:
-            self._ensure_entry(spec_hash, configs)
+            self._ensure_entry(spec_hash, configs, spec_cwd, isolated=isolated)
             self._touch(spec_hash)
 
     async def schemas_for(self, spec: AgentSpec) -> McpSchemasResult:
@@ -419,9 +634,10 @@ class RunnerMcpManager:
         configs = [c for c in (spec.mcp_servers or []) if c.transport != "registry"]
         if not configs:
             return McpSchemasResult(schemas=[], tool_names=set(), failures={})
-        spec_hash = compute_spec_hash(configs, self._stdio_cwd)
+        spec_cwd, isolated = self._spec_stdio_cwd(spec)
+        spec_hash = compute_spec_hash(configs, spec_cwd)
         async with self._lock:
-            entry = self._ensure_entry(spec_hash, configs)
+            entry = self._ensure_entry(spec_hash, configs, spec_cwd, isolated=isolated)
             self._touch(spec_hash)
             refs = list(entry.servers.values())
             for ref in refs:
@@ -492,12 +708,13 @@ class RunnerMcpManager:
             raise RuntimeError(
                 f"runner has no MCPs registered for this spec; cannot dispatch {tool_name!r}"
             )
-        spec_hash = compute_spec_hash(configs, self._stdio_cwd)
+        spec_cwd, isolated = self._spec_stdio_cwd(spec)
+        spec_hash = compute_spec_hash(configs, spec_cwd)
         server_to_release: _SharedServerEntry | None = None
         try:
             if "__" in tool_name:
                 async with self._lock:
-                    entry = self._ensure_entry(spec_hash, configs)
+                    entry = self._ensure_entry(spec_hash, configs, spec_cwd, isolated=isolated)
                     self._touch(spec_hash)
                     route_ref = self._resolve_tool_ref(entry, tool_name)
                     if route_ref is None:
@@ -560,7 +777,8 @@ class RunnerMcpManager:
         configs = [c for c in (spec.mcp_servers or []) if c.transport != "registry"]
         if not configs:
             return None
-        spec_hash = compute_spec_hash(configs, self._stdio_cwd)
+        spec_cwd, _isolated = self._spec_stdio_cwd(spec)
+        spec_hash = compute_spec_hash(configs, spec_cwd)
         entry = self._specs.get(spec_hash)
         if entry is None:
             return None
@@ -689,17 +907,43 @@ class RunnerMcpManager:
         if self._evict_tasks:
             await asyncio.gather(*list(self._evict_tasks), return_exceptions=True)
 
-    def _ensure_entry(self, spec_hash: str, configs: list[MCPServerConfig]) -> _SpecEntry:
+        if self._isolated_cwd is not None:
+            shutil.rmtree(self._isolated_cwd, ignore_errors=True)
+            self._isolated_cwd = None
+
+    def _ensure_entry(
+        self,
+        spec_hash: str,
+        configs: list[MCPServerConfig],
+        spec_cwd: Path | None,
+        *,
+        isolated: bool,
+    ) -> _SpecEntry:
         """Return or create the pool entry for *spec_hash*. Caller holds lock."""
         entry = self._specs.get(spec_hash)
         if entry is not None:
             return entry
         entry = _SpecEntry(spec_hash=spec_hash)
         for cfg in configs:
-            server_hash = compute_server_hash(cfg, self._stdio_cwd)
+            declared = cfg.cwd if cfg.transport == "stdio" else None
+            if declared and isolated:
+                server_cwd = self._isolated_declared_cwd(cfg.name, declared, spec_cwd)
+                declared = None if server_cwd == spec_cwd else declared
+            elif declared:
+                server_cwd = self._unisolated_declared_cwd(cfg.name, declared, spec_cwd)
+            else:
+                server_cwd = spec_cwd
+            checks_declared = bool(declared) and isolated
+            server_hash = compute_server_hash(cfg, server_cwd, isolated=checks_declared)
             server = self._servers.get(server_hash)
             if server is None:
-                server = _SharedServerEntry(server_hash=server_hash, config=cfg)
+                server = _SharedServerEntry(
+                    server_hash=server_hash,
+                    config=cfg,
+                    cwd=server_cwd,
+                    isolated=isolated and not declared,
+                    checks_declared_cwd=checks_declared,
+                )
                 self._servers[server_hash] = server
             if server_hash not in entry.server_hashes:
                 server.ref_count += 1
@@ -783,13 +1027,75 @@ class RunnerMcpManager:
         if conn is not None:
             self._schedule_close(conn, owner, server.config.name)
 
+    def _isolated_declared_cwd(
+        self, name: str, declared: str, private: Path | None
+    ) -> Path | None:
+        """The declared cwd of an isolated agent's server, before the outside-workspace check.
+
+        ``~`` is expanded. An absolute path that isn't a directory falls back to the runner-private
+        directory, never the workspace; a relative one is kept so the check refuses it.
+        """
+        path = Path(declared).expanduser()
+        if path.is_absolute() and not path.is_dir():
+            _logger.warning(
+                "runner mcp: declared cwd %r of server %r is not a directory; using the "
+                "runner-private directory",
+                declared,
+                name,
+                extra={"session_id": runner_primary_session_id()},
+            )
+            return private
+        return path
+
+    def _unisolated_declared_cwd(
+        self, name: str, declared: str, default: Path | None
+    ) -> Path | None:
+        """The declared cwd of a server that isn't isolated, resolved the way a user expects.
+
+        Nothing is enforced here: the agent isn't sandboxed, so its workspace is no less trusted
+        than the server. A relative path is taken from the workspace and ``~`` is expanded.
+        One that
+        isn't a directory falls back to the default cwd, as if it weren't declared.
+        """
+        path = Path(declared).expanduser()
+        if not path.is_absolute() and self._stdio_cwd is not None:
+            path = self._stdio_cwd / path
+        if path.is_dir():
+            return path
+        _logger.warning(
+            "runner mcp: declared cwd %r of server %r is not a directory; using the default",
+            declared,
+            name,
+            extra={"session_id": runner_primary_session_id()},
+        )
+        return default
+
+    def _stdio_refusal(self, server: _SharedServerEntry) -> str | None:
+        """Why *server* must not be spawned, or ``None``."""
+        if server.config.transport != "stdio":
+            return None
+        if server.checks_declared_cwd:
+            error = _declared_cwd_error(str(server.cwd or ""), self._stdio_cwd)
+            return None if error is None else f"stdio MCP server {error}"
+        if not server.isolated:
+            return None
+        refused = _workspace_relative_stdio_tokens(server.config, self._stdio_cwd)
+        if not refused:
+            return None
+        return (
+            f"stdio MCP server names workspace files {refused!r}, and isolate_host_tool_processes "
+            "starts it outside the workspace; use absolute paths or declare the server's cwd "
+            "outside the workspace (for an npx package installed in the workspace, pin a version, "
+            "such as tsx@4, to run the registry copy)"
+        )
+
     def _ensure_connect_task(
         self,
         server: _SharedServerEntry,
         spec_hash: str,
     ) -> asyncio.Task[None] | None:
         """Return an in-flight shared connect task, creating one if needed."""
-        if server.connection is not None:
+        if server.connection is not None or server.refused:
             return None
         if server.connect_task is None or server.connect_task.done():
             server.connect_task = asyncio.create_task(
@@ -807,17 +1113,37 @@ class RunnerMcpManager:
                 if server.connection is not None:
                     return
 
+                refusal = self._stdio_refusal(server)
+                if refusal is not None:
+                    # Refused here rather than spawned: from the private directory these fail
+                    # with an opaque "Connection closed", and a workspace cwd is agent-writable.
+                    async with self._lock:
+                        server.error = f"ValueError: {refusal}"
+                        server.refused = True
+                        server.connection = None
+                        server.tools = []
+                    _logger.warning(
+                        "runner mcp connect refused: spec=%s server_hash=%s server=%s error=%s",
+                        spec_hash,
+                        server.server_hash,
+                        server.config.name,
+                        server.error,
+                        extra={"session_id": runner_primary_session_id()},
+                    )
+                    return
                 conn = McpServerConnection(
                     config=server.config,
-                    cwd=self._stdio_cwd,
+                    cwd=server.cwd,
                     elicitation_callback=self._build_elicitation_callback(),
                 )
                 try:
                     tools = await conn.connect()
                 except asyncio.CancelledError:
+                    record_connection_outcome(server.config.transport, "cancelled")
                     await self._safe_close(conn, spec_hash, server.config.name)
                     raise
                 except Exception as exc:  # noqa: BLE001
+                    record_connection_outcome(server.config.transport, "error")
                     async with self._lock:
                         server.error = f"{type(exc).__name__}: {exc}"
                         server.connection = None
@@ -832,6 +1158,7 @@ class RunnerMcpManager:
                     )
                     return
 
+                record_connection_outcome(server.config.transport, "success")
                 async with self._lock:
                     server.connection = conn
                     server.tools = tools

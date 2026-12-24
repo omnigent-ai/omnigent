@@ -2,40 +2,17 @@ name: UI Preview
 run-name: >-
   ${{ github.event_name == 'workflow_dispatch'
       && format('Delete UI preview PR {0}', inputs.pr_number)
-      || github.event.pull_request.title
-      || github.event.head_commit.message }}
+      || github.event_name == 'workflow_run'
+      && format('Deploy UI preview for {0}', github.event.workflow_run.head_sha)
+      || github.event.pull_request.title }}
 
-# Per-PR live preview of the Omnigent web UI, deployed to Databricks Apps.
-# The preview is ephemeral (SQLite + local artifacts) and ships no LLM/runner --
-# Omnigent runs agent turns on a runner the reviewer connects from their own
-# machine. See .github/ui-preview/README.md.
-#
-# Fork PRs are supported: the `ui-preview` label is the trust boundary. Applying
-# a label needs Triage+ on the repo, so an outside contributor cannot self-label
-# their fork PR -- only a maintainer (or a trusted bot acting after checks pass)
-# can. The build/deploy jobs run on `pull_request_target` (base-repo context,
-# with secrets) once labelled.
-#
-# TOCTOU hardening. A label vouches for the PR *as it was at label time*, but a
-# later push (`synchronize`) re-fires this workflow with the label still
-# attached -- so an attacker could label-bait a benign fork PR and then push
-# malicious code that deploys without re-review. Two guards close this:
-#   1. The build checks out the PR's *head SHA* (immutable), never the live
-#      `refs/pull/<n>/merge` ref that silently re-points to whatever was last
-#      pushed -- so a run only ever builds one specific, inspectable commit.
-#   2. For UNTRUSTED fork PRs the secret-bearing `deploy` job runs in the
-#      protected `ui-preview-fork` Environment, which requires a human reviewer
-#      to approve *each* run -- so every new commit on a labelled fork PR waits
-#      for a fresh approval before it can deploy. Trusted authors (repo
-#      owners/members/collaborators, incl. a maintainer pushing from their own
-#      personal fork) and same-repo branches (resolve-agent bot, which outside
-#      contributors cannot push to) are trusted and deploy without the gate.
-# Repo-settings prerequisite: create an Environment named `ui-preview-fork`
-# (Settings -> Environments) with "Required reviewers" set to the maintainer
-# team. Without it the gate is a no-op (the job just runs), so it must be
-# configured for guard #2 to take effect. See .github/ui-preview/README.md.
+# PR builds run under pull_request. This workflow only handles PR metadata,
+# deployment from a completed build, and cleanup. See .github/ui-preview/README.md.
 
 on:
+  workflow_run:
+    workflows: [UI Preview Build]
+    types: [completed]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -58,19 +35,13 @@ on:
         description: 'App creator observed by the cleanup reconciler'
         required: true
         type: string
-  push:
-    branches:
-      - main
-    paths:
-      - web/**
-      - .github/workflows/ui-preview.yml
-      - .github/ui-preview/**
   pull_request_target:
     types:
       - opened
       - synchronize
       - reopened
       - labeled
+      - ready_for_review
       - closed
 
 concurrency:
@@ -78,6 +49,7 @@ concurrency:
     ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch'
         && format('cleanup-{0}', inputs.pr_number)
         || github.event.pull_request.number
+        || github.event.workflow_run.event == 'pull_request' && format('run-{0}', github.run_id)
         || 'main' }}
   cancel-in-progress: true
 
@@ -93,7 +65,7 @@ permissions: {}
 jobs:
   notify:
     if: >-
-      github.event_name != 'push'
+      github.event_name == 'pull_request_target'
       && github.event.action != 'closed'
       && contains(github.event.pull_request.labels.*.name, 'ui-preview')
       && github.event.pull_request.draft == false
@@ -115,7 +87,7 @@ jobs:
           | | |
           |---|---|
           | **Commit** | ${HEAD_SHA} |
-          | **Run** | ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID} |
+          | **Checks** | ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/pull/${PR_NUMBER}/checks |
 
           > Building and deploying... This comment will be updated with the preview URL."
 
@@ -129,198 +101,92 @@ jobs:
             gh pr comment "$PR_NUMBER" --repo "$REPO" --body "$BODY"
           fi
 
-  build:
+  resolve-pr:
     if: >-
-      github.event_name == 'push'
-      || (
-        github.event.action != 'closed'
-        && contains(github.event.pull_request.labels.*.name, 'ui-preview')
-        && github.event.pull_request.draft == false
-      )
+      github.event_name == 'workflow_run'
+      && github.event.workflow_run.event == 'pull_request'
+      && github.event.workflow_run.path == '.github/workflows/ui-preview-build.yml'
+      && github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
     permissions:
-      contents: read
-    timeout-minutes: 30
-    env:
-      CI_UV_VERSION: "0.13.4"
+      pull-requests: read
+    timeout-minutes: 5
+    outputs:
+      number: ${{ steps.pr.outputs.number }}
+      trusted: ${{ steps.pr.outputs.trusted }}
     steps:
-      # Install before checking out the PR head so retry logic comes only from
-      # this trusted workflow definition and cannot write a shared cache.
-      - name: Install uv (attempt 1/3)
-        id: install-uv-1
-        continue-on-error: true
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
-        with:
-          version: ${{ env.CI_UV_VERSION }}
-          enable-cache: false
-          ignore-empty-workdir: true
-
-      - name: Back off after first uv install failure
-        if: steps.install-uv-1.outcome == 'failure'
-        run: sleep 2
-
-      - name: Install uv (attempt 2/3)
-        id: install-uv-2
-        if: steps.install-uv-1.outcome == 'failure'
-        continue-on-error: true
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
-        with:
-          version: ${{ env.CI_UV_VERSION }}
-          enable-cache: false
-          ignore-empty-workdir: true
-
-      - name: Back off after second uv install failure
-        if: steps.install-uv-2.outcome == 'failure'
-        run: sleep 5
-
-      - name: Install uv (attempt 3/3)
-        if: steps.install-uv-2.outcome == 'failure'
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
-        with:
-          version: ${{ env.CI_UV_VERSION }}
-          enable-cache: false
-          ignore-empty-workdir: true
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-          # Pin to the PR's HEAD SHA, not the live `refs/pull/<n>/merge` ref.
-          # The merge ref silently re-points to whatever commit was last pushed,
-          # so building it would re-trust the label against unreviewed code on
-          # every `synchronize`. A fixed head SHA builds one specific,
-          # inspectable commit -- the deploy Environment gate below is what
-          # forces re-approval when a fork PR gets a new commit. For push events
-          # (no PR) fall back to the pushed sha.
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          # checkout v7 blocks fork PR checkout on `pull_request_target` by
-          # default; opt in since this job builds the preview from fork code.
-          # Safe: it has no secrets (only `contents: read`), the `ui-preview`
-          # label gate above restricts it to labelled PRs (an outside
-          # contributor cannot self-label), and we build a pinned head SHA.
-          allow-unsafe-pr-checkout: true
-
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
-        with:
-          python-version-file: ".python-version"
-      - uses: ./.github/actions/setup-pnpm
-
-      - name: Build wheels (no UI)
-        # Build the wheels WITHOUT the SPA so they stay small (Databricks Apps
-        # caps each source wheel at 10MB). The SPA ships separately as
-        # build.tar.gz and is extracted at runtime by app.py. SKIP_WEB_UI skips
-        # build.sh's own npm build; OMNIGENT_SKIP_WEB_UI makes setup.py skip the
-        # in-wheel UI build.
-        env:
-          SKIP_WEB_UI: "1"
-          OMNIGENT_SKIP_WEB_UI: "true"
-        run: bash deploy/databricks/build.sh
-
-      - name: Build UI
-        env:
-          NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+      # Fork builds can have an empty workflow_run.pull_requests array.
+      # Decide eligibility and trust from GitHub, never from the build artifact.
+      - name: Resolve the current preview PR
+        id: pr
+        env: &build-source
+          GH_TOKEN: ${{ github.token }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_REPO_ID: ${{ github.event.workflow_run.head_repository.id }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          pnpm install --frozen-lockfile --filter web
-          pnpm --filter web run build
-
-      - name: Package UI assets
-        run: |
-          tar czf /tmp/build.tar.gz -C omnigent/server/static web-ui
-          UI_SIZE=$(stat -c %s /tmp/build.tar.gz)
-          echo "UI assets size: $(numfmt --to=iec "$UI_SIZE")"
-
-      - name: Prepare app files
-        run: |
-          mkdir -p /tmp/app-deploy
-          cp .github/ui-preview/app.py /tmp/app-deploy/
-          cp .github/ui-preview/app.yaml /tmp/app-deploy/
-          cp /tmp/build.tar.gz /tmp/app-deploy/
-          cp dist/*.whl /tmp/app-deploy/
-          for whl in /tmp/app-deploy/*.whl; do
-            size=$(stat -c %s "$whl")
-            echo "Wheel $(basename "$whl"): $(numfmt --to=iec "$size")"
-            # Fail fast: an oversize wheel can't be installed from the app source
-            # snapshot and would otherwise fail later in the deploy with a far
-            # less obvious error. (deploy/databricks/deploy.py raises here too.)
-            if [ "$size" -gt 10485760 ]; then
-              echo "::error::$(basename "$whl") exceeds the 10MB Databricks Apps wheel limit"
-              exit 1
-            fi
-          done
-          # Databricks Apps must install via uv (pyproject.toml + uv.lock), NOT a
-          # plain requirements.txt: the pip path uses the platform's Python 3.11,
-          # but omnigent requires >=3.12 -- uv provisions 3.12. The three wheels
-          # are wired as local path sources so they resolve from disk, not PyPI.
-          # Mirrors deploy/databricks/deploy.py (build_uv_pyproject + run_uv_lock).
-          python - <<'PY'
-          import glob, os
-          d = "/tmp/app-deploy"
-          def whl(prefix):
-              hits = [os.path.basename(p) for p in glob.glob(f"{d}/{prefix}*.whl")]
-              assert len(hits) == 1, (prefix, hits)
-              return hits[0]
-          sources = {
-              "omnigent": whl("omnigent-"),
-              "omnigent-client": whl("omnigent_client-"),
-              "omnigent-ui-sdk": whl("omnigent_ui_sdk-"),
-          }
-          lines = [
-              "[project]",
-              'name = "omnigent-ui-preview"',
-              'version = "0.0.0"',
-              'requires-python = ">=3.12,<3.13"',
-              "dependencies = [",
-              '  "omnigent",',
-              '  "omnigent-client",',
-              '  "omnigent-ui-sdk",',
-              "]",
-              "",
-              "[tool.uv.sources]",
-              *[f'{name} = {{ path = "./{fname}" }}' for name, fname in sources.items()],
-          ]
-          open(f"{d}/pyproject.toml", "w").write("\n".join(lines) + "\n")
-          print(open(f"{d}/pyproject.toml").read())
-          PY
-          ( cd /tmp/app-deploy && uv lock --python 3.12 --index-url https://pypi.org/simple )
-          echo "app-deploy contents:"; ls -1 /tmp/app-deploy
-
-      - name: Upload app files
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: app-deploy
-          path: /tmp/app-deploy/
-          retention-days: 1
-          if-no-files-found: error
+          gh api --method GET --paginate "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f head="$HEAD_OWNER:$HEAD_BRANCH" |
+            jq -sr '
+              [.[][] | select(
+                .state == "open" and .draft == false and
+                (.head.repo.id | tostring) == env.HEAD_REPO_ID and
+                .head.ref == env.HEAD_BRANCH and .head.sha == env.HEAD_SHA and
+                any(.labels[]; .name == "ui-preview")
+              )] | select(length == 1) | .[0] |
+              "number=\(.number)",
+              "trusted=\(.head.repo.id == .base.repo.id or
+                          (.author_association | IN("OWNER", "MEMBER", "COLLABORATOR")))"
+            ' >> "$GITHUB_OUTPUT"
 
   deploy:
-    needs: build
-    # Gate the secret-bearing deploy behind a protected Environment for
-    # UNTRUSTED fork PRs only: a labelled outside-contributor fork PR that gets a
-    # new commit must wait for a human reviewer to approve this run before it can
-    # deploy with Databricks OAuth-M2M creds. Trusted authors (repo
-    # owners/members/collaborators -- e.g. a maintainer working from their own
-    # personal fork) skip the gate, as do same-repo branches (resolve-agent bot,
-    # which outside contributors can't push to) and `push` to main. `fork` alone
-    # is true even for a maintainer's own fork, so we also check
-    # `author_association` to keep maintainer forks from hitting the approval
-    # prompt. `environment` must be a static string, so select it with a
-    # conditional: `ui-preview-fork` (protected -> requires approval) for
-    # untrusted forks, empty (no gate) otherwise. The Environment's "Required
-    # reviewers" rule is configured in repo Settings; see the header note.
+    needs: resolve-pr
+    if: >-
+      !cancelled() && (
+        (github.event.workflow_run.event == 'push'
+          && github.event.workflow_run.head_branch == 'main'
+          && github.event.workflow_run.head_repository.id == github.event.repository.id
+          && github.event.workflow_run.path == '.github/workflows/ui-preview-build.yml'
+          && github.event.workflow_run.conclusion == 'success')
+        || (needs.resolve-pr.result == 'success' && needs.resolve-pr.outputs.number != '')
+      )
+    name: ${{ github.event.workflow_run.event == 'push' && 'Deploy main' || format('Deploy PR {0} at {1}', needs.resolve-pr.outputs.number, github.event.workflow_run.head_sha) }}
     environment: >-
-      ${{ (github.event.pull_request.head.repo.fork
-           && !contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association)
-           && 'ui-preview-fork') || '' }}
-    # A GitHub-hosted runner. If the Databricks workspace IP-allowlists, register a
-    # static-IP runner and switch `runs-on` to it.
+      ${{ github.event.workflow_run.event == 'pull_request' && needs.resolve-pr.outputs.trusted != 'true'
+          && 'ui-preview-fork' || '' }}
+    # A push or close cancels a pending deploy. A late build must never cancel cleanup.
+    concurrency:
+      group: ${{ github.workflow }}-${{ needs.resolve-pr.outputs.number || format('deploy-{0}', github.run_id) }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     permissions:
+      actions: read
       pull-requests: write
     timeout-minutes: 60
+    env:
+      PR_NUMBER: ${{ needs.resolve-pr.outputs.number }}
+      APP_NAME: ${{ github.event.workflow_run.event == 'push' && 'omnigent-ui-preview-dev' || format('omnigent-ui-preview-pr-{0}', needs.resolve-pr.outputs.number) }}
     steps:
+      - name: Recheck the PR after environment approval
+        id: recheck
+        if: github.event.workflow_run.event == 'pull_request'
+        env: *build-source
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
+            jq -e '
+              .state == "open" and .draft == false and
+              (.head.repo.id | tostring) == env.HEAD_REPO_ID and
+              .head.ref == env.HEAD_BRANCH and .head.sha == env.HEAD_SHA and
+              any(.labels[]; .name == "ui-preview")
+            ' > /dev/null
+
       - name: Download app files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          name: app-deploy
+          name: app-deploy-${{ needs.resolve-pr.outputs.number || 'main' }}-${{ github.event.workflow_run.run_attempt }}
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
           path: /tmp/app-deploy
 
       - name: Install Databricks CLI
@@ -336,8 +202,7 @@ jobs:
           DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
           DATABRICKS_AUTH_TYPE: oauth-m2m
-          APP_NAME: ${{ github.event_name == 'push' && 'omnigent-ui-preview-dev' || format('omnigent-ui-preview-pr-{0}', github.event.pull_request.number) }}
-          APP_DESCRIPTION: ${{ github.event.pull_request.html_url || format('{0}/{1}', github.server_url, github.repository) }}
+          APP_DESCRIPTION: ${{ github.server_url }}/${{ github.repository }}${{ env.PR_NUMBER && format('/pull/{0}', env.PR_NUMBER) || '' }}
         run: |
           refresh_app() {
             APP_JSON=$(databricks apps get "$APP_NAME" -o json)
@@ -371,6 +236,41 @@ jobs:
             if jq -e '.active_deployment != null or .pending_deployment != null
               or (.default_source_code_path // "") != ""' <<< "$APP_JSON" > /dev/null; then
               echo "App already has a deployment; reusing without recreation"
+              APP_STATE=$(jq -er '.compute_status.state' <<< "$APP_JSON")
+              if [ "$APP_STATE" = "STOPPING" ]; then
+                echo "App compute is STOPPING; waiting before starting $APP_NAME"
+                for poll in $(seq 1 40); do
+                  refresh_app
+                  if [ "$APP_STATE" != "STOPPING" ]; then
+                    break
+                  fi
+                  sleep 15
+                done
+                if [ "$APP_STATE" = "STOPPING" ]; then
+                  refresh_app
+                fi
+              fi
+              if [ "$APP_STATE" = "STOPPED" ]; then
+                echo "App compute is STOPPED; starting $APP_NAME"
+                databricks apps start "$APP_NAME" --no-wait
+                APP_STATE="STARTING"
+              fi
+              if [ "$APP_STATE" = "STARTING" ] || [ "$APP_STATE" = "UPDATING" ]; then
+                for poll in $(seq 1 40); do
+                  refresh_app
+                  if [ "$APP_STATE" = "ACTIVE" ] || [ "$APP_STATE" = "ERROR" ] || [ "$APP_STATE" = "DELETING" ]; then
+                    break
+                  fi
+                  sleep 15
+                done
+                if [ "$APP_STATE" != "ACTIVE" ] && [ "$APP_STATE" != "ERROR" ] && [ "$APP_STATE" != "DELETING" ]; then
+                  refresh_app
+                fi
+              fi
+              if [ "$APP_STATE" != "ACTIVE" ]; then
+                echo "::error::Existing deployed app compute did not become ACTIVE (last state: $APP_STATE)"
+                exit 1
+              fi
               break
             fi
 
@@ -467,8 +367,7 @@ jobs:
           DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
           DATABRICKS_AUTH_TYPE: oauth-m2m
-          APP_NAME: ${{ github.event_name == 'push' && 'omnigent-ui-preview-dev' || format('omnigent-ui-preview-pr-{0}', github.event.pull_request.number) }}
-          WORKSPACE_PATH: /Users/${{ secrets.DATABRICKS_CLIENT_ID }}/apps/${{ github.event_name == 'push' && 'omnigent-ui-preview-dev' || format('omnigent-ui-preview-pr-{0}', github.event.pull_request.number) }}
+          WORKSPACE_PATH: /Users/${{ secrets.DATABRICKS_CLIENT_ID }}/apps/${{ env.APP_NAME }}
         run: |
           # Wipe the workspace source dir first. import-dir --overwrite only
           # replaces files it uploads; it does NOT prune orphans. A requirements.txt
@@ -486,7 +385,6 @@ jobs:
           DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
           DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
           DATABRICKS_AUTH_TYPE: oauth-m2m
-          APP_NAME: ${{ github.event_name == 'push' && 'omnigent-ui-preview-dev' || format('omnigent-ui-preview-pr-{0}', github.event.pull_request.number) }}
         run: |
           # `apps deploy` restarts the app process and re-extracts source, but
           # reuses the existing Python env, so a freshly built wheel is not
@@ -525,19 +423,18 @@ jobs:
           fi
 
       - name: Print app URL
-        if: github.event_name == 'push'
+        if: github.event.workflow_run.event == 'push'
         env:
           APP_URL: ${{ steps.app.outputs.url }}
         run: echo "Deployed to $APP_URL" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Comment on PR
-        if: github.event_name != 'push'
+        if: github.event.workflow_run.event == 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           APP_URL: ${{ steps.app.outputs.url }}
-          COMMIT_SHA: ${{ github.event.pull_request.head.sha }}
+          COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}
           REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           BODY="${COMMENT_MARKER}
 
@@ -578,7 +475,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch'
       || (
-        github.event_name != 'push'
+        github.event_name == 'pull_request_target'
         && github.event.action == 'closed'
       )
     runs-on: ubuntu-24.04
@@ -687,6 +584,7 @@ jobs:
 
       - name: Upload cleanup result
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ui-preview-cleanup-result

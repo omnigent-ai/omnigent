@@ -985,6 +985,63 @@ def test_antigravity_command_empty_resolved_falls_back_to_none(
     assert captured["command"] is None
 
 
+def test_agy_forget_trusted_folders_clears_the_record_without_launching(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``omni agy --forget-trusted-folders`` drops the recorded trust answers, then exits."""
+    import omnigent.harnesses.antigravity_native.bridge as agy_bridge
+
+    monkeypatch.setattr(agy_bridge, "_BRIDGE_ROOT", tmp_path / "antigravity-native")
+    record = agy_bridge.host_trust_record_path()
+    record.parent.mkdir(parents=True)
+    record.write_text('{"trustedWorkspaces": ["/work/repo"]}', encoding="utf-8")
+    launches: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.main.run_antigravity_native",
+        lambda **kwargs: launches.append(kwargs),
+    )
+
+    result = CliRunner().invoke(cli, ["agy", "--forget-trusted-folders"])
+
+    assert result.exit_code == 0, result.output
+    assert str(record) in result.output
+    assert not record.exists()
+    assert launches == []
+
+    again = CliRunner().invoke(cli, ["agy", "--forget-trusted-folders"])
+    assert again.exit_code == 0, again.output
+    assert "No recorded agy folders" in again.output
+
+
+@pytest.mark.parametrize(
+    "launch_args",
+    [["--resume", "conv_abc123"], ["--model", "gemini-pro"], ["--", "--yolo"]],
+    ids=["resume", "model", "agy-args"],
+)
+def test_agy_forget_trusted_folders_refuses_launch_options(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, launch_args: list[str]
+) -> None:
+    """Forgetting trust never launches, so a launch option with it is a usage error."""
+    import omnigent.harnesses.antigravity_native.bridge as agy_bridge
+
+    monkeypatch.setattr(agy_bridge, "_BRIDGE_ROOT", tmp_path / "antigravity-native")
+    record = agy_bridge.host_trust_record_path()
+    record.parent.mkdir(parents=True)
+    record.write_text('{"trustedWorkspaces": ["/work/repo"]}', encoding="utf-8")
+    launches: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.main.run_antigravity_native",
+        lambda **kwargs: launches.append(kwargs),
+    )
+
+    result = CliRunner().invoke(cli, ["agy", "--forget-trusted-folders", *launch_args])
+
+    assert result.exit_code != 0
+    assert "--forget-trusted-folders" in result.output
+    assert record.exists()
+    assert launches == []
+
+
 # ---------------------------------------------------------------------------
 # Native harness config args → terminal_launch_args (CLI args appended after)
 # ---------------------------------------------------------------------------
@@ -1444,11 +1501,23 @@ def test_bundled_agent_command_rejects_extra_positional_target(
     dispatch.assert_not_called()
 
 
+def _copilot_gate(installed: bool) -> dict[str, object]:
+    """An extras-gated roster whose copilot SDK predicate answers *installed*."""
+    from omnigent.cli import _ExtrasGatedHarness
+
+    return {
+        "copilot": _ExtrasGatedHarness(
+            "Copilot", "github-copilot-sdk", "copilot", lambda: installed
+        )
+    }
+
+
 def test_copilot_command_forwards_to_run_on_the_copilot_harness(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """``omnigent copilot`` dispatches ``run --harness copilot`` with pass-through
     flags intact and a canonical ``omnigent run --harness copilot`` resume prefix."""
+    monkeypatch.setattr("omnigent.cli._extras_gated_harnesses", lambda: _copilot_gate(True))
     result, dispatch = _invoke_bundled_agent_command(
         monkeypatch, ["copilot", "-p", "review the last commit", "--model", "m1"]
     )
@@ -1470,6 +1539,63 @@ def test_copilot_command_rejects_explicit_harness(monkeypatch: pytest.MonkeyPatc
     assert result.exit_code != 0
     assert "always uses the copilot harness" in result.output
     dispatch.assert_not_called()
+
+
+def test_copilot_command_without_sdk_names_the_extra_instead_of_launching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A local ``omnigent copilot`` without the Copilot SDK stops before booting a
+    REPL whose first turn would fail on the lazy import, and names the install."""
+    monkeypatch.setattr("omnigent.cli._extras_gated_harnesses", lambda: _copilot_gate(False))
+    monkeypatch.setattr(
+        "omnigent.onboarding.extra_install.extra_install_command",
+        lambda extra: ["uv", "tool", "install", "--force", f"omnigent[databricks,{extra}]"],
+    )
+    result, dispatch = _invoke_bundled_agent_command(monkeypatch, ["copilot", "-p", "hello"])
+
+    assert result.exit_code != 0
+    dispatch.assert_not_called()
+    assert "Copilot's SDK (github-copilot-sdk) isn't installed" in result.output
+    assert "uv tool install --force 'omnigent[databricks,copilot]'" in result.output
+    assert "setup" in result.output
+
+
+@pytest.mark.parametrize(
+    "launch",
+    [
+        ["copilot", "--server", "https://example.com"],
+        ["copilot", "agent.yaml", "--server", "https://example.com"],
+    ],
+    ids=["shorthand-only", "positional-agent"],
+)
+def test_copilot_command_without_sdk_is_rejected_even_with_a_remote_server(
+    monkeypatch: pytest.MonkeyPatch, launch: list[str]
+) -> None:
+    """``--harness copilot`` makes ``run`` launch the harness in this machine's runner
+    even against a remote server, so the SDK check applies to every launch."""
+    monkeypatch.setattr("omnigent.cli._extras_gated_harnesses", lambda: _copilot_gate(False))
+    result, dispatch = _invoke_bundled_agent_command(monkeypatch, launch)
+
+    assert result.exit_code != 0
+    assert "Copilot's SDK (github-copilot-sdk) isn't installed" in result.output
+    dispatch.assert_not_called()
+
+
+def test_copilot_shorthand_forwards_a_real_help_request_without_the_sdk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A forwarded ``--help`` never launches, so the SDK gate stays out of its way."""
+    from omnigent.cli import _run_harness_shorthand, run
+
+    monkeypatch.setattr("omnigent.cli._extras_gated_harnesses", lambda: _copilot_gate(False))
+    monkeypatch.setattr("omnigent.cli._load_effective_config", dict)
+    forwarded = Mock()
+    monkeypatch.setattr(run, "main", forwarded)
+
+    _run_harness_shorthand("copilot", ("--help",))
+
+    forwarded.assert_called_once()
+    assert forwarded.call_args.kwargs["args"] == ["--harness", "copilot", "--help"]
 
 
 def test_copilot_command_answers_help_and_is_rostered_as_a_harness() -> None:
@@ -3004,6 +3130,8 @@ def test_server_command_keeps_explicit_port_bound_through_startup(
 
     def create_app_with_competing_listener(**kwargs: Any) -> Any:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as competitor:
+            # On Linux, two SO_REUSEADDR sockets can share a bound port until one listens.
+            competitor.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             with pytest.raises(OSError):
                 competitor.bind(("127.0.0.1", port))
         captured["reserved_during_startup"] = True
@@ -6134,6 +6262,57 @@ def test_config_list_warns_about_project_local_user_level_settings(
     assert f"ignored user-level-only setting(s): {key}" in result.output
     assert "set with --global" in result.output
     assert f"  {key}=" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ([], "https://acct.example.com/api/2.0/omnigent?o=123"),
+        (["--json"], '{"api_base": "https://acct.example.com/api/2.0/omnigent", "org_id": "123"}'),
+    ],
+)
+def test_config_server_prints_the_configured_server_with_its_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+    args: list[str],
+    expected: str,
+) -> None:
+    """A wrapper that routes through the ``server`` config reads the result, workspace included."""
+    monkeypatch.setattr(
+        "omnigent.cli._load_effective_config",
+        lambda: {"server": "https://acct.example.com/api/2.0/omnigent?o=123"},
+    )
+
+    result = CliRunner().invoke(cli, ["config", "server", *args])
+
+    assert result.exit_code == 0, result.output
+    assert result.output.strip() == expected
+
+
+def test_config_server_falls_back_to_the_running_local_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no remote server configured, the background local server is the target."""
+    monkeypatch.setattr("omnigent.cli._load_effective_config", lambda: {"server": "local"})
+    monkeypatch.setattr(
+        "omnigent.cli.local_server_url_if_healthy", lambda: "http://127.0.0.1:8123"
+    )
+
+    result = CliRunner().invoke(cli, ["config", "server"])
+
+    assert result.exit_code == 0, result.output
+    assert result.output.strip() == "http://127.0.0.1:8123"
+
+
+def test_config_server_fails_when_no_server_is_configured_or_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("omnigent.cli._load_effective_config", dict)
+    monkeypatch.setattr("omnigent.cli.local_server_url_if_healthy", lambda: None)
+
+    result = CliRunner().invoke(cli, ["config", "server"])
+
+    assert result.exit_code == 1
+    assert "No Omnigent server is configured or running locally." in result.output
 
 
 def test_config_set_global_reports_effective_config_home(

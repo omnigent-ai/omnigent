@@ -3,7 +3,8 @@
 //
 // - ErrorBanner: centered destructive pill with an expandable message body;
 //   `level="info"` renders it as a neutral notice instead.
-// - RetryIndicator: muted one-liner about an in-flight retry.
+// - RetryIndicator: muted one-liner about an in-flight retry, with a
+//   dedicated waiting state for an unavailable safety check.
 // - CompactionMarker: permanent marker shown after compaction completes.
 //   The in-progress state renders as a Shimmer in ChatPage, mirroring
 //   the "Working…" indicator.
@@ -18,6 +19,7 @@ import {
   Loader2Icon,
   RotateCcwIcon,
   RotateCwIcon,
+  ShieldEllipsisIcon,
   ShieldXIcon,
   ShrinkIcon,
   SplitIcon,
@@ -98,9 +100,27 @@ const FAILURE_CODE_DESCRIPTIONS: Record<string, string> = {
   agent_startup_pending: "The agent is still starting in the session terminal.",
   databricks_sign_in_completed: "The Databricks sign-in completed and the agent is ready.",
   codex_thread_not_started: "Codex stopped before it could start, so this turn never ran.",
+  host_process_limit:
+    "The agent stopped because the host ran out of processes, so this turn never ran.",
   native_turn_error: "The agent ran into an error during this turn.",
+  claude_prompt_pending:
+    "Message not sent: Claude Code is waiting for you to answer a prompt in its terminal.",
+  claude_terminal_dialog_open:
+    "Message not sent: a dialog in Claude Code's terminal is blocking its input box.",
+  claude_input_box_occupied: "Message not sent: Claude Code's input box is in use in its terminal.",
+  claude_composer_not_cleared:
+    "Message not sent: Claude Code's input box held a draft that couldn't be cleared.",
+  claude_message_not_accepted:
+    "Claude Code didn't accept the message; it may still be in the input box.",
+  claude_terminal_not_ready:
+    "Message not sent: Claude Code's terminal didn't become ready in time.",
+  claude_terminal_exited: "Message not sent: Claude Code's terminal had already exited.",
+  claude_terminal_not_advertised:
+    "Message not sent: Claude Code's terminal wasn't ready to receive input.",
   native_prompt_not_recorded: "Message not delivered. Try sending it again.",
   rate_limit_exceeded: "The model's rate limit was reached. You can retry this turn.",
+  model_endpoint_disabled:
+    "The selected model endpoint is disabled because its configured rate limit is 0.",
   transient_upstream_error:
     "The model service hit a temporary error mid-response; retrying usually continues the turn.",
   budget_exhausted:
@@ -128,6 +148,8 @@ const RETRYABLE_ERROR_CODES = new Set([
   "runner_failed_to_start",
   "runner_process_crash",
   "runner_unavailable",
+  // A send refused while the sandbox started: Retry once it is up, like runner_unavailable.
+  "sandbox_starting",
   "rate_limit_exceeded",
   "transient_upstream_error",
   "connection_error",
@@ -391,7 +413,12 @@ export function ErrorBanner({
   const actionableError = [
     { itemId, message, source, code, level, title, cause, remediation },
     ...relatedErrors,
-  ].find((error) => RETRYABLE_ERROR_CODES.has(error.code));
+  ].find(
+    (error) =>
+      RETRYABLE_ERROR_CODES.has(error.code) &&
+      // The chat's own "Waiting for sandbox" notice is a hold the queue resends, not a failure.
+      !(error.code === "sandbox_starting" && error.level === "info"),
+  );
   const retryable = !workspaceMissing && onRetry !== undefined && actionableError !== undefined;
   const retryLabel =
     actionableError && CONTINUE_TURN_ERROR_CODES.has(actionableError.code)
@@ -927,7 +954,15 @@ interface RetryIndicatorProps {
   attempt: number;
   maxAttempts: number;
   delaySeconds: number;
+  /** Tool being retried when `source` is "tool". */
+  toolName?: string;
+  /** Classified failure being retried, e.g. "safety_check_unavailable". */
+  errorCode?: string;
+  errorMessage?: string;
 }
+
+/** A harness waiting for its auto-mode safety check to answer before running a tool. */
+export const SAFETY_CHECK_UNAVAILABLE_CODE = "safety_check_unavailable";
 
 /**
  * Compact line that signals "we hit a transient failure and the server
@@ -938,9 +973,36 @@ export function RetryIndicator({
   attempt,
   maxAttempts,
   delaySeconds,
+  toolName,
+  errorCode,
+  errorMessage,
 }: RetryIndicatorProps) {
+  if (errorCode === SAFETY_CHECK_UNAVAILABLE_CODE) {
+    return (
+      <div
+        className="flex min-w-0 items-center gap-2 text-muted-foreground text-sm"
+        title={errorMessage || undefined}
+      >
+        <ShieldEllipsisIcon className="size-3 shrink-0" />
+        {/* The tool name comes last so a narrow column truncates it first. */}
+        <span className="min-w-0 truncate">
+          Waiting for the safety check · attempt {attempt}/{maxAttempts}
+          {delaySeconds > 0 ? ` · retrying in ${delaySeconds.toFixed(1)}s` : ""}
+          {toolName ? (
+            <>
+              {" · "}
+              <span className="font-mono">{toolName}</span>
+            </>
+          ) : null}
+        </span>
+      </div>
+    );
+  }
   return (
-    <div className="flex items-center gap-2 text-muted-foreground text-sm">
+    <div
+      className="flex items-center gap-2 text-muted-foreground text-sm"
+      title={errorMessage || undefined}
+    >
       <RotateCcwIcon className="size-3" />
       <span>
         Retrying {source} · attempt {attempt}/{maxAttempts}

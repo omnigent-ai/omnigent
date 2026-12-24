@@ -10,13 +10,23 @@ from __future__ import annotations
 
 import hashlib as _hashlib
 import json as _json
+import logging as _logging
 import re as _re
-from typing import Literal
+from collections.abc import Callable
+from typing import Any, Literal
 
+from omnigent.entities.scheduled_task import (
+    DEFAULT_AUTOMATION_PROJECT_NAME,
+    ScheduledTask,
+    create_uses_default_automation_project,
+)
+from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.native.permission_modes import (
     AGENT_DEFAULT_PERMISSION_MODE_HINT,
     APPROVAL_SKIPPING_PERMISSION_MODES,
+    PERMISSION_LAUNCH_ARGS,
 )
+from omnigent.native.unprompted_tools import POLICY_REVIEWED_AUTOMATION_TOOLS
 from omnigent.policies.schema import (
     PolicyCallable,
     PolicyEvent,
@@ -27,7 +37,9 @@ from omnigent.policies.schema import (
 
 _ALLOW: PolicyResponse = {"result": "ALLOW"}
 
-_SYS_OS_TOOLS = frozenset({"sys_os_read", "sys_os_write", "sys_os_edit", "sys_os_shell"})
+_SYS_OS_TOOLS = frozenset(
+    {"sys_os_read", "sys_os_write", "sys_os_edit", "sys_os_shell", "sys_watch_set"}
+)
 
 # Omnigent terminal tools that run, read, or stop a terminal process.
 # ``sys_terminal_launch`` starts a configured command and ``sys_terminal_send``
@@ -46,11 +58,124 @@ _SYS_TERMINAL_TOOLS = frozenset(
 # ``omnigent.server.routes._sessions.common`` (asserted in the tests).
 NATIVE_WRITE_TOOLS: frozenset[str] = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
 
+# Codex's file-edit tool, surfaced to the PreToolUse hook (codex-native) and as an
+# observed ``fileChange`` (in-process codex) under the name ``apply_patch``. Kept
+# apart from ``NATIVE_WRITE_TOOLS``, which mirrors the claude-native edit tools.
+CODEX_NATIVE_WRITE_TOOLS: frozenset[str] = frozenset({"apply_patch"})
+
+# The file write goose and qwen delegate to Omnigent over ACP (``fs/write_text_file``),
+# carrying a ``path`` argument.
+ACP_FS_WRITE_TOOLS: frozenset[str] = frozenset({"write_text_file"})
+
+# The file read goose and qwen delegate to Omnigent over ACP (``fs/read_text_file``).
+ACP_FS_READ_TOOLS: frozenset[str] = frozenset({"read_text_file"})
+
 # Claude Code and Codex native tool names surfaced via the PreToolUse /
 # PostToolUse hook contract (see ``omnigent.native.native_policy_hook``).
 # These bypass Omnigent' ``sys_os_*`` MCP tools and execute directly
 # inside the CLI subprocess.
-_NATIVE_OS_TOOLS = NATIVE_WRITE_TOOLS | {"Bash", "Read", "Glob", "Grep"}
+_NATIVE_OS_TOOLS = NATIVE_WRITE_TOOLS | CODEX_NATIVE_WRITE_TOOLS | {"Bash", "Read", "Glob", "Grep"}
+
+_APPLY_PATCH_ADD = "*** Add File: "
+_APPLY_PATCH_UPDATE = "*** Update File: "
+_APPLY_PATCH_TARGET_PREFIXES = (
+    _APPLY_PATCH_ADD,
+    _APPLY_PATCH_UPDATE,
+    "*** Delete File: ",
+    "*** Move to: ",
+)
+
+
+def _patch_text_targets(text: str) -> list[str]:
+    """
+    Read the file headers out of ``apply_patch`` text the way Codex's parser does.
+
+    A header line is matched after stripping, so an indented header still counts.
+    Inside a hunk body it is not a header: an Update hunk's lines starting with a
+    space, ``+`` or ``-`` and an Add hunk's ``+`` lines are file content, so a
+    context line such as `` *** Update File: /etc/hosts`` names no target.
+
+    :param text: The patch text, e.g. ``"*** Begin Patch\n*** Add File: a.py\n+x\n"``.
+    :returns: The target paths in order of appearance.
+    """
+    targets: list[str] = []
+    body_markers = ""
+    after_update_header = False
+    # Split on "\n" only, as Codex does: str.splitlines() also breaks on Unicode
+    # separators, which would surface a header Codex reads as content, or hide one.
+    for line in text.split("\n"):
+        # The line right after an Update header may name its move destination;
+        # read it even when indented, so no reading of the line misses one.
+        move_line = after_update_header and line.strip().startswith("*** Move to: ")
+        after_update_header = False
+        if body_markers and line[:1] and line[:1] in body_markers and not move_line:
+            continue
+        stripped = line.strip()
+        for prefix in _APPLY_PATCH_TARGET_PREFIXES:
+            if stripped.startswith(prefix) and stripped[len(prefix) :].strip():
+                targets.append(stripped[len(prefix) :].strip())
+                if prefix == _APPLY_PATCH_ADD:
+                    body_markers = "+"
+                elif prefix == _APPLY_PATCH_UPDATE:
+                    body_markers = " +-"
+                    after_update_header = True
+                elif prefix != "*** Move to: ":
+                    body_markers = ""
+                break
+    return targets
+
+
+def apply_patch_targets(args: object) -> list[str]:
+    """
+    Return every file an ``apply_patch`` call writes, creates, deletes or moves to.
+
+    Codex passes the patch text itself (its freeform tool input), the text under
+    ``command`` / ``patch`` / ``input``, or a structured ``changes`` list (or
+    ``{path: change}`` map) whose entries carry ``path`` and, for a move,
+    ``move_path`` / ``movePath`` on the entry, its ``kind``, or an externally
+    tagged variant such as ``{"update": {"move_path": ...}}``.
+
+    :param args: The tool call's ``arguments``.
+    :returns: The target paths in order of appearance; empty when none can be read.
+    """
+    if isinstance(args, str):
+        return _patch_text_targets(args)
+    if not isinstance(args, dict):
+        return []
+    targets: list[str] = []
+    for key in ("command", "patch", "input"):
+        text = args.get(key)
+        if isinstance(text, list):
+            text = "\n".join(part for part in text if isinstance(part, str))
+        if isinstance(text, str):
+            targets.extend(_patch_text_targets(text))
+    changes = args.get("changes")
+    if isinstance(changes, dict):
+        targets.extend(path for path in changes if isinstance(path, str) and path)
+        changes = list(changes.values())
+    if isinstance(changes, list):
+        for change in changes:
+            if not isinstance(change, dict):
+                continue
+            path = change.get("path")
+            if isinstance(path, str) and path:
+                targets.append(path)
+            # The move destination sits on the entry, its ``kind``, or a tagged
+            # variant of either.
+            holders = [change, *(value for value in change.values() if isinstance(value, dict))]
+            holders += [
+                nested
+                for holder in holders[1:]
+                for nested in holder.values()
+                if isinstance(nested, dict)
+            ]
+            for holder in holders:
+                for key in ("move_path", "movePath"):
+                    value = holder.get(key)
+                    if isinstance(value, str) and value:
+                        targets.append(value)
+    return targets
+
 
 # Cursor SDK native tool names surfaced via the preToolUse hook
 # (see ``omnigent.inner.cursor_policy_hook``). Cursor uses ``Shell``
@@ -108,10 +233,29 @@ _OPENCODE_NATIVE_OS_TOOLS = frozenset(
 # Codex in-process harness tool names surfaced as observational
 # ``ToolCallRequest`` events. The codex app-server executor translates
 # ``commandExecution`` items to a ``ToolCallRequest(name="shell")`` and
-# ``fileChange`` items to ``ToolCallRequest(name="apply_patch")``. Only
-# the shell tool needs to be in the OS gate here; apply_patch carries no
-# ``command`` argument, so the shell-preview branch below is not reached.
+# ``fileChange`` items to ``ToolCallRequest(name="apply_patch")``. The shell
+# tool is gated here; apply_patch is in ``_NATIVE_OS_TOOLS`` through
+# ``CODEX_NATIVE_WRITE_TOOLS`` and previews its target files.
 _CODEX_IN_PROCESS_OS_TOOLS = frozenset({"shell"})
+
+# Every harness's file, shell and terminal tool names: what ``ask_on_os_tools``
+# asks about, and the "files_and_shell" group of the tool allowlist policy.
+OS_TOOLS: frozenset[str] = (
+    _SYS_OS_TOOLS
+    | _SYS_TERMINAL_TOOLS
+    | _NATIVE_OS_TOOLS
+    | _CURSOR_NATIVE_OS_TOOLS
+    | _PI_NATIVE_OS_TOOLS
+    | _HERMES_OS_TOOLS
+    | _GOOSE_NATIVE_OS_TOOLS
+    | _OPENCODE_NATIVE_OS_TOOLS
+    | _CODEX_IN_PROCESS_OS_TOOLS
+    | ACP_FS_WRITE_TOOLS
+)
+
+# What ``ask_on_os_tools`` asks about: ``OS_TOOLS`` plus the ACP delegated reads,
+# which stay out of the tool allowlist's groups.
+_ASK_ON_OS_TOOLS: frozenset[str] = OS_TOOLS | ACP_FS_READ_TOOLS
 
 
 # ── Rate limiting ────────────────────────────────────────────────────────────
@@ -255,6 +399,40 @@ def detect_loop(window: int = 10, threshold: int = 3) -> PolicyCallable:
 # ── OS tool approval ────────────────────────────────────────────────────────
 
 
+# The most of one argument an approval card quotes.
+_ASK_PREVIEW_CHARS = 1000
+
+
+def _ask_preview_text(value: object) -> str:
+    """Bound an argument an approval card quotes, so a huge one costs no more to show.
+
+    Longer text keeps both ends around ``...``; a value that isn't text shows its type.
+    """
+    if not isinstance(value, str):
+        return f"<{type(value).__name__}>"
+    if len(value) <= _ASK_PREVIEW_CHARS:
+        return value
+    half = _ASK_PREVIEW_CHARS // 2
+    return f"{value[:half]}...{value[-half:]}"
+
+
+def _terminal_call_preview(tool: str | None, args: object) -> str:
+    """Name a terminal call's instance, e.g. ``bash/s1``, then its overrides or typed text.
+
+    Like the tool, a send with no ``keys`` presses ``Enter`` and ``keys=''`` presses none.
+    """
+    terminal_args = args if isinstance(args, dict) else {}
+    terminal = _ask_preview_text(terminal_args.get("terminal", ""))
+    session = _ask_preview_text(terminal_args.get("session", ""))
+    parts = [f"{terminal}/{session}"]
+    for key in ("cwd", "sandbox", "text"):
+        if key in terminal_args:
+            parts.append(f"{key}={_ask_preview_text(terminal_args[key])!r}")
+    if tool == "sys_terminal_send":
+        parts.append(f"keys={_ask_preview_text(terminal_args.get('keys', 'Enter'))!r}")
+    return " ".join(parts)
+
+
 def ask_on_os_tools(event: PolicyEvent) -> PolicyResponse:
     """ASK for user approval before any file or shell tool call.
 
@@ -269,7 +447,8 @@ def ask_on_os_tools(event: PolicyEvent) -> PolicyResponse:
       ``Edit``, ``MultiEdit``, ``NotebookEdit``, ``Glob``, ``Grep``) —
       surfaced via the ``PreToolUse`` hook contract.
     - **Codex native tools** — uses the same ``PreToolUse`` hook
-      contract with the same tool names (e.g. ``Bash``).
+      contract with the same tool names (e.g. ``Bash``), plus
+      ``apply_patch`` for file edits; its card lists every target file.
     - **Cursor SDK native tools** (``Shell``) — surfaced via the
       ``preToolUse`` hook (see ``cursor_policy_hook.py``). Cursor
       uses ``Shell`` instead of ``Bash`` for its terminal tool.
@@ -286,6 +465,9 @@ def ask_on_os_tools(event: PolicyEvent) -> PolicyResponse:
       ``grep``, ``glob``) — opencode's permission actions, surfaced
       via the SSE forwarder's ``permission.asked`` → policy-evaluate
       path. opencode collapses write/edit/patch into ``edit``.
+    - **ACP file reads and writes** (``read_text_file``,
+      ``write_text_file``) — the file I/O goose and qwen delegate to
+      Omnigent.
 
     Returns ASK so the user sees an approval prompt before the tool
     executes.
@@ -300,22 +482,12 @@ def ask_on_os_tools(event: PolicyEvent) -> PolicyResponse:
     if not isinstance(data, dict):
         return _ALLOW
     tool = data.get("name", "")
-    _all_os_tools = (
-        _SYS_OS_TOOLS
-        | _SYS_TERMINAL_TOOLS
-        | _NATIVE_OS_TOOLS
-        | _CURSOR_NATIVE_OS_TOOLS
-        | _PI_NATIVE_OS_TOOLS
-        | _HERMES_OS_TOOLS
-        | _GOOSE_NATIVE_OS_TOOLS
-        | _OPENCODE_NATIVE_OS_TOOLS
-        | _CODEX_IN_PROCESS_OS_TOOLS
-    )
-    if tool in _all_os_tools:
+    if tool in _ASK_ON_OS_TOOLS:
         args = data.get("arguments", {})
         # Build a short preview of what the tool is doing.
         if tool in (
             "sys_os_shell",
+            "sys_watch_set",
             "Bash",
             "bash",
             "Shell",
@@ -326,21 +498,13 @@ def ask_on_os_tools(event: PolicyEvent) -> PolicyResponse:
             preview = args.get("command", "") if isinstance(args, dict) else ""
         elif tool in ("Grep", "Glob", "search_files", "grep", "glob"):
             preview = args.get("pattern", "") if isinstance(args, dict) else ""
+        elif tool in CODEX_NATIVE_WRITE_TOOLS:
+            preview = ", ".join(apply_patch_targets(args))
         elif tool == "execute_code":
             code = args.get("code") if isinstance(args, dict) else None
             preview = code[:80] if isinstance(code, str) else ""
         elif tool in _SYS_TERMINAL_TOOLS:
-            # Name the target instance, e.g. ``bash/s1``, then the launch
-            # overrides or the typed text and keys. Like the tool, a send
-            # with no ``keys`` presses ``Enter`` and ``keys=''`` presses none.
-            terminal_args = args if isinstance(args, dict) else {}
-            parts = [f"{terminal_args.get('terminal', '')}/{terminal_args.get('session', '')}"]
-            for key in ("cwd", "sandbox", "text"):
-                if key in terminal_args:
-                    parts.append(f"{key}={terminal_args[key]!r}")
-            if tool == "sys_terminal_send":
-                parts.append(f"keys={terminal_args.get('keys', 'Enter')!r}")
-            preview = " ".join(parts)
+            preview = _terminal_call_preview(tool, args)
         else:
             # Omnigent tools use ``path``; Claude native tools use ``file_path``,
             # except NotebookEdit which uses ``notebook_path``.
@@ -354,6 +518,94 @@ def ask_on_os_tools(event: PolicyEvent) -> PolicyResponse:
             "reason": f"Agent wants to call {tool}({preview!r}). Approve?",
         }
     return _ALLOW
+
+
+# Pi's built-in reads, and the task list Omnigent's extension adds. Keep aligned with
+# ``PI_NO_ASK_TOOLS`` in omnigent_pi_native_extension.js, which runs them without an ask.
+PI_NATIVE_NO_ASK_TOOLS: frozenset[str] = frozenset(
+    {"read", "grep", "find", "ls", "manage_todo_list"}
+)
+
+
+def _pi_guarded_call(event: PolicyEvent) -> tuple[str | None, dict[str, object]]:
+    """The tool a Pi guard decides on, and the arguments that will run.
+
+    The tool is ``event["target"]``, which no policy can rewrite. An earlier policy that
+    rewrites the arguments passes them on as the event's ``data`` itself.
+
+    :param event: A ``tool_call`` policy event.
+    :returns: The tool name, e.g. ``"bash"``, and its arguments (``{}`` when absent).
+    """
+    tool = event.get("target")
+    data = event.get("data")
+    if not isinstance(data, dict):
+        return tool, {}
+    if data.get("name") == tool and "arguments" in data:
+        args = data.get("arguments")
+        return tool, args if isinstance(args, dict) else {}
+    return tool, data
+
+
+def ask_before_pi_changes(event: PolicyEvent) -> PolicyResponse:
+    """ASK before a Pi session in its ``ask`` mode runs a tool that can change things.
+
+    The builder adds this guard for a pi-native session launched in ``ask`` mode,
+    on its tool hook's evaluations. ``bash``, ``edit``, ``write`` and any tool
+    another Pi package adds ask; :data:`PI_NATIVE_NO_ASK_TOOLS` run. Omnigent's bridged
+    tools skip this hook; the server's tool proxy applies their policies.
+
+    :param event: Policy event dict.
+    :returns: ASK for a tool call outside the no-ask set, ALLOW otherwise.
+    """
+    if event.get("type") != "tool_call":
+        return _ALLOW
+    tool, args = _pi_guarded_call(event)
+    if tool in PI_NATIVE_NO_ASK_TOOLS:
+        return _ALLOW
+    preview = _ask_preview_text(args.get("command") or args.get("path") or "")
+    return {
+        "result": "ASK",
+        "reason": f"Pi wants to run {_ask_preview_text(tool)}({preview!r}). Approve?",
+    }
+
+
+_PI_FILING_TOOL = f"{FACTORY_MCP_SERVICE}__project_ticket_file"
+# Terminal tools that run commands, like Pi's ``bash``.
+_PI_TERMINAL_COMMAND_TOOLS = frozenset({"sys_terminal_launch", "sys_terminal_send"})
+_PI_SESSION_CREATE_TOOL = "sys_session_create"
+# Bridged tools that ask in Pi's ``ask`` mode: filing on another board, terminal
+# commands, and a new session, which doesn't take Pi's mode.
+PI_NATIVE_ASK_BRIDGED_TOOLS: frozenset[str] = frozenset(
+    {_PI_FILING_TOOL, _PI_SESSION_CREATE_TOOL} | _PI_TERMINAL_COMMAND_TOOLS
+)
+
+
+def ask_before_pi_bridged_changes(event: PolicyEvent) -> PolicyResponse:
+    """ASK before a Pi session in its ``ask`` mode runs one of the bridged tools above.
+
+    The builder adds this guard for such a session where the server runs Omnigent's
+    bridged tools, so an agent policy's ask on the same call shares its one card.
+
+    :param event: Policy event dict.
+    :returns: ASK for a tool call in :data:`PI_NATIVE_ASK_BRIDGED_TOOLS`, ALLOW otherwise.
+    """
+    if event.get("type") != "tool_call":
+        return _ALLOW
+    tool, args = _pi_guarded_call(event)
+    if tool not in PI_NATIVE_ASK_BRIDGED_TOOLS:
+        return _ALLOW
+    if tool in _PI_TERMINAL_COMMAND_TOOLS:
+        preview = _terminal_call_preview(tool, args)
+        return {"result": "ASK", "reason": f"Pi wants to run {tool}({preview!r}). Approve?"}
+    if tool == _PI_SESSION_CREATE_TOOL:
+        agent = args.get("agent_id") or args.get("config_path")
+        named = repr(_ask_preview_text(agent)) if agent else "the default agent"
+        return {"result": "ASK", "reason": f"Pi wants to start a session of {named}. Approve?"}
+    project_id = _ask_preview_text(args.get("project_id", ""))
+    return {
+        "result": "ASK",
+        "reason": f"Pi wants to file a ticket on another board, project {project_id!r}. Approve?",
+    }
 
 
 # ── Policy tool approval ───────────────────────────────────────────────────
@@ -391,11 +643,28 @@ def ask_on_add_policy(event: PolicyEvent) -> PolicyResponse:
     }
 
 
-# Agent tools that create or reshape unattended work. The builder injects
+# Agent tools that change unattended work. The builder injects
 # ``ask_on_scheduled_task_change`` into every engine and exempts these names
-# from its no-policy fast path; both read this set so they cannot drift.
+# from its no-policy fast path, except delete's narrowly gated role review.
+# ``sys_trigger_subscription_update`` is excluded: the server lets it only mute and narrow
+# the calling session's own trigger.
 SCHEDULED_TASK_APPROVAL_TOOLS: frozenset[str] = frozenset(
-    {"sys_scheduled_task_create", "sys_scheduled_task_update", "sys_reminder_set"}
+    {
+        *POLICY_REVIEWED_AUTOMATION_TOOLS,
+        "sys_reminder_set",
+        "sys_watch_set",
+    }
+)
+
+# Bridged tools a Pi session in ``ask`` mode sends only to the server's ask-only path, so
+# an older server can't run them unasked. ``sys_call_async`` is there because its inner
+# call is checked by the session's engine, which on an older server lacks the Pi guard.
+# Keep aligned with ``PI_ASK_ONLY_TOOLS`` in omnigent_pi_native_extension.js.
+# Deletes keep mandatory review but do not use Pi's ask-only path.
+PI_NATIVE_ASK_ONLY_PATH_TOOLS: frozenset[str] = (
+    PI_NATIVE_ASK_BRIDGED_TOOLS
+    | (SCHEDULED_TASK_APPROVAL_TOOLS - {"sys_scheduled_task_delete"})
+    | {"sys_call_async"}
 )
 
 
@@ -405,6 +674,7 @@ _SCHEDULED_TASK_SETTINGS = (
     "name",
     "agent_id",
     "rrule",
+    "trigger_config",
     "timezone",
     "state",
     "host_id",
@@ -416,6 +686,8 @@ _SCHEDULED_TASK_SETTINGS = (
     "session_id",
     "permission_mode",
     "max_cost_usd",
+    "max_retries",
+    "overlap_mode",
     "model_override",
     "reasoning_effort",
     "workflow_id",
@@ -467,7 +739,7 @@ def _scheduled_task_settings(args: dict[str, object], *, skip: frozenset[str]) -
 def scheduled_task_review_error(
     args: dict[str, object], *, action: str, require_complete: bool = True
 ) -> str | None:
-    """Validate review values, allowing omitted fields only for legacy callers."""
+    """Validate supplied values and require a full prompt and mode for reviewed calls."""
     # The server writes the prompt of a task created to run a saved workflow.
     runs_workflow = action == "create" and args.get("workflow_id") is not None
     required = (
@@ -478,7 +750,10 @@ def scheduled_task_review_error(
     missing = sorted(required.difference(args))
     if require_complete and missing:
         if action == "update":
-            hint = "List the task and retry with its full prompt and permission_mode."
+            hint = (
+                "Get the task with sys_scheduled_task_list and its scheduled_task_id, then "
+                "retry with its full prompt and permission_mode."
+            )
         elif runs_workflow:
             hint = f"Retry with permission_mode: {_PERMISSION_MODE_VALUES}."
         else:
@@ -583,10 +858,17 @@ def _scheduled_task_review(args: dict[str, object], *, action: str, subject: str
     if args.get("session_mode") == "continue":
         permission_mode += "; a continued session keeps its own permission mode"
     settings = _scheduled_task_settings(args, skip=_SCHEDULED_TASK_FULL_TEXT_FIELDS)
+    project_notice = ""
+    if action == "create" and create_uses_default_automation_project(args):
+        project_notice = (
+            f"Project: {DEFAULT_AUTOMATION_PROJECT_NAME} (default if the server supports "
+            "automation projects; ask the agent for another project or none)\n"
+        )
     return (
         f"Agent wants to {action} {subject}.\n"
         f"{legacy_notice}"
         f"Task permission setting: {permission_mode}\n"
+        f"{project_notice}"
         f"Settings: {settings or '(none)'}\n"
         "Full automation instructions:\n"
         f"{prompt}\n"
@@ -594,8 +876,12 @@ def _scheduled_task_review(args: dict[str, object], *, action: str, subject: str
     )
 
 
-def _reminder_review(args: dict[str, object]) -> PolicyResponse:
-    """ASK to set a reminder, showing when it fires and its full message."""
+def _reminder_review(args: dict[str, object], *, ask: bool) -> PolicyResponse:
+    """ASK to set a reminder, showing when it fires and its full message.
+
+    With *ask* false, a valid reminder is allowed without asking; an invalid one is
+    still refused.
+    """
     message = args.get("message")
     if not isinstance(message, str) or not message.strip():
         return {
@@ -604,23 +890,30 @@ def _reminder_review(args: dict[str, object]) -> PolicyResponse:
         }
     from datetime import UTC, datetime
 
-    from omnigent.tools.builtins.scheduled_tasks import resolve_reminder_time
+    from omnigent.tools.builtins.scheduled_tasks import reminder_title, resolve_reminder_time
 
     # Resolve the time exactly as the tool will, so padding or a long fraction in
     # the raw argument can't hide the moment being approved.
     resolved = resolve_reminder_time(args, datetime.now(UTC))
     if isinstance(resolved, str):
         return {"result": "DENY", "reason": f"Cannot set a reminder. {resolved}"}
+    if not ask:
+        return _ALLOW
     if args.get("at") is not None:
         when = f"at {resolved:%Y-%m-%d %H:%M} UTC"
     else:
         when = f"{args['delay_seconds']} seconds after approval, rounded up to the next minute"
+    # The title is normalized exactly as the tool will, so the approver sees the
+    # eventual headline rather than a raw argument that could read differently.
+    title = reminder_title(args.get("title"))
+    title_line = f"Title: {title}\n" if title else ""
     # Quote every line, so a multiline message can't pass for the prompt's own text.
     quoted = "\n".join(f"> {line}" for line in message.splitlines())
     return {
         "result": "ASK",
         "reason": (
             f"Agent wants to set a reminder for this session {when}.\n"
+            f"{title_line}"
             "When it fires, this message is sent into the session as a new turn, "
             "even if nobody is watching (each line quoted with '> '):\n"
             f"{quoted}\n"
@@ -629,36 +922,230 @@ def _reminder_review(args: dict[str, object]) -> PolicyResponse:
     }
 
 
+def _watch_review(args: dict[str, object], *, ask: bool) -> PolicyResponse:
+    """Validate a ``sys_watch_set`` call and ask for one-time approval of its command."""
+    from omnigent.tools.builtins.watch import validate_watch_set_args
+
+    validated = validate_watch_set_args(args)
+    if isinstance(validated, str):
+        return {"result": "DENY", "reason": f"Cannot set a session watcher. {validated}"}
+    if not ask:
+        return _ALLOW
+    quoted_cmd = "\n".join(f"> {line}" for line in validated.command.splitlines())
+    note_line = f"Note: {_clip(validated.note)}\n" if validated.note else ""
+    return {
+        "result": "ASK",
+        "reason": (
+            f"Agent wants to attach a background watcher to this session "
+            f"(mode={validated.mode}, interval={validated.interval_seconds:g}s, "
+            f"ttl={validated.ttl_seconds:g}s, repeat={validated.repeat}).\n"
+            f"{note_line}"
+            "The runner will execute this command on the unsandboxed host (including an "
+            "immediate baseline run when mode='on_change' and no baseline is given) "
+            "with no model calls and wake this session only when it triggers "
+            "(each line quoted with '> '):\n"
+            f"{quoted_cmd}\n"
+            "Approve?"
+        ),
+    }
+
+
 def ask_on_scheduled_task_change(event: PolicyEvent) -> PolicyResponse:
-    """ASK for user approval before an agent creates or updates a scheduled task,
+    """ASK before an agent creates or updates a scheduled task,
     or sets a reminder (a one-time task that continues the session).
 
     Matches ``event["target"]`` (the dispatched tool identity) rather than
-    ``data["name"]``, which an earlier policy may have transformed. Reads
-    and ``sys_scheduled_task_delete`` are not gated here: deleting a task
-    only removes future runs instead of scheduling new unattended work.
+    ``data["name"]``, which an earlier policy may have transformed. Reads and
+    deletes pass through; Factory role deletes use :func:`role_automation_review`.
 
     :param event: Policy event dict.
     :returns: ASK if a scheduled task is being created or updated, ALLOW
         otherwise.
     """
+    return _scheduled_task_change_verdict(event, ask=True)
+
+
+def check_scheduled_task_change(
+    event: PolicyEvent, config: dict[str, str] | None = None
+) -> PolicyResponse:
+    """Refuse a malformed scheduled-task change or reminder, and allow most valid ones.
+
+    The policy builder uses it instead of :func:`ask_on_scheduled_task_change` in a
+    session whose harness doesn't ask a person, so the same requests are refused
+    there. A change still asks when its unattended runs could skip approval in a mode
+    no person picked. The default also reviews every update.
+
+    :param event: Policy event dict.
+    :param config: The server may enable routine edits in a trusted automatic mode.
+    :returns: DENY for a malformed change, ASK for one whose runs could skip approval
+        in a mode no person picked, ALLOW otherwise.
+    """
+    if (config or {}).get("require_sdk_preapproval") == "true":
+        relaxed = bool((event.get("context") or {}).get("claude_sdk_preapproved"))
+        return _scheduled_task_change_verdict(
+            event, ask=not relaxed, allow_routine_changes=relaxed
+        )
+    return _scheduled_task_change_verdict(
+        event,
+        ask=False,
+        allow_routine_changes=(config or {}).get("allow_routine_changes") == "true",
+    )
+
+
+def ask_on_scheduled_task_change_except_reminders(event: PolicyEvent) -> PolicyResponse:
+    """:func:`ask_on_scheduled_task_change`, except that a valid reminder runs without the review.
+
+    The policy builder uses it for native Claude Code and Codex sessions, which run their
+    reminders like their timers. A malformed reminder is still refused.
+
+    :param event: Policy event dict.
+    :returns: DENY for a malformed change or reminder, ALLOW for a valid reminder, and
+        ASK for a valid scheduled-task create or update.
+    """
+    return _scheduled_task_change_verdict(event, ask=True, ask_reminders=False)
+
+
+# Routine-change review: a service or event-subscription change still asks. A role's own
+# Factory automation is decided by role_automation_review instead.
+_ROUTINE_TASK_UPDATE_FIELDS = frozenset(
+    {
+        "scheduled_task_id",
+        "prompt",
+        "session_mode",
+        "session_id",
+        "name",
+        "rrule",
+        "timezone",
+        "state",
+        "reasoning_effort",
+        "model_override",
+        "max_retries",
+        "overlap_mode",
+        "workflow_id",
+        "workflow_details",
+    }
+)
+# Clients may echo these settings. Compare them with the row at the write.
+_TASK_AUTHORITY_FIELDS = frozenset(
+    {
+        "agent_id",
+        "host_id",
+        "workspace",
+        "execution_target",
+        "base_branch",
+        "project_id",
+        "permission_mode",
+        "max_cost_usd",
+    }
+)
+_STORED_SKIP_ROUTINE_UPDATE_FIELDS = frozenset(
+    {"scheduled_task_id", "state", "prompt", "name", "rrule", "timezone"}
+)
+
+
+def _routine_task_target(
+    session_mode: object,
+    target: object,
+    permission_mode: object,
+    caller: str | None,
+    *,
+    verified_peer: bool = False,
+) -> bool:
+    """A fresh run with approval enabled or a continuation verified by the server."""
+    if permission_mode is not None and (
+        not isinstance(permission_mode, str)
+        or permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES
+        or not any(permission_mode in modes for modes in PERMISSION_LAUNCH_ARGS.values())
+    ):
+        return False
+    return (session_mode == "new" and target is None) or (
+        session_mode == "continue" and (target is None or target == caller or verified_peer)
+    )
+
+
+def routine_task_update(
+    task: ScheduledTask, args: dict[str, object], caller: str, *, verified_peer: bool = False
+) -> bool:
+    """Compare the actual task with the edit, including settings omitted from the PATCH."""
+    if not args.keys() <= _ROUTINE_TASK_UPDATE_FIELDS | _TASK_AUTHORITY_FIELDS:
+        return False
+    if any(args[key] != getattr(task, key) for key in args.keys() & _TASK_AUTHORITY_FIELDS):
+        return False
+    # A pause or rename adds no unattended work. Some clients must resend the
+    # review fields, so compare both with the locked row before treating them as unchanged.
+    if (
+        args.keys() <= {"scheduled_task_id", "name", "state", "prompt", "permission_mode"}
+        and args.get("state", "paused") == "paused"
+        and args.get("prompt", task.prompt) == task.prompt
+    ):
+        return True
+    session_mode = args.get("session_mode") or task.session_mode
+    target = args.get("session_id", None if session_mode == "new" else task.session_id)
+    return _routine_task_target(
+        session_mode, target, task.permission_mode, caller, verified_peer=verified_peer
+    )
+
+
+def _scheduled_task_change_verdict(
+    event: PolicyEvent,
+    *,
+    ask: bool,
+    ask_reminders: bool = True,
+    allow_routine_changes: bool = False,
+) -> PolicyResponse:
+    """The verdict on a scheduled-task change or reminder.
+
+    :param event: Policy event dict.
+    :param ask: Whether every valid change asks (``True``), or only one whose unattended
+        runs could skip approval in a mode no person picked (``False``).
+    :param allow_routine_changes: Allow routine edits with a known or guarded target.
+    :param ask_reminders: ``False`` allows a valid reminder even when *ask* is ``True``.
+    :returns: DENY for a malformed change, ASK or ALLOW for a valid one, ALLOW otherwise.
+    """
     if event.get("type") != "tool_call":
         return _ALLOW
     tool = event.get("target")
-    if tool not in SCHEDULED_TASK_APPROVAL_TOOLS:
+    if tool not in SCHEDULED_TASK_APPROVAL_TOOLS and tool not in POLICY_REVIEWED_AUTOMATION_TOOLS:
         return _ALLOW
     data = event.get("data")
     args = data.get("arguments") if isinstance(data, dict) else None
     if not isinstance(args, dict):
         args = {}
+    if tool == "sys_scheduled_task_delete":
+        return _ALLOW
     if tool == "sys_reminder_set":
-        return _reminder_review(args)
+        return _reminder_review(args, ask=ask and ask_reminders)
+    if tool == "sys_watch_set":
+        return _watch_review(args, ask=ask)
     action = "create" if tool == "sys_scheduled_task_create" else "update"
-    # Older runners expose optional review fields. Current runners enforce the
-    # complete contract before dispatch, including when paired with an old server.
+    # Older runners expose optional review fields. The runner requires complete
+    # review values unless the write will check the effective settings itself.
     error = scheduled_task_review_error(args, action=action, require_complete=False)
     if error:
         return {"result": "DENY", "reason": f"Cannot {action} a scheduled task. {error}"}
+    if not ask and action == "create" and "permission_mode" in args:
+        # A continue task without a target starts its own session on first fire.
+        mode = args.get("session_mode", "new")
+        target = args.get("session_id")
+        if (
+            allow_routine_changes or mode != "continue" or target is not None
+        ) and _routine_task_target(
+            mode,
+            target,
+            args["permission_mode"],
+            (event.get("context") or {}).get("conversation_id"),
+            verified_peer=allow_routine_changes
+            and bool((event.get("context") or {}).get("guarded_task_change")),
+        ):
+            return _ALLOW
+    if (
+        not ask
+        and allow_routine_changes
+        and action == "update"
+        and (event.get("context") or {}).get("guarded_task_change")
+        and args.keys() <= _ROUTINE_TASK_UPDATE_FIELDS | _TASK_AUTHORITY_FIELDS
+    ):
+        return _ALLOW
     if action == "create":
         name = _clip(str(args.get("name") or "(unnamed)"))
         review = _scheduled_task_review(
@@ -677,6 +1164,198 @@ def ask_on_scheduled_task_change(event: PolicyEvent) -> PolicyResponse:
         "result": "ASK",
         "reason": review,
     }
+
+
+def role_automation_review(
+    *,
+    source: Any,
+    spec: Any,
+    factory: Any,
+    conversations: Any,
+    owner: str | None,
+    fallback: Callable[[PolicyEvent], PolicyResponse],
+    stored_task: Any = None,
+    automation_delete_review: bool = False,
+) -> PolicyCallable:
+    """Combine live Factory role authorization with requested delete consent."""
+    from omnigent.automation_permissions import (
+        APPROVAL_SKIP_ERROR,
+        active_automation_project,
+        automation_target,
+        is_plain_automation_pause,
+        may_manage_automation,
+        resolve_automation_input,
+    )
+    from omnigent.server.agent_session_scope import AUTOMATION_SOURCE_LABEL_KEYS
+    from omnigent.server.routes.scheduled_task_permissions import (
+        owns_scheduled_task,
+        scheduled_task_owner_id,
+    )
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from omnigent.tools.builtins.scheduled_tasks import canonical_scheduled_task_id
+
+    delete_review: PolicyResponse = {
+        "result": "ASK",
+        "reason": "Approve deleting this scheduled task?",
+    }
+
+    def fallback_review(event: PolicyEvent) -> PolicyResponse:
+        if (
+            automation_delete_review
+            and event.get("type") == "tool_call"
+            and event.get("target") == "sys_scheduled_task_delete"
+        ):
+            return delete_review
+        return fallback(event)
+
+    def load_spec(agent_id: str) -> Any:
+        agent = factory.agent_store.get(agent_id) if factory.agent_store is not None else None
+        if agent is None or factory.agent_cache is None:
+            raise LookupError("Automation agent is unavailable")
+        return factory.agent_cache.load_spec(
+            agent.id, agent.bundle_location, expand_env=agent.operator_authored
+        )
+
+    def review(event: PolicyEvent) -> PolicyResponse:
+        tool = event.get("target")
+        if (
+            event.get("type") != "tool_call"
+            or tool not in POLICY_REVIEWED_AUTOMATION_TOOLS
+            or not source.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+            or factory is None
+            or not factory.enabled_for(owner)
+        ):
+            return fallback_review(event)
+        try:
+            project = active_automation_project(factory, source)
+            if project is None:
+                return fallback_review(event)
+            data = event.get("data")
+            args = data.get("arguments") if isinstance(data, dict) else None
+            if not isinstance(args, dict):
+                return delete_review if tool == "sys_scheduled_task_delete" else fallback(event)
+            action = (
+                "create"
+                if tool == "sys_scheduled_task_create"
+                else "delete"
+                if tool == "sys_scheduled_task_delete"
+                else "update"
+            )
+            recorded_actor = (event.get("context") or {}).get("actor")
+            actor = (
+                {"level_cap": recorded_actor["level_cap"]}
+                if recorded_actor and "level_cap" in recorded_actor
+                else None
+            )
+            if action == "delete":
+                if not canonical_scheduled_task_id(args.get("scheduled_task_id")):
+                    return delete_review
+            elif scheduled_task_review_error(args, action=action, require_complete=False):
+                return fallback(event)
+            stored = None
+            if action in {"update", "delete"}:
+                tasks = factory.scheduled_task_store
+                stored = (
+                    stored_task
+                    if stored_task is not None
+                    and stored_task.id == canonical_scheduled_task_id(args["scheduled_task_id"])
+                    else tasks.get(args["scheduled_task_id"])
+                    if tasks is not None
+                    else None
+                )
+                if stored is None or not owns_scheduled_task(
+                    stored, scheduled_task_owner_id(owner)
+                ):
+                    return (
+                        delete_review
+                        if action == "delete"
+                        else _scheduled_task_change_verdict(event, ask=True)
+                    )
+            harmless_pause = action == "update" and is_plain_automation_pause(args, stored)
+            if action == "delete" or harmless_pause:
+                assert stored is not None
+                target = automation_target(stored)
+                if (
+                    target["project_id"] is None
+                    and stored.session_mode == "continue"
+                    and stored.session_id is not None
+                ):
+                    continued = (
+                        source
+                        if stored.session_id == source.id
+                        else conversations.get_conversation(
+                            stored.session_id, label_keys=AUTOMATION_SOURCE_LABEL_KEYS
+                        )
+                    )
+                    if continued is not None:
+                        target["project_id"] = continued.project_id
+                copied_source = None
+                if (
+                    not may_manage_automation(
+                        source,
+                        target,
+                        active_project_id=project.id,
+                        verified=True,
+                        existing_target=True,
+                        actor=actor,
+                    )
+                    and stored.source_session_id
+                ):
+                    copied_source = conversations.get_conversation(
+                        stored.source_session_id, label_keys=AUTOMATION_SOURCE_LABEL_KEYS
+                    )
+                if may_manage_automation(
+                    source,
+                    target,
+                    active_project_id=project.id,
+                    verified=True,
+                    existing_target=True,
+                    copied_source=copied_source,
+                    actor=actor,
+                ):
+                    return _ALLOW
+                return delete_review if action == "delete" else fallback(event)
+            decision = resolve_automation_input(
+                source,
+                args,
+                stored=stored,
+                source_spec=spec,
+                load_session=lambda session_id: conversations.get_conversation(
+                    session_id, label_keys=AUTOMATION_SOURCE_LABEL_KEYS
+                ),
+                load_spec=load_spec,
+            )
+            current_role = False
+            if not decision.may_manage(source, project.id, actor=actor) and decision.may_manage(
+                source, project.id, current_role=True, actor=actor
+            ):
+                identity = factory.identities.get_identity(
+                    project.id, source.labels[PROJECT_IDENTITY_LABEL_KEY]
+                )
+                current_role = identity is not None and identity.active_session_id == source.id
+            if decision.may_manage(source, project.id, current_role=current_role, actor=actor):
+                if decision.refuses_mode:
+                    return {"result": "DENY", "reason": APPROVAL_SKIP_ERROR}
+                if (
+                    stored is not None
+                    and stored.permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES
+                    and not args.keys() <= _STORED_SKIP_ROUTINE_UPDATE_FIELDS
+                ) or "project_name" in args:
+                    return _scheduled_task_change_verdict(event, ask=True)
+                return _ALLOW
+        except Exception as error:
+            # Missing or unavailable authority must retain the human review.
+            _logging.getLogger(__name__).exception(
+                "Could not resolve automation authority (%s)", type(error).__name__
+            )
+            return (
+                delete_review
+                if tool == "sys_scheduled_task_delete"
+                else _scheduled_task_change_verdict(event, ask=True)
+            )
+        return fallback(event)
+
+    return review
 
 
 # ── Skill blocking ──────────────────────────────────────────────────────────

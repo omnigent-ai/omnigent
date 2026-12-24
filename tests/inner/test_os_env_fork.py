@@ -2,6 +2,8 @@
 
 import asyncio
 import os
+import shutil
+import stat
 import sys
 import tempfile
 import unittest
@@ -9,6 +11,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import pytest
+
+from omnigent.inner import os_env
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.os_env import (
     _copy_tree,
@@ -281,3 +286,150 @@ class TestForkYAMLLoading(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+requires_nofollow_copy = pytest.mark.skipif(
+    not os_env._NOFOLLOW_COPY_SUPPORTED, reason="platform lacks dir_fd traversal"
+)
+
+
+@requires_nofollow_copy
+def test_copy_preserves_metadata_and_links(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    (src / "pkg").mkdir(parents=True)
+    script = src / "pkg" / "run.sh"
+    script.write_text("#!/bin/sh\necho hi\n")
+    script.chmod(0o750)
+    os.utime(script, ns=(1_000_000_000, 2_000_000_000))
+    (src / "pkg").chmod(0o751)
+    os.symlink("pkg/run.sh", src / "link")
+    os.symlink("missing", src / "dangling")
+    os.symlink(str(tmp_path), src / "absolute")
+    dst = tmp_path / "dst"
+    _copy_tree(src, dst)
+    copied = dst / "pkg" / "run.sh"
+    assert copied.read_text() == "#!/bin/sh\necho hi\n"
+    assert stat.S_IMODE(copied.stat().st_mode) == 0o750
+    assert copied.stat().st_mtime_ns == 2_000_000_000
+    assert stat.S_IMODE((dst / "pkg").stat().st_mode) == 0o751
+    assert os.readlink(dst / "link") == "pkg/run.sh"
+    assert os.readlink(dst / "dangling") == "missing"
+    assert os.readlink(dst / "absolute") == str(tmp_path)
+
+
+@requires_nofollow_copy
+def test_copy_refuses_special_files(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    os.mkfifo(src / "pipe")
+    with pytest.raises(shutil.Error, match="special files"):
+        _copy_tree(src, tmp_path / "dst")
+
+
+@requires_nofollow_copy
+@pytest.mark.parametrize("is_directory", [False, True], ids=["file", "directory"])
+def test_copy_refuses_changed_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_directory: bool
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "data.txt").write_text("external")
+    src = tmp_path / "src"
+    src.mkdir()
+    entry = src / "entry"
+    if is_directory:
+        entry.mkdir()
+        (entry / "data.txt").write_text("data")
+    else:
+        entry.write_text("data")
+    real_stat = os.stat
+    pending = True
+
+    def replace_after_stat(path, *args, **kwargs):
+        nonlocal pending
+        result = real_stat(path, *args, **kwargs)
+        if path == "entry" and kwargs.get("dir_fd") is not None and pending:
+            pending = False
+            if is_directory:
+                shutil.rmtree(entry)
+                entry.symlink_to(outside)
+            else:
+                entry.unlink()
+                entry.symlink_to(outside / "data.txt")
+        return result
+
+    monkeypatch.setattr(os_env.os, "stat", replace_after_stat)
+    dst = tmp_path / "dst"
+    with pytest.raises(shutil.Error, match="changed while being copied"):
+        _copy_tree(src, dst)
+    assert not (dst / "entry").exists()
+
+
+@requires_nofollow_copy
+def test_copy_preserves_existing_directory_link(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (src / "link").symlink_to(outside)
+    dst = tmp_path / "dst"
+    _copy_tree(src, dst)
+    assert (dst / "link").is_symlink()
+    assert os.readlink(dst / "link") == str(outside)
+
+
+@requires_nofollow_copy
+@pytest.mark.skipif(
+    getattr(os, "geteuid", lambda: -1)() == 0, reason="root reads files regardless of their mode"
+)
+def test_copy_error_names_source_and_destination(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    (src / "folder").mkdir(parents=True)
+    entry = src / "folder" / "data.txt"
+    entry.write_text("data")
+    entry.chmod(0)
+    dst = tmp_path / "dst"
+    try:
+        with pytest.raises(shutil.Error) as raised:
+            _copy_tree(src, dst)
+    finally:
+        entry.chmod(0o600)
+    [(source, destination, reason)] = raised.value.args[0]
+    assert source == str(entry)
+    assert destination == str(dst / "folder" / "data.txt")
+    assert "Permission denied" in reason
+
+
+@requires_nofollow_copy
+@pytest.mark.parametrize("use_sendfile", [True, False])
+def test_copy_large_file_and_empty_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_sendfile: bool
+) -> None:
+    monkeypatch.setattr(os_env, "_SENDFILE_COPY", use_sendfile and os_env._SENDFILE_COPY)
+    monkeypatch.setattr(os_env, "_SENDFILE_CHUNK_BYTES", 1024 * 1024)
+    src = tmp_path / "src"
+    src.mkdir()
+    payload = os.urandom(3 * 1024 * 1024 + 17)
+    (src / "blob.bin").write_bytes(payload)
+    (src / "empty").write_bytes(b"")
+    dst = tmp_path / "dst"
+    _copy_tree(src, dst)
+    assert (dst / "blob.bin").read_bytes() == payload
+    assert (dst / "empty").read_bytes() == b""
+
+
+@requires_nofollow_copy
+def test_copy_sendfile_falls_back_when_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refused(*args: object) -> int:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os_env, "_SENDFILE_COPY", True)
+    monkeypatch.setattr(os_env.os, "sendfile", refused, raising=False)
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "data.txt").write_text("data")
+    dst = tmp_path / "dst"
+    _copy_tree(src, dst)
+    assert (dst / "data.txt").read_text() == "data"

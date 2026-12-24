@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import signal
 import subprocess
 import sys
@@ -285,7 +284,7 @@ def test_recent_import_continues_past_oversized_session(
     # Every seeded session imported: the oversized one and the one after it;
     # neither silent omission nor batch abortion can satisfy these assertions.
     expect(result).to_contain_text("Imported 3")
-    expect(page.get_by_test_id("import-sessions-panel").get_by_role("list")).to_have_count(0)
+    expect(page.get_by_test_id("import-result-sessions").get_by_role("listitem")).to_have_count(3)
     page.get_by_role("link", name="View sessions", exact=True).click()
     session_list = page.get_by_test_id("sidebar-conversation-list")
     for title in (_OLD_TITLE, _GIANT_TITLE, _NEW_TITLE):
@@ -303,9 +302,10 @@ def test_import_by_id_handles_super_large_session(
     """Importing one super-large session by id must succeed.
 
     Journey: the user asks Settings › Import for the exact oversized Claude
-    session by its id. Desired: the session imports ("Imported 1"; "already
-    imported" when the batch test ran first on the shared server — either
-    proves the oversized session is importable). Buggy behavior this guards
+    session by its id. Desired: the session imports ("Imported 1"; or, when the
+    batch test ran first on the shared server, "already imported" with no
+    empty-history skip — either proves the oversized session is importable).
+    Buggy behavior this guards
     against: the single oversized frame drops the tunnel and the user gets
     only a wholesale error after the 60s stall — the session can never be
     imported at all.
@@ -328,4 +328,12 @@ def test_import_by_id_handles_super_large_session(
             f"(after {elapsed:.0f}s): {error.inner_text()!r}"
         )
 
-    expect(result).to_contain_text(re.compile(r"Imported 1|already imported"))
+    # "Nothing new to import" also covers a batch of empty-history skips, so it must
+    # be backed by the already-imported line and no skipped notice.
+    if "Nothing new to import" in result.inner_text():
+        expect(page.get_by_test_id("import-already-imported")).to_contain_text(
+            "1 session was already imported before"
+        )
+        expect(page.get_by_test_id("import-skipped")).to_have_count(0)
+    else:
+        expect(result).to_contain_text("Imported 1")

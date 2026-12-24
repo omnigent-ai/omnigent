@@ -23,24 +23,26 @@ defines the full public interface.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import copy
 import dataclasses
 import fnmatch
+import hashlib
 import logging
 import os
+import re
+import shutil
+import stat
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Collection, Iterator
 from pathlib import Path
 from typing import Any
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - Windows has no flock.
-    fcntl = None  # type: ignore[assignment]
 
 _logger = logging.getLogger(__name__)
 
@@ -50,6 +52,10 @@ _logger = logging.getLogger(__name__)
 # for repos that need more (or less) headroom. It still bounds a genuinely hung
 # git so the panel surfaces a failure rather than blocking forever.
 _DEFAULT_GIT_TIMEOUT_SECONDS = 30.0
+# New directories expanded by name in one ``git status``; beyond this, one walk.
+_MAXIMUM_EXPANDED_DIRECTORIES = 1000
+# Their pathspecs' total length, well under Windows' 32,767-character command line.
+_MAXIMUM_EXPANDED_PATHSPEC_CHARACTERS = 16 * 1024
 
 GitCommandRunner = Callable[[list[str], Path, float], subprocess.CompletedProcess[bytes]]
 
@@ -72,7 +78,13 @@ _GIT_DISCOVERY_ENV = frozenset(
 
 # Global options that keep read-only status/diff from refreshing and writing
 # the index. ``--no-optional-locks`` alone does not stop ``git diff`` doing so.
-_LOCK_FREE_GIT_READ_OPTIONS = ("--no-optional-locks", "-c", "diff.autoRefreshIndex=false")
+_LOCK_FREE_GIT_READ_OPTIONS = (
+    "--no-optional-locks",
+    "-c",
+    "diff.autoRefreshIndex=false",
+    "-c",
+    "core.fsmonitor=false",
+)
 
 
 def _anchored_git_env() -> dict[str, str]:
@@ -80,13 +92,792 @@ def _anchored_git_env() -> dict[str, str]:
 
     :returns: A copy of ``os.environ`` without :data:`_GIT_DISCOVERY_ENV`
         and without ``GIT_CONFIG_COUNT`` / ``GIT_CONFIG_KEY_n`` /
-        ``GIT_CONFIG_VALUE_n``.
+        ``GIT_CONFIG_VALUE_n``. The ``GIT_CONFIG_GLOBAL``/``SYSTEM``/``NOSYSTEM``
+        selectors stay, so the process's own configuration still applies.
     """
     return {
         k: v
         for k, v in os.environ.items()
-        if k not in _GIT_DISCOVERY_ENV and not k.startswith("GIT_CONFIG_")
+        if k not in _GIT_DISCOVERY_ENV and not _GIT_CONFIG_INJECTION_ENV.fullmatch(k)
     }
+
+
+# Reads that run outside an active sandbox ignore programs the repository's
+# configuration names (filter drivers, external diff, textconv, signature
+# programs, submodule recursion, transports). "0" restores the earlier reads; it
+# is a rollout kill switch, not a supported mode.
+UNCONTAINED_GIT_READ_HARDENING_ENV = "OMNIGENT_UNCONTAINED_GIT_READ_HARDENING"
+
+# Common-directory entries that status, diff and show consult. The private common
+# directory links these and keeps its own ``config`` and ``info/attributes``.
+_SHARED_GIT_ENTRIES = ("refs", "packed-refs", "reftable", "shallow", "info/exclude", "info/grafts")
+_GIT_METADATA_READ_LIMIT = 1024 * 1024
+_GIT_CONFIG_INJECTION_ENV = re.compile(r"GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+)")
+# ``--format=medium`` replaces any ``format.pretty`` the repository sets, which could
+# name signature placeholders that run a program.
+_UNCONTAINED_GIT_READ_OPTIONS = {
+    "status": ("--ignore-submodules=dirty",),
+    "diff": ("--no-ext-diff", "--no-textconv", "--submodule=short", "--ignore-submodules=dirty"),
+    "show": (
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-show-signature",
+        "--format=medium",
+        "--submodule=short",
+    ),
+}
+_UNCONTAINED_GIT_GLOBAL_OPTIONS = (
+    *_LOCK_FREE_GIT_READ_OPTIONS,
+    # Named programs must not run: a signing or GPG helper the repository picks.
+    "-c",
+    "gpg.program=false",
+    "-c",
+    "gpg.ssh.program=false",
+    "-c",
+    "gpg.x509.program=false",
+)
+_FILTER_SECTION = re.compile(rb"^\s*\[\s*filter\b", re.IGNORECASE | re.MULTILINE)
+# Common directories already reported as defining filter drivers, so the log
+# line that counts ignored drivers appears once per repository and process.
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by checkout path; dedups one log line
+_reported_filter_repositories: set[str] = set()
+
+
+def uncontained_git_read_hardening_enabled() -> bool:
+    """Whether reads outside a sandbox ignore repository-configured programs."""
+    return os.environ.get(UNCONTAINED_GIT_READ_HARDENING_ENV, "1").strip() != "0"
+
+
+def _hardened_global_options() -> list[str]:
+    """Global options for a hardened read. ``protocol.allow=never`` lifts with the fetch opt-in."""
+    options = list(_UNCONTAINED_GIT_GLOBAL_OPTIONS)
+    if not _fetch_allowed():
+        options += ["-c", "protocol.allow=never"]
+    return options
+
+
+class GitRepositoryNotLocated(Exception):
+    """Git found no working tree to read; carries the failed ``rev-parse`` result."""
+
+    def __init__(self, completed: subprocess.CompletedProcess[bytes]) -> None:
+        super().__init__("Git could not locate a working tree")
+        self.completed = completed
+
+
+def _read_git_metadata(path: Path) -> bytes:
+    """Read a small regular file from a Git directory; ``b""`` when it is absent."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return b""
+    with os.fdopen(descriptor, "rb") as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise OSError(f"Git metadata {path.name} is not a regular file")
+        content = source.read(_GIT_METADATA_READ_LIMIT + 1)
+    if len(content) > _GIT_METADATA_READ_LIMIT:
+        raise OSError(f"Git metadata {path.name} exceeds the read limit")
+    return content
+
+
+def _link_shared_git_entry(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(source, destination, target_is_directory=source.is_dir())
+    except OSError:
+        # Windows without the symlink privilege.
+        if source.is_dir():
+            shutil.copytree(source, destination, symlinks=True)
+        else:
+            shutil.copyfile(source, destination)
+
+
+def _git_config_path_value(path: Path) -> bytes:
+    raw = os.fsencode(path)
+    if b"\n" in raw or b"\0" in raw:
+        raise OSError("The Git directory path cannot be included in a config file")
+    return b'"' + raw.replace(b"\\", b"\\\\").replace(b'"', b'\\"') + b'"'
+
+
+def _fsmonitor_option(cwd: Path, timeout: float) -> str:
+    """Keep Git's built-in fsmonitor; never a hook program the repository names.
+
+    ``core.fsmonitor`` is either a boolean, which selects Git's own daemon, or the
+    path of a hook that Git would execute. Only the boolean ``true`` survives.
+    Git has no built-in monitor on Linux, so the probe is skipped there.
+    """
+    if sys.platform.startswith("linux"):
+        return "core.fsmonitor=false"
+    try:
+        configured = subprocess.run(
+            ["git", "-C", str(cwd), "config", "--type=bool", "--get", "core.fsmonitor"],
+            capture_output=True,
+            text=True,
+            timeout=min(2.0, timeout),
+            env=_anchored_git_env(),
+        )
+        keep = configured.returncode == 0 and configured.stdout.strip() == "true"
+    except (OSError, subprocess.TimeoutExpired):
+        keep = False
+    return "core.fsmonitor=true" if keep else "core.fsmonitor=false"
+
+
+@contextlib.contextmanager
+def uncontained_git_read(
+    args: list[str], cwd: Path, *, timeout: float, env: dict[str, str]
+) -> Iterator[tuple[list[str], dict[str, str], float]]:
+    """Yield argv, environment and remaining timeout for a status, diff or show run.
+
+    The run happens outside a sandbox.
+
+    The repository, ``.git`` included, can be written by someone other than the
+    user this process runs as, so its configuration must not choose programs for
+    this process to run. Git runs against a private common directory whose
+    ``info/attributes``, which outranks every ``.gitattributes``, ends with
+    ``* -filter``, so no filter driver applies whatever the configuration defines
+    or later adds. Its ``config`` is a copy of the repository's, for the
+    repository format, followed by an include of the original, so other settings
+    and relative includes resolve as before. Options and environment also rule
+    out external diff, textconv, signature programs, submodule recursion,
+    fsmonitor hooks and transports.
+
+    :param args: Git arguments after ``git``, starting with the subcommand.
+    :param cwd: Directory inside the working tree to run in.
+    :param timeout: Seconds for discovery and the read together, so the
+        yielded remaining timeout is what the read itself may use.
+    :param env: Environment for Git; the returned one extends a copy.
+    :raises GitRepositoryNotLocated: Git found no working tree at *cwd*.
+    :raises subprocess.TimeoutExpired: The budget ran out before the read could start.
+    """
+    deadline = time.monotonic() + timeout
+    subcommand, *rest = args
+    global_options = _hardened_global_options()
+    read_env = {
+        **env,
+        # Git's messages stay in English for the missing-object fallback.
+        "LC_ALL": "C",
+        "GIT_TERMINAL_PROMPT": "0",
+        # Unless the operator allowed fetches: no transport may start, even for a missing object.
+        **_no_fetch_git_env(),
+    }
+    located = subprocess.run(
+        [
+            "git",
+            *global_options,
+            "-c",
+            "core.fsmonitor=false",
+            "rev-parse",
+            "--absolute-git-dir",
+            "--git-common-dir",
+            "--show-toplevel",
+        ],
+        cwd=cwd,
+        env=read_env,
+        capture_output=True,
+        timeout=timeout,
+    )
+    lines = located.stdout.split(b"\n")
+    if located.returncode == 0 and len(lines) > 4:
+        # A newline in a path splits the output; that is not a missing working tree.
+        raise OSError("git rev-parse printed more than three lines; a path may contain a newline")
+    if located.returncode != 0 or len(lines) != 4 or lines[3] or not all(lines[:3]):
+        if located.returncode == 0:
+            located = subprocess.CompletedProcess(
+                located.args, 128, b"", b"fatal: no working tree to read\n"
+            )
+        raise GitRepositoryNotLocated(located)
+    git_dir, common_dir, top_level = (Path(os.fsdecode(line)) for line in lines[:3])
+    if not common_dir.is_absolute():
+        common_dir = cwd / common_dir
+    config = _read_git_metadata(common_dir / "config")
+    attributes = _read_git_metadata(common_dir / "info" / "attributes")
+    if _FILTER_SECTION.search(config) and str(common_dir) not in _reported_filter_repositories:
+        _reported_filter_repositories.add(str(common_dir))
+        _logger.info("uncontained_git_read: ignoring filter drivers configured for %s", top_level)
+    with tempfile.TemporaryDirectory(prefix="omnigent-git-read-") as private:
+        private_common = Path(private)
+        for entry in _SHARED_GIT_ENTRIES:
+            source = common_dir / entry
+            if os.path.lexists(source):
+                _link_shared_git_entry(source, private_common / entry)
+        (private_common / "info").mkdir(exist_ok=True)
+        separator = b"" if not attributes or attributes.endswith(b"\n") else b"\n"
+        (private_common / "info" / "attributes").write_bytes(
+            attributes + separator + b"* -filter\n"
+        )
+        (private_common / "config").write_bytes(
+            config
+            + b"\n[include]\n\tpath = "
+            + _git_config_path_value(common_dir / "config")
+            + b"\n"
+        )
+        read_env.update(
+            {
+                "GIT_DIR": str(git_dir),
+                "GIT_WORK_TREE": str(top_level),
+                "GIT_COMMON_DIR": str(private_common),
+                "GIT_OBJECT_DIRECTORY": str(common_dir / "objects"),
+            }
+        )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(["git", subcommand], timeout)
+        fsmonitor = _fsmonitor_option(top_level, remaining)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(["git", subcommand], timeout)
+        yield (
+            [
+                "git",
+                *global_options,
+                "-c",
+                fsmonitor,
+                subcommand,
+                *_UNCONTAINED_GIT_READ_OPTIONS.get(subcommand, ()),
+                *rest,
+            ],
+            read_env,
+            remaining,
+        )
+
+
+# Git LFS pointer files, as the spec defines them (version line, then sorted keys).
+_LFS_POINTER = re.compile(
+    rb"version https://git-lfs\.github\.com/spec/v1\n(?:[a-z0-9.-]+ [^\n]*\n)*"
+)
+_LFS_POINTER_OID = re.compile(rb"^oid sha256:([0-9a-f]{64})$", re.MULTILINE)
+_LFS_POINTER_SIZE = re.compile(rb"^size (\d+)$", re.MULTILINE)
+_LFS_POINTER_MAX_BYTES = 1024
+_LFS_VERDICT_CACHE_LIMIT = 4096
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by path and blob id; booleans only
+_lfs_verdicts: collections.OrderedDict[tuple[str, int, int, int, int, str], bool] = (
+    collections.OrderedDict()
+)
+_lfs_verdicts_lock = threading.Lock()
+# ``submodule.<name>.ignore`` values that skip the check for edits inside the submodule.
+_SUBMODULE_IGNORES_EDITS = frozenset({"dirty", "all"})
+
+
+def _remaining(deadline: float, what: str) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired(["git", what], 0)
+    return remaining
+
+
+def _hardened_git(
+    args: list[str], env: dict[str, str], deadline: float, stdin: bytes | None = None
+) -> bytes:
+    completed = subprocess.run(
+        ["git", *_hardened_global_options(), "-c", "core.fsmonitor=false", *args],
+        cwd=env["GIT_WORK_TREE"],
+        env=env,
+        input=stdin,
+        capture_output=True,
+        timeout=_remaining(deadline, args[0]),
+    )
+    if completed.returncode != 0:
+        raise OSError(f"git {args[0]} exited {completed.returncode}")
+    return completed.stdout
+
+
+def _porcelain_path(raw: str) -> str | None:
+    """Return a porcelain v1 path as Git stores it, or ``None`` when it can't be recovered."""
+    if raw.startswith('"') and raw.endswith('"') and len(raw) >= 2:
+        raw = _unquote_git_path(raw[1:-1])
+        if "�" in raw:
+            return None
+    return raw or None
+
+
+def _quote_porcelain_path(path: str) -> str:
+    if all(c.isascii() and c.isprintable() and c not in '"\\' for c in path):
+        return path
+    escaped = "".join(
+        chr(b) if 0x20 <= b < 0x7F and b not in b'"\\' else f"\\{b:03o}" for b in os.fsencode(path)
+    )
+    return f'"{escaped}"'
+
+
+def _lfs_paths(paths: list[str], env: dict[str, str], deadline: float) -> list[str]:
+    """Return the *paths* whose ``filter`` attribute is ``lfs``.
+
+    ``check-attr`` runs no driver, so it reads the repository's own attributes:
+    the private common directory's ``* -filter`` would hide them.
+    """
+    attr_env = {**env, "GIT_COMMON_DIR": str(Path(env["GIT_OBJECT_DIRECTORY"]).parent)}
+    stdin = b"".join(os.fsencode(path) + b"\0" for path in paths)
+    fields = _hardened_git(
+        ["check-attr", "--stdin", "-z", "filter"], attr_env, deadline, stdin
+    ).split(b"\0")
+    return [
+        os.fsdecode(fields[i]) for i in range(0, len(fields) - 2, 3) if fields[i + 2] == b"lfs"
+    ]
+
+
+def _blob_ids(
+    specs: list[str], env: dict[str, str], deadline: float
+) -> dict[str, tuple[str, int]]:
+    """Map object names such as ``:path`` or ``HEAD:path`` to ``(blob id, size)``."""
+    stdin = b"".join(os.fsencode(spec) + b"\n" for spec in specs)
+    found: dict[str, tuple[str, int]] = {}
+    for spec, line in zip(
+        specs,
+        _hardened_git(["cat-file", "--batch-check"], env, deadline, stdin).splitlines(),
+        strict=False,
+    ):
+        parts = line.split(b" ")
+        if len(parts) == 3 and parts[1] == b"blob":
+            found[spec] = (parts[0].decode("ascii"), int(parts[2]))
+    return found
+
+
+def _blob_contents(blob_ids: list[str], env: dict[str, str], deadline: float) -> dict[str, bytes]:
+    stdin = b"".join(blob_id.encode("ascii") + b"\n" for blob_id in blob_ids)
+    output = _hardened_git(["cat-file", "--batch"], env, deadline, stdin)
+    contents: dict[str, bytes] = {}
+    offset = 0
+    for blob_id in blob_ids:
+        end = output.index(b"\n", offset)
+        header = output[offset:end].split(b" ")
+        size = int(header[2])
+        contents[blob_id] = output[end + 1 : end + 1 + size]
+        offset = end + 1 + size + 1
+    return contents
+
+
+def _matches_pointer(path: Path, pointer: bytes, deadline: float) -> bool:
+    if not _LFS_POINTER.fullmatch(pointer):
+        return False
+    oid, size = _LFS_POINTER_OID.search(pointer), _LFS_POINTER_SIZE.search(pointer)
+    if oid is None or size is None:
+        return False
+    descriptor = os.open(
+        path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    )
+    with os.fdopen(descriptor, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size != int(size.group(1)):
+            return False
+        digest = hashlib.sha256()
+        while chunk := source.read(1024 * 1024):
+            _remaining(deadline, "lfs-hash")
+            digest.update(chunk)
+    return digest.hexdigest() == oid.group(1).decode("ascii")
+
+
+def _cached_lfs_verdict(key: tuple[str, int, int, int, int, str]) -> bool | None:
+    with _lfs_verdicts_lock:
+        verdict = _lfs_verdicts.get(key)
+        if verdict is not None:
+            # Least recently used goes first, so files every poll sees stay cached.
+            _lfs_verdicts.move_to_end(key)
+    return verdict
+
+
+def _store_lfs_verdict(key: tuple[str, int, int, int, int, str], verdict: bool) -> None:
+    with _lfs_verdicts_lock:
+        _lfs_verdicts[key] = verdict
+        _lfs_verdicts.move_to_end(key)
+        while len(_lfs_verdicts) > _LFS_VERDICT_CACHE_LIMIT:
+            _lfs_verdicts.popitem(last=False)
+
+
+def _lfs_unchanged(paths: list[str], env: dict[str, str], deadline: float) -> set[str]:
+    """Return the Git LFS *paths* whose working file matches the pointer in the index.
+
+    A file that isn't a valid pointer, or whose size or SHA-256 differs, stays
+    changed, so filter-managed paths are hidden only when they are logically
+    unchanged.
+    """
+    lfs = _lfs_paths(paths, env, deadline)
+    if not lfs:
+        return set()
+    top_level = Path(env["GIT_WORK_TREE"])
+    blobs = _blob_ids([f":{path}" for path in lfs if "\n" not in path], env, deadline)
+    unchanged: set[str] = set()
+    pending: dict[str, list[tuple[str, tuple[str, int, int, int, int, str]]]] = {}
+    for path in lfs:
+        blob = blobs.get(f":{path}")
+        if blob is None or blob[1] > _LFS_POINTER_MAX_BYTES:
+            continue
+        try:
+            info = os.lstat(top_level / path)
+        except OSError:
+            continue
+        key = (
+            str(top_level / path),
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            blob[0],
+        )
+        verdict = _cached_lfs_verdict(key)
+        if verdict is None:
+            pending.setdefault(blob[0], []).append((path, key))
+        elif verdict:
+            unchanged.add(path)
+    contents = _blob_contents(list(pending), env, deadline) if pending else {}
+    for blob_id, entries in pending.items():
+        for path, key in entries:
+            try:
+                verdict = _matches_pointer(top_level / path, contents[blob_id], deadline)
+            except OSError:
+                continue
+            _store_lfs_verdict(key, verdict)
+            if verdict:
+                unchanged.add(path)
+    return unchanged
+
+
+def _pathspecs(args: list[str]) -> list[str]:
+    if "--" in args:
+        return args[args.index("--") + 1 :]
+    return [arg for arg in args[1:] if arg.startswith(":(")]
+
+
+def _under_pathspecs(path: str, pathspecs: list[str]) -> bool:
+    """Whether *path* falls under the read's pathspecs.
+
+    The reads pass only ``:(literal)`` and ``:(exclude)`` directory or file
+    pathspecs, so each is matched as a path prefix.
+    """
+    included = False
+    has_positive = False
+    for spec in pathspecs:
+        magic, _, target = spec[2:].partition(")") if spec.startswith(":(") else ("", "", spec)
+        target = target.rstrip("/")
+        matched = target in ("", ".") or path == target or path.startswith(f"{target}/")
+        if "exclude" in magic.split(","):
+            if matched:
+                return False
+        else:
+            has_positive = True
+            included = included or matched
+    return included or not has_positive
+
+
+def _gitmodules(top_level: Path, env: dict[str, str], deadline: float) -> dict[str, str]:
+    """Map each submodule path the work tree's ``.gitmodules`` names to its ``ignore`` value.
+
+    The file is read as data: its bytes go to ``git config`` on stdin, which
+    neither follows includes nor runs anything. ``{}`` when there is no file.
+    """
+    try:
+        descriptor = os.open(
+            top_level / ".gitmodules",
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        )
+    except FileNotFoundError:
+        return {}
+    with os.fdopen(descriptor, "rb") as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise OSError(".gitmodules is not a regular file")
+        content = source.read(_GIT_METADATA_READ_LIMIT + 1)
+    if len(content) > _GIT_METADATA_READ_LIMIT:
+        raise OSError(".gitmodules exceeds the read limit")
+    listed = _hardened_git(
+        ["config", "--no-includes", "--file", "-", "--null", "--list"], env, deadline, content
+    )
+    paths: dict[str, str] = {}
+    ignores: dict[str, str] = {}
+    for entry in listed.split(b"\0"):
+        key, _, value = os.fsdecode(entry).partition("\n")
+        section, _, variable = key.rpartition(".")
+        if not section.startswith("submodule."):
+            continue
+        name = section[len("submodule.") :]
+        if variable == "path" and value:
+            paths[name] = value.rstrip("/")
+        elif variable == "ignore":
+            ignores[name] = value.strip().lower()
+    return {path: ignores.get(name, "none") for name, path in paths.items()}
+
+
+# Gitlink paths each index holds, keyed by the index file's path. The stored stat identity
+# decides whether an entry is current, so a rewritten index replaces its entry and the bound
+# counts indexes rather than versions. The paths come from git's index.
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by index path; rewrites replace it
+_indexed_gitlink_paths: dict[str, tuple[tuple[int, int, int, int], frozenset[str]]] = {}
+_indexed_gitlink_lock = threading.Lock()
+# Entries past this bound are evicted least recently used. A repository needs one entry for
+# its root plus one per initialized submodule, so a bound of 64 rescanned every index.
+_INDEXED_GITLINK_CACHE_LIMIT = 4096
+_STREAM_CHUNK_BYTES = 1 << 16
+
+# Repositories whose read budget ran out mid-submodule, so the warning fires
+# once per repository and process instead of once per read.
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by repository root; dedups one warning
+_reported_submodule_budget_repositories: set[str] = set()
+
+
+def _stream_gitlink_paths(env: dict[str, str], deadline: float) -> frozenset[str]:
+    """Return the gitlink paths in the index, reading ``ls-files`` as a stream.
+
+    Records are split as they arrive and only gitlinks are kept, so the whole
+    listing is never held in memory. Git is killed when the read's deadline passes.
+    """
+    budget = _remaining(deadline, "ls-files")
+    process = subprocess.Popen(
+        [
+            "git",
+            *_hardened_global_options(),
+            "-c",
+            "core.fsmonitor=false",
+            "ls-files",
+            "--stage",
+            "-z",
+        ],
+        cwd=env["GIT_WORK_TREE"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    expired = threading.Timer(budget, process.kill)
+    expired.start()
+    paths: set[str] = set()
+    pending = b""
+    try:
+        if process.stdout is None:
+            raise OSError("git ls-files has no output stream")
+        while chunk := process.stdout.read(_STREAM_CHUNK_BYTES):
+            *records, pending = (pending + chunk).split(b"\0")
+            paths.update(
+                os.fsdecode(record.split(b"\t", 1)[1])
+                for record in records
+                if record.startswith(b"160000 ")
+            )
+        if pending.startswith(b"160000 "):
+            paths.add(os.fsdecode(pending.split(b"\t", 1)[1]))
+    except BaseException:
+        process.kill()
+        process.wait()
+        raise
+    finally:
+        expired.cancel()
+    if process.wait() != 0:
+        raise OSError(f"git ls-files exited {process.returncode}")
+    return frozenset(paths)
+
+
+def _indexed_gitlinks(env: dict[str, str], deadline: float) -> frozenset[str]:
+    """Return every gitlink path the repository's index holds.
+
+    ``ls-files --stage`` reads the whole index, which is too costly to repeat
+    on every Changes read; the result is cached against the index file's
+    identity, so it is recomputed only when the index changes. Gitlinks the
+    work tree's ``.gitmodules`` does not name (a repository added with plain
+    ``git add``) are included, because git's own status checks them too.
+    """
+    index_path = str(Path(env["GIT_DIR"]) / "index")
+    identity = None
+    try:
+        index = os.stat(index_path)
+        identity = (index.st_dev, index.st_ino, index.st_size, index.st_mtime_ns)
+    except OSError:
+        pass
+    if identity is not None:
+        with _indexed_gitlink_lock:
+            entry = _indexed_gitlink_paths.pop(index_path, None)
+            if entry is not None and entry[0] == identity:
+                _indexed_gitlink_paths[index_path] = entry  # re-inserted as the most recently used
+                return entry[1]
+    paths = _stream_gitlink_paths(env, deadline)
+    if identity is not None:
+        with _indexed_gitlink_lock:
+            _indexed_gitlink_paths.pop(index_path, None)
+            while len(_indexed_gitlink_paths) >= _INDEXED_GITLINK_CACHE_LIMIT:
+                del _indexed_gitlink_paths[next(iter(_indexed_gitlink_paths))]
+            _indexed_gitlink_paths[index_path] = (identity, paths)
+    return paths
+
+
+def _submodule_changes(
+    args: list[str], listed: set[str], env: dict[str, str], deadline: float
+) -> tuple[list[str], set[str]]:
+    """Return the gitlinks to report as modified, and those whose ``ignore`` is ``all``.
+
+    Every initialized gitlink under the read's pathspecs gets the same hardened
+    status, refined like this one, so nested submodules and Git LFS files
+    inside it count as on master. A gitlink ``.gitmodules`` does not name (a
+    repository added with plain ``git add``) is checked too, as git's own
+    status checks it. The statuses share the read's deadline; one still
+    unchecked when the deadline runs out is reported as modified rather than
+    dropped, with one warning per repository and process.
+    """
+    top_level = Path(env["GIT_WORK_TREE"])
+    pathspecs = _pathspecs(args)
+    declared = {
+        path: ignore
+        for path, ignore in _gitmodules(top_level, env, deadline).items()
+        if _under_pathspecs(path, pathspecs)
+    }
+    gitlinks = [
+        path
+        for path in sorted(_indexed_gitlinks(env, deadline))
+        if _under_pathspecs(path, pathspecs)
+    ]
+    ignored = {path for path in gitlinks if declared.get(path) == "all"}
+    submodule_env = {key: value for key, value in env.items() if key not in _GIT_DISCOVERY_ENV}
+    modified: list[str] = []
+    unchecked = 0
+    for path in gitlinks:
+        ignore = declared.get(path, "none")
+        if (
+            path in listed
+            or ignore in _SUBMODULE_IGNORES_EDITS
+            or not os.path.lexists(top_level / path / ".git")
+        ):
+            continue
+        if deadline - time.monotonic() <= 0:
+            unchecked += 1
+            modified.append(path)
+            continue
+        untracked = "--untracked-files=no" if ignore == "untracked" else "--untracked-files=normal"
+        status = ["status", "--porcelain", untracked]
+        output = b""
+        try:
+            with uncontained_git_read(
+                status, top_level / path, timeout=_remaining(deadline, "status"), env=submodule_env
+            ) as (argv, read_env, timeout):
+                completed = subprocess.run(
+                    argv, cwd=top_level / path, env=read_env, capture_output=True, timeout=timeout
+                )
+                if completed.returncode == 0:
+                    output = _refine_status(status, completed.stdout, read_env, deadline)
+        except GitRepositoryNotLocated:
+            continue
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            _logger.info(
+                "uncontained_git_read: could not check submodule %s; listing it",
+                path,
+                exc_info=True,
+            )
+            modified.append(path)
+            continue
+        if completed.returncode != 0 or output.strip():
+            modified.append(path)
+    if unchecked and str(top_level) not in _reported_submodule_budget_repositories:
+        _reported_submodule_budget_repositories.add(str(top_level))
+        _logger.warning(
+            "uncontained_git_read: %d submodules past the deadline were listed as modified",
+            unchecked,
+        )
+    return modified, ignored
+
+
+def _refine_status(args: list[str], stdout: bytes, env: dict[str, str], deadline: float) -> bytes:
+    lines = stdout.decode("utf-8", errors="surrogateescape").splitlines()
+    entries = [(line[:2], _porcelain_path(line[3:])) for line in lines]
+    worktree_modified = [
+        path for xy, path in entries if path and xy[1] == "M" and xy[0] not in "RC"
+    ]
+    try:
+        unchanged = (
+            _lfs_unchanged(worktree_modified, env, deadline) if worktree_modified else set()
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        _logger.info(
+            "uncontained_git_read: could not compare Git LFS files; listing them", exc_info=True
+        )
+        unchanged = set()
+    try:
+        listed = {path for _xy, path in entries if path}
+        modified, ignored = _submodule_changes(args, listed, env, deadline)
+    except (OSError, ValueError, subprocess.TimeoutExpired, GitRepositoryNotLocated):
+        _logger.info("uncontained_git_read: could not check submodules", exc_info=True)
+        modified, ignored = [], set()
+    kept = []
+    for line, (xy, path) in zip(lines, entries, strict=False):
+        # ``ignore = all`` still shows a staged gitlink change, as Git does.
+        if path in unchanged or path in ignored:
+            if xy[0] == " ":
+                continue
+            line = f"{xy[0]} {line[2:]}"
+        kept.append(line)
+    kept.extend(f" M {_quote_porcelain_path(path)}" for path in modified)
+    return "".join(f"{line}\n" for line in kept).encode("utf-8", errors="surrogateescape")
+
+
+def refine_uncontained_git_read(
+    args: list[str], stdout: bytes, *, env: dict[str, str], timeout: float
+) -> bytes:
+    """Restore what a hardened ``status --porcelain`` loses.
+
+    With ``* -filter`` Git compares a Git LFS file's checked-out content with its
+    pointer, so a touched but unchanged file reads as modified: a path whose
+    ``filter`` attribute is ``lfs`` and whose working file matches its pointer's
+    size and SHA-256 is dropped. ``--ignore-submodules=dirty`` hides edits inside a
+    submodule, and overrides ``ignore`` in ``.gitmodules``: every initialized
+    gitlink the index holds gets the same hardened status, honouring its
+    ``ignore`` value when ``.gitmodules`` names one, and a dirty one is
+    reported as modified. The submodule statuses share the read's deadline.
+    Nothing here runs a program the repository chooses. A step that fails
+    leaves the output as Git gave it.
+
+    ``diff --numstat`` is left as Git gave it: the changed-files listing takes
+    counts only for paths status lists, so one ``check-attr`` serves a listing.
+
+    :param args: The read's Git arguments, as given to :func:`uncontained_git_read`.
+    :param stdout: The read's output.
+    :param env: The environment :func:`uncontained_git_read` yielded.
+    :param timeout: Seconds left of the read's budget.
+    """
+    deadline = time.monotonic() + timeout
+    if args[:1] == ["status"] and "--porcelain" in args:
+        return _refine_status(args, stdout, env, deadline)
+    return stdout
+
+
+# A sandboxed agent can give the workspace repository a promisor remote whose upload-pack is any
+# command; a read that finds an object missing would then start it in this unsandboxed process.
+# Background reads never need to fetch: lazy fetch is off, and no transport may start. The empty
+# GIT_ALLOW_PROTOCOL alone refuses the promisor fetch on Git before 2.44, which ignores
+# GIT_NO_LAZY_FETCH.
+_NO_FETCH_GIT_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
+
+# Operators can set this to "1" to let these reads fetch again (e.g. diffs in a blobless clone).
+_ALLOW_FETCH_ENV_VAR = "OMNIGENT_GIT_READS_ALLOW_FETCH"
+
+
+# Git's messages (under LC_ALL=C) for a read that needs an object a partial clone doesn't hold
+# locally, which these reads may not fetch.
+_MISSING_OBJECT_MARKERS = (
+    b"lazy fetching disabled",
+    b"from promisor remote",
+    b"fatal: bad object ",
+)
+
+
+def _is_missing_object_error(stderr: bytes) -> bool:
+    """Return whether a failed git read's *stderr* says a needed object isn't available locally."""
+    return any(marker in stderr for marker in _MISSING_OBJECT_MARKERS)
+
+
+def _fetch_allowed() -> bool:
+    """Whether the operator let background Git reads fetch missing objects. Read on each call."""
+    return os.environ.get(_ALLOW_FETCH_ENV_VAR) == "1"
+
+
+def _no_fetch_git_env() -> dict[str, str]:
+    """Return the variables that stop a background git read from fetching.
+
+    The operator setting is read on each call.
+
+    :returns: :data:`_NO_FETCH_GIT_ENV`, or ``{}`` when the operator allowed fetches.
+    """
+    if _fetch_allowed():
+        return {}
+    return dict(_NO_FETCH_GIT_ENV)
+
+
+def _no_fetch_hint(stderr: bytes) -> str:
+    """Name the fetch opt-in when a read failed because a needed object isn't held locally."""
+    if not _is_missing_object_error(stderr) or _fetch_allowed():
+        return ""
+    return (
+        f" ({_ALLOW_FETCH_ENV_VAR}=1 lets this read fetch it; that is an unsafe transport opt-out)"
+    )
 
 
 def _git_timeout_seconds() -> float:
@@ -107,13 +898,22 @@ def _git_timeout_seconds() -> float:
     return _DEFAULT_GIT_TIMEOUT_SECONDS
 
 
-# Git roots whose ``core.untrackedCache`` we've already enabled this process, so
-# the one-shot config write doesn't repeat.  The host fallback path builds a
-# fresh registry per fs request (unlike the runner, which caches per session),
-# so without this guard every request would re-spawn the ``git config``.
-# custom-lint: disable-next=workspace-scoped-cache -- keyed by git-root filesystem path
-_untracked_cache_enabled: set[str] = set()
-_untracked_cache_lock = threading.Lock()
+def _verbose_status_reason(returncode: int, stderr: str) -> str:
+    """Return a status failure reason; the caller logs Git's stderr."""
+    from omnigent.host.workspace_git.runner import (
+        GitOutput,
+        GitProblem,
+        _with_verbose_stderr,
+        describe_failure,
+    )
+
+    problem = describe_failure(
+        GitOutput(stdout=b"", returncode=returncode, stderr=stderr), "status"
+    ).problem
+    reason = f"git status exited {returncode}"
+    if problem is not GitProblem.FAILED:
+        reason = f"{reason}: {problem.value}"
+    return _with_verbose_stderr(reason, stderr)
 
 
 class GitStatusUnavailable(RuntimeError):
@@ -131,6 +931,10 @@ class GitStatusUnavailable(RuntimeError):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+class _GitStatusFailed(GitStatusUnavailable):
+    """``git status`` ran and exited non-zero, as opposed to timing out or not starting."""
 
 
 # Filename patterns for ephemeral process artifacts that should never appear in
@@ -315,24 +1119,61 @@ def _find_git_root(path: Path) -> Path | None:
         current = parent
 
 
+# A ``.git`` link or ``commondir`` file is one short line; a larger one isn't either.
+_GIT_MARKER_MAX_BYTES = 4096
+
+
+def _read_git_marker(path: Path) -> str | None:
+    """Read a ``.git`` link or ``commondir`` file, or ``None`` when it can't be one.
+
+    Only a regular file of at most :data:`_GIT_MARKER_MAX_BYTES` is read, and it is opened
+    without blocking, so a FIFO, a device or an oversized file in a workspace can't stall
+    or exhaust the reader.
+
+    :param path: The marker file, e.g. ``repo/.git``.
+    :returns: Its text, stripped; ``None`` when it is missing, not a small regular file,
+        can't be decoded as a filesystem path, is empty or holds a NUL.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _GIT_MARKER_MAX_BYTES:
+            return None
+        data = os.read(fd, _GIT_MARKER_MAX_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(data) > _GIT_MARKER_MAX_BYTES:
+        return None
+    try:
+        # Decoded as the filesystem encodes names, so a link to a non-UTF-8 path still resolves.
+        text = os.fsdecode(data).strip()
+    except UnicodeDecodeError:
+        return None
+    # Neither names a path git can use, and a NUL makes path resolution raise.
+    return text if text and "\x00" not in text else None
+
+
 def _git_common_dir(git_root: Path) -> Path:
     """Return the Git directory shared by a repository and its worktrees."""
     git_entry = git_root / ".git"
     if git_entry.is_dir():
-        return git_entry.resolve()
-    try:
-        marker = git_entry.read_text(encoding="utf-8").strip()
-    except OSError:
-        return git_entry
-    if not marker.startswith("gitdir:"):
-        return git_entry
-    git_dir = Path(marker.removeprefix("gitdir:").strip())
-    if not git_dir.is_absolute():
-        git_dir = git_root / git_dir
-    git_dir = git_dir.resolve()
-    try:
-        common_marker = (git_dir / "commondir").read_text(encoding="utf-8").strip()
-    except OSError:
+        git_dir = git_entry.resolve()
+    else:
+        marker = _read_git_marker(git_entry)
+        if marker is None or not marker.startswith("gitdir:"):
+            return git_entry
+        git_dir = Path(marker.removeprefix("gitdir:").strip())
+        if not git_dir.is_absolute():
+            git_dir = git_root / git_dir
+        git_dir = git_dir.resolve()
+    # Either form of git directory may name the store it shares in ``commondir``.
+    common_marker = _read_git_marker(git_dir / "commondir")
+    if common_marker is None:
         return git_dir
     common_dir = Path(common_marker)
     if not common_dir.is_absolute():
@@ -346,11 +1187,8 @@ def _resolve_gitfile(git_entry: Path) -> Path | None:
     :returns: The resolved git directory, or ``None`` when the file is not
         a readable ``gitdir:`` link or its target is not a directory.
     """
-    try:
-        marker = git_entry.read_text(encoding="utf-8").strip()
-    except OSError:
-        return None
-    if not marker.startswith("gitdir:"):
+    marker = _read_git_marker(git_entry)
+    if marker is None or not marker.startswith("gitdir:"):
         return None
     git_dir = Path(marker.removeprefix("gitdir:").strip())
     if not git_dir.is_absolute():
@@ -371,7 +1209,8 @@ def detect_git_root(path: Path) -> Path | None:
     """
     try:
         return _find_git_root(path)
-    except OSError:
+    except (OSError, ValueError, RuntimeError):
+        # ValueError: a NUL in a path; RuntimeError: a symlink loop, on Python before 3.13.
         return None
 
 
@@ -397,35 +1236,28 @@ def _is_git_repo(git_root: Path) -> bool:
         return False
     if not (git_dir / "HEAD").exists():
         return False
+    # Git reads a present ``commondir`` first, so one this can't read makes no repository.
+    commondir = git_dir / "commondir"
+    if os.path.lexists(commondir) and _read_git_marker(commondir) is None:
+        return False
     common_dir = _git_common_dir(git_root)
     return (common_dir / "objects").is_dir() and (common_dir / "refs").is_dir()
 
 
-@contextlib.contextmanager
-def _untracked_cache_repo_lock(git_root: Path) -> Iterator[None]:
-    """Serialize the optional untracked-cache setup across runner processes."""
-    if fcntl is None:
-        yield
-        return
-    fd: int | None = None
-    lock_path = _git_common_dir(git_root) / "omnigent-untracked-cache.lock"
+def _is_readable_git_repo(git_root: Path) -> bool:
+    """Return whether git can read *git_root* as a repository, without raising.
+
+    A stray ``.git`` folder, an orphaned or unreadable worktree link, or a
+    directory this user may not enter is an ordinary folder here, as it is to git.
+
+    :param git_root: Directory whose ``.git`` entry to validate.
+    """
     try:
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-    except OSError:
-        _logger.debug("could not lock untracked-cache setup for %s", git_root, exc_info=True)
-        if fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-            fd = None
-    try:
-        yield
-    finally:
-        if fd is not None:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
-                os.close(fd)
+        return _is_git_repo(git_root)
+    except (OSError, ValueError, RuntimeError):
+        # ValueError: an undecodable link or a NUL in its path; RuntimeError: a
+        # symlink loop while resolving it, on Python before 3.13.
+        return False
 
 
 def _normalize_path(path: str, cwd: Path) -> str | None:
@@ -439,13 +1271,13 @@ def _normalize_path(path: str, cwd: Path) -> str | None:
     :param path: File path, either absolute or relative to the workspace root.
     :param cwd: Workspace root.  Must already be a fully resolved path (as
         returned by :meth:`pathlib.Path.resolve`).
-    :returns: Path relative to the workspace root as a plain string, or
-        ``None`` when the path escapes the workspace root.
+    :returns: Path relative to the workspace root with ``/`` separators on every
+        OS, or ``None`` when the path escapes the workspace root.
     """
     p = Path(path)
     resolved = p.resolve(strict=False) if p.is_absolute() else (cwd / p).resolve(strict=False)
     try:
-        return str(resolved.relative_to(cwd))
+        return resolved.relative_to(cwd).as_posix()
     except ValueError:
         return None
 
@@ -509,6 +1341,29 @@ def _strip_git_quotes(path_part: str) -> str:
     return path_part
 
 
+def _split_rename(path_part: str) -> tuple[str, str] | None:
+    """Split a porcelain ``old -> new`` field into both unquoted paths.
+
+    git quotes any path holding `` -> ``, so the separator only sits outside a
+    quoted source, e.g. ``"a -> b" -> node_modules/x``.
+
+    :param path_part: The path field of an ``R`` or ``C`` line.
+    :returns: ``(source, destination)``, or ``None`` when there is no separator.
+    """
+    if path_part.startswith('"'):
+        index = 1
+        while index < len(path_part) and path_part[index] != '"':
+            index += 2 if path_part[index] == "\\" else 1
+        source, rest = path_part[: index + 1], path_part[index + 1 :]
+        if not rest.startswith(" -> "):
+            return None
+        return _strip_git_quotes(source), _strip_git_quotes(rest[4:])
+    if " -> " not in path_part:
+        return None
+    source, destination = path_part.split(" -> ", 1)
+    return _strip_git_quotes(source), _strip_git_quotes(destination)
+
+
 def _parse_git_porcelain_line(line: str) -> tuple[str, str] | None:
     """Parse one line of ``git status --porcelain`` output.
 
@@ -538,11 +1393,8 @@ def _parse_git_porcelain_line(line: str) -> tuple[str, str] | None:
 
     # Renames/copies: take only the destination path.  Gate on status code so
     # filenames containing literal " -> " are handled correctly.
-    if xy[0] in ("R", "C") and " -> " in path_part:
-        dest = path_part.split(" -> ", 1)[1]
-        path_part = _strip_git_quotes(dest)
-    else:
-        path_part = _strip_git_quotes(path_part)
+    renamed = _split_rename(path_part) if xy[0] in ("R", "C") else None
+    path_part = renamed[1] if renamed is not None else _strip_git_quotes(path_part)
 
     x, y = xy[0], xy[1]
     if xy in ("??", " A") or x == "A":
@@ -1102,10 +1954,8 @@ class AgentEditFilesystemRegistry(FilesystemRegistry):
 class GitFilesystemRegistry(FilesystemRegistry):
     """Filesystem registry backed by ``git status`` and ``git show``.
 
-    Used when the workspace is inside a git repository. :meth:`start` launches
-    optional untracked-cache setup in a daemon thread; change queries remain
-    correct before it completes. :meth:`list_changed_files` and
-    :meth:`get_changed_file` always reflect the current working-tree state.
+    The registry does not write the repository's Git configuration. Change
+    queries reflect the current working-tree state.
 
     :param watch_path: The workspace directory, e.g.
         ``Path("/home/user/project")``.
@@ -1124,131 +1974,11 @@ class GitFilesystemRegistry(FilesystemRegistry):
         super().__init__(watch_path)
         self._git_root = git_root
         self._run_git_command = run_git
-        self._optimization_start_lock = threading.Lock()
-        self._optimization_started = False
         self._last_changes: list[str] | None = None
 
     @property
     def git_root(self) -> Path:
         return self._git_root
-
-    def start(self) -> None:
-        """Start optional Git performance setup without blocking the caller."""
-        with self._optimization_start_lock:
-            if self._optimization_started:
-                return
-            self._optimization_started = True
-        threading.Thread(
-            target=self._enable_untracked_cache,
-            name="omnigent-git-untracked-cache",
-            daemon=True,
-        ).start()
-
-    def _enable_untracked_cache(self) -> None:
-        """Best-effort ``core.untrackedCache=true`` on this repo.
-
-        The untracked cache (upstream git ≥ 2.8) records untracked file/dir
-        mtimes in the index so ``git status --untracked-files=all`` skips
-        re-stat'ing every untracked path — the dominant cost on large repos.
-        Runs at most once per git-root per process (guarded by
-        :data:`_untracked_cache_enabled`) so the host fallback path — which
-        builds a fresh registry per fs request — doesn't re-spawn the config
-        write each time.
-
-        Gated on ``git update-index --test-untracked-cache`` (git's own
-        recommended probe): on filesystems with unreliable directory mtimes the
-        cache can return stale results — a newly-untracked file could then be
-        missing from the changed-files panel.  We only enable when the probe
-        passes.  Failures anywhere (old git, read-only .git, unsupported
-        filesystem) are ignored since the setting is a pure speedup with no
-        behavioral effect.
-        """
-        root_key = str(self._git_root.resolve())
-        with _untracked_cache_lock:
-            if root_key in _untracked_cache_enabled:
-                return
-            _untracked_cache_enabled.add(root_key)
-        with _untracked_cache_repo_lock(self._git_root):
-            if self._untracked_cache_is_enabled():
-                return
-            self._probe_and_enable_untracked_cache()
-
-    def _untracked_cache_is_enabled(self) -> bool:
-        """Return whether the shared repository config already enables the cache."""
-        started_at = time.perf_counter()
-        try:
-            result = subprocess.run(
-                ["git", "config", "--bool", "--get", "core.untrackedCache"],
-                cwd=str(self._git_root),
-                capture_output=True,
-                timeout=_git_timeout_seconds(),
-            )
-        except (subprocess.TimeoutExpired, OSError):
-            _logger.info(
-                "git untracked-cache config check failed: git_root=%s elapsed_ms=%.1f",
-                self._git_root,
-                (time.perf_counter() - started_at) * 1000,
-            )
-            return False
-        enabled = result.returncode == 0 and result.stdout.strip().lower() == b"true"
-        _logger.info(
-            "git untracked-cache config checked: git_root=%s elapsed_ms=%.1f enabled=%s",
-            self._git_root,
-            (time.perf_counter() - started_at) * 1000,
-            enabled,
-        )
-        return enabled
-
-    def _probe_and_enable_untracked_cache(self) -> None:
-        """Probe filesystem support and enable the optional Git index extension."""
-        probe_started_at = time.perf_counter()
-        try:
-            probe = subprocess.run(
-                # A hook-based fsmonitor would run here with this process's
-                # privileges; the probe does not need it.
-                ["git", "-c", "core.fsmonitor=false", "update-index", "--test-untracked-cache"],
-                cwd=str(self._git_root),
-                env=_anchored_git_env(),
-                capture_output=True,
-                timeout=_git_timeout_seconds(),
-            )
-        except (subprocess.TimeoutExpired, OSError):
-            _logger.info(
-                "git untracked-cache probe failed: git_root=%s elapsed_ms=%.1f",
-                self._git_root,
-                (time.perf_counter() - probe_started_at) * 1000,
-            )
-            return
-        _logger.info(
-            "git untracked-cache probe completed: git_root=%s elapsed_ms=%.1f returncode=%d",
-            self._git_root,
-            (time.perf_counter() - probe_started_at) * 1000,
-            probe.returncode,
-        )
-        if probe.returncode != 0:
-            return
-
-        config_started_at = time.perf_counter()
-        try:
-            config = subprocess.run(
-                ["git", "config", "core.untrackedCache", "true"],
-                cwd=str(self._git_root),
-                capture_output=True,
-                timeout=_git_timeout_seconds(),
-            )
-        except (subprocess.TimeoutExpired, OSError):
-            _logger.info(
-                "git untracked-cache config failed: git_root=%s elapsed_ms=%.1f",
-                self._git_root,
-                (time.perf_counter() - config_started_at) * 1000,
-            )
-            return
-        _logger.info(
-            "git untracked-cache config completed: git_root=%s elapsed_ms=%.1f returncode=%d",
-            self._git_root,
-            (time.perf_counter() - config_started_at) * 1000,
-            config.returncode,
-        )
 
     def list_tracked_files(self, subdir: str = "") -> list[str] | None:
         """Return every path in git's index under *subdir*, relative to it.
@@ -1262,8 +1992,8 @@ class GitFilesystemRegistry(FilesystemRegistry):
         repository nested under the workspace (``sub/.git``, which a sandboxed
         agent can create) is then never discovered, so its config cannot name
         commands for this unsandboxed process to run. The fsmonitor hook is
-        disabled and repository-redirecting ``GIT_*`` variables are dropped
-        for the same reason.
+        disabled, repository-redirecting ``GIT_*`` variables are dropped, and
+        nothing is fetched (:func:`_no_fetch_git_env`) for the same reason.
 
         :param subdir: Directory relative to the workspace root, e.g.
             ``"src/app"``; ``""`` for the whole workspace.
@@ -1272,10 +2002,14 @@ class GitFilesystemRegistry(FilesystemRegistry):
         """
         scope = self._cwd / subdir if subdir else self._cwd
         try:
-            pathspec = scope.resolve().relative_to(self._git_root).as_posix()
+            try:
+                resolved_scope = scope.resolve(strict=True)
+            except FileNotFoundError:
+                # A missing working-tree directory can still have indexed files.
+                resolved_scope = scope.resolve()
+            pathspec = resolved_scope.relative_to(self._git_root).as_posix()
         except (ValueError, OSError, RuntimeError):
-            # Outside the repository, or unresolvable (a symlink loop raises
-            # RuntimeError on Python 3.12 and OSError on later versions).
+            # Outside the repository, or an unreadable scope such as a symlink loop.
             return None
         argv = ["git", "-C", str(self._git_root), "-c", "core.fsmonitor=false", "ls-files", "-z"]
         if pathspec != ".":
@@ -1285,7 +2019,7 @@ class GitFilesystemRegistry(FilesystemRegistry):
                 argv,
                 capture_output=True,
                 timeout=_git_timeout_seconds(),
-                env=_anchored_git_env(),
+                env={**_anchored_git_env(), **_no_fetch_git_env()},
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
             _logger.warning("GitFilesystemRegistry.list_tracked_files: %r failed: %s", argv, exc)
@@ -1331,64 +2065,24 @@ class GitFilesystemRegistry(FilesystemRegistry):
             ``git status`` reported as ``??``.
         :raises GitStatusUnavailable: When ``git status`` cannot answer.
         """
-        # ``--untracked-files=all`` forces git to expand entirely-untracked
-        # directories into their individual files.  Without it, a new file
-        # inside a brand-new directory tree collapses to a single ``?? dir/``
-        # line, so the UI would show the directory (stat'd as ~96 B) instead
-        # of the added file.
-        #
-        # The ``:(exclude)`` pathspecs stop git from walking large untracked
-        # build/cache trees (node_modules/, .venv/ …) that we would discard
-        # below anyway.  With ``-uall`` git otherwise stat's every file in them,
-        # which dominates the runtime on big repos.  These mirror the
-        # ``_SKIP_DIRS`` root-level prune (kept below as a safety net).
-        # Exclude-only pathspecs still scan the whole repo, so also scope to the workspace.
-        argv = ["git", "status", "--porcelain", "--untracked-files=all"]
+        # A whole-tree status in normal mode can use git's untracked cache (~3x faster on
+        # big repos) and overrides status.showUntrackedFiles=no; ``?? dir/`` lines are
+        # then expanded by :meth:`_expand_untracked_directories`.
+        argv = ["git", "status", "--porcelain", "--untracked-files=normal"]
+        # A workspace below the root keeps its scoped walk, cheaper than the whole repo.
         argv.extend(self._workspace_pathspecs())
-        argv.extend(self._skip_dir_pathspecs())
-        started = time.monotonic()
         try:
-            result = self._run_git(argv)
-        except subprocess.TimeoutExpired as exc:
-            elapsed = time.monotonic() - started
-            _logger.warning(
-                "GitFilesystemRegistry.list_changed_files: %r in %s timed out after %.2fs",
-                argv,
-                self._git_root,
-                elapsed,
-            )
-            raise GitStatusUnavailable(f"git status timed out after {elapsed:.1f}s") from exc
-        except OSError as exc:
-            elapsed = time.monotonic() - started
-            _logger.warning(
-                "GitFilesystemRegistry.list_changed_files: %r in %s could not run after %.2fs: %s",
-                argv,
-                self._git_root,
-                elapsed,
-                exc,
-            )
-            raise GitStatusUnavailable(f"git status could not run: {exc}") from exc
-
-        elapsed = time.monotonic() - started
-        if result.returncode != 0:
-            stderr = result.stderr.decode("utf-8", errors="replace").strip()
-            _logger.warning(
-                "GitFilesystemRegistry.list_changed_files: %r in %s exited %d after %.2fs: %s",
-                argv,
-                self._git_root,
-                result.returncode,
-                elapsed,
-                stderr,
-            )
-            raise GitStatusUnavailable(
-                f"git status exited {result.returncode}" + (f": {stderr}" if stderr else "")
-            )
+            lines = self._status_lines(argv, "list_changed_files")
+        except _GitStatusFailed:
+            # Something git can't read under a skip dir (a broken submodule, say); skip them.
+            lines = self._status_lines(argv + self._skip_dir_pathspecs(), "list_changed_files")
+        lines = self._expand_untracked_directories(lines)
 
         numstat = self._run_git_numstat()
         records: list[dict[str, Any]] = []
         untracked: set[str] = set()
-        for line in result.stdout.decode("utf-8", errors="replace").splitlines():
-            parsed = _parse_git_porcelain_line(line)
+        for line in lines:
+            parsed = self._visible_side(line)
             if parsed is None:
                 continue
             git_path, operation = parsed
@@ -1442,46 +2136,7 @@ class GitFilesystemRegistry(FilesystemRegistry):
         # instead of being swallowed to ``None`` — which the endpoint turns
         # into a 404 indistinguishable from "this path has no changes".
         argv = ["git", "status", "--porcelain", "--", f":(literal){git_path}"]
-        started = time.monotonic()
-        try:
-            result = self._run_git(argv)
-        except subprocess.TimeoutExpired as exc:
-            elapsed = time.monotonic() - started
-            _logger.warning(
-                "GitFilesystemRegistry.get_changed_file: %r in %s timed out after %.2fs",
-                argv,
-                self._git_root,
-                elapsed,
-            )
-            raise GitStatusUnavailable(f"git status timed out after {elapsed:.1f}s") from exc
-        except OSError as exc:
-            elapsed = time.monotonic() - started
-            _logger.warning(
-                "GitFilesystemRegistry.get_changed_file: %r in %s could not run after %.2fs: %s",
-                argv,
-                self._git_root,
-                elapsed,
-                exc,
-            )
-            raise GitStatusUnavailable(f"git status could not run: {exc}") from exc
-
-        elapsed = time.monotonic() - started
-        if result.returncode != 0:
-            stderr = result.stderr.decode("utf-8", errors="replace").strip()
-            _logger.warning(
-                "GitFilesystemRegistry.get_changed_file: %r in %s exited %d after %.2fs: %s",
-                argv,
-                self._git_root,
-                result.returncode,
-                elapsed,
-                stderr,
-            )
-            raise GitStatusUnavailable(
-                f"git status exited {result.returncode}" + (f": {stderr}" if stderr else "")
-            )
-
-        output = result.stdout.decode("utf-8", errors="replace")
-        for line in output.splitlines():
+        for line in self._status_lines(argv, "get_changed_file"):
             parsed = _parse_git_porcelain_line(line)
             if parsed is None:
                 continue
@@ -1515,6 +2170,12 @@ class GitFilesystemRegistry(FilesystemRegistry):
                 f"fatal: path '{git_path}' exists on disk, but not in 'HEAD'\n".encode(),
                 b"fatal: invalid object name 'HEAD'.\n",
             )
+            # A submodule gitlink can report a missing object without a missing baseline.
+            if _is_missing_object_error(result.stderr) and not self._is_head_gitlink(git_path):
+                # Reporting the file as new would show its whole content as added.
+                raise GitStatusUnavailable(
+                    f"the HEAD baseline is not available locally{_no_fetch_hint(result.stderr)}"
+                )
             if self._run_git_command is not None and result.stderr not in missing:
                 raise GitStatusUnavailable("git show could not read the HEAD baseline")
         except GitStatusUnavailable:
@@ -1531,33 +2192,260 @@ class GitFilesystemRegistry(FilesystemRegistry):
 
     # ── Internals ─────────────────────────────────────────────────
 
+    def _run_git_status(self, argv: list[str]) -> subprocess.CompletedProcess[bytes]:
+        """Run a ``git status`` *argv*, without rename detection if it needs a missing object.
+
+        Rename detection reads the HEAD blob of a changed file; when a partial clone doesn't hold
+        it, the retry lists the rename as a delete and an add instead of failing every change.
+
+        :param argv: ``["git", "status", ...]``.
+        :returns: The completed process of the last run.
+        """
+        result = self._run_git(argv)
+        if result.returncode != 0 and _is_missing_object_error(result.stderr):
+            result = self._run_git([*argv[:2], "--no-renames", *argv[2:]])
+        return result
+
+    def _is_head_gitlink(self, git_path: str) -> bool:
+        """Return whether HEAD records *git_path* as a submodule (a gitlink, mode 160000).
+
+        An in-process read's hardened status passes ``--ignore-submodules=dirty``, which drops a
+        submodule whose only edits are uncommitted, so that read asks ``ls-tree`` for HEAD's entry.
+        Session-backed readers keep ``status``: the sandbox helper runs only ``status``, ``diff``
+        and ``show``, and its status lists dirty submodules. A diff is only asked for a path status
+        lists as changed, so a clean submodule needs no answer here.
+        """
+        in_process = self._run_git_command is None
+        literal = f":(literal){git_path}"
+        if in_process:
+            argv = ["git", "ls-tree", "-z", "HEAD", "--", literal]
+        else:
+            argv = ["git", "status", "--porcelain=v2", "-z", "--no-renames", "--", literal]
+        try:
+            result = self._run_git(argv)
+        except (subprocess.TimeoutExpired, OSError):
+            # Unknown: keep reporting the missing baseline rather than an empty one.
+            _logger.warning(
+                "GitFilesystemRegistry._is_head_gitlink: %r in %s failed",
+                argv,
+                self._git_root,
+                exc_info=True,
+            )
+            return False
+        if result.returncode != 0:
+            _logger.warning(
+                "GitFilesystemRegistry._is_head_gitlink: %r in %s exited %d: %s",
+                argv,
+                self._git_root,
+                result.returncode,
+                result.stderr.decode("utf-8", errors="replace").strip(),
+            )
+            return False
+        path = os.fsencode(git_path)
+        if in_process:
+            # ls-tree lines are "<mode> <type> <object>\t<path>"; the path must be git_path itself.
+            for record in result.stdout.split(b"\0"):
+                meta, _, name = record.partition(b"\t")
+                if name == path and meta.startswith(b"160000 "):
+                    return True
+            return False
+        # Changed entries are "1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>"; mH is the HEAD mode.
+        # A literal pathspec also lists entries beneath a directory, so the path must be git_path.
+        for record in result.stdout.split(b"\0"):
+            fields = record.split(b" ", 8)
+            if (
+                len(fields) == 9
+                and fields[0] == b"1"
+                and fields[3] == b"160000"
+                and fields[8] == path
+            ):
+                return True
+        return False
+
     def _run_git(self, argv: list[str]) -> subprocess.CompletedProcess[bytes]:
         if self._run_git_command is not None:
             return self._run_git_command(argv[1:], self._git_root, _git_timeout_seconds())
+        timeout = _git_timeout_seconds()
+        if uncontained_git_read_hardening_enabled():
+            # This process is never sandboxed, while the repository may be writable
+            # by the agent or a collaborator.
+            try:
+                with uncontained_git_read(
+                    argv[1:], self._git_root, timeout=timeout, env=_anchored_git_env()
+                ) as (
+                    command,
+                    env,
+                    remaining,
+                ):
+                    started = time.monotonic()
+                    completed = subprocess.run(
+                        command,
+                        cwd=str(self._git_root),
+                        env=env,
+                        capture_output=True,
+                        timeout=remaining,
+                    )
+                    if completed.returncode == 0:
+                        completed.stdout = refine_uncontained_git_read(
+                            argv[1:],
+                            completed.stdout,
+                            env=env,
+                            timeout=remaining - (time.monotonic() - started),
+                        )
+                    return completed
+            except GitRepositoryNotLocated as exc:
+                return exc.completed
         # These background reads must not take index.lock, or the agent's own
         # `git add`/`git commit` fails while a slow status is running.
         argv = [argv[0], *_LOCK_FREE_GIT_READ_OPTIONS, *argv[1:]]
         return subprocess.run(
-            argv, cwd=str(self._git_root), capture_output=True, timeout=_git_timeout_seconds()
+            argv,
+            cwd=str(self._git_root),
+            capture_output=True,
+            timeout=_git_timeout_seconds(),
+            # The C locale keeps the stderr _is_missing_object_error matches in English.
+            env={**os.environ, "LC_ALL": "C", **_no_fetch_git_env()},
         )
 
-    def _skip_dir_pathspecs(self) -> list[str]:
-        """Return ``:(exclude)`` pathspecs pruning :data:`_SKIP_DIRS` from status.
+    def _in_root_skip_dir(self, git_path: str) -> bool:
+        """Whether *git_path* lies under a :data:`_SKIP_DIRS` entry at the workspace root."""
+        rel_path = self._git_to_rel(git_path)
+        parts = Path(rel_path).parts if rel_path is not None else ()
+        return bool(parts) and parts[0] in _SKIP_DIRS
 
-        The post-filter in :meth:`list_changed_files` only prunes skip dirs at
-        the *workspace root* (first path component), so the pathspecs are
-        anchored to the workspace's location within the git root to match —
-        e.g. a workspace at ``repo/sub`` yields ``:(exclude)sub/node_modules``,
-        which leaves a ``node_modules/`` elsewhere in the repo untouched.
-        Returns an empty list when the workspace escapes the git root (in which
-        case the post-filter alone still applies).
+    def _visible_side(self, line: str) -> tuple[str, str] | None:
+        """Parse a porcelain line, keeping a rename or copy's side outside a skip dir.
+
+        Status scans skip dirs, so git can pair a move into or out of one. As
+        if the skip dir were never scanned, a rename into it reads as the source
+        deleted, a copy into it as nothing, and a move out as the destination created.
+
+        :param line: One ``git status --porcelain`` line.
+        :returns: ``(git_path, operation)`` as :func:`_parse_git_porcelain_line`,
+            or ``None`` for nothing to list.
+        """
+        parsed = _parse_git_porcelain_line(line)
+        renamed = _split_rename(line[3:]) if parsed is not None and line[0] in ("R", "C") else None
+        if parsed is None or renamed is None:
+            return parsed
+        source = renamed[0]
+        source_skipped = self._in_root_skip_dir(source)
+        destination_skipped = self._in_root_skip_dir(parsed[0])
+        if destination_skipped and not source_skipped:
+            return (source, "deleted") if line[0] == "R" else None
+        if source_skipped and not destination_skipped:
+            return parsed[0], "created"
+        return parsed
+
+    def _status_lines(self, argv: list[str], caller: str) -> list[str]:
+        """Run one ``git status`` read and return its output lines.
+
+        :param argv: The command, e.g. ``["git", "status", "--porcelain"]``.
+        :param caller: The public method name, for the warning logs.
+        :raises GitStatusUnavailable: On timeout, spawn error or non-zero exit.
+        """
+        started = time.monotonic()
+        try:
+            result = self._run_git_status(argv)
+        except subprocess.TimeoutExpired as exc:
+            elapsed = time.monotonic() - started
+            _logger.warning(
+                "GitFilesystemRegistry.%s: %r in %s timed out after %.2fs",
+                caller,
+                argv,
+                self._git_root,
+                elapsed,
+            )
+            raise GitStatusUnavailable(f"git status timed out after {elapsed:.1f}s") from exc
+        except OSError as exc:
+            elapsed = time.monotonic() - started
+            _logger.warning(
+                "GitFilesystemRegistry.%s: %r in %s could not run after %.2fs: %s",
+                caller,
+                argv,
+                self._git_root,
+                elapsed,
+                exc,
+            )
+            raise GitStatusUnavailable(f"git status could not run: {exc}") from exc
+
+        elapsed = time.monotonic() - started
+        if result.returncode != 0:
+            stderr = result.stderr.decode("utf-8", errors="replace").strip()
+            _logger.warning(
+                "GitFilesystemRegistry.%s: %r in %s exited %d after %.2fs: %s",
+                caller,
+                argv,
+                self._git_root,
+                result.returncode,
+                elapsed,
+                stderr,
+            )
+            raise _GitStatusFailed(
+                _verbose_status_reason(result.returncode, stderr) + _no_fetch_hint(result.stderr)
+            )
+        return result.stdout.decode("utf-8", errors="replace").splitlines()
+
+    def _expand_untracked_directories(self, lines: list[str]) -> list[str]:
+        """Replace each collapsed ``?? dir/`` line with the files beneath it.
+
+        Directories under :data:`_SKIP_DIRS` at the workspace root are dropped
+        unread, since the listing filters them anyway. A workspace git hasn't
+        seen yet is itself one such line, and is expanded too. A name that isn't
+        UTF-8 can't be passed back, so the workspace is walked instead. A nested
+        repository stays a single ``?? dir/`` line, as under ``--untracked-files=all``.
+
+        :param lines: ``git status --porcelain`` lines in the normal untracked mode.
+        :returns: The lines with every new directory expanded to its files.
+        :raises GitStatusUnavailable: When the expanding ``git status`` fails.
+        """
+        kept: list[str] = []
+        directories: list[str] = []
+        for line in lines:
+            parsed = _parse_git_porcelain_line(line) if line.startswith("?? ") else None
+            if parsed is None or not parsed[0].endswith("/"):
+                kept.append(line)
+                continue
+            rel_path = self._git_to_rel(parsed[0])
+            if rel_path is None:
+                continue
+            # An empty ``parts`` is the workspace itself.
+            parts = Path(rel_path).parts
+            if not parts or parts[0] not in _SKIP_DIRS:
+                directories.append(parsed[0])
+        if not directories:
+            return kept
+        argv = ["git", "status", "--porcelain", "--untracked-files=all"]
+        pathspecs = [f":(literal){directory}" for directory in directories]
+        # Past the count or command-line length, or for a name decoding lost, walk instead.
+        if (
+            len(directories) > _MAXIMUM_EXPANDED_DIRECTORIES
+            or sum(len(pathspec) + 1 for pathspec in pathspecs)
+            > _MAXIMUM_EXPANDED_PATHSPEC_CHARACTERS
+            or any("\ufffd" in directory for directory in directories)
+        ):
+            argv += self._workspace_pathspecs() + self._skip_dir_pathspecs()
+            return self._status_lines(argv, "list_changed_files")
+        argv.append("--")
+        argv.extend(pathspecs)
+        # Keeps skip dirs unread when the workspace itself is the new directory.
+        argv.extend(self._skip_dir_pathspecs())
+        return kept + self._status_lines(argv, "list_changed_files")
+
+    def _skip_dir_pathspecs(self) -> list[str]:
+        """Return ``:(exclude)`` pathspecs pruning :data:`_SKIP_DIRS` from a walk.
+
+        Anchored to the workspace's location within the git root, to match the
+        first-component filter in :meth:`list_changed_files`: a workspace at
+        ``repo/sub`` yields ``:(exclude)sub/node_modules``, leaving a
+        ``node_modules/`` elsewhere untouched. ``[]`` when the workspace
+        escapes the git root.
         """
         try:
-            prefix = self._cwd.relative_to(self._git_root)
+            prefix = self._cwd.relative_to(self._git_root).as_posix()
         except ValueError:
             return []
-        prefix_posix = prefix.as_posix()
-        base = "" if prefix_posix == "." else f"{prefix_posix}/"
+        base = "" if prefix == "." else f"{prefix}/"
         return [f":(exclude){base}{name}" for name in sorted(_SKIP_DIRS)]
 
     def _workspace_pathspecs(self) -> list[str]:
@@ -1585,7 +2473,7 @@ class GitFilesystemRegistry(FilesystemRegistry):
         """
         abs_path = self._git_root / git_path
         try:
-            return str(abs_path.relative_to(self._cwd))
+            return abs_path.relative_to(self._cwd).as_posix()
         except ValueError:
             return None
 
@@ -1684,6 +2572,12 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
 
     _run_repository_git: GitCommandRunner | None = None
 
+    def __init__(self, watch_path: Path) -> None:
+        super().__init__(watch_path)
+        # Each child's repository verdict under its ``.git`` entry's stat, so
+        # routing a path costs one stat. Request copies share it with this one.
+        self._repository_verdicts: dict[Path, tuple[tuple[int, int, int], bool]] = {}
+
     def needs_snapshot(self, path: str) -> bool:
         return self._owner(path) is None and super().needs_snapshot(path)
 
@@ -1709,9 +2603,10 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
         return reader
 
     def _repository_roots(self) -> dict[str, Path]:
-        if (self._cwd / ".git").exists() and _is_git_repo(self._cwd):
+        if (self._cwd / ".git").exists() and _is_readable_git_repo(self._cwd):
             return {"": self._cwd}
         roots = {}
+        checked: set[Path] = set()
         deadline = time.monotonic() + 0.25
         try:
             with os.scandir(self._cwd) as entries:
@@ -1721,25 +2616,51 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
                     if entry.name in _SKIP_DIRS or not entry.is_dir(follow_symlinks=False):
                         continue
                     root = Path(entry.path)
-                    if (root / ".git").exists():
+                    checked.add(root)
+                    if self._is_repository(root, revalidate=True):
                         roots[entry.name] = root
                         if len(roots) > 32:
                             raise GitStatusUnavailable("Workspace exceeds 32 repositories")
         except OSError as exc:
             raise GitStatusUnavailable("Repository discovery could not complete") from exc
+        # A completed scan saw every child, so verdicts for children since removed are dropped.
+        for root in list(self._repository_verdicts):
+            if root not in checked:
+                self._repository_verdicts.pop(root, None)
         return roots
 
     def _owner(self, path: str) -> tuple[str, Path] | None:
         norm = _normalize_path(path, self._cwd)
         if norm is None or Path(norm).is_absolute():
             return None
-        if (self._cwd / ".git").exists() and _is_git_repo(self._cwd):
+        if (self._cwd / ".git").exists() and _is_readable_git_repo(self._cwd):
             return "", self._cwd
         parts = Path(norm).parts
         if len(parts) < 2 or parts[0] in _SKIP_DIRS:
             return None
         root = self._cwd / parts[0]
-        return (parts[0], root) if not root.is_symlink() and (root / ".git").exists() else None
+        return (parts[0], root) if not root.is_symlink() and self._is_repository(root) else None
+
+    def _is_repository(self, root: Path, *, revalidate: bool = False) -> bool:
+        """Return whether *root* is a repository git can read.
+
+        The verdict is kept until *root*'s ``.git`` entry changes; *revalidate*
+        checks again regardless, as discovery does for every listing.
+
+        :param root: A direct child of the workspace.
+        :param revalidate: Ignore a kept verdict.
+        """
+        try:
+            git_entry = (root / ".git").stat()
+        except OSError:
+            return False
+        signature = (git_entry.st_ino, git_entry.st_mtime_ns, git_entry.st_size)
+        kept = self._repository_verdicts.get(root)
+        if not revalidate and kept is not None and kept[0] == signature:
+            return kept[1]
+        verdict = _is_readable_git_repo(root)
+        self._repository_verdicts[root] = (signature, verdict)
+        return verdict
 
     def _reader(self, root: Path) -> GitFilesystemRegistry:
         if self._run_repository_git is None:
@@ -1758,7 +2679,15 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
         )
 
     def list_changed_files(self, conversation_id: str, *, limit: int) -> list[dict[str, Any]]:
-        roots = self._repository_roots()
+        try:
+            roots = self._repository_roots()
+        except GitStatusUnavailable as exc:
+            _logger.warning(
+                "MultiRepositoryFilesystemRegistry.list_changed_files: %s in %s",
+                exc.reason,
+                self._cwd,
+            )
+            raise
         records = self._list_observed_files(conversation_id, limit=10_001, excluded_roots=roots)
         untracked: set[str] = set()
         for prefix, root in sorted(roots.items()):
@@ -1818,12 +2747,16 @@ def create_filesystem_registry(watch_path: Path) -> FilesystemRegistry:
     """
     try:
         git_root = _find_git_root(watch_path.resolve())
-    except OSError as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
+        # ValueError: a NUL in a path; RuntimeError: a symlink loop, on Python before 3.13.
         _logger.warning(
             "Git metadata is unavailable; using ordinary file-change tracking",
             extra={
                 "event_name": "filesystem_git_discovery_failed",
-                "attributes": {"exception_type": type(exc).__name__, "errno": exc.errno},
+                "attributes": {
+                    "exception_type": type(exc).__name__,
+                    "errno": getattr(exc, "errno", None),
+                },
             },
         )
         git_root = None

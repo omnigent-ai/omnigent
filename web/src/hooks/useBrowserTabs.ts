@@ -1,3 +1,4 @@
+import { onEmbeddedFallback, routedByRelay } from "@/lib/macChrome";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { browserPageLabel } from "@/lib/browserPageLabel";
@@ -406,13 +407,23 @@ export function useBrowserTabs(conversationId: string) {
       }
     };
     const unsubscribeAction = onBrowserActionRequest((event, sourceConversationId) => {
-      if (sourceConversationId === conversationId && event.action === "navigate") {
+      if (
+        sourceConversationId === conversationId &&
+        event.action === "navigate" &&
+        !routedByRelay(event)
+      ) {
         selectBrowser(sourceConversationId, agentBrowserTabId(conversationId));
       }
+    });
+    // A routed action the embedded browser runs selects its tab, as any embedded one does.
+    const unsubscribeFallback = onEmbeddedFallback((sourceConversationId, action) => {
+      if (action === "navigate")
+        selectBrowser(sourceConversationId, agentBrowserTabId(conversationId));
     });
     const unsubscribeLink = onInAppLinkOpen(selectBrowser);
     return () => {
       unsubscribeAction();
+      unsubscribeFallback();
       unsubscribeLink();
     };
   }, [conversationId]);

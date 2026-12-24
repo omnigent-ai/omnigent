@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -30,6 +31,8 @@ from fastapi import FastAPI
 
 from omnigent.automations_availability import AUTOMATIONS_HEADER
 from omnigent.db.utils import builtin_agent_id
+from omnigent.entities.scheduled_task import ScheduledTaskPolicy
+from omnigent.factory.slack_manager_edits import manager_mutation_guard
 from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME, CODEX_NATIVE_AGENT_NAME
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
@@ -37,15 +40,23 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server.agent_session_scope import SESSION_SCOPE_LABEL_KEYS
 from omnigent.server.app import create_app
-from omnigent.server.auth import SharingMode
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ, SharingMode
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
 from omnigent.server.routes import scheduled_tasks as scheduled_tasks_routes
+from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
+from omnigent.server.routes.sessions import routes_events
 from omnigent.server.scheduled import harness_settings
 from omnigent.server.scheduled.dispatch_scheduler import (
     PersistentTaskScheduler,
     ScheduledTaskDispatchHooks,
+)
+from omnigent.server.scheduled.task_policies import (
+    launch_policies,
+    resolve_launch_tree,
+    sync_task_policies,
 )
 from omnigent.server.scheduled.workflow_automations import (
     CONTINUED_SESSION_MESSAGE,
@@ -53,17 +64,28 @@ from omnigent.server.scheduled.workflow_automations import (
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store import (
+    LOOP_TIMER_LABEL_KEY,
+    LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+    SCHEDULED_TASK_POLICIES_CLEARED,
+    SCHEDULED_TASK_POLICIES_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
     SqlAlchemyScheduledTaskStore,
 )
+from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
 from tests.debug_log_helpers import capture_debug_rows
+from tests.server import test_factory_connection_rule_ownership as connection_rule_ownership
 from tests.server.conftest import ControllableMockClient
 from tests.server.helpers import FakeSandboxLauncher
+
+factory_connections = connection_rule_ownership.connections
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("frozen_recurrence_clock")]
 
@@ -111,18 +133,26 @@ def _build_app(
     *,
     persistent: bool = False,
     one_time: bool = False,
+    retries: bool = False,
+    overlap: bool = False,
+    queue: bool = False,
     timers: bool = False,
+    loops: bool = False,
     local_single_user: bool = False,
     projects: bool = True,
     automations: bool | Callable[[], bool] | None = None,
     automations_feature: bool = True,
     workflows: bool = False,
+    policies: bool = False,
+    policy_store: bool | None = None,
+    sandbox_config: ManagedSandboxDeployment | None = None,
 ) -> FastAPI:
     from omnigent.server.auth import UnifiedAuthProvider
     from omnigent.stores.host_store import HostStore
 
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
+        sandbox_config=sandbox_config,
         agent_store=SqlAlchemyAgentStore(db_uri),
         file_store=SqlAlchemyFileStore(db_uri),
         conversation_store=SqlAlchemyConversationStore(db_uri),
@@ -135,6 +165,12 @@ def _build_app(
         # ``app.state.host_store`` is None and the route skips the check.
         host_store=HostStore(db_uri),
         project_store=SqlAlchemyProjectStore(db_uri) if projects else None,
+        # A store without the release feature shows the feature gates on its own.
+        policy_store=(
+            SqlAlchemyPolicyStore(db_uri)
+            if (policies if policy_store is None else policy_store)
+            else None
+        ),
         automations=automations,
         auth_provider=UnifiedAuthProvider(source="header", local_single_user=local_single_user),
         feature_flags=resolve_feature_flags(
@@ -143,8 +179,13 @@ def _build_app(
                     ("automations_v2" if persistent else "-automations_v2")
                     + ("" if automations_feature else ",-automations")
                     + (",one_time_automations" if one_time else "")
+                    + (",automation_retries" if retries else "")
+                    + (",automation_overlap_mode" if overlap else "")
+                    + (",automation_overlap_queue" if queue else "")
                     + (",session_timers" if timers else "")
-                    + (",workflows" if workflows else "")
+                    + (",session_loops" if loops else "")
+                    + (",workflows" if workflows else ",-workflows")
+                    + (",automation_policies" if policies else "")
                 )
             }
         ),
@@ -164,13 +205,36 @@ def auth_app(
     # ``True`` turns on the database scheduler, with timers; ``"one_time"`` also
     # enables one-time automations on it; ``"one_time_without_dispatch"`` enables
     # only that release feature, which needs the database scheduler to take effect.
+    # ``"retries"`` and ``"retries_without_dispatch"`` do the same for retries, and
+    # ``"overlap"`` and ``"overlap_without_dispatch"`` for overlap modes. ``"queue"``
+    # adds queuing to them, and ``"queue_without_overlap"`` enables only its feature.
     param = getattr(request, "param", False)
     app = _build_app(
         db_uri,
         tmp_path,
-        persistent=param in (True, "one_time"),
+        sandbox_config=dataclasses.replace(_sandbox_deployment(), factory_allowed_providers=())
+        if param == "factory-provider"
+        else None,
+        persistent=param
+        in (
+            True,
+            "one_time",
+            "retries",
+            "overlap",
+            "retries_and_overlap",
+            "queue",
+            "queue_without_overlap",
+            "policies",
+            "policy_store_without_feature",
+        ),
         one_time=param in ("one_time", "one_time_without_dispatch"),
+        retries=param in ("retries", "retries_without_dispatch", "retries_and_overlap"),
+        overlap=param in ("overlap", "overlap_without_dispatch", "retries_and_overlap", "queue"),
+        queue=param in ("queue", "queue_without_overlap"),
         timers=param in (True, "one_time"),
+        loops=param in (True, "one_time"),
+        policies=param == "policies",
+        policy_store=param in ("policies", "policy_store_without_feature"),
     )
     _make_user(db_uri)
     _register_host(app, "4b653f6031f35d168cc0b37caa1306d1", "alice@example.com")
@@ -270,16 +334,17 @@ async def test_schedule_validation_keeps_requests_responsive(
         # the real iterator's deadline without an expensive recurrence.
         if not entered.is_set():
             entered.set()
-            assert release.wait(5), "recurrence validation blocked the event loop"
+            assert release.wait(budget(5)), "recurrence validation blocked the event loop"
             return 0
         return 1
 
     monkeypatch.setattr("omnigent.server.scheduled._bounded_rrule.thread_time", recurrence_clock)
     pending = asyncio.create_task(auth_client.request(method, url, json=body, headers=_headers()))
     try:
-        assert await asyncio.to_thread(entered.wait, 2)
+        assert await asyncio.to_thread(entered.wait, budget(2))
+        # The GET must answer while validation is still parked; the timeout only guards a hang.
         response = await asyncio.wait_for(
-            auth_client.get("/v1/scheduled-tasks", headers=_headers()), timeout=2
+            auth_client.get("/v1/scheduled-tasks", headers=_headers()), timeout=budget(10)
         )
         assert response.status_code == 200, response.text
         assert not pending.done()
@@ -290,7 +355,9 @@ async def test_schedule_validation_keeps_requests_responsive(
     assert "time limit" in result.text
 
 
-async def test_create_lists_and_gets(auth_client: httpx.AsyncClient, db_uri: str) -> None:
+async def test_create_lists_and_gets(
+    auth_client: httpx.AsyncClient, auth_app: FastAPI, db_uri: str, factory_connections: Any
+) -> None:
     _make_user(db_uri)
     headers = {
         **_headers(),
@@ -319,6 +386,7 @@ async def test_create_lists_and_gets(auth_client: httpx.AsyncClient, db_uri: str
     assert created["host_id"] == "4b653f6031f35d168cc0b37caa1306d1"
     assert created["max_cost_usd"] == 2.5
     assert created["base_branch"] is None
+    assert created["notifications"] is True
     assert created["execution_target"] == "connected_host"
     task_id = created["id"]
 
@@ -331,6 +399,993 @@ async def test_create_lists_and_gets(auth_client: httpx.AsyncClient, db_uri: str
     assert got.status_code == 200
     assert got.json()["id"] == task_id
     assert got.json()["max_cost_usd"] == 2.5
+    assert got.json()["managed_by"] is None
+    factory_request, _, _, _, _ = factory_connections
+    watcher, expected = connection_rule_ownership._owned(
+        factory_connections, "jira", "current", owner="alice@example.com"
+    )
+    previous_factory = auth_app.state.factory
+    auth_app.state.factory = factory_request.app.state.factory
+    try:
+        listed = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
+        assert listed.status_code == 200, listed.text
+        by_id = {task["id"]: task for task in listed.json()["scheduled_tasks"]}
+        assert set(by_id) == {task_id, watcher.id}
+        assert by_id[task_id]["managed_by"] is None
+        assert by_id[watcher.id]["managed_by"] == expected
+        detail = await auth_client.get(f"/v1/scheduled-tasks/{watcher.id}", headers=_headers())
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["managed_by"] == expected
+    finally:
+        auth_app.state.factory = previous_factory
+
+
+@pytest.mark.parametrize(
+    ("method", "suffix", "expected_calls"),
+    [
+        (
+            "GET",
+            "",
+            {
+                "list_owner_page",
+                "list_running_runs_for_tasks",
+                "update_run",
+                "list_latest_run_status_for_tasks",
+            },
+        ),
+        (
+            "GET",
+            "/{id}",
+            {
+                "get",
+                "list_running_runs_for_tasks",
+                "update_run",
+                "list_latest_run_status_for_tasks",
+            },
+        ),
+        ("GET", "/{id}/runs", {"get", "list_runs", "update_run", "get_session_activity"}),
+        ("GET", "/{id}/run-steps", {"get", "list_runs"}),
+        ("GET", "/inbox", {"list_inbox_failures"}),
+        ("GET", "/{id}/run-stats", {"get", "list_run_statuses"}),
+        ("GET", "/{id}/run-pull-requests", {"get", "list_runs"}),
+        ("PATCH", "/{id}", {"get", "update", "list_latest_run_status_for_tasks"}),
+        ("DELETE", "/{id}", {"get", "delete"}),
+        ("POST", "", {"create"}),
+    ],
+)
+async def test_route_store_calls_leave_the_event_loop(
+    auth_client, auth_app, db_uri, monkeypatch, method, suffix, expected_calls
+):
+    from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
+
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "workflows"})
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = conversations.create_conversation(conversation_id=uuid.uuid4().hex)
+    _seed_run(
+        db_uri,
+        task_id,
+        uuid.uuid4().hex,
+        status="running",
+        scheduled_at=int(time.time()) - STALE_RUN_MAX_AGE_SECONDS - 60,
+        conversation_id=session.id,
+    )
+    loop_thread = threading.get_ident()
+    calls = set()
+
+    def checked(operation):
+        def invoke(*args, **kwargs):
+            assert threading.get_ident() != loop_thread, operation.__name__
+            calls.add(operation.__name__)
+            return operation(*args, **kwargs)
+
+        return invoke
+
+    store = auth_app.state.scheduled_task_store
+    for name in (
+        "get",
+        "list_owner_page",
+        "create",
+        "update",
+        "delete",
+        "list_runs",
+        "update_run",
+        "list_running_runs_for_tasks",
+        "list_latest_run_status_for_tasks",
+        "list_inbox_failures",
+        "list_run_statuses",
+    ):
+        monkeypatch.setattr(store, name, checked(getattr(store, name)))
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore,
+        "get_session_activity",
+        checked(SqlAlchemyConversationStore.get_session_activity),
+    )
+    body = _create_body() if method == "POST" else {"name": "renamed"}
+    response = await auth_client.request(
+        method,
+        "/v1/scheduled-tasks" + suffix.format(id=task_id),
+        json=body if method in {"POST", "PATCH"} else None,
+        headers=_headers(),
+    )
+    assert response.status_code == 200, response.text
+    assert expected_calls <= calls
+
+
+async def test_task_list_pages_on_request_and_lists_everything_by_default(
+    auth_client, monkeypatch
+):
+    # Unpaged reads walk the store in batches; three tasks take two.
+    monkeypatch.setattr(scheduled_tasks_routes, "_TASK_LIST_READ_BATCH_SIZE", 2)
+    created = []
+    for index in range(3):
+        resp = await auth_client.post(
+            "/v1/scheduled-tasks", json=_create_body(name=f"task {index}"), headers=_headers()
+        )
+        assert resp.status_code == 200, resp.text
+        created.append(resp.json()["id"])
+
+    unpaged = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
+    assert unpaged.status_code == 200, unpaged.text
+    assert sorted(t["id"] for t in unpaged.json()["scheduled_tasks"]) == sorted(created)
+    assert unpaged.json()["next_cursor"] is None
+    paged, cursor = [], None
+    while True:
+        params: dict[str, object] = {"limit": 2}
+        if cursor is not None:
+            params["after"] = cursor
+        page = await auth_client.get("/v1/scheduled-tasks", params=params, headers=_headers())
+        assert page.status_code == 200, page.text
+        assert len(page.json()["scheduled_tasks"]) <= 2
+        paged += [t["id"] for t in page.json()["scheduled_tasks"]]
+        cursor = page.json()["next_cursor"]
+        if cursor is None:
+            break
+    assert paged == [t["id"] for t in unpaged.json()["scheduled_tasks"]]
+    for params in ({"after": "not-a-cursor"}, {"limit": 0}, {"limit": 201}):
+        refused = await auth_client.get("/v1/scheduled-tasks", params=params, headers=_headers())
+        assert refused.status_code == 422, params
+
+
+async def test_slow_task_list_keeps_requests_responsive(auth_client, auth_app, monkeypatch):
+    store = auth_app.state.scheduled_task_store
+    original = store.list_owner_page
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked_list(*args, **kwargs):
+        entered.set()
+        assert release.wait(5), "task listing blocked the event loop"
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(store, "list_owner_page", blocked_list)
+    pending = asyncio.create_task(auth_client.get("/v1/scheduled-tasks", headers=_headers()))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        response = await asyncio.wait_for(auth_client.get("/health"), timeout=2)
+        assert response.status_code == 200, response.text
+        assert not pending.done()
+    finally:
+        release.set()
+        result = await pending
+    assert result.status_code == 200, result.text
+
+
+async def test_failed_create_joins_queued_agent_cleanup(auth_client, auth_app, monkeypatch):
+    copy_id = uuid.uuid4().hex
+    deleted_agents, released_ids = [], []
+    queued = asyncio.Event()
+    release = threading.Event()
+    store = auth_app.state.scheduled_task_store
+
+    def fail_create(**fields):
+        raise RuntimeError("save failed")
+
+    def delete_copy(self, agent_id):
+        deleted_agents.append(agent_id)
+
+    monkeypatch.setattr(
+        scheduled_tasks_routes, "agent_for_user", lambda *args: SimpleNamespace(id=copy_id)
+    )
+    monkeypatch.setattr(SqlAlchemyAgentStore, "delete", delete_copy)
+    monkeypatch.setattr(store, "create", fail_create)
+    monkeypatch.setattr(store, "release_scheduled_task_id", released_ids.append)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        # Occupy only the cleanup executor; other request/store calls can proceed.
+        executor.submit(release.wait, 15)
+
+        async def route_to_thread(func, *args, **kwargs):
+            if getattr(func, "__func__", None) is delete_copy:
+                deleting = asyncio.get_running_loop().run_in_executor(executor, func, *args)
+                queued.set()
+                return await deleting
+            return await asyncio.to_thread(func, *args, **kwargs)
+
+        route_asyncio = SimpleNamespace(**vars(asyncio))
+        route_asyncio.to_thread = route_to_thread
+        monkeypatch.setattr(scheduled_tasks_routes, "asyncio", route_asyncio)
+        pending = asyncio.create_task(
+            auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+        )
+        try:
+            await asyncio.wait_for(queued.wait(), timeout=5)
+            pending.cancel()
+            await asyncio.wait([pending], timeout=0.1)
+            assert not pending.done()
+            assert deleted_agents == released_ids == []
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+    assert deleted_agents == [copy_id]
+    assert len(released_ids) == 1
+    assert store.get(released_ids[0]) is None
+
+
+@pytest.mark.parametrize("save_fails", [False, True, "add fails"])
+async def test_cancelled_create_settles_before_releasing_its_id(
+    auth_client, auth_app, monkeypatch, save_fails
+):
+    store = auth_app.state.scheduled_task_store
+    original = store.create
+    entered, release = threading.Event(), threading.Event()
+    saved_ids, released_ids = [], []
+    add_fails = save_fails == "add fails"
+
+    def blocked_create(**fields):
+        if add_fails:
+            # Park after the commit, so the cancellation lands on finalization.
+            saved = original(**fields)
+            saved_ids.append(saved.id)
+            entered.set()
+            assert release.wait(5), "the create never resumed after its commit"
+            return saved
+        entered.set()
+        assert release.wait(5)
+        if save_fails:
+            raise RuntimeError("save failed")
+        saved = original(**fields)
+        saved_ids.append(saved.id)
+        return saved
+
+    def failing_add(task: Any) -> None:
+        raise RuntimeError("scheduler unavailable")
+
+    if add_fails:
+        monkeypatch.setattr(auth_app.state.scheduled_task_scheduler, "add", failing_add)
+    monkeypatch.setattr(store, "create", blocked_create)
+    monkeypatch.setattr(store, "release_scheduled_task_id", released_ids.append)
+    pending = asyncio.create_task(
+        auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    )
+    try:
+        # This only guards against a hang: the save runs on a worker after the route's awaits.
+        assert await asyncio.to_thread(entered.wait, budget(2))
+        pending.cancel()
+        await asyncio.wait([pending], timeout=0.1)
+        assert not pending.done()
+        pending.cancel()
+        await asyncio.wait([pending], timeout=0.1)
+        assert not pending.done()
+        assert released_ids == []
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    if save_fails is True:
+        assert saved_ids == []
+        assert len(released_ids) == 1
+        assert store.get(released_ids[0]) is None
+        return
+    assert len(saved_ids) == 1
+    assert store.get(saved_ids[0]) is not None
+    assert released_ids == []
+    if add_fails:
+        # The registration failed, so the settled task is unarmed; its row and
+        # ID survive, and the caller's cancellation outranked the failure.
+        assert auth_app.state.scheduled_task_scheduler.next_run_at(saved_ids[0]) is None
+        return
+    assert auth_app.state.scheduled_task_scheduler.next_run_at(saved_ids[0]) is not None
+
+
+async def test_create_after_its_save_keeps_a_newer_edited_schedule_armed(
+    auth_client, auth_app, monkeypatch
+):
+    """A create finalizing after its commit cannot overwrite a newer edit.
+
+    The save settles on a worker, so the create's registration can be parked
+    after its commit while a schedule edit of the new row runs. The route holds
+    the task's registration lock across its save and scheduler sync, and the
+    edit holds it across its own, so the edit's newer schedule is the one that
+    stays armed instead of being replaced by the create's snapshot (``add``
+    drops any existing job for the task first). The default ``auth_app``
+    selects the legacy scheduler (no dispatch hooks).
+    """
+    store = auth_app.state.scheduled_task_store
+    original_create, original_get, original_update = store.create, store.get, store.update
+    entered, release, edit_arrived = threading.Event(), threading.Event(), threading.Event()
+    saved_ids: list[str] = []
+    edits_written: list[str] = []
+
+    def create_then_park(**fields):
+        # Park the create after its commit, before its worker returns.
+        saved = original_create(**fields)
+        saved_ids.append(saved.id)
+        entered.set()
+        assert release.wait(10), "the create's save never resumed after its commit"
+        return saved
+
+    def recording_get(scheduled_task_id, **kwargs):
+        if saved_ids and scheduled_task_id == saved_ids[0]:
+            # The edit has read the task and is on its way to the task's lock.
+            edit_arrived.set()
+        return original_get(scheduled_task_id, **kwargs)
+
+    def recording_update(scheduled_task_id, **kwargs):
+        edits_written.append(scheduled_task_id)
+        return original_update(scheduled_task_id, **kwargs)
+
+    monkeypatch.setattr(store, "create", create_then_park)
+    monkeypatch.setattr(store, "get", recording_get)
+    monkeypatch.setattr(store, "update", recording_update)
+    pending = asyncio.create_task(
+        auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    )
+    try:
+        # This only guards against a hang: the save runs on a worker after the route's awaits.
+        assert await asyncio.to_thread(entered.wait, budget(2))
+        task_id = saved_ids[0]
+        # The create has committed and is parked; a schedule edit runs while it
+        # stays parked, and can only register once the create has finished.
+        pending_edit = asyncio.create_task(
+            auth_client.patch(
+                f"/v1/scheduled-tasks/{task_id}",
+                json={"rrule": "FREQ=DAILY;BYHOUR=23;BYMINUTE=45"},
+                headers=_headers(),
+            )
+        )
+        # Wait until the edit has read the task and run its checks: it is now
+        # waiting for the task's registration lock, not still starting up.
+        assert await asyncio.to_thread(edit_arrived.wait, 2)
+        for _ in range(50):
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.1)
+        assert not pending.done()
+        assert not pending_edit.done()
+        assert edits_written == []
+    finally:
+        release.set()
+    created = await pending
+    assert created.status_code == 200, created.text
+    assert created.json()["id"] == task_id
+    edited = await pending_edit
+    assert edited.status_code == 200, edited.text
+    # The edited schedule stays armed, instead of the snapshot the create took
+    # before its save (weekdays at 09:00, never 23:45).
+    scheduler = auth_app.state.scheduled_task_scheduler
+    armed_at = datetime.fromisoformat(scheduler.next_run_at(task_id))
+    assert (armed_at.hour, armed_at.minute) == (23, 45)
+
+
+async def test_a_cancelled_create_after_its_commit_still_arms_the_task(
+    auth_client, auth_app, monkeypatch
+):
+    """A caller cancelled after the save's commit still leaves the task armed.
+
+    The save settles on a worker, so a cancellation can land after the row has
+    committed but before the route registers it. The route settles the save,
+    arms the committed task, and only then re-raises the cancellation, so an
+    active task is never left without a scheduled job.
+    """
+    store = auth_app.state.scheduled_task_store
+    original_create = store.create
+    entered, release = threading.Event(), threading.Event()
+    saved_ids: list[str] = []
+
+    def create_then_park(**fields):
+        saved = original_create(**fields)
+        saved_ids.append(saved.id)
+        entered.set()
+        assert release.wait(10), "the create's save never resumed after its commit"
+        return saved
+
+    monkeypatch.setattr(store, "create", create_then_park)
+    pending = asyncio.create_task(
+        auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    )
+    try:
+        # This only guards against a hang: the save runs on a worker after the route's awaits.
+        assert await asyncio.to_thread(entered.wait, budget(2))
+        task_id = saved_ids[0]
+        # The row is committed; the caller's cancellation lands on the parked
+        # create without changing what the route owes the committed task.
+        pending.cancel()
+        await asyncio.wait([pending], timeout=0.1)
+        assert not pending.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert store.get(task_id) is not None
+    assert auth_app.state.scheduled_task_scheduler.next_run_at(task_id) is not None
+
+
+async def _scheduled_task_mcp(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    token: str,
+    operation: str,
+    arguments: dict[str, Any],
+    *,
+    use_proxy: bool = False,
+    legacy: bool = False,
+    sdk_preapproved: bool = False,
+    before_accept: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    """Only the runner tunnel is substituted. The real runner calls the authenticated server."""
+    from omnigent.server.routes import sessions
+    from omnigent.spec.types import AgentSpec
+    from tests.runner.test_mcp_routes import Harness
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345)),
+        base_url="http://test",
+        headers={**_headers(), RUNNER_TUNNEL_TOKEN_HEADER: token},
+    ) as server:
+        runner = Harness(server_client=server)
+        runner.spec_cache[source] = AgentSpec(spec_version=1, name="triage")
+        async with runner.client() as tunnel:
+            get_runner = AsyncMock(return_value=tunnel)
+            monkeypatch.setattr(sessions, "_get_runner_client", get_runner)
+            if use_proxy:
+                from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
+
+                result: dict[str, Any] = {}
+
+                async def check_no_prompt(response: httpx.Response) -> None:
+                    if response.request.url.path.endswith("/mcp"):
+                        await response.aread()
+                        result.update(response.json()["result"])
+                        assert "requestState" not in result, response.text
+
+                server.event_hooks["response"].append(check_no_prompt)
+                proxy = ProxyMcpManager(
+                    source,
+                    server,
+                    execution_registry=runner.registry,
+                    claude_sdk_preapproved=lambda: sdk_preapproved,
+                )
+                await proxy.call_tool(
+                    runner.spec_cache[source], f"sys_scheduled_task_{operation}", arguments
+                )
+                return result
+            headers = {
+                **_headers(),
+                ORCHESTRATION_SOURCE_HEADER: source,
+                RUNNER_TUNNEL_TOKEN_HEADER: token,
+            }
+            if legacy:
+                headers.pop(ORCHESTRATION_SOURCE_HEADER)
+            else:
+                headers["X-Omnigent-Guarded-Task-Change"] = "1"
+            params: dict[str, Any] = {
+                "name": f"sys_scheduled_task_{operation}",
+                "arguments": arguments,
+            }
+
+            async def call(request_id: int) -> dict[str, Any]:
+                response = await auth_client.post(
+                    f"/v1/sessions/{source}/mcp",
+                    headers=headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "method": "tools/call",
+                        "params": params,
+                    },
+                )
+                assert response.status_code == 200, response.text
+                reply = response.json()
+                if before_accept and request_id == 2:
+                    get_runner.assert_not_awaited()
+                    return reply["error"]
+                assert "result" in reply, reply
+                return reply["result"]
+
+            if legacy:
+                # The installed handler reads only arguments. Fail if the new envelope
+                # ever reaches it, even if the test runner would understand it.
+                async def require_original_request(request: httpx.Request) -> None:
+                    execution = json.loads(request.content)["params"]
+                    assert execution["arguments"] == arguments
+                    assert "guardedTaskChange" not in execution
+
+                tunnel.event_hooks["request"].append(require_original_request)
+            if legacy or before_accept:
+                review = await call(1)
+                if before_accept:
+                    assert "Required review" in str(review), review
+                    assert "__check_scheduled_task_change" not in str(review), review
+                    before_accept()
+                else:
+                    assert "__check_scheduled_task_change" in str(review), review
+                state = review["requestState"]
+                params["requestState"] = state
+                params["inputResponses"] = {
+                    json.loads(state)["elicitation_id"]: {"action": "accept"}
+                }
+                return await call(2)
+            return await call(1)
+
+
+@pytest.mark.parametrize("case", ["unbound", "strict", "agent"])
+async def test_sdk_schedule_review_requires_the_live_trusted_runner(
+    auth_client: httpx.AsyncClient, db_uri: str, case: str
+) -> None:
+    from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
+
+    source = _owned_session(db_uri, harness_override="claude-sdk")
+    token = "scheduled-sdk-token"
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_runner_id(source, token_bound_runner_id(token))
+    if case == "agent":
+        store.set_labels(source, {CREATED_BY_SESSION_LABEL_KEY: "other"})
+    response = await auth_client.post(
+        f"/v1/sessions/{source}/mcp",
+        headers={
+            **_headers(),
+            ORCHESTRATION_SOURCE_HEADER: source,
+            RUNNER_TUNNEL_TOKEN_HEADER: "unbound" if case == "unbound" else token,
+            "X-Omnigent-Guarded-Task-Change": "1"
+            if case == "strict"
+            else "1;claude-sdk-preapproved",
+        },
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "sys_scheduled_task_create",
+                "claude_sdk_preapproved": True,
+                "arguments": _create_body(permission_mode=None),
+            },
+        },
+    )
+    assert "requestState" in response.json()["result"], response.text
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize(
+    "caller_mode,operation,one_time",
+    [
+        (mode, operation, False)
+        for mode in ("auto", "bypassPermissions", "approve-for-me", "sdk")
+        for operation in ("create", "update", "partial")
+    ]
+    + [pytest.param("auto", "create", True, id="one-time-create")],
+)
+async def test_guarded_project_continuation(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    caller_mode: str,
+    one_time: bool,
+) -> None:
+    """A project manager can schedule a different owned session and edit its effort."""
+    from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+    from omnigent.server.routes._sessions.common import (
+        _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY as CLAUDE_LAUNCH_MODE_LABEL,
+    )
+
+    project = await _make_project(auth_client, "Triage")
+    _turn_factory_on(db_uri, project)
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    harness = "codex-native" if caller_mode == "approve-for-me" else "claude-native"
+    source = _owned_session(
+        db_uri,
+        project_id=project,
+        harness_override="claude-sdk" if caller_mode == "sdk" else harness,
+        terminal_launch_args=None
+        if caller_mode == "sdk"
+        else PERMISSION_LAUNCH_ARGS[harness][caller_mode],
+        # An approval-skipping mode runs only when the owner chose it, which leaves memory.
+        labels={CLAUDE_LAUNCH_MODE_LABEL: caller_mode}
+        if caller_mode == "bypassPermissions"
+        else {},
+    )
+    token = "scheduled-project-token"
+    SqlAlchemyConversationStore(db_uri).set_runner_id(source, token_bound_runner_id(token))
+    agent_id = builtin_agent_id(
+        CODEX_NATIVE_AGENT_NAME if harness == "codex-native" else CLAUDE_NATIVE_AGENT_NAME
+    )
+    peer = _owned_session(
+        db_uri,
+        project_id=project,
+        agent_id=agent_id,
+        harness_override=harness,
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS[harness][
+            "approve-for-me" if harness == "codex-native" else "auto"
+        ],
+    )
+    initial = _create_body(
+        session_mode="continue",
+        session_id=peer,
+        agent_id=agent_id,
+        permission_mode=None if caller_mode == "approve-for-me" else "auto",
+        project_id=None if caller_mode == "bypassPermissions" else project,
+    )
+    if one_time:
+        auth_app.state.one_time_automations_enabled = True
+        rule, fire_at = _one_time_rule_in(hours=2)
+        initial.update(rrule=rule, first_run_at=fire_at)
+    if operation == "create":
+        arguments = {**initial, "reasoning_effort": "medium"}
+        unbound = await auth_client.post(
+            "/v1/scheduled-tasks/guarded", json=arguments, headers=_headers()
+        )
+        assert unbound.status_code == 403
+    else:
+        created = await auth_client.post("/v1/scheduled-tasks", json=initial, headers=_headers())
+        assert created.status_code == 200, created.text
+        arguments = {"scheduled_task_id": created.json()["id"], "reasoning_effort": "medium"}
+        if operation == "update":
+            arguments.update(prompt=initial["prompt"], permission_mode=initial["permission_mode"])
+
+    from omnigent.server.routes._sessions.common import (
+        _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+        _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
+    )
+    from omnigent.stores.conversation_store import (
+        CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+        SIDE_CHAT_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    )
+    from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
+
+    projection = {
+        _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+        _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
+        CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+        CLOSED_LABEL_KEY,
+        SIDE_CHAT_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    }
+    reads: list[str] = []
+    eligibility_target_reads: list[str] = []
+    get_conversation = SqlAlchemyConversationStore.get_conversation
+
+    def record_read(self, conversation_id, *, label_keys=None):
+        if conversation_id == peer and label_keys == SESSION_SCOPE_LABEL_KEYS and not reads:
+            with recorded_statements(db_uri) as statements:
+                conversation = get_conversation(self, conversation_id, label_keys=label_keys)
+            eligibility_target_reads.extend(
+                sql for sql in statements if "FROM conversations" in sql
+            )
+            return conversation
+        if label_keys and set(label_keys) == projection:
+            reads.append(conversation_id)
+        return get_conversation(self, conversation_id, label_keys=label_keys)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", record_read)
+    reply = await _scheduled_task_mcp(
+        auth_app,
+        auth_client,
+        monkeypatch,
+        source,
+        token,
+        "create" if operation == "create" else "update",
+        arguments,
+        use_proxy=True,
+        sdk_preapproved=caller_mode == "sdk",
+    )
+    # Scope and Manager eligibility share the target snapshot.
+    assert len(eligibility_target_reads) == 1
+    # Only eligibility reuses the caller. Updates also recheck both sessions under lock.
+    assert reads == [peer] + [source, peer] * (1 if operation == "create" else 2)
+    assert "content" in reply and "requestState" not in reply, reply
+    result = json.loads(reply["content"][0]["text"])
+    assert "error" not in result, result
+    if operation != "create":
+        assert result["id"] == arguments["scheduled_task_id"]
+    saved = (
+        await auth_client.get(f"/v1/scheduled-tasks/{result['id']}", headers=_headers())
+    ).json()
+    assert saved["reasoning_effort"] == "medium"
+    for field in ("session_mode", "session_id", "prompt", "permission_mode", "project_id"):
+        assert saved[field] == initial[field]
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+async def test_a_project_continuation_into_a_pi_ask_session_keeps_its_review(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the server makes Pi ask, so an automatic caller's continuation into Pi still asks."""
+    from omnigent.native.native_coding_agents import PI_NATIVE_AGENT_NAME
+    from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+
+    project = await _make_project(auth_client, "Triage")
+    _turn_factory_on(db_uri, project)
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    source = _owned_session(
+        db_uri,
+        project_id=project,
+        harness_override="claude-native",
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["claude-native"]["auto"],
+    )
+    token = "scheduled-project-token"
+    SqlAlchemyConversationStore(db_uri).set_runner_id(source, token_bound_runner_id(token))
+    agent_id = builtin_agent_id(PI_NATIVE_AGENT_NAME)
+    peer = _owned_session(
+        db_uri,
+        project_id=project,
+        agent_id=agent_id,
+        harness_override="pi-native",
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["pi-native"]["ask"],
+    )
+    arguments = {
+        **_create_body(
+            session_mode="continue",
+            session_id=peer,
+            agent_id=agent_id,
+            permission_mode=None,
+            project_id=project,
+        ),
+        "reasoning_effort": "medium",
+    }
+    review = await _scheduled_task_mcp(
+        auth_app, auth_client, monkeypatch, source, token, "create", arguments
+    )
+    assert "requestState" in review, review
+    assert "__check_scheduled_task_change" in str(review), review
+    listed = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
+    assert listed.json()["scheduled_tasks"] == []
+
+
+def _write_before_task_lock(monkeypatch: pytest.MonkeyPatch, write: Callable[[], object]) -> None:
+    """Let another transaction commit after validation and before the guarded write."""
+    from omnigent.server.routes import scheduled_tasks
+
+    check = scheduled_tasks.require_agent_keeps_shared_target
+
+    async def check_then_write(*args, **kwargs):
+        await check(*args, **kwargs)
+        await asyncio.to_thread(write)
+
+    monkeypatch.setattr(scheduled_tasks, "require_agent_keeps_shared_target", check_then_write)
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize(
+    "case",
+    [
+        "project",
+        "editor",
+        "unknown",
+        "elevated",
+        "scope",
+        "race",
+        "task_owner",
+        "retry",
+        "actor",
+        "task_project",
+    ],
+)
+async def test_guarded_project_continuation_rechecks_authority(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    from omnigent.server.routes._sessions.common import (
+        _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+        _TURN_ACTOR_LABEL,
+    )
+
+    project = await _make_project(auth_client, "Inbox")
+    source = _owned_session(
+        db_uri,
+        project_id=project,
+        harness_override="claude-native",
+        terminal_launch_args=["--permission-mode", "auto"],
+    )
+    token = "scheduled-peer-token"
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.set_runner_id(source, token_bound_runner_id(token))
+    peer = _owned_session(
+        db_uri,
+        owner="bob@example.com" if case == "editor" else "alice@example.com",
+        project_id=await _make_project(auth_client, "Elsewhere") if case == "project" else project,
+        harness_override="claude-native",
+        terminal_launch_args=None
+        if case == "unknown"
+        else ["--permission-mode", "bypassPermissions" if case == "elevated" else "auto"],
+    )
+    if case == "actor":
+        conversations.set_labels(source, {_TURN_ACTOR_LABEL: "bob@example.com"})
+    if case == "editor":
+        SqlAlchemyPermissionStore(db_uri).grant("alice@example.com", peer, LEVEL_EDIT)
+    if case in {"unknown", "elevated"}:
+        conversations.set_labels(peer, {_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: "auto"})
+    operation = "create"
+    arguments = _create_body(
+        session_mode="continue", session_id=peer, permission_mode=None, reasoning_effort="medium"
+    )
+    if case in {"scope", "race", "task_owner", "task_project", "retry"}:
+        operation = "update"
+        owner = "bob@example.com" if case == "task_owner" else "alice@example.com"
+        if case == "task_owner":
+            _make_user(db_uri, owner)
+        created = await auth_client.post(
+            "/v1/scheduled-tasks",
+            json=_create_body(host_id=None, workspace=None)
+            if case == "task_owner"
+            else _create_body(
+                session_id=peer,
+                session_mode="continue",
+                project_id=await _make_project(auth_client, "Other")
+                if case == "task_project"
+                else None,
+            ),
+            headers=_headers(owner),
+        )
+        assert created.status_code == 200, created.text
+        task_id = created.json()["id"]
+        arguments = {
+            "scheduled_task_id": task_id,
+            "prompt": created.json()["prompt"],
+            "permission_mode": None,
+            "reasoning_effort": "medium",
+        }
+        if case == "scope":
+            # Editor authority cannot change a recurring rule even on an owned session.
+            _turn_factory_on(db_uri, project)
+            auth_app.state.feature_flags = resolve_feature_flags(
+                {"OMNIGENT_FEATURES": "factory,automations_v2"}
+            )
+            conversations.set_labels(source, {_TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+        if case == "race":
+            _write_before_task_lock(
+                monkeypatch, lambda: conversations.set_conversation_project(peer, None)
+            )
+        if case == "retry":
+            from omnigent.runtime import get_caps
+            from tests.runtime.policies.conftest import make_fixed_function_policy_spec
+
+            admin = make_fixed_function_policy_spec(
+                "admin",
+                fn_path="tests.runtime.policies.test_scheduled_task_approval_gate._admin_approval",
+            )
+            monkeypatch.setattr(get_caps(), "default_policies", [admin])
+    reply = await _scheduled_task_mcp(
+        auth_app,
+        auth_client,
+        monkeypatch,
+        source,
+        token,
+        operation,
+        arguments,
+        before_accept=(lambda: conversations.set_conversation_project(peer, None))
+        if case == "retry"
+        else None,
+    )
+    if case == "race":
+        assert json.loads(reply["content"][0]["text"])["error"] == "server returned 409", reply
+    elif case == "retry":
+        assert "Retry for review" in reply["message"], reply
+    else:
+        assert "requestState" in reply and "__check_scheduled_task_change" in str(reply), reply
+    if operation == "update":
+        assert auth_app.state.scheduled_task_store.get(task_id).reasoning_effort is None
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "new",
+        "caller",
+        "other",
+        "skip",
+        "race",
+        "pause",
+        "pause_skip",
+        "pause_race",
+        "pause_legacy",
+    ],
+)
+async def test_guarded_partial_update_checks_the_stored_target(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+) -> None:
+    """An omitted target is checked under the same lock that commits the PATCH."""
+    source = _owned_session(
+        db_uri,
+        harness_override="claude-native",
+        terminal_launch_args=["--permission-mode", "auto"],
+    )
+    token = "scheduled-update-token"
+    SqlAlchemyConversationStore(db_uri).set_runner_id(source, token_bound_runner_id(token))
+    other = _owned_session(db_uri)
+    initial = _create_body(
+        session_mode="new"
+        if target in {"new", "skip"} or target.startswith("pause")
+        else "continue",
+        session_id={"caller": source, "other": other}.get(target),
+        permission_mode="bypassPermissions"
+        if target in {"skip", "pause_skip", "pause_race"}
+        else None,
+    )
+    created = await auth_client.post("/v1/scheduled-tasks", json=initial, headers=_headers())
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    url = f"/v1/scheduled-tasks/{task_id}"
+    unbound = await auth_client.patch(
+        url + "/guarded", json={"state": "paused"}, headers=_headers()
+    )
+    assert unbound.status_code == 403
+    arguments = {"scheduled_task_id": task_id, "prompt": "Summarize the queue."}
+    if target.startswith("pause"):
+        # Older clients require both review fields even for a pause. They omit the target.
+        arguments.update(
+            state="paused", prompt=initial["prompt"], permission_mode=initial["permission_mode"]
+        )
+    if target in {"race", "pause_race"}:
+        # Another writer changes the target or prompt between validation and the row lock.
+        writer = SqlAlchemyScheduledTaskStore(db_uri)
+        edit = (
+            {"session_id": other}
+            if target == "race"
+            else {"prompt": "Another writer's instructions."}
+        )
+        _write_before_task_lock(monkeypatch, lambda: writer.update(task_id, **edit))
+    reply = await _scheduled_task_mcp(
+        auth_app,
+        auth_client,
+        monkeypatch,
+        source,
+        token,
+        "update",
+        arguments,
+        legacy=target == "pause_legacy",
+    )
+    if target in {"other", "skip"}:
+        assert "requestState" in reply, reply
+        assert "__check_scheduled_task_change" in str(reply)
+        result = {}
+    else:
+        assert "content" in reply, reply
+        result = json.loads(reply["content"][0]["text"])
+    saved = (await auth_client.get(url, headers=_headers())).json()
+    if target in {"new", "caller", "pause", "pause_skip", "pause_legacy"}:
+        assert "error" not in result, result
+        assert saved["prompt"] == arguments["prompt"]
+        assert saved["state"] == arguments.get("state", "active")
+    else:
+        if target in {"race", "pause_race"}:
+            assert result["error"] == "server returned 409", result
+        assert saved["prompt"] == (
+            "Another writer's instructions." if target == "pause_race" else initial["prompt"]
+        )
+        assert saved["state"] == "active"
+    assert saved["permission_mode"] == initial["permission_mode"]
+    assert saved["session_id"] == (other if target == "race" else initial["session_id"])
 
 
 @pytest.mark.parametrize(
@@ -407,6 +1462,742 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
         assert updated.status_code == expected_status, updated.text
         stored = await auth_client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
         assert stored.json()["state"] == ("paused" if expected_status == 200 else "active")
+
+
+@pytest.mark.parametrize(
+    ("operation", "factory_on", "expected_status"),
+    [
+        ("create", True, 400),
+        ("update", True, 400),
+        # Outside a Factory project an agent's skip-mode automation is accepted, as on main.
+        ("create", False, 200),
+        ("update", False, 200),
+    ],
+)
+def _factory_project_agent(
+    auth_app: FastAPI, db_uri: str, project_id: str
+) -> tuple[str, dict[str, str]]:
+    """A session in *project_id* that an agent may continue, with its agent headers."""
+    source = _owned_session(
+        db_uri, project_id=project_id, terminal_launch_args=["--permission-mode", "default"]
+    )
+    token = "scheduled-agent-skip-token"
+    SqlAlchemyConversationStore(db_uri).set_runner_id(source, token_bound_runner_id(token))
+    from tests.server.routes.test_factory_identity_sessions import HEADERS
+
+    return source, {
+        **HEADERS,
+        ORCHESTRATION_SOURCE_HEADER: source,
+        RUNNER_TUNNEL_TOKEN_HEADER: token,
+    }
+
+
+def _continuing_one_time_automation(session_id: str) -> dict[str, object]:
+    """A one-time automation that continues *session_id* with the session's own agent."""
+    rule, _ = _one_time_rule_in(hours=2)
+    return {
+        "name": "Check CI",
+        "prompt": "Check CI",
+        "rrule": rule,
+        "timezone": "UTC",
+        "agent_id": builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME),
+        "session_mode": "continue",
+        "session_id": session_id,
+        "kind": "reminder",
+    }
+
+
+@pytest.mark.parametrize(
+    ("inherited", "operation", "factory_on", "expected_status"),
+    [
+        (False, "create", True, 400),
+        (False, "update", True, 400),
+        (False, "create", False, 200),
+        (False, "update", False, 200),
+        (True, "create", True, 200),
+        (True, "update", True, 400),
+        (True, "create", False, 200),
+        (True, "update", False, 200),
+        (False, "unresolved_lineage_create", True, 400),
+    ],
+)
+async def test_agent_made_automation_skip_mode_follows_its_projects_factory(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    operation: str,
+    factory_on: bool,
+    expected_status: int,
+    inherited: bool,
+    tmp_path: Path,
+) -> None:
+    """An agent's automation can't select a skip mode only in a Factory project."""
+    from tests.server.routes.test_factory_identity_sessions import HEADERS, _project_with_identity
+
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "automations_v2,factory"}
+    )
+    auth_app.state.one_time_automations_enabled = True
+    project_id, _ = await _project_with_identity(auth_client, db_uri, factory_on=factory_on)
+    factory = auth_app.state.factory
+    assert factory.project_active(factory.project(project_id)) is factory_on
+    source, agent_headers = _factory_project_agent(auth_app, db_uri, project_id)
+    if operation == "unresolved_lineage_create":
+        from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_LABEL_KEY
+
+        conversations = SqlAlchemyConversationStore(db_uri)
+        conversations.set_conversation_project(source, None)
+        conversations.set_labels(source, {SIDE_CHAT_SOURCE_LABEL_KEY: uuid.uuid4().hex})
+    automation = _continuing_one_time_automation(source)
+    if inherited:
+        SqlAlchemyConversationStore(db_uri).set_labels(
+            source, {"omnigent.claude_native.permission_mode": "bypassPermissions"}
+        )
+        if operation == "update":
+            from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+            from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+            SqlAlchemyConversationStore(db_uri).set_labels(
+                source, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
+            )
+    mode = None if inherited else "bypassPermissions"
+    agents = SqlAlchemyAgentStore(db_uri)
+    if operation == "create" and not inherited and factory_on:
+        from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+        from omnigent.server.bundles import bundle_location
+        from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+        from tests._helpers.session import bundle_files
+
+        SqlAlchemyConversationStore(db_uri).set_labels(
+            source, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
+        )
+        assert factory.identities.set_active_session(project_id, LEAD_IDENTITY_UUID, source)
+        bundle = bundle_files(
+            {
+                "config.yaml": b"spec_version: 1\nname: scheduler\nexecutor:\n"
+                b"  type: omnigent\n  config:\n    harness: claude-native\n"
+            }
+        )
+        agent_id = uuid.uuid4().hex
+        location = bundle_location(agent_id, bundle)
+        LocalArtifactStore(str(tmp_path / "artifacts")).put(location, bundle)
+        agents.create_user_agent(agent_id, "scheduler", location, owner="other@example.com")
+        _owned_session(db_uri, agent_id=agent_id)
+        automation = _create_body(agent_id=agent_id, project_id=project_id)
+    before_agents = {agent.id for agent in agents.list_user_agents("alice@example.com").data}
+    transport = httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as agent:
+        if operation != "update":
+            response = await agent.post(
+                "/v1/scheduled-tasks",
+                json={**automation, "permission_mode": mode},
+                headers=agent_headers,
+            )
+        else:
+            created = await auth_client.post(
+                "/v1/scheduled-tasks", json=automation, headers=HEADERS
+            )
+            assert created.status_code == 200, created.text
+            response = await agent.patch(
+                f"/v1/scheduled-tasks/{created.json()['id']}",
+                json={"permission_mode": mode},
+                headers=agent_headers,
+            )
+    assert response.status_code == expected_status, response.text
+    if expected_status == 400:
+        assert "An agent can't set an automation to a mode that skips approval" in response.text
+        assert {
+            agent.id for agent in agents.list_user_agents("alice@example.com").data
+        } == before_agents
+
+
+@pytest.mark.parametrize("auth_app", ["policies"], indirect=True)
+@pytest.mark.parametrize(
+    "caller,resend_mode,collections,expected_status",
+    [
+        ("lead", False, "none", 400),
+        ("role", True, "none", 400),
+        ("non_role", True, "none", 200),
+        ("person", True, "none", 200),
+        ("flag_off", True, "none", 200),
+        ("project_off", True, "none", 200),
+        ("unresolved", True, "none", 200),
+        *[
+            ("role", True, value, 400)
+            for value in ("empty", "nonempty", "changed_services", "changed_policies")
+        ],
+        ("lead", False, "missing_source", 400),
+        ("lead", False, "peer_continue", 400),
+        ("role", False, "codex_default", 400),
+        ("lead", False, "unavailable_bundle", 200),
+        ("lead", True, "unavailable_bundle", 400),
+        ("flag_off", True, "unavailable_bundle", 400),
+    ],
+)
+async def test_agent_updates_a_persons_stored_skip_mode_with_role_scoped_refusal(
+    auth_app, auth_client, db_uri, caller, resend_mode, collections, expected_status
+):
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.policies.types import EvaluationContext
+    from omnigent.runtime.policies.builder import build_policy_engine
+    from omnigent.spec.types import Phase, PolicyAction
+    from omnigent.stores.conversation_store import (
+        PROJECT_IDENTITY_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    )
+    from tests.server.routes.test_factory_identity_sessions import HEADERS, _project_with_identity
+
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "automations_v2,factory,automation_policies"}
+    )
+    auth_app.state.one_time_automations_enabled = True
+    project, _ = await _project_with_identity(
+        auth_client, db_uri, factory_on=caller != "project_off"
+    )
+    source, agent_headers = _factory_project_agent(auth_app, db_uri, project)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    factory, tasks = auth_app.state.factory, auth_app.state.scheduled_task_store
+    if caller != "non_role":
+        role = (
+            factory.identities.create_identity(
+                project,
+                actor_user_id="alice@example.com",
+                name="Worker",
+                agent_id=conversations.get_conversation(source).agent_id,
+            ).id
+            if caller == "role"
+            else LEAD_IDENTITY_UUID
+        )
+        conversations.set_labels(source, {PROJECT_IDENTITY_LABEL_KEY: role})
+        if caller != "project_off":
+            assert factory.identities.set_active_session(project, role, source)
+    nonempty = collections in {"nonempty", "changed_services", "changed_policies"}
+    services, policies = (["github"], [_ASK_POLICY]) if nonempty else ([], [])
+    if collections != "none":
+        from omnigent.server.session_mcp_selection import mcp_selection_for
+
+        _mcp_registry(auth_app)
+        conversations.set_labels(source, mcp_selection_for(None).session_labels(services))
+    target = (
+        _owned_session(
+            db_uri, project_id=project, terminal_launch_args=["--permission-mode", "default"]
+        )
+        if collections == "peer_continue"
+        else source
+    )
+    mode = (
+        "default"
+        if collections in {"codex_default", "unavailable_bundle"}
+        else "bypassPermissions"
+    )
+    if collections in {"codex_default", "unavailable_bundle"}:
+        conversations.update_conversation(
+            source,
+            harness_override="codex-native" if collections == "codex_default" else "claude-native",
+            terminal_launch_args=[]
+            if collections == "codex_default"
+            else ["--permission-mode", "default"],
+        )
+    body = {
+        **_continuing_one_time_automation(target),
+        "permission_mode": mode,
+        "mcp_services": services,
+        "policies": policies,
+    }
+    if collections == "unavailable_bundle":
+        body.update(rrule="FREQ=HOURLY", kind="automation")
+    if collections == "missing_source":
+        copied = _owned_session(
+            db_uri, project_id=project, terminal_launch_args=["--permission-mode", "default"]
+        )
+        conversations.append(copied, [_message("assistant", "finished", "Ready")])
+        body.update(
+            session_mode="new",
+            session_id=None,
+            source_session_id=copied,
+            kind="automation",
+            project_id=project,
+        )
+    created = await auth_client.post("/v1/scheduled-tasks", json=body, headers=HEADERS)
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    url = f"/v1/scheduled-tasks/{task_id}"
+    if collections != "unavailable_bundle" or not resend_mode:
+        paused = await auth_client.patch(url, json={"state": "paused"}, headers=HEADERS)
+        assert paused.status_code == 200, paused.text
+    else:
+        assert tasks.get(task_id).state == "active"
+    if collections == "unavailable_bundle":
+        agent = auth_app.state.agent_store.get(conversations.get_conversation(source).agent_id)
+        factory.agent_cache.evict(agent.id)
+        factory.artifact_store.delete(agent.bundle_location)
+        assert not factory.artifact_store.exists(agent.bundle_location)
+    if caller == "unresolved":
+        conversations.set_conversation_project(source, None)
+        conversations.set_labels(source, {SIDE_CHAT_SOURCE_LABEL_KEY: uuid.uuid4().hex})
+    if caller == "flag_off":
+        auth_app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "automations_v2,automation_policies"}
+        )
+    engine = None
+    if collections not in {"none", "unavailable_bundle"}:
+        agent = factory.agent_store.get(conversations.get_conversation(source).agent_id)
+        spec = factory.agent_cache.load_spec(
+            agent.id, agent.bundle_location, expand_env=agent.operator_authored
+        )
+        engine = build_policy_engine(
+            spec=spec,
+            conversation_id=source,
+            conversation_store=conversations,
+            automation_factory=factory,
+            automation_owner="alice@example.com",
+        )
+    edit = {"state": "active", "prompt": "Check the latest CI results"}
+    if resend_mode:
+        edit["permission_mode"] = mode
+    pause = {"state": "paused"}
+    if resend_mode:
+        pause.update(prompt=tasks.get(task_id).prompt, permission_mode=mode)
+    if collections not in {"none", "unavailable_bundle"}:
+        pause.update(mcp_services=services, policies=policies)
+    steps = [("edit", edit, expected_status, "DENY")]
+    if collections == "codex_default":
+        steps.extend(
+            ("edit", change, 400, "DENY")
+            for change in ({"state": "active"}, {"prompt": "Review the queue"})
+        )
+    if collections.startswith("changed"):
+        changed = {
+            **pause,
+            "mcp_services" if collections == "changed_services" else "policies": [],
+        }
+        steps.append(("edit", changed, 403 if collections == "changed_services" else 400, "DENY"))
+    pause_status = 400 if caller == "flag_off" and collections == "unavailable_bundle" else 200
+    steps.append(("pause", pause, pause_status, "ALLOW"))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345)),
+        base_url="http://test",
+    ) as client:
+        for phase, change, status, verdict in steps:
+            if phase == "pause" and collections == "missing_source":
+                tasks.update(task_id, state="active")
+                copied_id = tasks.get(task_id).source_session_id
+                assert copied_id is not None
+                await conversations.delete_conversation(copied_id)
+                assert conversations.get_conversation(copied_id) is None
+                assert tasks.get(task_id).state == "active"
+            if phase == "pause" and resend_mode:
+                change.update(prompt=tasks.get(task_id).prompt, permission_mode=mode)
+            before = tasks.get(task_id)
+            if engine is not None:
+                result = await engine.evaluate(
+                    EvaluationContext(
+                        phase=Phase.TOOL_CALL,
+                        tool_name="sys_scheduled_task_update",
+                        content={
+                            "name": "sys_scheduled_task_update",
+                            "arguments": {"scheduled_task_id": task_id, **change},
+                        },
+                    )
+                )
+                assert result.action == PolicyAction[verdict], result.reason
+            response = await client.patch(
+                url, json=change, headers=HEADERS if caller == "person" else agent_headers
+            )
+            assert response.status_code == status, response.text
+            saved = tasks.get(task_id)
+            if status != 200:
+                assert saved == before
+                if change is edit:
+                    reason = (
+                        "Cannot resolve the agent's harness"
+                        if collections == "unavailable_bundle"
+                        else "skips approval"
+                    )
+                    assert reason in response.text
+            else:
+                assert saved.state == change["state"]
+                assert saved.permission_mode == mode
+                if phase == "edit":
+                    assert saved.prompt == edit["prompt"]
+        if collections == "codex_default":
+            result = await engine.evaluate(
+                EvaluationContext(
+                    phase=Phase.TOOL_CALL,
+                    tool_name="sys_scheduled_task_delete",
+                    content={
+                        "name": "sys_scheduled_task_delete",
+                        "arguments": {"scheduled_task_id": task_id},
+                    },
+                )
+            )
+            assert result.action == PolicyAction.ALLOW, result.reason
+            deleted = await client.delete(url, headers=agent_headers)
+            assert deleted.status_code == 200, deleted.text
+            assert tasks.get(task_id) is None
+
+
+@pytest.mark.parametrize("operation", ["create", "update"])
+async def test_project_owner_flag_keeps_the_collaborators_unsafe_mode_refusal(
+    auth_app, auth_client, db_uri, operation
+):
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+
+    owner, caller = "alice@example.com", "bob@example.com"
+    project = await _make_project(auth_client, "Shared project")
+    _turn_factory_on(db_uri, project)
+    _make_user(db_uri, caller)
+    SqlAlchemyPermissionStore(db_uri).grant(caller, project, LEVEL_EDIT)
+    host_id = uuid.uuid4().hex
+    _register_host(auth_app, host_id, caller)
+    source = _owned_session(
+        db_uri,
+        owner=caller,
+        project_id=project,
+        host_id=host_id,
+        terminal_launch_args=["--permission-mode", "default"],
+    )
+    token = "collaborator-runner-token"
+    SqlAlchemyConversationStore(db_uri).set_runner_id(source, token_bound_runner_id(token))
+    auth_app.state.one_time_automations_enabled = True
+    automation = _continuing_one_time_automation(source)
+    caller_headers = {"X-Forwarded-Email": caller}
+    if operation == "update":
+        created = await auth_client.post(
+            "/v1/scheduled-tasks", json=automation, headers=caller_headers
+        )
+        assert created.status_code == 200, created.text
+
+    class OwnerFlags(FeatureFlags):
+        def enabled_for(self, feature, user_id):
+            if feature == Feature.FACTORY:
+                return user_id == owner
+            return super().enabled_for(feature, user_id)
+
+    flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory,automations_v2"})
+    auth_app.state.feature_flags = OwnerFlags(flags.enabled_features)
+    assert auth_app.state.factory.enabled_for(owner)
+    assert not auth_app.state.factory.enabled_for(caller)
+    headers = {
+        **caller_headers,
+        ORCHESTRATION_SOURCE_HEADER: source,
+        RUNNER_TUNNEL_TOKEN_HEADER: token,
+    }
+    transport = httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as agent:
+        if operation == "create":
+            response = await agent.post(
+                "/v1/scheduled-tasks",
+                headers=headers,
+                json={**automation, "permission_mode": "bypassPermissions"},
+            )
+        else:
+            response = await agent.patch(
+                f"/v1/scheduled-tasks/{created.json()['id']}",
+                headers=headers,
+                json={"permission_mode": "bypassPermissions"},
+            )
+    assert response.status_code == 400, response.text
+    assert "skips approval" in response.text
+
+
+@pytest.mark.parametrize(
+    "boundary,change",
+    [("policy", "retarget"), ("route", "retarget"), ("route", "edit"), ("route", "unfiled_lead")],
+)
+async def test_role_cannot_retarget_a_peer_automation_without_approval(
+    auth_app, auth_client, db_uri, boundary, change, request
+):
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.policies.types import EvaluationContext
+    from omnigent.runner import create_runner_app
+    from omnigent.runtime import get_runner_client, set_runner_client
+    from omnigent.runtime.policies.builder import build_policy_engine
+    from omnigent.spec.types import Phase, PolicyAction
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    project = await _make_project(auth_client, "Automation project")
+    _turn_factory_on(db_uri, project)
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    auth_app.state.one_time_automations_enabled = True
+    source, headers = _factory_project_agent(auth_app, db_uri, project)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    source_conv = conversations.get_conversation(source)
+    factory = auth_app.state.factory
+    role = (
+        LEAD_IDENTITY_UUID
+        if change == "unfiled_lead"
+        else factory.identities.create_identity(
+            project,
+            actor_user_id="alice@example.com",
+            name="Worker",
+            agent_id=source_conv.agent_id,
+        ).id
+    )
+    conversations.set_labels(source, {PROJECT_IDENTITY_LABEL_KEY: role})
+    assert factory.identities.set_active_session(project, role, source)
+    peer = _owned_session(
+        db_uri,
+        project_id=None if change == "unfiled_lead" else project,
+        side_chat_parent_id=source if change == "unfiled_lead" else None,
+        terminal_launch_args=["--permission-mode", "default"],
+    )
+    created = await auth_client.post(
+        "/v1/scheduled-tasks",
+        headers=_headers(),
+        json={
+            **_continuing_one_time_automation(peer),
+            "project_id": None if change == "unfiled_lead" else project,
+            "permission_mode": "default",
+        },
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    proposed = {
+        "scheduled_task_id": task_id,
+        "permission_mode": "default",
+        "prompt": "Review the queue.",
+    }
+    if change == "retarget":
+        proposed.update(
+            session_id=source,
+            session_mode="continue",
+            agent_id=source_conv.agent_id,
+            project_id=project,
+        )
+
+    async def resolve_spec(agent_id, _session_id):
+        agent = factory.agent_store.get(agent_id)
+        return factory.agent_cache.load_spec(
+            agent.id, agent.bundle_location, expand_env=agent.operator_authored
+        )
+
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    before = tasks.get(task_id)
+    if boundary == "policy":
+        engine = build_policy_engine(
+            spec=await resolve_spec(source_conv.agent_id, source),
+            conversation_id=source,
+            conversation_store=conversations,
+            automation_factory=factory,
+            automation_owner="alice@example.com",
+        )
+        verdict = await engine.evaluate(
+            EvaluationContext(
+                phase=Phase.TOOL_CALL,
+                tool_name="sys_scheduled_task_update",
+                content={"name": "sys_scheduled_task_update", "arguments": proposed},
+            )
+        )
+        assert verdict.action == PolicyAction.ASK, verdict.reason
+        assert tasks.get(task_id) == before
+        return
+
+    mutations = []
+    target_reads = []
+    in_mutation = False
+    locked = False
+
+    async def start_mutation(request):
+        nonlocal in_mutation, locked
+        if request.method == "PATCH" and request.url.path == f"/v1/scheduled-tasks/{task_id}":
+            in_mutation, locked = True, False
+
+    def record_target_read(_conn, _cursor, statement, _parameters, context, *_args):
+        nonlocal locked
+        from omnigent.db.query_context import current_query_name
+
+        if not in_mutation:
+            return
+        if (
+            current_query_name() == "omnigent.scheduled_task_store.update_task"
+            and "FROM scheduled_tasks" in statement
+        ):
+            locked = True
+        if "FROM conversation_labels" in statement and any(
+            params.get("conversation_id") == peer for params in context.compiled_parameters
+        ):
+            target_reads.append(locked)
+
+    async def record_mutation(response):
+        nonlocal in_mutation
+        if (
+            response.request.method == "PATCH"
+            and response.request.url.path == f"/v1/scheduled-tasks/{task_id}"
+        ):
+            mutations.append(response.status_code)
+            in_mutation = False
+
+    from sqlalchemy import event
+
+    from omnigent.db.utils import get_or_create_engine
+
+    database = get_or_create_engine(db_uri)
+    if change == "unfiled_lead":
+        event.listen(database, "before_cursor_execute", record_target_read)
+        request.addfinalizer(
+            lambda: event.remove(database, "before_cursor_execute", record_target_read)
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=auth_app),
+        base_url="http://test",
+        headers=headers,
+        event_hooks={"request": [start_mutation], "response": [record_mutation]},
+    ) as server_client:
+        runner = create_runner_app(server_client=server_client, spec_resolver=resolve_spec)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=runner), base_url="http://runner"
+        ) as runner_client:
+            previous = get_runner_client()
+            set_runner_client(runner_client)
+            try:
+                params = {"name": "sys_scheduled_task_update", "arguments": proposed}
+                url = f"/v1/sessions/{source}/mcp"
+                unapproved = await auth_client.post(
+                    url,
+                    headers=headers,
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
+                )
+                assert unapproved.status_code == 200, unapproved.text
+                review = unapproved.json()["result"]
+                assert review["resultType"] == "input_required", unapproved.text
+                assert mutations == []
+                assert tasks.get(task_id) == before
+                approved = await auth_client.post(
+                    url,
+                    headers=headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            **params,
+                            "requestState": review["requestState"],
+                            "inputResponses": {
+                                key: {"action": "accept"} for key in review["inputRequests"]
+                            },
+                        },
+                    },
+                )
+                assert approved.status_code == 200, approved.text
+                assert mutations == [200], approved.text
+                output = json.loads(approved.json()["result"]["content"][0]["text"])
+                assert output["id"] == task_id, output
+            finally:
+                set_runner_client(previous)
+    saved = tasks.get(task_id)
+    assert saved.prompt == proposed["prompt"]
+    assert saved.session_id == (source if change == "retarget" else peer)
+    if change == "unfiled_lead":
+        assert saved.project_id is None
+        # Scope and mode compatibility share a row, with a fresh row under the lock.
+        counts = target_reads.count(False), target_reads.count(True)
+        assert counts == (1, 1), counts
+
+
+async def test_an_agent_resending_a_mode_a_person_cleared_conflicts_and_saves_nothing(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mode cleared after the agent read the task is not written back by its resend."""
+    from omnigent.server.routes import scheduled_tasks as scheduled_tasks_routes
+    from tests.server.routes.test_factory_identity_sessions import HEADERS
+
+    auth_app.state.one_time_automations_enabled = True
+    source = _owned_session(db_uri)
+    token = "scheduled-agent-skip-token"
+    SqlAlchemyConversationStore(db_uri).set_runner_id(source, token_bound_runner_id(token))
+    agent_headers = {
+        **HEADERS,
+        ORCHESTRATION_SOURCE_HEADER: source,
+        RUNNER_TUNNEL_TOKEN_HEADER: token,
+    }
+    created = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json={**_continuing_one_time_automation(source), "permission_mode": "bypassPermissions"},
+        headers=HEADERS,
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+
+    # The person clears the mode after the agent's request has read the task, before it writes.
+    real_permission_check = scheduled_tasks_routes.validate_scheduled_permission_support
+    cleared: list[bool] = []
+
+    async def clear_after_the_agent_reads(**kwargs: Any) -> str | None:
+        harness = await real_permission_check(**kwargs)
+        if not cleared:
+            cleared.append(True)
+            store.update(task_id, permission_mode=None)
+        return harness
+
+    monkeypatch.setattr(
+        scheduled_tasks_routes,
+        "validate_scheduled_permission_support",
+        clear_after_the_agent_reads,
+    )
+    transport = httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as agent:
+        response = await agent.patch(
+            f"/v1/scheduled-tasks/{task_id}",
+            json={"permission_mode": "bypassPermissions"},
+            headers=agent_headers,
+        )
+    assert cleared == [True]
+    assert response.status_code == 409, response.text
+    assert "Reload and try again" in response.text
+    saved = store.get(task_id)
+    assert saved is not None and saved.permission_mode is None
+
+
+async def test_factory_off_agent_skip_mode_check_makes_no_project_read(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """With Factory off on the deployment, an agent's skip-mode change reads no project."""
+    import uuid
+
+    from tests.server.routes.test_factory_identity_sessions import HEADERS
+
+    auth_app.state.one_time_automations_enabled = True
+    # A project-backed source, so only the Factory gate can keep the project unread.
+    project_id = uuid.uuid4().hex
+    SqlAlchemyProjectStore(db_uri).create(project_id, "Board", "alice@example.com")
+    source = _owned_session(db_uri, project_id=project_id)
+    token = "scheduled-agent-skip-token"
+    SqlAlchemyConversationStore(db_uri).set_runner_id(source, token_bound_runner_id(token))
+    agent_headers = {
+        **HEADERS,
+        ORCHESTRATION_SOURCE_HEADER: source,
+        RUNNER_TUNNEL_TOKEN_HEADER: token,
+    }
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_continuing_one_time_automation(source), headers=HEADERS
+    )
+    assert created.status_code == 200, created.text
+    transport = httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as agent:
+        with recorded_statements(db_uri) as statements:
+            response = await agent.patch(
+                f"/v1/scheduled-tasks/{created.json()['id']}",
+                json={"permission_mode": "bypassPermissions"},
+                headers=agent_headers,
+            )
+    assert response.status_code == 200, response.text
+    assert statements, "the recorder must see the request's statements"
+    project_reads = [
+        statement
+        for statement in statements
+        if statement.lstrip().upper().startswith("SELECT") and "FROM projects" in statement
+    ]
+    assert project_reads == []
 
 
 async def test_automations_gate_is_checked_per_request(
@@ -589,7 +2380,7 @@ async def test_create_managed_sandbox_requires_configured_sandboxes(
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("managed", [False, True, "factory"])
 @pytest.mark.parametrize("operation", ["create", "patch"])
 async def test_profile_schedules_are_rejected_before_persistence(
     auth_app, auth_client, db_uri, enabled, managed, operation
@@ -600,6 +2391,36 @@ async def test_profile_schedules_are_rejected_before_persistence(
     deployment = _sandbox_deployment(manages_profiles=managed)
     factory = Mock(side_effect=AssertionError("Schedule validation must not construct providers"))
     deployment.default.launcher_factory = factory
+    project_id = None
+    if managed == "factory":
+        # Guards effective schedule placement; missed because admission checked the default.
+        from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+
+        auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        project = SqlAlchemyProjectStore(db_uri).create(
+            uuid.uuid4().hex, "Schedule project", "alice@example.com"
+        )
+        project_id = project.id
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id="alice@example.com", changes={"enabled": True}
+        )
+        project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id="alice@example.com")
+        deployment = dataclasses.replace(
+            deployment,
+            configs=(
+                dataclasses.replace(deployment.default, provider="provider-b"),
+                dataclasses.replace(
+                    deployment.default,
+                    provider="provider-a",
+                    manages_profiles=False,
+                    launcher_factory=FakeSandboxLauncher,
+                ),
+            ),
+            factory_allowed_providers=("provider-a",),
+            factory_project_enabled=lambda identifier: (
+                identifier == project_id and auth_app.state.factory.project_active(project)
+            ),
+        )
     auth_app.state.sandbox_config = deployment
     auth_app.state.sandbox_profiles = (
         None
@@ -608,7 +2429,7 @@ async def test_profile_schedules_are_rejected_before_persistence(
     )
     if operation == "patch":
         created = await auth_client.post(
-            "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
+            "/v1/scheduled-tasks", json=_create_body(project_id=project_id), headers=_headers()
         )
         assert created.status_code == 200, created.text
         task_id = created.json()["id"]
@@ -618,12 +2439,12 @@ async def test_profile_schedules_are_rejected_before_persistence(
             headers=_headers(),
         )
     else:
-        body = _create_body(execution_target="managed_sandbox")
+        body = _create_body(execution_target="managed_sandbox", project_id=project_id)
         del body["host_id"], body["workspace"]
         response = await auth_client.post("/v1/scheduled-tasks", json=body, headers=_headers())
-    assert response.status_code == (400 if managed else 200), response.text
+    assert response.status_code == (400 if managed is True else 200), response.text
     factory.assert_not_called()
-    if managed:
+    if managed is True:
         assert "cannot select a profile yet" in response.text
         tasks = (await auth_client.get("/v1/scheduled-tasks", headers=_headers())).json()[
             "scheduled_tasks"
@@ -632,6 +2453,79 @@ async def test_profile_schedules_are_rejected_before_persistence(
             assert tasks == []
         else:
             assert tasks[0]["execution_target"] == "connected_host"
+
+
+@pytest.mark.parametrize("auth_app", ["factory-provider"], indirect=True)
+@pytest.mark.parametrize("operation", ["create", "patch"])
+async def test_factory_schedule_project_authorization(
+    auth_app, auth_client, db_uri, operation, monkeypatch
+):
+    # Guards project privacy; missed because policy ran before ownership authorization.
+    from omnigent.factory.board_scan import BoardScan
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+
+    async def no_board_scan(*_args, **_kwargs):
+        return None
+
+    # The background board scan reads every project, which would blur the read count below.
+    monkeypatch.setattr(BoardScan, "maybe_scan", no_board_scan)
+
+    auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    _make_user(db_uri, "other@example.test")
+    projects = SqlAlchemyProjectStore(db_uri)
+    foreign = projects.create(uuid.uuid4().hex, "Private project", "other@example.test")
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        foreign.id, actor_user_id="other@example.test", changes={"enabled": True}
+    )
+    assert auth_app.state.sandbox_config.factory_project_enabled is not None
+    body = _create_body(execution_target="managed_sandbox")
+    del body["host_id"], body["workspace"]
+    if operation == "patch":
+        created = await auth_client.post("/v1/scheduled-tasks", json=body, headers=_headers())
+        assert created.status_code == 200, created.text
+        task_id = created.json()["id"]
+    before = auth_app.state.scheduled_task_store.list(owner_user_id="alice@example.com")
+    responses = []
+    for project_id in (uuid.uuid4().hex, foreign.id):
+        if operation == "create":
+            response = await auth_client.post(
+                "/v1/scheduled-tasks", json={**body, "project_id": project_id}, headers=_headers()
+            )
+        else:
+            response = await auth_client.patch(
+                f"/v1/scheduled-tasks/{task_id}",
+                json={"project_id": project_id},
+                headers=_headers(),
+            )
+        responses.append((response.status_code, response.json()))
+        assert response.status_code == 404, response.text
+        assert (
+            auth_app.state.scheduled_task_store.list(owner_user_id="alice@example.com") == before
+        )
+    assert responses[0] == responses[1]
+    owned = projects.create(uuid.uuid4().hex, "Owned project", "alice@example.com")
+    with recorded_statements(db_uri) as statements:
+        if operation == "create":
+            response = await auth_client.post(
+                "/v1/scheduled-tasks", json={**body, "project_id": owned.id}, headers=_headers()
+            )
+        else:
+            response = await auth_client.patch(
+                f"/v1/scheduled-tasks/{task_id}", json={"project_id": owned.id}, headers=_headers()
+            )
+    assert response.status_code == 200, response.text
+    project_reads = [sql for sql in statements if "from projects" in sql.lower()]
+    assert len(project_reads) == 1, project_reads
+    if operation == "patch":
+        # A task whose project was deleted stays editable when the edit leaves its project alone.
+        assert projects.delete(owned.id, user_id="alice@example.com")
+        response = await auth_client.patch(
+            f"/v1/scheduled-tasks/{task_id}",
+            json={"execution_target": "managed_sandbox", "model_override": "example-model"},
+            headers=_headers(),
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["model_override"] == "example-model"
 
 
 async def test_profile_schedules_with_a_default_profile_are_saved(auth_app, auth_client, db_uri):
@@ -926,6 +2820,237 @@ async def test_the_reminder_tools_request_continues_its_session(
     assert (task.session_mode, task.session_id, task.kind) == ("continue", session_id, "reminder")
     assert task.agent_id == builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME)
     assert (task.permission_mode, task.state, task.next_run_at) == (None, "active", fire_at)
+    # A session on a connected host keeps the reminder there.
+    assert (task.execution_target, task.host_id) == ("connected_host", _HOST_ID)
+
+
+_SANDBOX_HOST = "5f0c4a3e2d1b4c6a8e9f0a1b2c3d4e5f"
+
+
+async def _create_sandbox_reminder(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    *,
+    provider: str = "company",
+    labels: dict[str, str] | None = None,
+    **fields: object,
+) -> tuple[str, str]:
+    """Create the reminder sys_reminder_set asks for in a session in a sandbox.
+
+    :param provider: The sandbox's provider.
+    :param labels: The session's labels, e.g. the MCP services it runs.
+    :param fields: Fields to add to the request, e.g. ``execution_target``.
+    :returns: The reminder's id and its session's.
+    """
+    from omnigent.stores.host_store import HostStore
+
+    HostStore(db_uri).reserve_sandbox_host(
+        host_id=_SANDBOX_HOST, name="sandbox", user_id="alice@example.com", provider=provider
+    )
+    session_id = _owned_session(
+        db_uri, host_id=_SANDBOX_HOST, workspace="/sandbox/ws", labels=labels or {}
+    )
+    rule, fire_at = _one_time_rule_in(hours=2)
+    resp = await client.post(
+        "/v1/scheduled-tasks",
+        json={
+            "name": "Reminder: check CI",
+            "prompt": "check CI",
+            "rrule": rule,
+            "timezone": "UTC",
+            "agent_id": builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME),
+            "session_mode": "continue",
+            "session_id": session_id,
+            "kind": "reminder",
+            "first_run_at": fire_at,
+            **fields,
+        },
+        headers=_headers(),
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()["id"], session_id
+
+
+def _assert_runs_in_the_sandbox(db_uri: str, task_id: str, session_id: str) -> None:
+    from omnigent.server.scheduled.schedule import occurrence_host_id, scheduled_trigger_key
+
+    task = SqlAlchemyScheduledTaskStore(db_uri).get(task_id)
+    assert task is not None and task.next_run_at is not None
+    assert (task.kind, task.session_id) == ("reminder", session_id)
+    assert (task.execution_target, task.host_id) == ("managed_sandbox", _SANDBOX_HOST)
+    # Its run goes to the replica holding the session's sandbox.
+    assert occurrence_host_id(task, scheduled_trigger_key(task.next_run_at)) == _SANDBOX_HOST
+
+
+@pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
+@pytest.mark.parametrize("execution_target", [None, "managed_sandbox"])
+async def test_a_reminder_in_a_sandbox_session_runs_in_that_sandbox(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, execution_target: str | None
+) -> None:
+    # A task that starts a sandbox needs a default profile here; a reminder starts none.
+    auth_app.state.sandbox_config = _sandbox_deployment(manages_profiles=True)
+    # sys_reminder_set leaves the target out.
+    target = {} if execution_target is None else {"execution_target": execution_target}
+    task_id, session_id = await _create_sandbox_reminder(auth_client, db_uri, **target)
+    _assert_runs_in_the_sandbox(db_uri, task_id, session_id)
+
+
+@pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
+@pytest.mark.parametrize("keyed", [True, False])
+async def test_a_sharded_server_takes_reminders_only_in_sandboxes_keyed_by_their_host(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    keyed: bool,
+) -> None:
+    """The run is claimed by the replica owning the host's id, which only a keyed
+    sandbox is sure to connect to."""
+    from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
+    from omnigent.server.routes import _host_launch
+    from omnigent.stores.host_store import HostStore
+
+    monkeypatch.setattr(_host_launch, "_host_sharded", True)
+    auth_app.state.sandbox_config = _sandbox_deployment()
+    HostStore(db_uri).reserve_sandbox_host(
+        host_id=_SANDBOX_HOST, name="sandbox", user_id="alice@example.com", provider="company"
+    )
+    labels = {REQUESTED_HOST_ID_LABEL_KEY: _SANDBOX_HOST} if keyed else {}
+    session_id = _owned_session(
+        db_uri, host_id=_SANDBOX_HOST, workspace="/sandbox/ws", labels=labels
+    )
+    rule, fire_at = _one_time_rule_in(hours=2)
+
+    resp = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json={
+            "name": "Reminder: check CI",
+            "prompt": "check CI",
+            "rrule": rule,
+            "timezone": "UTC",
+            "agent_id": builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME),
+            "session_mode": "continue",
+            "session_id": session_id,
+            "kind": "reminder",
+            "first_run_at": fire_at,
+        },
+        headers=_headers(),
+    )
+
+    if keyed:
+        assert resp.status_code == 200, resp.text
+        _assert_runs_in_the_sandbox(db_uri, resp.json()["id"], session_id)
+    else:
+        assert resp.status_code == 400, resp.text
+        assert "doesn't route by its own host" in resp.text
+        assert SqlAlchemyScheduledTaskStore(db_uri).list(kinds=("reminder",)) == []
+
+
+@pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"name": "Reminder: check the deploy"},
+        {"execution_target": "managed_sandbox"},
+        {"execution_target": "managed_sandbox", "workspace": None},
+    ],
+)
+async def test_an_update_keeps_a_reminder_in_its_sessions_sandbox(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, patch: dict[str, object]
+) -> None:
+    """Resending where the reminder runs doesn't move it or start a sandbox."""
+    # A task that starts a sandbox needs a default profile here.
+    auth_app.state.sandbox_config = _sandbox_deployment(manages_profiles=True)
+    task_id, session_id = await _create_sandbox_reminder(auth_client, db_uri)
+
+    updated = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}", json=patch, headers=_headers()
+    )
+
+    assert updated.status_code == 200, updated.text
+    _assert_runs_in_the_sandbox(db_uri, task_id, session_id)
+
+
+@pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"rrule": _VALID_RRULE},
+        {"session_mode": "new"},
+        {"session_id": None},
+        {"agent_id": builtin_agent_id(CODEX_NATIVE_AGENT_NAME)},
+    ],
+)
+async def test_an_update_cannot_keep_a_reminder_in_a_sandbox_without_its_session(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, patch: dict[str, object]
+) -> None:
+    """As an automation, it couldn't continue the session, so it would fail every run."""
+    auth_app.state.sandbox_config = _sandbox_deployment()
+    task_id, session_id = await _create_sandbox_reminder(auth_client, db_uri)
+
+    refused = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}", json=patch, headers=_headers()
+    )
+
+    assert refused.status_code == 400, refused.text
+    assert "must stay a one-time reminder for that session" in refused.text
+    _assert_runs_in_the_sandbox(db_uri, task_id, session_id)
+
+
+@pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
+async def test_a_refused_reminder_update_deletes_the_agent_copy_it_took(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The new agent is copied before the update is refused, so the copy goes too."""
+    auth_app.state.sandbox_config = _sandbox_deployment()
+    task_id, session_id = await _create_sandbox_reminder(auth_client, db_uri)
+    copy_id = uuid.uuid4().hex
+    copied: list[str] = []
+
+    def _copy(
+        agent_store: object, artifact_store: object, agent: SimpleNamespace, user_id: object
+    ) -> SimpleNamespace:
+        # Stands in for an agent shared by another user, which binding copies;
+        # this app has no fixture for one.
+        copied.append(agent.id)
+        return SimpleNamespace(id=copy_id)
+
+    monkeypatch.setattr(scheduled_tasks_routes, "agent_for_user", _copy)
+    deleted: list[str] = []
+    monkeypatch.setattr(auth_app.state.agent_store, "delete", deleted.append)
+    codex = builtin_agent_id(CODEX_NATIVE_AGENT_NAME)
+
+    refused = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}", json={"agent_id": codex}, headers=_headers()
+    )
+
+    assert refused.status_code == 400, refused.text
+    assert (copied, deleted) == ([codex], [copy_id])
+    _assert_runs_in_the_sandbox(db_uri, task_id, session_id)
+
+
+@pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
+async def test_moving_a_reminder_off_its_sessions_sandbox_leaves_the_sandbox_host(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    auth_app.state.sandbox_config = _sandbox_deployment()
+    task_id, _ = await _create_sandbox_reminder(auth_client, db_uri)
+
+    moved = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}",
+        json={"execution_target": "connected_host"},
+        headers=_headers(),
+    )
+
+    assert moved.status_code == 200, moved.text
+    task = SqlAlchemyScheduledTaskStore(db_uri).get(task_id)
+    assert task is not None
+    # The session can't follow it, so its run starts a new one on the owner's live host.
+    assert (task.execution_target, task.host_id, task.session_id) == ("connected_host", None, None)
+    assert task.kind == "automation"
 
 
 @pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
@@ -1097,10 +3222,84 @@ async def test_create_rejects_invalid_reasoning_effort(
 
 
 @pytest.mark.parametrize(
-    ("agent_name", "mode"),
-    [(CLAUDE_NATIVE_AGENT_NAME, "acceptEdits")]
+    ("agent_name", "mode", "project_harness", "scenario", "session_harness"),
+    [
+        (CLAUDE_NATIVE_AGENT_NAME, "acceptEdits", None, "new", None),
+        pytest.param(
+            CLAUDE_NATIVE_AGENT_NAME,
+            "acceptEdits",
+            "codex-native",
+            "new",
+            None,
+            id="agent-mode-despite-project",
+        ),
+        pytest.param(
+            CLAUDE_NATIVE_AGENT_NAME,
+            "read-only",
+            "codex-native",
+            "new",
+            None,
+            id="project-only-mode-refused",
+        ),
+        pytest.param(
+            CLAUDE_NATIVE_AGENT_NAME,
+            "default",
+            "codex-native",
+            "new",
+            None,
+            id="project-accepted",
+        ),
+        pytest.param(
+            CLAUDE_NATIVE_AGENT_NAME,
+            "acceptEdits",
+            "claude-native",
+            "source",
+            "codex-native",
+            id="agent-mode-despite-source",
+        ),
+        pytest.param(
+            CLAUDE_NATIVE_AGENT_NAME,
+            "default",
+            "claude-native",
+            "source",
+            "codex-native",
+            id="saved-source-override",
+        ),
+        pytest.param(
+            CODEX_NATIVE_AGENT_NAME,
+            "acceptEdits",
+            "codex-native",
+            "continue",
+            "claude-native",
+            id="continuation-override",
+        ),
+        pytest.param(
+            CLAUDE_NATIVE_AGENT_NAME,
+            "acceptEdits",
+            "codex-native",
+            "continue",
+            None,
+            id="continuation-agent-default",
+        ),
+        pytest.param(
+            CLAUDE_NATIVE_AGENT_NAME,
+            "acceptEdits",
+            "claude-native",
+            "changed-project",
+            None,
+            id="changed-project",
+        ),
+        pytest.param(
+            CLAUDE_NATIVE_AGENT_NAME,
+            None,
+            None,
+            "changed-project",
+            None,
+            id="factory-off-project-change",
+        ),
+    ]
     + [
-        (CODEX_NATIVE_AGENT_NAME, mode)
+        (CODEX_NATIVE_AGENT_NAME, mode, None, "new", None)
         for mode in (
             "default",
             "ask-for-approval",
@@ -1112,15 +3311,47 @@ async def test_create_rejects_invalid_reasoning_effort(
     ],
 )
 async def test_create_persists_permission_mode(
-    auth_client: httpx.AsyncClient, db_uri: str, agent_name: str, mode: str
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Path,
+    agent_name: str,
+    mode: str | None,
+    project_harness: str | None,
+    scenario: str,
+    session_harness: str | None,
 ) -> None:
-    """A valid permission mode round-trips on create, read, and update."""
+    """Save and fire agree on which harness interprets a task's permission mode."""
+    from omnigent.server.scheduled import fire
+    from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
+
     _make_user(db_uri)
-    resp = await auth_client.post(
-        "/v1/scheduled-tasks",
-        json=_create_body(agent_id=builtin_agent_id(agent_name), permission_mode=mode),
-        headers=_headers(),
-    )
+    store = auth_app.state.scheduled_task_store
+    projects = SqlAlchemyProjectStore(db_uri)
+    body = _create_body(agent_id=builtin_agent_id(agent_name), permission_mode=mode)
+    if project_harness or scenario == "changed-project":
+        body["project_id"] = projects.create(
+            uuid.uuid4().hex,
+            "Automation",
+            "alice@example.com",
+            config={"harness": project_harness} if project_harness else {},
+        ).id
+    if scenario == "source":
+        body["source_session_id"] = _session_with_history(db_uri, harness_override=session_harness)
+    elif scenario == "continue":
+        auth_app.state.one_time_automations_enabled = True
+        session_id = _owned_session(
+            db_uri,
+            agent_id=body["agent_id"],
+            project_id=body["project_id"],
+            harness_override=session_harness,
+        )
+        body.update(session_mode="continue", session_id=session_id, rrule="FREQ=DAILY;COUNT=1")
+    resp = await auth_client.post("/v1/scheduled-tasks", json=body, headers=_headers())
+    if agent_name == CLAUDE_NATIVE_AGENT_NAME and mode == "read-only":
+        assert resp.status_code == 400 and "claude-native" in resp.text, resp.text
+        assert store.list() == []
+        return
     assert resp.status_code == 200, resp.text
     created = resp.json()
     assert created["permission_mode"] == mode
@@ -1129,6 +3360,80 @@ async def test_create_persists_permission_mode(
     got = await auth_client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
     assert got.status_code == 200
     assert got.json()["permission_mode"] == mode
+    if scenario == "continue":
+        updated = await auth_client.patch(
+            f"/v1/scheduled-tasks/{task_id}", json={"permission_mode": "plan"}, headers=_headers()
+        )
+        assert updated.status_code == 200, updated.text
+        # A recurring task may need a replacement session on its saved agent.
+        recurring = await auth_client.patch(
+            f"/v1/scheduled-tasks/{task_id}", json={"rrule": "FREQ=DAILY"}, headers=_headers()
+        )
+        if agent_name == CLAUDE_NATIVE_AGENT_NAME:
+            assert recurring.status_code == 200, recurring.text
+            assert store.get(task_id).rrule == "FREQ=DAILY"
+            return
+        assert recurring.status_code == 400 and "codex-native" in recurring.text
+        saved = store.get(task_id)
+        assert (saved.session_id, saved.permission_mode, saved.rrule) == (
+            body["session_id"],
+            "plan",
+            body["rrule"],
+        )
+        return
+    if project_harness or scenario == "changed-project":
+        if scenario == "changed-project":
+            assert not auth_app.state.factory.may_be_enabled()
+            projects.update(
+                created["project_id"],
+                user_id="alice@example.com",
+                config={"harness": "codex-native"},
+            )
+        conversations = SqlAlchemyConversationStore(db_uri)
+        if scenario == "source":
+            conversations.set_labels(
+                created["source_session_id"], {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"}
+            )
+        artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+        deps = fire.FireDeps(
+            scheduled_task_store=store,
+            agent_store=auth_app.state.agent_store,
+            conversation_store=conversations,
+            permission_store=auth_app.state.permission_store,
+            host_store=auth_app.state.host_store,
+            host_registry=auth_app.state.host_registry,
+            project_store=projects,
+            agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
+            file_store=SqlAlchemyFileStore(db_uri),
+            artifact_store=artifacts,
+        )
+        launch = AsyncMock()
+        await fire._run_fire(deps, 0, task_id, fire._build_fire_dispatch(deps, launch))
+        launch.assert_awaited_once()
+        session = conversations.get_conversation(launch.await_args.args[0].id)
+        assert session is not None
+        assert session.harness_override is None
+        assert session.labels["omnigent.wrapper"] == "claude-code-native-ui"
+        assert session.terminal_launch_args == (["--permission-mode", mode] if mode else None)
+        assert CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY not in session.labels
+        assert fire.session_approval_skipping_mode(session) is None
+        for updated_mode, status in (("read-only", 400), ("plan", 200), ("default", 200)):
+            updated = await auth_client.patch(
+                f"/v1/scheduled-tasks/{task_id}",
+                json={"permission_mode": updated_mode},
+                headers=_headers(),
+            )
+            assert updated.status_code == status, updated.text
+            saved = store.get(task_id)
+            assert saved.permission_mode == (mode if status == 400 else updated_mode)
+            assert saved.project_id == created["project_id"]
+        if scenario == "new":
+            unfiled = await auth_client.patch(
+                f"/v1/scheduled-tasks/{task_id}", json={"project_id": None}, headers=_headers()
+            )
+            assert unfiled.status_code == 200, unfiled.text
+            saved = store.get(task_id)
+            assert (saved.project_id, saved.permission_mode) == (None, "default")
     if mode == "full-access":
         # Patch out of and back into modes that skip approval; read-backs prove each saved.
         for patched_mode in ("read-only", "bypass"):
@@ -1349,6 +3654,60 @@ async def test_a_continuing_sandbox_task_is_checked_against_the_sandbox_it_keeps
     assert updated.status_code == 200, updated.text
     assert updated.json()["mcp_services"] == ["system.ai.github"]
     assert len(older.checked) == 2
+
+
+class _LabeledSelection(_ProviderSelection):
+    """A provider whose sessions record the services they run in their labels."""
+
+    def session_labels(self, services):
+        return {f"test.mcp.{service}": "1" for service in services}
+
+    def selected_services(self, labels):
+        prefix = "test.mcp."
+        return tuple(key.removeprefix(prefix) for key in labels if key.startswith(prefix))
+
+
+@pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
+async def test_a_reminders_services_are_checked_against_its_sessions_sandbox(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Not against the default provider, where the reminder would never run."""
+    import dataclasses
+
+    session_provider = _LabeledSelection()
+    older = dataclasses.replace(
+        _sandbox_deployment().default, provider="older", mcp_selection=session_provider
+    )
+    newer = dataclasses.replace(
+        _sandbox_deployment().default, provider="newer", mcp_selection=_RejectAll()
+    )
+    auth_app.state.sandbox_config = ManagedSandboxDeployment(configs=(newer, older))
+    services = ["system.ai.github"]
+    # The session already runs the services the reminder asks for.
+    task_id, session_id = await _create_sandbox_reminder(
+        auth_client,
+        db_uri,
+        provider="older",
+        labels=session_provider.session_labels(services),
+        mcp_services=services,
+    )
+
+    updated = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}", json={"mcp_services": services}, headers=_headers()
+    )
+
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["mcp_services"] == services
+    # Checked at create and again on the update.
+    assert session_provider.checked == [(tuple(services), "alice@example.com")] * 2
+    # A change of services drops the session, which this reminder can't do.
+    cleared = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}", json={"mcp_services": []}, headers=_headers()
+    )
+    assert cleared.status_code == 400, cleared.text
+    task = SqlAlchemyScheduledTaskStore(db_uri).get(task_id)
+    assert task is not None and task.mcp_services == tuple(services)
+    _assert_runs_in_the_sandbox(db_uri, task_id, session_id)
 
 
 async def test_mcp_services_that_do_not_fit_the_column_are_rejected(
@@ -1632,6 +3991,22 @@ async def test_create_files_runs_into_an_owned_project(
             "/v1/scheduled-tasks", json=_create_body(project_id=project_id), headers=_headers()
         )
         assert resp.status_code == 404, resp.text
+    # Sharing a Factory board does not authorize attaching the owner's source automation.
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        bobs, actor_user_id="bob@example.com", changes={"enabled": True}
+    )
+    project = SqlAlchemyProjectStore(db_uri).get(bobs, user_id="bob@example.com")
+    assert project is not None
+    shares = SqlProjectShareProvider(db_uri)
+    shares.grant(project, "alice@example.com", LEVEL_MANAGE, actor="bob@example.com")
+    assert shares.level(project, "alice@example.com") == LEVEL_MANAGE
+    shared = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(project_id=bobs), headers=_headers()
+    )
+    assert shared.status_code == 404, shared.text
     # Names are resolved by the client through the projects API, not here.
     by_name = await auth_client.post(
         "/v1/scheduled-tasks", json=_create_body(project_name="mine"), headers=_headers()
@@ -1752,12 +4127,13 @@ async def test_update_changes_fields_and_validates_rrule(
     # Valid partial update.
     patched = await auth_client.patch(
         f"/v1/scheduled-tasks/{task_id}",
-        json={"name": "renamed", "state": "paused"},
+        json={"name": "renamed", "state": "paused", "notifications": False},
         headers=_headers(),
     )
     assert patched.status_code == 200, patched.text
     assert patched.json()["name"] == "renamed"
     assert patched.json()["state"] == "paused"
+    assert patched.json()["notifications"] is False
 
     # Invalid rrule on update is a 400.
     bad = await auth_client.patch(
@@ -2161,7 +4537,13 @@ async def test_delete_removes_task(
     monkeypatch.setattr(
         SqlAlchemyPermissionStore, "delete_for_scheduled_task", record_task_then_delete
     )
-    deleted = await auth_client.delete(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
+    store.update(task_id, session_mode="continue", session_id=session.id)
+    auth_client._transport.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory"}
+    )
+    deleted = await auth_client.delete(
+        f"/v1/scheduled-tasks/{task_id}", headers=_agent_headers(db_uri)
+    )
     assert deleted.status_code == 200, deleted.text
     # The grants go only once the task is deleted, so a racing grant is refused.
     [task_then] = task_at_grant_delete
@@ -2262,13 +4644,19 @@ async def test_update_writes_off_the_event_loop_and_a_cancel_waits_for_it(
 
     copy_id = uuid.uuid4().hex
     deleted_agents: list[str] = []
+    deleting, finish_delete = threading.Event(), threading.Event()
+
+    def delete_copy(self, agent_id):
+        if cancelled:
+            deleting.set()
+            assert finish_delete.wait(15)
+        deleted_agents.append(agent_id)
+
     # Stands in for another user's agent, which binding copies for the task.
     monkeypatch.setattr(
         scheduled_tasks_routes, "agent_for_user", lambda *args: SimpleNamespace(id=copy_id)
     )
-    monkeypatch.setattr(
-        SqlAlchemyAgentStore, "delete", lambda self, agent_id: deleted_agents.append(agent_id)
-    )
+    monkeypatch.setattr(SqlAlchemyAgentStore, "delete", delete_copy)
     monkeypatch.setattr(SqlAlchemyScheduledTaskStore, "update", slow_update)
     pending = asyncio.ensure_future(
         auth_client.patch(
@@ -2287,6 +4675,14 @@ async def test_update_writes_off_the_event_loop_and_a_cancel_waits_for_it(
     finally:
         release.set()
     if cancelled:
+        try:
+            if task_deleted:
+                assert await asyncio.to_thread(deleting.wait, 15)
+                pending.cancel()
+                await asyncio.wait([pending], timeout=0.1)
+                assert not pending.done()
+        finally:
+            finish_delete.set()
         with pytest.raises(asyncio.CancelledError):
             await pending
     else:
@@ -2301,6 +4697,77 @@ async def test_update_writes_off_the_event_loop_and_a_cancel_waits_for_it(
         assert (saved.agent_id, saved.state) == (copy_id, "paused")
         assert deleted_agents == []
         assert scheduler.next_run_at(created["id"]) is None
+
+
+async def test_cancelling_an_update_waiting_for_the_registration_lock_keeps_no_copy(
+    auth_client, auth_app, monkeypatch
+):
+    """A cancellation while an update waits for the task lock releases its copy.
+
+    An agent-switching update binds its owned agent copy before it waits for
+    the task's registration lock, which a concurrent mutation can hold. The
+    waiting update's cancellation must not leak that copy; the copy of an
+    update that succeeds is kept.
+    """
+    created = (
+        await auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    ).json()
+    store = auth_app.state.scheduled_task_store
+    original_update = store.update
+    writing, release = threading.Event(), threading.Event()
+    bound = threading.Event()
+    copy_ids: list[str] = []
+    deleted_agents: list[str] = []
+
+    def slow_update(scheduled_task_id, **kwargs):
+        writing.set()
+        assert release.wait(15)
+        return original_update(scheduled_task_id, **kwargs)
+
+    def fake_agent_for_user(*args):
+        copy_ids.append(uuid.uuid4().hex)
+        bound.set()
+        return SimpleNamespace(id=copy_ids[-1])
+
+    def delete_copy(self, agent_id):
+        deleted_agents.append(agent_id)
+
+    monkeypatch.setattr(scheduled_tasks_routes, "agent_for_user", fake_agent_for_user)
+    monkeypatch.setattr(SqlAlchemyAgentStore, "delete", delete_copy)
+    monkeypatch.setattr(store, "update", slow_update)
+    # A first edit holds the task's registration lock inside its parked write.
+    holder = asyncio.ensure_future(
+        auth_client.patch(
+            f"/v1/scheduled-tasks/{created['id']}",
+            json={"state": "paused"},
+            headers=_headers(),
+        )
+    )
+    try:
+        assert await asyncio.to_thread(writing.wait, 15)
+        # The agent-switching edit binds its copy, then waits for the lock.
+        waiting = asyncio.ensure_future(
+            auth_client.patch(
+                f"/v1/scheduled-tasks/{created['id']}",
+                json={"agent_id": builtin_agent_id(CODEX_NATIVE_AGENT_NAME)},
+                headers=_headers(),
+            )
+        )
+        assert await asyncio.to_thread(bound.wait, 15)
+        for _ in range(50):
+            await asyncio.sleep(0)
+        assert not waiting.done()
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+    finally:
+        release.set()
+    assert (await holder).status_code == 200, (await holder).text
+    # The cancelled edit's bound copy was released; the task kept its agent.
+    assert deleted_agents == copy_ids
+    saved = store.get(created["id"])
+    assert saved.agent_id not in copy_ids
+    assert saved.state == "paused"
 
 
 @pytest.mark.parametrize("operation", ["create", "update"])
@@ -2569,6 +5036,7 @@ async def test_list_runs_returns_history_for_owned_task(
     newest = runs[0]
     assert newest["status"] == "failed"
     assert newest["error_code"] == "incomplete"
+    assert newest["retry_attempt"] == 0
     assert newest["finished_at"] == 2002
     assert newest["conversation_id"] == conv_id
     assert newest["scheduled_task_id"] == task_id
@@ -2898,6 +5366,170 @@ async def test_list_runs_404_for_nonowned_task(
         f"/v1/scheduled-tasks/{created['id']}/runs", headers=_headers("bob@example.com")
     )
     assert resp.status_code == 404, resp.text
+
+
+def _run_stats_totals(stats: dict[str, Any]) -> dict[str, int]:
+    """Each outcome's runs over every day of a run-stats response."""
+    return {
+        outcome: sum(day[outcome] for day in stats["days"])
+        for outcome in ("succeeded", "failed", "skipped", "in_progress")
+    }
+
+
+async def test_run_stats_count_a_range_of_runs_per_day_and_outcome(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Every run scheduled in the range counts once, under its outcome, on one day."""
+    from datetime import date, timedelta
+    from itertools import pairwise
+
+    _make_user(db_uri)
+    created = (
+        await auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    ).json()
+    url = f"/v1/scheduled-tasks/{created['id']}/run-stats"
+    now = int(time.time())
+    day = 86400
+    seeded = [
+        (now - 60, "succeeded"),
+        (now - 120, "failed"),
+        (now - 180, "running"),
+        (now - 240, "starting"),
+        (now - 300, "scheduled"),
+        (now - 3 * day, "skipped"),
+        # Before the default 28 days.
+        (now - 40 * day, "succeeded"),
+    ]
+    for scheduled_at, status in seeded:
+        _seed_run(
+            db_uri,
+            created["id"],
+            uuid.uuid4().hex,
+            scheduled_at=scheduled_at,
+            status=status,
+            conversation_id=None,
+        )
+
+    resp = await auth_client.get(url, params={"timezone": "Asia/Tokyo"}, headers=_headers())
+    assert resp.status_code == 200, resp.text
+    stats = resp.json()
+    assert (stats["timezone"], stats["truncated"]) == ("Asia/Tokyo", False)
+    assert _run_stats_totals(stats) == {
+        "succeeded": 1,
+        "failed": 1,
+        "skipped": 1,
+        "in_progress": 3,
+    }
+    # One entry per day, oldest first, with the days that had no runs.
+    dates = [date.fromisoformat(day["date"]) for day in stats["days"]]
+    assert len(dates) == 28
+    assert all(later - earlier == timedelta(days=1) for earlier, later in pairwise(dates))
+
+    # Without a timezone the days are the automation's, and a shorter range drops older runs.
+    recent = await auth_client.get(url, params={"days": 2}, headers=_headers())
+    assert recent.status_code == 200, recent.text
+    assert recent.json()["timezone"] == created["timezone"]
+    assert len(recent.json()["days"]) == 2
+    assert _run_stats_totals(recent.json()) == {
+        "succeeded": 1,
+        "failed": 1,
+        "skipped": 0,
+        "in_progress": 3,
+    }
+    longest = await auth_client.get(url, params={"days": 90}, headers=_headers())
+    assert _run_stats_totals(longest.json())["succeeded"] == 2
+
+
+async def test_run_stats_count_the_newest_runs_of_a_range_that_holds_more(
+    auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A range with more runs than one read counts says so and starts where the counting does."""
+    from datetime import UTC
+
+    _make_user(db_uri)
+    created = (
+        await auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    ).json()
+    monkeypatch.setattr(scheduled_tasks_routes, "MAX_RUN_STATS_RUNS", 3)
+    now = int(time.time())
+    day = 86400
+    # The read counts the first three; the fourth and the run five days back are left out.
+    seeded = [
+        (now - 60, "succeeded"),
+        (now - 120, "failed"),
+        (now - 2 * day, "succeeded"),
+        (now - 2 * day - 60, "failed"),
+        (now - 5 * day, "succeeded"),
+    ]
+    for scheduled_at, status in seeded:
+        _seed_run(
+            db_uri,
+            created["id"],
+            uuid.uuid4().hex,
+            scheduled_at=scheduled_at,
+            status=status,
+            conversation_id=None,
+        )
+
+    resp = await auth_client.get(
+        f"/v1/scheduled-tasks/{created['id']}/run-stats",
+        params={"days": 7, "timezone": "UTC"},
+        headers=_headers(),
+    )
+
+    assert resp.status_code == 200, resp.text
+    stats = resp.json()
+    assert stats["truncated"] is True
+    assert _run_stats_totals(stats) == {
+        "succeeded": 2,
+        "failed": 1,
+        "skipped": 0,
+        "in_progress": 0,
+    }
+    # The days before the oldest run counted are left out, not reported as empty.
+    oldest_counted = datetime.fromtimestamp(now - 2 * day, UTC).date()
+    assert stats["days"][0]["date"] == oldest_counted.isoformat()
+
+
+async def test_run_stats_report_a_store_that_does_not_serve_them(
+    auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _make_user(db_uri)
+    created = (
+        await auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    ).json()
+    monkeypatch.setattr(
+        auth_app.state.scheduled_task_store,
+        "list_run_statuses",
+        Mock(side_effect=NotImplementedError),
+    )
+
+    resp = await auth_client.get(
+        f"/v1/scheduled-tasks/{created['id']}/run-stats", headers=_headers()
+    )
+
+    assert resp.status_code == 501, resp.text
+    assert resp.json() == {"detail": "run statistics are not supported"}
+
+
+async def test_run_stats_reject_a_bad_range_or_timezone(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    _make_user(db_uri)
+    created = (
+        await auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    ).json()
+    url = f"/v1/scheduled-tasks/{created['id']}/run-stats"
+
+    for days in (0, 91):
+        resp = await auth_client.get(url, params={"days": days}, headers=_headers())
+        assert resp.status_code == 422, resp.text
+    resp = await auth_client.get(url, params={"timezone": "Mars/Olympus"}, headers=_headers())
+    assert resp.status_code == 400, resp.text
+    assert "invalid timezone" in resp.text
 
 
 # ── lazy-on-read orphan backstop ─────────────────────────────────────────────
@@ -3513,26 +6145,50 @@ async def test_run_now_conflict_when_already_in_flight(
     assert resp.status_code == 409, resp.text
 
 
+@pytest.mark.parametrize("managed", [False, True], ids=["personal", "managed"])
 async def test_run_now_404_for_nonowned_task(
-    auth_client: httpx.AsyncClient, auth_app: FastAPI, db_uri: str
+    auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
+    db_uri: str,
+    factory_connections: Any,
+    managed: bool,
 ) -> None:
-    """Running another user's task 404s (not enumerable across users)."""
-    _make_user(db_uri, "alice@example.com")
-    _make_user(db_uri, "bob@example.com")
-    created = (
-        await auth_client.post(
-            "/v1/scheduled-tasks", json=_create_body(), headers=_headers("alice@example.com")
+    """Running another user's task 404s and never creates a run, including managed watchers."""
+    owner, other = "alice@example.com", "bob@example.com"
+    _make_user(db_uri, owner)
+    _make_user(db_uri, other)
+    previous_factory = auth_app.state.factory
+    if managed:
+        factory_request, _, _, store, _ = factory_connections
+        task, _ = connection_rule_ownership._owned(
+            factory_connections, "jira", "current", owner=owner
         )
-    ).json()
+        guard = manager_mutation_guard(factory_request, task, "run")
+        assert guard is not None
+        guard(task)
+        task_id = task.id
+        auth_app.state.factory = factory_request.app.state.factory
+    else:
+        created = (
+            await auth_client.post(
+                "/v1/scheduled-tasks", json=_create_body(), headers=_headers(owner)
+            )
+        ).json()
+        task_id = created["id"]
+        store = auth_app.state.scheduled_task_store
 
     async def _fake_run_now(workspace_id: int, scheduled_task_id: str) -> bool:
         raise AssertionError("run_now must not be reached for a non-owned task")
 
     auth_app.state.scheduled_task_run_now = _fake_run_now
-    resp = await auth_client.post(
-        f"/v1/scheduled-tasks/{created['id']}/run", headers=_headers("bob@example.com")
-    )
-    assert resp.status_code == 404, resp.text
+    try:
+        resp = await auth_client.post(
+            f"/v1/scheduled-tasks/{task_id}/run", headers=_headers(other)
+        )
+        assert resp.status_code == 404, resp.text
+        assert store.list_runs(task_id)[0] == []
+    finally:
+        auth_app.state.factory = previous_factory
 
 
 async def test_run_now_503_when_scheduler_not_running(
@@ -3856,19 +6512,57 @@ async def test_session_mode_round_trips_and_a_null_session_starts_a_new_one(
 
 
 async def test_create_can_continue_a_session_the_owner_picked(
-    auth_client: httpx.AsyncClient, db_uri: str
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
 ) -> None:
-    session_id = _owned_session(db_uri)
+    auth_app.state.one_time_automations_enabled = True
+    project = await _make_project(auth_client, "Agent project")
+    _turn_factory_on(db_uri, project)
+    session_id = _owned_session(
+        db_uri, project_id=project, terminal_launch_args=["--permission-mode", "default"]
+    )
+    headers = _agent_headers(db_uri)
+    SqlAlchemyConversationStore(db_uri).set_conversation_project(
+        headers[ORCHESTRATION_SOURCE_HEADER], project
+    )
+    auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
 
     resp = await auth_client.post(
         "/v1/scheduled-tasks",
-        json=_create_body(session_mode="continue", session_id=session_id),
-        headers=_headers(),
+        json=_create_body(
+            session_mode="continue", session_id=session_id, rrule="FREQ=DAILY;COUNT=1"
+        ),
+        headers=headers,
     )
 
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert (body["session_mode"], body["session_id"]) == ("continue", session_id)
+    other = await _make_project(auth_client, "Other project")
+    refused = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(
+            session_mode="continue",
+            session_id=session_id,
+            project_id=other,
+            rrule="FREQ=DAILY;COUNT=1",
+        ),
+        headers=headers,
+    )
+    assert refused.status_code == 403, refused.text
+    # The project's owner is its Manager, so a recurring rule on its own session is allowed.
+    recurring = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(session_mode="continue", session_id=session_id, rrule="FREQ=DAILY"),
+        headers=headers,
+    )
+    assert recurring.status_code == 200, recurring.text
+    refused = await auth_client.patch(
+        f"/v1/scheduled-tasks/{body['id']}", json={"project_id": other}, headers=headers
+    )
+    assert refused.status_code == 403, refused.text
+    assert (
+        await auth_client.get(f"/v1/scheduled-tasks/{body['id']}", headers=_headers())
+    ).json() == body
     # The task runs the session's own agent rather than taking a copy.
     assert body["agent_id"] == builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME)
 
@@ -4089,20 +6783,60 @@ async def test_source_copy_takes_the_browser_tools_mode_from_the_create_request(
     assert source_copy.labels.get("omnigent.browser_agent_tools") == expected
 
 
+@pytest.mark.parametrize(
+    ("role", "mode", "source_harness", "source_mode"),
+    [
+        (False, None, "claude-native", None),
+        (False, "bypassPermissions", "claude-native", None),
+        (True, None, "claude-native", None),
+        (True, "default", "claude-native", None),
+        (True, "bypassPermissions", "claude-native", None),
+        (True, "default", "claude-native", "plan"),
+        (True, "ask-for-approval", "codex-native", "read-only"),
+        (True, "ask", "cursor-native", "ask"),
+    ],
+)
 async def test_create_from_a_session_copies_it_for_the_runs(
-    auth_client: httpx.AsyncClient, db_uri: str
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    role: bool,
+    mode: str | None,
+    source_harness: str,
+    source_mode: str | None,
 ) -> None:
+    from omnigent.factory.role_launch import role_permission_args
+    from omnigent.native.native_coding_agents import native_coding_agent_for_harness
     from omnigent.server.auth import LEVEL_OWNER
-    from omnigent.stores.conversation_store import SCHEDULED_TASK_SOURCE_LABEL_KEY
+    from omnigent.stores.conversation_store import (
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+        SCHEDULED_TASK_SOURCE_LABEL_KEY,
+    )
 
-    source_id = _session_with_history(db_uri)
+    labels = {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"} if role else {}
+    native = native_coding_agent_for_harness(source_harness)
+    assert native is not None
+    agent_id = builtin_agent_id(native.agent_name)
+    source_args = role_permission_args(source_harness, source_mode) if source_mode else None
+    source_id = _session_with_history(
+        db_uri, labels=labels, agent_id=agent_id, terminal_launch_args=source_args
+    )
 
     resp = await auth_client.post(
         "/v1/scheduled-tasks",
-        json=_create_body(source_session_id=source_id, prompt=""),
+        json=_create_body(
+            source_session_id=source_id, prompt="", permission_mode=mode, agent_id=agent_id
+        ),
         headers=_headers(),
     )
 
+    if role and mode == "bypassPermissions":
+        assert resp.status_code == 400, resp.text
+        assert "skip" in resp.text
+        tasks = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
+        assert tasks.json()["scheduled_tasks"] == []
+        conversations = SqlAlchemyConversationStore(db_uri).list_conversations(limit=100)
+        assert [conv.id for conv in conversations.data] == [source_id]
+        return
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert (body["session_mode"], body["prompt"]) == ("new", "")
@@ -4110,6 +6844,19 @@ async def test_create_from_a_session_copies_it_for_the_runs(
     assert source_copy_id not in (None, source_id)
     source_copy = SqlAlchemyConversationStore(db_uri).get_conversation(source_copy_id)
     assert source_copy is not None
+    if role:
+        assert source_copy.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
+        assert source_copy.terminal_launch_args == role_permission_args(
+            source_harness, source_mode
+        )
+        rejected = await auth_client.patch(
+            f"/v1/scheduled-tasks/{body['id']}",
+            json={"permission_mode": "bypassPermissions"},
+            headers=_headers(),
+        )
+        assert rejected.status_code == 400, rejected.text
+        kept = await auth_client.get(f"/v1/scheduled-tasks/{body['id']}", headers=_headers())
+        assert kept.json()["permission_mode"] == mode
     assert source_copy.title == "nightly triage"
     assert source_copy.labels[SCHEDULED_TASK_SOURCE_LABEL_KEY] == body["id"]
     # Copied through the last finished reply; the turn in progress stays behind.
@@ -4189,19 +6936,49 @@ async def test_a_source_session_must_be_the_owners_top_level_session(
     assert continuing.status_code == 422, continuing.text
 
 
+@pytest.mark.parametrize("mode_case", ["person", "omitted", "default", "ask-for-approval"])
 async def test_a_task_that_starts_from_a_session_can_switch_agents_but_not_continue(
-    auth_client: httpx.AsyncClient, db_uri: str
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, mode_case: str
 ) -> None:
     codex = builtin_agent_id(CODEX_NATIVE_AGENT_NAME)
     claude = builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME)
-    # Runs can use another agent than the copied session's; the copy keeps its own.
-    created = (
-        await auth_client.post(
-            "/v1/scheduled-tasks",
-            json=_create_body(source_session_id=_session_with_history(db_uri), agent_id=codex),
-            headers=_headers(),
+    source_id = _session_with_history(
+        db_uri,
+        harness_override="claude-native",
+        terminal_launch_args=["--permission-mode", "default"],
+    )
+    request_body = _create_body(source_session_id=source_id, agent_id=codex)
+    headers = _headers()
+    if mode_case != "person":
+        from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+        from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+        project = await _make_project(auth_client, "Automation project")
+        _turn_factory_on(db_uri, project)
+        lead, headers = _factory_project_agent(auth_app, db_uri, project)
+        assert auth_app.state.factory.identities.set_active_session(
+            project, LEAD_IDENTITY_UUID, lead
         )
-    ).json()
+        conversations = SqlAlchemyConversationStore(db_uri)
+        conversations.set_labels(lead, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+        conversations.set_conversation_project(source_id, project)
+        request_body["project_id"] = project
+        if mode_case != "omitted":
+            request_body["permission_mode"] = mode_case
+        auth_app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "automations_v2,factory"}
+        )
+    # Runs can use another agent than the copied session's; the copy keeps its own.
+    response = await auth_client.post("/v1/scheduled-tasks", json=request_body, headers=headers)
+    if mode_case in {"omitted", "default"}:
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["message"] == (
+            "An agent can't set an automation to a mode that skips approval"
+        )
+        assert auth_app.state.scheduled_task_store.list(owner_user_id="alice@example.com") == []
+        return
+    assert response.status_code == 200, response.text
+    created = response.json()
     assert created["agent_id"] == codex
     copy = SqlAlchemyConversationStore(db_uri).get_conversation(created["source_session_id"])
     assert copy is not None and copy.agent_id == claude
@@ -4943,7 +7720,9 @@ async def test_the_copy_carries_history_for_its_own_agent_not_the_tasks(
 
     claude = builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME)
     # Only the session's agent rebuilds a copied transcript; the task's doesn't.
-    monkeypatch.setattr(source_session, "carries_native_history", lambda agent: agent.id == claude)
+    monkeypatch.setattr(
+        source_session, "carries_native_history", lambda harness: harness == "claude-native"
+    )
     created = await auth_client.post(
         "/v1/scheduled-tasks",
         json=_create_body(
@@ -4961,11 +7740,14 @@ async def test_the_copy_carries_history_for_its_own_agent_not_the_tasks(
     assert copy.labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1"
 
 
+@pytest.mark.parametrize(
+    "codex_hint", [False, True], ids=["project-patch", "cursor-with-codex-hint"]
+)
 async def test_runs_need_an_agent_that_can_open_the_sessions_file_attachments(
-    auth_client: httpx.AsyncClient, db_uri: str
+    auth_client: httpx.AsyncClient, db_uri: str, codex_hint: bool
 ) -> None:
     from omnigent.entities import MessageData, NewConversationItem
-    from omnigent.native.native_coding_agents import PI_NATIVE_AGENT_NAME
+    from omnigent.native.native_coding_agents import CURSOR_NATIVE_AGENT_NAME, PI_NATIVE_AGENT_NAME
 
     source_id = _owned_session(db_uri)
     stored = SqlAlchemyFileStore(db_uri).create(
@@ -4996,26 +7778,48 @@ async def test_runs_need_an_agent_that_can_open_the_sessions_file_attachments(
             ),
         ],
     )
-    pi = builtin_agent_id(PI_NATIVE_AGENT_NAME)
-
-    # Pi can't open the zip the copied history refers to, as with a fork.
-    rejected = await auth_client.post(
-        "/v1/scheduled-tasks",
-        json=_create_body(source_session_id=source_id, agent_id=pi),
-        headers=_headers(),
+    agent = builtin_agent_id(CURSOR_NATIVE_AGENT_NAME if codex_hint else PI_NATIVE_AGENT_NAME)
+    projects = SqlAlchemyProjectStore(db_uri)
+    codex_project = projects.create(
+        uuid.uuid4().hex, "Other harness", "alice@example.com", config={"harness": "codex-native"}
     )
+    body = _create_body(source_session_id=source_id, agent_id=agent)
+    if codex_hint:
+        body.update(project_id=codex_project.id, permission_mode="default")
+    rejected = await auth_client.post("/v1/scheduled-tasks", json=body, headers=_headers())
     assert rejected.status_code == 400, rejected.text
     assert "sample.zip" in rejected.json()["error"]["message"]
+    if codex_hint:
+        return
 
     created = await auth_client.post(
         "/v1/scheduled-tasks", json=_create_body(source_session_id=source_id), headers=_headers()
     )
     assert created.status_code == 200, created.text
-    switched = await auth_client.patch(
-        f"/v1/scheduled-tasks/{created.json()['id']}", json={"agent_id": pi}, headers=_headers()
-    )
+    url = f"/v1/scheduled-tasks/{created.json()['id']}"
+    switched = await auth_client.patch(url, json={"agent_id": agent}, headers=_headers())
     assert switched.status_code == 400, switched.text
     assert "sample.zip" in switched.json()["error"]["message"]
+
+    SqlAlchemyConversationStore(db_uri).append(
+        created.json()["source_session_id"],
+        [_message("assistant", "resp_2", "later") for _ in range(1000)],
+    )
+    claude_project = projects.create(
+        uuid.uuid4().hex, "Same harness", "alice@example.com", config={"harness": "claude-native"}
+    )
+    for patch in (
+        {"permission_mode": "default"},
+        {"project_id": claude_project.id},
+        {"project_id": codex_project.id},
+    ):
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            changed = await auth_client.patch(url, json=patch, headers=_headers())
+        assert changed.status_code == 200, changed.text
+        assert statements
+        file_reads = sum("from files" in sql.lower() for sql in statements)
+        transcript_reads = sum("from conversation_items" in sql.lower() for sql in statements)
+        assert (file_reads, transcript_reads) == (0, 0)
 
 
 @pytest.mark.parametrize("source_drops_its_file", [False, True])
@@ -5065,9 +7869,10 @@ async def test_a_failed_create_deletes_the_copy_with_its_file_rows(
     assert [stored.filename for stored in files.list(source_id).data] == kept
 
 
-@pytest.mark.parametrize("failure", [None, "missing source", "store create"])
+@pytest.mark.parametrize("failure", [None, "missing source", "store create", "scheduler add"])
 async def test_create_saves_the_store_allocated_id_and_releases_an_unsaved_one(
     auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     failure: str | None,
@@ -5101,7 +7906,26 @@ async def test_create_saves_the_store_allocated_id_and_releases_an_unsaved_one(
     monkeypatch.setattr(SqlAlchemyScheduledTaskStore, "release_scheduled_task_id", _release)
     if failure == "store create":
         monkeypatch.setattr(SqlAlchemyScheduledTaskStore, "create", _failing_create)
+    if failure == "scheduler add":
+
+        def _failing_add(task: Any) -> None:
+            raise RuntimeError("scheduler unavailable")
+
+        monkeypatch.setattr(auth_app.state.scheduled_task_scheduler, "add", _failing_add)
     source_id = uuid.uuid4().hex if failure == "missing source" else _session_with_history(db_uri)
+
+    if failure == "scheduler add":
+        # The save persisted the row; a registration failure afterwards must
+        # not release its ID, and the task must survive for a retry.
+        with pytest.raises(RuntimeError, match="scheduler unavailable"):
+            await auth_client.post(
+                "/v1/scheduled-tasks",
+                json=_create_body(source_session_id=source_id),
+                headers=_headers(),
+            )
+        assert calls == [("allocate", ("alice@example.com", "nightly triage"))]
+        assert SqlAlchemyScheduledTaskStore(db_uri).get(allocated) is not None
+        return
 
     resp = await auth_client.post(
         "/v1/scheduled-tasks", json=_create_body(source_session_id=source_id), headers=_headers()
@@ -5331,6 +8155,71 @@ async def test_deleting_the_automation_keeps_its_copy_as_an_ordinary_session(
     assert SCHEDULED_TASK_SOURCE_LABEL_KEY not in kept.labels
 
 
+async def test_cancelling_a_delete_waiting_for_the_registration_lock_keeps_the_label(
+    auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancellation while a delete waits for the task lock keeps the label.
+
+    The delete takes the task's registration lock before it clears the source
+    session's automation label, so a cancellation while a concurrent mutation
+    holds the lock leaves the automation and its source exactly as they were.
+    """
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_SOURCE_LABEL_KEY
+
+    source_id = _session_with_history(db_uri, title="Daily alerts")
+    created = (
+        await auth_client.post(
+            "/v1/scheduled-tasks",
+            json=_create_body(source_session_id=source_id),
+            headers=_headers(),
+        )
+    ).json()
+    copy_id = created["source_session_id"]
+    conversations = SqlAlchemyConversationStore(db_uri)
+    store = auth_app.state.scheduled_task_store
+    original_update = store.update
+    writing, release = threading.Event(), threading.Event()
+
+    def slow_update(scheduled_task_id, **kwargs):
+        writing.set()
+        assert release.wait(15)
+        return original_update(scheduled_task_id, **kwargs)
+
+    monkeypatch.setattr(store, "update", slow_update)
+    # A concurrent edit holds the task's registration lock inside its write.
+    holder = asyncio.ensure_future(
+        auth_client.patch(
+            f"/v1/scheduled-tasks/{created['id']}",
+            json={"state": "paused"},
+            headers=_headers(),
+        )
+    )
+    try:
+        assert await asyncio.to_thread(writing.wait, 15)
+        # The delete waits for the lock before touching the source's label.
+        deleting = asyncio.ensure_future(
+            auth_client.delete(f"/v1/scheduled-tasks/{created['id']}", headers=_headers())
+        )
+        for _ in range(50):
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.1)
+        assert not deleting.done()
+        deleting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await deleting
+    finally:
+        release.set()
+    assert (await holder).status_code == 200
+    # The undeleted automation keeps its source label and its task.
+    still = conversations.get_conversation(copy_id)
+    assert still is not None
+    assert still.labels[SCHEDULED_TASK_SOURCE_LABEL_KEY] == created["id"]
+    assert store.get(created["id"]) is not None
+
+
 async def test_a_patch_that_picks_a_session_takes_no_agent_copy(
     auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -5533,6 +8422,27 @@ async def test_automation_inbox_cursor_keeps_any_task_id_form(
     assert response.json()["next_cursor"] == f"50:{store_id}"
 
 
+async def test_automation_inbox_reads_the_store_off_the_event_loop(
+    auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The inbox read issues a query per listed automation, so it must not hold the loop."""
+    read_threads: list[threading.Thread] = []
+    real_read = SqlAlchemyScheduledTaskStore.list_inbox_failures
+
+    def recording_read(self: Any, **kwargs: Any) -> Any:
+        read_threads.append(threading.current_thread())
+        return real_read(self, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyScheduledTaskStore, "list_inbox_failures", recording_read)
+    response = await auth_client.get("/v1/scheduled-tasks/inbox", headers=_headers())
+
+    assert response.status_code == 200, response.text
+    assert response.json()["data"] == []
+    assert len(read_threads) == 1
+    # The ASGI app runs on this test's event loop, i.e. this thread.
+    assert threading.current_thread() not in read_threads
+
+
 async def test_automation_inbox_does_not_duplicate_a_deleted_session(auth_client, db_uri):
     created = await auth_client.post(
         "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
@@ -5603,9 +8513,11 @@ async def test_random_worktree_requires_pinned_repository(
     "execution_target,session_mode,minutes,status",
     [
         ("connected_host", "new", 10, 200),
+        ("connected_host", "new", 9, 400),
         ("connected_host", "continue", 10, 200),
         ("managed_sandbox", "continue", 10, 200),
-        ("managed_sandbox", "new", 10, 400),
+        ("managed_sandbox", "new", 10, 200),
+        ("managed_sandbox", "new", 9, 400),
         ("managed_sandbox", "new", 60, 200),
     ],
 )
@@ -5631,7 +8543,7 @@ async def test_create_interval_policy(
         assert response.json()["session_id"] is None
 
 
-async def test_update_validates_effective_schedule_and_session_mode(auth_client, auth_app):
+async def test_update_allows_ten_minutes_for_every_target_and_session_mode(auth_client, auth_app):
     auth_app.state.sandbox_config = _sandbox_deployment()
     response = await auth_client.post(
         "/v1/scheduled-tasks",
@@ -5641,14 +8553,14 @@ async def test_update_validates_effective_schedule_and_session_mode(auth_client,
     assert response.status_code == 200, response.text
     url = f"/v1/scheduled-tasks/{response.json()['id']}"
     for patch, expected in [
-        ({"rrule": "FREQ=MINUTELY;INTERVAL=10"}, 400),
+        ({"rrule": "FREQ=MINUTELY;INTERVAL=10"}, 200),
         ({"rrule": "FREQ=MINUTELY;INTERVAL=10", "session_mode": "continue"}, 200),
         ({"rrule": "FREQ=MINUTELY;INTERVAL=15"}, 200),
         ({"rrule": "FREQ=MINUTELY;INTERVAL=9"}, 400),
-        ({"session_mode": "new"}, 400),
+        ({"session_mode": "new"}, 200),
         ({"name": "Renamed"}, 200),
         ({"execution_target": "connected_host", "session_mode": "new"}, 200),
-        ({"execution_target": "managed_sandbox"}, 400),
+        ({"execution_target": "managed_sandbox"}, 200),
         ({"execution_target": "managed_sandbox", "session_mode": "continue"}, 200),
     ]:
         response = await auth_client.patch(url, json=patch, headers=_headers())
@@ -5662,31 +8574,25 @@ async def test_update_validates_effective_schedule_and_session_mode(auth_client,
     assert response.json()["session_mode"] == "new"
 
 
-@pytest.mark.parametrize("policy_field", ["session_mode", "execution_target"])
-@pytest.mark.parametrize("recurrence_first", [False, True])
+@pytest.mark.parametrize("ten_minutes_first", [False, True])
 async def test_concurrent_schedule_edits_reject_stale_validation(
-    auth_client, auth_app, monkeypatch, policy_field, recurrence_first
+    auth_client, auth_app, monkeypatch, ten_minutes_first
 ):
     auth_app.state.sandbox_config = _sandbox_deployment()
-    initial = _create_body(
-        execution_target="managed_sandbox" if policy_field == "session_mode" else "connected_host",
-        session_mode="continue" if policy_field == "session_mode" else "new",
-        host_id=None,
-        workspace=None,
-    )
+    initial = _create_body(execution_target="managed_sandbox", host_id=None, workspace=None)
     response = await auth_client.post("/v1/scheduled-tasks", json=initial, headers=_headers())
     assert response.status_code == 200, response.text
     url = f"/v1/scheduled-tasks/{response.json()['id']}"
-    recurrence_patch = {"rrule": "FREQ=MINUTELY;INTERVAL=10"}
-    policy_patch = {policy_field: "new" if policy_field == "session_mode" else "managed_sandbox"}
+    ten_minutes = {"rrule": "FREQ=MINUTELY;INTERVAL=10"}
+    half_hourly = {"rrule": "FREQ=MINUTELY;INTERVAL=30"}
     validate = scheduled_tasks_routes._validate_rrule_or_400
     validated = asyncio.Barrier(2)
     first_saved = asyncio.Event()
 
-    async def validate_together(rrule, session_mode, execution_target, *, allow_single_fire):
-        await validate(rrule, session_mode, execution_target, allow_single_fire=allow_single_fire)
+    async def validate_together(rrule, *, allow_single_fire):
+        await validate(rrule, allow_single_fire=allow_single_fire)
         await validated.wait()
-        if (rrule == recurrence_patch["rrule"]) != recurrence_first:
+        if (rrule == ten_minutes["rrule"]) != ten_minutes_first:
             await first_saved.wait()
 
     async def patch(fields, first):
@@ -5699,14 +8605,14 @@ async def test_concurrent_schedule_edits_reject_stale_validation(
     with monkeypatch.context() as patcher:
         patcher.setattr(scheduled_tasks_routes, "_validate_rrule_or_400", validate_together)
         async with asyncio.timeout(10):
-            recurrence_response, policy_response = await asyncio.gather(
-                patch(recurrence_patch, recurrence_first),
-                patch(policy_patch, not recurrence_first),
+            ten_minutes_response, half_hourly_response = await asyncio.gather(
+                patch(ten_minutes, ten_minutes_first),
+                patch(half_hourly, not ten_minutes_first),
             )
     winner, loser = (
-        (recurrence_response, policy_response)
-        if recurrence_first
-        else (policy_response, recurrence_response)
+        (ten_minutes_response, half_hourly_response)
+        if ten_minutes_first
+        else (half_hourly_response, ten_minutes_response)
     )
     assert winner.status_code == 200, winner.text
     assert loser.status_code == 409, loser.text
@@ -5719,10 +8625,9 @@ async def test_concurrent_schedule_edits_reject_stale_validation(
     )
     assert saved["state"] == "active"
     retry = await auth_client.patch(
-        url, json=policy_patch if recurrence_first else recurrence_patch, headers=_headers()
+        url, json=half_hourly if ten_minutes_first else ten_minutes, headers=_headers()
     )
-    assert retry.status_code == 400, retry.text
-    assert "Minimum interval is 60 minutes" in retry.text
+    assert retry.status_code == 200, retry.text
 
 
 # ── Sharing an automation ──────────────────────────────────────────────────
@@ -6083,6 +8988,1289 @@ def _agent_headers(db_uri: str) -> dict[str, str]:
         ORCHESTRATION_SOURCE_HEADER: source.id,
         RUNNER_TUNNEL_TOKEN_HEADER: token,
     }
+
+
+@pytest.mark.parametrize(
+    "denial,operation",
+    [("snapshot", "update"), ("locked", "update"), ("human", "update")]
+    + [
+        (denial, operation)
+        for denial in ("role", "binding", "project", "forwarded")
+        for operation in ("update", "delete")
+    ],
+)
+async def test_retained_automation_target_is_checked_before_and_during_update(
+    auth_app, auth_client, db_uri, denial, operation
+):
+    from sqlalchemy import event
+
+    from omnigent.db.query_context import current_query_name
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    if denial != "snapshot" and get_or_create_engine(db_uri).dialect.name != "sqlite":
+        pytest.skip("Locked revocation injection requires SQLite BEGIN IMMEDIATE.")
+
+    project = await _make_project(auth_client, "Automation project")
+    _turn_factory_on(db_uri, project)
+    source, headers = _factory_project_agent(auth_app, db_uri, project)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.set_labels(source, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+    conversations.append(source, [_message("assistant", "finished", "Ready")])
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    target = _owned_session(db_uri, project_id=project)
+    other_project = await _make_project(auth_client, "Other project")
+    revocation = denial in {"role", "binding", "project", "forwarded"}
+    task_id = await _create_task(
+        auth_client,
+        project_id=project,
+        permission_mode="default",
+        **(
+            {"source_session_id": source}
+            if revocation
+            else {"session_mode": "continue", "session_id": target}
+        ),
+    )
+    url = f"/v1/scheduled-tasks/{task_id}"
+    tasks = auth_app.state.scheduled_task_store
+    before = tasks.get(task_id)
+    if denial == "forwarded":
+        from starlette.datastructures import Headers
+
+        from omnigent.server.factory_turn_cap import finish_input, reserve_input
+        from omnigent.server.schemas import SessionEventInput
+        from omnigent.server.startup_inputs import session_inputs
+
+        inputs = session_inputs(auth_app)
+        assert inputs is not None
+        pending = await inputs.enqueue(
+            source,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Review this request"}],
+                },
+            ),
+            user_id="member@example.com",
+            headers=Headers(),
+            first=False,
+            factory_level_cap=2,
+        )
+        finish_input(conversations, source, pending.id)
+    revoked = []
+
+    def revoke():
+        revoked.append(denial)
+        if denial == "role":
+            conversations.delete_label(source, PROJECT_IDENTITY_LABEL_KEY)
+        elif denial == "binding":
+            assert conversations.clear_runner_id(source)
+        elif denial == "forwarded":
+            reserve_input(conversations, source, pending.id, 2)
+        elif denial == "project":
+            auth_app.state.factory.settings.update(
+                project, actor_user_id="alice@example.com", changes={"enabled": False}
+            )
+        else:
+            conversations.set_conversation_project(target, other_project)
+
+    def revoke_on_lock(_conn, _cursor, statement, *_args):
+        if (
+            not revoked
+            and statement == "BEGIN IMMEDIATE"
+            and current_query_name() == f"omnigent.scheduled_task_store.{operation}_task"
+        ):
+            revoke()
+
+    if denial == "snapshot":
+        revoke()
+    database = get_or_create_engine(db_uri)
+    event.listen(database, "before_cursor_execute", revoke_on_lock)
+    try:
+        response = await auth_client.request(
+            "DELETE" if operation == "delete" else "PATCH",
+            url,
+            json=None if operation == "delete" else {"prompt": "Updated reminder"},
+            headers=_headers() if denial == "human" else headers,
+        )
+    finally:
+        event.remove(database, "before_cursor_execute", revoke_on_lock)
+    assert revoked == [denial]
+    ordinary = denial in {"human", "project"}
+    assert response.status_code == (200 if ordinary else 403 if revocation else 404), response.text
+    if ordinary:
+        if operation == "delete":
+            assert tasks.get(task_id) is None
+        else:
+            assert tasks.get(task_id).prompt == "Updated reminder"
+    else:
+        assert tasks.get(task_id) == before
+
+
+@pytest.mark.parametrize("phase", ["unchanged", "retarget", "human"])
+async def test_deleting_an_automation_checks_its_locked_target(
+    auth_app, auth_client, db_uri, monkeypatch, phase
+):
+    project = await _make_project(auth_client, "Agent project")
+    other_project = await _make_project(auth_client, "Other project")
+    _turn_factory_on(db_uri, project)
+    headers = _agent_headers(db_uri)
+    SqlAlchemyConversationStore(db_uri).set_conversation_project(
+        headers[ORCHESTRATION_SOURCE_HEADER], project
+    )
+    target = _owned_session(db_uri, project_id=project)
+    replacement = _owned_session(db_uri, project_id=other_project)
+    task_id = await _create_task(auth_client, session_mode="continue", session_id=target)
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    store = auth_app.state.scheduled_task_store
+    delete = store.delete
+
+    def delete_after_retarget(task_id, **kwargs):
+        if phase != "unchanged":
+            store.update(task_id, session_id=replacement)
+        return delete(task_id, **kwargs)
+
+    monkeypatch.setattr(store, "delete", delete_after_retarget)
+    response = await auth_client.delete(
+        f"/v1/scheduled-tasks/{task_id}",
+        headers=_headers() if phase == "human" else headers,
+    )
+    if phase == "retarget":
+        assert response.status_code == 404, response.text
+        assert store.get(task_id).session_id == replacement
+    else:
+        assert response.status_code == 200, response.text
+        assert store.get(task_id) is None
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize("operation", ["create", "clone", "update", "run", "retarget"])
+async def test_scoped_agents_cannot_schedule_new_session_automations(
+    auth_app, auth_client, db_uri, operation, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    project_id = await _make_project(auth_client, "Agent project")
+    _turn_factory_on(db_uri, project_id)
+    other_project = await _make_project(auth_client, "Other project")
+    headers = _agent_headers(db_uri)
+    source = headers[ORCHESTRATION_SOURCE_HEADER]
+    SqlAlchemyConversationStore(db_uri).set_conversation_project(source, project_id)
+    target = _owned_session(db_uri, project_id=project_id)
+    auth_app.state.one_time_automations_enabled = True
+    task_id = await _create_task(
+        auth_client,
+        **(
+            {"session_mode": "continue", "session_id": target, "rrule": "FREQ=DAILY;COUNT=1"}
+            if operation == "retarget"
+            else {}
+        ),
+    )
+    url = f"/v1/scheduled-tasks/{task_id}"
+    before = (await auth_client.get(url, headers=_headers())).json()
+    trigger = AsyncMock()
+    monkeypatch.setattr(auth_app.state.scheduled_task_scheduler, "run_now", trigger)
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    if operation == "create":
+        response = await auth_client.post(
+            "/v1/scheduled-tasks", json=_create_body(project_id=other_project), headers=headers
+        )
+    elif operation in {"clone", "run"}:
+        response = await auth_client.post(f"{url}/{operation}", headers=headers)
+    else:
+        response = await auth_client.patch(
+            url,
+            json={"project_id": None} if operation == "update" else {"session_mode": "new"},
+            headers=headers,
+        )
+    assert response.status_code == 403, response.text
+    assert "continue a session" in response.text
+    trigger.assert_not_called()
+    assert (await auth_client.get(url, headers=_headers())).json() == before
+    tasks = (await auth_client.get("/v1/scheduled-tasks", headers=_headers())).json()[
+        "scheduled_tasks"
+    ]
+    assert [task["id"] for task in tasks] == [task_id]
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+async def test_ordinary_agents_manage_new_session_automations(
+    auth_app, auth_client, db_uri, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    project_id = await _make_project(auth_client, "Agent project")
+    headers = _agent_headers(db_uri)
+    SqlAlchemyConversationStore(db_uri).set_conversation_project(
+        headers[ORCHESTRATION_SOURCE_HEADER], project_id
+    )
+    trigger = AsyncMock()
+    monkeypatch.setattr(auth_app.state.scheduled_task_scheduler, "run_now", trigger)
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(project_id=project_id), headers=headers
+    )
+    assert created.status_code == 200, created.text
+    url = f"/v1/scheduled-tasks/{created.json()['id']}"
+    edited = await auth_client.patch(url, json={"name": "Updated"}, headers=headers)
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["name"] == "Updated"
+    clone = await auth_client.post(f"{url}/clone", headers=headers)
+    assert clone.status_code == 200, clone.text
+    run = await auth_client.post(f"{url}/run", headers=headers)
+    assert run.status_code == 202, run.text
+    deleted = await auth_client.delete(url, headers=headers)
+    assert deleted.status_code == 200, deleted.text
+
+
+@pytest.mark.parametrize(
+    "peer_with_window,off_mode,delete_header",
+    [
+        (False, None, "own"),
+        (True, None, "own"),
+        (False, ("codex-native", "full-access", "check_updates"), "own"),
+        (False, ("claude-native", "default", "ask"), "own"),
+        (False, ("claude-native", "dontAsk", "check"), "own"),
+        (False, ("claude-native", "auto", "check_updates"), "own"),
+        (False, ("claude-sdk", None, "check_sdk_mode"), "own"),
+        (False, ("claude-native", "default", "ask"), None),
+        (False, ("claude-native", "default", "ask"), "other"),
+    ],
+    ids=[
+        "own",
+        "peer-open-window",
+        "factory-off-check-mode",
+        "factory-off-default",
+        "factory-off-dont-ask",
+        "factory-off-auto",
+        "factory-off-sdk",
+        "factory-off-no-header",
+        "factory-off-other-header",
+    ],
+)
+async def test_role_deletes_clone_automation_through_mcp_dispatch(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Path,
+    peer_with_window: bool,
+    off_mode: tuple[str, str | None, str] | None,
+    delete_header: str | None,
+) -> None:
+    from omnigent.native import policy_allow_cache
+    from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+    from omnigent.runner import create_runner_app
+    from omnigent.runtime import get_runner_client, set_runner_client
+    from omnigent.runtime.policies.builder import (
+        _CHECK_SCHEDULED_TASK_CHANGE_SPEC,
+        ASK_ON_SCHEDULED_TASK_CHANGE_POLICY,
+    )
+    from omnigent.server.routes._sessions.common import (
+        _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
+    )
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    project = await _make_project(auth_client, "Automation project")
+    _turn_factory_on(db_uri, project)
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    source, headers = _factory_project_agent(auth_app, db_uri, project)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    source_agent = conversations.get_conversation(source).agent_id
+    factory = auth_app.state.factory
+    role = factory.identities.create_identity(
+        project, actor_user_id="alice@example.com", name="Worker", agent_id=source_agent
+    )
+    assert factory.identities.set_active_session(project, role.id, source)
+    conversations.set_labels(source, {PROJECT_IDENTITY_LABEL_KEY: role.id})
+    conversations.append(source, [_message("assistant", "finished", "Ready")])
+    created = await auth_client.post(
+        "/v1/scheduled-tasks",
+        headers=headers,
+        json=_create_body(project_id=project, source_session_id=source, permission_mode="default"),
+    )
+    assert created.status_code == 200, created.text
+    tasks = auth_app.state.scheduled_task_store
+    task = tasks.get(created.json()["id"])
+    assert task.session_id is None
+    assert (
+        conversations.get_conversation(task.source_session_id).labels[PROJECT_IDENTITY_LABEL_KEY]
+        == role.id
+    )
+
+    async def resolve_spec(agent_id, _session_id):
+        agent = factory.agent_store.get(agent_id)
+        return factory.agent_cache.load_spec(
+            agent.id, agent.bundle_location, expand_env=agent.operator_authored
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345)),
+        base_url="http://test",
+        headers={**_headers(), RUNNER_TUNNEL_TOKEN_HEADER: headers[RUNNER_TUNNEL_TOKEN_HEADER]},
+    ) as server_client:
+        assert ORCHESTRATION_SOURCE_HEADER not in server_client.headers
+        refused = await server_client.delete(f"/v1/scheduled-tasks/{task.id}")
+        assert refused.status_code == 403, refused.text
+        assert tasks.get(task.id) == task
+        runner = create_runner_app(server_client=server_client, spec_resolver=resolve_spec)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=runner), base_url="http://runner"
+        ) as runner_client:
+            previous = get_runner_client()
+            set_runner_client(runner_client)
+            try:
+                from sqlalchemy import event
+
+                from omnigent.db.query_context import current_query_name
+                from omnigent.db.utils import get_or_create_engine
+                from omnigent.runner.identity import (
+                    GUARDED_TASK_CHANGE_HEADER,
+                    GUARDED_TASK_CHANGE_V1,
+                )
+                from tests._helpers.statements import recorded_statements
+
+                task_reads = []
+
+                def record_task_read(_conn, _cursor, statement, *_args):
+                    if "FROM scheduled_tasks" in statement:
+                        task_reads.append(current_query_name())
+
+                database = get_or_create_engine(db_uri)
+                event.listen(database, "before_cursor_execute", record_task_read)
+                try:
+                    with recorded_statements(db_uri) as statements:
+                        changed = await auth_client.post(
+                            f"/v1/sessions/{source}/mcp",
+                            headers={
+                                **headers,
+                                GUARDED_TASK_CHANGE_HEADER: GUARDED_TASK_CHANGE_V1,
+                            },
+                            json={
+                                "jsonrpc": "2.0",
+                                "id": 0,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "sys_scheduled_task_update",
+                                    "arguments": {
+                                        "scheduled_task_id": task.id,
+                                        "prompt": "Updated automation",
+                                        "permission_mode": "default",
+                                    },
+                                },
+                            },
+                        )
+                finally:
+                    event.remove(database, "before_cursor_execute", record_task_read)
+                assert changed.status_code == 200, changed.text
+                assert "input_required" not in changed.text, changed.text
+                assert tasks.get(task.id).prompt == "Updated automation", changed.text
+                assert task_reads.count("omnigent.scheduled_task_store.select_task_by_id") == 2, (
+                    task_reads
+                )
+                assert "omnigent.scheduled_task_store.update_task" in task_reads
+                assert sum("FROM scheduled_tasks" in sql for sql in statements) == len(task_reads)
+                bridge_dir = tmp_path / "native-bridge"
+                if peer_with_window:
+                    peer = factory.identities.create_identity(
+                        project,
+                        actor_user_id="alice@example.com",
+                        name="Peer",
+                        agent_id=source_agent,
+                    )
+                    conversations.set_labels(
+                        task.source_session_id, {PROJECT_IDENTITY_LABEL_KEY: peer.id}
+                    )
+                    assert factory.identities.set_active_session(
+                        project, peer.id, task.source_session_id
+                    )
+                if peer_with_window or off_mode is not None:
+                    bridge_dir.mkdir()
+                    policy_allow_cache.record(
+                        bridge_dir,
+                        policy_allow_cache.generation(bridge_dir),
+                        {"result": "POLICY_ACTION_ALLOW", "allow_cache_seconds": 60.0},
+                        requested_at=time.time(),
+                    )
+                    assert policy_allow_cache._read_state(bridge_dir)[0] > time.time()
+                review_policy = ASK_ON_SCHEDULED_TASK_CHANGE_POLICY
+                if off_mode is not None:
+                    harness, mode, review = off_mode
+                    auth_app.state.feature_flags = resolve_feature_flags(
+                        {"OMNIGENT_FEATURES": "automations_v2"}
+                    )
+                    conversations.update_conversation(
+                        source,
+                        harness_override=harness,
+                        terminal_launch_args=PERMISSION_LAUNCH_ARGS[harness][mode]
+                        if mode is not None
+                        else [],
+                    )
+                    if harness == "claude-native" and mode is not None:
+                        conversations.set_labels(
+                            source, {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: mode}
+                        )
+                    assert (
+                        harness_settings.scheduled_task_review(
+                            conversations.get_conversation(source), harness
+                        )
+                        == review
+                    )
+                    if review != "ask":
+                        review_policy = _CHECK_SCHEDULED_TASK_CHANGE_SPEC.name
+                params = {
+                    "name": "sys_scheduled_task_delete",
+                    "arguments": {"scheduled_task_id": task.id},
+                }
+                delete_headers = dict(headers)
+                if delete_header is None:
+                    delete_headers.pop(ORCHESTRATION_SOURCE_HEADER)
+                elif delete_header == "other":
+                    delete_headers[ORCHESTRATION_SOURCE_HEADER] = uuid.uuid4().hex
+                response = await asyncio.wait_for(
+                    auth_client.post(
+                        f"/v1/sessions/{source}/mcp",
+                        headers=delete_headers,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/call",
+                            "params": params,
+                        },
+                    ),
+                    timeout=5,
+                )
+                assert response.status_code == 200, response.text
+                result = response.json()["result"]
+                if peer_with_window or (off_mode is not None and delete_header == "own"):
+                    assert result.get("resultType") == "input_required", result
+                    assert len(result["inputRequests"]) == 1
+                    approval = next(iter(result["inputRequests"].values()))
+                    assert approval["params"]["message"] == (
+                        f"{review_policy}: Approve deleting this scheduled task?"
+                    )
+                    assert tasks.get(task.id) is not None
+                    assert policy_allow_cache._read_state(bridge_dir)[0] > time.time()
+                    elicitation_id = next(iter(result["inputRequests"]))
+                    declined = await asyncio.wait_for(
+                        auth_client.post(
+                            f"/v1/sessions/{source}/mcp",
+                            headers=delete_headers,
+                            json={
+                                "jsonrpc": "2.0",
+                                "id": 2,
+                                "method": "tools/call",
+                                "params": {
+                                    **params,
+                                    "requestState": result["requestState"],
+                                    "inputResponses": {elicitation_id: {"action": "decline"}},
+                                },
+                            },
+                        ),
+                        timeout=5,
+                    )
+                    assert declined.status_code == 200, declined.text
+                    assert declined.json()["error"] == {
+                        "code": -32000,
+                        "message": "Tool call denied by user",
+                    }
+                    assert tasks.get(task.id) is not None
+                else:
+                    assert result.get("resultType") != "input_required", result
+                    output = json.loads(result["content"][0]["text"])
+                    assert output == {"deleted": True, "id": task.id}, output
+                    assert tasks.get(task.id) is None
+            finally:
+                set_runner_client(previous)
+
+
+@pytest.mark.parametrize(
+    "caller,target,factory_on,mode_case",
+    [
+        pytest.param("role", "clone", True, "safe", id="accepted-copy"),
+        pytest.param("lead", "other", True, "safe", id="accepted-peer"),
+        pytest.param("role", "own", True, "unsafe", id="unsafe-refused"),
+        pytest.param("role", "own", True, "unconfigured", id="unconfigured-mode"),
+        pytest.param("role", "other", False, "safe", id="factory-off-safe"),
+        pytest.param("lead", "other", False, "unsafe", id="factory-off-unsafe-continue"),
+        pytest.param("role", "clone", False, "unsafe", id="factory-off-unsafe-copy"),
+        pytest.param("lead", "other", True, "unknown", id="destination-mode"),
+        pytest.param("lead", "own", True, "stale_codex", id="stale-source"),
+        pytest.param("lead", "own", True, "forwarded", id="forwarded-cap"),
+        pytest.param("lead", "own", True, "forwarded_read", id="forwarded-read-only"),
+    ],
+)
+async def test_role_automation_authority_grid(
+    auth_app, auth_client, db_uri, caller, target, factory_on, mode_case
+):
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    project = await _make_project(auth_client, "Automation project")
+    _turn_factory_on(db_uri, project)
+    source, headers = _factory_project_agent(auth_app, db_uri, project)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    source_agent = conversations.get_conversation(source).agent_id
+    identities = auth_app.state.factory.identities
+    role = (
+        LEAD_IDENTITY_UUID
+        if caller == "lead"
+        else identities.create_identity(
+            project, actor_user_id="alice@example.com", name="Worker", agent_id=source_agent
+        ).id
+    )
+    assert identities.set_active_session(project, role, source)
+    conversations.set_labels(source, {PROJECT_IDENTITY_LABEL_KEY: role})
+    conversations.append(source, [_message("assistant", "finished", "Ready")])
+    picked = (
+        source
+        if target == "own"
+        else _owned_session(
+            db_uri, project_id=project, terminal_launch_args=["--permission-mode", "default"]
+        )
+    )
+    unresolved = mode_case in {"unconfigured", "unknown", "stale_codex"}
+    unsafe = mode_case == "unsafe"
+    if mode_case == "unconfigured":
+        conversations.update_conversation(picked, terminal_launch_args=[])
+        snapshot = await auth_client.get(f"/v1/sessions/{picked}", headers=_headers())
+        assert snapshot.status_code == 200, snapshot.text
+        assert snapshot.json()["permission_mode"] is None
+    if mode_case.startswith("unknown"):
+        conversations.set_labels(picked, {"omnigent.claude_native.permission_mode": "unknown"})
+    if mode_case == "stale_codex":
+        conversations.update_conversation(
+            picked,
+            harness_override="codex-native",
+            terminal_launch_args=[
+                "-c",
+                'default_permissions="custom"',
+                "-c",
+                'approval_policy="never"',
+            ],
+        )
+        conversations.set_labels(picked, {"omnigent.codex_native.approval_mode": "approve-for-me"})
+    body = _create_body(
+        project_id=project,
+        rrule="FREQ=HOURLY",
+        permission_mode="default",
+        **(
+            {"source_session_id": source}
+            if target == "clone"
+            else {"session_mode": "continue", "session_id": picked}
+        ),
+    )
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "automations_v2" + (",factory" if factory_on else "")}
+    )
+    if mode_case.startswith("forwarded") or (caller == "role" and target == "other"):
+        from starlette.datastructures import Headers
+
+        from omnigent.server.schemas import SessionEventInput
+        from omnigent.server.startup_inputs import session_inputs
+
+        inputs = session_inputs(auth_app)
+        assert inputs is not None
+        pending = await inputs.enqueue(
+            source,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Review this request"}],
+                },
+            ),
+            user_id="member@example.com",
+            headers=Headers(),
+            first=False,
+            factory_level_cap=1 if mode_case == "forwarded_read" else 2,
+        )
+        from omnigent.entities.conversation import MessageData
+
+        assert isinstance(pending.data, MessageData)
+        assert pending.data.startup_options is not None
+        assert pending.data.startup_options.factory_level_cap == (
+            1 if mode_case == "forwarded_read" else 2
+        )
+    forbidden = mode_case.startswith("forwarded") or (
+        factory_on and caller == "role" and target == "other"
+    )
+    expected = (
+        403
+        if forbidden
+        else 400
+        if unresolved or (unsafe and (factory_on or target == "clone"))
+        else 200
+    )
+    request_body = {
+        **body,
+        "permission_mode": None if unresolved else "bypassPermissions" if unsafe else "default",
+    }
+    if factory_on and target == "own" and not mode_case.startswith("forwarded"):
+        verdict = await asyncio.wait_for(
+            auth_client.post(
+                f"/v1/sessions/{source}/policies/evaluate",
+                headers=headers,
+                json={
+                    "event": {
+                        "type": "PHASE_TOOL_CALL",
+                        "data": {
+                            "name": "sys_scheduled_task_create",
+                            "arguments": request_body,
+                        },
+                    }
+                },
+            ),
+            timeout=5,
+        )
+        assert verdict.status_code == 200, verdict.text
+        assert verdict.json()["result"] == (
+            "POLICY_ACTION_DENY" if unsafe or unresolved else "POLICY_ACTION_ALLOW"
+        )
+    if factory_on and mode_case == "safe":
+        mcp = await auth_client.post(
+            f"/v1/sessions/{source}/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "sys_scheduled_task_create", "arguments": request_body},
+            },
+        )
+        assert mcp.status_code == 200, mcp.text
+        assert "No runner bound" in mcp.json().get("error", {}).get("message", ""), mcp.text
+        enabled_flags = auth_app.state.feature_flags
+        auth_app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "automations_v2"}
+        )
+        try:
+            off = await auth_client.post(
+                f"/v1/sessions/{source}/mcp",
+                headers=headers,
+                json=json.loads(mcp.request.content),
+            )
+            assert off.status_code == 200, off.text
+            assert off.json()["result"]["resultType"] == "input_required", off.text
+            assert off.json()["result"]["inputRequests"], off.text
+        finally:
+            auth_app.state.feature_flags = enabled_flags
+    tasks = auth_app.state.scheduled_task_store
+    before_create = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
+    assert before_create.status_code == 200, before_create.text
+    with recorded_statements(db_uri) as create_reads:
+        created = await auth_client.post("/v1/scheduled-tasks", json=request_body, headers=headers)
+    assert created.status_code == expected, created.text
+    if mode_case == "forwarded_read":
+        assert (
+            "ask the owner to manage this automation directly"
+            in created.json()["error"]["message"]
+        )
+    if created.status_code != 200:
+        unchanged = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
+        assert unchanged.status_code == 200, unchanged.text
+        assert unchanged.json()["scheduled_tasks"] == before_create.json()["scheduled_tasks"]
+        created = await auth_client.post(
+            "/v1/scheduled-tasks",
+            json=request_body if mode_case == "stale_codex" else body,
+            headers=_headers() if forbidden or mode_case == "stale_codex" else headers,
+        )
+        assert created.status_code == 200, created.text
+        if unsafe:
+            # Model an already-stored unsafe task, including legacy source copies.
+            auth_app.state.scheduled_task_store.update(
+                created.json()["id"], permission_mode="bypassPermissions"
+            )
+    task_id = created.json()["id"]
+    url = f"/v1/scheduled-tasks/{task_id}"
+    if mode_case == "forwarded_read":
+        readable = await auth_client.get(url, headers=headers)
+        assert readable.status_code == 200, readable.text
+        assert readable.json()["id"] == task_id
+    if target == "clone" and factory_on and not forbidden:
+        copy = conversations.get_conversation(created.json()["source_session_id"])
+        assert copy.labels[PROJECT_IDENTITY_LABEL_KEY] == role
+    # Replacing a role must not take away its old session's bound work.
+    if target in {"own", "clone"}:
+        assert identities.set_active_session(project, role, None)
+    from sqlalchemy import event
+
+    from omnigent.db.query_context import current_query_name
+    from omnigent.db.utils import get_or_create_engine
+
+    count_peer = factory_on and mode_case == "safe" and caller == "lead" and target == "other"
+    patches = [{"name": "Updated", "permission_mode": request_body["permission_mode"]}]
+    if count_peer:
+        patches.append({**patches[0], "session_id": picked})
+    update_expected = (
+        403
+        if forbidden
+        else 400
+        if unresolved or (unsafe and (factory_on or target == "clone"))
+        else 200
+    )
+    for patch in patches:
+        before_update = tasks.get(task_id)
+        peer_reads = []
+        caller_label_reads = []
+        locked = False
+
+        def record_peer(
+            _conn,
+            _cursor,
+            statement,
+            _parameters,
+            context,
+            *_args,
+            peer_reads=peer_reads,
+            caller_label_reads=caller_label_reads,
+        ):
+            nonlocal locked
+            if (
+                current_query_name() == "omnigent.scheduled_task_store.update_task"
+                and "FROM scheduled_tasks" in statement
+            ):
+                locked = True
+            if (
+                locked
+                and "FROM conversation_labels" in statement
+                and any(
+                    params.get("conversation_id") == source
+                    for params in context.compiled_parameters
+                )
+            ):
+                caller_label_reads.append("key IN" in statement.replace('"', ""))
+            if "FROM conversation_labels" in statement and any(
+                params.get("conversation_id") == picked for params in context.compiled_parameters
+            ):
+                bounded = "key IN" in statement.replace('"', "")
+                from omnigent.server.agent_session_scope import AUTOMATION_SOURCE_LABEL_KEYS
+
+                if not bounded or any(
+                    set(
+                        params.get("keys", ())
+                        or [value for key, value in params.items() if key.startswith("keys_")]
+                    )
+                    == set(AUTOMATION_SOURCE_LABEL_KEYS)
+                    for params in context.compiled_parameters
+                ):
+                    peer_reads.append((locked, bounded))
+
+        database = get_or_create_engine(db_uri)
+        if count_peer:
+            event.listen(database, "before_cursor_execute", record_peer)
+        try:
+            with recorded_statements(db_uri) as update_reads:
+                updated = await auth_client.patch(url, json=patch, headers=headers)
+        finally:
+            if count_peer:
+                event.remove(database, "before_cursor_execute", record_peer)
+        assert updated.status_code == update_expected, updated.text
+        if update_expected == 200:
+            assert tasks.get(task_id).name == "Updated"
+        else:
+            assert tasks.get(task_id) == before_update
+        if count_peer:
+            # Reuse the full validation snapshot, then refresh the bounded authority labels.
+            assert peer_reads == [(False, False), (True, True)], peer_reads
+            assert caller_label_reads == [True], caller_label_reads
+    before_pause = tasks.get(task_id)
+    paused = await auth_client.patch(url, json={"state": "paused"}, headers=headers)
+    assert paused.status_code == (403 if forbidden else 200), paused.text
+    if forbidden:
+        assert tasks.get(task_id) == before_pause
+    else:
+        assert tasks.get(task_id).state == "paused"
+    before_delete = tasks.get(task_id)
+    with recorded_statements(db_uri) as delete_reads:
+        deleted = await auth_client.delete(url, headers=headers)
+    read_only = mode_case == "forwarded_read"
+    assert deleted.status_code == (403 if read_only else 200), deleted.text
+    assert tasks.get(task_id) == (before_delete if read_only else None)
+    if factory_on and mode_case == "safe" and caller == "role" and target in {"own", "clone"}:
+        # Updates and deletes refresh project activation under the lock.
+        for reads, project_count, identity_count in (
+            (create_reads, 1, 2 if target == "clone" else 1),
+            (update_reads, 2, 2),
+            (delete_reads, 2, 2),
+        ):
+            assert sum("FROM projects" in sql for sql in reads) == project_count
+            assert sum("FROM project_identities" in sql for sql in reads) == identity_count
+
+
+@pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
+@pytest.mark.parametrize(
+    "one_time,factory_on,project_case,update_kind",
+    [
+        pytest.param(True, True, "same", "project", id="one-time-factory-on"),
+        pytest.param(False, True, "same", "project", id="recurring-factory-on"),
+        pytest.param(True, False, "same", "project", id="one-time-factory-off"),
+        pytest.param(False, False, "same", "project", id="recurring-factory-off"),
+        pytest.param(True, True, "different", "project", id="different-project"),
+        pytest.param(True, True, "unowned", "project", id="unowned-project"),
+        pytest.param(True, True, "same", "pause", id="pause"),
+        pytest.param(True, True, "same", "prompt", id="prompt"),
+        pytest.param(False, True, "same", "clone_prompt", id="role-clone-prompt"),
+    ],
+)
+async def test_role_automation_update_reuses_project_before_locked_refresh(
+    auth_app, auth_client, db_uri, one_time, factory_on, project_case, update_kind
+):
+    from sqlalchemy import event
+
+    from omnigent.db.query_context import current_query_name
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.server.agent_session_scope import AUTOMATION_SOURCE_LABEL_KEYS
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    project_owner = "member@example.com" if project_case == "unowned" else "alice@example.com"
+    _make_user(db_uri, project_owner)
+    project = await _make_project(auth_client, "Automation project", owner=project_owner)
+    selected = (
+        await _make_project(auth_client, "Other project")
+        if project_case == "different"
+        else project
+    )
+    _turn_factory_on(db_uri, project, owner=project_owner)
+    source, headers = _factory_project_agent(auth_app, db_uri, project)
+    target = (
+        source
+        if update_kind in {"project", "clone_prompt"}
+        else _owned_session(
+            db_uri, project_id=project, terminal_launch_args=["--permission-mode", "default"]
+        )
+    )
+    conversations = SqlAlchemyConversationStore(db_uri)
+    role = LEAD_IDENTITY_UUID
+    if update_kind == "clone_prompt":
+        role = auth_app.state.factory.identities.create_identity(
+            project,
+            actor_user_id=project_owner,
+            name="Worker",
+            agent_id=conversations.get_conversation(source).agent_id,
+        ).id
+        assert auth_app.state.factory.identities.set_active_session(project, role, source)
+        conversations.append(source, [_message("assistant", "finished", "Ready")])
+    conversations.set_labels(source, {PROJECT_IDENTITY_LABEL_KEY: role})
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {
+            "OMNIGENT_FEATURES": "automations_v2,one_time_automations"
+            + (",factory" if factory_on else "")
+        }
+    )
+    with recorded_statements(db_uri, own_work_only=True) as create_reads:
+        created = await auth_client.post(
+            "/v1/scheduled-tasks",
+            headers=_headers() if project_case == "unowned" else headers,
+            json=_create_body(
+                project_id=None if project_case == "unowned" else project,
+                session_mode="new" if update_kind == "clone_prompt" else "continue",
+                session_id=None if update_kind == "clone_prompt" else target,
+                source_session_id=source if update_kind == "clone_prompt" else None,
+                permission_mode="default",
+                rrule="FREQ=DAILY;COUNT=1" if one_time else "FREQ=DAILY",
+            ),
+        )
+    assert created.status_code == 200, created.text
+    if update_kind == "clone_prompt":
+        target = created.json()["source_session_id"]
+        assert conversations.get_conversation(target).labels[PROJECT_IDENTITY_LABEL_KEY] == role
+    assert sum("FROM projects" in sql for sql in create_reads) == (project_case != "unowned")
+    project_reads = []
+    target_reads = []
+    target_label_keys = []
+    locked = False
+
+    def record_project_read(_conn, _cursor, statement, _parameters, context, *_args):
+        nonlocal locked
+        if (
+            current_query_name() == "omnigent.scheduled_task_store.update_task"
+            and "FROM scheduled_tasks" in statement
+        ):
+            locked = True
+        if "FROM projects" in statement:
+            project_reads.append(locked)
+        if "FROM conversation_labels" in statement:
+            for params in context.compiled_parameters:
+                if params.get("conversation_id") != target:
+                    continue
+                keys = set(
+                    params.get("keys", ())
+                    or [value for key, value in params.items() if key.startswith("keys_")]
+                )
+                target_reads.append(locked)
+                target_label_keys.append(keys)
+
+    database = get_or_create_engine(db_uri)
+    event.listen(database, "before_cursor_execute", record_project_read)
+    try:
+        with recorded_statements(db_uri, own_work_only=True) as update_reads:
+            updated = await auth_client.patch(
+                f"/v1/scheduled-tasks/{created.json()['id']}",
+                headers=headers,
+                json=(
+                    {"project_id": selected, "name": "Updated automation"}
+                    if update_kind == "project"
+                    else {"state": "paused"}
+                    if update_kind == "pause"
+                    else {"prompt": "Updated automation"}
+                ),
+            )
+    finally:
+        event.remove(database, "before_cursor_execute", record_project_read)
+    expected_status = {"same": 200, "different": 403, "unowned": 404}[project_case]
+    assert updated.status_code == expected_status, updated.text
+    if project_case == "same":
+        assert updated.json()["project_id"] == project
+    if update_kind != "project":
+        assert updated.json()["state" if update_kind == "pause" else "prompt"] == (
+            "paused" if update_kind == "pause" else "Updated automation"
+        )
+        assert target_reads == [False, True], target_reads
+        assert all(set(AUTOMATION_SOURCE_LABEL_KEYS) <= keys for keys in target_label_keys)
+    expected_reads = (
+        [False, False] if project_case != "same" else [False, True] if factory_on else [False]
+    )
+    assert project_reads == expected_reads, project_reads
+    assert sum("FROM projects" in sql for sql in update_reads) == len(project_reads)
+
+
+def _turn_factory_on(db_uri: str, project_id: str, *, owner: str = "alice@example.com") -> None:
+    """Enable Factory on a project, which also inserts its Lead, so the project is active."""
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=owner, changes={"enabled": True}
+    )
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize(
+    "factory_project,forwarded_cap_disabled",
+    [(False, False), (True, False), (True, True)],
+    ids=["ordinary", "factory", "factory-forwarded-cap-disabled"],
+)
+async def test_owner_agent_creates_a_recurring_automation_in_its_project(
+    auth_app, auth_client, db_uri, factory_project, forwarded_cap_disabled
+):
+    """Factory availability leaves ordinary continuations and the Manager exception intact."""
+    project_id = await _make_project(auth_client, "Agent project")
+    if factory_project:
+        _turn_factory_on(db_uri, project_id)
+    headers = _agent_headers(db_uri)
+    SqlAlchemyConversationStore(db_uri).set_conversation_project(
+        headers[ORCHESTRATION_SOURCE_HEADER], project_id
+    )
+    target = _owned_session(
+        db_uri, project_id=project_id, terminal_launch_args=["--permission-mode", "default"]
+    )
+    if forwarded_cap_disabled:
+        from omnigent.server.factory_turn_cap import reserve_input
+
+        auth_app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "factory,automations_v2,factory_forwarded_turn_caps"}
+        )
+        assert auth_app.state.factory_forwarded_caps_enabled()
+        reserve_input(
+            SqlAlchemyConversationStore(db_uri),
+            headers[ORCHESTRATION_SOURCE_HEADER],
+            uuid.uuid4().hex,
+            LEVEL_EDIT,
+        )
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    created = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(
+            session_mode="continue",
+            session_id=target,
+            project_id=project_id,
+            rrule="FREQ=HOURLY",
+            host_id=None,
+            workspace=None,
+        ),
+        headers=headers,
+    )
+    assert created.status_code == 200, created.text
+    assert created.json()["rrule"] == "FREQ=HOURLY"
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize("factory_project", [False, True])
+async def test_a_manager_agents_event_trigger_stays_in_its_project(
+    auth_app, auth_client, db_uri, factory_project
+):
+    """A project-scoped agent may watch events only in its own projects."""
+    project_id = await _make_project(auth_client, "Manager project")
+    if factory_project:
+        _turn_factory_on(db_uri, project_id)
+    other_project = await _make_project(auth_client, "Other project")
+    headers = _agent_headers(db_uri)
+    SqlAlchemyConversationStore(db_uri).set_conversation_project(
+        headers[ORCHESTRATION_SOURCE_HEADER], project_id
+    )
+    target = _owned_session(
+        db_uri, project_id=project_id, terminal_launch_args=["--permission-mode", "default"]
+    )
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2,session_triggers"}
+    )
+    auth_app.state.scheduled_task_dispatch_enabled = True
+
+    def body(**trigger: object) -> dict[str, object]:
+        created = _create_body(
+            session_mode="continue",
+            session_id=target,
+            project_id=project_id,
+            host_id=None,
+            workspace=None,
+            trigger_config={"provider": "omnigent", "events": ["turn.failed"], **trigger},
+        )
+        created.pop("rrule")
+        return created
+
+    # No project filter would hear every session the owner can read.
+    for trigger in ({}, {"project_ids": [project_id, uuid.uuid4().hex]}):
+        refused = await auth_client.post(
+            "/v1/scheduled-tasks", json=body(**trigger), headers=headers
+        )
+        assert refused.status_code == 403, refused.text
+        assert "its own projects" in refused.text
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=body(project_ids=[project_id]), headers=headers
+    )
+    assert created.status_code == 200, created.text
+    cross_project = await auth_client.post(
+        "/v1/scheduled-tasks", json=body(project_ids=[project_id, other_project]), headers=headers
+    )
+    assert cross_project.status_code == (403 if factory_project else 200), cross_project.text
+    # Widening it by an edit is refused too.
+    widened = await auth_client.patch(
+        f"/v1/scheduled-tasks/{created.json()['id']}",
+        json={"trigger_config": {"provider": "omnigent", "events": ["turn.failed"]}},
+        headers=headers,
+    )
+    assert widened.status_code == 403, widened.text
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+async def test_a_manager_agent_cannot_widen_its_subscription_past_its_project(
+    auth_app, auth_client, db_uri
+):
+    """Clearing the project filter through the subscription route is refused too."""
+    project_id = await _make_project(auth_client, "Manager project")
+    _turn_factory_on(db_uri, project_id)
+    # The agent's own session, on its runner, which its trigger continues.
+    token = "scheduled-approval-token"
+    source = _owned_session(
+        db_uri, project_id=project_id, terminal_launch_args=["--permission-mode", "default"]
+    )
+    SqlAlchemyConversationStore(db_uri).set_runner_id(source, token_bound_runner_id(token))
+    headers = {
+        **_headers(),
+        ORCHESTRATION_SOURCE_HEADER: source,
+        RUNNER_TUNNEL_TOKEN_HEADER: token,
+    }
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2,session_triggers"}
+    )
+    auth_app.state.scheduled_task_dispatch_enabled = True
+    body = _create_body(
+        session_mode="continue",
+        session_id=source,
+        project_id=project_id,
+        host_id=None,
+        workspace=None,
+        trigger_config={
+            "provider": "omnigent",
+            "events": ["turn.failed"],
+            "project_ids": [project_id],
+        },
+    )
+    body.pop("rrule")
+    created = await auth_client.post("/v1/scheduled-tasks", json=body, headers=headers)
+    assert created.status_code == 200, created.text
+    url = f"/v1/scheduled-tasks/{created.json()['id']}/trigger-subscription"
+    muted = await auth_client.patch(url, json={"mute_session_ids": ["a" * 32]}, headers=headers)
+    assert muted.status_code == 200, muted.text
+    widened = await auth_client.patch(url, json={"project_ids": None}, headers=headers)
+    assert widened.status_code == 403, widened.text
+    assert "its own projects" in widened.text
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize(
+    "forwarded_cap_disabled", [False, True], ids=["uncapped", "forwarded-cap-disabled"]
+)
+async def test_a_manager_agent_edits_a_recurring_automation_in_its_project(
+    auth_app, auth_client, db_uri, forwarded_cap_disabled
+):
+    """A Manager-level agent may change the rule of a recurring automation in its project."""
+    project_id = await _make_project(auth_client, "Manager project")
+    _turn_factory_on(db_uri, project_id)
+    headers = _agent_headers(db_uri)
+    SqlAlchemyConversationStore(db_uri).set_conversation_project(
+        headers[ORCHESTRATION_SOURCE_HEADER], project_id
+    )
+    target = _owned_session(
+        db_uri, project_id=project_id, terminal_launch_args=["--permission-mode", "default"]
+    )
+    task_id = await _create_task(
+        auth_client, session_mode="continue", session_id=target, host_id=None, workspace=None
+    )
+    if forwarded_cap_disabled:
+        from omnigent.server.factory_turn_cap import reserve_input
+
+        auth_app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "factory,automations_v2,factory_forwarded_turn_caps"}
+        )
+        assert auth_app.state.factory_forwarded_caps_enabled()
+        reserve_input(
+            SqlAlchemyConversationStore(db_uri),
+            headers[ORCHESTRATION_SOURCE_HEADER],
+            uuid.uuid4().hex,
+            LEVEL_EDIT,
+        )
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    edited = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}", json={"rrule": "FREQ=HOURLY"}, headers=headers
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["rrule"] == "FREQ=HOURLY"
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+async def test_an_editor_agent_is_refused_recurring_rules_but_keeps_one_time_ones(
+    auth_app, auth_client, db_uri
+):
+    """An agent capped at Editor in its own project stays limited to one-time automations."""
+    project_id = await _make_project(auth_client, "Capped project")
+    _turn_factory_on(db_uri, project_id)
+    headers = _agent_headers(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    source = headers[ORCHESTRATION_SOURCE_HEADER]
+    conversations.set_conversation_project(source, project_id)
+    conversations.set_labels(source, {_TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+    target = _owned_session(
+        db_uri, project_id=project_id, terminal_launch_args=["--permission-mode", "default"]
+    )
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    body = _create_body(
+        session_mode="continue",
+        session_id=target,
+        project_id=project_id,
+        host_id=None,
+        workspace=None,
+    )
+    recurring = await auth_client.post("/v1/scheduled-tasks", json=body, headers=headers)
+    assert recurring.status_code == 403, recurring.text
+    assert "one-time automations" in recurring.text
+
+    auth_app.state.one_time_automations_enabled = True
+    one_time = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json={**body, "rrule": "FREQ=DAILY;COUNT=1"},
+        headers=headers,
+    )
+    assert one_time.status_code == 200, one_time.text
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+async def test_a_runner_token_alone_cannot_borrow_a_manager_session_for_recurring_rules(
+    auth_app, auth_client, db_uri
+):
+    """A token-only call speaks for every session on its runner, so a capped one can't borrow."""
+    project_id = await _make_project(auth_client, "Manager project")
+    _turn_factory_on(db_uri, project_id)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    token = f"runner-{uuid.uuid4().hex}"
+    managed = conversations.create_conversation()
+    capped = conversations.create_conversation()
+    for session in (managed, capped):
+        conversations.set_conversation_project(session.id, project_id)
+        conversations.set_runner_id(session.id, token_bound_runner_id(token))
+        permissions.grant("alice@example.com", session.id, LEVEL_OWNER)
+    conversations.set_labels(capped.id, {_TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+    target = _owned_session(db_uri, project_id=project_id)
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    resp = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(
+            session_mode="continue",
+            session_id=target,
+            project_id=project_id,
+            rrule="FREQ=HOURLY",
+            host_id=None,
+            workspace=None,
+        ),
+        headers={**_headers(), RUNNER_TUNNEL_TOKEN_HEADER: token},
+    )
+    assert resp.status_code == 403, resp.text
+    assert "one-time automations" in resp.text
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize("phase", ["unchanged", "request", "unfiled"])
+async def test_manual_agent_runs_preserve_the_authorized_target(
+    auth_app, auth_client, db_uri, monkeypatch, phase
+):
+    project = await _make_project(auth_client, "Agent project")
+    _turn_factory_on(db_uri, project)
+    headers = _agent_headers(db_uri)
+    SqlAlchemyConversationStore(db_uri).set_conversation_project(
+        headers[ORCHESTRATION_SOURCE_HEADER], project
+    )
+    target = _owned_session(db_uri, project_id=project)
+    replacement = _owned_session(db_uri)
+    task_id = await _create_task(auth_client, session_mode="continue", session_id=target)
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    scheduler = auth_app.state.scheduled_task_scheduler
+    store = auth_app.state.scheduled_task_store
+    run_now = scheduler.run_now
+
+    async def request(task, **kwargs):
+        assert kwargs == ({} if phase == "unfiled" else {"authorized_session_id": target})
+        if phase == "request":
+            store.update(task_id, session_id=replacement)
+        return await run_now(task, **kwargs)
+
+    monkeypatch.setattr(scheduler, "run_now", request)
+    if phase == "unfiled":
+        SqlAlchemyConversationStore(db_uri).set_conversation_project(
+            headers[ORCHESTRATION_SOURCE_HEADER], None
+        )
+    async with scheduler._poll_lock:
+        response = await auth_client.post(f"/v1/scheduled-tasks/{task_id}/run", headers=headers)
+        if phase == "request":
+            assert response.status_code == 409, response.text
+            assert store.list_pending_runs() == []
+        else:
+            assert response.status_code == 202, response.text
+            run = store.get_run(response.json()["run_id"])
+            snapshot, _ = store.claim_pending_run(run, now=run.scheduled_at + 1, lease_seconds=60)
+            assert snapshot.session_id == target
 
 
 @_SHARING
@@ -6811,7 +10999,13 @@ def _in_groups(monkeypatch: pytest.MonkeyPatch, groups: dict[str, list[str]]) ->
 
 def _read_urls(task_id: str) -> list[str]:
     url = f"/v1/scheduled-tasks/{task_id}"
-    return [url, f"{url}/runs", f"{url}/run-steps", f"{url}/run-pull-requests"]
+    return [
+        url,
+        f"{url}/runs",
+        f"{url}/run-steps",
+        f"{url}/run-pull-requests",
+        f"{url}/run-stats",
+    ]
 
 
 @pytest_asyncio.fixture()
@@ -6885,7 +11079,7 @@ async def test_recipients_read_an_automation_its_runs_and_their_steps(
         return {user_id: user_id.split("@")[0].title() for user_id in user_ids}
 
     monkeypatch.setattr(SqlAlchemyPermissionStore, "display_names", display_names)
-    owned, owned_runs, owned_steps, _ = [
+    owned, owned_runs, owned_steps, _, _ = [
         (await client.get(url, headers=_headers())).json() for url in _read_urls(task_id)
     ]
     assert (owned["viewer_role"], owned["owner_display_name"]) == ("owner", None)
@@ -6916,8 +11110,8 @@ async def test_recipients_read_an_automation_its_runs_and_their_steps(
             )
             patched.setattr(SessionJournalStore, "run_start_plans", refuse_session_read)
             responses = [await client.get(url, headers=recipient) for url in _read_urls(task_id)]
-        assert [r.status_code for r in responses] == [200] * 4, responses[-1].text
-        task, runs, steps, run_prs = (r.json() for r in responses)
+        assert [r.status_code for r in responses] == [200] * 5, responses[-1].text
+        task, runs, steps, run_prs, _ = (r.json() for r in responses)
         assert task == {**owned, "viewer_role": "viewer", "owner_display_name": "Alice"}
         assert runs == {
             "runs": [{**run, **without_session} for run in owned_runs["runs"]],
@@ -6941,9 +11135,35 @@ async def test_recipients_read_an_automation_its_runs_and_their_steps(
     assert revoked.status_code == 204, revoked.text
     assert [(await client.get(url, headers=_BOB)).status_code for url in _read_urls(task_id)] == [
         404
-    ] * 4
+    ] * 5
     assert (await client.delete(_read_urls(task_id)[0], headers=_headers())).status_code == 200
     assert (await client.get(_read_urls(task_id)[0], headers=_CAROL)).status_code == 404
+
+
+async def test_run_stats_answer_a_recipient_as_they_answer_the_owner(
+    workflows_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Run counts are outcomes a recipient already sees in the run list."""
+    client = workflows_client
+    task_id = await _create_task(client)
+    _seed_run(
+        db_uri,
+        task_id,
+        uuid.uuid4().hex,
+        scheduled_at=int(time.time()) - 60,
+        status="failed",
+        conversation_id=None,
+    )
+    assert (await _share(client, task_id, "bob@example.com")).status_code == 200
+    url = f"/v1/scheduled-tasks/{task_id}/run-stats"
+
+    owned = await client.get(url, headers=_headers())
+    shared = await client.get(url, headers=_BOB)
+
+    assert (owned.status_code, shared.status_code) == (200, 200), shared.text
+    counted = {"succeeded": 0, "failed": 1, "skipped": 0, "in_progress": 0}
+    assert _run_stats_totals(owned.json()) == _run_stats_totals(shared.json()) == counted
+    assert shared.json()["timezone"] == owned.json()["timezone"]
 
 
 async def test_each_run_lists_the_prs_it_created_or_worked_on(
@@ -7073,7 +11293,10 @@ async def test_each_run_lists_the_prs_it_created_or_worked_on(
         (earlier, [(first, "OPEN")]),
     ]
     assert await attribution(20) == expected
-    assert await attribution(1) == expected
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        assert await attribution(1) == expected
+    # Only the page with the user-linked PR needs the session's initial-run label.
+    assert sum("FROM conversation_labels" in sql for sql in statements) == 1
     # The session lists every PR; the runs leave out chat and the branch's PR.
     session_prs = (
         await client.get(f"/v1/sessions/{shared}/pull-requests", headers=_headers())
@@ -7087,6 +11310,38 @@ async def test_each_run_lists_the_prs_it_created_or_worked_on(
     )
     assert switched.json()["session_mode"] == "new", switched.text
     assert await attribution(20) == expected
+
+    project = await _make_project(client, "Agent project")
+    other = await _make_project(client, "Other project")
+    headers = _agent_headers(db_uri)
+    conversations.set_conversation_project(headers[ORCHESTRATION_SOURCE_HEADER], project)
+    conversations.set_conversation_project(own, project)
+    conversations.set_conversation_project(shared, other)
+    app = client._transport.app
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory,workflows"})
+    base = f"/v1/scheduled-tasks/{task_id}"
+    for suffix in ("runs", "run-steps", "run-pull-requests"):
+        assert (await client.get(f"{base}/{suffix}", headers=headers)).status_code == 200
+
+    _turn_factory_on(db_uri, project)
+    # The current task is unbound; historical sessions still determine content access.
+    for suffix in ("runs", "run-steps", "run-pull-requests"):
+        assert (await client.get(f"{base}/{suffix}", headers=headers)).status_code == 404
+        assert (await client.get(f"{base}/{suffix}", headers=_headers())).status_code == 200
+    selected = await client.patch(
+        base, json={"session_mode": "continue", "session_id": shared}, headers=_headers()
+    )
+    assert selected.status_code == 200, selected.text
+    assert (await client.delete(base, headers=headers)).status_code == 404
+    assert (await client.get(base, headers=_headers())).status_code == 200
+    conversations.set_conversation_project(shared, project)
+    for suffix in ("runs", "run-steps", "run-pull-requests"):
+        assert (await client.get(f"{base}/{suffix}", headers=headers)).status_code == 200
+    assert await conversations.delete_conversation(shared)
+    conversations.set_conversation_project(headers[ORCHESTRATION_SOURCE_HEADER], None)
+    for suffix in ("runs", "run-steps", "run-pull-requests"):
+        assert (await client.get(f"{base}/{suffix}", headers=headers)).status_code == 200
+    assert (await client.delete(base, headers=headers)).status_code == 200
 
 
 def _automation_session(db_uri: str, task_id: str, run_id: str, *, serving: bool = True) -> str:
@@ -7181,6 +11436,42 @@ async def _run_prs(client: httpx.AsyncClient, task_id: str) -> dict[str, set[str
         await client.get(f"/v1/scheduled-tasks/{task_id}/run-pull-requests", headers=_headers())
     ).json()
     return {run["run_id"]: {pr["url"] for pr in run["pull_requests"]} for run in body["runs"]}
+
+
+async def test_run_pr_polls_refresh_only_unsynced_sessions_or_stale_prs_on_the_page(
+    workflows_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server import session_pull_requests as server_prs
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_RUN_LABEL_KEY
+
+    task_id = await _create_task(workflows_client)
+    older, newer = uuid.uuid4().hex, uuid.uuid4().hex
+    session = _automation_session(db_uri, task_id, older, serving=False)
+    _seed_run(db_uri, task_id, older, scheduled_at=1000, conversation_id=session)
+    _seed_run(db_uri, task_id, newer, scheduled_at=2000, conversation_id=session)
+    refreshed: list[str] = []
+    monkeypatch.setattr(server_prs, "request_refresh", refreshed.append)
+
+    async def refresh_pending(limit: int) -> bool:
+        response = await workflows_client.get(
+            f"/v1/scheduled-tasks/{task_id}/run-pull-requests?limit={limit}", headers=_headers()
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["refresh_pending"]
+
+    # Even an empty session needs its first import, just once for both runs.
+    assert await refresh_pending(2)
+    assert refreshed == [session]
+    refreshed.clear()
+
+    _report_pr(db_uri, session, 1)  # Chat outside either run.
+    assert not await refresh_pending(2)
+    SqlAlchemyConversationStore(db_uri).set_labels(session, {SCHEDULED_TASK_RUN_LABEL_KEY: older})
+    _report_pr(db_uri, session, 2)
+    assert not await refresh_pending(1)
+    assert refreshed == []
+    assert await refresh_pending(2)
+    assert refreshed == [session]
 
 
 async def test_a_persons_message_ends_a_runs_pr_attribution_in_a_session_it_created(
@@ -7358,7 +11649,7 @@ async def test_agents_get_no_access_through_a_recipient(
         (await auth_client.get(url, headers=agent)).status_code for url in _read_urls(task_id)
     ]
     # Run steps need workflows, which this server leaves off.
-    assert statuses == [404] * 4
+    assert statuses == [404] * 5
     assert (await auth_client.get(_read_urls(task_id)[0], headers=_BOB)).status_code == 200
     listed = await auth_client.get("/v1/scheduled-tasks/shared", headers=agent)
     assert listed.status_code == 403, listed.text
@@ -7578,7 +11869,7 @@ async def test_a_shared_run_session_lists_with_its_run_labels(
 _ON_DATABASE_SCHEDULER = pytest.mark.parametrize("auth_app", [True], indirect=True)
 
 
-@_ON_DATABASE_SCHEDULER
+@pytest.mark.parametrize("auth_app", ["retries_and_overlap"], indirect=True)
 @pytest.mark.parametrize("state", ["active", "paused"])
 async def test_clone_copies_an_automations_settings_under_a_new_id(
     auth_client: httpx.AsyncClient, db_uri: str, state: str
@@ -7588,10 +11879,13 @@ async def test_clone_copies_an_automations_settings_under_a_new_id(
         "/v1/scheduled-tasks",
         json=_create_body(
             max_cost_usd=2.5,
+            max_retries=2,
+            overlap_mode="skip",
             permission_mode="acceptEdits",
             model_override="databricks-claude-sonnet-4-6",
             reasoning_effort="high",
             base_branch="HEAD",
+            notifications=False,
             project_id=project_id,
         ),
         headers=_headers(),
@@ -7621,10 +11915,13 @@ async def test_clone_copies_an_automations_settings_under_a_new_id(
         "workspace",
         "host_id",
         "max_cost_usd",
+        "max_retries",
+        "overlap_mode",
         "permission_mode",
         "model_override",
         "reasoning_effort",
         "base_branch",
+        "notifications",
         "project_id",
         "mcp_services",
         "session_mode",
@@ -7634,10 +11931,13 @@ async def test_clone_copies_an_automations_settings_under_a_new_id(
     # Non-default values, so a field the copy drops shows up as a difference.
     seeded = {
         "max_cost_usd": 2.5,
+        "max_retries": 2,
+        "overlap_mode": "skip",
         "permission_mode": "acceptEdits",
         "model_override": "databricks-claude-sonnet-4-6",
         "reasoning_effort": "high",
         "base_branch": "HEAD",
+        "notifications": False,
         "project_id": project_id,
     }
     assert {key: clone[key] for key in seeded} == seeded
@@ -7736,6 +12036,476 @@ async def test_only_the_owner_can_clone_an_automation(
     assert resp.status_code == 404, resp.text
     listed = (await auth_client.get("/v1/scheduled-tasks", headers=_headers())).json()
     assert [task["id"] for task in listed["scheduled_tasks"]] == [original["id"]]
+
+
+# A database scheduler from before retries starts a waiting retry even once the next
+# occurrence is due, so saving them waits for the release feature, as one-time
+# automations do.
+@pytest.mark.parametrize(
+    ("auth_app", "enabled"),
+    [(False, False), (True, False), ("retries_without_dispatch", False), ("retries", True)],
+    indirect=["auth_app"],
+    ids=["legacy_timer", "no_release_feature", "release_feature_without_dispatch", "enabled"],
+)
+async def test_retries_need_the_database_scheduler_and_the_release_feature(
+    auth_client: httpx.AsyncClient, enabled: bool
+) -> None:
+    info = (await auth_client.get("/v1/info", headers=_headers())).json()
+    assert info["scheduled_task_retries"] is enabled
+
+    defaults = (
+        await auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    ).json()
+    # A create that leaves retries out gets some only where the server has them.
+    assert defaults["max_retries"] == (2 if enabled else 0)
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(max_retries=3), headers=_headers()
+    )
+    patched = await auth_client.patch(
+        f"/v1/scheduled-tasks/{defaults['id']}", json={"max_retries": 1}, headers=_headers()
+    )
+
+    if not enabled:
+        assert created.status_code == 400, created.text
+        assert patched.status_code == 400, patched.text
+        assert "max_retries needs automation retries" in created.text
+        # Turning retries off is never refused.
+        cleared = await auth_client.patch(
+            f"/v1/scheduled-tasks/{defaults['id']}", json={"max_retries": 0}, headers=_headers()
+        )
+        assert cleared.status_code == 200, cleared.text
+        return
+    assert created.status_code == 200, created.text
+    assert created.json()["max_retries"] == 3
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["max_retries"] == 1
+    # An explicit 0 is saved as it is, not replaced by the default.
+    off = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(max_retries=0), headers=_headers()
+    )
+    assert off.json()["max_retries"] == 0
+
+
+_ASK_POLICY = {"name": "ask", "handler": "omnigent.policies.builtins.safety.ask_on_os_tools"}
+_BLOCK_POLICY = {
+    "name": "no_deploy",
+    "handler": "omnigent.policies.builtins.safety.block_skills",
+    "factory_params": {"blocked": ["deploy"]},
+}
+
+
+# An older scheduler on the same database starts a run's session without the task's
+# policies, so saving them waits for the release feature.
+@pytest.mark.parametrize(
+    ("auth_app", "enabled"),
+    [(True, False), ("policy_store_without_feature", False), ("policies", True)],
+    indirect=["auth_app"],
+    ids=["no_policy_store", "store_without_release_feature", "enabled"],
+)
+async def test_policies_need_the_release_feature(
+    auth_client: httpx.AsyncClient, enabled: bool
+) -> None:
+    info = (await auth_client.get("/v1/info", headers=_headers())).json()
+    assert info["scheduled_task_policies"] is enabled
+
+    plain = (
+        await auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    ).json()
+    assert plain["policies"] == []
+    created = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(policies=[_ASK_POLICY, _BLOCK_POLICY]),
+        headers=_headers(),
+    )
+    patched = await auth_client.patch(
+        f"/v1/scheduled-tasks/{plain['id']}",
+        json={"policies": [_BLOCK_POLICY]},
+        headers=_headers(),
+    )
+
+    if not enabled:
+        assert created.status_code == 400, created.text
+        assert patched.status_code == 400, patched.text
+        assert "policies needs automation policies" in created.text
+        # Clearing policies is never refused.
+        cleared = await auth_client.patch(
+            f"/v1/scheduled-tasks/{plain['id']}", json={"policies": []}, headers=_headers()
+        )
+        assert cleared.status_code == 200, cleared.text
+        return
+    assert created.status_code == 200, created.text
+    assert created.json()["policies"] == [_ASK_POLICY, _BLOCK_POLICY]
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["policies"] == [_BLOCK_POLICY]
+    # An update that names no policies keeps them, and [] clears them.
+    renamed = await auth_client.patch(
+        f"/v1/scheduled-tasks/{plain['id']}", json={"name": "renamed"}, headers=_headers()
+    )
+    assert renamed.json()["policies"] == [_BLOCK_POLICY]
+    cleared = await auth_client.patch(
+        f"/v1/scheduled-tasks/{plain['id']}", json={"policies": []}, headers=_headers()
+    )
+    assert cleared.json()["policies"] == []
+    copy = await auth_client.post(
+        f"/v1/scheduled-tasks/{created.json()['id']}/clone", headers=_headers()
+    )
+    assert copy.status_code == 200, copy.text
+    assert copy.json()["policies"] == [_ASK_POLICY, _BLOCK_POLICY]
+
+
+@pytest.mark.parametrize("auth_app", ["policies"], indirect=True)
+@pytest.mark.parametrize(
+    ("policies", "status", "message"),
+    [
+        ([{"name": "x", "handler": "os.system"}], 400, "is not registered"),
+        ([_ASK_POLICY, _ASK_POLICY], 400, "Two policies are named 'ask'"),
+        (
+            [{**_ASK_POLICY, "name": "__scheduled_task_cost_budget"}],
+            400,
+            "reserved for the automation's cost budget",
+        ),
+        ([{**_BLOCK_POLICY, "factory_params": {"blocked": "deploy"}}], 400, "blocked"),
+        ([{**_ASK_POLICY, "type": "url"}], 422, "type"),
+        ([{**_ASK_POLICY, "name": f"ask{i}"} for i in range(17)], 422, "policies"),
+    ],
+    ids=[
+        "unregistered",
+        "duplicate",
+        "reserved",
+        "bad_params",
+        "extra",
+        "many",
+    ],
+)
+async def test_policies_are_checked_like_a_sessions(
+    auth_client: httpx.AsyncClient, policies: list[dict[str, Any]], status: int, message: str
+) -> None:
+    resp = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(policies=policies), headers=_headers()
+    )
+
+    assert resp.status_code == status, resp.text
+    assert message in resp.text
+    listed = (await auth_client.get("/v1/scheduled-tasks", headers=_headers())).json()
+    assert listed["scheduled_tasks"] == []
+
+
+@pytest.mark.parametrize("auth_app", ["policies"], indirect=True)
+async def test_a_cancelled_update_finishes_its_session_policies_before_the_next_update(
+    auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = (
+        await auth_client.post(
+            "/v1/scheduled-tasks", json=_create_body(policies=[]), headers=_headers()
+        )
+    ).json()
+    session_id = SqlAlchemyConversationStore(db_uri).create_conversation().id
+    SqlAlchemyPermissionStore(db_uri).grant("alice@example.com", session_id, LEVEL_OWNER)
+    SqlAlchemyScheduledTaskStore(db_uri).update(
+        created["id"], session_mode="continue", session_id=session_id
+    )
+    # The first update's write to the session pauses in its thread.
+    started, release = threading.Event(), threading.Event()
+    sync_managed = SqlAlchemyPolicyStore.sync_managed
+
+    def paused_once(store, *args, **kwargs):
+        if not started.is_set():
+            started.set()
+            assert release.wait(timeout=30)
+        return sync_managed(store, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyPolicyStore, "sync_managed", paused_once)
+
+    def update(policies: list[dict[str, object]]) -> asyncio.Task[httpx.Response]:
+        return asyncio.create_task(
+            auth_client.patch(
+                f"/v1/scheduled-tasks/{created['id']}",
+                json={"policies": policies},
+                headers=_headers(),
+            )
+        )
+
+    first = update([_ASK_POLICY])
+    assert await asyncio.to_thread(started.wait, 30)
+    first.cancel()
+    second = update([_BLOCK_POLICY])
+    # The cancelled update still holds its place: the next one waits for its write.
+    done, _pending = await asyncio.wait({second}, timeout=0.5)
+    assert not done
+    release.set()
+
+    assert (await second).status_code == 200
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    # The session ends with the policies of the update that was saved last.
+    session_policies = SqlAlchemyPolicyStore(db_uri).list_for_session(session_id)
+    assert [policy.name for policy in session_policies] == [_BLOCK_POLICY["name"]]
+    saved = SqlAlchemyScheduledTaskStore(db_uri).get(created["id"])
+    assert saved is not None
+    assert [policy.name for policy in saved.policies] == [_BLOCK_POLICY["name"]]
+
+
+@pytest.mark.parametrize("auth_app", ["policies"], indirect=True)
+@pytest.mark.parametrize("handed_over", [False, True], ids=["sole_owner", "handed_over"])
+async def test_an_update_takes_dropped_policies_off_the_session_the_task_continues(
+    auth_client: httpx.AsyncClient, db_uri: str, handed_over: bool
+) -> None:
+    created = (
+        await auth_client.post(
+            "/v1/scheduled-tasks",
+            json=_create_body(policies=[_ASK_POLICY, _BLOCK_POLICY]),
+            headers=_headers(),
+        )
+    ).json()
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    session_id = SqlAlchemyConversationStore(db_uri).create_conversation().id
+    # The owner picked a session of their own, as the create route requires.
+    SqlAlchemyPermissionStore(db_uri).grant("alice@example.com", session_id, LEVEL_OWNER)
+    task = tasks.update(created["id"], session_mode="continue", session_id=session_id)
+    assert task is not None
+    policies = SqlAlchemyPolicyStore(db_uri)
+    # What a run leaves on the session, plus a policy its owner added there.
+    await sync_task_policies(policies, task.id, task.policies, session_id)
+    policies.create(
+        policy_id=uuid.uuid4().hex,
+        session_id=session_id,
+        name="mine",
+        type="python",
+        handler=_ASK_POLICY["handler"],
+    )
+
+    patched = await auth_client.patch(
+        f"/v1/scheduled-tasks/{created['id']}",
+        json={"policies": [_BLOCK_POLICY]},
+        headers=_headers(),
+    )
+
+    assert patched.status_code == 200, patched.text
+    assert {policy.name for policy in policies.list_for_session(session_id)} == {
+        "no_deploy",
+        "mine",
+    }
+    conversations = SqlAlchemyConversationStore(db_uri)
+    assert (
+        conversations.get_conversation(session_id).labels[SCHEDULED_TASK_POLICIES_LABEL_KEY]
+        == created["id"]
+    )
+
+    other_id = uuid.uuid4().hex
+    other_policy = ScheduledTaskPolicy("other_guard", _ASK_POLICY["handler"])
+    if handed_over:
+        # Another automation now continues the session with its own policies, which
+        # its run sets after taking the label over.
+        tasks.create(
+            scheduled_task_id=other_id,
+            name="other",
+            prompt="p",
+            rrule="FREQ=DAILY",
+            user_id="alice@example.com",
+            agent_id=task.agent_id,
+            timezone="UTC",
+            session_mode="continue",
+            session_id=session_id,
+            policies=(other_policy,),
+        )
+        conversations.set_labels(session_id, {SCHEDULED_TASK_POLICIES_LABEL_KEY: other_id})
+        await sync_task_policies(policies, other_id, (other_policy,), session_id)
+
+    # A session the automation stops continuing no longer holds its policies.
+    repointed = await auth_client.patch(
+        f"/v1/scheduled-tasks/{created['id']}", json={"session_id": None}, headers=_headers()
+    )
+
+    assert repointed.status_code == 200, repointed.text
+    session = conversations.get_conversation(session_id)
+    kept = {policy.name for policy in policies.list_for_session(session_id)}
+    tree = resolve_launch_tree(
+        session, conversation_store=conversations, scheduled_task_store=tasks
+    )
+    if not handed_over:
+        assert kept == {"mine"}
+        assert session.labels[SCHEDULED_TASK_POLICIES_LABEL_KEY] == SCHEDULED_TASK_POLICIES_CLEARED
+        assert tree is None
+        return
+    # The other automation keeps the label, its policies, and what launches are given.
+    assert kept == {"mine", "other_guard"}
+    assert session.labels[SCHEDULED_TASK_POLICIES_LABEL_KEY] == other_id
+    assert tree is not None
+    assert launch_policies(tree, policies) == (other_policy,)
+
+
+@pytest.mark.parametrize("auth_app", [True, "policy_store_without_feature"], indirect=True)
+async def test_saved_policies_stay_and_are_not_copied_while_the_feature_is_off(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    created = (
+        await auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    ).json()
+    # Saved while the feature was on.
+    SqlAlchemyScheduledTaskStore(db_uri).update(
+        created["id"],
+        policies=(ScheduledTaskPolicy(_ASK_POLICY["name"], _ASK_POLICY["handler"]),),
+    )
+
+    fetched = await auth_client.get(f"/v1/scheduled-tasks/{created['id']}", headers=_headers())
+    renamed = await auth_client.patch(
+        f"/v1/scheduled-tasks/{created['id']}", json={"name": "renamed"}, headers=_headers()
+    )
+    copy = await auth_client.post(f"/v1/scheduled-tasks/{created['id']}/clone", headers=_headers())
+
+    assert fetched.json()["policies"] == [_ASK_POLICY]
+    assert renamed.json()["policies"] == [_ASK_POLICY]
+    # A copy without the guardrails would run unguarded, so it is refused instead.
+    assert copy.status_code == 400, copy.text
+    assert "policies needs automation policies" in copy.text
+
+
+@_ON_DATABASE_SCHEDULER
+async def test_clone_copies_no_setting_whose_release_feature_is_off(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    created = (
+        await auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    ).json()
+    # Saved while the features were on.
+    SqlAlchemyScheduledTaskStore(db_uri).update(created["id"], max_retries=2, overlap_mode="skip")
+
+    resp = await auth_client.post(f"/v1/scheduled-tasks/{created['id']}/clone", headers=_headers())
+
+    assert resp.status_code == 200, resp.text
+    assert (resp.json()["max_retries"], resp.json()["overlap_mode"]) == (0, "allow")
+
+
+@pytest.mark.parametrize("auth_app", ["retries"], indirect=True)
+async def test_run_history_numbers_the_retries_of_an_occurrence(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    # Keep the retry waiting while its history and cancellation are checked.
+    await auth_app.state.scheduled_task_scheduler.stop()
+    created = (
+        await auth_client.post(
+            "/v1/scheduled-tasks",
+            json=_create_body(max_retries=2),
+            headers=_headers(),
+        )
+    ).json()
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    store.configure_dispatch(True)
+    task = store.get(created["id"])
+    first = store.claim_scheduled_run(
+        task,
+        now=task.next_run_at,
+        next_run_at=task.next_run_at + 86400,
+        host_id=task.host_id,
+        lease_seconds=120,
+    )
+    store.transition_starting_run(
+        first,
+        now=lambda: task.next_run_at + 1,
+        status="failed",
+        error_code="host_offline",
+        retryable=True,
+    )
+
+    resp = await auth_client.get(f"/v1/scheduled-tasks/{created['id']}/runs", headers=_headers())
+
+    assert resp.status_code == 200, resp.text
+    assert [(run["status"], run["retry_attempt"]) for run in resp.json()["runs"]] == [
+        ("scheduled", 1),
+        ("failed", 0),
+    ]
+
+    # Turning retries off drops the waiting one at once, as a rollback needs.
+    await auth_client.patch(
+        f"/v1/scheduled-tasks/{created['id']}", json={"max_retries": 0}, headers=_headers()
+    )
+    resp = await auth_client.get(f"/v1/scheduled-tasks/{created['id']}/runs", headers=_headers())
+    assert [(run["status"], run["error_code"]) for run in resp.json()["runs"]] == [
+        ("skipped", "retry_cancelled"),
+        ("failed", "host_offline"),
+    ]
+
+
+# A database scheduler from before overlap modes starts every occurrence, and one
+# from before queuing starts a queued run at once, so saving each waits for its
+# release feature too.
+@pytest.mark.parametrize(
+    ("auth_app", "offered"),
+    [
+        (False, ["allow"]),
+        (True, ["allow"]),
+        ("overlap_without_dispatch", ["allow"]),
+        ("overlap", ["allow", "skip"]),
+        ("queue_without_overlap", ["allow"]),
+        ("queue", ["allow", "skip", "queue"]),
+    ],
+    indirect=["auth_app"],
+    ids=[
+        "legacy_timer",
+        "no_release_feature",
+        "release_feature_without_dispatch",
+        "overlap_modes",
+        "queuing_without_overlap_modes",
+        "queuing",
+    ],
+)
+@pytest.mark.parametrize("mode", ["skip", "queue"])
+async def test_an_overlap_mode_needs_the_database_scheduler_and_its_release_feature(
+    auth_client: httpx.AsyncClient, offered: list[str], mode: str
+) -> None:
+    info = (await auth_client.get("/v1/info", headers=_headers())).json()
+    assert info["scheduled_task_overlap_modes"] == offered
+
+    defaults = (
+        await auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    ).json()
+    assert defaults["overlap_mode"] == "allow"
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(overlap_mode=mode), headers=_headers()
+    )
+    patched = await auth_client.patch(
+        f"/v1/scheduled-tasks/{defaults['id']}",
+        json={"overlap_mode": mode},
+        headers=_headers(),
+    )
+    unknown = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(overlap_mode="cancel"), headers=_headers()
+    )
+
+    assert unknown.status_code == 422, unknown.text
+    if mode not in offered:
+        assert created.status_code == 400, created.text
+        assert patched.status_code == 400, patched.text
+        missing = "overlap modes" if "skip" not in offered else "overlap queuing"
+        assert f"needs automation {missing}" in created.text
+        # The default is never refused.
+        default = await auth_client.patch(
+            f"/v1/scheduled-tasks/{defaults['id']}",
+            json={"overlap_mode": "allow"},
+            headers=_headers(),
+        )
+        assert default.status_code == 200, default.text
+        return
+    assert created.status_code == 200, created.text
+    assert created.json()["overlap_mode"] == mode
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["overlap_mode"] == mode
+
+
+@pytest.mark.parametrize("auth_app", ["overlap"], indirect=True)
+async def test_clone_copies_no_queuing_while_its_release_feature_is_off(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    created = (
+        await auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    ).json()
+    # Saved while queuing was on.
+    SqlAlchemyScheduledTaskStore(db_uri).update(created["id"], overlap_mode="queue")
+
+    resp = await auth_client.post(f"/v1/scheduled-tasks/{created['id']}/clone", headers=_headers())
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["overlap_mode"] == "allow"
 
 
 @pytest.mark.parametrize("auth_app", [False, True], indirect=True, ids=["legacy", "database"])
@@ -7925,6 +12695,7 @@ async def test_a_timer_is_one_hidden_task_its_session_can_cancel(
     session_id = _owned_session(db_uri)
     info = (await auth_client.get("/v1/info", headers=_headers())).json()
     assert info["session_timers"] is True
+    assert info["session_loops"] is True
     before = time.time()
     created = await auth_client.post(
         f"/v1/sessions/{session_id}/timers",
@@ -8074,6 +12845,13 @@ async def test_a_sub_agent_or_side_chat_timer_is_left_to_its_runner(
         "durable": False,
         "reason": "a sub-agent's or side chat's timers aren't saved",
     }
+    refused = await auth_client.post(
+        f"/v1/sessions/{child_id}/timers",
+        json={"seconds": 300, "repeat": True, "note": "check CI", "origin": "loop"},
+        headers=_headers(),
+    )
+    assert refused.status_code == 400, refused.text
+    assert "not supported in sub-agents or side chats" in refused.text
     assert SqlAlchemyScheduledTaskStore(db_uri).list(kinds=None) == []
 
 
@@ -8085,6 +12863,13 @@ async def test_a_sub_agent_or_side_chat_timer_is_left_to_its_runner(
         ({"seconds": -1}, "seconds must be non-negative"),
         ({"seconds": 119}, "saves timers of at least 120 seconds"),
         ({"seconds": 300, "every": 5}, "unknown timer fields: every"),
+        ({"seconds": 300, "origin": "cron"}, "origin must be 'loop'"),
+        ({"seconds": 300, "origin": "loop"}, "a loop needs a note"),
+        ({"seconds": 300, "note": "check CI", "origin": "loop"}, "repeat must be true"),
+        (
+            {"seconds": 604801, "repeat": True, "note": "check CI", "origin": "loop"},
+            "at most every 604800 seconds",
+        ),
     ],
 )
 async def test_timer_requests_are_checked_like_the_tools_arguments(
@@ -8133,13 +12918,28 @@ async def test_turning_timers_off_stops_new_ones_but_still_cancels_existing_ones
     _make_user(db_uri)
     session_id = _owned_session(db_uri)
     timers_url = f"/v1/sessions/{session_id}/timers"
-    on = _build_app(db_uri, tmp_path, persistent=True, timers=True)
+    on = _build_app(db_uri, tmp_path, persistent=True, timers=True, loops=True)
     async with _serve(on, mock_llm, tmp_path) as client:
         created = await client.post(timers_url, json={"seconds": 600}, headers=_headers())
-    assert created.status_code == 201, created.text
+        assert created.status_code == 201, created.text
+        loop_body = {"seconds": 600, "repeat": True, "note": "check CI", "origin": "loop"}
+        loop = await client.post(timers_url, json=loop_body, headers=_headers())
+        assert loop.status_code == 201, loop.text
+    timers_only = _build_app(db_uri, tmp_path, persistent=True, timers=True)
+    async with _serve(timers_only, mock_llm, tmp_path) as client:
+        info = (await client.get("/v1/info", headers=_headers())).json()
+        assert info["session_timers"] and info["session_loops"]
+        assert info["session_loop_creation"] is False
+        refused = await client.post(timers_url, json=loop_body, headers=_headers())
+        assert refused.status_code == 400
+        stopped = await client.delete(timers_url, params={"origin": "loop"}, headers=_headers())
+        assert stopped.json() == {"status": "cancelled", "timer_id": loop.json()["timer_id"]}
     timer_id = created.json()["timer_id"]
-    off = _build_app(db_uri, tmp_path, persistent=True, timers=False)
+    off = _build_app(db_uri, tmp_path, persistent=True, timers=False, loops=True)
     async with _serve(off, mock_llm, tmp_path) as client:
+        info = (await client.get("/v1/info", headers=_headers())).json()
+        assert info["session_loops"] is True
+        assert info["session_loop_creation"] is False
         refused = await client.post(timers_url, json={"seconds": 600}, headers=_headers())
         cancelled = await client.delete(f"{timers_url}/{timer_id}", headers=_headers())
     assert refused.status_code == 400, refused.text
@@ -8149,10 +12949,567 @@ async def test_turning_timers_off_stops_new_ones_but_still_cancels_existing_ones
     assert [task.id for task in tasks.list(kinds=("timer",))] == []
 
 
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+async def test_only_the_owners_timers_are_saved_on_the_server(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """A timer set in an editor's turn is declined, so the runner keeps it as that editor."""
+    session_id = _owned_session(db_uri)
+    _make_user(db_uri, "bob@example.com")
+    SqlAlchemyPermissionStore(db_uri).grant("bob@example.com", session_id, LEVEL_EDIT)
+    timers_url = f"/v1/sessions/{session_id}/timers"
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+
+    declined = await auth_client.post(
+        timers_url,
+        json={"seconds": 300, "created_by": "bob@example.com"},
+        headers=_headers("alice@example.com"),
+    )
+    assert declined.status_code == 200, declined.text
+    assert declined.json()["durable"] is False
+    assert store.list(kinds=("timer",)) == []
+
+    own = await auth_client.post(
+        timers_url,
+        json={"seconds": 300, "created_by": "alice@example.com"},
+        headers=_headers("alice@example.com"),
+    )
+    assert own.status_code == 201, own.text
+    unnamed = await auth_client.post(
+        timers_url, json={"seconds": 300}, headers=_headers("alice@example.com")
+    )
+    assert unnamed.status_code == 201, unnamed.text
+    assert len(store.list(kinds=("timer",))) == 2
+
+    bad_type = await auth_client.post(
+        timers_url, json={"seconds": 300, "created_by": 7}, headers=_headers("alice@example.com")
+    )
+    assert bad_type.status_code == 400, bad_type.text
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+async def test_a_loop_replaces_the_sessions_loop_and_any_editor_can_stop_it(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores.conversation_store import sqlalchemy_store as conversation_sql
+
+    session_id = _owned_session(db_uri)
+    SqlAlchemyConversationStore(db_uri).set_labels(session_id, {"unrelated": "leave alone"})
+    fetch_labels = conversation_sql._fetch_labels
+
+    def bounded_labels(*args: Any, **kwargs: Any) -> dict[str, str]:
+        labels = fetch_labels(*args, **kwargs)
+        assert "unrelated" not in labels
+        return labels
+
+    _make_user(db_uri, "bob@example.com")
+    SqlAlchemyPermissionStore(db_uri).grant("bob@example.com", session_id, LEVEL_EDIT)
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+
+    async def saved(body: dict[str, object], email: str = "alice@example.com") -> dict[str, Any]:
+        resp = await auth_client.post(
+            f"/v1/sessions/{session_id}/timers", json=body, headers=_headers(email)
+        )
+        assert resp.status_code == 201, resp.text
+        return resp.json()
+
+    async def stop(email: str = "alice@example.com", **params: str) -> httpx.Response:
+        with monkeypatch.context() as bounded_stop:
+            bounded_stop.setattr(conversation_sql, "_fetch_labels", bounded_labels)
+            return await auth_client.delete(
+                f"/v1/sessions/{session_id}/timers", params=params, headers=_headers(email)
+            )
+
+    # The composer's loop beside an agent's own timer: the name carries the origin, and a
+    # loop's prompt is what its firing sends visibly, where an agent's timer sends a hidden wake.
+    first = await saved({"seconds": 300, "repeat": True, "note": "check CI", "origin": "loop"})
+    agent_timer = await saved({"seconds": 600, "repeat": True})
+    assert first["replaced_timer_id"] is None
+    assert "replaced_timer_id" not in agent_timer
+    loop_task, agent_task = store.get(first["timer_id"]), store.get(agent_timer["timer_id"])
+    assert (loop_task.name, agent_task.name) == ("Loop: check CI", "Timer")
+    assert (loop_task.prompt, agent_task.prompt) == (
+        "check CI",
+        f"[System: timer {agent_timer['timer_id']} fired]",
+    )
+    # Every editor shares the same slot; replacement adopts the new creator.
+    second = await saved({"seconds": 120, "repeat": True, "note": "again", "origin": "loop"})
+    assert second["replaced_timer_id"] == first["timer_id"]
+    # The store hides a deleted task.
+    assert store.get(first["timer_id"]) is None
+    assert store.get(second["timer_id"]).state == "active"
+    bobs = await saved(
+        {"seconds": 300, "repeat": True, "note": "mine", "origin": "loop"}, "bob@example.com"
+    )
+    assert bobs["replaced_timer_id"] == second["timer_id"]
+    assert store.get(second["timer_id"]) is None
+    assert store.get(bobs["timer_id"]).user_id == "bob@example.com"
+    assert {task.id for task in store.list(kinds=("timer",))} == {
+        agent_timer["timer_id"],
+        bobs["timer_id"],
+    }
+    # Cleanup for an earlier first send must leave the replacement alone.
+    stale_cleanup = await auth_client.delete(
+        f"/v1/sessions/{session_id}/timers/{second['timer_id']}?origin=loop",
+        headers=_headers(),
+    )
+    assert stale_cleanup.status_code == 404, stale_cleanup.text
+    assert (await stop(origin="cron")).status_code == 400
+    assert (await stop()).status_code == 400
+    stopped = await stop(origin="loop")
+    assert stopped.status_code == 200, stopped.text
+    assert stopped.json() == {"timer_id": bobs["timer_id"], "status": "cancelled"}
+    assert (await stop("bob@example.com", origin="loop")).json() == {
+        "timer_id": None,
+        "status": "none",
+    }
+    # A loop the scheduler retired first, as it does once the session is superseded,
+    # is still one the session remembered: the reply says so, once.
+    third = await saved({"seconds": 300, "repeat": True, "note": "third", "origin": "loop"})
+    assert store.delete(third["timer_id"])
+    assert (await stop(origin="loop")).json() == {"timer_id": None, "status": "retired"}
+    assert (await stop(origin="loop")).json() == {"timer_id": None, "status": "none"}
+    assert [task.id for task in store.list(kinds=("timer",))] == [agent_timer["timer_id"]]
+    # A user without access to the session is refused as for every timer call, and a
+    # read-only collaborator can neither arm nor stop.
+    _make_user(db_uri, "carol@example.com")
+    assert (await stop("carol@example.com", origin="loop")).status_code == 404
+    _make_user(db_uri, "dave@example.com")
+    SqlAlchemyPermissionStore(db_uri).grant("dave@example.com", session_id, LEVEL_READ)
+    read_only = await auth_client.post(
+        f"/v1/sessions/{session_id}/timers",
+        json={"seconds": 300, "repeat": True, "note": "mine", "origin": "loop"},
+        headers=_headers("dave@example.com"),
+    )
+    assert read_only.status_code == 403, read_only.text
+    assert (await stop("dave@example.com", origin="loop")).status_code == 403
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize(
+    "level,cancel_status",
+    [
+        (None, 404),
+        (LEVEL_READ, 403),
+        (LEVEL_EDIT, 200),
+        (LEVEL_MANAGE, 200),
+        (LEVEL_OWNER, 200),
+    ],
+)
+async def test_session_access_controls_loop_cancellation(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    level: int | None,
+    cancel_status: int,
+) -> None:
+    """Loop management follows session access while ordinary timers remain creator-only."""
+    session_id = _owned_session(db_uri)
+    other_session = _owned_session(db_uri)
+    url = f"/v1/sessions/{session_id}/timers"
+    _make_user(db_uri, "bob@example.com")
+    if level is not None:
+        SqlAlchemyPermissionStore(db_uri).grant("bob@example.com", session_id, level)
+    loop = await auth_client.post(
+        url,
+        json={"seconds": 300, "repeat": True, "note": "check CI", "origin": "loop"},
+        headers=_headers(),
+    )
+    assert loop.status_code == 201, loop.text
+    timer_id = loop.json()["timer_id"]
+    ordinary = await auth_client.post(url, json={"seconds": 300}, headers=_headers())
+    assert ordinary.status_code == 201, ordinary.text
+    ordinary_id = ordinary.json()["timer_id"]
+    # Cleanup remains available after the creation flag is disabled.
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "automations_v2,session_timers"}
+    )
+    headers = _headers("bob@example.com")
+    # Even the creator's /loop-specific cancellation cannot cancel an ordinary timer.
+    refused = await auth_client.delete(f"{url}/{ordinary_id}?origin=loop", headers=_headers())
+    assert refused.status_code == 404, refused.text
+    cross_session = await auth_client.delete(
+        f"/v1/sessions/{other_session}/timers/{timer_id}?origin=loop", headers=_headers()
+    )
+    assert cross_session.status_code == 404, cross_session.text
+    ordinary_cancel = await auth_client.delete(f"{url}/{ordinary_id}", headers=headers)
+    assert ordinary_cancel.status_code == (404 if cancel_status == 200 else cancel_status)
+    stopped = await auth_client.delete(f"{url}/{timer_id}?origin=loop", headers=headers)
+    assert stopped.status_code == cancel_status, stopped.text
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    assert store.get(ordinary_id).state == "active"
+    labels = SqlAlchemyConversationStore(db_uri).get_conversation(session_id).labels
+    if cancel_status == 200:
+        assert store.get(timer_id) is None
+        assert LOOP_TIMER_LABEL_KEY not in labels
+    else:
+        assert store.get(timer_id).state == "active"
+        assert labels[LOOP_TIMER_LABEL_KEY] == timer_id
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+async def test_replacement_keeps_named_candidate_when_commit_ack_and_read_fail(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = _owned_session(db_uri)
+    url = f"/v1/sessions/{session_id}/timers"
+    body = {"seconds": 300, "repeat": True, "note": "check CI", "origin": "loop"}
+    first = (await auth_client.post(url, json=body, headers=_headers())).json()["timer_id"]
+    arm_loop = SqlAlchemyConversationStore.arm_loop
+    reads = []
+
+    def lose_ack(self: Any, *args: Any) -> str | None:
+        arm_loop(self, *args)
+        raise RuntimeError("commit acknowledgement lost")
+
+    def fail_read(self: Any, session_id: str, keys: tuple[str, ...]) -> dict[str, str]:
+        reads.append(keys)
+        raise RuntimeError("slot read failed")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(SqlAlchemyConversationStore, "arm_loop", lose_ack)
+        failure.setattr(SqlAlchemyConversationStore, "get_labels", fail_read)
+        with pytest.raises(RuntimeError, match="slot read failed"):
+            await auth_client.post(url, json=body, headers=_headers())
+    assert reads == [(LOOP_TIMER_LABEL_KEY,)]
+    named = SqlAlchemyConversationStore(db_uri).get_conversation(session_id).labels
+    second = named[LOOP_TIMER_LABEL_KEY]
+    assert second != first
+    assert SqlAlchemyScheduledTaskStore(db_uri).get(second).state == "paused"
+    stopped = await auth_client.delete(url, params={"origin": "loop"}, headers=_headers())
+    assert stopped.json() == {"timer_id": second, "status": "cancelled"}
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+async def test_a_loop_the_session_cannot_record_is_not_saved(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A loop the session can't point at could never be stopped, so a failed record undoes it."""
+    session_id = _owned_session(db_uri)
+
+    def refuse(*args: object, **kwargs: object) -> str | None:
+        raise RuntimeError("label store down")
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "arm_loop", refuse)
+    # The test transport surfaces the server's error directly.
+    with pytest.raises(RuntimeError, match="label store down"):
+        await auth_client.post(
+            f"/v1/sessions/{session_id}/timers",
+            json={"seconds": 300, "repeat": True, "note": "check CI", "origin": "loop"},
+            headers=_headers(),
+        )
+    assert SqlAlchemyScheduledTaskStore(db_uri).list(kinds=("timer",)) == []
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize(
+    "failure", ["retiring the replaced loop", "retiring the stopped loop", "the swap's await"]
+)
+async def test_a_loop_a_failed_replace_or_stop_leaves_behind_is_one_the_session_no_longer_names(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """Once the label has moved the arm or stop has happened, and the reply says so even
+    when retiring the old loop's timer fails: the session no longer names that timer, so
+    a stop never finds it and its next firing retires it (``test_claimed_fire``)."""
+    session_id = _owned_session(db_uri)
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    label = LOOP_TIMER_LABEL_KEY
+
+    async def arm(note: str) -> httpx.Response:
+        return await auth_client.post(
+            f"/v1/sessions/{session_id}/timers",
+            json={"seconds": 300, "repeat": True, "note": note, "origin": "loop"},
+            headers=_headers(),
+        )
+
+    async def stop() -> httpx.Response:
+        return await auth_client.delete(
+            f"/v1/sessions/{session_id}/timers", params={"origin": "loop"}, headers=_headers()
+        )
+
+    first = (await arm("check CI")).json()["timer_id"]
+    assert conversations.get_conversation(session_id).labels[label] == first
+
+    def refuse_delete(self: object, task_id: str) -> bool:
+        raise RuntimeError("task store down")
+
+    if failure == "the swap's await":
+        real_swap = SqlAlchemyConversationStore.arm_loop
+
+        def swap_then_cancel(self: Any, *args: Any, **kwargs: Any) -> str | None:
+            # Cancelling the await doesn't stop the thread: the swap commits regardless.
+            real_swap(self, *args, **kwargs)
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(SqlAlchemyConversationStore, "arm_loop", swap_then_cancel)
+        # The app answers a request cancelled mid-flight with 499, client closed request.
+        assert (await arm("again")).status_code == 499
+        # The swap committed but activation was interrupted. The paused candidate
+        # cannot fire, and stop can still find and remove it.
+        named = conversations.get_conversation(session_id).labels.get(label)
+        assert named not in (None, first) and store.get(named).state == "paused"
+        expected_stop = {"timer_id": named, "status": "cancelled"}
+    elif failure == "retiring the replaced loop":
+        monkeypatch.setattr(SqlAlchemyScheduledTaskStore, "delete", refuse_delete)
+        armed = await arm("again")
+        # The new loop is armed and named, so the arm succeeded and says what it replaced.
+        assert armed.status_code == 201, armed.text
+        assert armed.json()["replaced_timer_id"] == first
+        named = conversations.get_conversation(session_id).labels.get(label)
+        assert named == armed.json()["timer_id"] and store.get(named).state == "active"
+        expected_stop = {"timer_id": named, "status": "cancelled"}
+    else:
+        monkeypatch.setattr(SqlAlchemyScheduledTaskStore, "delete", refuse_delete)
+        # The label no longer names the loop, so it is stopped: its firings never send.
+        assert (await stop()).json() == {"timer_id": first, "status": "cancelled"}
+        assert label not in conversations.get_conversation(session_id).labels
+        expected_stop = {"timer_id": None, "status": "none"}
+    # The first loop's timer row is still active, but only its next firing will see it.
+    assert store.get(first).state == "active"
+    monkeypatch.undo()
+    assert (await stop()).json() == expected_stop
+    assert store.get(first).state == "active"
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize(
+    "legacy_labels", [False, True], ids=["current-snapshot", "legacy-snapshot"]
+)
+async def test_a_loops_label_stays_on_the_server_and_goes_when_the_loop_does(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy_labels: bool,
+) -> None:
+    """Loop labels stay internal, including when /clear copies a legacy snapshot.
+    Cancellation removes them; failed cleanup must not prevent a native redirect.
+    """
+    session_id = _owned_session(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    label = LOOP_TIMER_LABEL_KEY
+
+    async def arm() -> str:
+        resp = await auth_client.post(
+            f"/v1/sessions/{session_id}/timers",
+            json={"seconds": 300, "repeat": True, "note": "check CI", "origin": "loop"},
+            headers=_headers(),
+        )
+        assert resp.status_code == 201, resp.text
+        return resp.json()["timer_id"]
+
+    first = await arm()
+    assert conversations.get_conversation(session_id).labels[label] == first
+    snapshot = (await auth_client.get(f"/v1/sessions/{session_id}", headers=_headers())).json()
+    assert not [key for key in snapshot["labels"] if key.startswith("omnigent.loop_timer.")]
+    # Older servers expose loop labels that native /clear copies into its replacement.
+    copied_labels = {**snapshot["labels"], "topic": "CI"}
+    if legacy_labels:
+        copied_labels.update({label: first, LOOP_TIMER_SUPERSEDED_LABEL_KEY: "1"})
+    replacement = await auth_client.post(
+        "/v1/sessions",
+        json={"agent_id": snapshot["agent_id"], "labels": copied_labels},
+        headers=_headers(),
+    )
+    assert replacement.status_code == 201, replacement.text
+    replacement_labels = conversations.get_conversation(replacement.json()["id"]).labels
+    assert replacement_labels["topic"] == "CI"
+    assert not [key for key in replacement_labels if key.startswith("omnigent.loop_timer.")]
+
+    # Cancelled by id, as the composer does after a refused first run.
+    cancelled = await auth_client.delete(
+        f"/v1/sessions/{session_id}/timers/{first}", headers=_headers()
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    assert label not in conversations.get_conversation(session_id).labels
+
+    # Superseded, as /clear and /rewind leave a session: its viewers follow the new one,
+    # so the session is marked and its loop's next firing retires it (test_claimed_fire).
+    second = await arm()
+    redirects: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        routes_events,
+        "_publish_session_superseded",
+        lambda source, target: redirects.append((source, target)),
+    )
+
+    async def supersede() -> httpx.Response:
+        return await auth_client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "external_session_superseded",
+                "data": {"target_conversation_id": replacement.json()["id"]},
+            },
+            headers=_headers(),
+        )
+
+    set_labels = SqlAlchemyConversationStore.set_labels
+
+    def lose_the_mark(
+        self: SqlAlchemyConversationStore, conversation_id: str, updates: dict[str, str]
+    ) -> None:
+        if LOOP_TIMER_SUPERSEDED_LABEL_KEY in updates:
+            raise RuntimeError("label store down")
+        set_labels(self, conversation_id, updates)
+
+    # Cleanup fails, but the completed native move still redirects its viewers.
+    with monkeypatch.context() as store_down:
+        store_down.setattr(SqlAlchemyConversationStore, "set_labels", lose_the_mark)
+        moved = await supersede()
+        assert moved.status_code == 202, moved.text
+    labels = conversations.get_conversation(session_id).labels
+    assert (redirects, labels.get(label)) == ([(session_id, replacement.json()["id"])], second)
+    assert LOOP_TIMER_SUPERSEDED_LABEL_KEY not in labels
+
+    # A later duplicate report can finish cleanup without changing the redirect.
+    superseded = await supersede()
+    assert superseded.status_code == 202, superseded.text
+    assert redirects == [(session_id, replacement.json()["id"])] * 2
+    assert LOOP_TIMER_SUPERSEDED_LABEL_KEY in conversations.get_conversation(session_id).labels
+    snapshot = (await auth_client.get(f"/v1/sessions/{session_id}", headers=_headers())).json()
+    assert not [key for key in snapshot["labels"] if key.startswith("omnigent.loop_timer.")]
+    # No new loop arms here, and the refusal says where to run it instead.
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    refused = await auth_client.post(
+        f"/v1/sessions/{session_id}/timers",
+        json={"seconds": 300, "repeat": True, "note": "again", "origin": "loop"},
+        headers=_headers(),
+    )
+    assert refused.status_code == 400 and "continued in a new session" in refused.text
+    assert [task.id for task in tasks.list(kinds=("timer",))] == [second]
+    # The agent's own timers are not loops, and the earlier loop can still be stopped.
+    agent_timer = await auth_client.post(
+        f"/v1/sessions/{session_id}/timers", json={"seconds": 300}, headers=_headers()
+    )
+    assert agent_timer.status_code == 201, agent_timer.text
+    stopped = await auth_client.delete(
+        f"/v1/sessions/{session_id}/timers", params={"origin": "loop"}, headers=_headers()
+    )
+    assert stopped.json() == {"timer_id": second, "status": "cancelled"}
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize("replacing", [False, True])
+async def test_supersession_fences_an_in_flight_loop_arm(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    replacing: bool,
+) -> None:
+    """An arm that saved its timer, then swapped the label only after ``/clear`` or
+    ``/rewind`` superseded the session, must not leave a loop ticking where its viewers
+    no longer are: the arm is refused and undone, whether or not it was replacing one."""
+    session_id = _owned_session(db_uri)
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    url = f"/v1/sessions/{session_id}/timers"
+    body = {"seconds": 300, "repeat": True, "note": "check CI", "origin": "loop"}
+    earlier = None
+    if replacing:
+        earlier = (await auth_client.post(url, json=body, headers=_headers())).json()["timer_id"]
+
+    at_swap, superseded = threading.Event(), threading.Event()
+    real_swap = SqlAlchemyConversationStore.arm_loop
+
+    def paused_swap(self: Any, *args: Any, **kwargs: Any) -> str | None:
+        at_swap.set()
+        assert superseded.wait(10)
+        return real_swap(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "arm_loop", paused_swap)
+    arming = asyncio.create_task(auth_client.post(url, json=body, headers=_headers()))
+    try:
+        assert await asyncio.to_thread(at_swap.wait, 10)
+        candidate = next(task for task in tasks.list(kinds=("timer",)) if task.id != earlier)
+        assert candidate.state == "paused"
+        assert (
+            tasks.claim_scheduled_run(
+                candidate,
+                now=candidate.next_run_at,
+                next_run_at=None,
+                host_id=None,
+                lease_seconds=60,
+            )
+            is None
+        )
+        moved = await auth_client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "external_session_superseded",
+                "data": {"target_conversation_id": uuid.uuid4().hex},
+            },
+            headers=_headers(),
+        )
+        assert moved.status_code == 202, moved.text
+    finally:
+        superseded.set()
+    refused = await arming
+
+    assert refused.status_code == 400 and "continued in a new session" in refused.text
+    labels = conversations.get_conversation(session_id).labels
+    assert LOOP_TIMER_SUPERSEDED_LABEL_KEY in labels
+    # The refused arm never swapped the pointer. The fence retires the old task.
+    assert labels.get(LOOP_TIMER_LABEL_KEY) == earlier
+    assert [task.id for task in tasks.list(kinds=("timer",))] == ([earlier] if replacing else [])
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize("second_user", ["alice@example.com", "bob@example.com"])
+async def test_loops_armed_at_once_in_one_session_leave_one_running(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    second_user: str,
+) -> None:
+    """Concurrent arms share one slot, whether from the same or different editors."""
+    session_id = _owned_session(db_uri)
+    _make_user(db_uri, "bob@example.com")
+    SqlAlchemyPermissionStore(db_uri).grant("bob@example.com", session_id, LEVEL_EDIT)
+    barrier = threading.Barrier(2)
+    original = SqlAlchemyConversationStore.arm_loop
+    created_ids: set[str] = set()
+
+    def overlap(self: Any, *args: Any, **kwargs: Any) -> str | None:
+        created_ids.add(args[1])
+        barrier.wait(10)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "arm_loop", overlap)
+    responses = await asyncio.gather(
+        *(
+            auth_client.post(
+                f"/v1/sessions/{session_id}/timers",
+                json={"seconds": 300, "repeat": True, "note": note, "origin": "loop"},
+                headers=_headers(user),
+            )
+            for note, user in (("a", "alice@example.com"), ("b", second_user))
+        )
+    )
+    assert all(resp.status_code in (201, 409) for resp in responses)
+    saved = [resp.json() for resp in responses if resp.status_code == 201]
+    assert saved
+    running = {task.id for task in SqlAlchemyScheduledTaskStore(db_uri).list(kinds=("timer",))}
+    assert len(running) == 1 and running < created_ids
+    assert running <= {reply["timer_id"] for reply in saved}
+    assert created_ids - running <= {reply["replaced_timer_id"] for reply in saved}
+
+
 async def test_the_automations_gate_does_not_hide_timers(
     db_uri: str, tmp_path: Path, mock_llm: ControllableMockClient, runtime_init: None
 ) -> None:
-    app = _build_app(db_uri, tmp_path, persistent=True, timers=True, automations=lambda: False)
+    app = _build_app(
+        db_uri, tmp_path, persistent=True, timers=True, loops=True, automations=lambda: False
+    )
     _make_user(db_uri)
     session_id = _owned_session(db_uri)
     async with _serve(app, mock_llm, tmp_path) as client:
@@ -8162,7 +13519,92 @@ async def test_the_automations_gate_does_not_hide_timers(
             f"/v1/sessions/{session_id}/timers", json={"seconds": 300}, headers=_headers()
         )
         assert created.status_code == 201, created.text
+        looped = await client.post(
+            f"/v1/sessions/{session_id}/timers",
+            json={"seconds": 300, "repeat": True, "note": "check CI", "origin": "loop"},
+            headers=_headers(),
+        )
+        assert looped.status_code == 201, looped.text
+        stopped = await client.delete(
+            f"/v1/sessions/{session_id}/timers", params={"origin": "loop"}, headers=_headers()
+        )
+        assert stopped.json() == {"timer_id": looped.json()["timer_id"], "status": "cancelled"}
         cancelled = await client.delete(
             f"/v1/sessions/{session_id}/timers/{created.json()['timer_id']}", headers=_headers()
         )
         assert cancelled.status_code == 200, cancelled.text
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize("committed", [False, True, "domain-error"])
+@pytest.mark.parametrize("cancel_save", [False, True])
+async def test_uncertain_loop_activation_is_reported_and_can_be_stopped(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    committed: bool | str,
+    cancel_save: bool,
+) -> None:
+    session_id = _owned_session(db_uri)
+    url = f"/v1/sessions/{session_id}/timers"
+    update = SqlAlchemyScheduledTaskStore.update
+    create = SqlAlchemyScheduledTaskStore.create
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked_create(self: Any, **fields: Any) -> Any:
+        entered.set()
+        assert release.wait(5)
+        return create(self, **fields)
+
+    def unavailable(self: Any, timer_id: str, **kwargs: Any) -> Any:
+        if kwargs.get("state") == "active":
+            if committed == "domain-error":
+                from omnigent.errors import ErrorCode, OmnigentError
+
+                raise OmnigentError("Activation refused", code=ErrorCode.INVALID_INPUT)
+            if committed:
+                update(self, timer_id, **kwargs)
+            raise RuntimeError("activation acknowledgement unavailable")
+        return update(self, timer_id, **kwargs)
+
+    with monkeypatch.context() as failure:
+        failure.setattr(SqlAlchemyScheduledTaskStore, "update", unavailable)
+        if cancel_save:
+            failure.setattr(SqlAlchemyScheduledTaskStore, "create", blocked_create)
+        pending = asyncio.create_task(
+            auth_client.post(
+                url,
+                json={"seconds": 300, "repeat": True, "note": "check CI", "origin": "loop"},
+                headers=_headers(),
+            )
+        )
+        if cancel_save:
+            try:
+                assert await asyncio.to_thread(entered.wait, 2)
+                pending.cancel()
+                await asyncio.wait([pending], timeout=0.1)
+                assert not pending.done()
+            finally:
+                release.set()
+            with pytest.raises(asyncio.CancelledError) as cancelled:
+                await pending
+            assert cancelled.value.__cause__ is None
+        else:
+            response = await pending
+    if cancel_save or committed == "domain-error":
+        if not cancel_save:
+            assert response.status_code == 400, response.text
+            assert "Activation refused" in response.text
+        timer_id = SqlAlchemyConversationStore(db_uri).get_labels(
+            session_id, (LOOP_TIMER_LABEL_KEY,)
+        )[LOOP_TIMER_LABEL_KEY]
+    else:
+        assert response.status_code == 202, response.text
+        assert response.json()["status"] == "unknown"
+        timer_id = response.json()["timer_id"]
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    assert tasks.get(timer_id).state == ("active" if committed is True else "paused")
+    stopped = await auth_client.delete(url, params={"origin": "loop"}, headers=_headers())
+    assert stopped.json() == {"timer_id": timer_id, "status": "cancelled"}
+    assert tasks.get(timer_id) is None

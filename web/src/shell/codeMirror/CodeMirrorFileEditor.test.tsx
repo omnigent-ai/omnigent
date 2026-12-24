@@ -126,6 +126,33 @@ afterEach(() => {
 });
 
 describe("CodeMirrorFileEditor saving", () => {
+  it("saves a pending same-path edit to the session it was made in", async () => {
+    const saveA = vi.fn().mockResolvedValue(undefined);
+    const saveB = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(writeHook.useWriteFileContent).mockImplementation(
+      (session) =>
+        ({
+          isPending: false,
+          isError: false,
+          isSuccess: false,
+          reset: vi.fn(),
+          mutateAsync: session === "session-a" ? saveA : saveB,
+        }) as unknown as ReturnType<typeof writeHook.useWriteFileContent>,
+    );
+    const contentB = "const gamma = 3;\n";
+    const { view, rerender } = renderEditor({ conversationId: "session-a" });
+    const editorA = view();
+    type(editorA, 0, "mine ");
+    rerender({ conversationId: "session-b", content: contentB });
+    await advance(1000);
+
+    expect(saveA).toHaveBeenCalledExactlyOnceWith({ path: PATH, content: `mine ${SOURCE}` });
+    expect(saveB).not.toHaveBeenCalled();
+    // Session B gets a fresh editor holding its own content.
+    expect(view()).not.toBe(editorA);
+    expect(view().state.doc.toString()).toBe(contentB);
+  });
+
   it("saves an edit after a pause", async () => {
     const { view } = renderEditor();
     expect(view().contentDOM).not.toHaveAttribute("aria-readonly", "true");
@@ -236,6 +263,14 @@ describe("CodeMirrorFileEditor saving", () => {
       available: false,
       reason: TRUNCATED_READ_ONLY_REASON,
     });
+    truncated.unmount();
+
+    const locked = renderEditor({ lockedReason: "A comment is being written." });
+    expect(locked.view().contentDOM).toHaveAttribute("aria-readonly", "true");
+    expect(deleteLines()?.availability).toEqual({
+      available: false,
+      reason: "A comment is being written.",
+    });
     await advance(3000);
     expect(mutateAsync).not.toHaveBeenCalled();
   });
@@ -290,6 +325,24 @@ describe("CodeMirrorFileEditor editing keys and comments", () => {
     act(() => view().dispatch({ selection: { anchor: 0 } }));
     fireEvent.keyDown(view().contentDOM, { key: "Tab" });
     expect(view().state.doc.line(1).text).toMatch(/^\s+const alpha/);
+  });
+
+  it("does not offer new comments without edit access", () => {
+    vi.mocked(permissions.useCanEdit).mockReturnValue(false);
+    const { view } = renderEditor({
+      commentOptions: {
+        comments: [],
+        activeSelection: null,
+        onSetActiveSelection: () => {},
+        canComment: true,
+      },
+    });
+    act(() => view().dispatch({ selection: { anchor: 0, head: 5 } }));
+    expect(
+      Object.values(usePaletteCommandsStore.getState().groups).filter(
+        (group) => group.heading === "Selection",
+      ),
+    ).toHaveLength(0);
   });
 
   it("pauses new comments while there are unsaved edits", () => {

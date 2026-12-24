@@ -8,8 +8,10 @@ live in one place and can't drift if new modes are added.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 
 import httpx
+import pytest
 
 
 def make_failing_client(mode: str) -> type:
@@ -71,3 +73,23 @@ def make_verdict_client(verdict: dict[str, object]) -> type:
             return httpx.Response(200, text=body, request=httpx.Request("POST", url))
 
     return _VerdictHttpxClient
+
+
+def route_policy_client_to(
+    monkeypatch: pytest.MonkeyPatch, handler: Callable[[httpx.Request], httpx.Response]
+) -> None:
+    """
+    Send the hook's real ``httpx.Client`` traffic to ``handler`` instead of the network.
+
+    Unlike the stubs above, requests are serialized by httpx as in production, so
+    encoding failures and oversized bodies are exercised.
+
+    :param monkeypatch: pytest monkeypatch fixture.
+    :param handler: Answers each request, e.g. returns ``httpx.Response(200, ...)``.
+    """
+    real_client = httpx.Client
+
+    def client_factory(**kwargs: object) -> httpx.Client:
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", client_factory)

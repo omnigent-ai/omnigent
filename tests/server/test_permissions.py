@@ -301,6 +301,68 @@ def test_mismatched_preloaded_conversation_is_never_authoritative(
     assert conv_store.read_ids == []
 
 
+@pytest.mark.parametrize(
+    "requested_id",
+    [
+        "123456789abc4def8123456789abcdef",
+        "123456789ABC4DEF8123456789ABCDEF",
+        "12345678-9abc-4def-8123-456789abcdef",
+        "12345678-9ABC-4DEF-8123-456789ABCDEF",
+        "conv_123456789abc4def8123456789abcdef",
+    ],
+)
+@pytest.mark.parametrize("grant", [True, False])
+def test_preloaded_session_id_spellings_preserve_grants(
+    requested_id: str,
+    grant: bool,
+    perm_store: _StubPermissionStore,
+    conv_store: _StubConversationStore,
+) -> None:
+    stored_id = "123456789abc4def8123456789abcdef"
+    conversation = _make_conversation(stored_id)
+    if grant:
+        perm_store.add_grant("editor@example.com", stored_id, LEVEL_EDIT)
+    assert (
+        check_session_access(
+            "editor@example.com",
+            requested_id,
+            LEVEL_EDIT,
+            perm_store,
+            conv_store,
+            conversation=conversation,  # type: ignore[arg-type]
+        )
+        is grant
+    )
+    assert conv_store.read_ids == []
+
+
+@pytest.mark.parametrize(
+    "requested_id",
+    [
+        "876543219abc4def8123456789abcdef",
+        "not-a-session-id",
+        "",
+        "123456789",
+    ],
+)
+def test_preloaded_session_id_rejects_different_values(
+    requested_id: str,
+    perm_store: _StubPermissionStore,
+    conv_store: _StubConversationStore,
+) -> None:
+    conversation = _make_conversation("123456789abc4def8123456789abcdef")
+    perm_store.add_admin("admin@example.com")
+    assert not check_session_access(
+        "admin@example.com",
+        requested_id,
+        LEVEL_EDIT,
+        perm_store,
+        conv_store,
+        conversation=conversation,  # type: ignore[arg-type]
+    )
+    assert conv_store.read_ids == []
+
+
 # ── 3. Unauthenticated (user_id=None) -> deny ───────────────────
 
 
@@ -599,6 +661,58 @@ def test_nested_sub_agent_delegates_to_root(
         "If False, the recursive delegation does not traverse "
         "multiple parent levels."
     )
+
+
+@pytest.mark.parametrize(("max_ancestors", "allowed"), [(None, True), (3, True), (2, False)])
+def test_a_parent_walk_longer_than_max_ancestors_is_denied(
+    perm_store: _StubPermissionStore,
+    conv_store: _StubConversationStore,
+    max_ancestors: int | None,
+    allowed: bool,
+) -> None:
+    """A bounded walk reaches a root within its limit and denies one past it."""
+    conv_store.add(_make_conversation("conv_root"))
+    conv_store.add(
+        _make_conversation("conv_child", kind="sub_agent", parent_conversation_id="conv_root")
+    )
+    conv_store.add(
+        _make_conversation(
+            "conv_grandchild", kind="sub_agent", parent_conversation_id="conv_child"
+        )
+    )
+    perm_store.add_grant("alice@example.com", "conv_root", LEVEL_EDIT)
+
+    result = check_session_access(
+        user_id="alice@example.com",
+        conversation_id="conv_grandchild",
+        required_level=LEVEL_READ,
+        permission_store=perm_store,  # type: ignore[arg-type]
+        conversation_store=conv_store,  # type: ignore[arg-type]
+        max_ancestors=max_ancestors,
+    )
+
+    assert result is allowed
+
+
+def test_a_bounded_parent_walk_denies_a_cycle(
+    perm_store: _StubPermissionStore,
+    conv_store: _StubConversationStore,
+) -> None:
+    """Two sessions naming each other as parent deny instead of looping."""
+    conv_store.add(_make_conversation("conv_a", kind="sub_agent", parent_conversation_id="conv_b"))
+    conv_store.add(_make_conversation("conv_b", kind="sub_agent", parent_conversation_id="conv_a"))
+    perm_store.add_grant("alice@example.com", "conv_a", LEVEL_EDIT)
+
+    result = check_session_access(
+        user_id="alice@example.com",
+        conversation_id="conv_a",
+        required_level=LEVEL_READ,
+        permission_store=perm_store,  # type: ignore[arg-type]
+        conversation_store=conv_store,  # type: ignore[arg-type]
+        max_ancestors=32,
+    )
+
+    assert result is False
 
 
 def test_nested_sub_agent_denied_when_root_insufficient(
@@ -914,6 +1028,47 @@ def test_header_mode_rejects_reserved_names(reserved_name: str) -> None:
     assert result is None, (
         f"Reserved name {reserved_name!r} should be rejected (return None), but got {result!r}."
     )
+
+
+# ── Canonical grantee IDs ────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("oidc", "alice@example.com"),
+        ("accounts", "alice@example.com"),
+        ("header", "Alice@Example.com"),
+    ],
+)
+def test_canonical_grantee_id_matches_how_each_mode_signs_in(source: str, expected: str) -> None:
+    """A typed grantee is lowercased only where sign-in lowercases identities."""
+    from omnigent.server.auth import UnifiedAuthProvider, canonical_grantee_id
+
+    provider = UnifiedAuthProvider(source=source, local_single_user=False)
+
+    assert canonical_grantee_id(provider, "  Alice@Example.com ") == expected
+
+
+@pytest.mark.parametrize("source", ["oidc", "accounts"])
+def test_canonical_grantee_id_keeps_the_machine_subject_case(
+    source: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The machine client signs in as its exact subject, so only that spelling keeps case."""
+    from omnigent.server.auth import UnifiedAuthProvider, canonical_grantee_id
+
+    monkeypatch.setenv("OMNIGENT_MACHINE_SUB", "BuildBot")
+    provider = UnifiedAuthProvider(source=source, local_single_user=False)
+
+    assert canonical_grantee_id(provider, " BuildBot ") == "BuildBot"
+    assert canonical_grantee_id(provider, "BUILDBOT") == "buildbot"
+
+
+def test_canonical_grantee_id_only_trims_without_a_provider() -> None:
+    """With auth off there is no sign-in to match, so only outer space goes."""
+    from omnigent.server.auth import canonical_grantee_id
+
+    assert canonical_grantee_id(None, " Alice ") == "Alice"
 
 
 # ── resolved_allows / resolved_level (in-memory policy) ──────────────

@@ -29,6 +29,12 @@ class FileSearchMode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     FILE_SEARCH_MODE_FUZZY: _ClassVar[FileSearchMode]
     FILE_SEARCH_MODE_SUBSTRING: _ClassVar[FileSearchMode]
 
+class FileSearchSource(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    FILE_SEARCH_SOURCE_UNSPECIFIED: _ClassVar[FileSearchSource]
+    FILE_SEARCH_SOURCE_GIT_INDEX: _ClassVar[FileSearchSource]
+    FILE_SEARCH_SOURCE_WORKING_TREE: _ClassVar[FileSearchSource]
+
 class SearchOrder(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     SEARCH_ORDER_UNSPECIFIED: _ClassVar[SearchOrder]
@@ -69,6 +75,26 @@ class ComparisonField(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     COMPARISON_FIELD_HEAD: _ClassVar[ComparisonField]
     COMPARISON_FIELD_BOTH: _ClassVar[ComparisonField]
 
+class CapturePhase(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    CAPTURE_PHASE_UNSPECIFIED: _ClassVar[CapturePhase]
+    CAPTURE_PHASE_QUEUED: _ClassVar[CapturePhase]
+    CAPTURE_PHASE_READING_HEAD: _ClassVar[CapturePhase]
+    CAPTURE_PHASE_SCANNING: _ClassVar[CapturePhase]
+    CAPTURE_PHASE_RECORDING: _ClassVar[CapturePhase]
+    CAPTURE_PHASE_PUBLISHING: _ClassVar[CapturePhase]
+    CAPTURE_PHASE_DONE: _ClassVar[CapturePhase]
+    CAPTURE_PHASE_FAILED: _ClassVar[CapturePhase]
+
+class CaptureProblem(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    CAPTURE_PROBLEM_UNSPECIFIED: _ClassVar[CaptureProblem]
+    CAPTURE_PROBLEM_UNAVAILABLE: _ClassVar[CaptureProblem]
+    CAPTURE_PROBLEM_TIMED_OUT: _ClassVar[CaptureProblem]
+    CAPTURE_PROBLEM_GIT_FAILED: _ClassVar[CaptureProblem]
+    CAPTURE_PROBLEM_NOT_A_REPOSITORY: _ClassVar[CaptureProblem]
+    CAPTURE_PROBLEM_BUSY: _ClassVar[CaptureProblem]
+
 class ChangeStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     CHANGE_STATUS_UNSPECIFIED: _ClassVar[ChangeStatus]
@@ -91,6 +117,12 @@ class ChangedFileProblem(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     CHANGED_FILE_PROBLEM_FILTERED: _ClassVar[ChangedFileProblem]
     CHANGED_FILE_PROBLEM_MISSING_OBJECT: _ClassVar[ChangedFileProblem]
 
+class NestedRepositoryHandling(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    NESTED_REPOSITORY_HANDLING_UNSPECIFIED: _ClassVar[NestedRepositoryHandling]
+    NESTED_REPOSITORY_HANDLING_AS_GITLINK: _ClassVar[NestedRepositoryHandling]
+    NESTED_REPOSITORY_HANDLING_AS_MULTIPLE_REPOSITORIES: _ClassVar[NestedRepositoryHandling]
+
 class RepositoryContextProblem(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     REPOSITORY_CONTEXT_PROBLEM_UNSPECIFIED: _ClassVar[RepositoryContextProblem]
@@ -108,6 +140,14 @@ class PushUnresolved(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     PUSH_UNRESOLVED_PUSH_URL: _ClassVar[PushUnresolved]
     PUSH_UNRESOLVED_PUSH_DEFAULT: _ClassVar[PushUnresolved]
 
+class PullRequestListField(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    PULL_REQUEST_LIST_FIELD_UNSPECIFIED: _ClassVar[PullRequestListField]
+    PULL_REQUEST_LIST_FIELD_TITLE: _ClassVar[PullRequestListField]
+    PULL_REQUEST_LIST_FIELD_AUTHOR: _ClassVar[PullRequestListField]
+    PULL_REQUEST_LIST_FIELD_REVIEWERS: _ClassVar[PullRequestListField]
+    PULL_REQUEST_LIST_FIELD_LABELS: _ClassVar[PullRequestListField]
+
 class CompletionKind(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     COMPLETION_KIND_UNSPECIFIED: _ClassVar[CompletionKind]
@@ -122,6 +162,9 @@ CONTENT_ENCODING_BINARY: ContentEncoding
 FILE_SEARCH_MODE_UNSPECIFIED: FileSearchMode
 FILE_SEARCH_MODE_FUZZY: FileSearchMode
 FILE_SEARCH_MODE_SUBSTRING: FileSearchMode
+FILE_SEARCH_SOURCE_UNSPECIFIED: FileSearchSource
+FILE_SEARCH_SOURCE_GIT_INDEX: FileSearchSource
+FILE_SEARCH_SOURCE_WORKING_TREE: FileSearchSource
 SEARCH_ORDER_UNSPECIFIED: SearchOrder
 SEARCH_ORDER_WALK: SearchOrder
 SEARCH_ORDER_PRIORITY: SearchOrder
@@ -150,6 +193,20 @@ COMPARISON_FIELD_UNSPECIFIED: ComparisonField
 COMPARISON_FIELD_BASE: ComparisonField
 COMPARISON_FIELD_HEAD: ComparisonField
 COMPARISON_FIELD_BOTH: ComparisonField
+CAPTURE_PHASE_UNSPECIFIED: CapturePhase
+CAPTURE_PHASE_QUEUED: CapturePhase
+CAPTURE_PHASE_READING_HEAD: CapturePhase
+CAPTURE_PHASE_SCANNING: CapturePhase
+CAPTURE_PHASE_RECORDING: CapturePhase
+CAPTURE_PHASE_PUBLISHING: CapturePhase
+CAPTURE_PHASE_DONE: CapturePhase
+CAPTURE_PHASE_FAILED: CapturePhase
+CAPTURE_PROBLEM_UNSPECIFIED: CaptureProblem
+CAPTURE_PROBLEM_UNAVAILABLE: CaptureProblem
+CAPTURE_PROBLEM_TIMED_OUT: CaptureProblem
+CAPTURE_PROBLEM_GIT_FAILED: CaptureProblem
+CAPTURE_PROBLEM_NOT_A_REPOSITORY: CaptureProblem
+CAPTURE_PROBLEM_BUSY: CaptureProblem
 CHANGE_STATUS_UNSPECIFIED: ChangeStatus
 CHANGE_STATUS_ADDED: ChangeStatus
 CHANGE_STATUS_MODIFIED: ChangeStatus
@@ -163,6 +220,9 @@ GIT_ENTRY_KIND_SUBMODULE: GitEntryKind
 CHANGED_FILE_PROBLEM_UNSPECIFIED: ChangedFileProblem
 CHANGED_FILE_PROBLEM_FILTERED: ChangedFileProblem
 CHANGED_FILE_PROBLEM_MISSING_OBJECT: ChangedFileProblem
+NESTED_REPOSITORY_HANDLING_UNSPECIFIED: NestedRepositoryHandling
+NESTED_REPOSITORY_HANDLING_AS_GITLINK: NestedRepositoryHandling
+NESTED_REPOSITORY_HANDLING_AS_MULTIPLE_REPOSITORIES: NestedRepositoryHandling
 REPOSITORY_CONTEXT_PROBLEM_UNSPECIFIED: RepositoryContextProblem
 REPOSITORY_CONTEXT_PROBLEM_NOT_A_REPOSITORY: RepositoryContextProblem
 REPOSITORY_CONTEXT_PROBLEM_UNSUPPORTED_CONFIG: RepositoryContextProblem
@@ -174,6 +234,11 @@ PUSH_UNRESOLVED_UNSPECIFIED: PushUnresolved
 PUSH_UNRESOLVED_REFSPEC: PushUnresolved
 PUSH_UNRESOLVED_PUSH_URL: PushUnresolved
 PUSH_UNRESOLVED_PUSH_DEFAULT: PushUnresolved
+PULL_REQUEST_LIST_FIELD_UNSPECIFIED: PullRequestListField
+PULL_REQUEST_LIST_FIELD_TITLE: PullRequestListField
+PULL_REQUEST_LIST_FIELD_AUTHOR: PullRequestListField
+PULL_REQUEST_LIST_FIELD_REVIEWERS: PullRequestListField
+PULL_REQUEST_LIST_FIELD_LABELS: PullRequestListField
 COMPLETION_KIND_UNSPECIFIED: CompletionKind
 COMPLETION_KIND_MENTION: CompletionKind
 COMPLETION_KIND_REFERENCE: CompletionKind
@@ -273,7 +338,7 @@ class StatPathResponse(_message.Message):
     def __init__(self, entry: _Optional[_Union[Entry, _Mapping]] = ...) -> None: ...
 
 class SearchFilesRequest(_message.Message):
-    __slots__ = ("query", "mode", "maximum_results", "path", "include", "exclude", "include_git_ignored", "include_directories", "exclude_directories", "retry_untracked")
+    __slots__ = ("query", "mode", "maximum_results", "path", "include", "exclude", "include_git_ignored", "include_directories", "exclude_directories", "retry_untracked", "source")
     QUERY_FIELD_NUMBER: _ClassVar[int]
     MODE_FIELD_NUMBER: _ClassVar[int]
     MAXIMUM_RESULTS_FIELD_NUMBER: _ClassVar[int]
@@ -284,6 +349,7 @@ class SearchFilesRequest(_message.Message):
     INCLUDE_DIRECTORIES_FIELD_NUMBER: _ClassVar[int]
     EXCLUDE_DIRECTORIES_FIELD_NUMBER: _ClassVar[int]
     RETRY_UNTRACKED_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_FIELD_NUMBER: _ClassVar[int]
     query: str
     mode: FileSearchMode
     maximum_results: int
@@ -294,7 +360,8 @@ class SearchFilesRequest(_message.Message):
     include_directories: _containers.RepeatedScalarFieldContainer[str]
     exclude_directories: _containers.RepeatedScalarFieldContainer[str]
     retry_untracked: bool
-    def __init__(self, query: _Optional[str] = ..., mode: _Optional[_Union[FileSearchMode, str]] = ..., maximum_results: _Optional[int] = ..., path: _Optional[str] = ..., include: _Optional[_Iterable[str]] = ..., exclude: _Optional[_Iterable[str]] = ..., include_git_ignored: _Optional[bool] = ..., include_directories: _Optional[_Iterable[str]] = ..., exclude_directories: _Optional[_Iterable[str]] = ..., retry_untracked: _Optional[bool] = ...) -> None: ...
+    source: FileSearchSource
+    def __init__(self, query: _Optional[str] = ..., mode: _Optional[_Union[FileSearchMode, str]] = ..., maximum_results: _Optional[int] = ..., path: _Optional[str] = ..., include: _Optional[_Iterable[str]] = ..., exclude: _Optional[_Iterable[str]] = ..., include_git_ignored: _Optional[bool] = ..., include_directories: _Optional[_Iterable[str]] = ..., exclude_directories: _Optional[_Iterable[str]] = ..., retry_untracked: _Optional[bool] = ..., source: _Optional[_Union[FileSearchSource, str]] = ...) -> None: ...
 
 class FileSearchResult(_message.Message):
     __slots__ = ("entry", "score", "matched_indices")
@@ -307,20 +374,22 @@ class FileSearchResult(_message.Message):
     def __init__(self, entry: _Optional[_Union[Entry, _Mapping]] = ..., score: _Optional[int] = ..., matched_indices: _Optional[_Iterable[int]] = ...) -> None: ...
 
 class SearchFilesResponse(_message.Message):
-    __slots__ = ("results", "truncated", "indexed_paths", "index_incomplete", "refreshing", "untracked_unavailable")
+    __slots__ = ("results", "truncated", "indexed_paths", "index_incomplete", "refreshing", "untracked_unavailable", "source")
     RESULTS_FIELD_NUMBER: _ClassVar[int]
     TRUNCATED_FIELD_NUMBER: _ClassVar[int]
     INDEXED_PATHS_FIELD_NUMBER: _ClassVar[int]
     INDEX_INCOMPLETE_FIELD_NUMBER: _ClassVar[int]
     REFRESHING_FIELD_NUMBER: _ClassVar[int]
     UNTRACKED_UNAVAILABLE_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_FIELD_NUMBER: _ClassVar[int]
     results: _containers.RepeatedCompositeFieldContainer[FileSearchResult]
     truncated: bool
     indexed_paths: int
     index_incomplete: bool
     refreshing: bool
     untracked_unavailable: bool
-    def __init__(self, results: _Optional[_Iterable[_Union[FileSearchResult, _Mapping]]] = ..., truncated: _Optional[bool] = ..., indexed_paths: _Optional[int] = ..., index_incomplete: _Optional[bool] = ..., refreshing: _Optional[bool] = ..., untracked_unavailable: _Optional[bool] = ...) -> None: ...
+    source: FileSearchSource
+    def __init__(self, results: _Optional[_Iterable[_Union[FileSearchResult, _Mapping]]] = ..., truncated: _Optional[bool] = ..., indexed_paths: _Optional[int] = ..., index_incomplete: _Optional[bool] = ..., refreshing: _Optional[bool] = ..., untracked_unavailable: _Optional[bool] = ..., source: _Optional[_Union[FileSearchSource, str]] = ...) -> None: ...
 
 class SearchTextRequest(_message.Message):
     __slots__ = ("query", "case_sensitive", "regular_expression", "whole_word", "include", "exclude", "maximum_results", "include_git_ignored", "include_directories", "exclude_directories", "order", "focused_paths", "changed_against")
@@ -405,7 +474,7 @@ class ComparisonUnavailable(_message.Message):
     def __init__(self, problem: _Optional[_Union[ComparisonProblem, str]] = ..., reference: _Optional[str] = ..., shallow: _Optional[bool] = ..., detail: _Optional[str] = ..., field: _Optional[_Union[ComparisonField, str]] = ...) -> None: ...
 
 class WorkingCopyBase(_message.Message):
-    __slots__ = ("kind", "head", "base", "reference", "reference_commit", "unavailable", "merge_base", "base_display", "head_display", "head_is_working_copy")
+    __slots__ = ("kind", "head", "base", "reference", "reference_commit", "unavailable", "merge_base", "base_display", "head_display", "head_is_working_copy", "snapshot")
     KIND_FIELD_NUMBER: _ClassVar[int]
     HEAD_FIELD_NUMBER: _ClassVar[int]
     BASE_FIELD_NUMBER: _ClassVar[int]
@@ -416,6 +485,7 @@ class WorkingCopyBase(_message.Message):
     BASE_DISPLAY_FIELD_NUMBER: _ClassVar[int]
     HEAD_DISPLAY_FIELD_NUMBER: _ClassVar[int]
     HEAD_IS_WORKING_COPY_FIELD_NUMBER: _ClassVar[int]
+    SNAPSHOT_FIELD_NUMBER: _ClassVar[int]
     kind: ComparisonKind
     head: str
     base: str
@@ -426,7 +496,48 @@ class WorkingCopyBase(_message.Message):
     base_display: str
     head_display: str
     head_is_working_copy: bool
-    def __init__(self, kind: _Optional[_Union[ComparisonKind, str]] = ..., head: _Optional[str] = ..., base: _Optional[str] = ..., reference: _Optional[str] = ..., reference_commit: _Optional[str] = ..., unavailable: _Optional[_Union[ComparisonUnavailable, _Mapping]] = ..., merge_base: _Optional[str] = ..., base_display: _Optional[str] = ..., head_display: _Optional[str] = ..., head_is_working_copy: _Optional[bool] = ...) -> None: ...
+    snapshot: WorkingCopySnapshot
+    def __init__(self, kind: _Optional[_Union[ComparisonKind, str]] = ..., head: _Optional[str] = ..., base: _Optional[str] = ..., reference: _Optional[str] = ..., reference_commit: _Optional[str] = ..., unavailable: _Optional[_Union[ComparisonUnavailable, _Mapping]] = ..., merge_base: _Optional[str] = ..., base_display: _Optional[str] = ..., head_display: _Optional[str] = ..., head_is_working_copy: _Optional[bool] = ..., snapshot: _Optional[_Union[WorkingCopySnapshot, _Mapping]] = ...) -> None: ...
+
+class WorkingCopySnapshot(_message.Message):
+    __slots__ = ("commit", "captured_at_unix", "capturing", "skipped_files")
+    COMMIT_FIELD_NUMBER: _ClassVar[int]
+    CAPTURED_AT_UNIX_FIELD_NUMBER: _ClassVar[int]
+    CAPTURING_FIELD_NUMBER: _ClassVar[int]
+    SKIPPED_FILES_FIELD_NUMBER: _ClassVar[int]
+    commit: str
+    captured_at_unix: int
+    capturing: bool
+    skipped_files: int
+    def __init__(self, commit: _Optional[str] = ..., captured_at_unix: _Optional[int] = ..., capturing: _Optional[bool] = ..., skipped_files: _Optional[int] = ...) -> None: ...
+
+class CaptureWorkingCopyRequest(_message.Message):
+    __slots__ = ("repository",)
+    REPOSITORY_FIELD_NUMBER: _ClassVar[int]
+    repository: str
+    def __init__(self, repository: _Optional[str] = ...) -> None: ...
+
+class CaptureWorkingCopyResponse(_message.Message):
+    __slots__ = ("capture_id", "phase", "joined", "started_at", "snapshot", "problem", "reused", "still_running", "retry_at")
+    CAPTURE_ID_FIELD_NUMBER: _ClassVar[int]
+    PHASE_FIELD_NUMBER: _ClassVar[int]
+    JOINED_FIELD_NUMBER: _ClassVar[int]
+    STARTED_AT_FIELD_NUMBER: _ClassVar[int]
+    SNAPSHOT_FIELD_NUMBER: _ClassVar[int]
+    PROBLEM_FIELD_NUMBER: _ClassVar[int]
+    REUSED_FIELD_NUMBER: _ClassVar[int]
+    STILL_RUNNING_FIELD_NUMBER: _ClassVar[int]
+    RETRY_AT_FIELD_NUMBER: _ClassVar[int]
+    capture_id: str
+    phase: CapturePhase
+    joined: bool
+    started_at: _timestamp_pb2.Timestamp
+    snapshot: WorkingCopySnapshot
+    problem: CaptureProblem
+    reused: bool
+    still_running: bool
+    retry_at: _timestamp_pb2.Timestamp
+    def __init__(self, capture_id: _Optional[str] = ..., phase: _Optional[_Union[CapturePhase, str]] = ..., joined: _Optional[bool] = ..., started_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., snapshot: _Optional[_Union[WorkingCopySnapshot, _Mapping]] = ..., problem: _Optional[_Union[CaptureProblem, str]] = ..., reused: _Optional[bool] = ..., still_running: _Optional[bool] = ..., retry_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class ResolveWorkingCopyBaseRequest(_message.Message):
     __slots__ = ("comparison", "repository")
@@ -493,12 +604,16 @@ class WorkingFileMetadata(_message.Message):
     def __init__(self, size: _Optional[int] = ..., modified_unix_nanos: _Optional[int] = ..., changed_unix_nanos: _Optional[int] = ..., inode: _Optional[int] = ..., device: _Optional[int] = ...) -> None: ...
 
 class ListWorkingCopyChangesRequest(_message.Message):
-    __slots__ = ("comparison", "repository")
+    __slots__ = ("comparison", "repository", "from_snapshot", "nested_repositories")
     COMPARISON_FIELD_NUMBER: _ClassVar[int]
     REPOSITORY_FIELD_NUMBER: _ClassVar[int]
+    FROM_SNAPSHOT_FIELD_NUMBER: _ClassVar[int]
+    NESTED_REPOSITORIES_FIELD_NUMBER: _ClassVar[int]
     comparison: Comparison
     repository: str
-    def __init__(self, comparison: _Optional[_Union[Comparison, _Mapping]] = ..., repository: _Optional[str] = ...) -> None: ...
+    from_snapshot: bool
+    nested_repositories: NestedRepositoryHandling
+    def __init__(self, comparison: _Optional[_Union[Comparison, _Mapping]] = ..., repository: _Optional[str] = ..., from_snapshot: _Optional[bool] = ..., nested_repositories: _Optional[_Union[NestedRepositoryHandling, str]] = ...) -> None: ...
 
 class ListWorkingCopyChangesResponse(_message.Message):
     __slots__ = ("base", "files", "unrepresentable_names")
@@ -532,6 +647,48 @@ class ReadBaseFileResponse(_message.Message):
     data: bytes
     def __init__(self, metadata: _Optional[_Union[FileMetadata, _Mapping]] = ..., data: _Optional[bytes] = ...) -> None: ...
 
+class ReadComparisonPatchRequest(_message.Message):
+    __slots__ = ("repository", "base", "head", "paths", "start_after", "ignore_whitespace", "maximum_bytes")
+    REPOSITORY_FIELD_NUMBER: _ClassVar[int]
+    BASE_FIELD_NUMBER: _ClassVar[int]
+    HEAD_FIELD_NUMBER: _ClassVar[int]
+    PATHS_FIELD_NUMBER: _ClassVar[int]
+    START_AFTER_FIELD_NUMBER: _ClassVar[int]
+    IGNORE_WHITESPACE_FIELD_NUMBER: _ClassVar[int]
+    MAXIMUM_BYTES_FIELD_NUMBER: _ClassVar[int]
+    repository: str
+    base: str
+    head: str
+    paths: _containers.RepeatedScalarFieldContainer[str]
+    start_after: str
+    ignore_whitespace: bool
+    maximum_bytes: int
+    def __init__(self, repository: _Optional[str] = ..., base: _Optional[str] = ..., head: _Optional[str] = ..., paths: _Optional[_Iterable[str]] = ..., start_after: _Optional[str] = ..., ignore_whitespace: _Optional[bool] = ..., maximum_bytes: _Optional[int] = ...) -> None: ...
+
+class ReadComparisonPatchResponse(_message.Message):
+    __slots__ = ("file", "page")
+    FILE_FIELD_NUMBER: _ClassVar[int]
+    PAGE_FIELD_NUMBER: _ClassVar[int]
+    file: FilePatch
+    page: PatchPage
+    def __init__(self, file: _Optional[_Union[FilePatch, _Mapping]] = ..., page: _Optional[_Union[PatchPage, _Mapping]] = ...) -> None: ...
+
+class FilePatch(_message.Message):
+    __slots__ = ("path", "patch", "too_large")
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    PATCH_FIELD_NUMBER: _ClassVar[int]
+    TOO_LARGE_FIELD_NUMBER: _ClassVar[int]
+    path: str
+    patch: bytes
+    too_large: bool
+    def __init__(self, path: _Optional[str] = ..., patch: _Optional[bytes] = ..., too_large: _Optional[bool] = ...) -> None: ...
+
+class PatchPage(_message.Message):
+    __slots__ = ("next_start_after",)
+    NEXT_START_AFTER_FIELD_NUMBER: _ClassVar[int]
+    next_start_after: str
+    def __init__(self, next_start_after: _Optional[str] = ...) -> None: ...
+
 class ReadLinkTextRequest(_message.Message):
     __slots__ = ("path",)
     PATH_FIELD_NUMBER: _ClassVar[int]
@@ -561,14 +718,16 @@ class ListRepositoryRefsResponse(_message.Message):
     def __init__(self, refs: _Optional[_Iterable[str]] = ..., truncated: _Optional[bool] = ..., default_branch_ref: _Optional[str] = ...) -> None: ...
 
 class ListBranchCommitsRequest(_message.Message):
-    __slots__ = ("base_revision", "head_revision", "repository")
+    __slots__ = ("base_revision", "head_revision", "repository", "include_working_copy")
     BASE_REVISION_FIELD_NUMBER: _ClassVar[int]
     HEAD_REVISION_FIELD_NUMBER: _ClassVar[int]
     REPOSITORY_FIELD_NUMBER: _ClassVar[int]
+    INCLUDE_WORKING_COPY_FIELD_NUMBER: _ClassVar[int]
     base_revision: str
     head_revision: str
     repository: str
-    def __init__(self, base_revision: _Optional[str] = ..., head_revision: _Optional[str] = ..., repository: _Optional[str] = ...) -> None: ...
+    include_working_copy: bool
+    def __init__(self, base_revision: _Optional[str] = ..., head_revision: _Optional[str] = ..., repository: _Optional[str] = ..., include_working_copy: _Optional[bool] = ...) -> None: ...
 
 class BranchCommit(_message.Message):
     __slots__ = ("object", "subject", "author_name", "author_time_unix", "root", "body")
@@ -587,14 +746,16 @@ class BranchCommit(_message.Message):
     def __init__(self, object: _Optional[str] = ..., subject: _Optional[str] = ..., author_name: _Optional[str] = ..., author_time_unix: _Optional[int] = ..., root: _Optional[bool] = ..., body: _Optional[str] = ...) -> None: ...
 
 class ListBranchCommitsResponse(_message.Message):
-    __slots__ = ("base", "commits", "truncated")
+    __slots__ = ("base", "commits", "truncated", "working_copy")
     BASE_FIELD_NUMBER: _ClassVar[int]
     COMMITS_FIELD_NUMBER: _ClassVar[int]
     TRUNCATED_FIELD_NUMBER: _ClassVar[int]
+    WORKING_COPY_FIELD_NUMBER: _ClassVar[int]
     base: WorkingCopyBase
     commits: _containers.RepeatedCompositeFieldContainer[BranchCommit]
     truncated: bool
-    def __init__(self, base: _Optional[_Union[WorkingCopyBase, _Mapping]] = ..., commits: _Optional[_Iterable[_Union[BranchCommit, _Mapping]]] = ..., truncated: _Optional[bool] = ...) -> None: ...
+    working_copy: WorkingCopySnapshot
+    def __init__(self, base: _Optional[_Union[WorkingCopyBase, _Mapping]] = ..., commits: _Optional[_Iterable[_Union[BranchCommit, _Mapping]]] = ..., truncated: _Optional[bool] = ..., working_copy: _Optional[_Union[WorkingCopySnapshot, _Mapping]] = ...) -> None: ...
 
 class ResolveRepositoryContextRequest(_message.Message):
     __slots__ = ()
@@ -653,10 +814,12 @@ class ResolveRepositoryContextResponse(_message.Message):
     def __init__(self, problem: _Optional[_Union[RepositoryContextProblem, str]] = ..., branch: _Optional[str] = ..., head_sha: _Optional[str] = ..., push: _Optional[_Union[PushTarget, _Mapping]] = ..., push_unresolved: _Optional[_Union[PushUnresolved, str]] = ..., upstream_ref: _Optional[str] = ..., remotes: _Optional[_Iterable[_Union[RepositoryRemote, _Mapping]]] = ..., unsupported_remote_count: _Optional[int] = ..., truncated_remotes: _Optional[bool] = ..., workspace_prefix: _Optional[str] = ...) -> None: ...
 
 class GetPullRequestRequest(_message.Message):
-    __slots__ = ("pr_url",)
+    __slots__ = ("pr_url", "pull_request_metadata_sdk")
     PR_URL_FIELD_NUMBER: _ClassVar[int]
+    PULL_REQUEST_METADATA_SDK_FIELD_NUMBER: _ClassVar[int]
     pr_url: str
-    def __init__(self, pr_url: _Optional[str] = ...) -> None: ...
+    pull_request_metadata_sdk: bool
+    def __init__(self, pr_url: _Optional[str] = ..., pull_request_metadata_sdk: _Optional[bool] = ...) -> None: ...
 
 class GetPullRequestResponse(_message.Message):
     __slots__ = ("payload",)
@@ -881,14 +1044,16 @@ class ReplyToReviewThreadResponse(_message.Message):
     def __init__(self, payload: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
 
 class UpdatePullRequestDetailsRequest(_message.Message):
-    __slots__ = ("pr_url", "title", "body")
+    __slots__ = ("pr_url", "title", "body", "pull_request_metadata_sdk")
     PR_URL_FIELD_NUMBER: _ClassVar[int]
     TITLE_FIELD_NUMBER: _ClassVar[int]
     BODY_FIELD_NUMBER: _ClassVar[int]
+    PULL_REQUEST_METADATA_SDK_FIELD_NUMBER: _ClassVar[int]
     pr_url: str
     title: str
     body: str
-    def __init__(self, pr_url: _Optional[str] = ..., title: _Optional[str] = ..., body: _Optional[str] = ...) -> None: ...
+    pull_request_metadata_sdk: bool
+    def __init__(self, pr_url: _Optional[str] = ..., title: _Optional[str] = ..., body: _Optional[str] = ..., pull_request_metadata_sdk: _Optional[bool] = ...) -> None: ...
 
 class UpdatePullRequestDetailsResponse(_message.Message):
     __slots__ = ("payload",)
@@ -897,14 +1062,16 @@ class UpdatePullRequestDetailsResponse(_message.Message):
     def __init__(self, payload: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
 
 class UpdateLabelsRequest(_message.Message):
-    __slots__ = ("pr_url", "add", "remove")
+    __slots__ = ("pr_url", "add", "remove", "pull_request_metadata_sdk")
     PR_URL_FIELD_NUMBER: _ClassVar[int]
     ADD_FIELD_NUMBER: _ClassVar[int]
     REMOVE_FIELD_NUMBER: _ClassVar[int]
+    PULL_REQUEST_METADATA_SDK_FIELD_NUMBER: _ClassVar[int]
     pr_url: str
     add: _containers.RepeatedScalarFieldContainer[str]
     remove: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, pr_url: _Optional[str] = ..., add: _Optional[_Iterable[str]] = ..., remove: _Optional[_Iterable[str]] = ...) -> None: ...
+    pull_request_metadata_sdk: bool
+    def __init__(self, pr_url: _Optional[str] = ..., add: _Optional[_Iterable[str]] = ..., remove: _Optional[_Iterable[str]] = ..., pull_request_metadata_sdk: _Optional[bool] = ...) -> None: ...
 
 class UpdateLabelsResponse(_message.Message):
     __slots__ = ("payload",)
@@ -921,14 +1088,16 @@ class Reviewer(_message.Message):
     def __init__(self, login: _Optional[str] = ..., kind: _Optional[str] = ...) -> None: ...
 
 class UpdateReviewersRequest(_message.Message):
-    __slots__ = ("pr_url", "add", "remove")
+    __slots__ = ("pr_url", "add", "remove", "pull_request_metadata_sdk")
     PR_URL_FIELD_NUMBER: _ClassVar[int]
     ADD_FIELD_NUMBER: _ClassVar[int]
     REMOVE_FIELD_NUMBER: _ClassVar[int]
+    PULL_REQUEST_METADATA_SDK_FIELD_NUMBER: _ClassVar[int]
     pr_url: str
     add: _containers.RepeatedCompositeFieldContainer[Reviewer]
     remove: _containers.RepeatedCompositeFieldContainer[Reviewer]
-    def __init__(self, pr_url: _Optional[str] = ..., add: _Optional[_Iterable[_Union[Reviewer, _Mapping]]] = ..., remove: _Optional[_Iterable[_Union[Reviewer, _Mapping]]] = ...) -> None: ...
+    pull_request_metadata_sdk: bool
+    def __init__(self, pr_url: _Optional[str] = ..., add: _Optional[_Iterable[_Union[Reviewer, _Mapping]]] = ..., remove: _Optional[_Iterable[_Union[Reviewer, _Mapping]]] = ..., pull_request_metadata_sdk: _Optional[bool] = ...) -> None: ...
 
 class UpdateReviewersResponse(_message.Message):
     __slots__ = ("payload",)
@@ -953,14 +1122,16 @@ class SetPullRequestAccountResponse(_message.Message):
     def __init__(self, payload: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
 
 class MergePullRequestRequest(_message.Message):
-    __slots__ = ("pr_url", "merge_method", "expected_head_oid")
+    __slots__ = ("pr_url", "merge_method", "expected_head_oid", "pull_request_metadata_sdk")
     PR_URL_FIELD_NUMBER: _ClassVar[int]
     MERGE_METHOD_FIELD_NUMBER: _ClassVar[int]
     EXPECTED_HEAD_OID_FIELD_NUMBER: _ClassVar[int]
+    PULL_REQUEST_METADATA_SDK_FIELD_NUMBER: _ClassVar[int]
     pr_url: str
     merge_method: str
     expected_head_oid: str
-    def __init__(self, pr_url: _Optional[str] = ..., merge_method: _Optional[str] = ..., expected_head_oid: _Optional[str] = ...) -> None: ...
+    pull_request_metadata_sdk: bool
+    def __init__(self, pr_url: _Optional[str] = ..., merge_method: _Optional[str] = ..., expected_head_oid: _Optional[str] = ..., pull_request_metadata_sdk: _Optional[bool] = ...) -> None: ...
 
 class MergePullRequestResponse(_message.Message):
     __slots__ = ("payload",)
@@ -969,16 +1140,18 @@ class MergePullRequestResponse(_message.Message):
     def __init__(self, payload: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
 
 class MergePullRequestAsAccountRequest(_message.Message):
-    __slots__ = ("pr_url", "merge_method", "expected_head_oid", "account")
+    __slots__ = ("pr_url", "merge_method", "expected_head_oid", "account", "pull_request_metadata_sdk")
     PR_URL_FIELD_NUMBER: _ClassVar[int]
     MERGE_METHOD_FIELD_NUMBER: _ClassVar[int]
     EXPECTED_HEAD_OID_FIELD_NUMBER: _ClassVar[int]
     ACCOUNT_FIELD_NUMBER: _ClassVar[int]
+    PULL_REQUEST_METADATA_SDK_FIELD_NUMBER: _ClassVar[int]
     pr_url: str
     merge_method: str
     expected_head_oid: str
     account: str
-    def __init__(self, pr_url: _Optional[str] = ..., merge_method: _Optional[str] = ..., expected_head_oid: _Optional[str] = ..., account: _Optional[str] = ...) -> None: ...
+    pull_request_metadata_sdk: bool
+    def __init__(self, pr_url: _Optional[str] = ..., merge_method: _Optional[str] = ..., expected_head_oid: _Optional[str] = ..., account: _Optional[str] = ..., pull_request_metadata_sdk: _Optional[bool] = ...) -> None: ...
 
 class MergePullRequestAsAccountResponse(_message.Message):
     __slots__ = ("payload",)
@@ -999,10 +1172,37 @@ class DisableAutoMergeResponse(_message.Message):
     def __init__(self, payload: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
 
 class GetPullRequestListStatsRequest(_message.Message):
-    __slots__ = ("pr_urls",)
+    __slots__ = ("pr_urls", "pull_request_metadata_sdk", "revalidate", "validators", "fields")
+    class ValidatorsEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: PullRequestValidators
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[_Union[PullRequestValidators, _Mapping]] = ...) -> None: ...
     PR_URLS_FIELD_NUMBER: _ClassVar[int]
+    PULL_REQUEST_METADATA_SDK_FIELD_NUMBER: _ClassVar[int]
+    REVALIDATE_FIELD_NUMBER: _ClassVar[int]
+    VALIDATORS_FIELD_NUMBER: _ClassVar[int]
+    FIELDS_FIELD_NUMBER: _ClassVar[int]
     pr_urls: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, pr_urls: _Optional[_Iterable[str]] = ...) -> None: ...
+    pull_request_metadata_sdk: bool
+    revalidate: bool
+    validators: _containers.MessageMap[str, PullRequestValidators]
+    fields: _containers.RepeatedScalarFieldContainer[PullRequestListField]
+    def __init__(self, pr_urls: _Optional[_Iterable[str]] = ..., pull_request_metadata_sdk: _Optional[bool] = ..., revalidate: _Optional[bool] = ..., validators: _Optional[_Mapping[str, PullRequestValidators]] = ..., fields: _Optional[_Iterable[_Union[PullRequestListField, str]]] = ...) -> None: ...
+
+class PullRequestValidators(_message.Message):
+    __slots__ = ("pull", "head_sha", "base_ref", "read_ci")
+    PULL_FIELD_NUMBER: _ClassVar[int]
+    HEAD_SHA_FIELD_NUMBER: _ClassVar[int]
+    BASE_REF_FIELD_NUMBER: _ClassVar[int]
+    READ_CI_FIELD_NUMBER: _ClassVar[int]
+    pull: str
+    head_sha: str
+    base_ref: str
+    read_ci: bool
+    def __init__(self, pull: _Optional[str] = ..., head_sha: _Optional[str] = ..., base_ref: _Optional[str] = ..., read_ci: _Optional[bool] = ...) -> None: ...
 
 class GetPullRequestListStatsResponse(_message.Message):
     __slots__ = ("payload",)
@@ -1237,12 +1437,14 @@ class DiscardPendingReviewResponse(_message.Message):
     def __init__(self, payload: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
 
 class SetPullRequestStateRequest(_message.Message):
-    __slots__ = ("pr_url", "state")
+    __slots__ = ("pr_url", "state", "pull_request_metadata_sdk")
     PR_URL_FIELD_NUMBER: _ClassVar[int]
     STATE_FIELD_NUMBER: _ClassVar[int]
+    PULL_REQUEST_METADATA_SDK_FIELD_NUMBER: _ClassVar[int]
     pr_url: str
     state: str
-    def __init__(self, pr_url: _Optional[str] = ..., state: _Optional[str] = ...) -> None: ...
+    pull_request_metadata_sdk: bool
+    def __init__(self, pr_url: _Optional[str] = ..., state: _Optional[str] = ..., pull_request_metadata_sdk: _Optional[bool] = ...) -> None: ...
 
 class SetPullRequestStateResponse(_message.Message):
     __slots__ = ("payload",)
@@ -1251,12 +1453,14 @@ class SetPullRequestStateResponse(_message.Message):
     def __init__(self, payload: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
 
 class SetPullRequestDraftRequest(_message.Message):
-    __slots__ = ("pr_url", "draft")
+    __slots__ = ("pr_url", "draft", "pull_request_metadata_sdk")
     PR_URL_FIELD_NUMBER: _ClassVar[int]
     DRAFT_FIELD_NUMBER: _ClassVar[int]
+    PULL_REQUEST_METADATA_SDK_FIELD_NUMBER: _ClassVar[int]
     pr_url: str
     draft: bool
-    def __init__(self, pr_url: _Optional[str] = ..., draft: _Optional[bool] = ...) -> None: ...
+    pull_request_metadata_sdk: bool
+    def __init__(self, pr_url: _Optional[str] = ..., draft: _Optional[bool] = ..., pull_request_metadata_sdk: _Optional[bool] = ...) -> None: ...
 
 class SetPullRequestDraftResponse(_message.Message):
     __slots__ = ("payload",)
@@ -1419,6 +1623,18 @@ class GetPullRequestStackRequest(_message.Message):
     def __init__(self, pr_url: _Optional[str] = ...) -> None: ...
 
 class GetPullRequestStackResponse(_message.Message):
+    __slots__ = ("payload",)
+    PAYLOAD_FIELD_NUMBER: _ClassVar[int]
+    payload: _struct_pb2.Struct
+    def __init__(self, payload: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
+
+class GetPullRequestNativeStackRequest(_message.Message):
+    __slots__ = ("pr_url",)
+    PR_URL_FIELD_NUMBER: _ClassVar[int]
+    pr_url: str
+    def __init__(self, pr_url: _Optional[str] = ...) -> None: ...
+
+class GetPullRequestNativeStackResponse(_message.Message):
     __slots__ = ("payload",)
     PAYLOAD_FIELD_NUMBER: _ClassVar[int]
     payload: _struct_pb2.Struct

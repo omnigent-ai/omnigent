@@ -32,7 +32,7 @@ const harnesses = [];
 // Build a fresh extension instance with its own temp inbox directory. Each call
 // produces independent closure state (activeResponseId, pendingInterruptUntil,
 // latestContext, ...).
-function makeHarness({ captureEvents = false, existingTools = [] } = {}) {
+function makeHarness({ captureEvents = false, existingTools = [], appendInstructions = null } = {}) {
   const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-native-inbox-"));
   const inboxDir = path.join(fixtureRoot, "inbox");
   fs.mkdirSync(inboxDir);
@@ -45,6 +45,13 @@ function makeHarness({ captureEvents = false, existingTools = [] } = {}) {
     : { inboxDir, bridgeDir: inboxDir };
   fs.writeFileSync(configPath, JSON.stringify(config));
   process.env.OMNIGENT_PI_NATIVE_CONFIG = configPath;
+  const instructionsPath = path.join(fixtureRoot, "instructions.md");
+  if (appendInstructions !== null) {
+    fs.writeFileSync(instructionsPath, appendInstructions);
+    process.env.OMNIGENT_PI_NATIVE_APPEND_INSTRUCTIONS = instructionsPath;
+  } else {
+    delete process.env.OMNIGENT_PI_NATIVE_APPEND_INSTRUCTIONS;
+  }
 
   // Capture posted event bodies (status edges etc.) instead of hitting network.
   const postedEvents = [];
@@ -481,7 +488,7 @@ async function testRunningIdleShareResponseId() {
   );
 }
 
-async function uiSession(mode = "tui", missing = []) {
+async function uiSession(mode = "tui", missing = [], event = "session_start") {
   const h = makeHarness({ captureEvents: true });
   const originalCalls = [];
   const ui = {};
@@ -497,9 +504,9 @@ async function uiSession(mode = "tui", missing = []) {
   }
   for (const method of missing) delete ui[method];
   const ctx = { mode, ui };
-  await h.handlers.session_start({}, ctx);
+  const startResult = await h.handlers[event]?.({}, ctx);
   originalCalls.length = 0;
-  return { ...h, ctx, originalCalls };
+  return { ...h, ctx, originalCalls, startResult };
 }
 
 function dialogFetch(respond) {
@@ -594,9 +601,11 @@ async function testPartialUiStillInitializes() {
 }
 
 async function testActiveDialogCancellation() {
-  for (const phase of ["already-aborted", "headers", "body", "backoff", "timeout"]) {
+  for (const phase of ["already-aborted", "headers", "body", "backoff", "timeout", "early-timeout", "deadline-503"]) {
     const { ctx } = await uiSession();
     const controller = new AbortController();
+    const deadlineEdge = phase === "early-timeout" || phase === "deadline-503";
+    const timeoutOnly = phase === "timeout" || deadlineEdge;
     let requestStarted;
     const started = new Promise((resolve) => { requestStarted = resolve; });
     dialogFetch((opts) => {
@@ -604,17 +613,21 @@ async function testActiveDialogCancellation() {
         opts.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
         requestStarted();
       });
-      if (phase === "headers" || phase === "timeout") return wait();
+      if (phase === "headers" || phase === "timeout" || phase === "early-timeout") return wait();
       if (phase === "body") return { ok: true, status: 200, text: wait };
       setTimeout(requestStarted, 10);
       return { ok: false, status: 503 };
     });
     if (phase === "already-aborted") controller.abort();
+    const originalNow = Date.now;
+    let now = originalNow();
+    if (deadlineEdge) Date.now = () => now;
     const pending = ctx.ui.confirm("Continue?", "Test only", {
-      ...(phase !== "timeout" ? { signal: controller.signal } : {}),
-      timeout: phase === "timeout" ? 50 : 2000,
+      ...(!timeoutOnly ? { signal: controller.signal } : {}),
+      timeout: timeoutOnly ? 50 : 2000,
     });
-    if (phase !== "already-aborted" && phase !== "timeout") {
+    if (deadlineEdge) now += 49;
+    if (phase !== "already-aborted" && !timeoutOnly) {
       await started;
       controller.abort();
     }
@@ -627,10 +640,26 @@ async function testActiveDialogCancellation() {
       assert(`${phase}: abort releases the caller`, value === false, String(value));
     } finally {
       clearTimeout(timer);
+      Date.now = originalNow;
     }
     dialogFetch(() => dialogResponse({ confirmed: true }));
     assert(`${phase}: a later dialog works`, await ctx.ui.confirm("Again?", "Test only") === true);
   }
+}
+
+async function testProjectTrustPromptParksInChat() {
+  const { ctx, originalCalls, startResult } = await uiSession("tui", [], "project_trust");
+  assert("trust stays with Pi's saved decisions and settings", startResult?.trusted === "undecided");
+  const title = "Trust project folder?\n/workspace";
+  const options = ["Trust", "Trust (this session only)", "Do not trust"];
+  dialogFetch((opts) => {
+    const { request } = JSON.parse(opts.body);
+    assert("trust picker reaches chat", request.method === "select" && request.title === title &&
+      JSON.stringify(request.options) === JSON.stringify(options));
+    return dialogResponse({ value: "Trust (this session only)" });
+  });
+  assert("chat answer returns to Pi", await ctx.ui.select(title, options) === "Trust (this session only)");
+  assert("TUI trust picker is bypassed", originalCalls.length === 0);
 }
 
 async function testRpcModeDoesNotWrapUi() {
@@ -729,6 +758,16 @@ async function testQueuedPromptDuringStartupStaysRunningUntilAgentEnd() {
 
 (async () => {
   try {
+    const promptHarness = makeHarness({ appendInstructions: "Authored instructions" });
+    for (const vendorPrompt of ["Base\n\nTrusted project", "Base\n\nGlobal fallback"]) {
+      const result = promptHarness.handlers.before_agent_start({ systemPrompt: vendorPrompt });
+      assert(
+        "authored instructions follow the trust-resolved vendor prompt",
+        result.systemPrompt === `${vendorPrompt}\n\nAuthored instructions`,
+      );
+    }
+    const noAppendHarness = makeHarness();
+    assert("no append hook without instructions", !noAppendHarness.handlers.before_agent_start);
     await testSessionStartupDoesNotCompleteATurn();
     await testSessionStartMarksInputReady();
     await testQueuedPromptDuringStartupStaysRunningUntilAgentEnd();
@@ -747,6 +786,7 @@ async function testQueuedPromptDuringStartupStaysRunningUntilAgentEnd() {
     await testTuiWrapReparksSameElicitationId();
     await testPartialUiStillInitializes();
     await testActiveDialogCancellation();
+    await testProjectTrustPromptParksInChat();
     await testRpcModeDoesNotWrapUi();
   } finally {
     for (const h of harnesses) {

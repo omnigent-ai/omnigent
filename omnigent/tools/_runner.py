@@ -59,6 +59,46 @@ _TOOL_MARKER_ATTR = "_omnigent_tool_metadata"
 _STATE_PARAM_NAME = "tool_state"
 
 
+def _enter_tool_cwd() -> None:
+    """Move into the session workspace when the launcher started elsewhere.
+
+    With isolate_host_tool_processes the parent starts uv in a private directory, so uv reads no
+    project or config from the agent-writable workspace. The tool itself runs in the workspace, as
+    it did before, so relative paths and writes keep their meaning. Only the launcher's cwd
+    changes; this runs after the launcher has started.
+    """
+    target = os.environ.get("_AP_TOOL_CWD")
+    if not target:
+        return
+    # Set for the launcher only: the tool's own ``uv run`` in its project must use that
+    # project's ``.venv``. An operator's own value, without the marker, is kept.
+    if os.environ.pop("_AP_UV_PROJECT_ENVIRONMENT_SET", None) is not None:
+        os.environ.pop("UV_PROJECT_ENVIRONMENT", None)
+    if not os.path.isdir(target):
+        # The tool would otherwise run, and write, in the launcher's private directory.
+        print(f"omnigent tool runner: working directory {target} is missing", file=sys.stderr)
+        return
+    launcher_cwd = os.getcwd()
+    os.chdir(target)
+    os.environ["PWD"] = os.getcwd()
+    _reanchor_relative_pythonpath(launcher_cwd, target)
+
+
+def _reanchor_relative_pythonpath(launcher_cwd: str, target: str) -> None:
+    """Point sys.path entries from relative ``PYTHONPATH`` entries at *target*.
+
+    The interpreter made them absolute against the launcher's private directory at startup; the
+    tool expects them relative to the workspace, as without isolation. Child processes inherit the
+    relative ``PYTHONPATH`` and the new cwd, so they need nothing.
+    """
+    for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep):
+        if not entry or os.path.isabs(entry):
+            continue
+        started = os.path.normpath(os.path.join(launcher_cwd, entry))
+        wanted = os.path.normpath(os.path.join(target, entry))
+        sys.path[:] = [wanted if os.path.normpath(p) == started else p for p in sys.path]
+
+
 def main() -> None:
     """
     Entry point for the tool runner subprocess.
@@ -67,6 +107,7 @@ def main() -> None:
     dispatches to the named ``@tool`` function, serializes the
     return value, and writes the result to fd 3.
     """
+    _enter_tool_cwd()
     raw = sys.stdin.buffer.read()
     try:
         request = json.loads(raw)

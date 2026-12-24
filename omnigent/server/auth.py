@@ -262,6 +262,22 @@ def local_single_user_enabled() -> bool:
     return env_var_is_truthy(_LOCAL_SINGLE_USER_ENV)
 
 
+def canonical_owner(user_id: str | None) -> str | None:
+    """The owner a project's rows are kept under: its owner, or the local
+    user on a single-user server.
+
+    Creation and deletion both need the same person, and an owner-less
+    (local-server) project keeps its rows under the reserved local user,
+    never under nobody.
+
+    :param user_id: The project's owner, or ``None`` when it has none.
+    :returns: The owner to write and to look up rows by.
+    """
+    if user_id is None and local_single_user_enabled():
+        return RESERVED_USER_LOCAL
+    return user_id
+
+
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -830,6 +846,28 @@ def auth_mode(provider: AuthProvider | None) -> str:
     ):
         return provider._source
     return "custom"
+
+
+def canonical_grantee_id(provider: AuthProvider | None, user_id: str) -> str:
+    """Return the ID a typed grantee signs in as, so a share reaches them.
+
+    OIDC and accounts sign-in lowercase identities, so ``Alice@Example.com``
+    must be granted as ``alice@example.com``. The machine client authenticates
+    as its configured subject exactly, so that ID keeps its case, as IDs do in
+    other modes.
+
+    :param provider: The app's auth provider, or ``None`` when auth is off.
+    :param user_id: The grantee as typed, e.g. ``" Alice@Example.com"``.
+    :returns: The trimmed ID, lowercased in ``oidc`` and ``accounts`` modes
+        unless it is the machine client's subject.
+    """
+    # Imported here because client_credentials imports this module.
+    from omnigent.server.routes.client_credentials import configured_machine_sub
+
+    trimmed = user_id.strip()
+    if auth_mode(provider) in ("oidc", "accounts") and trimmed != configured_machine_sub():
+        return trimmed.lower()
+    return trimmed
 
 
 class AccountAuthorityMiddleware:

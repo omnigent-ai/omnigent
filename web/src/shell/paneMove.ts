@@ -1,5 +1,5 @@
 // Placing a pane on another pane's side: moving a split's pane there, as a drag of its strip row
-// or ⌘K's Move Pane… does, or inserting a new one, as a dropped sidebar tab does. Every preview
+// or ⌘K's Move pane… does, or inserting a new one, as a dropped sidebar tab does. Every preview
 // and every commit reads the same placed layout.
 
 import { MoveIcon } from "lucide-react";
@@ -66,18 +66,29 @@ export function placedLayout(layout: TerminalLayout, placement: PanePlacement): 
   return splitTerminalLayout(layout, targetKey, key, axis, where);
 }
 
+/** The half of `rect` on `side`. */
+function halfOnSide(rect: TerminalRect, side: TerminalPaneSide): TerminalRect {
+  const { left, top, width, height } = rect;
+  if (side === "left") return { left, top, width: width / 2, height };
+  if (side === "right") return { left: left + width / 2, top, width: width / 2, height };
+  if (side === "top") return { left, top, width, height: height / 2 };
+  return { left, top: top + height / 2, width, height: height / 2 };
+}
+
 /**
- * Where `placement`'s pane would sit, in percent of the view, read from the layout it makes, so
- * a preview always shows where the pane lands. Null when nothing would change.
+ * What a drop preview covers for `placement`, in percent of the view: the half of the target
+ * pane on its side, the split a drop there makes, even where the placed pane ends up wider.
+ * Null when nothing would change.
  */
-export function placedPaneArea(
+export function paneDropPreviewArea(
   layout: TerminalLayout,
   placement: PanePlacement,
 ): TerminalRect | null {
-  const placed = placedLayout(layout, placement);
-  if (placed === layout) return null;
-  const pane = terminalLayoutGeometry(placed).panes.find(({ key }) => key === placement.key);
-  return pane ? { left: pane.left, top: pane.top, width: pane.width, height: pane.height } : null;
+  if (placedLayout(layout, placement) === layout) return null;
+  const target = terminalLayoutGeometry(layout).panes.find(
+    ({ key }) => key === placement.targetKey,
+  );
+  return target ? halfOnSide(target, placement.side) : null;
 }
 
 /**
@@ -204,12 +215,12 @@ export function paneDropSpot(
   return { targetKey: pane.key, side };
 }
 
-/** A spot's name on Move Pane…'s page, such as "Below zsh". */
+/** A spot's name on Move pane…'s page, such as "Below zsh". */
 export function paneMoveDestinationLabel(side: TerminalPaneSide, targetName: string): string {
   return `${SIDE_LABELS[side]} ${targetName}`;
 }
 
-/** What a split's host tells ⌘K's Move Pane… about the pane you're in, read when it's asked. */
+/** What a split's host tells ⌘K's Move pane… about the pane you're in, read when it's asked. */
 export interface PaneMoveSource {
   /** The split, its maximized pane if any, and the pane to move; null with nothing to move. */
   read: () => { layout: TerminalLayout; zoomedKey: string | null; key: string } | null;
@@ -222,7 +233,7 @@ export interface PaneMoveSource {
 }
 
 /**
- * ⌘K's Move Pane… for the pane `source` reads: its options are every spot
+ * ⌘K's Move pane… for the pane `source` reads: its options are every spot
  * {@link paneMoveDestinations} lists, read again as one is chosen, so a pane closed or a split
  * changed meanwhile never moves anything somewhere else.
  */
@@ -243,7 +254,7 @@ export function movePaneCommand(
   };
 }
 
-/** One spot Move Pane offers, as ⌘K's options page and a pane toolbar's submenu list it. */
+/** One spot Move pane offers, as ⌘K's options page and a pane toolbar's submenu list it. */
 export interface PaneMoveOption {
   id: string;
   /** Such as "Right of zsh". */
@@ -273,7 +284,7 @@ export function splitPanesRoot(conversationId: string): HTMLElement | null {
 }
 
 /**
- * Move Pane…'s availability: listed where {@link paneMoveLayout} lets panes move, greyed with why
+ * Move pane…'s availability: listed where {@link paneMoveLayout} lets panes move, greyed with why
  * when `sizing` (measured now) refuses every spot.
  */
 export function movePaneAvailability({

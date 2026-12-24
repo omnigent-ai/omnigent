@@ -34,6 +34,7 @@ import { useScrollRestore } from "./useScrollRestore";
 import { useEditorAutoSave } from "./useEditorAutoSave";
 import { MarkdownCommentPlugin } from "./MarkdownCommentPlugin";
 import { MarkdownLinkBubble } from "./MarkdownLinkBubble";
+import { LinkFormShortcut } from "./markdownLinkEdit";
 import { MarkdownSearchBar } from "./MarkdownSearchBar";
 import {
   createCommentDecorationExtension,
@@ -93,6 +94,9 @@ interface MarkdownRichTextViewerProps {
   searchInputRef?: React.RefObject<HTMLInputElement | null>;
 }
 
+/** Above this length the editor's offscreen blocks skip layout; short documents keep full layout. */
+const MARKDOWN_LARGE_DOC_CHARS = 64 * 1024;
+
 export function MarkdownRichTextViewer({
   content,
   conversationId,
@@ -133,6 +137,7 @@ export function MarkdownRichTextViewer({
   } = useMarkdownEditorSync({
     content,
     path,
+    conversationId,
     isSettled,
     onDirtyChange,
     setContentRef,
@@ -350,6 +355,7 @@ function MarkdownRichTextViewerInner({
       createCommentDecorationExtension(commentStateRef),
       createSearchDecorationExtension(searchStateRef),
       MarkdownClipboard,
+      LinkFormShortcut,
     ],
     // commentStateRef is stable and a path change remounts this component
     // (editorKey), so the closed-over conversationId/path can't go stale;
@@ -540,7 +546,9 @@ function MarkdownRichTextViewerInner({
         )}
         <EditorContent
           editor={editor}
-          className="outline-none max-w-none text-ui text-foreground tiptap-md-content"
+          className={`outline-none max-w-none text-ui text-foreground tiptap-md-content${
+            content.length > MARKDOWN_LARGE_DOC_CHARS ? " tiptap-md-large" : ""
+          }`}
         />
       </div>
       {canEdit && editor && (

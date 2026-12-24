@@ -5,9 +5,43 @@ server-wide default policies (``session_id IS NULL``).
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from omnigent.entities import Policy
+
+# The most policies of one session a managed sync or listing reads. A session
+# holding more is refused, not scanned.
+MANAGED_SESSION_POLICY_READ_LIMIT = 256
+
+
+class SessionPolicyLimitExceeded(Exception):
+    """The session holds more policies than a managed read may examine."""
+
+
+class SessionPolicyNameConflict(Exception):
+    """A managed policy's name is held by a session policy the manager does not own."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.name = name
+
+
+@dataclass(frozen=True)
+class ManagedSessionPolicy:
+    """A session policy that something other than the session's owner keeps in place.
+
+    :param policy_id: The row's ID, which the manager derives so it can find it again.
+    :param name: The policy's name in the session.
+    :param handler: Dotted path of a registered Python handler.
+    :param factory_params: Arguments for a factory handler; ``None`` or empty for none.
+    """
+
+    policy_id: str
+    name: str
+    handler: str
+    factory_params: dict[str, Any] | None = None
 
 
 class PolicyStore(ABC):
@@ -134,6 +168,47 @@ class PolicyStore(ABC):
             or wrong session.
         """
         ...
+
+    def sync_managed(
+        self,
+        session_id: str,
+        policies: Sequence[ManagedSessionPolicy],
+        *,
+        manages: Callable[[str, str], bool],
+    ) -> int:
+        """
+        Make the session's managed policies exactly *policies*, in one transaction.
+
+        Each given policy is inserted, or written over the row with its ID
+        and enabled again. A row that ``manages(policy_id, name)`` accepts and
+        that is not among them is deleted. Rows it rejects are the owner's and
+        are left alone. Either every change lands or none does, so a failure
+        keeps the policies the session had.
+
+        :param session_id: The session to bring up to date.
+        :param policies: The managed policies it should end with.
+        :param manages: Whether the row with this ID and name is the manager's.
+        :returns: How many rows were inserted, rewritten or deleted.
+        Two syncs of the same policies that race converge: the one that loses
+        the insert reads again and finds the rows in place.
+
+        :raises SessionPolicyNameConflict: A name is held by a row with another
+            ID. Nothing is written.
+        :raises SessionPolicyLimitExceeded: The session holds more than
+            :data:`MANAGED_SESSION_POLICY_READ_LIMIT` policies. Nothing is written.
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot sync managed policies")
+
+    def list_managed(
+        self, session_id: str, *, manages: Callable[[str, str], bool]
+    ) -> list[Policy]:
+        """
+        The session's policies that ``manages(policy_id, name)`` accepts.
+
+        :raises SessionPolicyLimitExceeded: The session holds more than
+            :data:`MANAGED_SESSION_POLICY_READ_LIMIT` policies.
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot list managed policies")
 
     # ── Default (server-wide) policy methods ─────────────────────
 

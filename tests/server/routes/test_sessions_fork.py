@@ -23,11 +23,17 @@ from omnigent.entities import (
     Conversation,
     ConversationItem,
     MessageData,
+    NewConversationItem,
     PagedList,
     StoredFile,
 )
 from omnigent.errors import SESSION_AGENT_BUNDLE_MISSING_MESSAGE, OmnigentError
-from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
+from omnigent.server.agent_session_scope import AgentSessionScope
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -36,6 +42,7 @@ from omnigent.server.auth import (
     AuthProvider,
     UnifiedAuthProvider,
 )
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import (
     MANAGED_REPO_LABEL_KEY,
     REQUESTED_HOST_ID_LABEL_KEY,
@@ -45,16 +52,25 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.routes import _session_create_validation as create_validation
 from omnigent.server.routes.sessions import create_sessions_router, routes_core
+from omnigent.server.scheduled import session_triggers
+from omnigent.server.startup_inputs import SENT_AT_LABEL
 from omnigent.stores.conversation_store import (
     _FORK_ONLY_DROPPED_LABEL_KEYS,
+    FACTORY_STARTED_BY_LABEL_KEY,
+    FACTORY_STOPPED_BY_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store import ProjectStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
-from tests.server.helpers import create_test_agent
+from tests.server.helpers import build_agent_bundle, create_test_agent
 
 # ── Minimal store stubs ──────────────────────────────────────────
 
@@ -173,7 +189,9 @@ class _ConversationStore:
         if conv is not None:
             conv.labels.update(updates)
 
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         """
         Return the conversation or None.
 
@@ -213,6 +231,7 @@ class _ConversationStore:
         created_by: str | None = None,
         conversation_id: str | None = None,
         side_chat_parent_id: str | None = None,
+        forked_by_owner: bool | None = None,
     ) -> Conversation:
         """
         Record the fork call and return a fixed new conversation.
@@ -257,6 +276,8 @@ class _ConversationStore:
         :param file_id_map: Source file id → fork-owned file id for the
             file resources the route copies into the fork (empty when
             the source has none, or when no file store is configured).
+        :param forked_by_owner: Mac Chrome provenance the route decided;
+            ignored.
         :returns: A new Conversation with a deterministic ID.
         :raises LookupError: If source is not in our map.
         :raises ValueError: If *up_to_response_id* matches no item.
@@ -341,6 +362,7 @@ class _ConversationStore:
             title=title or f"Fork of {src.title}",
             agent_id=effective_agent_id,
             labels=fork_labels,
+            project_id=project_id,
             side_chat_parent_id=side_chat_parent_id,
         )
         self._convs[fork_id] = fork
@@ -584,6 +606,7 @@ def _build_app(
     auth_provider: AuthProvider | None = None,
     file_store: _FileStore | None = None,
     artifact_store: _ArtifactStore | None = None,
+    project_store: ProjectStore | None = None,
 ) -> FastAPI:
     """
     Build a FastAPI app with the sessions router and error handler.
@@ -620,6 +643,7 @@ def _build_app(
         auth_provider=auth_provider,
         file_store=file_store,  # type: ignore[arg-type]
         artifact_store=artifact_store,  # type: ignore[arg-type]
+        project_store=project_store,
     )
     app = FastAPI()
 
@@ -645,8 +669,14 @@ def _build_app(
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("source_runner", [None, "runner_shared"])
 def test_side_chat_records_its_source_without_a_persisted_workspace(
-    nested: bool, source_runner: str | None
+    nested: bool, source_runner: str | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    created: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        session_triggers,
+        "notify",
+        lambda event_type, session_id, **_: created.append((event_type, session_id)),
+    )
     source = _make_conversation(
         labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: "original"} if nested else {}
     )
@@ -665,11 +695,17 @@ def test_side_chat_records_its_source_without_a_persisted_workspace(
     assert response.json()["kind"] == "default"
     assert response.json()["host_id"] is None
     assert response.json()["parent_session_id"] is None
+    # Hidden from the sidebar, but still a new session for the owner's automations.
+    assert created == [("session.created", response.json()["id"])]
 
 
 def test_normal_fork_does_not_copy_side_chat_routing_source() -> None:
     source = _make_conversation(
-        labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: "original"}
+        labels={
+            SIDE_CHAT_LABEL_KEY: "1",
+            SIDE_CHAT_SOURCE_LABEL_KEY: "original",
+            SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY: "resp_001",
+        }
     )
     store = _ConversationStore({source.id: source})
     client = TestClient(_build_app(store))
@@ -678,8 +714,158 @@ def test_normal_fork_does_not_copy_side_chat_routing_source() -> None:
 
     assert response.status_code == 201, response.text
     assert SIDE_CHAT_SOURCE_LABEL_KEY not in response.json()["labels"]
+    assert SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY not in response.json()["labels"]
     assert store.fork_calls[-1]["side_chat_parent_id"] is None
     assert response.json()["side_chat_parent_id"] is None
+
+
+def _turn(
+    item_id: str, text: str, response_id: str, *, assistant: bool = False
+) -> ConversationItem:
+    """A persisted message; a user turn has a ``turn_`` id, an assistant reply a ``resp_`` one."""
+    return ConversationItem(
+        id=item_id,
+        type="message",
+        status="completed",
+        response_id=response_id,
+        created_at=1,
+        data=MessageData(
+            role="assistant" if assistant else "user",
+            agent="assistant" if assistant else None,
+            content=[{"type": "output_text" if assistant else "input_text", "text": text}],
+        ),
+    )
+
+
+def _side_chat_source_store() -> _ConversationStore:
+    """A source with two answered turns: replies ``resp_001`` and ``resp_002``."""
+    source = _make_conversation()
+    items = [
+        _turn("9980c8a9248139f14f4165e5d53088aa", "Q1", "turn_001"),
+        _turn("0fd4e86b2daa009cd9929641dbd7dab6", "A1", "resp_001", assistant=True),
+        _turn("8b30166735242c192258d4974f662a5f", "Q2", "turn_002"),
+        _turn("5d1d3b4e0a7c4c6c9a2f7a3b7e0c1d11", "A2", "resp_002", assistant=True),
+    ]
+    return _ConversationStore({source.id: source}, {source.id: items})
+
+
+def test_side_chat_from_a_response_is_truncated_and_anchored_to_it() -> None:
+    store = _side_chat_source_store()
+    source_id = "e9f8f58523cec9a57d3bdf93be543e8c"
+    client = TestClient(_build_app(store))
+
+    response = client.post(
+        f"/v1/sessions/{source_id}/fork",
+        json={"side_chat": True, "up_to_response_id": "resp_001"},
+    )
+
+    assert response.status_code == 201, response.text
+    labels = response.json()["labels"]
+    assert labels[SIDE_CHAT_LABEL_KEY] == "1"
+    assert labels[SIDE_CHAT_SOURCE_LABEL_KEY] == source_id
+    assert labels[SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY] == "resp_001"
+    assert store.fork_calls[-1]["up_to_response_id"] == "resp_001"
+    assert [item["response_id"] for item in response.json()["items"]] == ["turn_001", "resp_001"]
+
+
+@pytest.mark.asyncio
+async def test_side_chat_without_a_response_has_no_anchor(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Only a named response anchors a side chat; otherwise the whole history is copied."""
+    store = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(client, name="side-chat-no-default-anchor")
+    parent = store.create_conversation(agent_id=agent["id"])
+    for response_id, role in (("turn_1", "user"), ("resp_1", "assistant"), ("turn_2", "user")):
+        store.append(
+            parent.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=response_id,
+                    data=MessageData(
+                        role=role,
+                        agent="assistant" if role == "assistant" else None,
+                        content=[
+                            {
+                                "type": "output_text" if role == "assistant" else "input_text",
+                                "text": response_id,
+                            }
+                        ],
+                    ),
+                    status="completed",
+                )
+            ],
+        )
+
+    response = await client.post(f"/v1/sessions/{parent.id}/fork", json={"side_chat": True})
+
+    assert response.status_code == 201, response.text
+    started = response.json()
+    assert SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY not in started["labels"]
+    copied = [item["response_id"] for item in started["items"]]
+    assert "turn_2" in copied and "resp_1" in copied
+
+
+@pytest.mark.asyncio
+async def test_side_chat_listing_carries_each_anchor_for_the_owner_alone(
+    auth_client: httpx.AsyncClient, client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Anchors ride the owner-only side-chat list; a viewer of a shared parent gets no entries."""
+    owner, reader, public = "owner@example.com", "reader@example.com", RESERVED_USER_PUBLIC
+    headers = {user: {"X-Forwarded-Email": user} for user in (owner, reader)}
+    store = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    agent = await create_test_agent(client, name="side-chat-anchors")
+    parent = store.create_conversation(agent_id=agent["id"])
+    for user in (owner, reader, public):
+        permissions.ensure_user(user)
+    permissions.grant(owner, parent.id, LEVEL_OWNER)
+    permissions.grant(reader, parent.id, LEVEL_READ)
+    permissions.grant(public, parent.id, LEVEL_READ)
+    for response_id in ("resp_first", "resp_second"):
+        store.append(
+            parent.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=response_id,
+                    data=MessageData(
+                        role="assistant",
+                        agent="assistant",
+                        content=[{"type": "output_text", "text": response_id}],
+                    ),
+                    status="completed",
+                )
+            ],
+        )
+
+    async def side_chat(body: dict[str, Any]) -> str:
+        response = await auth_client.post(
+            f"/v1/sessions/{parent.id}/fork",
+            json={"side_chat": True, **body},
+            headers=headers[owner],
+        )
+        assert response.status_code == 201, response.text
+        return response.json()["id"]
+
+    earlier = await side_chat({"up_to_response_id": "resp_first"})
+    latest = await side_chat({})
+    # A side chat stored before the anchor existed, or started without a response, has no label.
+    legacy = store.create_conversation(
+        agent_id=agent["id"],
+        labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: parent.id},
+        side_chat_parent_id=parent.id,
+    )
+
+    listed = await auth_client.get(f"/v1/sessions/{parent.id}/side_chats", headers=headers[owner])
+    assert listed.status_code == 200, listed.text
+    anchors = {row["id"]: row["source_response_id"] for row in listed.json()["data"]}
+    assert anchors == {earlier: "resp_first", latest: None, legacy.id: None}
+    for viewer in (headers[reader], {}):
+        hidden = await auth_client.get(f"/v1/sessions/{parent.id}/side_chats", headers=viewer)
+        assert hidden.status_code == 200, hidden.text
+        assert hidden.json()["data"] == []
 
 
 async def _side_chat_ids(client: httpx.AsyncClient, parent_id: str, **kwargs: Any) -> set[str]:
@@ -1030,7 +1216,10 @@ async def test_runnerless_side_chat_preserves_source_workspace_requirement(
 
 
 @pytest.mark.asyncio
-async def test_fork_session_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("project_state", ["none", "missing", "owned", "scoped-missing"])
+async def test_fork_session_happy_path(
+    monkeypatch: pytest.MonkeyPatch, project_state: str, db_uri: str
+) -> None:
     """POST /sessions/{id}/fork returns 201 and binds the fork to the
     source's own agent row (no copy within one user).
 
@@ -1061,7 +1250,20 @@ async def test_fork_session_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
             ),
         }
     )
-    client = TestClient(_build_app(conv_store, agent_store=agent_store))
+    scope_project = "e" * 32 if project_state != "none" else None
+    conv.project_id = scope_project
+    projects = SqlAlchemyProjectStore(db_uri) if project_state == "owned" else None
+    if projects is not None:
+        projects.create("e" * 32, "Owned project", None)
+    app = _build_app(conv_store, agent_store=agent_store, project_store=projects)
+    if project_state == "scoped-missing":
+        conv.runner_id = token_bound_runner_id("local-token")
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        app.state.runner_tunnel_tokens = None
+        app.state.agent_session_scope = AgentSessionScope(
+            conv_store, permission_store=None, auth_provider=None
+        )
+    client = TestClient(app)
     original_resolver = create_validation.resolve_project_session_create
     chokepoint_calls = 0
 
@@ -1073,8 +1275,21 @@ async def test_fork_session_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(create_validation, "resolve_project_session_create", _recording_resolver)
 
     resp = client.post(
-        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork", json={"title": "My Fork"}
+        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
+        json={"title": "My Fork"},
+        headers={
+            ORCHESTRATION_SOURCE_HEADER: conv.id,
+            RUNNER_TUNNEL_TOKEN_HEADER: "local-token",
+        }
+        if project_state == "scoped-missing"
+        else {},
     )
+
+    if project_state == "scoped-missing":
+        assert resp.status_code == 404, resp.text
+        assert chokepoint_calls == 1
+        assert not conv_store.fork_calls
+        return
 
     assert resp.status_code == 201, f"Expected 201 Created, got {resp.status_code}: {resp.text}"
     body = resp.json()
@@ -1098,6 +1313,7 @@ async def test_fork_session_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert body["title"] == "My Fork"
     assert chokepoint_calls == 1
+    assert body["project_id"] == (scope_project if project_state == "owned" else None)
 
     assert len(agent_store.create_calls) == 0, "A fork must not create agent rows"
 
@@ -1105,6 +1321,7 @@ async def test_fork_session_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
     # multiple times; 0 means it never forked.
     assert len(conv_store.fork_calls) == 1
     fork_call = conv_store.fork_calls[0]
+    assert fork_call["project_id"] == body["project_id"]
     assert fork_call["source"] == "e9f8f58523cec9a57d3bdf93be543e8c"
     assert fork_call["title"] == "My Fork"
     # No copy: the store is asked to bind the existing agent.
@@ -1243,7 +1460,12 @@ async def test_fork_copies_all_file_rows_without_probing_blobs() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("side_chat", [False, True])
-async def test_fork_session_run_config_overrides_pass_through(side_chat: bool) -> None:
+@pytest.mark.parametrize(
+    "approval_label", [None, PROJECT_IDENTITY_LABEL_KEY, ROLE_APPROVAL_REQUIRED_LABEL_KEY]
+)
+async def test_fork_session_run_config_overrides_pass_through(
+    side_chat: bool, approval_label: str | None
+) -> None:
     """The dialog's model / effort / launch-args picks reach the store as
     explicit overrides with their set-flags on.
 
@@ -1253,6 +1475,8 @@ async def test_fork_session_run_config_overrides_pass_through(side_chat: bool) -
     an inherited value the user never touched.
     """
     conv = _make_conversation()
+    if approval_label:
+        conv.labels[approval_label] = "1"
     conv_store = _ConversationStore(conversations={"e9f8f58523cec9a57d3bdf93be543e8c": conv})
     client = TestClient(_build_app(conv_store))
 
@@ -1265,6 +1489,11 @@ async def test_fork_session_run_config_overrides_pass_through(side_chat: bool) -
             "terminal_launch_args": ["--permission-mode", "auto"],
         },
     )
+
+    if approval_label:
+        assert resp.status_code == 400, resp.text
+        assert conv_store.fork_calls == []
+        return
 
     assert resp.status_code == 201, f"got {resp.status_code}: {resp.text}"
     fork_call = conv_store.fork_calls[0]
@@ -1296,8 +1525,10 @@ async def test_fork_session_run_config_omitted_inherits() -> None:
     assert fork_call["override_model_override_set"] is False
     assert fork_call["override_reasoning_effort_set"] is False
     assert fork_call["override_terminal_launch_args_set"] is False
-    # No run-config pick, so the route asks for no conditional drop at all.
-    assert fork_call["dropped_label_keys"] == frozenset()
+    # Lifecycle attribution and the send time always drop; run-config labels still inherit.
+    assert fork_call["dropped_label_keys"] == frozenset(
+        {FACTORY_STARTED_BY_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY, SENT_AT_LABEL}
+    )
 
 
 @pytest.mark.asyncio
@@ -1429,7 +1660,8 @@ async def test_fork_response_is_bounded_to_newest_item_page() -> None:
 
 
 @pytest.mark.asyncio
-async def test_fork_session_400_unknown_up_to_response_id() -> None:
+@pytest.mark.parametrize("side_chat", [False, True])
+async def test_fork_session_400_unknown_up_to_response_id(side_chat: bool) -> None:
     """An ``up_to_response_id`` matching no response returns 400.
 
     The store raises ValueError for an unknown response id (stale
@@ -1449,7 +1681,7 @@ async def test_fork_session_400_unknown_up_to_response_id() -> None:
 
     resp = client.post(
         "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
-        json={"up_to_response_id": "resp_nope"},
+        json={"up_to_response_id": "resp_nope", "side_chat": side_chat},
     )
 
     assert resp.status_code == 400, (
@@ -1779,13 +2011,19 @@ async def test_fork_same_agent_keeps_permission_mode_label() -> None:
     resp = client.post("/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork", json={})
 
     assert resp.status_code == 201, f"got {resp.status_code}: {resp.text}"
-    # Nothing conditional to drop, so the permission-mode label carries over.
-    assert conv_store.fork_calls[0]["dropped_label_keys"] == frozenset()
+    # Only lifecycle attribution and the send time drop, keeping the permission-mode label.
+    assert conv_store.fork_calls[0]["dropped_label_keys"] == frozenset(
+        {FACTORY_STARTED_BY_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY, SENT_AT_LABEL}
+    )
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "approval_label", [None, PROJECT_IDENTITY_LABEL_KEY, ROLE_APPROVAL_REQUIRED_LABEL_KEY]
+)
 async def test_fork_codex_bypass_stamps_label_on_codex_target(
     monkeypatch: pytest.MonkeyPatch,
+    approval_label: str | None,
 ) -> None:
     """The bypass opt-in stamps the codex label via ``extra_labels``.
 
@@ -1795,6 +2033,8 @@ async def test_fork_codex_bypass_stamps_label_on_codex_target(
     wins. Gated on the target actually being codex-native.
     """
     conv = _make_conversation()
+    if approval_label:
+        conv.labels[approval_label] = "1"
     conv_store = _ConversationStore(
         conversations={"e9f8f58523cec9a57d3bdf93be543e8c": conv},
         items_by_conv={
@@ -1819,6 +2059,11 @@ async def test_fork_codex_bypass_stamps_label_on_codex_target(
         "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
         json={"agent_id": "44b4151dd6cdfed6ee19430832398e05", "codex_bypass_sandbox": True},
     )
+
+    if approval_label:
+        assert resp.status_code == 400, resp.text
+        assert conv_store.fork_calls == []
+        return
 
     assert resp.status_code == 201, f"got {resp.status_code}: {resp.text}"
     extra = conv_store.fork_calls[0]["extra_labels"]
@@ -2880,7 +3125,8 @@ async def test_fork_copies_only_another_users_agent(
             ),
         }
     )
-    artifacts = _ArtifactStore({location: b"bundle-bytes"})
+    bundle = build_agent_bundle("orion")
+    artifacts = _ArtifactStore({location: bundle})
     client = TestClient(
         _build_app(
             conv_store,
@@ -2909,7 +3155,7 @@ async def test_fork_copies_only_another_users_agent(
     assert call["cloned_agent_bundle_location"].startswith(f"{copy_id}/"), (
         "the copy's bundle lives under its own id, so it lists as the forker's agent"
     )
-    assert artifacts.blobs[call["cloned_agent_bundle_location"]] == b"bundle-bytes"
+    assert artifacts.blobs[call["cloned_agent_bundle_location"]] == bundle
     assert call["created_by"] == caller
 
 
@@ -2975,7 +3221,7 @@ async def test_cross_user_fork_without_an_artifact_store_fails_before_forking() 
 async def test_failed_cross_user_fork_removes_its_copied_bundle() -> None:
     """The copy's blob is written just before the fork; a failed fork deletes it."""
     original = "30f9aa4d441e344d3eb273f8cc13e4a5/e70dc208"
-    artifacts = _ArtifactStore({original: b"bundle-bytes"})
+    artifacts = _ArtifactStore({original: build_agent_bundle("orion")})
     written: list[str] = []
     real_put = artifacts.put
 
@@ -2999,6 +3245,56 @@ async def test_failed_cross_user_fork_removes_its_copied_bundle() -> None:
     assert resp.status_code == 500, resp.text
     assert len(written) == 1 and not written[0].startswith("30f9aa4d"), written
     assert set(artifacts.blobs) == {original}, "the unused copy must be deleted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("child_proxy", [True, False], ids=["proxy-refused", "no-proxy-copies"])
+async def test_cross_user_fork_inspects_a_child_this_server_cannot_run(
+    child_proxy: bool,
+) -> None:
+    """A child naming a harness this server does not recognize is pruned from the
+    spec the server runs, but a cross-user copy keeps the bundle's original
+    bytes, so the credential-proxy check must still cover that child."""
+    agent_id = "30f9aa4d441e344d3eb273f8cc13e4a5"
+    child: dict[str, Any] = {
+        "name": "child",
+        "executor": {"type": "omnigent", "config": {"harness": "unsupported-harness"}},
+    }
+    if child_proxy:
+        child["os_env"] = {
+            "type": "caller_process",
+            "sandbox": {
+                "type": "linux_bwrap",
+                "egress_rules": ["GET example.test/**"],
+                "credential_proxy": [
+                    {
+                        "type": "https_bearer",
+                        "target": "example.test",
+                        "source": {"env": "TEST_CREDENTIAL"},
+                    }
+                ],
+            },
+        }
+    bundle = build_agent_bundle("orion", sub_agents=[child])
+    artifacts = _ArtifactStore({f"{agent_id}/e70dc208": bundle})
+    client, conv_store = _cross_user_fork(artifact_store=artifacts)
+
+    resp = client.post(
+        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
+        json={},
+        headers={"X-Forwarded-Email": "forker@example.com"},
+    )
+
+    if child_proxy:
+        assert resp.status_code == 403, resp.text
+        assert "Select a different agent" in resp.json()["error"]["message"]
+        assert conv_store.fork_calls == []
+        assert set(artifacts.blobs) == {f"{agent_id}/e70dc208"}
+    else:
+        assert resp.status_code == 201, resp.text
+        call = conv_store.fork_calls[0]
+        assert call["agent_id"] != agent_id
+        assert artifacts.blobs[call["cloned_agent_bundle_location"]] == bundle
 
 
 @pytest.mark.asyncio
@@ -3289,3 +3585,48 @@ def test_fork_counts_files_recorded_for_filesystem_delivery(
         assert [f.source_metadata for f in copied if f.filename == "trace.gz"] == [recorded]
     else:
         assert not conv_store.fork_calls
+
+
+@pytest.mark.asyncio
+async def test_continuation_fork_refuses_more_files_than_its_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A continuation copies a bounded number of files, refusing the rest before any fork exists.
+
+    The item cap alone leaves a session with few items and arbitrarily many files
+    unbounded; an ordinary fork keeps copying every file.
+    """
+    from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
+    from omnigent.server.routes.sessions import routes_core
+
+    monkeypatch.setattr(routes_core, "FORK_CONTINUATION_MAX_FILES", 1)
+    source_id = "e9f8f58523cec9a57d3bdf93be543e8c"
+    files = {
+        file_id: StoredFile(
+            id=file_id,
+            created_at=1,
+            filename=f"{file_id}.png",
+            bytes=4,
+            content_type="image/png",
+            session_id=source_id,
+        )
+        for file_id in ("aa11bb22cc33dd44ee55ff6677889900", "bb22cc33dd44ee55ff66778899001122")
+    }
+    conv_store = _ConversationStore(conversations={source_id: _make_conversation()})
+    app = _build_app(
+        conv_store, file_store=_FileStore(files=files), artifact_store=_ArtifactStore(blobs={})
+    )
+    app.state.feature_flags = resolve_feature_flags(
+        {FEATURES_ENV_VAR: "terminal_rewind_continuation"}
+    )
+    client = TestClient(app)
+
+    refused = client.post(
+        f"/v1/sessions/{source_id}/fork", json={"continuation": True, "empty": False}
+    )
+
+    assert refused.status_code == 400, refused.text
+    assert "too many to copy" in refused.text
+    assert conv_store.fork_calls == []
+    assert client.post(f"/v1/sessions/{source_id}/fork", json={}).status_code == 201

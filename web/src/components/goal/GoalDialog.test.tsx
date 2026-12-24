@@ -1220,7 +1220,8 @@ describe("GoalDialog", () => {
 
   it("shows validation errors without calling the API", async () => {
     renderDialog({ goal: null });
-    await waitFor(() => expect(mockRefreshGoal).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByTestId("goal-save")).toBeEnabled());
+    expect(mockRefreshGoal).toHaveBeenCalled();
 
     fireEvent.change(screen.getByTestId("goal-objective"), { target: { value: "" } });
     fireEvent.click(screen.getByTestId("goal-save"));

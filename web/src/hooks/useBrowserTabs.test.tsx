@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { emitBrowserActionRequest } from "@/lib/browserActionBus";
 import { parseBrowserViewId } from "@/lib/browserTabs";
+import { noteEmbeddedFallback } from "@/lib/macChrome";
 import { writeOpenLinksInApp } from "@/lib/linkOpenPreferences";
 import { maybeOpenLinkInApp } from "@/lib/openLinkInApp";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
@@ -902,6 +903,17 @@ describe("browser soft tabs", () => {
     expect(result.current.tabs).toEqual([selected, AGENT_BROWSER_TAB_ID]);
     expect(result.current.viewId).toBe("session-a");
     expect(result.current.agentBrowser).toBe(true);
+  });
+
+  it("selects the agent browser when a Mac Chrome navigation runs embedded after all", () => {
+    const { result } = renderHook(() => useBrowserTabs("session-a"));
+    act(() => result.current.add());
+    const selected = result.current.selected;
+    act(() => noteEmbeddedFallback("session-b", "navigate"));
+    act(() => noteEmbeddedFallback("session-a", "screenshot"));
+    expect(result.current.selected).toBe(selected);
+    act(() => noteEmbeddedFallback("session-a", "navigate"));
+    expect(result.current.selected).toBe(AGENT_BROWSER_TAB_ID);
   });
 
   it("opens each Cmd/Ctrl-clicked page link once as a background tab of the clicked session", async () => {

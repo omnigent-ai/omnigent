@@ -300,33 +300,60 @@ def test_forget_live_status_drops_dedupe_state(recording_store: _RecordingStore)
     assert not session_live_state.has_active_child("parent")
 
 
-def test_pending_count_hook_persists_publish_and_resolve(
-    recording_store: _RecordingStore,
-) -> None:
-    """The elicitation index drives the persisted count through its hook.
+def test_pending_count_hook_persists_publish_and_resolve(db_uri: str) -> None:
+    """Queued count transitions reach the real store in order; duplicates do not."""
+    from sqlalchemy import event
 
-    A publish bumps the count, a duplicate publish of the same id does
-    not (same count → deduped), and a resolve writes the decrement —
-    including the direct-``resolve`` path the approval dispatch uses,
-    which never flows through ``record_publish``.
-    """
+    from omnigent.db.utils import get_or_create_engine
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conversation_id = store.create_conversation().id
+    session_live_state.configure(store)
     pending_elicitations.set_count_persist_hook(session_live_state.persist_pending_count)
-    request = {"type": "response.elicitation_request", "elicitation_id": "elicit_1"}
-    pending_elicitations.record_publish("conv_1", request)
-    pending_elicitations.record_publish("conv_1", request)  # idempotent re-publish
-    pending_elicitations.record_publish(
-        "conv_1", {"type": "response.elicitation_request", "elicitation_id": "elicit_2"}
-    )
-    pending_elicitations.resolve("conv_1", "elicit_1")
-    pending_elicitations.resolve("conv_1", "elicit_1")  # idempotent re-resolve
-    pending_elicitations.resolve("conv_1", "elicit_2")
-    _wait_until(lambda: len(recording_store.pending_writes) >= 4)
-    assert recording_store.pending_writes == [
-        ("conv_1", 1),
-        ("conv_1", 2),
-        ("conv_1", 1),
-        ("conv_1", 0),
-    ]
+    release = threading.Event()
+    started = threading.Event()
+    counts: list[int] = []
+
+    def observe(_conn, _cursor, statement, _parameters, context, _executemany):
+        if statement.startswith(
+            "UPDATE omnigent_conversation_metadata SET pending_elicitation_count"
+        ):
+            counts.append(context.compiled_parameters[0]["pending_elicitation_count"])
+
+    def hold_writer() -> None:
+        started.set()
+        assert release.wait(10), "the test did not release the writer"
+
+    engine = get_or_create_engine(db_uri)
+    event.listen(engine, "before_cursor_execute", observe)
+    try:
+        session_live_state.submit("hold writer", hold_writer)
+        assert started.wait(10), "the writer did not reach the barrier"
+        request = {"type": "response.elicitation_request", "elicitation_id": "elicit_1"}
+        pending_elicitations.record_publish(conversation_id, request)
+        pending_elicitations.record_publish(conversation_id, request)
+        pending_elicitations.record_publish(
+            conversation_id, {"type": "response.elicitation_request", "elicitation_id": "elicit_2"}
+        )
+        pending_elicitations.resolve(conversation_id, "elicit_1")
+        pending_elicitations.resolve(conversation_id, "elicit_1")
+        pending_elicitations.resolve(conversation_id, "elicit_2")
+        release.set()
+        session_live_state.submit("test barrier", lambda: None).result(timeout=10)
+        assert counts == [1, 2, 1, 0]
+        assert (
+            store.get_session_activity([conversation_id])[
+                conversation_id
+            ].pending_elicitation_count
+            == 0
+        )
+    finally:
+        release.set()
+        session_live_state.submit("test barrier", lambda: None).result(timeout=10)
+        event.remove(engine, "before_cursor_execute", observe)
+        pending_elicitations.set_count_persist_hook(None)
+        session_live_state.configure(None)
+        pending_elicitations.reset_for_tests()
 
 
 def _publish_prompt(conversation_id: str, elicitation_id: str) -> None:
@@ -377,6 +404,14 @@ def test_reconcile_pending_count_lowers_only_from_a_complete_index(
     a child counts one, or while there are too many children to check.
     """
     pending_elicitations.reset_for_tests()
+    if live == 0 and stored == 1 and not children:
+        pending_elicitations.set_count_persist_hook(session_live_state.persist_pending_count)
+        _publish_prompt("conv_1", "answered")
+        session_live_state.submit("test barrier", lambda: None).result(timeout=10)
+        pending_elicitations.set_count_persist_hook(None)
+        pending_elicitations.resolve("conv_1", "answered")
+        pending_elicitations.set_count_persist_hook(session_live_state.persist_pending_count)
+        recording_store.pending_writes.clear()
     for index in range(live):
         _publish_prompt("conv_1", f"elicit_{index}")
     for child_id in child_live:
@@ -407,9 +442,9 @@ def test_reconcile_pending_count_keeps_a_prompt_published_during_its_child_read(
     repair = session_live_state.reconcile_pending_count("conv_1", 1)
     assert repair is not None
     repair.result(timeout=10)
-    _wait_until(lambda: len(recording_store.pending_writes) >= 2)
+    session_live_state.submit("test barrier", lambda: None).result(timeout=10)
 
-    assert recording_store.pending_writes == [("conv_1", 1), ("conv_1", 1)]
+    assert recording_store.pending_writes == [("conv_1", 1)]
     pending_elicitations.reset_for_tests()
 
 
@@ -690,7 +725,10 @@ def test_write_runs_in_callers_workspace_scope(recording_store: _RecordingStore)
     assert seen == [4242], "write thread did not observe the caller's bound workspace"
 
 
-def test_dropped_write_evicts_dedupe_entry_for_retry() -> None:
+@pytest.mark.parametrize("logging_fails", [False, True])
+def test_dropped_write_evicts_dedupe_entry_for_retry(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, logging_fails: bool
+) -> None:
     """A dropped best-effort write must not pin a stale dedupe entry.
 
     ``persist_live_status`` records the value in its dedupe cache before
@@ -708,6 +746,12 @@ def test_dropped_write_evicts_dedupe_entry_for_retry() -> None:
                 raise RuntimeError("boom")  # first attempt fails
             super().set_session_live_status(conversation_id, status)
 
+    if logging_fails:
+
+        def warning(*args: object, **kwargs: object) -> None:
+            raise OSError("log destination unavailable")
+
+        monkeypatch.setattr(session_live_state._logger, "warning", warning)
     store = _FlakyStore()
     session_live_state.configure(store)  # type: ignore[arg-type]
     try:
@@ -729,6 +773,11 @@ def test_dropped_write_evicts_dedupe_entry_for_retry() -> None:
 
     assert calls == [("conv_1", "running"), ("conv_1", "running")]
     assert store.status_writes == [("conv_1", "running")], "retry never landed"
+    if not logging_fails:
+        assert (
+            "session live-state write failed (live_status): session=conv_1 status=running"
+            in caplog.text
+        )
 
 
 def test_unencodable_status_is_dropped_before_enqueue(

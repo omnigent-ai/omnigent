@@ -1,8 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import {
-  ACK_SETTLE_MS,
-  NATIVE_SETTLE_MS,
+  ACKNOWLEDGED_HOLD_CAP_MS,
   SUBMIT_TIMEOUT_MS,
   acknowledgeLocalElicitationResolution,
   affectedSessionIds,
@@ -53,7 +52,7 @@ describe("local elicitation resolutions", () => {
 
   it("subtracts a held answer from the count of the session it belongs to", () => {
     observeSessionPendingCounts([row("sess_1", 1), row("sess_2", 1)]);
-    beginLocalElicitationResolution("elicit_a", ["sess_1"], { nativeDelivery: false });
+    beginLocalElicitationResolution("elicit_a", ["sess_1"]);
 
     expect(displayedCounts([row("sess_1", 1), row("sess_2", 1)])).toEqual({
       sess_1: 0,
@@ -133,6 +132,7 @@ describe("local elicitation resolutions", () => {
     const token = beginLocalElicitationResolution("elicit_a", ["sess_1"], {
       nativeDelivery: false,
     });
+    expect(displayedCounts([row("sess_1", 1)])).toEqual({ sess_1: 0 });
     cancelLocalElicitationResolution("elicit_a", token);
 
     expect(displayedCounts([row("sess_1", 1)])).toEqual({ sess_1: 1 });
@@ -151,6 +151,24 @@ describe("local elicitation resolutions", () => {
 
     expect(currentResolutions().answeredElicitationIds.size).toBe(0);
     expect(displayedCounts([row("sess_1", 0)])).toEqual({ sess_1: 0 });
+  });
+
+  it("keeps the badge hidden while the acknowledged count takes 10 seconds to drop", () => {
+    observeSessionPendingCounts([row("sess_1", 1)]);
+    const token = beginLocalElicitationResolution("elicit_a", ["sess_1"], {
+      nativeDelivery: false,
+    });
+    expect(displayedCounts([row("sess_1", 1)])).toEqual({ sess_1: 0 });
+    acknowledgeLocalElicitationResolution("elicit_a", token);
+
+    vi.advanceTimersByTime(10_000);
+    observeSessionPendingCounts([row("sess_1", 1)]);
+    expect(displayedCounts([row("sess_1", 1)])).toEqual({ sess_1: 0 });
+
+    expect(displayedCounts([row("sess_1", 0)])).toEqual({ sess_1: 0 });
+    observeSessionPendingCounts([row("sess_1", 0)]);
+    expect(displayedCounts([row("sess_1", 0)])).toEqual({ sess_1: 0 });
+    expect(currentResolutions().answeredElicitationIds.size).toBe(0);
   });
 
   it("releases a hold whose count drop was observed before the POST returned", () => {
@@ -201,7 +219,7 @@ describe("local elicitation resolutions", () => {
     expect(displayedCounts([row("sess_1", 1)])).toEqual({ sess_1: 1 });
   });
 
-  it("shows a new prompt that replaces the answered one within a single tick once the settle window ends", () => {
+  it("shows a background replacement with unchanged count when the 30-second cap ends", () => {
     observeSessionPendingCounts([row("sess_1", 1)]);
     const token = beginLocalElicitationResolution("elicit_a", ["sess_1"], {
       nativeDelivery: false,
@@ -210,7 +228,7 @@ describe("local elicitation resolutions", () => {
     // The count stays at 1 because the answered prompt was replaced, so no drop shows.
     observeSessionPendingCounts([row("sess_1", 1)]);
 
-    vi.advanceTimersByTime(ACK_SETTLE_MS - 1);
+    vi.advanceTimersByTime(ACKNOWLEDGED_HOLD_CAP_MS - 1);
     expect(displayedCounts([row("sess_1", 1)])).toEqual({ sess_1: 0 });
 
     vi.advanceTimersByTime(1);
@@ -244,15 +262,13 @@ describe("local elicitation resolutions", () => {
     expect(displayedCounts([row("sess_1", 1)])).toEqual({ sess_1: 1 });
   });
 
-  it("holds an acknowledged native answer for the longer native window", () => {
+  it("holds an acknowledged native answer for up to 30 seconds after a slow POST", () => {
     observeSessionPendingCounts([row("sess_1", 1)]);
     const token = beginLocalElicitationResolution("elicit_a", ["sess_1"], { nativeDelivery: true });
+    vi.advanceTimersByTime(10_000);
     acknowledgeLocalElicitationResolution("elicit_a", token);
 
-    vi.advanceTimersByTime(ACK_SETTLE_MS + 1);
-    expect(displayedCounts([row("sess_1", 1)])).toEqual({ sess_1: 0 });
-
-    vi.advanceTimersByTime(NATIVE_SETTLE_MS - ACK_SETTLE_MS - 2);
+    vi.advanceTimersByTime(ACKNOWLEDGED_HOLD_CAP_MS - 1);
     expect(displayedCounts([row("sess_1", 1)])).toEqual({ sess_1: 0 });
 
     vi.advanceTimersByTime(1);
@@ -281,8 +297,10 @@ describe("local elicitation resolutions", () => {
 
     // An older acknowledgement must not start the newer POST's settle window.
     acknowledgeLocalElicitationResolution("elicit_a", older);
-    vi.advanceTimersByTime(ACK_SETTLE_MS);
+    vi.advanceTimersByTime(SUBMIT_TIMEOUT_MS - 1);
     expect(currentResolutions().answeredElicitationIds.has("elicit_a")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(currentResolutions().answeredElicitationIds.has("elicit_a")).toBe(false);
   });
 
   it("treats a session with no reported count as zero", () => {

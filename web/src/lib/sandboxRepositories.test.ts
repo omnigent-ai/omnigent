@@ -1,8 +1,10 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import {
   SANDBOX_WORKSPACE_LENGTH_MESSAGE,
   isValidSandboxBranch,
   isValidSandboxRepoUrl,
+  isSandboxRepoInCatalog,
   isValidSandboxWorkspaceLength,
   sandboxRepoProblem,
 } from "./sandboxRepositories";
@@ -19,6 +21,23 @@ describe("isValidSandboxRepoUrl repository names", () => {
       expect(isValidSandboxRepoUrl(`https://host/org/${name}`)).toBe(false);
       expect(isValidSandboxRepoUrl(`git@host:${name}`)).toBe(false);
     },
+  );
+});
+
+// Catalog matching treats the URL forms of one repository alike, and only GitHub paths ignore case.
+describe("isSandboxRepoInCatalog", () => {
+  const catalog = [
+    { url: "https://github.com/example-org/example-repo" },
+    { url: "https://git.example.com/team/app.git" },
+  ];
+
+  it.each<[string, boolean]>([
+    [" https://github.com/Example-Org/Example-Repo.git/ ", true],
+    ["git@github.com:example-org/example-repo.git", true],
+    ["https://git.example.com/team/app", true],
+    ["https://git.example.com/Team/app", false],
+  ])("%j is in the catalog: %s", (url, expected) =>
+    expect(isSandboxRepoInCatalog(url, catalog)).toBe(expected),
   );
 });
 

@@ -1,13 +1,20 @@
 import { AlertTriangleIcon, Loader2Icon, WifiOffIcon, XIcon } from "lucide-react";
+import { useContext, useState } from "react";
+import { QueryClientContext, useQuery } from "@tanstack/react-query";
+import { useScopedConversationId } from "@/components/chat/conversationScope";
 import { ConversationEmptyState } from "@/components/ai-elements/conversation";
 import { Message, MessageContent } from "@/components/ai-elements/message";
 import { ErrorBanner } from "@/components/blocks/StatusBlocks";
+import { Button } from "@/components/ui/button";
 import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
+import { sessionQueryOptions } from "@/hooks/useSession";
 import type { SessionLiveness } from "@/hooks/useSessionLiveness";
 import { SANDBOX_STAGE_LABELS } from "@/lib/sandboxStatus";
+import { isOwnerLevel } from "@/lib/permissionsApi";
 import type { SandboxStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useTerminalFirst } from "@/shell/TerminalFirstContext";
+import { SwitchHostDialog } from "@/shell/SwitchHostDialog";
 import { type ConversationState, useChatStore } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { CHAT_COLUMN_WIDTH } from "./chatLayout";
@@ -77,6 +84,8 @@ export function SandboxActionBanner({
 
 /** The recorded launch failure, shared by the chat and terminal surfaces. */
 export function SandboxFailedIndicator({ status }: { status: SandboxStatus }) {
+  const sessionId = useScopedConversationId();
+  const queryClient = useContext(QueryClientContext);
   return (
     <div
       data-testid="sandbox-failed-indicator"
@@ -84,7 +93,39 @@ export function SandboxFailedIndicator({ status }: { status: SandboxStatus }) {
       className={cn("mx-auto w-full", CHAT_COLUMN_WIDTH)}
     >
       <ErrorBanner message={status.error ?? ""} source="" code="" title="Sandbox launch failed" />
+      {sessionId !== null && queryClient !== undefined && (
+        <SandboxPlacementAction key={sessionId} sessionId={sessionId} />
+      )}
     </div>
+  );
+}
+
+function SandboxPlacementAction({ sessionId }: { sessionId: string }) {
+  const hostId = useConversationEntryValue(sessionId, (state) => state.sessionHostId);
+  const { data: session } = useQuery({ ...sessionQueryOptions(sessionId), enabled: false });
+  const [open, setOpen] = useState(false);
+  if (
+    session === undefined ||
+    !isOwnerLevel(session.permissionLevel) ||
+    session.hostId !== null ||
+    hostId !== null ||
+    session.runnerId != null
+  )
+    return null;
+  return (
+    <>
+      <Button type="button" variant="outline" size="sm" onClick={() => setOpen(true)}>
+        Choose a sandbox
+      </Button>
+      {open && (
+        <SwitchHostDialog
+          open
+          onOpenChange={setOpen}
+          sessionId={sessionId}
+          currentHostId={hostId}
+        />
+      )}
+    </>
   );
 }
 
