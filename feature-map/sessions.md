@@ -860,7 +860,10 @@ the header menu), and each place is a separate entry point.
   returns. Two remembered modes, kept in this browser, decide how a space opens.
   A space opened from the Spaces page, its pin under **Spaces** in the sidebar,
   or a space link (new tab or in-app) uses the mode last chosen for that space,
-  and fills the screen if none was chosen. Opened from the Spaces page or a pin,
+  and fills the screen if none was chosen. A plain click on this server's space
+  link in a chat message opens it in the app, the desktop app included; a
+  modifier click or a copy keeps the link's own URL
+  (`ChatMarkdown.externalLinkFallback.test.tsx`). Opened from the Spaces page or a pin,
   the page stays while the space's session is looked up (the row shows a
   spinner), then the session opens with the space loading in its own place: the
   side panel, or the full-screen space area. On a phone, where a space fills the
@@ -2674,7 +2677,9 @@ its discoverability.
   full screen, and `web/src/spaces/ui/SpaceOpenSessionButton.test.tsx` the menu.
   By hand: start a local server with `OMNIGENT_FEATURES=spaces`, create a space
   from the Spaces page, open it from the sidebar pin (sidebar stays) and from its
-  copied link in a new tab (sidebar stays as it was; the space opens in the mode last chosen for it). With
+  copied link in a new tab (sidebar stays as it was; the space opens in the mode last chosen for it).
+  Ask a session to reply with the copied link and click it in the reply: the space opens in the
+  app, while a Ctrl- or Cmd-click opens the copied URL in a new tab. With
   `OMNIGENT_FEATURES=spaces,workspace_sidebar_v2` the same steps show the space as a
   tab of the tabs sidebar (`WorkspaceTabsPanel.spaces.test.tsx`,
   `tests/e2e_ui/spaces/test_space_tabs_sidebar.py`). The templates' own buttons send
