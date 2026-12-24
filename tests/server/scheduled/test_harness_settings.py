@@ -29,7 +29,10 @@ from omnigent.server.scheduled.harness_settings import (
     watcher_approval_skip_allowed,
 )
 from omnigent.stores.artifact_store.local import LocalArtifactStore
-from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    BoundedSessionOwner,
+)
 from tests._helpers.session import bundle_files
 
 _NULL_HINT = "JSON null (not the string 'null') for the agent default"
@@ -720,17 +723,34 @@ def test_genie_modes_keep_the_scheduled_task_review_unless_they_skip_approval(
 
 
 class _ChainStore:
-    """The two reads the watcher check makes, over sessions and owners held in memory."""
+    """The reads the watcher check makes, over sessions and owners held in memory.
 
-    def __init__(self, sessions: list[SimpleNamespace], owners: dict[str, str | None]) -> None:
+    Ids in *incomplete* have a bounded owner scan that was cut short.
+    """
+
+    def __init__(
+        self,
+        sessions: list[SimpleNamespace],
+        owners: dict[str, str | None],
+        incomplete: frozenset[str] = frozenset(),
+    ) -> None:
         self.sessions = {session.id: session for session in sessions}
         self.owners = owners
+        self.incomplete = incomplete
+        self.loaded: list[str] = []
 
     def get_conversation(self, conversation_id: str, *, label_keys: tuple[str, ...]) -> Any:
+        self.loaded.append(conversation_id)
         return self.sessions.get(conversation_id)
 
     def get_session_owner(self, conversation_id: str, *, owner_only: bool) -> str | None:
         return self.owners.get(conversation_id)
+
+    def get_session_owner_bounded(self, conversation_id: str) -> BoundedSessionOwner:
+        return BoundedSessionOwner(
+            user_id=self.owners.get(conversation_id),
+            complete=conversation_id not in self.incomplete,
+        )
 
 
 def _chain_session(
@@ -762,7 +782,8 @@ def test_watcher_skip_allows_a_same_owner_chain_in_the_roots_mode() -> None:
         ],
         owners={"conv_root": "ana", "conv_mid": "ana", "conv_worker": "ana"},
     )
-    assert watcher_approval_skip_allowed("conv_worker", "claude-native", store) is True
+    worker = store.sessions["conv_worker"]
+    assert watcher_approval_skip_allowed(worker, "claude-native", store) is True
 
 
 @pytest.mark.parametrize(
@@ -851,8 +872,30 @@ def test_watcher_skip_asks_for_every_chain_it_cannot_vouch_for(
     sessions: list[SimpleNamespace], owners: dict[str, str | None], expected: bool
 ) -> None:
     store = _ChainStore(sessions, owners)
-    worker_id = sessions[-1].id
-    assert watcher_approval_skip_allowed(worker_id, "claude-native", store) is expected
+    assert watcher_approval_skip_allowed(sessions[-1], "claude-native", store) is expected
+
+
+def test_watcher_skip_asks_when_an_owner_scan_is_incomplete() -> None:
+    """A chain member whose bounded owner scan was cut short keeps its card, owner or not."""
+    sessions = [
+        _chain_session("conv_root", parent=None),
+        _chain_session("conv_w", parent="conv_root"),
+    ]
+    store = _ChainStore(
+        sessions, {"conv_root": "ana", "conv_w": "ana"}, incomplete=frozenset({"conv_w"})
+    )
+    assert watcher_approval_skip_allowed(sessions[-1], "claude-native", store) is False
+
+
+def test_watcher_skip_reads_only_the_ancestors_of_the_worker_it_is_given() -> None:
+    """The worker the builder loaded is reused, so only its parents are read from the store."""
+    sessions = [
+        _chain_session("conv_root", parent=None),
+        _chain_session("conv_w", parent="conv_root"),
+    ]
+    store = _ChainStore(sessions, {"conv_root": "ana", "conv_w": "ana"})
+    assert watcher_approval_skip_allowed(sessions[-1], "claude-native", store) is True
+    assert store.loaded == ["conv_root"]
 
 
 def test_watcher_skip_asks_for_a_worker_harness_without_named_modes() -> None:
@@ -863,8 +906,9 @@ def test_watcher_skip_asks_for_a_worker_harness_without_named_modes() -> None:
         ],
         owners={"conv_root": "ana", "conv_w": "ana"},
     )
-    assert watcher_approval_skip_allowed("conv_w", "claude-native", store) is True
-    assert watcher_approval_skip_allowed("conv_w", "claude-sdk", store) is False
+    worker = store.sessions["conv_w"]
+    assert watcher_approval_skip_allowed(worker, "claude-native", store) is True
+    assert watcher_approval_skip_allowed(worker, "claude-sdk", store) is False
 
 
 @pytest.mark.parametrize(
@@ -890,7 +934,7 @@ def test_watcher_skip_needs_a_codex_workers_launch_to_name_its_mode(
         [_chain_session("conv_root", parent=None), worker],
         owners={"conv_root": "ana", "conv_w": "ana"},
     )
-    assert watcher_approval_skip_allowed("conv_w", "codex-native", store) is expected
+    assert watcher_approval_skip_allowed(worker, "codex-native", store) is expected
 
 
 def _linear_chain(length: int) -> _ChainStore:
@@ -905,18 +949,10 @@ def _linear_chain(length: int) -> _ChainStore:
 def test_watcher_skip_allows_a_chain_up_to_the_depth_limit_and_asks_past_it() -> None:
     at_limit = _linear_chain(MAX_WATCH_APPROVAL_CHAIN_SESSIONS)
     past_limit = _linear_chain(MAX_WATCH_APPROVAL_CHAIN_SESSIONS + 1)
-    assert (
-        watcher_approval_skip_allowed(
-            f"conv_{MAX_WATCH_APPROVAL_CHAIN_SESSIONS - 1}", "claude-native", at_limit
-        )
-        is True
-    )
-    assert (
-        watcher_approval_skip_allowed(
-            f"conv_{MAX_WATCH_APPROVAL_CHAIN_SESSIONS}", "claude-native", past_limit
-        )
-        is False
-    )
+    at_limit_worker = at_limit.sessions[f"conv_{MAX_WATCH_APPROVAL_CHAIN_SESSIONS - 1}"]
+    past_limit_worker = past_limit.sessions[f"conv_{MAX_WATCH_APPROVAL_CHAIN_SESSIONS}"]
+    assert watcher_approval_skip_allowed(at_limit_worker, "claude-native", at_limit) is True
+    assert watcher_approval_skip_allowed(past_limit_worker, "claude-native", past_limit) is False
 
 
 def test_watcher_skip_asks_when_a_chain_read_fails(caplog: pytest.LogCaptureFixture) -> None:
@@ -924,6 +960,12 @@ def test_watcher_skip_asks_when_a_chain_read_fails(caplog: pytest.LogCaptureFixt
         def get_conversation(self, conversation_id: str, *, label_keys: tuple[str, ...]) -> Any:
             raise RuntimeError("database unavailable")
 
-    store = _FailingStore([_chain_session("conv_w", parent=None)], {"conv_w": "ana"})
-    assert watcher_approval_skip_allowed("conv_w", "claude-native", store) is False
+    store = _FailingStore(
+        [
+            _chain_session("conv_root", parent=None),
+            _chain_session("conv_w", parent="conv_root"),
+        ],
+        {"conv_root": "ana", "conv_w": "ana"},
+    )
+    assert watcher_approval_skip_allowed(store.sessions["conv_w"], "claude-native", store) is False
     assert "Could not check the session chain" in caplog.text

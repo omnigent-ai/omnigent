@@ -303,6 +303,12 @@ def _launch_permission_mode(session: Conversation, harness: str) -> str | None:
 
         mode = claude_launch_permission_mode(options)
         return mode if mode in modes else None
+    if harness == "cursor-native":
+        from omnigent.harnesses.cursor_native.permissions import cursor_launch_args_enable_yolo
+
+        # The runner auto-accepts approvals whenever a yolo flag is present, even beside a preset.
+        if cursor_launch_args_enable_yolo(options):
+            return "yolo"
     if harness == "codex-native":
         from omnigent.harnesses.codex_native.launch_args import codex_config_profile
 
@@ -469,7 +475,7 @@ _AUTOMATION_MARKER_LABEL_KEYS: tuple[str, ...] = (
 )
 
 # Every label the watcher check reads from a session in the chain.
-_WATCH_CHAIN_LABEL_KEYS: tuple[str, ...] = (
+WATCH_CHAIN_LABEL_KEYS: tuple[str, ...] = (
     WRAPPER_LABEL_KEY,
     _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
     *REVIEW_SELECTION_LABEL_KEYS,
@@ -516,34 +522,36 @@ def _permission_looseness(session: Conversation, harness: str) -> int | None:
 
 
 def _chain_allows_watcher_skip(
-    worker_id: str, worker_harness: str | None, conversation_store: ConversationStore
+    worker: Conversation, worker_harness: str | None, conversation_store: ConversationStore
 ) -> bool:
-    """Walk the parents of *worker_id* and report whether its watchers may skip the card."""
-    chain: list[tuple[Conversation, str | None]] = []
-    member_id: str | None = worker_id
-    while member_id is not None:
+    """Walk the parents of *worker* and report whether its watchers may skip the card.
+
+    Only the ancestors are read; *worker* carries :data:`WATCH_CHAIN_LABEL_KEYS`.
+    """
+    chain: list[tuple[Conversation, str | None]] = [(worker, canonicalize_harness(worker_harness))]
+    while (member_id := chain[-1][0].parent_conversation_id) is not None:
         if len(chain) >= MAX_WATCH_APPROVAL_CHAIN_SESSIONS or any(
             member.id == member_id for member, _ in chain
         ):
             return False
-        member = conversation_store.get_conversation(member_id, label_keys=_WATCH_CHAIN_LABEL_KEYS)
+        member = conversation_store.get_conversation(member_id, label_keys=WATCH_CHAIN_LABEL_KEYS)
         if member is None:
             return False
-        harness = (
-            canonicalize_harness(worker_harness) if not chain else _chain_member_harness(member)
-        )
-        chain.append((member, harness))
-        member_id = member.parent_conversation_id
+        chain.append((member, _chain_member_harness(member)))
     root, root_harness = chain[-1]
     if started_by_an_agent(root) or root_harness is None:
         return False
     for member, _ in chain:
         if any(key in member.labels for key in _AUTOMATION_MARKER_LABEL_KEYS):
             return False
-    owners = {
-        conversation_store.get_session_owner(member.id, owner_only=True) for member, _ in chain
-    }
-    if len(owners) != 1 or None in owners:
+    owners: set[str] = set()
+    for member, _ in chain:
+        # A bounded scan that is cut short cannot prove who owns the session.
+        bounded = conversation_store.get_session_owner_bounded(member.id)
+        if not bounded.complete or bounded.user_id is None:
+            return False
+        owners.add(bounded.user_id)
+    if len(owners) != 1:
         return False
     if scheduled_task_review(root, root_harness) == "ask":
         return False
@@ -560,7 +568,7 @@ def _chain_allows_watcher_skip(
 
 
 def watcher_approval_skip_allowed(
-    worker_id: str, worker_harness: str | None, conversation_store: ConversationStore
+    worker: Conversation, worker_harness: str | None, conversation_store: ConversationStore
 ) -> bool:
     """Whether a worker's ``sys_watch_set`` may run without its approval card.
 
@@ -568,13 +576,14 @@ def watcher_approval_skip_allowed(
     session in the chain in its own mode or a stricter one, qualifies. Any gap or read
     error answers ``False``, so the card stays.
 
-    :param worker_id: The worker session, e.g. ``"conv_abc123"``.
+    :param worker: The worker session the caller already loaded, labelled with
+        :data:`WATCH_CHAIN_LABEL_KEYS`; its ancestors are read from the store.
     :param worker_harness: The harness the worker runs, from its spec, or ``None``.
-    :param conversation_store: The store the chain is read from.
+    :param conversation_store: The store the ancestors are read from.
     :returns: Whether the watcher skips the card.
     """
     try:
-        return _chain_allows_watcher_skip(worker_id, worker_harness, conversation_store)
+        return _chain_allows_watcher_skip(worker, worker_harness, conversation_store)
     except Exception:
         _logger.warning("Could not check the session chain for a watcher; asking", exc_info=True)
         return False

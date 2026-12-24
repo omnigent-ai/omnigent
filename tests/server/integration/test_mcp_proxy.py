@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import traceback
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -23,7 +24,7 @@ import pytest
 
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime import get_conversation_store
-from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.server.routes._sessions.common import (
     _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
@@ -697,3 +698,157 @@ async def test_a_watcher_from_a_person_started_chain_runs_without_its_card(
         assert _TASK_CARD in task_card["params"]["message"], task_card
         _pending_policy_ask_writes.pop(task_elicitation_id, None)
         assert executions == []
+
+
+def _build_cursor_chain(db_uri: str, root_id: str, worker_args: list[str]) -> str:
+    """Make *root_id* an automatic Cursor session and add a same-owner Cursor worker."""
+    store = get_conversation_store()
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    root = store.get_conversation(root_id)
+    assert root is not None
+    permissions.ensure_user(RESERVED_USER_LOCAL)
+    store.update_conversation(
+        root_id, harness_override="cursor-native", terminal_launch_args=["--auto-review"]
+    )
+    permissions.grant(RESERVED_USER_LOCAL, root_id, LEVEL_OWNER)
+    worker = store.create_conversation(agent_id=root.agent_id, parent_conversation_id=root_id)
+    store.update_conversation(
+        worker.id, harness_override="cursor-native", terminal_launch_args=worker_args
+    )
+    permissions.grant(RESERVED_USER_LOCAL, worker.id, LEVEL_OWNER)
+    return worker.id
+
+
+@pytest.mark.parametrize(
+    ("worker_args", "skips_watcher_card"),
+    [
+        pytest.param(["--auto-review"], True, id="automatic-worker"),
+        pytest.param(["--auto-review", "--yolo"], False, id="yolo-worker-beside-automatic-preset"),
+    ],
+)
+async def test_a_cursor_worker_skips_its_watcher_card_only_without_yolo(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    worker_args: list[str],
+    skips_watcher_card: bool,
+) -> None:
+    """A Cursor worker with a yolo flag keeps its card, even beside an automatic preset."""
+    root_id = (await create_test_session(client, name="cursor-watch-root"))["id"]
+    worker_id = await asyncio.to_thread(_build_cursor_chain, db_uri, root_id, worker_args)
+    executions: list[dict[str, Any]] = []
+
+    def runner(request: httpx.Request) -> httpx.Response:
+        executions.append(json.loads(request.content))
+        return httpx.Response(200, json={"result": {"output": "ran"}})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(runner), base_url="http://runner.test"
+    ) as runner_client:
+        watch = await _call_guarded_tool(
+            client, worker_id, runner_client, monkeypatch, _WATCH_CALL
+        )
+        if skips_watcher_card:
+            assert watch["result"].get("resultType") != "input_required", watch
+            [execution] = executions
+            assert execution["params"]["watchApprovalChecked"] is True
+        else:
+            assert watch["result"].get("resultType") == "input_required", watch
+            [(elicitation_id, card)] = watch["result"]["inputRequests"].items()
+            assert _WATCH_CARD in card["params"]["message"], card
+            _pending_policy_ask_writes.pop(elicitation_id, None)
+            assert executions == []
+
+
+def _add_read_grants(db_uri: str, session_id: str, count: int) -> None:
+    """Add *count* read grants to *session_id*, so its bounded owner scan is cut short."""
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    for index in range(count):
+        user_id = f"crowd-{index:03d}@example.test"
+        permissions.ensure_user(user_id)
+        permissions.grant(user_id, session_id, LEVEL_READ)
+
+
+async def test_a_watcher_keeps_its_card_when_the_chain_owner_scan_is_cut_short(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A root whose grants overflow the bounded owner scan keeps the watcher card."""
+    root_id = (await create_test_session(client, name="crowded-watch-root"))["id"]
+    worker_id = await asyncio.to_thread(
+        _build_person_chain,
+        db_uri,
+        root_id,
+        root_mode="auto",
+        root_labels={},
+        middle=None,
+        worker_mode="auto",
+        worker_owner=None,
+    )
+    await asyncio.to_thread(_add_read_grants, db_uri, root_id, 100)
+    executions: list[dict[str, Any]] = []
+
+    def runner(request: httpx.Request) -> httpx.Response:
+        executions.append(json.loads(request.content))
+        return httpx.Response(200, json={"result": {"output": "ran"}})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(runner), base_url="http://runner.test"
+    ) as runner_client:
+        watch = await _call_guarded_tool(
+            client, worker_id, runner_client, monkeypatch, _WATCH_CALL
+        )
+        assert watch["result"].get("resultType") == "input_required", watch
+        [(elicitation_id, card)] = watch["result"]["inputRequests"].items()
+        assert _WATCH_CARD in card["params"]["message"], card
+        _pending_policy_ask_writes.pop(elicitation_id, None)
+        assert executions == []
+
+
+def _read_by_watcher_check() -> bool:
+    """Whether the store read on this stack happens inside the watcher's chain walk."""
+    return any(frame.name == "_chain_allows_watcher_skip" for frame in traceback.extract_stack())
+
+
+async def test_a_watcher_check_reads_only_the_parents_of_its_worker(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The watcher check reuses the worker the policy build loaded and reads only its parent."""
+    root_id = (await create_test_session(client, name="reload-watch-root"))["id"]
+    worker_id = await asyncio.to_thread(
+        _build_person_chain,
+        db_uri,
+        root_id,
+        root_mode="auto",
+        root_labels={},
+        middle=None,
+        worker_mode="auto",
+        worker_owner=None,
+    )
+    store_type = type(get_conversation_store())
+    chain_reads: list[str] = []
+    real_get_conversation = store_type.get_conversation
+
+    def counting_get_conversation(self: Any, conversation_id: str, **kwargs: Any) -> Any:
+        if _read_by_watcher_check():
+            chain_reads.append(conversation_id)
+        return real_get_conversation(self, conversation_id, **kwargs)
+
+    monkeypatch.setattr(store_type, "get_conversation", counting_get_conversation)
+    executions: list[dict[str, Any]] = []
+
+    def runner(request: httpx.Request) -> httpx.Response:
+        executions.append(json.loads(request.content))
+        return httpx.Response(200, json={"result": {"output": "ran"}})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(runner), base_url="http://runner.test"
+    ) as runner_client:
+        watch = await _call_guarded_tool(
+            client, worker_id, runner_client, monkeypatch, _WATCH_CALL
+        )
+    assert watch["result"].get("resultType") != "input_required", watch
+    assert chain_reads == [root_id], chain_reads

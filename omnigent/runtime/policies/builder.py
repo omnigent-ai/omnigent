@@ -757,7 +757,8 @@ def _worker_watch_skip_review(
     ``sys_watch_set`` call reaches the check.
 
     :param policy_spec: The guard spec being instantiated.
-    :param conversation: The refreshed conversation row, or ``None``.
+    :param conversation: The refreshed conversation row, labelled with the watch-chain keys,
+        or ``None``.
     :param harness: The harness the conversation runs, e.g. ``"claude-native"``.
     :param conversation_store: The store the chain is read from.
     :returns: A policy callable, or ``None`` when the ordinary review applies.
@@ -777,7 +778,7 @@ def _worker_watch_skip_review(
     assert fallback is not None
     return watcher_approval_skip(
         fallback,
-        partial(watcher_approval_skip_allowed, conversation.id, harness, conversation_store),
+        partial(watcher_approval_skip_allowed, conversation, harness, conversation_store),
     )
 
 
@@ -812,16 +813,25 @@ def build_guard_policy_engine(
     from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
     from omnigent.server.agent_session_scope import AUTOMATION_SOURCE_LABEL_KEYS
     from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
-    from omnigent.server.scheduled.harness_settings import REVIEW_SELECTION_LABEL_KEYS
+    from omnigent.server.scheduled.harness_settings import (
+        REVIEW_SELECTION_LABEL_KEYS,
+        WATCH_CHAIN_LABEL_KEYS,
+    )
 
+    guard_label_keys = tuple(
+        dict.fromkeys(
+            (
+                WRAPPER_LABEL_KEY,
+                _TURN_ACTOR_LABEL,
+                *REVIEW_SELECTION_LABEL_KEYS,
+                *(AUTOMATION_SOURCE_LABEL_KEYS if automation_factory is not None else ()),
+            )
+        )
+    )
+    # The row also carries the watch-chain labels, so the watcher check does not read it again.
     conv = conversation_store.get_conversation(
         conversation_id,
-        label_keys=(
-            WRAPPER_LABEL_KEY,
-            _TURN_ACTOR_LABEL,
-            *REVIEW_SELECTION_LABEL_KEYS,
-            *(AUTOMATION_SOURCE_LABEL_KEYS if automation_factory is not None else ()),
-        ),
+        label_keys=tuple(dict.fromkeys((*guard_label_keys, *WATCH_CHAIN_LABEL_KEYS))),
     )
     if conv is None:
         raise OmnigentError(
@@ -872,7 +882,9 @@ def build_guard_policy_engine(
         ask_timeout=_engine_ask_timeout(spec, child_spec),
         conversation_id=conversation_id,
         conversation_title=conv.title,
-        initial_labels=dict(conv.labels),
+        initial_labels={
+            key: value for key, value in conv.labels.items() if key in guard_label_keys
+        },
         initial_session_state=dict(conv.session_state),
         conversation_store=conversation_store,
         root_conversation_id=conv.root_conversation_id,
