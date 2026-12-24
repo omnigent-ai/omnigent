@@ -66,7 +66,11 @@ describe("useChromeBrowserTab with a host that answers new tabs by request", () 
   }
 
   it.each([
-    ["opened it", (id: string) => ({ opened: { [id]: "n1" }, failed: [] }), { ok: true }],
+    [
+      "opened it",
+      (id: string) => ({ opened: { [id]: "n1" }, failed: [] }),
+      { ok: true, tabId: "n1" },
+    ],
     [
       "opened none",
       (id: string) => ({ opened: {}, failed: [id] }),
@@ -83,6 +87,34 @@ describe("useChromeBrowserTab with a host that answers new tabs by request", () 
     expect(results).toEqual([expected]);
     expect(rail().opening).toEqual([]);
     expect(takeChromeBrowserNewTabs("conv_h")).toEqual([]);
+  });
+
+  it("answers each of two new tabs with its own host tab, by request id", () => {
+    const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
+    report(result.current, TABS, "t1", { firstOfConnection: true });
+    const results: unknown[] = [];
+    let keys: string[] = [];
+    act(() => {
+      keys = [
+        result.current.openTab({ url: "https://example.net/" }, (each) => results.push(each)),
+        result.current.openTab({ url: "https://example.org/" }, (each) => results.push(each)),
+      ];
+    });
+    const [first, second] = sendQueued(() => result.current);
+
+    expect(keys).toEqual(result.current.opening.map((tab) => tab.key));
+    // Each answer names its own tab, whatever order the host lists them in.
+    report(result.current, [...TABS, blank("n2"), blank("n1")], "t1", {
+      requests: {
+        opened: { [second.requestId ?? ""]: "n1", [first.requestId ?? ""]: "n2" },
+        failed: [],
+      },
+    });
+
+    expect(results).toEqual([
+      { ok: true, tabId: "n2" },
+      { ok: true, tabId: "n1" },
+    ]);
   });
 
   it("gives up on a new tab sent on a connection that dropped, asking for it no more", () => {
@@ -162,6 +194,17 @@ describe("useChromeBrowserTab with an older host", () => {
 });
 
 describe("useChromeBrowserTab picks", () => {
+  it("tells the rail as of the last pick before a render shows it", () => {
+    const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
+    report(result.current, TABS, "t1");
+    act(() => {
+      result.current.select("t2");
+      expect(result.current.selectedTabId).toBe("t1");
+      expect(result.current.latest().selectedTabId).toBe("t2");
+    });
+    expect(result.current.selectedTabId).toBe("t2");
+  });
+
   it("keeps no pick for the tab already on screen, so the host can move on", () => {
     const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
     report(result.current, TABS, "t1");

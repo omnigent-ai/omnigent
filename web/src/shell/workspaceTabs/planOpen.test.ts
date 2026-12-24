@@ -117,6 +117,31 @@ describe("planOpen", () => {
       });
     });
 
+    it("never reuses or navigates a Chrome tab, and doesn't put Chrome on another tab", () => {
+      const chrome: PlanTab = {
+        id: "H",
+        place: { kind: "chrome", tab: "host-1" },
+        binding: { kind: "chrome" },
+        dirty: false,
+      };
+      const chromePlace: WorkspacePlace = { kind: "chrome", tab: "host-1" };
+      expect(canShow(chrome, chromePlace)).toBe(false);
+      expect(canShow(files, chromePlace)).toBe(false);
+      expect(plan(state([chrome], "H"), { kind: "files" }, user, { tab: "H" })).toEqual({
+        ok: false,
+        reason: "That tab shows the Chrome browser.",
+      });
+      expect(plan(state([files], "F"), chromePlace, user, { tab: "F" })).toEqual({
+        ok: false,
+        reason: "The Chrome browser opens in its own tab.",
+      });
+      // Asked to open the Chrome tab again, a plan makes another rather than reusing a tab.
+      expect(plan(state([chrome, files], "F"), chromePlace, user)).toMatchObject({
+        ok: true,
+        plan: { action: "create", binding: { kind: "chrome" } },
+      });
+    });
+
     it("navigates a named tab, selecting it for the user", () => {
       expect(
         plan(state([files, fileTab], "F"), { kind: "files", path: "b.ts" }, user, { tab: "A" }),

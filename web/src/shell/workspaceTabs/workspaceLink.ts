@@ -364,6 +364,9 @@ function placeParams(place: WorkspacePlace): [string, string][] {
       return place.query !== undefined ? [["q", place.query]] : [];
     case "web":
       return place.url !== undefined ? [["url", place.url]] : [];
+    // Chrome places are compared by link (`samePlace`), never shared: the parser refuses them.
+    case "chrome":
+      return place.opening !== undefined ? [["opening", place.opening]] : [];
     default:
       return [];
   }
@@ -398,6 +401,8 @@ function placeId(place: WorkspacePlace): string | undefined {
       return place.key;
     case "agent":
       return place.id;
+    case "chrome":
+      return place.tab;
     case "chat":
     case "space":
       return place.id;
