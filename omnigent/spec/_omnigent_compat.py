@@ -193,6 +193,12 @@ def validate_omnigent_executor(
             result.add(
                 "executor.config.context_files", "only supported with harness 'pi' or 'pi-native'"
             )
+    if "history_window_turns" in spec.executor.config:
+        window = spec.executor.config["history_window_turns"]
+        if isinstance(window, bool) or not isinstance(window, int) or window < 0:
+            result.add("executor.config.history_window_turns", "must be a non-negative integer")
+        if harness != "pi":
+            result.add("executor.config.history_window_turns", "only supported with harness 'pi'")
     if "system_prompt_mode" in spec.executor.config:
         if spec.executor.config["system_prompt_mode"] not in ("append", "replace"):
             result.add("executor.config.system_prompt_mode", "must be 'append' or 'replace'")

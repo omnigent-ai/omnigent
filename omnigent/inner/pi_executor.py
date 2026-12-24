@@ -801,6 +801,42 @@ module.exports = function(pi) {{
 """
 
 
+def _history_window_extension(window: int, separator: str) -> str:
+    """Limit each Pi context and expire prior turns from the first prompt individually."""
+    return rf"""
+const limit = {window};
+const separator = {json.dumps(separator)};
+
+module.exports = function(pi) {{
+  pi.on("context", ({{ messages }}) => {{
+    let first = -1;
+    let turns = 0;
+    for (let i = messages.length - 1; i >= 0; --i) {{
+      if (messages[i].role !== "user") continue;
+      first = i;
+      if (++turns === limit) break;
+    }}
+    if (first < 0) return;
+    const kept = messages.slice(first);
+    const trimReplay = text => {{
+      const parts = text.split(separator).slice(-(limit - turns + 1));
+      if (parts.length === 1) return parts[0];
+      const current = parts.pop();
+      return parts.join("\n") + "\nCurrent request:\n" + current;
+    }};
+    const content = kept[0].content;
+    kept[0] = {{
+      ...kept[0],
+      content: typeof content === "string" ? trimReplay(content) : content.map(block =>
+        block.type === "text" ? {{ ...block, text: trimReplay(block.text) }} : block
+      ),
+    }};
+    return {{ messages: kept }};
+  }});
+}};
+"""
+
+
 # ---------------------------------------------------------------------------
 # Credential helpers (shared pattern with codex_executor / claude_sdk_executor)
 # ---------------------------------------------------------------------------
@@ -1784,28 +1820,50 @@ def _split_pi_prompt(blocks: list[_JsonObject]) -> tuple[str, list[dict[str, str
     return "\n".join(text_parts), images
 
 
+def _pi_replay_prefix(messages: list[Message], window: int, separator: str) -> str:
+    """Separate earlier turns so the context hook can remove them one at a time."""
+    starts = [i for i, msg in enumerate(messages) if msg.get("role") == "user"][-window:]
+    turns = []
+    for start, end in itertools.pairwise(starts):
+        lines = ["Earlier turn:"]
+        for message in messages[start:end]:
+            lines.append(f"{message.get('role')}: {_extract_text(message)}")
+        turns.append("\n".join(lines))
+    return separator.join([*turns, ""])
+
+
 def _build_pi_prompt(
-    messages: list[Message], *, is_first_turn: bool, after_interrupt: bool = False
+    messages: list[Message],
+    *,
+    is_first_turn: bool,
+    after_interrupt: bool = False,
+    history_window_turns: int = 0,
+    replay_separator: str = "",
 ) -> str | list[_JsonObject]:
     """
     Build the prompt to send to Pi.
 
-    On the first turn with prior history (e.g. sub-agent with
-    ``pass_history=True``), serializes the full conversation so
-    the Pi process has context. Otherwise returns just the
-    latest user message content (may be multimodal), preceded by
-    the runner's interruption marker when the process's previous
-    turn was interrupted.
+    The first prompt includes prior history up to the configured limit.
+    Later prompts include the latest user message and any pending interruption marker.
 
     :param messages: Omnigent conversation history for the
         turn.
-    :param is_first_turn: ``True`` when this is the first turn
-        against a freshly-started Pi subprocess, so the full
-        history needs to be serialized into the prompt.
+    :param is_first_turn: ``True`` for the first turn of a new Pi process.
     :param after_interrupt: ``True`` when the process's previous
         prompt was aborted and no prompt has followed.
+    :param history_window_turns: Maximum user turns per call. Zero keeps all turns.
+    :param replay_separator: The context hook uses this delimiter to identify prior turns.
     :returns: A string prompt or a list of content block dicts.
     """
+    if is_first_turn and history_window_turns:
+        latest = _extract_latest_user_content(messages)
+        prefix = _pi_replay_prefix(messages, history_window_turns, replay_separator)
+        if not prefix:
+            return latest
+        if isinstance(latest, list):
+            return [{"type": "input_text", "text": prefix}, *latest]
+        return prefix + latest
+
     user_messages = [m for m in messages if m.get("role") == "user"]
 
     if is_first_turn and len(messages) > 1 and len(user_messages) > 1:
@@ -2251,10 +2309,12 @@ class PiExecutor(Executor):
         context_files: bool = True,
         system_prompt_mode: str = "append",
         preserve_model_ids: bool = False,
+        history_window_turns: int = 0,
     ) -> None:
         """Create a PiExecutor.
 
         :param cwd: Working directory for the Pi subprocess.
+        :param history_window_turns: Maximum user turns per model call. Zero keeps all turns.
         :param context_files: Allow Pi to automatically load context files such
             as AGENTS.md and CLAUDE.md, including the one at the bundle root.
             Explicit agent instructions are unaffected.
@@ -2328,6 +2388,10 @@ class PiExecutor(Executor):
         if system_prompt_mode not in ("append", "replace"):
             raise ValueError("system_prompt_mode must be 'append' or 'replace'")
         self._system_prompt_mode = system_prompt_mode
+        if history_window_turns < 0:
+            raise ValueError("history_window_turns must be non-negative")
+        self._history_window_turns = history_window_turns
+        self._replay_separator = secrets.token_hex(16) if history_window_turns else ""
         resolved_pi = pi_path or _find_pi_cli()
         if not resolved_pi:
             raise ImportError(
@@ -2914,6 +2978,14 @@ class PiExecutor(Executor):
             if tool_names:
                 extra_args.extend(["--tools", ",".join(tool_names)])
 
+        if self._history_window_turns:
+            history_path = pathlib.Path(tmp_dir) / "omnigent_history.js"
+            history_path.write_text(
+                _history_window_extension(self._history_window_turns, self._replay_separator),
+                encoding="utf-8",
+            )
+            extra_args.extend(["--extension", str(history_path)])
+
         return PiSubprocessConfig(env=env, tmp_dir=tmp_dir, extra_args=extra_args)
 
     async def _available_thinking_levels(self, rpc: _PiRpcSession) -> list[str] | None:
@@ -3218,6 +3290,8 @@ class PiExecutor(Executor):
             messages,
             is_first_turn=is_first_turn,
             after_interrupt=state is not None and state.abort_requested,
+            history_window_turns=self._history_window_turns,
+            replay_separator=self._replay_separator,
         )
 
         if not prompt:

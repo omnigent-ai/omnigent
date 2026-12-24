@@ -119,6 +119,18 @@ def test_pi_spawn_env_sets_system_prompt_mode(
     assert env["HARNESS_PI_SYSTEM_PROMPT_MODE"] == (mode or "append")
 
 
+@pytest.mark.parametrize("window", [None, 0, 3])
+def test_pi_spawn_env_sets_history_window(
+    monkeypatch: pytest.MonkeyPatch, window: int | None
+) -> None:
+    spec = _make_spec()
+    if window is not None:
+        spec.executor.config["history_window_turns"] = window
+    monkeypatch.setenv("HARNESS_PI_HISTORY_WINDOW_TURNS", "8")
+
+    assert _build_pi_spawn_env(spec)["HARNESS_PI_HISTORY_WINDOW_TURNS"] == str(window or 0)
+
+
 def _ucode_state_for_pi(
     monkeypatch: pytest.MonkeyPatch, *, model: str | None, with_pi_entry: bool
 ):

@@ -120,6 +120,7 @@ _STRUCTURED_EXECUTOR_CONFIG_KEYS: frozenset[str] = frozenset(
         "broker_gateway",
         "context_files",
         "disable_native_tools",
+        "history_window_turns",
         "system_prompt_mode",
         "web_search",
     }

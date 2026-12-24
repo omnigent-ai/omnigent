@@ -740,6 +740,11 @@ def _parse_executor_spec(
         context_files = data.get("context_files")
         if "context_files" in data and not isinstance(context_files, bool):
             raise ValueError("executor.context_files must be a boolean")
+        window = data.get("history_window_turns")
+        if "history_window_turns" in data and (
+            isinstance(window, bool) or not isinstance(window, int) or window < 0
+        ):
+            raise ValueError("executor.history_window_turns must be a non-negative integer")
         system_prompt_mode = data.get("system_prompt_mode")
         if "system_prompt_mode" in data and system_prompt_mode not in ("append", "replace"):
             raise ValueError("executor.system_prompt_mode must be 'append' or 'replace'")
@@ -750,6 +755,7 @@ def _parse_executor_spec(
             auth=auth,
             context_files=context_files,
             system_prompt_mode=system_prompt_mode,
+            history_window_turns=window,
         )
     return None
 

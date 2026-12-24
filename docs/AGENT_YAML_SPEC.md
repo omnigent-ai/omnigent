@@ -200,6 +200,28 @@ Omnigent's runtime instructions are still sent to Pi. This option maps to Pi's
 `--no-context-files` flag. It does not disable skills, extensions, or Pi's
 separate `SYSTEM.md` discovery. It supports `pi` and `pi-native` only.
 
+### Pi history window
+
+Set `history_window_turns` to limit how much history Pi sends to the model.
+The limit includes the current user turn. For example, a front door broker can
+keep the current request and the two previous turns.
+
+```yaml
+executor:
+  type: omnigent
+  config:
+    harness: pi
+    history_window_turns: 3
+```
+
+Each user message starts a turn. Pi keeps the replies and tool activity
+that follow each retained message. The limit applies to each model call,
+including calls after a restart. Omnigent keeps the full transcript.
+
+Use a non-negative integer. Omit the field or set it to `0` for normal Pi history.
+Only `harness: pi` supports this option. In a single YAML file, use
+`executor.history_window_turns`.
+
 ### Pi bundle resources
 
 A `harness: pi` directory bundle can ship Pi's own project-local resources, and
