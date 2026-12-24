@@ -128,15 +128,14 @@ additional builtin declaration is needed.
 
 Enables built-in tools provided by omnigent. Each entry is either a plain
 string (tool name, no config needed) or a dict with `name` and tool-specific
-config fields (API keys, engine IDs, etc.):
+config fields (provider, API key, etc.):
 
 ```yaml
 tools:
   builtins:
     - web_search                           # string — auto-detects backend
-    - name: web_search                     # dict — explicit Google config
-      api_key: ${GOOGLE_SEARCH_API_KEY}
-      engine_id: ${GOOGLE_SEARCH_ENGINE_ID}
+    - name: web_search                     # dict — a provider that needs no key
+      search_provider: keenable
     - name: web_search                     # dict — explicit Perplexity
       search_provider: perplexity
       api_key: ${PERPLEXITY_API_KEY}
@@ -154,9 +153,12 @@ by the client, not at runtime by the server — the spec is self-contained).
 - **OpenAI models:** `web_search` works automatically with no config —
   it uses OpenAI's native `web_search_preview` (server-side). Just add
   `- web_search` to builtins.
-- **Other models:** `search_provider` must be set to `"google"`,
-  `"perplexity"`, or `"nimble"` with credentials. All config comes from the
-  spec (no environment variable fallbacks).
+- **Other models:** set `search_provider`. `duckduckgo`, `keenable` and
+  `webrouter` need no key; `perplexity`, `nimble` and `tavily` need an
+  `api_key`. All config comes from the spec (no environment variable fallbacks).
+- **Google** (`search_provider: google`): don't use it. Google closed the
+  [Custom Search JSON API](https://developers.google.com/custom-search/v1/overview)
+  to new customers, and existing ones have until January 1, 2027 to move.
 - **Nimble** (`search_provider: nimble`): returns a ranked list of titles,
   URLs, and snippets from Nimble's AI search API. Requires `api_key`; optional
   `max_results` (1-100, default 5) and `search_depth` (`lite` default, or

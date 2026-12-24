@@ -1,8 +1,7 @@
 """Built-in tool: Google Custom Search.
 
-Requires environment variables:
-- ``GOOGLE_SEARCH_API_KEY``: API key from Google Cloud Console.
-- ``GOOGLE_SEARCH_ENGINE_ID``: Programmable Search Engine ID.
+Needs ``api_key`` and ``engine_id`` (a Programmable Search Engine ID) in the spec config.
+Google closed this API to new customers, and existing ones have until 2027-01-01 to move.
 
 See https://developers.google.com/custom-search/v1/overview
 """
@@ -20,6 +19,11 @@ import httpx
 _logger = logging.getLogger(__name__)
 
 _GOOGLE_CSE_URL = "https://www.googleapis.com/customsearch/v1"
+
+GOOGLE_RETIREMENT_NOTE = (
+    "Note: Google closed this API to new customers, and existing ones have until 2027-01-01 to "
+    "move. Configure another search_provider, with its own credentials if it needs any."
+)
 
 # Maximum results per query (Google CSE limit is 10 per page).
 _MAX_RESULTS: int = 10
@@ -42,7 +46,7 @@ def _search_google(
     if not api_key or not engine_id:
         return (
             "Error: api_key and engine_id must be provided in "
-            "the web_search config in config.yaml."
+            f"the web_search config in config.yaml. {GOOGLE_RETIREMENT_NOTE}"
         )
     try:
         resp = httpx.get(
@@ -57,7 +61,7 @@ def _search_google(
         )
         resp.raise_for_status()
     except httpx.HTTPStatusError as exc:
-        return f"Google search error: HTTP {exc.response.status_code}"
+        return f"Google search error: HTTP {exc.response.status_code}. {GOOGLE_RETIREMENT_NOTE}"
     except (httpx.ConnectError, httpx.TimeoutException) as exc:
         return f"Google search error: {exc}"
 

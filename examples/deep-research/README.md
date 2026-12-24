@@ -55,11 +55,10 @@ It is an example, not a required backend. To use omnigent's built-in
 The commented examples cover:
 
 - OpenAI's native search when the agent uses an OpenAI model/harness,
-- Google Programmable Search,
 - Perplexity, and
 - Nimble.
 
-Google, Perplexity, and Nimble work as function tools and require the API-key
+Perplexity and Nimble work as function tools and require the API-key
 environment variables shown in `config.yaml`. They provide search results but
 do not automatically reproduce Keenable's full-page fetch tool, so add an
 appropriate page-reading tool before retaining the example's full-text claims.
