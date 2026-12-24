@@ -9,8 +9,11 @@ report is a frozen :class:`ServerActivity` that holds the objects the server
 already had in hand at that point, such as the request, its body and the stored
 session, so a report can carry message content.
 
-With no observer passed, the server installs a do-nothing observer. Each call
-site then makes one check, and builds, reads and awaits nothing.
+With no observer passed, the server installs a do-nothing observer. Each report
+site checks for an observer first, so no report is built and no store read is made
+for one. An event's outcomes are reported through a local helper that makes the
+same check, so with no observer each event creates one closure and each outcome
+awaits a coroutine that returns at once.
 
 The observer is process-wide, because the runner relay has no request or app in
 hand. The most recent ``create_app`` call installs it.
@@ -277,8 +280,11 @@ class ModelChanged(ServerActivity):
 class RelayStreamObserver(Protocol):
     """Watches the events of one runner relay stream for one session.
 
-    An ``Exception`` any method raises is logged and never reaches the relay; a
-    ``BaseException`` such as :class:`asyncio.CancelledError` propagates.
+    The relay calls ``saw`` and ``delivered`` synchronously and awaits ``turn_ended``
+    inline, on the server's event loop, so none may block; the event is the relay's
+    live mapping, so treat it as read-only. An ``Exception`` any method raises is
+    logged and never reaches the relay; a ``BaseException`` such as
+    :class:`asyncio.CancelledError` propagates.
     """
 
     def saw(self, evt_type: str, event: Mapping[str, Any]) -> None:
@@ -311,9 +317,11 @@ class RelayStreamObserver(Protocol):
 class ServerActivityObserver(Protocol):
     """Receives server activity reports.
 
-    ``handle`` is awaited on the path that did the work, so it should return
-    quickly. An ``Exception`` it raises is logged and never fails the request; a
-    ``BaseException`` such as :class:`asyncio.CancelledError` propagates.
+    ``handle`` is awaited inline on the server's event loop, on the path that did the
+    work, so it must not block. An ``Exception`` it raises is logged and never fails
+    the request; a ``BaseException`` such as :class:`asyncio.CancelledError`
+    propagates. A report's fields are live server objects, so treat them as
+    read-only.
     """
 
     async def handle(self, activity: ServerActivity) -> None:
