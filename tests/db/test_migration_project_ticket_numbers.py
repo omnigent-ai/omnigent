@@ -16,7 +16,15 @@ from alembic.runtime.migration import HeadMaintainer
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import SqlProjectTicket, SqlProjectTicketCounter, Uuid16
+from omnigent.db.db_models import (
+    SqlConversationItem,
+    SqlConversationMetadata,
+    SqlProject,
+    SqlProjectTicket,
+    SqlProjectTicketCounter,
+    SqlScheduledTask,
+    Uuid16,
+)
 from omnigent.db.utils import _build_alembic_config, clear_engine_cache
 from tests._helpers.statements import recorded_statements
 
@@ -64,7 +72,15 @@ def previous_revision_engine(tmp_path: Path) -> Iterator[sa.Engine]:
             tickets.indexes.remove(
                 next(index for index in tickets.indexes if index.name == _INDEX)
             )
+            tickets.indexes.remove(
+                next(
+                    index
+                    for index in tickets.indexes
+                    if index.name == "ix_project_tickets_stage_priority"
+                )
+            )
             tickets._columns.remove(tickets.c.number)
+            tickets._columns.remove(tickets.c.priority)
             with engine.connect() as connection:
                 connection.execute(sa.text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
                 metadata.create_all(connection)
@@ -103,6 +119,22 @@ def _ticket_values(
         "created_at": number,
         "updated_at": number,
     }
+
+
+def _upgrade_to_head(engine: sa.Engine) -> None:
+    if engine.dialect.name == "cockroachdb":
+        # Later revisions also inspect these tables; production bootstraps them from metadata.
+        metadata = sa.MetaData()
+        for model in (SqlConversationMetadata, SqlScheduledTask, SqlProject, SqlConversationItem):
+            table = model.__table__.to_metadata(metadata)
+            for constraint in list(table.constraints):
+                if isinstance(constraint, sa.CheckConstraint):
+                    table.constraints.remove(constraint)
+        with engine.connect() as connection:
+            connection.execute(sa.text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
+            metadata.create_all(connection)
+            connection.commit()
+    _migrate(engine, "upgrade", "head")
 
 
 def _assert_schema(engine: sa.Engine, *, expected_revision: str = _REVISION) -> None:
@@ -164,6 +196,8 @@ def test_upgrade_matches_models_and_enforces_project_scoped_uniqueness(
 
     _migrate(engine, "upgrade", _REVISION)
     _assert_schema(engine)
+    # Current metadata includes columns added after the number migration.
+    _upgrade_to_head(engine)
     inspector = sa.inspect(engine)
     assert [column.name for column in SqlProjectTicket.__table__.columns] == [
         column["name"] for column in inspector.get_columns(_TICKETS)
@@ -206,7 +240,7 @@ def test_current_writers_omit_number_and_updates_preserve_it(
     previous_revision_engine: sa.Engine,
 ) -> None:
     engine = previous_revision_engine
-    _migrate(engine, "upgrade", _REVISION)
+    _upgrade_to_head(engine)
     ticket_id = "1" * 32
     project_id = "2" * 32
     with recorded_statements(engines=[engine]) as statements:

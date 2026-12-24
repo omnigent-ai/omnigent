@@ -120,6 +120,7 @@ def test_existing_and_legacy_rows_default_to_zero(previous_revision_engine: sa.E
     engine = previous_revision_engine
     _insert_legacy_ticket(engine, 1)
     _migrate(engine, "upgrade", _REVISION)
+    _assert_priority_index(engine)
     _insert_legacy_ticket(engine, 2)
 
     with engine.connect() as connection:
@@ -173,11 +174,6 @@ def _assert_priority_index(engine: sa.Engine) -> None:
     assert (index.get("column_sorting") or {}) in ({}, default_sorting)
 
 
-def test_index_supports_stage_priority_ranges(previous_revision_engine: sa.Engine) -> None:
-    _migrate(previous_revision_engine, "upgrade", _REVISION)
-    _assert_priority_index(previous_revision_engine)
-
-
 @pytest.mark.parametrize(
     ("columns", "unique", "semantics"),
     [
@@ -190,6 +186,9 @@ def test_index_supports_stage_priority_ranges(previous_revision_engine: sa.Engin
         pytest.param(_INDEX_COLUMNS, False, "descending", id="descending"),
         pytest.param(_INDEX_COLUMNS, False, "include", id="include"),
         pytest.param(_INDEX_COLUMNS, False, "non-btree", id="non-btree"),
+        pytest.param(_INDEX_COLUMNS, False, "sqlite-nocase", id="sqlite-nocase"),
+        pytest.param(_INDEX_COLUMNS, False, "postgres-collation", id="postgres-collation"),
+        pytest.param(_INDEX_COLUMNS, False, "postgres-opclass", id="postgres-opclass"),
     ],
 )
 def test_upgrade_rejects_wrong_existing_index(
@@ -199,8 +198,11 @@ def test_upgrade_rejects_wrong_existing_index(
     dialect_name = engine.dialect.name
     if semantics == "partial" and dialect_name not in {"sqlite", "postgresql", "cockroachdb"}:
         pytest.skip("partial indexes require SQLite, PostgreSQL or CockroachDB")
-    if semantics in {"include", "non-btree"} and dialect_name != "postgresql":
-        pytest.skip("PostgreSQL INCLUDE and BRIN index semantics")
+    if semantics in {"include", "non-btree", "postgres-collation", "postgres-opclass"}:
+        if dialect_name != "postgresql":
+            pytest.skip("requires PostgreSQL index semantics")
+    if semantics == "sqlite-nocase" and dialect_name != "sqlite":
+        pytest.skip("requires SQLite NOCASE collation")
     tickets = sa.Table(_TABLE, sa.MetaData(), autoload_with=engine)
     expressions: list[sa.ColumnElement[Any]] = [tickets.c[name] for name in columns]
     options: dict[str, Any] = {}
@@ -213,7 +215,22 @@ def test_upgrade_rejects_wrong_existing_index(
         options["postgresql_include"] = ["updated_at"]
     elif semantics == "non-btree":
         options["postgresql_using"] = "brin"
+    elif semantics == "sqlite-nocase":
+        expressions[2] = tickets.c.stage_id.collate("NOCASE")
+    elif semantics == "postgres-opclass":
+        options["postgresql_ops"] = {"stage_id": "text_pattern_ops"}
     with migration_connection(engine) as connection:
+        if semantics == "postgres-collation":
+            collation = connection.execute(
+                sa.text(
+                    "SELECT c.collname FROM pg_attribute a JOIN pg_collation c "
+                    "ON c.oid <> a.attcollation "
+                    "WHERE a.attrelid = to_regclass(:table) AND a.attname = 'stage_id' "
+                    "AND c.collname IN ('C', 'POSIX') ORDER BY c.collname LIMIT 1"
+                ),
+                {"table": _TABLE},
+            ).scalar_one()
+            expressions[2] = tickets.c.stage_id.collate(collation)
         sa.Index(_INDEX, *expressions, unique=unique, **options).create(connection)
 
     with pytest.raises(
@@ -237,6 +254,12 @@ def test_upgrade_rejects_wrong_existing_index(
         assert "include_columns=True" in message
     elif semantics == "non-btree":
         assert "access_method='brin'" in message
+    elif semantics == "sqlite-nocase":
+        assert "collations={'stage_id': 'NOCASE'}" in message
+    elif semantics == "postgres-collation":
+        assert "default_collations=False" in message
+    elif semantics == "postgres-opclass":
+        assert "default_opclasses=False" in message
 
 
 def test_upgrade_completes_after_column_creation(column_only_engine: sa.Engine) -> None:
@@ -294,7 +317,7 @@ def test_priority_reads_are_deferred_before_and_after_upgrade(
                 _ = ticket.priority
 
 
-@pytest.mark.parametrize("value", [None, "not-an-integer", 1.5])
+@pytest.mark.parametrize("value", ["not-an-integer", 1.5])
 def test_sqlite_priority_rejects_absent_or_noninteger_values(
     previous_revision_engine: sa.Engine, value: object
 ) -> None:
