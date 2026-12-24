@@ -8739,6 +8739,13 @@ def create_runner_app(
                     _response_id is None or _live_response_id.get(conv_id) == _response_id
                 )
 
+            def _publish_turn_event(event: Mapping[str, object]) -> None:
+                """Publish an event of this turn, naming the turn once the harness created it."""
+                if _response_id is None:
+                    _publish_event(conv_id, event)
+                else:
+                    _publish_event(conv_id, {**event, "turn_id": _response_id})
+
             if not _owns_live_turn():
                 return
 
@@ -8875,7 +8882,7 @@ def create_runner_app(
                     return
                 if turn_input_identity:
                     _held_refusal.update(turn_input_identity)
-                _publish_event(conv_id, _held_refusal)
+                _publish_turn_event(_held_refusal)
                 _held_refusal = None
 
             async def _finish_harness_stream() -> _JsonObject | None:
@@ -8926,7 +8933,7 @@ def create_runner_app(
                     _hold_message_for_sign_in(conv_id, _stream_failed_error)
                     _held_refusal = None
                 if lifecycle_event is not None:
-                    _publish_event(conv_id, lifecycle_event)
+                    _publish_turn_event(lifecycle_event)
                 if (
                     instructions_update
                     and _terminal_response_type == "response.completed"
@@ -9007,8 +9014,7 @@ def create_runner_app(
                             source="harness",
                             input_identity=turn_input_identity,
                         )
-                        _publish_event(
-                            conv_id,
+                        _publish_turn_event(
                             _fail_status,
                         )
                         _on_proxy_stream_end(
@@ -9087,7 +9093,7 @@ def create_runner_app(
                                         )
                                     ):
                                         event.update(turn_input_identity)
-                                        _publish_event(conv_id, event)
+                                        _publish_turn_event(event)
                                         yield _encode_sse_event(event)
                                 continue
 
@@ -9340,7 +9346,7 @@ def create_runner_app(
                                                 {"message": _err_msg, "type": _err_type},
                                                 input_identity=turn_input_identity,
                                             )
-                                            _publish_event(conv_id, _fail)
+                                            _publish_turn_event(_fail)
                                             _on_proxy_stream_end(
                                                 conv_id,
                                                 error={
@@ -9594,7 +9600,7 @@ def create_runner_app(
                                             _sdk_turn_elicitations.add(elicitation_id)
                                     elif event.get("type") == "response.elicitation_resolved":
                                         _sdk_turn_elicitations.discard(elicitation_id)
-                                _publish_event(conv_id, event)
+                                _publish_turn_event(event)
                             if dispatch is not None and event.get(_RUNNER_DISPATCHED_FIELD):
                                 pass
                             else:
@@ -9622,7 +9628,7 @@ def create_runner_app(
                     source="llm",
                     input_identity=turn_input_identity,
                 )
-                _publish_event(conv_id, _overflow_fail)
+                _publish_turn_event(_overflow_fail)
                 _on_proxy_stream_end(conv_id, error=_error, owner_response_id=_response_id)
                 yield _response_failed_event(
                     _error,
@@ -9669,7 +9675,7 @@ def create_runner_app(
                             },
                             **turn_input_identity,
                         }
-                        _publish_event(conv_id, cancelled_event)
+                        _publish_turn_event(cancelled_event)
                         yield _encode_sse_event(cancelled_event)
                     return
                 _exit_error = _required_terminal_exit_errors.pop(conv_id, None)
@@ -9724,7 +9730,7 @@ def create_runner_app(
                     source="harness",
                     input_identity=turn_input_identity,
                 )
-                _publish_event(conv_id, _http_fail)
+                _publish_turn_event(_http_fail)
                 _on_proxy_stream_end(conv_id, error=_error, owner_response_id=_response_id)
                 yield _response_failed_event(
                     _error,
@@ -9743,8 +9749,7 @@ def create_runner_app(
                 # A dead harness cannot run its elicitation awaiter's finally block.
                 # Only this stream's SDK tools died; other approval owners may survive.
                 for elicitation_id in _sdk_turn_elicitations:
-                    _publish_event(
-                        conv_id,
+                    _publish_turn_event(
                         {
                             "type": "response.elicitation_resolved",
                             "elicitation_id": elicitation_id,

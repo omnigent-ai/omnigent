@@ -2944,6 +2944,7 @@ async def test_session_stream_receives_events() -> None:
     numbered = [e for e in collected if e.get("type") != "session.heartbeat"]
     assert [e["stream_seq"] for e in numbered] == list(range(1, len(numbered) + 1))
     assert len({e["stream_epoch"] for e in numbered}) == 1
+    assert {e.get("turn_id") for e in collected if e["type"].startswith("response.")} == {"resp_1"}
 
 
 @pytest.mark.asyncio

@@ -66,7 +66,7 @@ async def _assert_failure_on_both_streams(
             if key in message_fields:
                 assert failed[0][key] == message_fields[key]
         failures.append(failed[0])
-    assert failures[0] == failures[1]
+    assert failures[0] == {key: value for key, value in failures[1].items() if key != "turn_id"}
     return failures[0]["error"]
 
 

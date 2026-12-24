@@ -4729,11 +4729,14 @@ class _SSEEventBase(BaseModel):
         value means a new count. ``None`` on events the server originates.
     :param stream_seq: The event's position in that runner's stream for this
         session, from 1, e.g. ``17``. ``None`` with ``stream_epoch``.
+    :param turn_id: The runner's turn (its ``response_id``) the event belongs to,
+        e.g. ``"resp_abc"``. ``None`` outside a runner-tracked turn.
     """
 
     sequence_number: int | None = None
     stream_epoch: str | None = None
     stream_seq: int | None = None
+    turn_id: str | None = None
 
     model_config = ConfigDict(extra="ignore")
 

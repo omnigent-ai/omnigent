@@ -521,13 +521,14 @@ async def test_reconnecting_session_stream_replays_only_unanswered_forms(
                 delivered = []
                 while not queue.empty():
                     delivered.append(queue.get_nowait())
-                assert prompt in delivered
+                assert {**prompt, "turn_id": "resp_form"} in delivered
                 # The original server consumed the prompt, then lost its in-memory index.
                 reconnected = (await endpoint(SESSION)).body_iterator
                 await anext(reconnected)
                 frame = await anext(reconnected)
                 assert json.loads(frame.decode().removeprefix("data: ")) == {
                     **prompt,
+                    "turn_id": "resp_form",
                     "stream_epoch": ANY,
                     "stream_seq": ANY,
                 }
@@ -609,8 +610,11 @@ async def test_dead_sdk_harness_drops_only_its_own_pending_forms(
         assert ("response.failed" in response.text) is not successor
         if successor:
             assert app.state.live_response_id[SESSION] == "resp_successor"
+        independent_published = {**independent, "turn_id": "resp_dead"}
         expected = (
-            [independent, runner_owned, next_turn] if successor else [independent, runner_owned]
+            [independent_published, runner_owned, next_turn]
+            if successor
+            else [independent_published, runner_owned]
         )
         assert pending_elicitations.snapshot_for(SESSION) == expected
         queue = app.state.session_event_queues[SESSION]
@@ -621,6 +625,7 @@ async def test_dead_sdk_harness_drops_only_its_own_pending_forms(
             "type": "response.elicitation_resolved",
             "elicitation_id": dead["elicitation_id"],
             "reason": "unanswered",
+            "turn_id": "resp_dead",
         } in events
         # A fresh server must receive only prompts whose awaiters survived.
         app.state.drain_session_streams()

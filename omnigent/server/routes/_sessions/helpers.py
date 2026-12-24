@@ -6348,6 +6348,7 @@ def _publish_status(
         payload.pop("stream_epoch", None)
     if stream_seq is None:
         payload.pop("stream_seq", None)
+    payload.pop("turn_id", None)
     if background_task_count is None:
         payload.pop("background_task_count", None)
     # Only put detail on the wire when there's something to show — an absent or
