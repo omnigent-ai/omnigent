@@ -197,6 +197,52 @@ describe("chatStore — pumpStreamEvents frame batching", () => {
     controller.abort();
   });
 
+  it("keeps a mid-turn user message after the reply text buffered before it", async () => {
+    useChatStore.setState({ conversationId: "conv_steer", blocks: [], pendingUserMessages: [] });
+    const sink = pushableStream();
+    const controller = new AbortController();
+    const manual = manualScheduler();
+    void pumpStreamEvents(
+      "conv_steer",
+      sink.stream,
+      controller,
+      setState,
+      getState,
+      manual.scheduler,
+    );
+
+    sink.push(sse("response.created", { id: "resp_steer", status: "in_progress", output: [] }));
+    sink.push(delta("A"));
+    sink.push(delta("B"));
+    sink.push(
+      sse("session.input.consumed", {
+        type: "session.input.consumed",
+        data: {
+          item_id: "msg_steer",
+          type: "message",
+          data: { role: "user", content: [{ type: "input_text", text: "steer" }] },
+        },
+      }),
+    );
+    sink.push(delta("C"));
+    await tick();
+    manual.fire();
+
+    const order = useChatStore
+      .getState()
+      .blocks.map((block) =>
+        block.type === "text_chunk"
+          ? block.text.trim()[0]
+          : block.type === "user_message"
+            ? "user"
+            : null,
+      )
+      .filter((entry): entry is string => entry !== null);
+    expect(order).toEqual(["A", "B", "user", "C"]);
+
+    controller.abort();
+  });
+
   it("settles an approval resolved before its buffered card reaches the store", async () => {
     useChatStore.setState({ conversationId: "conv_fast_elicitation", blocks: [] });
     const sink = pushableStream();

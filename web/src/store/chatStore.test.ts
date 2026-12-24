@@ -2818,6 +2818,33 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       ]);
     });
 
+    it("promotes the bubble whose stable id names the consumed item", () => {
+      const first = {
+        tempId: "pend_1",
+        stableId: "a".repeat(32),
+        content: [{ type: "input_text" as const, text: "first" }],
+      };
+      const second = {
+        tempId: "pend_2",
+        stableId: "b".repeat(32),
+        content: [{ type: "input_text" as const, text: "second" }],
+      };
+      useChatStore.setState({ blocks: [], pendingUserMessages: [first, second] });
+
+      handleSessionEvent({
+        type: "session_input_consumed",
+        itemId: second.stableId,
+        itemType: "message",
+        data: { role: "user", content: second.content },
+      });
+
+      const state = useChatStore.getState();
+      expect(state.blocks).toMatchObject([
+        { type: "user_message", ctx: { itemId: second.stableId }, stableKey: "pend_2" },
+      ]);
+      expect(state.pendingUserMessages).toEqual([first]);
+    });
+
     it("clears the pending echo without re-appending when the committed item already rendered", () => {
       // Native-terminal race: the forwarder-mirrored user item reached
       // `blocks` (via the stream or a snapshot merge) BEFORE this
@@ -8497,45 +8524,59 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     await loop;
   });
 
-  it("acks an optimistic user bubble when reconnect backfills its committed item", async () => {
-    const before = userMessage("ack_pre", "before the gap");
-    seedSession("conv_reconnect_ack", [before]);
-    const sinks = routeStreamOpens();
-    const controller = new AbortController();
-    useChatStore.setState({
-      conversationId: "conv_reconnect_ack",
-      abortController: controller,
-      blocks: itemsToBlocks([before]),
-      pendingUserMessages: [
-        {
-          tempId: "pend_gap",
-          content: [{ type: "input_text", text: "only once" }],
-          posted: true,
-        },
-      ],
-    });
+  const waitingSend: PendingUserMessage = {
+    tempId: "pend_waiting",
+    stableId: "c".repeat(32),
+    content: [{ type: "input_text", text: "still queued" }],
+    posted: true,
+  };
+  it.each([
+    { order: "FIFO", ahead: [] },
+    { order: "stable id", ahead: [waitingSend] },
+  ])(
+    "acks an optimistic user bubble when reconnect backfills its committed item ($order)",
+    async ({ ahead }) => {
+      const before = userMessage("ack_pre", "before the gap");
+      seedSession("conv_reconnect_ack", [before]);
+      const sinks = routeStreamOpens();
+      const controller = new AbortController();
+      useChatStore.setState({
+        conversationId: "conv_reconnect_ack",
+        abortController: controller,
+        blocks: itemsToBlocks([before]),
+        pendingUserMessages: [
+          ...ahead,
+          {
+            tempId: "pend_gap",
+            stableId: userMessage("ack_gap", "").id,
+            content: [{ type: "input_text", text: "only once" }],
+            posted: true,
+          },
+        ],
+      });
 
-    const loop = startStreamPump("conv_reconnect_ack", controller, setState, getState);
-    await drainAsync();
-    expect(sinks).toHaveLength(1);
+      const loop = startStreamPump("conv_reconnect_ack", controller, setState, getState);
+      await drainAsync();
+      expect(sinks).toHaveLength(1);
 
-    const committed = userMessage("ack_gap", "only once");
-    const reply = assistantMessage("ack_gap", "the reply");
-    seedSessionItems("conv_reconnect_ack", [before, committed, reply]);
-    sinks[0]!.error();
-    await drainAsync();
-    expect(sinks).toHaveLength(2);
+      const committed = userMessage("ack_gap", "only once");
+      const reply = assistantMessage("ack_gap", "the reply");
+      seedSessionItems("conv_reconnect_ack", [before, committed, reply]);
+      sinks[0]!.error();
+      await drainAsync();
+      expect(sinks).toHaveLength(2);
 
-    const state = useChatStore.getState();
-    expect(state.pendingUserMessages).toEqual([]);
-    expect(state.blocks.map((b) => b.ctx.itemId)).toEqual([before.id, committed.id, reply.id]);
+      const state = useChatStore.getState();
+      expect(state.pendingUserMessages).toEqual(ahead);
+      expect(state.blocks.map((b) => b.ctx.itemId)).toEqual([before.id, committed.id, reply.id]);
 
-    const last = sinks[1]!;
-    last.push("data: [DONE]\n\n");
-    last.close();
-    await drainAsync(2);
-    await loop;
-  });
+      const last = sinks[1]!;
+      last.push("data: [DONE]\n\n");
+      last.close();
+      await drainAsync(2);
+      await loop;
+    },
+  );
 
   /** The card a send leaves when its POST gets no answer. */
   function unansweredSendCard(send: NonNullable<ErrorBlock["unansweredSend"]>): ErrorBlock {
