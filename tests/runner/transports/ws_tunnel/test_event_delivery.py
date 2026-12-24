@@ -656,3 +656,55 @@ async def test_disconnect_during_failed_send_leaves_no_unretrieved_future_error(
     await asyncio.sleep(0)
     assert dispatcher._pending == {}
     assert not reported
+
+
+def _items(count: int) -> list[dict[str, Any]]:
+    return [{**_ITEM, "data": {**_ITEM["data"], "source_id": f"record-{n}"}} for n in range(count)]
+
+
+async def test_post_events_sends_items_in_bounded_tunnel_batches() -> None:
+    dispatcher = RunnerEventDispatcher()
+    http_posts: list[object] = []
+    frames: list[EventBatchFrame] = []
+    items = _items(40)
+    oversized = {**_ITEM, "data": {**_ITEM["data"], "source_id": "big", "pad": "x" * 256 * 1024}}
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        frames.append(frame)
+        dispatcher.acknowledge(EventAckFrame(frame.id, len(frame.events)))
+
+    dispatcher.ready(send)
+    async with _client(dispatcher, http_posts) as client:
+        applied, response = await client.post_events(_URL, "session-a", [*items, oversized])
+    assert (applied, response.status_code) == (41, 202)
+    assert [frame.events for frame in frames] == [items[:32], items[32:]]
+    assert http_posts == [oversized]
+
+
+async def test_post_events_reports_applied_prefix_after_busy_and_rejection() -> None:
+    dispatcher = RunnerEventDispatcher()
+    http_posts: list[object] = []
+    frames: list[EventBatchFrame] = []
+    acks = iter(
+        [
+            {"applied": 2, "error": "rate_limited", "retryable": True},
+            {"applied": 1, "error": ErrorCode.INVALID_INPUT},
+        ]
+    )
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        frames.append(frame)
+        dispatcher.acknowledge(EventAckFrame(frame.id, **next(acks)))
+
+    dispatcher.ready(send)
+    async with _client(dispatcher, http_posts) as client:
+        applied, response = await asyncio.wait_for(
+            client.post_events(_URL, "session-a", _items(5)), timeout=budget(10)
+        )
+    assert (applied, response.status_code) == (3, 422)
+    assert [len(frame.events) for frame in frames] == [5, 3]
+    assert http_posts == []
