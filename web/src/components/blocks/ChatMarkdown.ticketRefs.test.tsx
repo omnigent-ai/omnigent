@@ -322,6 +322,9 @@ it.each([
   { activation: "middle-click", status: 404, focused: false },
   { activation: "middle-click", status: 200, focused: false },
   { activation: "modifier-click", status: 200, focused: false },
+  { activation: "middle-then-primary", status: 200, focused: false },
+  { activation: "modifier-then-primary", status: 200, focused: false },
+  { activation: "right-click-other", status: 200, focused: false },
 ])(
   "resolves $activation while lookup is pending (HTTP $status, focused: $focused)",
   async ({ activation, status, focused }) => {
@@ -331,22 +334,37 @@ it.each([
     const link = screen.getByRole("link", { name: "T-5" });
     expect(requests).toEqual([]);
     if (focused) act(() => link.focus());
-    if (activation === "Enter") await userEvent.setup().keyboard("{Enter}");
-    else if (activation === "middle-click")
+    if (activation === "right-click-other") {
+      fireEvent.click(link);
+      const other = screen.getByRole("link", { name: "T-6" });
+      expect(fireEvent.contextMenu(other, { button: 2 })).toBe(true);
+      expect(
+        fireEvent(
+          other,
+          new MouseEvent("auxclick", { button: 2, bubbles: true, cancelable: true }),
+        ),
+      ).toBe(true);
+    } else if (activation === "Enter") await userEvent.setup().keyboard("{Enter}");
+    else if (activation === "middle-click" || activation === "middle-then-primary")
       expect(
         fireEvent(link, new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true })),
       ).toBe(false);
     else
-      expect(fireEvent.click(link, activation === "modifier-click" ? { ctrlKey: true } : {})).toBe(
-        false,
-      );
+      expect(
+        fireEvent.click(link, activation.startsWith("modifier") ? { ctrlKey: true } : {}),
+      ).toBe(false);
+    if (activation.endsWith("then-primary")) expect(fireEvent.click(link)).toBe(false);
     await act(async () => {});
     expect(screen.getByTestId("location")).toHaveTextContent("/c/chat-a");
     expect(requests).toEqual([`${PROJECT}/tickets/numbers/T-5`]);
     await act(async () => {
       release();
     });
-    const primary = activation === "click" || activation === "Enter";
+    const primary =
+      activation === "click" ||
+      activation === "Enter" ||
+      activation.endsWith("then-primary") ||
+      activation === "right-click-other";
     if (status === 404) {
       await waitFor(() => expect(link).toHaveAttribute("aria-disabled", "true"));
     } else if (primary) {
@@ -377,6 +395,10 @@ it.each([
         fireEvent.click(link, { ctrlKey: true });
         expect(prevented).toBe(false);
       }
+    }
+    if (activation.endsWith("then-primary")) {
+      fireEvent.click(screen.getByRole("button", { name: "Back" }));
+      expect(screen.getByTestId("location")).toHaveTextContent("/c/chat-a");
     }
     if (!primary || status === 404)
       expect(screen.getByTestId("location")).toHaveTextContent("/c/chat-a");

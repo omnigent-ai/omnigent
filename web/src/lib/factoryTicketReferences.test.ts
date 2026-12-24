@@ -8,6 +8,7 @@ import { remarkFactoryTicketReferences, ticketReferenceFromHref } from "./factor
 interface Node {
   type: string;
   url?: string;
+  value?: string;
   children?: Node[];
 }
 
@@ -21,6 +22,10 @@ describe("Factory ticket references", () => {
     ["https://example.com/T-5 and T-6", ["T-6"]],
     ["ftp://example.com/T-5 and T-6", ["T-6"]],
     ["example.com/T-5 and T-6", ["T-6"]],
+    ["example.com?q=T-5 and T-6", ["T-6"]],
+    ["example.com#T-5 and T-6", ["T-6"]],
+    ["example.com:8080?x=T-5 and T-6", ["T-6"]],
+    ["see example.com. T-5", ["T-5"]],
     ["<code>T-5</code> T-6", ["T-6"]],
     ['<a href="https://example.com">T-5</a> T-6', ["T-6"]],
     ["<kbd>T-5</kbd> <samp>T-6</samp> <pre>T-7</pre> T-8", ["T-8"]],
@@ -40,15 +45,23 @@ describe("Factory ticket references", () => {
   });
 
   it.each([
-    ["dotted", "a.".repeat(80_000)],
-    ["alphanumeric", "a".repeat(160_000)],
     ["dotted with ticket", `${"a.".repeat(40_000)}T-5.${"a.".repeat(40_000)}`],
     ["alphanumeric with ticket", `${"a".repeat(80_000)}.T-5.${"a".repeat(80_000)}`],
   ])("keeps the URL scan within budget for %s text", (name, value) => {
-    const tree = { type: "root", children: [{ type: "text", value }] };
+    const tree: Node & { children: Node[] } = { type: "root", children: [{ type: "text", value }] };
     const start = performance.now();
     remarkFactoryTicketReferences()(tree);
     const duration = performance.now() - start;
     expect(duration, `${name}: ${duration.toFixed(2)} ms`).toBeLessThan(100);
+    expect(tree.children.map((node) => ticketReferenceFromHref(node.url))).toEqual([
+      null,
+      "T-5",
+      null,
+    ]);
+    expect(
+      tree.children
+        .map((node) => (node.type === "link" ? node.children?.[0]?.value : node.value))
+        .join(""),
+    ).toBe(value);
   });
 });

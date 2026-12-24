@@ -52,13 +52,18 @@ export function remarkFactoryTicketReferences() {
       // A failed URL must not restart at every dotted label or alphanumeric suffix.
       const urls = [
         ...value.matchAll(
-          /(?<![a-z0-9+.-])(?:[a-z][a-z0-9+.-]*:\/\/|www\.|(?:[a-z0-9-]+\.)+[a-z0-9-]+(?::[0-9]+)?\/)[^\s<>]+/gi,
+          /(^|[^a-z0-9+.-])(?:[a-z][a-z0-9+.-]*:\/\/|www\.|(?:[a-z0-9-]+\.)+[a-z0-9-]+(?::[0-9]+)?[/?#])[^\s<>]+/gi,
         ),
       ];
       const replacements: MarkdownNode[] = [];
       let offset = 0;
       for (const match of matches) {
-        if (urls.some((url) => match.index >= url.index && match.index < url.index + url[0].length))
+        if (
+          urls.some(
+            (url) =>
+              match.index >= url.index + url[1]!.length && match.index < url.index + url[0].length,
+          )
+        )
           continue;
         if (match.index > offset)
           replacements.push({ type: "text", value: value.slice(offset, match.index) });

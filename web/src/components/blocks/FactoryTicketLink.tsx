@@ -141,38 +141,42 @@ export function FactoryTicketLink({ reference }: { reference: string }) {
   if (!scope || !load) return reference;
   const path = factoryTicketPath(scope.projectId, reference);
   const missing = summary.data?.kind === "missing";
+  const lookup = () =>
+    scope.summaries.fetchQuery({ ...SUMMARY_QUERY_OPTIONS, queryKey, queryFn: load });
   const activate = (event: MouseEvent<HTMLAnchorElement>) => {
-    if (pendingIntent.current !== null) {
-      event.preventDefault();
-      return;
-    }
-    const intent = Symbol();
-    latestActivation = intent;
+    if (event.button === 2) return;
+    const primary =
+      event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
     if (missing) {
       event.preventDefault();
       return;
     }
-    if (summary.data !== undefined) return;
+    if (summary.data !== undefined) {
+      if (primary) latestActivation = Symbol();
+      return;
+    }
     event.preventDefault();
+    if (primary && pendingIntent.current !== null) return;
+    setRequested(true);
+    // A new-tab activation can warm the summary without owning a later navigation.
+    if (!primary) {
+      void lookup();
+      return;
+    }
+    const intent = Symbol();
+    latestActivation = intent;
     pendingIntent.current = intent;
     const activatedAt = location;
-    setRequested(true);
-    const primary =
-      event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
-    // Reuse a hover's in-flight read; opening a new tab after awaiting it would be blocked.
-    void scope.summaries
-      .fetchQuery({ ...SUMMARY_QUERY_OPTIONS, queryKey, queryFn: load })
-      .then((result) => {
-        if (pendingIntent.current !== intent) return;
-        pendingIntent.current = null;
-        if (
-          primary &&
-          result.kind !== "missing" &&
-          currentLocation.current === activatedAt &&
-          latestActivation === intent
-        )
-          void navigate(path);
-      });
+    void lookup().then((result) => {
+      if (pendingIntent.current !== intent) return;
+      pendingIntent.current = null;
+      if (
+        result.kind !== "missing" &&
+        currentLocation.current === activatedAt &&
+        latestActivation === intent
+      )
+        void navigate(path);
+    });
   };
   const text = missing
     ? `No ticket ${reference} in this project`
