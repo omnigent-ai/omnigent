@@ -3606,13 +3606,34 @@ async def test_a_timer_wake_refused_too_late_to_try_again_fails(store, caplog) -
 def test_a_repeating_timers_refused_wake_retries_only_before_its_next_tick(store) -> None:
     timer = _set_timer(store, repeat=True, seconds=120)
     due = timer.next_run_at
-    retry = fire_mod._refused_timer_retry(timer, due + 1)
+    retry = fire_mod._refused_timer_retry(timer, due, due + 1)
     assert retry is not None and retry[1] == due + 119
-    # A later tick's refusal counts from that tick.
-    later = fire_mod._refused_timer_retry(timer, due + 2 * 120 + 1)
+    # A retry is claimed within the firing it retries, and keeps that firing's deadline.
+    retried = fire_mod._refused_timer_retry(timer, due + 40, due + 41)
+    assert retried is not None and retried[1] == due + 119
+    # A later tick's claim counts from that tick.
+    later = fire_mod._refused_timer_retry(timer, due + 2 * 120, due + 2 * 120 + 1)
     assert later is not None and later[1] == due + 2 * 120 + 119
+    # A claim whose refusal ends after its next tick has nothing left to try.
+    assert fire_mod._refused_timer_retry(timer, due, due + 121) is None
     # Too close to the next tick to fit another try; that tick wakes the session.
-    assert fire_mod._refused_timer_retry(timer, due + 110) is None
+    assert fire_mod._refused_timer_retry(timer, due, due + 110) is None
+
+
+async def test_a_repeating_timers_wake_refused_after_its_next_tick_keeps_that_tick(store) -> None:
+    """A refusal that ends after the next tick fails its firing and leaves that tick due."""
+    claimed = _claim_timer(store, repeat=True, seconds=120)
+    due = claimed.task.next_run_at
+    assert due is not None
+    executor = ClaimedRunExecutor(
+        _timer_deps(store, app_state=_timer_host_retries()),
+        launch_dispatch=_refuse_for_another_replica(),
+        now=lambda: due + 121,
+    )
+    await executor.fire(claimed.task, claimed.lease)
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("failed", "host_on_another_replica")
+    assert store.get(claimed.task.id).next_run_at == due + 120
 
 
 @pytest.mark.parametrize("repeat", [False, True], ids=["one_shot", "repeating"])

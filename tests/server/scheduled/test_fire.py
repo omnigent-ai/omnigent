@@ -5041,54 +5041,79 @@ def _scheduler_state(features: str, dispatch: bool) -> SimpleNamespace:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("retries", [True, False], ids=["timer_host_retries", "off"])
 @pytest.mark.parametrize("host_elsewhere", [True, False], ids=["on_another_replica", "gone"])
 async def test_a_timer_whose_host_is_on_another_replica_is_refused_unsent(
-    monkeypatch: pytest.MonkeyPatch, host_elsewhere: bool
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, host_elsewhere: bool, retries: bool
 ) -> None:
-    """A timer's runner unreachable here because another replica holds its host is a wrong-replica
-    refusal certified to precede any write; with the host nowhere, it stays unreachable."""
+    """A timer whose self-hosted host is connected to another replica is refused before any
+    wake, certified to precede any write; with the host nowhere, it stays unreachable.
+
+    Through the real router and wake ladder, each try reads the host row once.
+    """
     from omnigent.errors import WrongReplicaError
-    from omnigent.server.routes import sessions
-
-    async def _no_runner(*, conv: Any, **_: Any) -> tuple[None, Any]:
-        # Stands in for the runner wake ladder, which finds no runner on this replica.
-        return None, conv
-
-    monkeypatch.setattr(sessions, "ensure_runner_connected", _no_runner)
-    send = AsyncMock()
-    monkeypatch.setattr(fire_mod, "_send_prompt", send)
     from omnigent.runner.routing import RunnerRouter
     from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
     from omnigent.server.host_registry import HostRegistry
+    from omnigent.stores.host_store import HostStore
 
-    conv_store = _ExistingConversationStore(_continued_session(agent_id=None))
-    # This replica holds no host connection; the shared host table says whether one is live.
-    router = RunnerRouter(
-        registry=TunnelRegistry(),
-        conversation_store=conv_store,
-        host_registry=HostRegistry(),
-        host_store=SimpleNamespace(is_online=lambda host_id: host_elsewhere),
+    host_id = "3f6c1d8e2a4b4c9d8e7f6a5b4c3d2e1f"
+    hosts = HostStore(db_uri)
+    # Its tunnel is on another replica, or gone: this replica holds neither host nor runner.
+    hosts.upsert_on_connect(host_id=host_id, name="laptop", user_id=RESERVED_USER_LOCAL)
+    if not host_elsewhere:
+        hosts.set_offline(host_id)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conv = conversations.create_conversation(
+        agent_id=None, host_id=host_id, runner_id="runner_elsewhere", workspace="/home/me/repo"
     )
+    host_registry = HostRegistry()
+    tunnels = TunnelRegistry()
+    app_state = SimpleNamespace(
+        feature_flags=resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "timer_host_retries" if retries else ""}
+        ),
+        host_store=hosts,
+        host_registry=host_registry,
+        tunnel_registry=tunnels,
+        sandbox_config=None,
+        managed_launches=None,
+    )
+    router = RunnerRouter(
+        registry=tunnels,
+        conversation_store=conversations,
+        host_registry=host_registry,
+        host_store=hosts,
+    )
+    send = AsyncMock()
+    monkeypatch.setattr(fire_mod, "_send_prompt", send)
     task = _task(
         kind="timer", prompt="[System: timer task_1 fired]", rrule="FREQ=SECONDLY;INTERVAL=300"
     )
     dispatch = fire_mod._make_reuse_dispatch(
         _deps(
             FakeScheduledTaskStore(rows={"task_1": task}),
-            conversation_store=conv_store,
+            conversation_store=conversations,
+            host_store=hosts,
+            host_registry=host_registry,
+            tunnel_registry=tunnels,
             runner_router=router,
+            app_state=app_state,
         )
     )
 
-    if host_elsewhere:
-        with pytest.raises(WrongReplicaError) as refused:
-            await dispatch(conv_store.existing["conv_prev"], task)
-        assert refused.value.host_id == "host_1"
+    refusal = (
+        WrongReplicaError if retries and host_elsewhere else fire_mod._SessionUnreachableError
+    )
+    with recorded_statements(db_uri) as statements, pytest.raises(refusal) as refused:
+        await dispatch(conv, task)
+    if isinstance(refused.value, WrongReplicaError):
+        assert refused.value.host_id == host_id
         assert refused.value.replay_safe
-    else:
-        with pytest.raises(fire_mod._SessionUnreachableError):
-            await dispatch(conv_store.existing["conv_prev"], task)
     send.assert_not_awaited()
+    # Besides the session reads every firing makes, the host row is read once.
+    host_reads = [sql for sql in statements if "FROM hosts" in " ".join(sql.split())]
+    assert len(host_reads) == 1, host_reads
 
 
 @pytest.mark.asyncio

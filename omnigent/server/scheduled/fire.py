@@ -3787,16 +3787,19 @@ def _relaunch_backing_off(deps: FireDeps, session_id: str) -> bool:
     return tracker is not None and tracker.unattended_backoff(session_id) is not None
 
 
-async def _timer_host_connected_elsewhere(
+async def _refuse_timer_wake_without_host_here(
     deps: FireDeps, conv: Conversation, host: Host | None
-) -> str | None:
-    """The session's host id when that host is connected to another replica, else ``None``.
+) -> None:
+    """Refuse a timer's wake, before any wake, when this replica can't hold its host.
 
-    Classifies as the runner router does: absent from this replica's registry, and live
-    in the store (or no store is wired). A managed host whose provider reports its
-    sandbox stopped, or whose wake is in flight, isn't: its row can still read live,
-    and it is woken as usual. The host row is read at most once, and not at all when
-    *host* is the row this dispatch already loaded.
+    A host connected to another replica raises a replay-safe :class:`WrongReplicaError`,
+    classified as the runner router does: absent from this replica's registry, and live
+    in the store (or no store is wired). A self-hosted host live nowhere raises
+    :class:`_SessionUnreachableError`, as the wake ladder would without anything to wake.
+    A managed host whose provider reports its sandbox stopped, or whose wake is in
+    flight, is left to the ladder: its row can still read live, and it is woken as usual.
+    The host row is read at most once, and not at all when *host* is the row this
+    dispatch already loaded, so the ladder never runs after a read that settled it.
     """
     from omnigent.server.routes._sessions.orchestration import _managed_host_connected_elsewhere
 
@@ -3806,16 +3809,28 @@ async def _timer_host_connected_elsewhere(
         or deps.host_registry is None
         or deps.host_registry.get(host_id) is not None
     ):
-        return None
+        return
+    if (
+        conv.runner_id is not None
+        and deps.tunnel_registry is not None
+        and conv.runner_id in deps.tunnel_registry
+    ):
+        return
+    elsewhere = WrongReplicaError(
+        f"host {host_id} is connected to another replica", host_id=host_id, replay_safe=True
+    )
     if deps.host_store is None:
-        return host_id
+        raise elsewhere
     if host is None or host.host_id != host_id:
         host = await asyncio.to_thread(deps.host_store.get_host, host_id)
-    if host is None or not host_is_live(host):
-        return None
+    if host is None:
+        return
     if host.sandbox_provider is None:
-        return host_id
-    return host_id if await _managed_host_connected_elsewhere(conv, host, deps.app_state) else None
+        if host_is_live(host):
+            raise elsewhere
+        raise _SessionUnreachableError(f"no runner can be reached or woken for session {conv.id}")
+    if host_is_live(host) and await _managed_host_connected_elsewhere(conv, host, deps.app_state):
+        raise elsewhere
 
 
 def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
@@ -3874,15 +3889,9 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                         error_code="host_not_owned",
                     )
             if task.kind == "timer" and await asyncio.to_thread(_timer_host_retries_enabled, deps):
-                elsewhere = await _timer_host_connected_elsewhere(deps, conv, host)
-                if elsewhere is not None:
-                    # Refused before the wake: waking a host connected elsewhere would
-                    # restart it, and every retry would restart it again.
-                    raise WrongReplicaError(
-                        f"host {elsewhere} is connected to another replica",
-                        host_id=elsewhere,
-                        replay_safe=True,
-                    )
+                # Before the wake: waking a host connected elsewhere would restart it,
+                # and every retry would restart it again.
+                await _refuse_timer_wake_without_host_here(deps, conv, host)
             runner_client, conv = await ensure_runner_connected(
                 session_id=conv.id,
                 conv=conv,
@@ -3898,20 +3907,6 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                     else None
                 )
                 await _raise_if_runner_alive(deps, host_conn, conv.runner_id)
-                if (
-                    task.kind == "timer"
-                    and conv.host_id is not None
-                    and deps.runner_router is not None
-                    and await asyncio.to_thread(
-                        deps.runner_router.host_is_on_another_replica, conv.host_id
-                    )
-                ):
-                    # Nothing was sent; the replica holding the host can deliver it.
-                    raise WrongReplicaError(
-                        f"host {conv.host_id} is connected to another replica",
-                        host_id=conv.host_id,
-                        replay_safe=True,
-                    )
                 raise _SessionUnreachableError(
                     f"no runner can be reached or woken for session {conv.id}"
                 )
@@ -4299,6 +4294,11 @@ class _ClaimedRunRecorder:
         return self._lease.run.id
 
     @property
+    def scheduled_at(self) -> int:
+        """When the claimed run was scheduled, as a Unix time."""
+        return self._lease.run.scheduled_at
+
+    @property
     def managed_host_id(self) -> str | None:
         return self._lease.run.host_id
 
@@ -4642,21 +4642,30 @@ def _timer_identity_deadline(task: ScheduledTask) -> int:
 _HOST_ON_ANOTHER_REPLICA = "host_on_another_replica"
 
 
-def _refused_timer_retry(task: ScheduledTask, now: float) -> tuple[int, int] | None:
+def _refused_timer_retry(
+    task: ScheduledTask, occurrence: float, now: float
+) -> tuple[int, int] | None:
     """When a timer firing whose host is on another replica tries again, and its deadline.
 
     The wait grows with how late the firing already is, over the deferred-start steps.
     A firing gives up ``DEFERRED_START_DEADLINE_S`` after it was due, and a repeating
-    timer's also before its next firing, which wakes the session anyway.
+    timer's also before its next firing, which wakes the session anyway. The firing is
+    the claimed one, so a refusal that ends after the next tick has nothing left to try.
 
     :param task: The claimed task, a ``kind="timer"`` task.
+    :param occurrence: When the claimed run was scheduled, as a Unix time: the firing's
+        due time, or a retry's time within it.
     :param now: The time of the refused firing, as a Unix time.
     :returns: ``(retry_at, deadline)`` as Unix times, or ``None`` when no try fits.
     """
     interval = timer_interval(task.rrule)
     one_shot = is_one_time_rule(task.rrule)
     first = task.created_at + interval
-    due = first if one_shot or now < first else first + int((now - first) // interval) * interval
+    due = (
+        first
+        if one_shot or occurrence < first
+        else first + int((occurrence - first) // interval) * interval
+    )
     deadline = due + DEFERRED_START_DEADLINE_S
     if not one_shot:
         deadline = min(deadline, due + interval - 1)
@@ -4697,7 +4706,7 @@ async def _settle_timer_wake_on_another_replica(
             error_code=_HOST_ON_ANOTHER_REPLICA,
         )
         return
-    retry = _refused_timer_retry(task, now)
+    retry = _refused_timer_retry(task, recorder.scheduled_at, now)
     # A deployment's gate may read a remote flag service, so it's read off the loop.
     if retry is not None and await asyncio.to_thread(_timer_host_retries_enabled, deps):
         retry_at, deadline = retry

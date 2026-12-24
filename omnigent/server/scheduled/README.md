@@ -941,16 +941,16 @@ whether new loops are enabled. Cancellation remains available when creation is o
   replica records the firing `skipped` (`timer_host_moved`) without sending it, saves
   the session's host on the timer and makes it due a second later, so the replica
   that owns the new host claims it at its next poll. A one-shot reopens for that.
-  When the wake is refused because the host is connected to another replica, and the
-  refusal came before the prompt was sent, the firing fails (`host_on_another_replica`).
-  With the `timer_host_retries` release feature it is instead recorded `skipped` with
-  that code and comes due again after the deferred-start backoff: a one-shot until
-  30 minutes past its time, a repeating timer until just before its next tick. Past
-  that, or once the feature is off, it fails. With the feature on, a host connected to another
-  replica is refused before any wake, so a retry never restarts it; a managed host
-  whose provider reports its sandbox stopped is still woken. A refusal that may have come
-  after the runner took the prompt fails (`host_on_another_replica`) and is never
-  resent, so a wake can't arrive twice.
+  When the session's host is connected to another replica, the firing fails as an
+  unreachable session, or `host_on_another_replica` when a managed host's wake finds
+  it there. With the `timer_host_retries` release feature, such a wake is refused
+  before any wake, so a retry never restarts the host, and recorded `skipped`
+  (`host_on_another_replica`). It comes due again after the deferred-start backoff: a
+  one-shot until 30 minutes past its time, a repeating timer until just before the
+  next tick after the claimed one. Past that, or once the feature is off, it fails. A
+  managed host whose provider reports its sandbox stopped is still woken. A refusal
+  that may have come after the runner took the prompt fails
+  (`host_on_another_replica`) and is never resent, so a wake can't arrive twice.
 - **History.** A timer claims one firing at a time and keeps only its newest run. It
   never stamps `last_run_at`, and a spent one-shot is deleted. The automations list
   (unless `kind=all`) and the Inbox leave timers out, and PATCH, Run now, clone and
