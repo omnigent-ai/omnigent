@@ -1051,8 +1051,14 @@ class SqlAlchemyProjectIdentityStore:
                 identity,
                 [_identity(item, self._session_ids) for item in rows],
             )
-            if set(changes) - (placement_keys | {"agent_id"}):
+            if set(changes) - (placement_keys | {"agent_id", "harness"}):
                 raise _invalid("Only placement and agent choices can change on this route")
+            agent_changed = (
+                "agent_id" in changes
+                and _agent_reference(changes["agent_id"]) != identity.agent_id
+            )
+            if "harness" in changes and not agent_changed:
+                raise _invalid("A harness repair requires an agent change")
             _overrides(
                 {
                     field: value
@@ -1094,6 +1100,7 @@ class SqlAlchemyProjectIdentityStore:
         session_overrides: Mapping[str, Any] | None = None,
         agent_id: object = UNCHANGED_AGENT,
         agent_id_if_unset: str | None = None,
+        on_updated: Callable[[ProjectIdentity, ProjectIdentity], None] | None = None,
     ) -> ProjectIdentity | None:
         """Change the given fields; replace the editable session override overlay.
 
@@ -1109,6 +1116,7 @@ class SqlAlchemyProjectIdentityStore:
         It is not a person's choice, so it needs no owner-in-person check.
 
         :returns: The identity, or ``None`` when it doesn't exist.
+        :param on_updated: Receives the before and after snapshots after commit.
         """
         key = self._key(project_id, identity_id)
         if key is None:
@@ -1129,13 +1137,14 @@ class SqlAlchemyProjectIdentityStore:
         agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
         stored_overrides = _overrides(session_overrides) if session_overrides is not None else None
 
-        def write(session: Session) -> ProjectIdentity | None:
+        def write(session: Session) -> tuple[ProjectIdentity, ProjectIdentity] | None:
             require_active_account(session, actor_user_id)
             project = _locked_project(session, key[1])
             _require_attributable(project, actor_user_id)
             row = get_envelope_row(session, SqlProjectIdentity, key)
             if row is None:
                 return None
+            previous = _identity(row, self._session_ids)
             settings = _settings(project)
             protected = protected_identities(settings)
             router = effective_router(settings, identity_ids(session, key[1]))
@@ -1180,7 +1189,6 @@ class SqlAlchemyProjectIdentityStore:
             if stored_instructions is not None and stored_instructions != row.instructions:
                 row.instructions = stored_instructions
             # Canonicalize old rows even when this edit only changes ordinary metadata.
-            previous = _identity(row, self._session_ids)
             row.agent_id = previous.agent_id
             remaining = _stored_overrides(row.session_overrides)
             if "agent_id" in remaining:
@@ -1210,16 +1218,19 @@ class SqlAlchemyProjectIdentityStore:
                 row.session_overrides = next_overrides
             row.updated_at = now_epoch()
             flush_envelope_rows(session)
-            return _identity(row, self._session_ids)
+            return previous, _identity(row, self._session_ids)
 
-        identity = _sized(
+        result = _sized(
             lambda: run_write_transaction(
                 self._session_immediate, "update_project_identity", write
             )
         )
-        if identity is not None:
+        if result is not None:
             log_stored_redactions(key[1], found)
-        return identity
+            if on_updated is not None:
+                on_updated(*result)
+            return result[1]
+        return None
 
     def claim_role_agent(
         self,

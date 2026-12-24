@@ -57,6 +57,11 @@ from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaSt
 from omnigent.factory.beta.usage import TelemetryOptions, telemetry
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.instructions import UNTRUSTED_INPUT_NOTICE, WRAPPER_TAGS, defuse_tags
+from omnigent.factory.memory_layout import (
+    PROJECT_MEMORY_ENTRY_CONVENTIONS,
+    PROJECT_MEMORY_FOLDERS,
+    PROJECT_MEMORY_LAYOUT_HELP,
+)
 from omnigent.factory.notifications import tool_turn
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -196,7 +201,8 @@ def _telemetry(call: BetaToolCall) -> str:
 
 TOOLS["project_telemetry"] = BetaTool(
     "Read this project's approximate usage counts over 1 to 30 UTC days, including today. "
-    "Collection can drop events, and a scan limit can leave counts incomplete. "
+    "Collection can drop events; `dropped` counts only those this server process couldn't "
+    "queue since startup (busy lock or full queue). A scan limit can leave counts incomplete. "
     "Needs Viewer access.",
     TelemetryOptions.model_json_schema(),
     _telemetry,
@@ -348,6 +354,14 @@ def _memory_run(operation: str, call: BetaToolCall) -> str:
             raise BetaStoreError("A role cannot change another role's memory")
         if isinstance(options, MemoryWrite):
             memory.write(path, options.text)
+            if in_prefix(path, "/project") and not any(
+                in_prefix(path, f"/project/{folder}") for folder in PROJECT_MEMORY_FOLDERS
+            ):
+                return (
+                    "Memory saved.\nSuggested /project/ folders: "
+                    + ", ".join(PROJECT_MEMORY_FOLDERS)
+                    + ". Consider moving this entry to one of them."
+                )
             return "Memory saved."
         return "Memory deleted." if memory.delete(path) else "Memory entry not found."
     entry = memory.read(path)
@@ -359,6 +373,7 @@ _PATH_HELP = (
     "Each role's notes are under /identities/<role>/. "
     "A path under neither is taken to be in your role's own area."
     " Save a checkpoint at working-state to restore it in your role's next session."
+    f" {PROJECT_MEMORY_LAYOUT_HELP} {PROJECT_MEMORY_ENTRY_CONVENTIONS}"
 )
 _PAGING_HELP = (
     "path_prefix must be an absolute path, such as /project for shared notes or "

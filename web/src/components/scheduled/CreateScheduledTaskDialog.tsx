@@ -769,7 +769,8 @@ function ScheduledTaskDialogContent({
   );
   // A new automation's default schedule runs at a random minute, so the automations that keep
   // it don't all start together. The minute is chosen once per draft, after /v1/info settles,
-  // and replaces only the untouched default.
+  // and replaces only the untouched default. With automation_random_minute off, it stays 9:00.
+  const randomDraftMinute = isFeatureEnabled(info, "automation_random_minute");
   const draftScheduleRef = useRef<ScheduleModel>(DEFAULT_SCHEDULE_MODEL);
   const draftMinuteChosenRef = useRef(false);
 
@@ -944,10 +945,11 @@ function ScheduledTaskDialogContent({
   useEffect(() => {
     if (!open || isEdit || curationPending || draftMinuteChosenRef.current) return;
     draftMinuteChosenRef.current = true;
+    if (!randomDraftMinute) return;
     const randomized = randomMinuteScheduleModel();
     draftScheduleRef.current = randomized;
     setSchedule((current) => (current === DEFAULT_SCHEDULE_MODEL ? randomized : current));
-  }, [open, isEdit, curationPending]);
+  }, [open, isEdit, curationPending, randomDraftMinute]);
 
   // A new task starts on a server sandbox when one is offered, so it doesn't
   // depend on the creator's machine being online at fire time; otherwise it pins
@@ -2513,6 +2515,11 @@ function ScheduledTaskDialogContent({
                         workflowField={workflowField}
                         instructionsAreDetails={workflowChoice !== null}
                         hideInstructions={!showsInstructions}
+                        defaultInstructions={
+                          !isEdit && factoryIntakePreset && !sourceSession && !workflowChoice
+                            ? initialPrompt
+                            : undefined
+                        }
                         mcpService={triggerMcpNote}
                         instructionsMaxChars={messageBudget.instructionsMaxChars}
                         instructionsUpgradeHint={messageBudget.upgradeHint}
