@@ -7459,6 +7459,7 @@ def create_runner_app(
                 publish_event=_publish_event,
                 execution_registry=mcp_execution_registry,
                 reattach_client_factory=mcp_reattach_client_factory,
+                local_executor=execute_mcp_locally,
                 compaction_admission_guard=_compaction_origin_guard(_captured_session_id),
                 turn_context=_live_mcp_turns.get(_captured_session_id),
                 factory_role_automation=_factory_role_automation(_captured_session_id),
@@ -9379,6 +9380,7 @@ def create_runner_app(
                                             publish_event=_publish_event,
                                             execution_registry=mcp_execution_registry,
                                             reattach_client_factory=mcp_reattach_client_factory,
+                                            local_executor=execute_mcp_locally,
                                             compaction_admission_guard=_compaction_origin_guard(
                                                 conv_id, _owns_live_turn
                                             ),
@@ -11757,7 +11759,7 @@ def create_runner_app(
             return with_authored_memory_tools(spec)
         return spec
 
-    register_mcp_routes(
+    execute_mcp_locally = register_mcp_routes(
         app,
         _publish_event=_publish_event,
         _recover_undrained_subagent_results=_recover_undrained_subagent_results,

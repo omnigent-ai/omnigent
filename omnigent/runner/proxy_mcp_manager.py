@@ -22,14 +22,16 @@ When to use each implementation:
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import json
 import logging
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from time import monotonic
-from typing import cast
+from typing import Any, cast
 
 import httpx
 
@@ -45,12 +47,16 @@ from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
 )
 from omnigent.runner.mcp_execution_registry import (
+    MCP_LOCAL_EXECUTE_PARAM,
+    MCP_LOCAL_EXECUTE_RESULT_TYPE,
+    MCP_LOCAL_RESULT_PARAM,
     MCP_OPERATION_ID_PARAM,
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
     McpExecutionRegistry,
+    McpExecutionResult,
 )
 from omnigent.runner.mcp_manager import McpSchemasResult
-from omnigent.runner.tool_dispatch import MCP_PROXY_CALL_TIMEOUT_S
+from omnigent.runner.tool_dispatch import MCP_PROXY_CALL_TIMEOUT_S, MCP_PROXY_FORWARD_TIMEOUT_S
 from omnigent.runtime.ask_only_mcp import PI_ASK_MCP_PATH_SUFFIX, ask_only_mcp_path
 from omnigent.runtime.tool_call_deadline import cover_tool_call_deadline
 from omnigent.spec.types import AgentSpec
@@ -60,6 +66,7 @@ from omnigent.util.json_types import JsonObject as _JsonObject
 _logger = logging.getLogger(__name__)
 
 _EventPublisher = Callable[[str, _JsonObject], None]
+_LocalExecutor = Callable[[str, _JsonObject], Coroutine[Any, Any, McpExecutionResult]]
 _SERVER_RECONNECT_WAIT_S = 120.0
 
 
@@ -144,6 +151,26 @@ def _input_response(
     return response
 
 
+def _tool_result_text(result: _JsonObject) -> str:
+    """Flatten an MCP ``tools/call`` result into the tool output string."""
+    content = result.get("content", [])
+    is_error = result.get("isError", False)
+    if isinstance(content, list):
+        parts: list[str] = []
+        for raw_block in content:
+            block = _json_object(raw_block)
+            if block is None or block.get("type") != "text":
+                continue
+            block_text = block.get("text")
+            if isinstance(block_text, str):
+                parts.append(block_text)
+        text = "\n".join(p for p in parts if p)
+        if is_error:
+            return json.dumps({"error": text})
+        return text if text else json.dumps(result)
+    return json.dumps(result)
+
+
 def _json_object_list(value: object) -> list[_JsonObject]:
     """Return only object entries from a JSON array."""
     if not isinstance(value, list):
@@ -207,6 +234,7 @@ class ProxyMcpManager:
         turn_context: McpTurnContext | None = None,
         claude_sdk_preapproved: Callable[[], bool] | None = None,
         factory_role_automation: bool = False,
+        local_executor: _LocalExecutor | None = None,
     ) -> None:
         """Create a proxy manager bound to one session.
 
@@ -228,6 +256,8 @@ class ProxyMcpManager:
         :param claude_sdk_preapproved: Check that this call's original worker still
             runs with Omnigent tools preapproved, including on an approval retry.
         :param factory_role_automation: Server-resolved active Factory role signal.
+        :param local_executor: Runs a runner ``/mcp/execute`` body in process, so the
+            server can return runner-local tools for execution here after policy.
         """
         self._session_id = session_id
         self._omnigent_client = ap_client
@@ -238,6 +268,7 @@ class ProxyMcpManager:
         self._turn_context = turn_context
         self._claude_sdk_preapproved = claude_sdk_preapproved
         self._factory_role_automation = factory_role_automation
+        self._local_executor = local_executor
         self._registry_services: set[str] = set()
 
     @property
@@ -390,6 +421,11 @@ class ProxyMcpManager:
         TOOL_CALL and TOOL_RESULT policies before forwarding to the real MCP
         server.
 
+        **Local execution**: with a ``local_executor``, runner-local tools ask the
+        server to return them after its TOOL_CALL gate instead of calling back into
+        this runner; the tool then runs in process and its output goes back for
+        TOOL_RESULT review only when the server says a policy may read it.
+
         **ASK policy / approval flow**: when the Omnigent server returns an
         ``InputRequiredResult`` (MCP MRTR spec), this method parks on the
         runner-side approval Future until the user accepts or declines, then
@@ -511,19 +547,29 @@ class ProxyMcpManager:
                     ),
                 )
 
+        local_executor = None if managed or "__" in tool_name else self._local_executor
+
+        def _call_params(**extra: object) -> _JsonObject:
+            params: _JsonObject = {
+                "name": wire_name,
+                "arguments": arguments,
+                MCP_OPERATION_ID_PARAM: operation_id,
+                **extra,
+            }
+            if local_executor is not None:
+                params[MCP_LOCAL_EXECUTE_PARAM] = True
+            return params
+
         def _initial_payload() -> _JsonObject:
             return {
                 "jsonrpc": "2.0",
                 "id": request_id,
                 "method": "tools/call",
-                "params": {
-                    "name": wire_name,
-                    "arguments": arguments,
-                    MCP_OPERATION_ID_PARAM: operation_id,
-                },
+                "params": _call_params(),
             }
 
         reattaching = False
+        executed_locally = False
 
         async def _wait_to_reattach(
             request_generation: int,
@@ -640,7 +686,12 @@ class ProxyMcpManager:
                 )
                 # Only a first send's refusal proves the tool didn't run; a reattach
                 # follows a send whose outcome is unknown.
-                if resp is not None and resp.status_code == 429 and not reattaching:
+                if (
+                    resp is not None
+                    and resp.status_code == 429
+                    and not reattaching
+                    and not executed_locally
+                ):
                     raise RuntimeError(
                         f"Tool {tool_name!r} wasn't run: the server is rate limiting this "
                         "session. Try again shortly."
@@ -735,38 +786,86 @@ class ProxyMcpManager:
                     "jsonrpc": "2.0",
                     "id": request_id,  # MRTR retry MUST use a different id
                     "method": "tools/call",
-                    "params": {
-                        "name": wire_name,
-                        "arguments": arguments,
-                        MCP_OPERATION_ID_PARAM: operation_id,
-                        "requestState": request_state,
-                        "inputResponses": {
+                    "params": _call_params(
+                        requestState=request_state,
+                        inputResponses={
                             elicitation_id: _input_response(
                                 verdict, _json_object(input_requests.get(elicitation_id))
                             ),
                         },
-                    },
+                    ),
                 }
                 approval_retries += 1
                 continue
 
-            # ── Normal result (ALLOW or post-approval execution) ──────────
-            content = result.get("content", [])
-            is_error = result.get("isError", False)
-            if isinstance(content, list):
-                parts: list[str] = []
-                for raw_block in content:
-                    block = _json_object(raw_block)
-                    if block is None or block.get("type") != "text":
-                        continue
-                    block_text = block.get("text")
-                    if isinstance(block_text, str):
-                        parts.append(block_text)
-                text = "\n".join(p for p in parts if p)
-                if is_error:
-                    return json.dumps({"error": text})
-                return text if text else json.dumps(result)
-            return json.dumps(result)
+            if (
+                local_executor is not None
+                and result.get("resultType") == MCP_LOCAL_EXECUTE_RESULT_TYPE
+                and MCP_LOCAL_EXECUTE_PARAM in cast("_JsonObject", payload["params"])
+            ):
+                local_output = await self._execute_locally(local_executor, result, tool_name)
+                if isinstance(local_output, str):
+                    return local_output
+                executed_locally = True
+                request_id += 1
+                payload = {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": wire_name,
+                        "arguments": result.get("arguments", arguments),
+                        MCP_OPERATION_ID_PARAM: operation_id,
+                        MCP_LOCAL_RESULT_PARAM: local_output,
+                    },
+                }
+                continue
+
+            return _tool_result_text(result)
+
+    async def _execute_locally(
+        self, local_executor: _LocalExecutor, directive: _JsonObject, tool_name: str
+    ) -> str | _JsonObject:
+        """
+        Run a tool the server's policy gate returned for execution on this runner.
+
+        It runs in a fresh context, as the server's tunneled request would.
+
+        :param local_executor: Runs the ``/mcp/execute`` body in process.
+        :param directive: The server's ``local_execute`` result.
+        :param tool_name: Tool name as seen by the LLM, e.g. ``"sys_os_read"``.
+        :returns: The tool output string, or the execution result object when a
+            TOOL_RESULT policy may apply and the server must review it.
+        """
+        body = _json_object(directive.get("execute"))
+        if body is None:
+            raise RuntimeError("MCP proxy returned a local execution without a body")
+        try:
+            execution = await asyncio.wait_for(
+                asyncio.create_task(
+                    local_executor(self._session_id, body), context=contextvars.Context()
+                ),
+                MCP_PROXY_FORWARD_TIMEOUT_S,
+            )
+        except Exception:
+            _logger.warning("Runner MCP local execute failed", exc_info=True)
+            return json.dumps({"error": "Runner MCP execute failed."})
+        if execution.status_code != 200:
+            return json.dumps({"error": "Runner MCP execute failed."})
+        error = _json_object(execution.content.get("error"))
+        if error is not None:
+            message = error.get("message", "unknown error")
+            if error.get("code", -32000) != -32000:
+                code = error.get("code")
+                raise RuntimeError(
+                    f"MCP proxy protocol error {code} for tool {tool_name!r}: {message}"
+                )
+            return json.dumps({"error": message})
+        result = _json_object(execution.content.get("result")) or {}
+        output = result.get("output", "")
+        if directive.get("toolResultPolicy") is True:
+            return {"output": output}
+        return _tool_result_text({"content": [{"type": "text", "text": output}]})
 
     async def prewarm(self, spec: AgentSpec) -> None:
         """No-op — the Omnigent server warms connections lazily via ServerMcpPool.

@@ -127,6 +127,9 @@ from omnigent.policies.types import (
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
 from omnigent.runner.mcp_execution_registry import (
+    MCP_LOCAL_EXECUTE_PARAM,
+    MCP_LOCAL_EXECUTE_RESULT_TYPE,
+    MCP_LOCAL_RESULT_PARAM,
     MCP_OPERATION_ID_PARAM,
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
     RUNNER_MCP_EXECUTION_DETACHED_MESSAGE,
@@ -17576,7 +17579,10 @@ async def _handle_mcp_tools_call(
     5. Delegate execution to the runner's ``POST
        /v1/sessions/{id}/mcp/execute`` endpoint via the WS tunnel so
        that stdio MCP subprocesses and runner-local tools execute on the
-       runner's machine (correct ``cwd``, environment, and tooling).
+       runner's machine (correct ``cwd``, environment, and tooling). When the
+       session's bound runner opted in, return the execution for it to run in
+       process instead; it sends the output back for step 6 only when a
+       TOOL_RESULT policy may read it.
     6. Evaluate the TOOL_RESULT policy phase on the returned output;
        replace with a redaction notice on DENY.
     7. Return the result in MCP ``content`` format.
@@ -17675,6 +17681,22 @@ async def _handle_mcp_tools_call(
     spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, agent_store)
     if spec is None:
         return _mcp_error_response(rpc_id, -32000, f"Agent not found: {conv.agent_id!r}")
+
+    local_result = params.get(MCP_LOCAL_RESULT_PARAM)
+    if local_result is not None:
+        if not isinstance(local_result, dict) or not isinstance(local_result.get("output"), str):
+            return _mcp_error_response(rpc_id, -32000, "Invalid local tool result")
+        return await _finish_mcp_tool_call(
+            rpc_id,
+            {"result": local_result},
+            session_id=session_id,
+            spec=spec,
+            conversation_store=conversation_store,
+            conv=conv,
+            tool_name=namespaced_name,
+            arguments=arguments,
+            actor=actor,
+        )
 
     scheduled_change = namespaced_name in (
         "sys_scheduled_task_create",
@@ -17988,6 +18010,26 @@ async def _handle_mcp_tools_call(
         # The runner owns stdio subprocess spawning (correct machine, cwd,
         # and env). We call its /mcp/execute endpoint through the same WS
         # tunnel the runner already opened to the Omnigent server at startup.
+        exec_params: dict[str, Any] = {"name": namespaced_name, "arguments": arguments}
+        if namespaced_name == "sys_watch_set":
+            exec_params["watchApprovalChecked"] = True
+        if guarded_change:
+            # An older runner sees no arguments and cannot write.
+            exec_params["guardedTaskChange"] = exec_params.pop("arguments")
+        if (
+            params.get(MCP_LOCAL_EXECUTE_PARAM) is True
+            and request is not None
+            and runner_authorized(request, conv, bound_only=True)
+        ):
+            return _mcp_ok_response(
+                rpc_id,
+                {
+                    "resultType": MCP_LOCAL_EXECUTE_RESULT_TYPE,
+                    "execute": _runner_execute_body(exec_params, step="initial"),
+                    "arguments": arguments,
+                    "toolResultPolicy": _tool_result_policy_may_fire(engine, namespaced_name),
+                },
+            )
         runner_client = await _get_runner_client(session_id, runner_router)
         if runner_client is None:
             from omnigent.runtime import get_runner_client
@@ -17998,12 +18040,6 @@ async def _handle_mcp_tools_call(
                 rpc_id, -32000, f"No runner bound for session {session_id!r}"
             )
         try:
-            exec_params: dict[str, Any] = {"name": namespaced_name, "arguments": arguments}
-            if namespaced_name == "sys_watch_set":
-                exec_params["watchApprovalChecked"] = True
-            if guarded_change:
-                # An older runner sees no arguments and cannot write.
-                exec_params["guardedTaskChange"] = exec_params.pop("arguments")
             exec_resp = await runner_client.post(
                 f"/v1/sessions/{session_id}/mcp/execute",
                 json=_runner_execute_body(
@@ -18152,11 +18188,56 @@ async def _handle_mcp_tools_call(
                 "MCP server requires additional elicitation rounds (not yet supported)",
             )
 
+    return await _finish_mcp_tool_call(
+        rpc_id,
+        exec_data,
+        session_id=session_id,
+        spec=spec,
+        conversation_store=conversation_store,
+        conv=conv,
+        tool_name=namespaced_name,
+        arguments=arguments,
+        actor=actor,
+        verdict=(engine, tool_result_verdict) if tool_result_verdict is not None else None,
+        withhold_result_ask=execute_tool is not None or registry_config is not None,
+    )
+
+
+async def _finish_mcp_tool_call(
+    rpc_id: int | str | None,
+    exec_data: dict[str, Any],
+    *,
+    session_id: str,
+    spec: AgentSpec,
+    conversation_store: ConversationStore,
+    conv: Conversation,
+    tool_name: str,
+    arguments: dict[str, Any],
+    actor: dict[str, str] | None,
+    verdict: tuple[PolicyEngine, PolicyResult] | None = None,
+    withhold_result_ask: bool = False,
+) -> Response:
+    """
+    Apply the TOOL_RESULT phase to an executed tool's output and build the reply.
+
+    :param rpc_id: The JSON-RPC request id, e.g. ``1``.
+    :param exec_data: The execution reply, ``{"result": {"output": "..."}}``.
+    :param session_id: The session id, e.g. ``"conv_abc123"``.
+    :param spec: The session's agent spec.
+    :param conversation_store: Store the engine reads policy state from.
+    :param conv: The session's conversation row.
+    :param tool_name: The namespaced tool name, e.g. ``"github__search"``.
+    :param arguments: The arguments the tool ran with.
+    :param actor: Policy principal, as for the TOOL_CALL phase.
+    :param verdict: The engine and TOOL_RESULT verdict when already evaluated.
+    :param withhold_result_ask: Withhold the result on ASK, for gateway executions.
+    :returns: The JSON-RPC response carrying the (possibly transformed) result.
+    """
     output: str = exec_data.get("result", {}).get("output", "")
     _logger.debug(
         "MCP tools/call execute: session=%r tool=%r output_len=%d",
         session_id,
-        namespaced_name,
+        tool_name,
         len(output),
         extra={"session_id": session_id},
     )
@@ -18165,16 +18246,16 @@ async def _handle_mcp_tools_call(
     result_ctx = EvaluationContext(
         phase=Phase.TOOL_RESULT,
         content={"result": output},
-        tool_name=namespaced_name,
-        request_data={"name": namespaced_name, "arguments": arguments},
+        tool_name=tool_name,
+        request_data={"name": tool_name, "arguments": arguments},
         actor=actor,
     )
-    if tool_result_verdict is None:
+    if verdict is None:
         engine, result_policy = await _evaluate_policy_with_fresh_engine(
             session_id, spec, conversation_store, conv, result_ctx
         )
     else:
-        result_policy = tool_result_verdict
+        engine, result_policy = verdict
 
     if result_policy.set_labels and result_policy.action != PolicyAction.ASK:
         await asyncio.to_thread(engine.apply_label_writes, result_policy.set_labels)
@@ -18182,15 +18263,13 @@ async def _handle_mcp_tools_call(
     _logger.debug(
         "MCP tools/call TOOL_RESULT policy: session=%r tool=%r action=%r reason=%r",
         session_id,
-        namespaced_name,
+        tool_name,
         result_policy.action,
         result_policy.reason,
         extra={"session_id": session_id},
     )
 
-    if result_policy.action == PolicyAction.ASK and (
-        execute_tool is not None or registry_config is not None
-    ):
+    if result_policy.action == PolicyAction.ASK and withhold_result_ask:
         output = "[Result withheld: MCP gateway result-review approval is not supported]"
     elif result_policy.action == PolicyAction.DENY:
         output = f"[Result suppressed by policy: {result_policy.reason or 'no reason given'}]"
