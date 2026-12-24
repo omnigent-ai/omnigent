@@ -80,6 +80,8 @@ _log = logging.getLogger(__name__)
 # can't drift if the set of fail-closed phases changes.
 FAIL_CLOSED_PHASES: tuple[str, ...] = ("PHASE_TOOL_CALL", "PHASE_REQUEST")
 
+LLM_POLICY_ALLOW_FIELD = "llm_policy_allow_seconds"
+
 
 def fails_closed(
     phase: str, data: Mapping[str, object], fail_closed_phases: tuple[str, ...]

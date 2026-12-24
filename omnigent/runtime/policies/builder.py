@@ -615,7 +615,7 @@ def policy_build_needed(
 ) -> PolicyBuild:
     """Return which engine this evaluation needs, without building one.
 
-    Used as a fast-path guard in ``POST /policies/evaluate`` to skip the engine
+    Used as a fast-path guard by the server's policy evaluations to skip the engine
     build (and its conversation-store reads for labels, state, usage and the spawn
     tree) when nothing would fire, and to skip the spawn-tree read when only a Pi
     ``ask`` guard would. Reads from the same caches as :func:`build_policy_engine`,
@@ -635,7 +635,8 @@ def policy_build_needed(
         also names the root whose session policies a sub-agent inherits, so
         pass a row read in the current request.
     :param native_tool_hook: Whether the event is the native CLI's own tool call, as
-        on ``POST /policies/evaluate``; a Pi session in ``ask`` mode asks for those.
+        on ``POST /policies/evaluate``; a Pi session in ``ask`` mode asks for those
+        and, on every other path, for its guarded bridged tools.
     :returns: :attr:`PolicyBuild.NONE` when the engine would have no policy that
         fires, :attr:`PolicyBuild.GUARDS` when only the Pi ``ask`` guard would, else
         :attr:`PolicyBuild.FULL`.
@@ -672,9 +673,8 @@ def policy_build_needed(
     ):
         return PolicyBuild.FULL
     if (
-        native_tool_hook
-        and phase == Phase.TOOL_CALL
-        and tool_name not in PI_NATIVE_NO_ASK_TOOLS
+        phase == Phase.TOOL_CALL
+        and (not native_tool_hook or tool_name not in PI_NATIVE_NO_ASK_TOOLS)
         and asks_before_pi_changes(spec, conversation)
     ):
         return PolicyBuild.GUARDS
@@ -2462,6 +2462,25 @@ def policy_specs_cache_age(
         *(_SESSION_POLICY_SPECS_CACHE.get(session_id) for session_id in session_ids),
     )
     return max(_POLICY_SPECS_CACHE_TTL_S if entry is None else now - entry[1] for entry in entries)
+
+
+def policy_specs_cache_remaining(
+    conversation_id: str,
+    policy_store: PolicyStore | None,
+    root_conversation_id: str | None = None,
+) -> float:
+    """
+    Return how much longer a session's no-policy answer stays as fresh as the caches.
+
+    :param conversation_id: The session, e.g. ``"conv_abc123"``.
+    :param policy_store: The policy store the answer read.
+    :param root_conversation_id: The session's tree root, e.g. ``"conv_root"``.
+    :returns: Seconds until the oldest policy list behind the answer expires,
+        e.g. ``17.5``; zero or less once one has.
+    """
+    return _POLICY_SPECS_CACHE_TTL_S - policy_specs_cache_age(
+        conversation_id, policy_store, root_conversation_id
+    )
 
 
 def _stored_policy_to_spec(policy: StoredPolicy) -> PolicySpec:

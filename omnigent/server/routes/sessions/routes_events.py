@@ -5307,6 +5307,7 @@ def register_events_routes(
             factory=factory,
             factory_live=factory_live,
             factory_project=factory_project,
+            agent=_agent,
             # Runner posts (sub-agent wake notices) are runtime status, not a person's message.
             sender_context=bool(factory_live),
         )

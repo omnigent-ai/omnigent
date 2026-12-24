@@ -98,6 +98,7 @@ from omnigent.native.permission_modes import (
     PERMISSION_LAUNCH_ARGS,
     genie_session_permission_mode,
 )
+from omnigent.policies.types import LLM_POLICY_ALLOW_FIELD
 from omnigent.process_logging import data_dir
 from omnigent.runner import native as _native
 from omnigent.runner import pending_approvals, pr_reports
@@ -193,7 +194,10 @@ from omnigent.runner.native import (
 from omnigent.runner.native import orchestration as _native_runtime
 from omnigent.runner.native.interrupt import NativeInterruptRunner
 from omnigent.runner.native_controls import build_native_controls
-from omnigent.runner.policy_proxy import _evaluate_policy_via_omnigent
+from omnigent.runner.policy_proxy import (
+    _evaluate_policy_via_omnigent,
+    set_llm_policy_allow_window,
+)
 from omnigent.runner.proxy_mcp_manager import McpTurnContext, ProxyMcpManager
 from omnigent.runner.resource_registry import (
     SessionResourceRegistry,
@@ -7981,6 +7985,8 @@ def create_runner_app(
             "model": msg_body.get("model", ""),
             FACTORY_ROLE_AUTOMATION_KEY: msg_body.get(FACTORY_ROLE_AUTOMATION_KEY) is True,
         }
+        if LLM_POLICY_ALLOW_FIELD in msg_body:
+            harness_body[LLM_POLICY_ALLOW_FIELD] = msg_body[LLM_POLICY_ALLOW_FIELD]
         _authorized_shell = msg_body.get("authorized_native_shell_command")
         if isinstance(_authorized_shell, str):
             harness_body["authorized_native_shell_command"] = _authorized_shell
@@ -8317,6 +8323,7 @@ def create_runner_app(
     ) -> Response:
         # An older server's turn cannot reuse a previous server's delegation.
         _turn_automation_delegation[conv_id] = body.get(FACTORY_ROLE_AUTOMATION_KEY) is True
+        set_llm_policy_allow_window(conv_id, body.get(LLM_POLICY_ALLOW_FIELD))
         stream_turn_epoch = _turn_bind_epoch.get(conv_id, 0)
 
         async def failed_spec_stream(error_type: str, message: str) -> AsyncIterator[bytes]:

@@ -875,8 +875,8 @@ async def test_the_lead_links_and_replaces_the_owners_published_space_and_the_ca
             r" AND conversations\.id = \S+"
         )
         assert reads(row) == 4, statements
-        assert reads(r"FROM omnigent_conversation_metadata") == 6
-        assert reads(r"FROM conversation_labels") == 6
+        assert reads(r"FROM omnigent_conversation_metadata") == 4
+        assert reads(r"FROM conversation_labels") == 4
         # The gateway gate, the caller and the locked write: authorizing reads no more.
         assert reads(r"\bFROM projects\b") == 3
         # One bounded project-share scan gates linking; session grants still enforce privacy.

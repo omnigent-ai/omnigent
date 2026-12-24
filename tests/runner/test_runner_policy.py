@@ -350,6 +350,23 @@ async def test_success_deny_verdict_passed_through() -> None:
     assert verdict["reason"] == "blocked"
 
 
+async def test_llm_phases_skip_the_server_only_inside_the_allow_window() -> None:
+    """Inside the server-granted window only LLM phases allow without asking the server."""
+    server = _StatusServerClient(200, {"result": "POLICY_ACTION_DENY", "reason": "blocked"})
+    policy_proxy.set_llm_policy_allow_window("conv_test", 30)
+    try:
+        assert (await _run(server, "PHASE_LLM_REQUEST"))["action"] == "POLICY_ACTION_ALLOW"
+        assert (await _run(server, "PHASE_LLM_RESPONSE"))["action"] == "POLICY_ACTION_ALLOW"
+        assert (await _run(server, "PHASE_TOOL_CALL"))["action"] == "POLICY_ACTION_DENY"
+        policy_proxy.clear_llm_policy_allow_windows()
+        assert (await _run(server, "PHASE_LLM_REQUEST"))["action"] == "POLICY_ACTION_DENY"
+        policy_proxy.set_llm_policy_allow_window("conv_test", 30)
+        policy_proxy.set_llm_policy_allow_window("conv_test", None)
+        assert (await _run(server, "PHASE_LLM_REQUEST"))["action"] == "POLICY_ACTION_DENY"
+    finally:
+        policy_proxy.clear_llm_policy_allow_windows()
+
+
 # ── Rate limits ──────────────────────────────────────────────────────────
 
 
