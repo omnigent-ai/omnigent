@@ -798,6 +798,42 @@ export function listTicketOwnerCandidates(
   return request(projectPath(projectId, `/tickets/owner-candidates${query({ after, limit: 50 })}`));
 }
 
+export interface FactoryTemplatePreview {
+  changes: string[];
+  conflicts: string[];
+  revision: string;
+}
+
+export function exportFactoryTemplate(projectId: string): Promise<unknown> {
+  return request(projectPath(projectId, "/factory/template"));
+}
+
+// Keep the exact JSON for the server's duplicate-key checks and the confirmed revision.
+export function previewFactoryTemplate(
+  projectId: string,
+  body: string,
+): Promise<FactoryTemplatePreview> {
+  return request(projectPath(projectId, "/factory/template/preview"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body,
+    retryRateLimited: true,
+  });
+}
+
+export function importFactoryTemplate(
+  projectId: string,
+  body: string,
+  revision: string,
+): Promise<FactoryTemplatePreview> {
+  return request(projectPath(projectId, "/factory/template"), {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", "If-Match": revision },
+    body,
+    retryRateLimited: true,
+  });
+}
+
 export function getFactorySettings(projectId: string): Promise<FactorySettings> {
   return request(
     projectPath(projectId, "/factory"),
