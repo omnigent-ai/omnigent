@@ -557,11 +557,13 @@ class FunctionCallOutputData(BaseModel):
         e.g. ``"call_abc123"``.
     :param output: The tool's string result.
     :param subagent_return_id: Native task id of an explicitly completed child.
+    :param cancelled: Whether the tool was interrupted before completing.
     """
 
     call_id: str
     output: str
     subagent_return_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    cancelled: bool | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ErrorData(BaseModel):

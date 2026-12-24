@@ -163,7 +163,6 @@ import {
   insertNewRowsIntoPages,
   markRecentlyCreated,
   overlayTitleIntoCaches,
-  PROJECT_LABEL_KEY,
   removeIdsFromPages,
   type ConversationsInfiniteData,
 } from "@/lib/sessionListCache";
@@ -232,7 +231,7 @@ import {
   resolveSessionHost,
   subscribeIdentity,
 } from "@/lib/identity";
-import { isDatabricksWorkspace, isHostRoutingEnabled } from "@/lib/host";
+import { isDatabricksWorkspace, isHostRoutingEnabled, withHostBackgroundTask } from "@/lib/host";
 // Routing-free emit primitive (not "@/lib/analytics", which pulls in useLocation
 // and would form a routing↔store import cycle).
 import { emitInteractionPhase, startTimedInteraction } from "@/lib/analyticsEmit";
@@ -374,7 +373,7 @@ function unlessAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Pr
  * disables per-row mutations until it's rekeyed to the real id.
  */
 export interface LocalConversationProject {
-  id: string | null;
+  id: string;
   name: string;
 }
 
@@ -390,7 +389,7 @@ function makeConvRow(
     title: null,
     created_at: now,
     updated_at: now,
-    labels: project?.id === null ? { [PROJECT_LABEL_KEY]: project.name } : {},
+    labels: {},
     permission_level: null,
     ...(project?.id ? { project_id: project.id } : {}),
     ...(provisional ? { provisional: true } : {}),
@@ -7040,9 +7039,9 @@ async function bindStream(
   // snapshot so any no-longer-pending card flips to resolved. Removed when
   // the stream unbinds (abort), so it never leaks across conversations.
   if (typeof document !== "undefined") {
-    const onVisible = (): void => {
+    const onVisible = withHostBackgroundTask("focus_refresh", (): void => {
       if (document.visibilityState === "visible") void reconcilePendingElicitations(id);
-    };
+    });
     document.addEventListener("visibilitychange", onVisible);
     controller.signal.addEventListener("abort", () => {
       document.removeEventListener("visibilitychange", onVisible);
@@ -8589,9 +8588,11 @@ export async function startStreamPump(
       statusReconcileInFlight = false;
     });
   };
+  // The catch-up when a paused tab is shown again is a focus refresh, not a tick.
   const stopStatusReconcile = startVisibleInterval(
-    runGuardedStatusReconcile,
+    withHostBackgroundTask("poll", runGuardedStatusReconcile),
     ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS,
+    withHostBackgroundTask("focus_refresh", runGuardedStatusReconcile),
   );
   // Pending post-reconnect catch-up timers. Tracked so each reconnect cancels
   // the previous burst before scheduling a new one — otherwise recurring

@@ -230,6 +230,8 @@ DOC_KINDS: dict[str, DocKind] = {
     "line_stats": DocKind(code=104, cap=5_000, key=key_format(GIT_SHA)),
     # The project counter enforces one binding in the channel claim transaction.
     "slack_binding": DocKind(code=105, cap=1, key=key_format(ID)),
+    # Room for multiple scopes per provider while bounding project watcher inventory.
+    "connection_rule": DocKind(code=122, cap=100, key=key_format(ID)),
     # Binding, then the thread's Slack timestamp.
     "slack_thread": DocKind(code=106, cap=10_000, key=key_format(ID, SLACK_TS), ttl_days=30),
     # Two documents per reply, enough for 20 replies an hour over 30 days.

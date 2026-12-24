@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from typing import TYPE_CHECKING
 
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
@@ -10,7 +10,7 @@ from omnigent.host.frames import CAP_MCP_REGISTRY, CAP_TCP_EGRESS
 from omnigent.inner.datamodel import OSEnvSpec
 
 if TYPE_CHECKING:
-    from omnigent.entities import Conversation
+    from omnigent.entities import Agent, Conversation
     from omnigent.runner.routing import RunnerRouter
     from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
     from omnigent.runtime.agent_cache import AgentCache
@@ -83,11 +83,19 @@ def require_session_runtime_support(
     component: str,
     agent_store: AgentStore,
     agent_cache: AgentCache,
+    agents_by_id: Mapping[str, Agent] | None = None,
 ) -> None:
-    """Check a saved bundle before launching or initializing its runtime."""
+    """Check a saved bundle before launching or initializing its runtime.
+
+    :param agents_by_id: Already-read agents; an empty mapping records a missing row.
+    """
     if {CAP_MCP_REGISTRY, CAP_TCP_EGRESS}.issubset(capabilities) or conversation.agent_id is None:
         return
-    agent = agent_store.get(conversation.agent_id)
+    agent = (
+        agents_by_id.get(conversation.agent_id)
+        if agents_by_id is not None
+        else agent_store.get(conversation.agent_id)
+    )
     if agent is None:
         return
     try:

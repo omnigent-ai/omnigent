@@ -40,6 +40,7 @@ import type {
 import {
   setOmnigentHostConfig,
   type OmnigentAnalyticsEvent,
+  type OmnigentBackgroundTaskKind,
   type OmnigentInteractionKind,
 } from "@/lib/host";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
@@ -7241,6 +7242,21 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       });
     };
     seedSession(id, []);
+    // The host task each status reconcile runs in, to tell a timer tick from the shown-tab catch-up.
+    let currentTask: OmnigentBackgroundTaskKind | null = null;
+    const statusTasks: (OmnigentBackgroundTaskKind | null)[] = [];
+    setOmnigentHostConfig({
+      runBackgroundTask: (kind, task) => {
+        const previousTask = currentTask;
+        currentTask = kind;
+        try {
+          task();
+        } finally {
+          currentTask = previousTask;
+        }
+      },
+    });
+    onTestFinished(() => setOmnigentHostConfig({}));
     const sinks = routeStreamOpens();
     const route = fetchMock.getMockImplementation()!;
     let resolveInfo!: (response: Response) => void;
@@ -7249,6 +7265,8 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     });
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (new URL(url, "http://test").pathname === `/v1/sessions/${id}`)
+        statusTasks.push(currentTask);
       if (url === "/v1/info")
         return deferred
           ? infoResponse
@@ -7317,6 +7335,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       expect(fetchMock.mock.calls.filter(([url]) => String(url) === "/v1/info")).toHaveLength(1);
     }
     const before = counts();
+    statusTasks.length = 0;
     await act(async () => {
       await advanceWithHeartbeats(() => sinks.at(-1)!, 75_000);
     });
@@ -7327,11 +7346,15 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     expect(counts().map((count, index) => count - before[index])).toEqual(
       reducedPolling ? [1, 1, 1] : [7, 1, 6],
     );
+    // A paused tab's catch-up on being shown is a focus refresh; a tick that keeps running is a poll.
+    expect(statusTasks).toEqual([reducedPolling ? "focus_refresh" : "poll"]);
     const caughtUp = counts();
+    statusTasks.length = 0;
     await act(async () => {
       await advanceWithHeartbeats(() => sinks.at(-1)!, 60_000);
     });
     expect(counts().map((count, index) => count - caughtUp[index])).toEqual([6, 1, 6]);
+    expect(statusTasks).toEqual(["poll"]);
   };
   it.each([true, false])(
     "uses the hidden-tab polling policy with reduced_ui_polling=%s",
@@ -9018,6 +9041,53 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     expect(bound.get().sessionStatus).toBe("idle");
     expect(useChatStore.getState().sessionStatus).toBe("idle");
 
+    controller.abort();
+    await drainAsync(2);
+    await loop;
+  });
+
+  it("runs the active-session status reconcile tick as a poll host task", async () => {
+    seedSession("conv_status_poll_host", []);
+    const sink = pushableStream();
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/sessions/conv_status_poll_host/stream") {
+        init?.signal?.addEventListener("abort", () =>
+          sink.error(new DOMException("aborted", "AbortError")),
+        );
+        return mockResponse(null, { bodyStream: sink.stream });
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const kinds: string[] = [];
+    setOmnigentHostConfig({
+      runBackgroundTask: (kind, task) => {
+        kinds.push(kind);
+        task();
+      },
+    });
+    onTestFinished(() => setOmnigentHostConfig({}));
+    const controller = new AbortController();
+    const bound = bindConversationForTest("conv_status_poll_host", {
+      abortController: controller,
+      sessionStatus: "running",
+      status: "idle",
+      activeResponse: {
+        responseId: "resp_status_poll",
+        state: "completed",
+        error: null,
+        completedAt: Date.now(),
+      },
+    });
+
+    const loop = startStreamPump("conv_status_poll_host", controller, bound.set, bound.get);
+    await drainAsync();
+    expect(kinds).toEqual([]);
+
+    await advanceWithHeartbeats(sink, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
+    await drainAsync();
+
+    expect(kinds).toEqual(["poll"]);
     controller.abort();
     await drainAsync(2);
     await loop;

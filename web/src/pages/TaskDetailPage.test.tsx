@@ -475,6 +475,7 @@ describe("header, prompt, configuration", () => {
     renderPage();
     openConfiguration();
     expect(screen.getByTestId("task-detail-title")).toHaveTextContent("Nightly triage");
+    expect(document.title).toBe("Nightly triage · Automations");
     expect(screen.getByTestId("task-detail-prompt")).toHaveTextContent(
       "Triage the inbox and summarize.",
     );
@@ -650,6 +651,7 @@ describe("loading / not-found states", () => {
     setTask(undefined, { isLoading: true });
     renderPage();
     expect(screen.getByTestId("task-detail-loading")).toBeInTheDocument();
+    expect(document.title).toBe("Automations");
   });
 
   it("renders a friendly not-found with a back link when the task 404s", () => {

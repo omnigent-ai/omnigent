@@ -1559,6 +1559,15 @@ class ElicitationResult(BaseModel):
 # ── Sessions (/v1/sessions) ────────────────────────────────────
 
 
+class ChildQuestionWake(BaseModel):
+    """The parent reservation and deadline a runner is trying to announce."""
+
+    conversation_id: str = Field(min_length=1, max_length=128)
+    elicitation_id: str = Field(min_length=1, max_length=256)
+    generation: str = Field(min_length=1, max_length=128)
+    expires_at: float = Field(allow_inf_nan=False)
+
+
 class SessionEventInput(BaseModel):
     """
     A single client-submitted event/input item for a session.
@@ -1592,6 +1601,7 @@ class SessionEventInput(BaseModel):
         originated events that are triggered by a prior human turn.
     :param workflow_run_id: Optional plan-entry ID limiting a user message to
         that workflow run. A superseded run is rejected with HTTP 409.
+    :param question_wake: Optional identity limiting a runner wake to a live child question.
     """
 
     type: str
@@ -1603,6 +1613,9 @@ class SessionEventInput(BaseModel):
     tools: list[dict[str, Any]] | None = None
     created_by: str | None = None
     workflow_run_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    question_wake: ChildQuestionWake | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("data")
     @classmethod
@@ -2489,6 +2502,10 @@ class SessionResponse(BaseModel):
         still reads ``"running"`` then, so older clients keep treating the run
         as unfinished; clients that know this field show the session as
         waiting, with its composer free. ``None`` otherwise.
+    :param waiting: ``True`` while the session's turn has ended but it waits on
+        background work, such as sub-agents or workers it started. :attr:`status`
+        still reads ``"running"`` then; clients that know this field treat the
+        turn as finished, so the composer is free. ``False`` otherwise.
     :param background_task_count: Background shells (claude-native) still
         running as of the last status edge, so a reload re-shows "N shells
         still running" even though the session has settled to ``"idle"``.
@@ -2758,6 +2775,7 @@ class SessionResponse(BaseModel):
     agent_name: str | None = None
     status: Literal["idle", "running", "waiting", "failed"]
     background_agents: list[BackgroundTaskInfo] | None = None
+    waiting: bool = False
     background_task_count: int | None = None
     background_tasks: list[BackgroundTaskInfo] | None = None
     created_at: int
@@ -3226,6 +3244,17 @@ class SessionForkRequest(_SandboxProfileSelection):
         capability gate, label and ``409`` as a managed create's ``host_id``.
         ``None`` lets the server mint one. Only valid with
         ``host_type: "managed"``.
+    :param continuation: The fork carries the source's conversation on rather
+        than starting a new one, as a rewind does. It is shared as the source is
+        (the source's grants, and its public access only where still allowed)
+        instead of with the creation defaults, and only the source's owner may ask.
+        A history of more than ``FORK_CONTINUATION_MAX_ITEMS`` items, or a source with more
+        than ``CONTINUATION_MAX_GRANTS`` grants, is refused with a 400 rather than copied in
+        part, and so is the field while ``GET /v1/info`` does not report
+        ``session_fork_continuation``. Mutually exclusive with ``side_chat``.
+    :param empty: With ``continuation``, the fork copies none of the source's items, as a
+        rewind to before the first prompt does; it is still shared as the source is.
+        Mutually exclusive with ``up_to_response_id``.
     :param workspace: Git repository URL (optionally ``#<branch>``) the
         server clones into the fork's sandbox as its working directory,
         e.g. ``"https://github.com/org/repo#release-1.2"``. **Omitting**
@@ -3259,8 +3288,19 @@ class SessionForkRequest(_SandboxProfileSelection):
     # it is hidden from the left sidebar (it surfaces only as a Workspace-rail
     # side-chat tab). It may share its parent's runner.
     side_chat: bool = False
+    continuation: bool = False
+    empty: bool = False
 
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="after")
+    def _check_empty_continuation(self) -> Self:
+        """Require ``empty`` to be a continuation with no response cutoff to name."""
+        if self.empty and not self.continuation:
+            raise ValueError("empty is only valid with continuation")
+        if self.empty and self.up_to_response_id is not None:
+            raise ValueError("empty cannot be combined with up_to_response_id")
+        return self
 
     @model_validator(mode="after")
     def _check_managed_fork_fields(self) -> Self:
@@ -3338,11 +3378,18 @@ class SessionManagedHostRequest(BaseModel):
         into the sandbox as the session's working directory, e.g.
         ``"https://github.com/org/repo#main"``; ``None`` gives the session
         an empty sandbox.
+    :param sandbox_profile_id: Sandbox profile for a session with no host and no
+        saved profile, such as an import; ``None`` takes the provider's default.
+        Only when ``GET /v1/info`` reports ``managed_host_sandbox_profile``.
+    :param sandbox_profile_revision: Revision the caller saw for
+        ``sandbox_profile_id``; a changed profile is refused with 409.
     """
 
     sandbox_provider: str | None = None
     host_id: str | None = None
     workspace: str | None = None
+    sandbox_profile_id: str | None = Field(default=None, min_length=1, max_length=64)
+    sandbox_profile_revision: str | None = Field(default=None, min_length=1, max_length=64)
 
     model_config = ConfigDict(extra="forbid")
 
@@ -4156,6 +4203,8 @@ class SessionListItem(BaseModel):
         when only the title matched.
     :param pull_request: The session's first linked pull request, or
         ``None`` when it has none.
+    :param additional_pull_request_numbers: Numbers of the other linked pull
+        requests, in display order, for finding sessions by PR number.
     :param pull_requests_synced: Whether the server has imported the session's
         PRs from its host, so a missing ``pull_request`` means "none" rather than
         "not known yet". ``None`` on servers without PR storage.
@@ -4202,6 +4251,7 @@ class SessionListItem(BaseModel):
     # GET.
     project_id: str | None = None
     pull_request: SessionPullRequestSummary | None = None
+    additional_pull_request_numbers: tuple[int, ...] | None = None
     pull_requests_synced: bool | None = None
 
 
@@ -5564,10 +5614,14 @@ class InjectionConsumedEvent(_SSEEventBase):
     :param injection_id: Correlation id the runner stamped on the
         forwarded injection, e.g. ``"inj_ab12cd34ef56"``. Matches the
         ``injection_id`` on the buffered message the runner drops.
+    :param delivery_unconfirmed: ``True`` when the harness may hold the
+        message but could not confirm it, so the runner tells the person to
+        check the native terminal instead of resending it.
     """
 
     type: Literal["injection.consumed"]
     injection_id: str
+    delivery_unconfirmed: bool = False
 
 
 class OutputFileDoneEvent(_SSEEventBase):
@@ -6792,12 +6846,14 @@ class SessionProjectSummary(BaseModel):
     :param name: Project display name.
     :param icon: Chosen emoji icon from ``config``, or ``None`` when unset.
     :param muted: Whether the owner muted the project's notifications.
+    :param factory_enabled: Whether the project's config enables Factory.
     """
 
     id: str
     name: str
     icon: str | None = None
     muted: bool = False
+    factory_enabled: bool = False
 
 
 class CreateProjectRequest(BaseModel):

@@ -211,7 +211,7 @@ jobs:
         if: steps.creds.outputs.available == 'true'
         uses: ./.github/actions/setup-uv
         with:
-          enable-cache: true
+          enable-cache: false
 
       - name: Install bubblewrap
         if: steps.creds.outputs.available == 'true'
@@ -219,13 +219,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y bubblewrap tmux
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-
-      - name: Cache virtualenv
-        if: steps.creds.outputs.available == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .venv
-          key: venv-${{ runner.os }}-${{ hashFiles('.python-version') }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('uv.toml') }}
 
       - name: Install dependencies
         if: steps.creds.outputs.available == 'true'

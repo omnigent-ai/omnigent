@@ -1,4 +1,4 @@
-"""Sign-off labels, who may give each, and the land gate they feed.
+"""Sign-off labels, who may give each, and their approval conditions.
 
 A sign-off is a label that lets a ticket go ahead:
 
@@ -9,8 +9,8 @@ A sign-off is a label that lets a ticket go ahead:
   for an owner or Manager, naming the commit reviewed.
 
 Adding a sign-off, or changing its value, gives it. Removing one needs only the
-access to edit labels, since it can only hold a ticket back. The labels that decide
-which sign-offs a ticket owes are guarded too: removing or changing ``risk`` needs
+access to edit labels, since it can only hold a ticket back. Approval filters do not change
+label permissions. Removing or changing ``risk`` needs
 what ``risk-ok`` needs, or the reviewer's session, and changing ``kind`` after filing
 needs a Manager in person, or the session of the router or the reviewer.
 """
@@ -19,17 +19,15 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
 from typing import Any
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller
-from omnigent.factory.stages import Stage
 from omnigent.factory.ticket_kinds import normalize_kind
 from omnigent.factory.work_rules import (
     ApprovalRule,
+    InvalidWorkRules,
     WorkRules,
-    default_work_rules,
     project_work_rules,
 )
 from omnigent.server.auth import LEVEL_MANAGE
@@ -68,20 +66,23 @@ def applies(
     values: Mapping[str, str],
     requested_by: str | None,
     owner: str | None,
+    stage_id: str,
 ) -> bool:
     """Match one approval once even when multiple conditions apply."""
     kind = normalize_kind(values.get(KIND_LABEL, ""))
     requesters = {"any", "owner" if requested_by == owner else "non_owner"}
     if is_outside_requester(requested_by):
         requesters.add("external")
-    return rule.enabled and any(
+    return any(
         (
             all(item.id != kind for item in rules.kinds)
             if condition.no_kind
             else not condition.kinds or kind in condition.kinds
         )
+        and (not condition.stages or stage_id in condition.stages)
         and condition.requester in requesters
         and (condition.risk is None or condition.risk == (RISK_LABEL in values))
+        and all(label.matches(values) for label in condition.labels or ())
         for condition in rule.when
     )
 
@@ -94,9 +95,9 @@ def current_decisions(
         return {}
     decisions = {}
     for rule in rules.approvals:
-        decision = payload.get("decisions", {}).get(rule.key)
+        decision = payload.get("decisions", {}).get(rule.id)
         if rule.approvers and decision and decision["revision"] == rule.approvers.revision:
-            decisions[rule.key] = decision
+            decisions[rule.id] = decision
     return decisions
 
 
@@ -105,22 +106,29 @@ def pending_sign_offs(
     *,
     requested_by: str | None,
     owner: str | None,
+    stage_id: str,
+    previous_stage_id: str | None = None,
+    agent_ask: bool = True,
     settings: Mapping[str, Any] | None = None,
+    rules: WorkRules | InvalidWorkRules | None = None,
 ) -> list[str]:
-    """The sign-offs a ticket still owes, in :data:`GATE_LABELS` order."""
+    """Sign-offs still owed at either stage of a write, in :data:`SIGN_OFFS` order."""
     values = label_values(labels)
-    rules = project_work_rules(settings or {})
+    if rules is None:
+        rules = project_work_rules(settings or {})
     if not isinstance(rules, WorkRules):
-        rules = default_work_rules()
+        return [OWNER_OK_LABEL] if agent_ask and OWNER_OK_LABEL not in values else []
     required = {
-        rule.key
+        rule.id
         for rule in rules.approval_rules()
         if not rule.approvers
-        and rule.required
-        and applies(rules, rule, values, requested_by, owner)
+        and any(
+            applies(rules, rule, values, requested_by, owner, stage)
+            for stage in (stage_id, previous_stage_id)
+            if stage is not None
+        )
     }
-    # Landing blocks, review and commit matching never change a human ask's routing.
-    return [key for key in GATE_LABELS if key in required and key not in values]
+    return [key for key in SIGN_OFFS if key in required and key not in values]
 
 
 def _forbidden(message: str) -> OmnigentError:
@@ -154,7 +162,7 @@ def given_sign_offs(
         rules = project_work_rules(factory_settings(caller.project.config))
         if (not isinstance(rules, WorkRules) and APPROVAL_MEMBERSHIP in caller.project.config) or (
             isinstance(rules, WorkRules)
-            and any(rule.approvers and rule.key in given for rule in rules.approvals)
+            and any(rule.approvers and rule.id in given for rule in rules.approvals)
         ):
             raise _forbidden("Use the ticket approval action instead of adding a sign-off label")
     person = caller.source_session_id is None
@@ -191,93 +199,3 @@ def given_sign_offs(
                 code=ErrorCode.INVALID_INPUT,
             )
     return given
-
-
-@dataclass(frozen=True)
-class LandDecision:
-    """Whether a ticket may land, and every reason it may not."""
-
-    may_land: bool
-    reasons: tuple[str, ...]
-
-
-def land_gate(
-    labels: Iterable[Mapping[str, Any]],
-    *,
-    stage: Stage | None,
-    requested_by: str | None,
-    owner: str | None,
-    sha: str | None = None,
-    grants: Iterable[str] = (),
-    approval_event: Mapping[str, Any] | None = None,
-    membership: str | None = None,
-    settings: Mapping[str, Any] | None = None,
-) -> LandDecision:
-    """Whether a ticket with *labels*, in *stage*, may land commit *sha* (or its approved one).
-
-    Only the latest server-written ticket approval event can satisfy delegated rules.
-    """
-    values = label_values(labels)
-    approved = values.get(APPROVED_LABEL)
-    commit = sha or approved
-    reasons: list[str] = []
-    if stage is None:
-        reasons.append("The ticket's stage isn't one of the project's stages")
-    elif stage.is_complete:
-        reasons.append("The ticket is already complete")
-    if NEEDS_HUMAN_LABEL in values:
-        reasons.append(f"The ticket is waiting on a person ({NEEDS_HUMAN_LABEL})")
-    rules = project_work_rules(settings or {})
-    if not isinstance(rules, WorkRules):
-        return LandDecision(False, (*reasons, rules.error))
-    required = {
-        rule.key: rule.name
-        for rule in rules.approval_rules()
-        if rule.required and applies(rules, rule, values, requested_by, owner)
-    }
-    decisions = current_decisions(rules, membership, approval_event or {})
-    for rule in rules.approvals:
-        if rule.approvers and rule.key == APPROVED_LABEL:
-            commit = sha or decisions.get(APPROVED_LABEL, {}).get("sha")
-    for rule in rules.approvals:
-        if rule.approvers and rule.key in required:
-            decision = decisions.get(rule.key)
-            name = required.pop(rule.key)
-            if decision is None or (
-                rule.key in (APPROVED_LABEL, OWNER_OK_LABEL)
-                and (not commit or decision["sha"] != commit)
-            ):
-                reasons.append(f"Missing approval: {name}")
-    # Preserve the default diagnostic order and wording for existing projects.
-    if APPROVED_LABEL in required:
-        if not approved:
-            reasons.append(
-                f"It isn't approved: the reviewer or the owner sets {APPROVED_LABEL} "
-                "to the commit reviewed"
-            )
-        elif sha is not None and approved != sha:
-            reasons.append(f"{APPROVED_LABEL} names {approved[:12]}, not {sha[:12]}")
-    if RISK_OK_LABEL in required and RISK_OK_LABEL not in values and RISK_LABEL in values:
-        reasons.append(
-            f"It has {RISK_LABEL}: {values[RISK_LABEL]}; a Manager must add {RISK_OK_LABEL}"
-        )
-    granted = set(grants)
-    for key, name in required.items():
-        if key == APPROVED_LABEL or (key == RISK_OK_LABEL and RISK_LABEL in values):
-            continue
-        if key == OWNER_OK_LABEL:
-            if commit and values.get(key) == commit:
-                continue
-            if is_outside_requester(requested_by):
-                reasons.append(
-                    f"It came from outside the project ({requested_by}); the owner must set "
-                    f"{OWNER_OK_LABEL} to the commit that lands"
-                )
-                continue
-        elif key in (PRODUCT_OK_LABEL, RISK_OK_LABEL):
-            if key in values:
-                continue
-        elif key in granted:
-            continue
-        reasons.append(f"Missing approval: {name}")
-    return LandDecision(not reasons, tuple(reasons))
