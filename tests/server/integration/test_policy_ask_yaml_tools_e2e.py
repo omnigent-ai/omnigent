@@ -141,6 +141,34 @@ async def _drain_elicitation_id(
     raise AssertionError("subscribe loop ended without an elicitation event")
 
 
+async def _await_elicitation(
+    drain_task: asyncio.Task[str], post_task: asyncio.Task[httpx.Response], post_started: float
+) -> str:
+    try:
+        return await drain_task
+    except TimeoutError as exc:
+        elapsed = asyncio.get_running_loop().time() - post_started
+        frames: list[str] = []
+        current: Any = post_task.get_coro()
+        # The ASGI app runs in the POST task; its await chain distinguishes
+        # work before publication from waits after the event was published.
+        while current is not None:
+            frame = getattr(current, "cr_frame", None) or getattr(
+                current, "gi_frame", getattr(current, "ag_frame", None)
+            )
+            if frame is not None:
+                frames.append(
+                    f"{frame.f_code.co_filename}:{frame.f_lineno}:{frame.f_code.co_name}"
+                )
+            current = getattr(current, "cr_await", None) or getattr(
+                current, "gi_yieldfrom", getattr(current, "ag_await", None)
+            )
+        raise AssertionError(
+            f"Elicitation timed out {elapsed:.3f}s after POST start; "
+            f"POST done={post_task.done()}\n" + "\n".join(frames)
+        ) from exc
+
+
 # ── Test 1: ASK on INPUT from YAML -> approve ───────────
 
 
@@ -172,6 +200,7 @@ async def test_input_ask_yaml_approve(
 
         # POST the user message — this parks inside _evaluate_input_policy
         # until the ASK is resolved.
+        post_started = asyncio.get_running_loop().time()
         message_task = asyncio.create_task(
             client.post(
                 f"/v1/sessions/{session_id}/events",
@@ -186,7 +215,7 @@ async def test_input_ask_yaml_approve(
         )
 
         # Wait for the elicitation to appear on the stream.
-        elicitation_id = await drain_task
+        elicitation_id = await _await_elicitation(drain_task, message_task, post_started)
 
         # Also verify the elicitation appears in the session snapshot.
         snap = await client.get(f"/v1/sessions/{session_id}")
@@ -243,6 +272,7 @@ async def test_input_ask_yaml_refuse(
     try:
         await subscribed.wait()
 
+        post_started = asyncio.get_running_loop().time()
         message_task = asyncio.create_task(
             client.post(
                 f"/v1/sessions/{session_id}/events",
@@ -256,7 +286,7 @@ async def test_input_ask_yaml_refuse(
             )
         )
 
-        elicitation_id = await drain_task
+        elicitation_id = await _await_elicitation(drain_task, message_task, post_started)
 
         # Decline the elicitation.
         verdict = await client.post(
@@ -309,6 +339,7 @@ async def test_tool_call_ask_yaml_approve(
     try:
         await subscribed.wait()
 
+        post_started = asyncio.get_running_loop().time()
         evaluate_task = asyncio.create_task(
             client.post(
                 f"/v1/sessions/{session_id}/policies/evaluate",
@@ -316,7 +347,7 @@ async def test_tool_call_ask_yaml_approve(
             )
         )
 
-        elicitation_id = await drain_task
+        elicitation_id = await _await_elicitation(drain_task, evaluate_task, post_started)
 
         # Accept the tool call.
         verdict = await client.post(

@@ -61,6 +61,7 @@ from omnigent.db.envelope import (
     EnvelopeDecodeError,
     EnvelopeWorkspaceError,
 )
+from omnigent.debug_logging import debug_event
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.asks import ASK_EVENT, needs_human
 from omnigent.factory.assignees import ASSIGNEE_LABEL, assigned_identity
@@ -1055,7 +1056,13 @@ class FactoryNotifications:
                     _logger.info("Project %s used its session lookups this pass", project_id)
                     again = True
                 except SessionLookupUnavailableError:
-                    _logger.warning("Session lookup unavailable for project %s", project_id)
+                    _logger.warning(
+                        "Session lookup unavailable for project %s",
+                        project_id,
+                        extra=debug_event(
+                            "factory_session_lookup_unavailable", project_id=project_id
+                        ),
+                    )
                 except Exception as error:
                     # Skip this project's events for the pass; they stay pending for a later one.
                     _logger.exception(
