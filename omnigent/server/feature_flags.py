@@ -97,6 +97,7 @@ class Feature(StrEnum):
     SPACES = "spaces"
     SPACE_SHARING = "space_sharing"
     SPACE_OWNER_CACHE = "space_owner_cache"
+    SPACE_OPERATION_HISTORY = "space_operation_history"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
     REDUCED_UI_POLLING = "reduced_ui_polling"
     PULL_REQUESTS_V2 = "pull_requests_v2"
@@ -680,6 +681,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
+        feature=Feature.SPACE_OPERATION_HISTORY,
+        description=(
+            "Each new Space document revision lists the operations of the revisions before it, "
+            "so a write checks for a retry from the newest revision alone. Turn on only once "
+            "every server reads that list"
+        ),
+        owner="server",
+        review_by_release="0.36.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
         feature=Feature.SPACE_SHARING,
         description=(
             "Sharing spaces and their templates with people and groups. Off refuses new grants "
@@ -1161,6 +1174,15 @@ def bounded_store_reads_enabled() -> bool:
     existing SQL statements unchanged.
     """
     return _serving_feature_enabled(Feature.BOUNDED_STORE_READS)
+
+
+def space_operation_history_enabled() -> bool:
+    """
+    Whether a new Space document revision lists the operations of the revisions before it.
+
+    Read on each revision write; off, revisions are written exactly as before.
+    """
+    return _serving_feature_enabled(Feature.SPACE_OPERATION_HISTORY)
 
 
 def factory_ticket_activity_forward_enabled() -> bool:
