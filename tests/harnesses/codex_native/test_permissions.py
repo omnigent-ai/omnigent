@@ -572,6 +572,75 @@ async def test_timed_out_trust_card_does_not_promise_that_decline_blocks_trust(
 
     first, second = _cards(client)[:2]
     for card in (first, second):
-        assert "some may already be trusted" in card["message"]
-        assert "reject continues without trusting them" not in card["message"]
+        assert "may end up trusted whatever you choose" in card["message"]
+        assert "without trusting" not in card["message"]
     assert _trust_states(codex) == {"plugin": "trusted"}
+
+
+async def test_trust_write_that_lands_after_a_decline_was_announced_on_the_card(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A timed-out trust write can still land after the card is declined; the card warned so."""
+    monkeypatch.setattr(permissions, "_STARTUP_OBSERVATION_WINDOW_S", 0)
+    monkeypatch.setattr(permissions, "_RETRUST_TIMEOUT_S", 0.01)
+    landing = asyncio.Event()
+    codex = _FakeCodexClient(hooks=[], late_hooks=[_plugin_hook()], land_trust_after=landing)
+    codex.reveal_late_hooks()
+    terminal = HookReviewTerminal(HOOK_REVIEW_SCREEN)
+    client = _Client(httpx.Response(200, json={"action": "decline"}))
+
+    await run_hook_review_mirror_until(
+        terminal.answered.is_set,
+        client=client,  # type: ignore[arg-type]
+        session_id="conv_test",
+        terminal=terminal,  # type: ignore[arg-type]
+        poll_interval_s=0.01,
+        retrust=lambda: trust_plugin_codex_hooks(codex.request, cwd=_CWD),
+    )
+    assert _trust_states(codex) == {"plugin": "untrusted"}
+    landing.set()
+    await asyncio.gather(*codex._landings)
+
+    assert _trust_states(codex) == {"plugin": "trusted"}
+    (card,) = _cards(client)
+    assert "may end up trusted whatever you choose" in card["message"]
+    assert "Hooks from other sources are never trusted automatically" in card["message"]
+    assert "either way" in card["content_preview"]
+
+
+async def test_after_an_unfinished_trust_write_later_cards_keep_the_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once a trust write didn't finish, a later re-trust's count card still warns about it."""
+    monkeypatch.setattr(permissions, "_STARTUP_OBSERVATION_WINDOW_S", 0)
+    monkeypatch.setattr(permissions, "_RETRUST_TIMEOUT_S", 0.01)
+    codex = _FakeCodexClient(
+        hooks=[], late_hooks=[_plugin_hook()], flip_on_trust=False, stall_on_trust=True
+    )
+    codex.reveal_late_hooks()
+    terminal = HookReviewTerminal(HOOK_REVIEW_SCREEN)
+    client = _Client(httpx.Response(200, json={"action": "accept"}))
+
+    async def review_returns_after_the_approval() -> None:
+        await poll_until_async(lambda: any(url.endswith("/events") for url, _ in client.posts))
+        codex.stall_on_trust = False
+        terminal.selected_option = 1
+        terminal.screens = [HOOK_REVIEW_SCREEN]
+        terminal.pane_went_quiet()
+
+    reviewer = asyncio.create_task(review_returns_after_the_approval())
+    await run_hook_review_mirror_until(
+        lambda: len(_cards(client)) >= 2,
+        client=client,  # type: ignore[arg-type]
+        session_id="conv_test",
+        terminal=terminal,  # type: ignore[arg-type]
+        poll_interval_s=0.01,
+        retrust=lambda: trust_plugin_codex_hooks(codex.request, cwd=_CWD),
+    )
+    await reviewer
+
+    first, second = _cards(client)[:2]
+    assert "about 3 new or changed hooks" in first["message"]
+    assert "about 1 new or changed hook." in second["message"]
+    for card in (first, second):
+        assert "may end up trusted whatever you choose" in card["message"]

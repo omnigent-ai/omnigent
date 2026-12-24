@@ -121,13 +121,12 @@ def hook_review_card(
         return HookReviewCard(
             message=(
                 f"Codex needs a decision about {count}. Omnigent's trust request for plugin "
-                "hooks didn't finish, so some may already be trusted. Review the hook "
-                "definitions in the terminal before deciding. Approve trusts the listed hooks; "
-                "reject continues without trusting any that aren't already trusted."
+                "hooks didn't finish and may still complete, so plugin hooks may end up "
+                "trusted whatever you choose. Hooks from other sources are never trusted "
+                "automatically. Review the hook definitions in the terminal before deciding."
             ),
             content_preview=(
-                "Trust all and continue, or continue without trusting any hook "
-                "not already trusted."
+                "Trust all and continue, or continue. Plugin hooks may end up trusted either way."
             ),
         )
     return HookReviewCard(
@@ -437,6 +436,7 @@ async def supervise_codex_hook_review_mirror(
                 continue
 
             card: HookReviewCard | None = None
+            untrusted_count = prompt.hook_count
             already_answered = answered_without_card is not None and (
                 answered_without_card.same_review(prompt)
             )
@@ -456,11 +456,13 @@ async def supervise_codex_hook_review_mirror(
                 if still_untrusted is None:
                     trust_indeterminate = True
                 elif still_untrusted:
-                    card = hook_review_card(len(still_untrusted))
+                    untrusted_count = len(still_untrusted)
+                    if not trust_indeterminate:
+                        card = hook_review_card(untrusted_count)
             if card is None and trust_indeterminate:
                 # A timed-out write may still commit, so this card must not promise that
                 # declining prevents trust.
-                card = hook_review_card(prompt.hook_count, HookTrustStatus.INDETERMINATE)
+                card = hook_review_card(untrusted_count, HookTrustStatus.INDETERMINATE)
 
             # Only the terminal can end a review. A finished request (including a
             # failed key submission) must not mint a second card for this menu.

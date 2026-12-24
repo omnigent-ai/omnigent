@@ -140,6 +140,8 @@ class _FakeCodexClient:
     :param flip_on_trust: Whether a matching trusted_hash flips trust.
     :param stall_on_trust: Whether ``config/batchWrite`` commits trust and then
         never answers, as when the response is lost after the write lands.
+    :param land_trust_after: When set, ``config/batchWrite`` never answers and its
+        write lands only once this event is set, as a slow app-server does.
     :param late_hooks: Hook metadata that is not listed until
         :meth:`reveal_late_hooks`, e.g. a plugin hook that lands after startup.
     """
@@ -147,8 +149,22 @@ class _FakeCodexClient:
     hooks: list[dict[str, Any]]
     flip_on_trust: bool = True
     stall_on_trust: bool = False
+    land_trust_after: asyncio.Event | None = None
     late_hooks: list[dict[str, Any]] = field(default_factory=list)
     requests: list[_Req] = field(default_factory=list)
+
+    _landings: list[asyncio.Task[None]] = field(default_factory=list)
+
+    def _apply_trust(self, written: dict[str, Any]) -> None:
+        for hook in self.hooks:
+            update = written.get(hook["key"])
+            if update and update.get("trusted_hash") == hook["currentHash"]:
+                hook["trustStatus"] = "trusted"
+
+    async def _land_late(self, written: dict[str, Any]) -> None:
+        assert self.land_trust_after is not None
+        await self.land_trust_after.wait()
+        self._apply_trust(written)
 
     def reveal_late_hooks(self) -> None:
         """Make the late hooks listed, as a plugin refresh after startup does."""
@@ -169,12 +185,13 @@ class _FakeCodexClient:
             # A snapshot: a caller that kept an earlier response must not see later writes.
             return {"result": {"data": [{"cwd": _CWD, "hooks": copy.deepcopy(self.hooks)}]}}
         if method == "config/batchWrite":
+            written = params["edits"][0]["value"]
+            if self.land_trust_after is not None:
+                # The app-server owns the write, so cancelling the caller doesn't stop it.
+                self._landings.append(asyncio.create_task(self._land_late(written)))
+                await asyncio.Event().wait()
             if self.flip_on_trust:
-                written = params["edits"][0]["value"]
-                for hook in self.hooks:
-                    update = written.get(hook["key"])
-                    if update and update.get("trusted_hash") == hook["currentHash"]:
-                        hook["trustStatus"] = "trusted"
+                self._apply_trust(written)
             if self.stall_on_trust:
                 await asyncio.Event().wait()
             return {"result": {"status": "ok"}}
