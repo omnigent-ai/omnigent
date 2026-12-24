@@ -84,6 +84,9 @@ Additive fields:
   when auto-merge is off, else ``{merge_method, enabled_by, enabled_at}`` with
   ``merge_method`` ``"MERGE"``, ``"SQUASH"``, or ``"REBASE"``. Both are omitted
   when the provider or its CLI cannot report them.
+- ``pr`` may carry ``review_decision``, GitHub's ``reviewDecision`` (``"APPROVED"``,
+  ``"CHANGES_REQUESTED"`` or ``"REVIEW_REQUIRED"``), null when no review rule applies;
+  omitted when the provider or its CLI cannot report it.
 - A changed file's ``lines_added`` and ``lines_removed`` may be null.
 - Report lookup failures in ``warnings``. Mark incomplete checks/comments with
   ``checks.partial`` / ``comments_partial``; changed files use ``has_more`` or ``warning``.

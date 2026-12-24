@@ -256,7 +256,7 @@ function PlacementForm({
           <SelectTrigger aria-label="Role agent" className="w-full">
             <SelectValue />
           </SelectTrigger>
-          <SelectContent>
+          <SelectContent position="popper" side="bottom" align="start">
             <SelectItem value={KEEP_AGENT}>Keep the current agent</SelectItem>
             {agentChoices.map((item, index) => (
               <SelectItem key={JSON.stringify(item.choice)} value={String(index)}>
