@@ -377,16 +377,20 @@ async def test_a_slash_command_with_no_agent_is_refused_before_any_outcome(
     assert observer.activities == []
 
 
+@pytest.mark.parametrize("batched", [False, True], ids=["single", "batch"])
 @pytest.mark.parametrize("event_type", ["interrupt", "stop_session"])
 async def test_an_interrupt_or_stop_reports_accepted_with_no_policy_step(
-    client: httpx.AsyncClient, db_uri: str, event_type: str
+    client: httpx.AsyncClient, db_uri: str, event_type: str, batched: bool
 ) -> None:
     session_id = await _session(client)
     observer = RecordingObserver()
     _observe(observer)
     event = {"type": event_type, "data": {}}
 
-    response = await _post(client, session_id, event)
+    # A batch's entry reports the status the route answers with, as a single event does.
+    response = await client.post(
+        f"/v1/sessions/{session_id}/events", json=[event] if batched else event
+    )
 
     assert response.status_code == 202, response.text
     (reported,) = observer.activities

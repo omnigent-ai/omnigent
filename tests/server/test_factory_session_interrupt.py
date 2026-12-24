@@ -645,9 +645,10 @@ async def test_lead_interrupt_matches_a_persons_stop(
                         assert response.status_code == 202, response.text
                         result = response.json()
                     assert turn.cancelled()
-                    if state == "lead":
+                    if state in ("lead", "remote"):
                         # The route answers a person's stop with 202. The server submits
-                        # the tool's stop itself, so that one has no response of its own.
+                        # the tool's stop itself, on the target's server when that is
+                        # another one, so that stop has no response of its own.
                         (stop,) = [r for r in observer.of(InputReceived) if r.session_id == target]
                         assert (stop.body.type, stop.http_status) == (
                             "interrupt",
