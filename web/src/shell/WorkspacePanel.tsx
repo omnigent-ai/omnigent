@@ -1331,6 +1331,8 @@ interface WorkspacePanelProps {
   onReveal?: () => void;
   /** Hide the rail; desktop Close uses it when no tab on screen can close. */
   onHide?: () => void;
+  /** Put the selected file back in the address, which hiding the rail clears. */
+  onRestoreFileUrl?: () => void;
   /** Count of changed files, shown as the Changes tab badge. */
   changedCount: number;
   /** How many child agents are actively working (Agents tab badge). */
@@ -1527,6 +1529,7 @@ function WorkspacePanelImpl({
   toolStripHost = null,
   onReveal,
   onHide,
+  onRestoreFileUrl,
   changedCount,
   subagentsWorking,
   agentCount,
@@ -2449,6 +2452,8 @@ function WorkspacePanelImpl({
         });
         return;
       }
+      // Reopening on the same file skips the viewer, so its address needs restoring.
+      if (selectedFilePath !== null) onRestoreFileUrl?.();
     }
     onReveal?.();
   };
