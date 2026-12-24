@@ -931,23 +931,28 @@ _recent_mirrored_tool_calls: WorkspaceScopedCache[tuple[str, str], _MirroredTool
 _WEB_ANSWER_CREDIT_TTL_S = 600.0
 
 
+# Most credits kept per session and tool; the oldest is dropped first.
+_WEB_ANSWER_CREDITS_PER_TOOL = 16
+
+
 @dataclass(frozen=True)
 class _WebAnswerCredit:
     """
     One web verdict whose tool result has not been mirrored yet.
 
-    :param tool_input: Canonical gated tool input, e.g. ``{"command": "ls"}``.
+    :param tool_input_digest: SHA-256 hex of the canonical gated tool input, so
+        the credit holds no file contents or commands, e.g. ``"9f86d081..."``.
     :param recorded_at: Clock reading when the verdict settled, e.g. ``1234.5``.
     """
 
-    tool_input: dict[str, Any]
+    tool_input_digest: str
     recorded_at: float
 
 
 # Web-answer credits by ``(session_id, tool_name)``. Each absorbs one mirrored
 # result with the same tool input, so an answered prompt's own result cannot
 # settle an identical prompt that is still waiting. Bounded by size and, per
-# credit, by ``_WEB_ANSWER_CREDIT_TTL_S``.
+# credit, by ``_WEB_ANSWER_CREDIT_TTL_S``, and by ``_WEB_ANSWER_CREDITS_PER_TOOL``.
 _web_answered_prompt_credits: WorkspaceScopedCache[tuple[str, str], list[_WebAnswerCredit]] = (
     WorkspaceScopedCache(lambda: cachetools.LRUCache(maxsize=512))
 )

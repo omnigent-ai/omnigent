@@ -49,6 +49,8 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
 )
 from omnigent.server.routes import sessions as sessions_route
+from omnigent.server.routes._sessions import orchestration
+from omnigent.server.routes._sessions.common import _MirroredToolCall
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
 SESSION = "conv_test"
@@ -465,3 +467,24 @@ def test_call_answered_in_another_session_does_not_claim_this_sessions_call() ->
     )
 
     assert parked.resolved_elsewhere.is_set()
+
+
+def test_web_answer_credits_are_capped_per_tool_dropping_the_oldest() -> None:
+    """
+    A web answer beyond the per-tool cap drops the oldest credit, not the newest.
+
+    Seventeen answers for one session and tool leave room for sixteen, so the
+    first identity's credit is gone and the last one's is still there.
+    """
+    session = "conv_credit_cap"
+    for index in range(17):
+        orchestration._record_web_answer_credit(session, "Bash", {"command": f"cmd {index}"})
+
+    oldest = _MirroredToolCall(
+        tool_name="Bash", tool_input={"command": "cmd 0"}, session_id=session
+    )
+    newest = _MirroredToolCall(
+        tool_name="Bash", tool_input={"command": "cmd 16"}, session_id=session
+    )
+    assert orchestration._consume_web_answer_credit(session, oldest) is False
+    assert orchestration._consume_web_answer_credit(session, newest) is True

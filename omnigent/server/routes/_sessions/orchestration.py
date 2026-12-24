@@ -281,6 +281,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _TURN_ACTOR_LABEL,
     _TURN_LEVEL_CAP_LABEL,
     _WEB_ANSWER_CREDIT_TTL_S,
+    _WEB_ANSWER_CREDITS_PER_TOOL,
     _deferred_elicitation_clear_tasks,
     _intentional_runner_stop_locks,
     _intentional_stop_sessions,
@@ -5722,6 +5723,18 @@ def _unexpired_web_answer_credits(session_id: str, tool_name: str) -> list[_WebA
     return live
 
 
+def _tool_input_digest(tool_input: dict[str, Any] | None) -> str:
+    """
+    Digest a gated tool input's canonical form, so credits and matches compare equal.
+
+    :param tool_input: Gated tool input, or ``None`` when the prompt had none.
+    :returns: SHA-256 hex of the canonical input's sorted JSON.
+    """
+    canonical = _canonical_tool_input(tool_input)
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def _record_web_answer_credit(
     session_id: str, tool_name: str, tool_input: dict[str, Any] | None
 ) -> None:
@@ -5734,9 +5747,10 @@ def _record_web_answer_credit(
     """
     live = _unexpired_web_answer_credits(session_id, tool_name)
     credit = _WebAnswerCredit(
-        tool_input=_canonical_tool_input(tool_input), recorded_at=_web_answer_clock()
+        tool_input_digest=_tool_input_digest(tool_input), recorded_at=_web_answer_clock()
     )
-    _web_answered_prompt_credits[(session_id, tool_name)] = [*live, credit]
+    kept = [*live, credit][-_WEB_ANSWER_CREDITS_PER_TOOL:]
+    _web_answered_prompt_credits[(session_id, tool_name)] = kept
 
 
 def _consume_web_answer_credit(session_id: str, identity: _MirroredToolCall) -> bool:
@@ -5748,9 +5762,9 @@ def _consume_web_answer_credit(session_id: str, identity: _MirroredToolCall) -> 
     :returns: ``True`` when a credit was spent, so the result clears nothing.
     """
     live = _unexpired_web_answer_credits(session_id, identity.tool_name)
-    tool_input = _canonical_tool_input(identity.tool_input)
+    digest = _tool_input_digest(identity.tool_input)
     for index, credit in enumerate(live):
-        if credit.tool_input == tool_input:
+        if credit.tool_input_digest == digest:
             key = (session_id, identity.tool_name)
             remaining = live[:index] + live[index + 1 :]
             if remaining:
