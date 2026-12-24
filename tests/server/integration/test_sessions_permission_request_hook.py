@@ -4174,6 +4174,166 @@ async def test_tool_output_resolves_only_the_matching_same_name_prompt(
     pending_elicitations.reset_for_tests()
 
 
+_IDENTICAL_QUESTION = {
+    "questions": [
+        {
+            "question": "Which bridge?",
+            "header": "Bridge",
+            "options": [{"label": "Keep overlay"}, {"label": "Try PYTHONPATH"}],
+            "multiSelect": False,
+        }
+    ]
+}
+
+
+async def test_result_of_another_identical_question_keeps_the_wait_parked(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A result for the other copy of a repeated question must not end this wait.
+
+    Claude can ask the same AskUserQuestion twice. Its PermissionRequest has no
+    tool_use_id, so the other copy's result matches this prompt by tool and
+    input. Only this prompt's own result settles it, and the hook learns the
+    terminal settled it from the response header, with an empty body.
+    """
+    agent = await create_test_agent(client, "test-identical-question-result")
+    session_id = await _create_session(client, agent["id"])
+    captured: list[dict[str, Any]] = []
+    capture_task = asyncio.create_task(_subscribe_into(session_id, captured))
+    await asyncio.sleep(0.05)
+
+    payload = {
+        **await _claude_permission_payload("AskUserQuestion"),
+        "tool_input": _IDENTICAL_QUESTION,
+    }
+    hook = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    elicitation_id = (
+        await _wait_for_event(
+            captured,
+            lambda e: e.get("type") == "response.elicitation_request",
+        )
+    )["elicitation_id"]
+
+    for call_id in ("toolu_question_own", "toolu_question_other"):
+        await _post_external_conversation_item(
+            client,
+            session_id,
+            "function_call",
+            {
+                "agent": "Claude",
+                "name": "AskUserQuestion",
+                "arguments": json.dumps(_IDENTICAL_QUESTION, separators=(",", ":")),
+                "call_id": call_id,
+            },
+            source_id=f"src_fc_{call_id}",
+            response_id="resp_question",
+        )
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call_output",
+        {"call_id": "toolu_question_other", "output": "answered"},
+        source_id="src_fco_other",
+        response_id="resp_question",
+    )
+    # The hook must stay parked through this window; there is no condition to poll for.
+    await asyncio.sleep(0.3)  # custom-lint: disable=sleep-then-assert -- negative wait window
+    assert not hook.done(), "the other identical call's result ended this question's wait"
+    assert not [
+        e
+        for e in captured
+        if e.get("type") == "response.elicitation_resolved"
+        and e.get("elicitation_id") == elicitation_id
+    ]
+
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call_output",
+        {"call_id": "toolu_question_own", "output": "answered"},
+        source_id="src_fco_own",
+        response_id="resp_question",
+    )
+    response = await asyncio.wait_for(hook, timeout=budget(5.0))
+    assert response.status_code == 200
+    assert response.content == b""
+    assert response.headers.get("X-Omnigent-Elicitation-Resolved-Elsewhere") == "1"
+    capture_task.cancel()
+
+
+async def test_re_mirrored_earlier_question_result_does_not_end_a_new_wait(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    An earlier identical question's result, mirrored again, must not end a new wait.
+
+    The earlier question was answered before the new one parked, so its
+    result was already mirrored. Mirroring it again is a re-delivery, and it
+    must not settle the prompt parked afterwards.
+    """
+    agent = await create_test_agent(client, "test-re-mirrored-question-result")
+    session_id = await _create_session(client, agent["id"])
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call",
+        {
+            "agent": "Claude",
+            "name": "AskUserQuestion",
+            "arguments": json.dumps(_IDENTICAL_QUESTION, separators=(",", ":")),
+            "call_id": "toolu_question_earlier",
+        },
+        source_id="src_fc_earlier",
+        response_id="resp_earlier",
+    )
+    earlier_output = {"call_id": "toolu_question_earlier", "output": "answered before"}
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call_output",
+        earlier_output,
+        source_id="src_fco_earlier",
+        response_id="resp_earlier",
+    )
+    captured: list[dict[str, Any]] = []
+    capture_task = asyncio.create_task(_subscribe_into(session_id, captured))
+    await asyncio.sleep(0.05)
+    payload = {
+        **await _claude_permission_payload("AskUserQuestion"),
+        "tool_input": _IDENTICAL_QUESTION,
+    }
+    hook = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    elicitation_id = (
+        await _wait_for_event(
+            captured,
+            lambda e: e.get("type") == "response.elicitation_request",
+        )
+    )["elicitation_id"]
+
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call_output",
+        earlier_output,
+        source_id="src_fco_earlier_again",
+        response_id="resp_earlier",
+    )
+    # The hook must stay parked through this window; there is no condition to poll for.
+    await asyncio.sleep(0.3)  # custom-lint: disable=sleep-then-assert -- negative wait window
+    assert not hook.done(), "a re-mirrored earlier result ended the new question's wait"
+
+    verdict = await _post_approval(client, session_id, elicitation_id, "accept")
+    assert verdict.status_code == 202, verdict.text
+    response = await asyncio.wait_for(hook, timeout=budget(5.0))
+    assert response.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+    capture_task.cancel()
+
+
 async def test_pre_permission_tool_call_does_not_deny_permission_hook(
     client: httpx.AsyncClient,
 ) -> None:

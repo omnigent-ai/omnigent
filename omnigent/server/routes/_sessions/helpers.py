@@ -1238,10 +1238,24 @@ def _signal_terminal_resolved_harness_elicitation_impl(
     if not candidates:
         return
     mirrored_input = _canonical_tool_input(tool_input)
-    for parked in candidates:
-        if _canonical_tool_input(parked.tool_input) == mirrored_input:
-            parked.resolved_elsewhere.set()
-            return
+    matches = [
+        parked
+        for parked in candidates
+        if _canonical_tool_input(parked.tool_input) == mirrored_input
+    ]
+    if len(matches) == 1:
+        matches[0].resolved_elsewhere.set()
+        return
+    if len(matches) > 1:
+        # Identical prompts cannot be told apart by identity; leave all of them pending.
+        _logger.debug(
+            "Mirrored %s result in %s matches %d identical parked prompts; leaving them "
+            "to web verdict/timeout.",
+            tool_name,
+            session_id,
+            len(matches),
+        )
+        return
     # No exact input match. Correlation is exact-only: resolving a
     # same-named-but-different-input prompt here would clear the wrong
     # card, so leave every candidate to its own result / web verdict /

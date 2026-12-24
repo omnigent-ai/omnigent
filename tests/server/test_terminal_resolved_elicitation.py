@@ -318,6 +318,73 @@ def test_drive_output_without_known_call_id_is_noop() -> None:
     assert not a.resolved_elsewhere.is_set()
 
 
+def test_result_of_another_identical_call_does_not_clear_the_prompt() -> None:
+    """
+    Two calls with the same tool and input, one prompt parked for the first.
+
+    The second call's result belongs to its own copy of the question, so it
+    must not clear the parked prompt; the first call's own result does.
+    """
+    question = {"questions": [{"question": "Which bridge?"}]}
+    parked = _park("e_q", "AskUserQuestion", question)
+    for call_id in ("toolu_own", "toolu_other"):
+        sessions_route._drive_terminal_resolved_elicitation(
+            SESSION, _function_call_item(call_id, "AskUserQuestion", question)
+        )
+
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_output_item("toolu_other")
+    )
+    assert not parked.resolved_elsewhere.is_set()
+
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_output_item("toolu_own")
+    )
+    assert parked.resolved_elsewhere.is_set()
+
+
+def test_re_mirrored_result_does_not_clear_a_later_prompt() -> None:
+    """
+    A call's result, mirrored while nothing was parked, is claimed once.
+
+    Mirroring it again after an identical prompt parks is a re-delivery of
+    that old result, so it must not resolve the new prompt.
+    """
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_item("toolu_done", "Bash", {"command": "ls"})
+    )
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_output_item("toolu_done")
+    )
+    parked = _park("e_a", "Bash", {"command": "ls"})
+
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_output_item("toolu_done")
+    )
+
+    assert not parked.resolved_elsewhere.is_set()
+
+
+def test_result_with_identical_parked_prompts_clears_neither() -> None:
+    """
+    With two identical prompts parked, one result cannot say which one it answers.
+
+    Both stay pending for their own result, web verdict or timeout.
+    """
+    a = _park("e_a", "Bash", {"command": "ls"})
+    b = _park("e_b", "Bash", {"command": "ls"})
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_item("toolu_a", "Bash", {"command": "ls"})
+    )
+
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_output_item("toolu_a")
+    )
+
+    assert not a.resolved_elsewhere.is_set()
+    assert not b.resolved_elsewhere.is_set()
+
+
 def _store_with_mirrored_call(
     db_uri: str, call_id: str, name: str, tool_input: dict[str, Any]
 ) -> tuple[SqlAlchemyConversationStore, str]:

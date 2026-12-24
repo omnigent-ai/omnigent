@@ -906,10 +906,16 @@ class _MirroredToolCall:
     :param tool_input: Parsed tool arguments, e.g.
         ``{"command": "ls"}``; ``{}`` when the arguments were absent or
         not a JSON object.
+    :param session_id: Session the call was mirrored into, e.g.
+        ``"conv_abc123"``.
+    :param answered: ``True`` once the call's ``function_call_output`` has
+        been seen, so a repeated result cannot resolve a prompt again.
     """
 
     tool_name: str
     tool_input: dict[str, Any]
+    session_id: str = ""
+    answered: bool = False
 
 
 # Workspace-scoped: a native call_id can be derived from the conversation id

@@ -11,3 +11,7 @@ HELD_POLL_READ_TIMEOUT_S = 330.0
 # answer at submit time while the hook only notices at the read timeout; the
 # answer must outlast that plus a reconnect.
 PRE_RESOLVED_ELICITATION_TTL_S = HELD_POLL_READ_TIMEOUT_S + 90.0
+
+# Response header on a permission hook's empty 200 when the prompt was settled by a
+# mirrored tool result (answered in the native TUI), not by a timeout or disconnect.
+RESOLVED_ELSEWHERE_HEADER = "X-Omnigent-Elicitation-Resolved-Elsewhere"
