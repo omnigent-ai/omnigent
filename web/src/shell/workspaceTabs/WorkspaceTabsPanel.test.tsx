@@ -104,7 +104,7 @@ import { resetDesignTools } from "@/components/BrowserPane/designTools/core/desi
 import { openLinkInChromeBrowser, takeChromeBrowserLink } from "@/lib/chromeBrowserLinks";
 import { writeDefaultBrowser } from "@/lib/linkOpenPreferences";
 import { writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
-import { FakeChromeWebSocket } from "@/test/fakeChromeWebSocket";
+import { chromeFrame, FakeChromeWebSocket } from "@/test/fakeChromeWebSocket";
 
 // The tabs' content has its own suites; these tests cover which panel owns the keyboard, and
 // what the panel hands each place view.
@@ -3772,10 +3772,6 @@ describe("Chrome browser tabs", () => {
     expect(screen.getByRole("tab", { name })).toHaveAttribute("aria-selected", "true");
   /** Paint a frame of the page, with the stage box Draw needs, and open Draw on it. */
   const openDraw = async () => {
-    const header = new TextEncoder().encode(JSON.stringify({ seq: 1, width: 1280, height: 800 }));
-    const frame = new Uint8Array(4 + header.length + 2);
-    new DataView(frame.buffer).setUint32(0, header.length);
-    frame.set(header, 4);
     vi.stubGlobal(
       "createImageBitmap",
       vi.fn(async () => ({ width: 1280, height: 800, close: vi.fn() })),
@@ -3792,7 +3788,7 @@ describe("Chrome browser tabs", () => {
     ]) {
       onTestFinished(() => spy.mockRestore());
     }
-    await act(async () => socket().receive(frame.buffer));
+    await act(async () => socket().receive(chromeFrame(1, 1280, 800)));
     await userEvent.click(await screen.findByRole("button", { name: "Draw on the page" }));
     await waitFor(() => expect(isChromeBrowserDrawing(sessionId)).toBe(true));
   };

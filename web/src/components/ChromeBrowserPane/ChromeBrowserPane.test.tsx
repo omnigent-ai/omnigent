@@ -7,7 +7,10 @@ import { isDatabricksWorkspace, isHostRoutingEnabled } from "@/lib/host";
 import { clearHostKeyless, setSessionHost } from "@/lib/sessionHost";
 import { queueChromeBrowserLink } from "@/lib/chromeBrowserLinks";
 import { settingsRouteTable } from "@/test/settingsPageRoutes";
-import { FakeChromeWebSocket as FakeWebSocket } from "@/test/fakeChromeWebSocket";
+import {
+  chromeFrame as frame,
+  FakeChromeWebSocket as FakeWebSocket,
+} from "@/test/fakeChromeWebSocket";
 import { ChromeBrowserPane, type ChromeBrowserPaneProps } from "./ChromeBrowserPane";
 import {
   queueChromeBrowserNewTab,
@@ -76,14 +79,6 @@ vi.mock("@/lib/host", async (importOriginal) => ({
   isDatabricksWorkspace: vi.fn(() => false),
   isHostRoutingEnabled: vi.fn(() => false),
 }));
-
-function frame(seq: number, width: number, height: number): ArrayBuffer {
-  const header = new TextEncoder().encode(JSON.stringify({ seq, width, height }));
-  const bytes = new Uint8Array(4 + header.length + 2);
-  new DataView(bytes.buffer).setUint32(0, header.length);
-  bytes.set(header, 4);
-  return bytes.buffer;
-}
 
 const STATE = {
   type: "state",

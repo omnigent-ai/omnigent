@@ -46,3 +46,12 @@ export class FakeChromeWebSocket {
     return this.sent.filter((message) => message.type === type);
   }
 }
+
+/** A screencast frame as the host sends it: a length-prefixed JSON header, then the image. */
+export function chromeFrame(seq: number, width: number, height: number): ArrayBuffer {
+  const header = new TextEncoder().encode(JSON.stringify({ seq, width, height }));
+  const bytes = new Uint8Array(4 + header.length + 2);
+  new DataView(bytes.buffer).setUint32(0, header.length);
+  bytes.set(header, 4);
+  return bytes.buffer;
+}

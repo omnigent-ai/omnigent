@@ -769,7 +769,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   function selectInPlace(tabId: TabId): boolean {
     if (tabId === selectedTabId) return true;
     const tab = findTab(tabId);
-    if (!tab) return false;
+    if (!tab || selectionHeld(tabId)) return false;
     const onSelected = history.state.visits[history.state.cursor]?.tabId === selectedTabId;
     markSelected(tabId);
     const shown = tab.unseen ? withoutUnseen(tab) : tab;
