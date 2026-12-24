@@ -281,27 +281,37 @@ async def preflight_project_family_archive(
         if member.archived:
             if not reconcile_archived:
                 continue
+            from omnigent.server.project_cleanup_walks import current_cleanup_budget
+
+            budget = current_cleanup_budget()
+            if budget is not None:
+                budget.take(1)
+            children = await asyncio.to_thread(
+                conversation_store.list_child_conversation_ids_page,
+                member.id,
+                limit=1,
+            )
             if member.runner_id is None:
                 completed = await asyncio.to_thread(
                     conversation_store.get_conversation,
                     member.id,
                     label_keys=(_MEMBER_TEARDOWN_LABEL,),
                 )
-                children = await asyncio.to_thread(
-                    conversation_store.list_child_conversation_ids_page,
-                    member.id,
-                    limit=1,
-                )
-                if completed is not None and (
-                    completed.labels.get(_MEMBER_TEARDOWN_LABEL) == _member_teardown_value(member)
-                    or (not children and member.host_id is None and not member.git_branch)
+                if (
+                    not children
+                    and completed is not None
+                    and (
+                        completed.labels.get(_MEMBER_TEARDOWN_LABEL)
+                        == _member_teardown_value(member)
+                        or (member.host_id is None and not member.git_branch)
+                    )
                 ):
                     continue
             # The owning host already acknowledged this archived runner generation.
             receipt_host = await asyncio.to_thread(
                 runner_stop_receipt_host, member, conversation_store
             )
-            if receipt_host is not None and member.runner_id is not None:
+            if not children and receipt_host is not None and member.runner_id is not None:
                 from omnigent.server.routes._sessions.orchestration import (
                     _query_host_runner_status,
                 )
@@ -315,7 +325,7 @@ async def preflight_project_family_archive(
                     == "dead"
                 ):
                     continue
-            if member.runner_id is not None:
+            if not children and member.runner_id is not None:
                 registry = getattr(request.app.state, "host_registry", None)
                 if (
                     await query_session_stop_status(

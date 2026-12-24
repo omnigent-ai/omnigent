@@ -5334,6 +5334,15 @@ def register_core_routes(
             if archived and wait_for_stop
             else None
         )
+        cleanup_runner_ids: set[str] = set()
+        if cleanup_descendant_ids is not None:
+            from omnigent.server.project_cleanup_walks import current_cleanup_budget
+
+            budget = current_cleanup_budget()
+            assert budget is not None
+            budget.reserve_consumer(len(cleanup_descendant_ids) + 1)
+            cleanup_walk = budget.descendant_snapshots[normalize_uuid(session_id) or session_id]
+            cleanup_runner_ids = set(cleanup_walk.runner_ids)
         updated: Conversation | None = None
         if expected_runner is not None:
             if cleanup_project_id is not None and expected_runner.project_id != cleanup_project_id:
@@ -5365,6 +5374,23 @@ def register_core_routes(
                 updated = await asyncio.to_thread(
                     conversation_store.update_conversation, session_id, archived=archived
                 )
+        if cleanup_descendant_ids is not None:
+            from omnigent.server.project_cleanup_walks import (
+                current_cleanup_budget,
+                discard_cleanup_walks,
+            )
+
+            lifecycle_id = normalize_uuid(session_id) or session_id
+            for runner_id in cleanup_runner_ids:
+                discard_cleanup_walks(lifecycle_id, runner_id)
+            discard_cleanup_walks(lifecycle_id)
+            current_descendant_ids = await _prepare_cleanup_descendant_stop(
+                lifecycle_id, conversation_store
+            )
+            budget = current_cleanup_budget()
+            assert budget is not None
+            budget.reserve_consumer(len(set(current_descendant_ids) - set(cleanup_descendant_ids)))
+            cleanup_descendant_ids = current_descendant_ids
         # Archiving hides the session from the default view (and its unread
         # dot), so drop its per-user read-state to bound in-memory growth.
         # Only on archive→true; unarchiving leaves it pruned (reads as seen).
@@ -5401,11 +5427,6 @@ def register_core_routes(
                 key = (current_workspace_id(), lifecycle_id)
                 task = tasks.get(key)
                 if task is None:
-                    from omnigent.server.project_cleanup_walks import current_cleanup_budget
-
-                    budget = current_cleanup_budget()
-                    assert budget is not None
-                    budget.reserve_consumer(len(cleanup_descendant_ids or []) + 1)
                     task = _spawn_archive_stop(
                         lifecycle_id,
                         conversation_store,

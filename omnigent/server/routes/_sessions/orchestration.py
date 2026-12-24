@@ -1068,13 +1068,17 @@ async def _prepare_cleanup_descendant_stop(
     conversation_store: ConversationStore,
 ) -> list[str]:
     """Check descendant and runner-sharing cleanup limits before the archive write."""
-    from omnigent.server.project_cleanup_walks import descendant_walks
+    from omnigent.server.project_cleanup_walks import current_cleanup_budget
 
+    budget = current_cleanup_budget()
+    assert budget is not None
     descendant_ids = await _collect_descendant_conversation_ids(
         conversation_store, session_id, cleanup=True
     )
+    walk = budget.descendant_snapshots[session_id]
     checked_runners: set[str] = set()
     for target_id in [session_id, *descendant_ids]:
+        budget.take(1)
         target = await asyncio.to_thread(
             conversation_store.get_conversation, target_id, label_keys=()
         )
@@ -1084,7 +1088,7 @@ async def _prepare_cleanup_descendant_stop(
             and target.runner_id not in checked_runners
             and await _owns_host_runner(target, conversation_store, label_keys=())
         ):
-            descendant_walks[session_id].runner_ids.add(target.runner_id)
+            walk.runner_ids.add(target.runner_id)
             lock = _intentional_runner_stop_locks.setdefault(target.runner_id, asyncio.Lock())
             async with lock:
                 await _collect_runner_stop_statuses(
@@ -1341,39 +1345,45 @@ async def _stop_host_runner_intentionally(
         marked: set[str] = set()
         stop_targets: set[str] = set()
         completed_stop_relays: dict[str, tuple[_RelayHandle, int]] = {}
+        for related_id, persisted_status in statuses.items():
+            handle = _runner_relay_tasks.get(related_id)
+            if handle is not None and handle.runner_id != runner_id:
+                continue
+            live_status = _session_status_cache.get(related_id, persisted_status)
+            # Earlier task failures keep their outcome. An idle session without a
+            # relay is covered too: the exiting runner can still publish its activity.
+            if related_id != session_id and live_status not in (*_MID_TURN_STATUSES, None):
+                if live_status != "idle" or handle is not None:
+                    continue
+            stop_targets.add(related_id)
+            if _intentional_stop_sessions.get(related_id) != runner_id:
+                marked.add(related_id)
+            # Each Stop needs a fresh disconnect window, including repeated requests.
+            _intentional_stop_sessions[related_id] = runner_id
+            if handle is not None:
+                if handle.intentional_stop_turn_ended:
+                    completed_stop_relays[related_id] = (handle, handle.running_event_count)
+                handle.intentional_stop_turn_ended = False
+
+        if not cleanup_ack and host_session_recoverer is not None:
+            for related_id in stop_targets:
+                related = await asyncio.to_thread(conversation_store.get_conversation, related_id)
+                if related is not None:
+                    await asyncio.to_thread(host_session_recoverer.stop_recovery, related)
+
         recovery_stops: list[tuple[str, SessionRecovery | None, SessionRecovery]] = []
         acknowledged = False
         attempt = _HostRunnerStopAttempt()
 
         def fence_recovery(related: Conversation) -> None:
             assert host_session_recoverer is not None
-            change = host_session_recoverer.stop_recovery(related)
+            change = host_session_recoverer.stop_recovery(related, cleanup_ack=True)
             if change is not None:
                 previous, stopped = change
                 recovery_stops.append((related.id, previous, stopped))
 
         try:
-            for related_id, persisted_status in statuses.items():
-                handle = _runner_relay_tasks.get(related_id)
-                if handle is not None and handle.runner_id != runner_id:
-                    continue
-                live_status = _session_status_cache.get(related_id, persisted_status)
-                # Earlier task failures keep their outcome. An idle session without a
-                # relay is covered too: the exiting runner can still publish its activity.
-                if related_id != session_id and live_status not in (*_MID_TURN_STATUSES, None):
-                    if live_status != "idle" or handle is not None:
-                        continue
-                stop_targets.add(related_id)
-                if _intentional_stop_sessions.get(related_id) != runner_id:
-                    marked.add(related_id)
-                # Each Stop needs a fresh disconnect window, including repeated requests.
-                _intentional_stop_sessions[related_id] = runner_id
-                if handle is not None:
-                    if handle.intentional_stop_turn_ended:
-                        completed_stop_relays[related_id] = (handle, handle.running_event_count)
-                    handle.intentional_stop_turn_ended = False
-
-            if host_session_recoverer is not None:
+            if cleanup_ack and host_session_recoverer is not None:
                 for related_id in stop_targets:
                     related = await asyncio.to_thread(
                         conversation_store.get_conversation, related_id, label_keys=()
@@ -1391,6 +1401,10 @@ async def _stop_host_runner_intentionally(
             )
         finally:
             if not acknowledged and (not attempt.dispatched or attempt.rejected):
+                if not cleanup_ack:
+                    for related_id in marked:
+                        if _intentional_stop_sessions.get(related_id) == runner_id:
+                            _intentional_stop_sessions.pop(related_id, None)
                 # Rejection must not revive stale intent from an earlier completed turn.
                 for related_id, (handle, running_event_count) in completed_stop_relays.items():
                     if (
@@ -1401,13 +1415,17 @@ async def _stop_host_runner_intentionally(
                             handle.intentional_stop_turn_ended = True
                         else:
                             _intentional_stop_sessions.pop(related_id, None)
-                for related_id in marked:
-                    if _intentional_stop_sessions.get(related_id) == runner_id:
-                        _intentional_stop_sessions.pop(related_id, None)
-                for related_id, previous, stopped in reversed(recovery_stops):
-                    await to_thread_joined(
-                        conversation_store.replace_session_recovery, related_id, stopped, previous
-                    )
+                if cleanup_ack:
+                    for related_id in marked:
+                        if _intentional_stop_sessions.get(related_id) == runner_id:
+                            _intentional_stop_sessions.pop(related_id, None)
+                    for related_id, previous, stopped in reversed(recovery_stops):
+                        await to_thread_joined(
+                            conversation_store.replace_session_recovery,
+                            related_id,
+                            stopped,
+                            previous,
+                        )
         if acknowledged:
             # Native forwarders can publish activity after the relay closes.
             # The host acknowledgement confirms those publishers have exited.

@@ -258,7 +258,7 @@ export class ProjectDeletionAttempt {
       throw new Error("Upgrade the server to use bounded project cleanup.");
     this.remainingMembers = members;
     this.remainingTruncated = fields.remaining_members_truncated === true;
-    this.lowestRemaining = this.remainingTruncated ? Infinity : members;
+    this.lowestRemaining = members;
     this.batchSize = batch;
     this.ticketsRemaining = fields.tickets_remaining;
     this.limit =
@@ -301,15 +301,12 @@ export class ProjectDeletionAttempt {
   async observe(
     value: unknown,
     truncated: unknown = false,
-    progressed = false,
+    _progressed = false,
     minimumDelay = 0,
   ): Promise<void> {
     const remaining = this.remaining(value, truncated);
-    if (
-      (!this.remainingTruncated && remaining < this.lowestRemaining) ||
-      (this.remainingTruncated && progressed)
-    ) {
-      if (!this.remainingTruncated) this.lowestRemaining = remaining;
+    if (remaining < this.lowestRemaining) {
+      this.lowestRemaining = remaining;
       this.stalled = 0;
       if (minimumDelay > 0) {
         await new Promise<void>((resolve) => {

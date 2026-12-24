@@ -167,6 +167,124 @@ async def test_cleanup_does_not_archive_a_session_moved_before_write(
         app.state.factory.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("race", ["spawn", "pause", "overflow", "reserve"])
+async def test_cleanup_rechecks_descendants_after_archive_write(
+    runtime_init: None, db_uri: str, tmp_path: Path, race: str
+) -> None:
+    import httpx
+
+    from omnigent.db import current_query_name
+    from omnigent.runtime import get_runner_client, set_runner_client
+    from omnigent.server.project_cleanup_walks import (
+        CLEANUP_WALK_MEMBER_CAP,
+        current_cleanup_budget,
+        discard_cleanup_walks,
+    )
+    from omnigent.server.routes._sessions import common
+
+    class FactoryOn(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return feature is Feature.FACTORY and user_id == ALICE
+
+    app, _ = _app(db_uri, tmp_path, FactoryOn())
+    store = SqlAlchemyConversationStore(db_uri)
+    engine = get_or_create_engine(db_uri)
+    children: list[str] = []
+    stopped: list[str] = []
+    injected = False
+
+    def handle_stop(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            assert request.url.path.endswith("/events")
+            stopped.append(request.url.path.split("/")[3])
+        else:
+            assert request.method == "DELETE" and request.url.path == f"/v1/sessions/{root}"
+        return httpx.Response(200)
+
+    def race_archive(_conn, _cursor, statement, _params, _ctx, _many):
+        nonlocal injected
+        budget = current_cleanup_budget()
+        if injected or budget is None:
+            return
+        operation = current_query_name() or ""
+        if race == "reserve":
+            walk = budget.descendant_snapshots.get(root)
+            if (
+                not operation.endswith("select_conversation_by_id")
+                or walk is None
+                or not walk.complete
+            ):
+                return
+            injected = True
+            budget.statements_left = 23
+            return
+        if statement.upper() != "BEGIN IMMEDIATE" or not operation.endswith(
+            "archive_project_member"
+        ):
+            return
+        injected = True
+        discard_cleanup_walks(root)
+        for _ in range(CLEANUP_WALK_MEMBER_CAP + 1 if race == "overflow" else 1):
+            child = store.create_conversation(agent_id=AGENT_ID, parent_conversation_id=root)
+            assert child.project_id is None
+            children.append(child.id)
+            common._session_status_cache[child.id] = "running"
+        if race == "pause":
+            budget.keys_left = budget.statements_left = 0
+
+    previous_client = get_runner_client()
+    try:
+        async with (
+            _client(app) as client,
+            httpx.AsyncClient(
+                transport=httpx.MockTransport(handle_stop), base_url="https://runner.example.com"
+            ) as runner_client,
+        ):
+            root, project = await _seed(db_uri, client, opted_in=True, level=None)
+            set_runner_client(runner_client)
+            sa.event.listen(engine, "before_cursor_execute", race_archive)
+            try:
+                response = await client.post(
+                    f"/v1/projects/{project}/sessions:cleanup", headers=AS_ALICE
+                )
+            finally:
+                sa.event.remove(engine, "before_cursor_execute", race_archive)
+            assert injected
+            current = store.get_conversation(root)
+            if race == "overflow":
+                assert response.status_code == 409, response.text
+                assert response.json()["error"]["cleanup_code"] == "cleanup_collection_too_large"
+                assert current.archived and current.project_id == project and not stopped
+            elif race in {"pause", "reserve"}:
+                assert response.status_code == 200 and response.json()["remaining"], response.text
+                assert current.archived is (race == "pause")
+                assert current.project_id == project and not stopped
+                if race == "pause":
+                    from omnigent.server.project_session_cleanup import (
+                        _MEMBER_TEARDOWN_LABEL,
+                        _member_teardown_value,
+                    )
+
+                    store.set_labels(
+                        root, {_MEMBER_TEARDOWN_LABEL: _member_teardown_value(current)}
+                    )
+                response = await client.post(
+                    f"/v1/projects/{project}/sessions:cleanup", headers=AS_ALICE
+                )
+            if race != "overflow":
+                assert response.status_code == 200 and not response.json()["remaining"], (
+                    response.text
+                )
+                assert set(stopped) == set(children)
+                assert store.get_conversation(root).project_id is None
+    finally:
+        set_runner_client(previous_client)
+        for child_id in children:
+            common._session_status_cache.pop(child_id, None)
+        app.state.factory.close()
+
+
 def test_cleanup_family_projection_recovers_missing_history(
     db_uri: str,
 ) -> None:
@@ -318,7 +436,8 @@ async def test_archive_stop_runner_routing_uses_projected_labels(db_uri: str) ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "walk_kind", ["descendants", "runner_statuses", "failed_restart", "recovery_pause"]
+    "walk_kind",
+    ["descendants", "runner_statuses", "failed_restart", "recovery_pause", "factory_off_rejected"],
 )
 async def test_cleanup_walks_resume_with_a_total_read_budget(
     runtime_init: None, db_uri: str, walk_kind: str
@@ -350,7 +469,9 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(
             agent_id=AGENT_ID, parent_conversation_id=root.id, runner_id=runner_id
         ).id
         for _ in range(
-            1 if walk_kind in {"failed_restart", "recovery_pause"} else CLEANUP_WALK_MEMBER_CAP - 1
+            1
+            if walk_kind in {"failed_restart", "recovery_pause", "factory_off_rejected"}
+            else CLEANUP_WALK_MEMBER_CAP - 1
         )
     }
     for session_id in {root.id, *children}:
@@ -374,8 +495,10 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(
         else:
             conn.pending_stops[frame["request_id"]].set_result(
                 {
-                    "status": "failed" if walk_kind == "failed_restart" else "stopped",
-                    "exit_confirmed": walk_kind != "failed_restart",
+                    "status": "failed"
+                    if walk_kind in {"failed_restart", "factory_off_rejected"}
+                    else "stopped",
+                    "exit_confirmed": walk_kind not in {"failed_restart", "factory_off_rejected"},
                 }
             )
 
@@ -393,7 +516,7 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(
             registry,
             store,
             host_session_recoverer=recoverer,
-            cleanup_ack=True,
+            cleanup_ack=walk_kind != "factory_off_rejected",
         )
 
     try:
@@ -418,7 +541,7 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(
                 assert set(prepared) == children | {child.id}
                 assert sharer.id in runner_status_walks[runner_id].statuses
             return
-        if walk_kind == "recovery_pause":
+        if walk_kind in {"recovery_pause", "factory_off_rejected"}:
             from omnigent.db import current_query_name
             from omnigent.db.db_models import SqlConversationLabel
             from omnigent.server.project_cleanup_walks import current_cleanup_budget
@@ -427,7 +550,11 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(
             members = {root.id, *children}
             for session_id in members:
                 assert store.replace_session_recovery(
-                    session_id, None, SessionRecovery(host_id, runner_id, 1, phase="active")
+                    session_id,
+                    None,
+                    SessionRecovery(
+                        host_id, runner_id, 1, phase="active", response_id=f"response-{session_id}"
+                    ),
                 )
                 common._runner_relay_tasks[session_id] = common._RelayHandle(
                     runner_id,
@@ -435,6 +562,21 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(
                     asyncio.Event(),
                     intentional_stop_turn_ended=True,
                 )
+            if walk_kind == "factory_off_rejected":
+                assert not FeatureFlags("").enabled_for(Feature.FACTORY, ALICE)
+                try:
+                    assert not await consume()
+                    assert len(frames) == 1
+                    for session_id in members:
+                        assert session_id not in common._intentional_stop_sessions
+                        assert not common._runner_relay_tasks[
+                            session_id
+                        ].intentional_stop_turn_ended
+                        assert store.get_session_recovery(session_id).phase == "stopped"
+                finally:
+                    for session_id in members:
+                        common._runner_relay_tasks.pop(session_id, None)
+                return
             engine = get_or_create_engine(db_uri)
             probe = sa.create_engine(db_uri)
             attempts = 0
@@ -448,10 +590,21 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(
                 attempts += 1
                 if attempts != 2:
                     return
+                recoveries = {
+                    session_id: store.get_session_recovery(session_id) for session_id in members
+                }
+                assert sorted(recovery.phase for recovery in recoveries.values()) == [
+                    "active",
+                    "stopped",
+                ]
+                assert not frames
+                for session_id in members:
+                    assert common._intentional_stop_sessions[session_id] == runner_id
+                    assert not common._runner_relay_tasks[session_id].intentional_stop_turn_ended
                 pending = next(
                     session_id
-                    for session_id in members
-                    if store.get_session_recovery(session_id).phase == "active"
+                    for session_id, recovery in recoveries.items()
+                    if recovery.phase == "active"
                 )
                 with probe.begin() as transaction:
                     transaction.execute(
@@ -477,6 +630,10 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(
                     assert common._runner_relay_tasks[session_id].intentional_stop_turn_ended
                     assert store.get_session_recovery(session_id).phase == "active"
                 assert sum(store.get_session_recovery(key).attempts for key in members) == 1
+                recoverer.record_interruption(store.get_conversation(root.id))
+                recovery = store.get_session_recovery(root.id)
+                assert recovery.phase == "pending"
+                assert recovery.response_id == f"response-{root.id}"
             finally:
                 sa.event.remove(engine, "before_cursor_execute", race_recovery)
                 probe.dispose()

@@ -145,6 +145,7 @@ def _stop_recovery(
     *,
     only_pending: bool = False,
     response_id: str | None = None,
+    cleanup_ack: bool = False,
 ) -> tuple[SessionRecovery | None, SessionRecovery] | None:
     """Fence one episode without superseding newly accepted input."""
     if conv.host_id is None or conv.runner_id is None:
@@ -171,25 +172,30 @@ def _stop_recovery(
         if store.replace_session_recovery(
             conv.id, previous, stopped, expected_conversation=conv if previous is None else None
         ):
-            return previous, stopped
+            return (previous, stopped) if cleanup_ack else None
         # Stores without this optional contract must keep their normal Stop path.
         current = store.get_session_recovery(conv.id)
         if current is None or current == previous:
             return None
         if previous is None:
-            latest = store.get_conversation(conv.id, label_keys=())
+            latest = (
+                store.get_conversation(conv.id, label_keys=())
+                if cleanup_ack
+                else store.get_conversation(conv.id)
+            )
             if latest is None or latest.next_position != conv.next_position:
                 return None
         elif (current.next_response_id or current.response_id) != (
             previous.next_response_id or previous.response_id
         ) or current.host_id != previous.host_id:
             return None
-        from omnigent.server.project_cleanup_walks import current_cleanup_budget
+        if cleanup_ack:
+            from omnigent.server.project_cleanup_walks import current_cleanup_budget
 
-        budget = current_cleanup_budget()
-        if budget is not None:
-            # Concurrent recovery replacement needs another bounded processing credit.
-            budget.reserve_consumer(1)
+            budget = current_cleanup_budget()
+            if budget is not None:
+                # Concurrent recovery replacement needs another bounded processing credit.
+                budget.reserve_consumer(1)
         previous = current
 
 
@@ -288,11 +294,13 @@ class HostSessionRecoverer:
         )
 
     def stop_recovery(
-        self, conv: Conversation, *, only_pending: bool = False
+        self, conv: Conversation, *, only_pending: bool = False, cleanup_ack: bool = False
     ) -> tuple[SessionRecovery | None, SessionRecovery] | None:
         """Fence recovery and return the exact change for a conditional rollback."""
         if self.store.supports_session_recovery:
-            return _stop_recovery(self.store, conv, only_pending=only_pending)
+            return _stop_recovery(
+                self.store, conv, only_pending=only_pending, cleanup_ack=cleanup_ack
+            )
         return None
 
     def admit_turn(self, session_id: str, recovery_id: str) -> bool:

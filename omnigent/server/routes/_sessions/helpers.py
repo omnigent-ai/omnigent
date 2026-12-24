@@ -7592,6 +7592,9 @@ async def _owns_host_runner(
     """
     if not conv.host_id or not conv.runner_id:
         return False
+    from omnigent.server.project_cleanup_walks import current_cleanup_budget
+
+    budget = current_cleanup_budget()
     visited = {conv.id}
     ancestor_id = conv.parent_conversation_id
     for _ in range(_OWNERSHIP_ANCESTOR_LOOKUP_LIMIT):
@@ -7600,6 +7603,8 @@ async def _owns_host_runner(
         if ancestor_id in visited:
             break
         visited.add(ancestor_id)
+        if budget is not None:
+            budget.take(1)
         try:
             if label_keys is None:
                 ancestor = await asyncio.to_thread(
