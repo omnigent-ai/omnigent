@@ -10626,6 +10626,43 @@ def test_single_db_acl_uses_exists_pushdown_not_prefetch(
     assert perm_stmts[0].count("FROM session_permissions") == 1
 
 
+@pytest.mark.parametrize("scope", ["accessible_by", "owned_by"])
+def test_list_conversations_acl_pages_past_other_users_newer_sessions(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    scope: str,
+) -> None:
+    """A viewer whose sessions sort behind more of other users' newer sessions
+    than the bounded walk reads still gets every page in order."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_module
+
+    monkeypatch.setattr(store_module, "_ACL_WALK_WINDOW_ROWS", 3)
+    others = [conversation_store.create_conversation() for _ in range(4)]
+    mine = [conversation_store.create_conversation() for _ in range(5)]
+    _spread_created_at(conversation_store, [conv.id for conv in others + mine])
+    perms = _acl_perms(db_uri)
+    for conv in others:
+        perms.grant("bob@example.com", conv.id, 4)
+    for conv in mine:
+        perms.grant("alice@example.com", conv.id, 4)
+
+    listed: list[str] = []
+    after = None
+    while True:
+        page = conversation_store.list_conversations(
+            limit=2,
+            after=after,
+            sort_by="updated_at",
+            **{scope: "alice@example.com"},
+        )
+        listed.extend(conv.id for conv in page.data)
+        if not page.has_more:
+            break
+        after = page.last_id
+    assert listed == [conv.id for conv in mine]
+
+
 def test_list_conversations_acl_with_cursor_pagination(
     conversation_store: SqlAlchemyConversationStore, db_uri: str
 ) -> None:
