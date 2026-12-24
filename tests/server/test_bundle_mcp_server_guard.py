@@ -39,11 +39,12 @@ from fastapi.testclient import TestClient
 
 from omnigent.db.utils import clear_engine_cache
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.runner.routing import ROUTING_LABEL_KEYS, routing_host_id
+from omnigent.runner.routing import ROUTING_LABEL_KEYS, routing_host_id, runner_host_id
 from omnigent.server import bundles
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.bundles import caller_owns_connected_host, validate_agent_bundle
 from omnigent.server.routes import _host_launch
+from omnigent.server.routes._session_harness_readiness import validate_create_harness_readiness
 from omnigent.server.routes._sessions.helpers import _authorize_bundled_parent_and_inherit_runner
 from omnigent.server.routes.sessions import routes_agent
 from omnigent.server.routes.sessions.routes_agent import (
@@ -557,6 +558,7 @@ _USER_AGENT_CONFIG = (
 class _Host:
     user_id: str
     sandbox_provider: str | None = None
+    configured_harnesses: dict | None = None
 
 
 class _HostStore:
@@ -980,16 +982,13 @@ def _spy_store_reads(stores: _Stores, monkeypatch, names: tuple[str, ...]) -> li
     return calls
 
 
-def _walk(stores: _Stores, session_id: str, host_id: str = _OWN_MACHINE) -> bool:
+def _walk(stores: _Stores, session_id: str) -> bool:
     conversation = stores.conversations.get_conversation(session_id)
-    agent = (
-        stores.agents.get(conversation.agent_id)
-        if conversation and conversation.agent_id
-        else None
-    )
+    assert conversation is not None
+    agent = stores.agents.get(conversation.agent_id) if conversation.agent_id else None
     assert agent is not None
     return _own_host_exempts_agent_update(
-        _OWNER, host_id, agent, stores.conversations, cast(Any, _HOSTS), {}
+        _OWNER, conversation, agent, stores.conversations, cast(Any, _HOSTS), {}
     )
 
 
@@ -1293,3 +1292,210 @@ def test_count_switch_counts_an_unsafe_replacement_and_accepts_it(
     assert response.status_code == 200, response.text
     assert counter.calls
     assert {call["action"] for call in counter.calls} == {"allowed"}
+
+
+def test_refusal_names_a_bounded_number_of_servers_with_shortened_names(counter) -> None:
+    long_name = "x" * 100_000
+    files = {
+        "config.yaml": _CONFIG,
+        "tools/mcp/long.yaml": _STDIO.replace(b"shell", long_name.encode()),
+    }
+    for index in range(14):
+        files[f"tools/mcp/s{index}.yaml"] = _STDIO.replace(b"shell", f"s{index}".encode())
+
+    message = str(_assert_forbidden(_bundle(files)))
+
+    assert len(message) < 2_000
+    assert long_name not in message
+    assert message.count("MCP server '") == bundles._MAX_REFUSED_SERVERS_NAMED
+    assert message.endswith("and 5 more MCP servers")
+    # Every server is still counted.
+    assert len(counter.calls) == 15
+    assert all(call["action"] == "rejected" for call in counter.calls)
+
+
+def _sandbox_parent_with_hinted_child(stores: _Stores, session_id: str) -> str:
+    """A child with its own agent row, sharing a sandbox parent's runner but naming a machine."""
+    stores.conversations.set_runner_id(session_id, "runner_sandbox")
+    child_agent = stores.agents.create_user_agent(
+        "9" * 32, "custom-agent", "agents/child.tar.gz", _OWNER
+    )
+    stores.artifacts.put(child_agent.bundle_location, _bundle({"config.yaml": _USER_AGENT_CONFIG}))
+    child = stores.conversations.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=session_id,
+        agent_id=child_agent.id,
+        runner_id="runner_sandbox",
+        host_id=_OWN_MACHINE,
+        workspace="/home/owner/repo",
+        sub_agent_name="helper",
+    )
+    stores.permissions.grant(_OWNER, child.id, LEVEL_OWNER)
+    return child.id
+
+
+def test_replacing_a_child_on_its_parents_sandbox_runner_is_refused_despite_its_host(
+    counter, session_on_host
+) -> None:
+    stores, parent_id = session_on_host(_OWN_SANDBOX)
+    child_id = _sandbox_parent_with_hinted_child(stores, parent_id)
+    child_agent = stores.agents.get(stores.conversations.get_conversation(child_id).agent_id)
+    stored = stores.artifacts.get(child_agent.bundle_location)
+
+    response = _replace_agent(stores, child_id, _UNSAFE_USER_AGENT_BUNDLE)
+
+    assert response.status_code == 403, response.text
+    after = stores.agents.get(child_agent.id)
+    assert after.bundle_location == child_agent.bundle_location
+    assert stores.artifacts.get(after.bundle_location) == stored
+
+
+def test_create_under_a_child_on_a_sandbox_runner_is_not_on_the_callers_machine(
+    session_on_host,
+) -> None:
+    stores, parent_id = session_on_host(_OWN_SANDBOX)
+    child_id = _sandbox_parent_with_hinted_child(stores, parent_id)
+
+    assert (
+        _bundled_create_runs_on_callers_machine(
+            _OWNER,
+            _OWN_MACHINE,
+            stores.conversations.get_conversation(child_id),
+            True,
+            stores.conversations,
+            _HOSTS,
+            ancestry={},
+            known_hosts={},
+        )
+        is False
+    )
+
+
+@pytest.mark.parametrize(
+    ("parent_runner", "child_runner", "expected"),
+    [
+        # Sharing the parent's runner: placed where the parent runs.
+        ("runner_p", "runner_p", _OWN_SANDBOX),
+        # Its own runner: placed by its own host.
+        ("runner_p", "runner_c", _OWN_MACHINE),
+        # No runner yet: routed as before, by its own host.
+        ("runner_p", None, _OWN_MACHINE),
+    ],
+)
+def test_runner_host_is_where_the_shared_runner_runs(
+    session_on_host, parent_runner, child_runner, expected
+) -> None:
+    stores, parent_id = session_on_host(_OWN_SANDBOX)
+    stores.conversations.set_runner_id(parent_id, parent_runner)
+    child = stores.conversations.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=parent_id,
+        agent_id=stores.conversations.get_conversation(parent_id).agent_id,
+        runner_id=child_runner,
+        host_id=_OWN_MACHINE,
+        workspace="/home/owner/repo",
+        sub_agent_name="helper",
+    )
+
+    assert runner_host_id(child, stores.conversations) == expected
+
+
+def test_runner_host_is_unknown_when_the_runners_ancestor_is_missing(
+    session_on_host, monkeypatch
+) -> None:
+    stores, parent_id = session_on_host(_OWN_SANDBOX)
+    stores.conversations.set_runner_id(parent_id, "runner_p")
+    child = stores.conversations.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=parent_id,
+        agent_id=stores.conversations.get_conversation(parent_id).agent_id,
+        runner_id="runner_p",
+        host_id=_OWN_MACHINE,
+        workspace="/home/owner/repo",
+        sub_agent_name="helper",
+    )
+    monkeypatch.setattr(stores.conversations, "get_conversation", lambda *_a, **_k: None)
+
+    assert runner_host_id(child, stores.conversations) is None
+
+
+def test_inherited_create_reads_the_parent_and_its_host_once_with_readiness(
+    session_on_host, monkeypatch
+) -> None:
+    # With reject on, the guard, the runtime check and harness readiness share one read of the
+    # parent's ancestor and one read of its host.
+    stores, session_id = session_on_host(_OWN_MACHINE)
+    agent_id = stores.conversations.get_conversation(session_id).agent_id
+    parent = stores.conversations.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=session_id,
+        agent_id=agent_id,
+        sub_agent_name="helper",
+    )
+    hosts = _CountingHostStore(dict(_HOSTS.hosts))
+    reads = _spy_store_reads(stores, monkeypatch, ("get_conversation",))
+    ancestry: dict = {}
+    known_hosts: dict = {}
+
+    assert _bundled_create_runs_on_callers_machine(
+        _OWNER,
+        None,
+        parent,
+        True,
+        stores.conversations,
+        hosts,
+        ancestry=ancestry,
+        known_hosts=known_hosts,
+    )
+    assert (
+        routing_host_id(
+            parent, stores.conversations, label_keys=ROUTING_LABEL_KEYS, ancestry=ancestry
+        )
+        == _OWN_MACHINE
+    )
+    asyncio.run(
+        validate_create_harness_readiness(
+            harness="claude-sdk",
+            host_id=None,
+            parent_session_id=parent.id,
+            inherited_runner_id="runner_p",
+            user_id=_OWNER,
+            conversation_store=stores.conversations,
+            host_store=cast(HostStore, hosts),
+            parent=parent,
+            ancestry=ancestry,
+            known_hosts=known_hosts,
+        )
+    )
+
+    assert len(reads) == 1
+    assert reads[0].get("label_keys") == ROUTING_LABEL_KEYS
+    assert hosts.reads == [_OWN_MACHINE]
+
+
+def test_readiness_without_shared_reads_reads_as_before(session_on_host, monkeypatch) -> None:
+    stores, session_id = session_on_host(_OWN_MACHINE)
+    parent = stores.conversations.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=session_id,
+        agent_id=stores.conversations.get_conversation(session_id).agent_id,
+        sub_agent_name="helper",
+    )
+    hosts = _CountingHostStore(dict(_HOSTS.hosts))
+    reads = _spy_store_reads(stores, monkeypatch, ("get_conversation",))
+
+    asyncio.run(
+        validate_create_harness_readiness(
+            harness="claude-sdk",
+            host_id=None,
+            parent_session_id=parent.id,
+            inherited_runner_id="runner_p",
+            user_id=_OWNER,
+            conversation_store=stores.conversations,
+            host_store=cast(HostStore, hosts),
+            parent=parent,
+        )
+    )
+
+    assert [call.get("label_keys") for call in reads] == [None]
+    assert hosts.reads == [_OWN_MACHINE]

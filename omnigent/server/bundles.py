@@ -401,6 +401,19 @@ def caller_owns_connected_host(
     return host.user_id == user_id
 
 
+# The error names at most this many refused servers, each shortened to this many characters,
+# so its size does not grow with the bundle.
+_MAX_REFUSED_SERVERS_NAMED = 10
+_MAX_SERVER_NAME_CHARS = 64
+
+
+def _bounded_server_name(name: str) -> str:
+    """Return *name*, shortened to ``_MAX_SERVER_NAME_CHARS`` with ``...`` when longer."""
+    if len(name) <= _MAX_SERVER_NAME_CHARS:
+        return name
+    return name[:_MAX_SERVER_NAME_CHARS] + "..."
+
+
 @lru_cache(maxsize=1)
 def _unsafe_bundle_mcp_servers_counter():
     return otel_metrics.get_meter("omnigent.server.bundles").create_counter(
@@ -460,7 +473,8 @@ def _check_uploaded_unsafe_mcp_servers(
     offending server is refused except an ``unresolved`` one: a ``${VAR}`` authority is counted
     only, since the upload cannot expand it and is never resolved. A host not shown to be public
     (``dns_error``, or ``not_resolved`` past the lookup time) is refused. When *refuse* is off,
-    the walk only counts. The error lists every refused server, not only the first.
+    the walk only counts. The error names up to ``_MAX_REFUSED_SERVERS_NAMED`` refused servers,
+    each name shortened to ``_MAX_SERVER_NAME_CHARS``, and says how many more were refused.
 
     *caller_owns_host* is evaluated at most once, and only when a server would be refused, so the
     caller's placement check runs only for an upload that needs it.
@@ -497,7 +511,7 @@ def _check_uploaded_unsafe_mcp_servers(
                 },
             )
             if rejected:
-                refused.append(f"MCP server {server.name!r}: {message}")
+                refused.append(f"MCP server {_bounded_server_name(server.name)!r}: {message}")
             else:
                 _logger.warning(
                     "Uploaded bundle declares an MCP server this server does not permit (%s); "
@@ -506,7 +520,10 @@ def _check_uploaded_unsafe_mcp_servers(
                 )
         stack.extend(agent.sub_agents)
     if refused:
-        raise OmnigentError("; ".join(refused), code=ErrorCode.FORBIDDEN)
+        shown = refused[:_MAX_REFUSED_SERVERS_NAMED]
+        if len(refused) > len(shown):
+            shown.append(f"and {len(refused) - len(shown)} more MCP servers")
+        raise OmnigentError("; ".join(shown), code=ErrorCode.FORBIDDEN)
 
 
 def validate_agent_bundle(

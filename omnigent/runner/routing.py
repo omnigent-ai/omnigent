@@ -108,6 +108,60 @@ def routing_host_id(
     return owner.host_id if owner is not None else None
 
 
+def runner_host_id(
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    *,
+    max_ancestor_reads: int = 16,
+    label_keys: tuple[str, ...] | None = None,
+    ancestry: dict[str, Conversation | None] | None = None,
+) -> str | None:
+    """
+    Return the host *conv* runs on, or ``None`` when that can't be established.
+
+    A sub-agent or side chat that shares an ancestor's runner runs where the first session on
+    that runner runs, whatever ``host_id`` its own row names. A session with no runner yet is
+    placed as :func:`routing_host_id` routes it.
+
+    :param max_ancestor_reads: Read budget; a longer chain returns ``None``.
+    :param label_keys: Labels to load for each ancestor read; ``None`` loads all.
+    :param ancestry: Request-scoped rows already read, filled by each read here.
+    :returns: The host of the session that holds *conv*'s runner, or ``None`` when that
+        session has no host, an ancestor is missing, or the chain is cyclic or too long.
+    """
+    if conv.runner_id is None:
+        return routing_host_id(
+            conv,
+            conversation_store,
+            max_ancestor_reads=max_ancestor_reads,
+            label_keys=label_keys,
+            ancestry=ancestry,
+        )
+    holder = conv
+    visited = {conv.id}
+    for _ in range(max_ancestor_reads):
+        if holder.kind == "sub_agent":
+            ancestor_id = holder.parent_conversation_id
+        elif holder.kind == "default" and holder.labels.get(SIDE_CHAT_LABEL_KEY) == "1":
+            ancestor_id = holder.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
+        else:
+            return holder.host_id
+        if ancestor_id is None:
+            return holder.host_id
+        if ancestor_id in visited:
+            return None
+        visited.add(ancestor_id)
+        ancestor = read_conversation_once(
+            conversation_store, ancestor_id, label_keys, ancestry=ancestry
+        )
+        if ancestor is None:
+            return None
+        if ancestor.runner_id != conv.runner_id:
+            return holder.host_id
+        holder = ancestor
+    return None
+
+
 def read_conversation_once(
     conversation_store: ConversationStore,
     conversation_id: str,

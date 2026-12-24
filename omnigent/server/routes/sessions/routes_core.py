@@ -96,7 +96,13 @@ from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
 )
-from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
+from omnigent.runner.routing import (
+    ROUTING_LABEL_KEYS,
+    RunnerRouter,
+    routing_host_id,
+    routing_host_session,
+    runner_host_id,
+)
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runtime import (
     pending_elicitations,
@@ -462,8 +468,8 @@ def _bundled_create_runs_on_callers_machine(
     """
     Whether a bundled create's MCP servers run on a machine the caller connected.
 
-    A child that inherits its parent's runner runs on the parent's routed host, whatever
-    *host_id* the request names; any other create runs on *host_id*.
+    A child that inherits its parent's runner runs where that runner runs, whatever *host_id*
+    the request names; any other create runs on *host_id*.
 
     :param host_id: The host the request names, or ``None``.
     :param parent_conv: The authorized parent, or ``None`` for a top-level create.
@@ -474,7 +480,9 @@ def _bundled_create_runs_on_callers_machine(
     """
     if inherits_runner:
         host_id = (
-            routing_host_id(parent_conv, conversation_store, ancestry=ancestry)
+            runner_host_id(
+                parent_conv, conversation_store, label_keys=ROUTING_LABEL_KEYS, ancestry=ancestry
+            )
             if parent_conv is not None
             else None
         )
@@ -3247,7 +3255,11 @@ def register_core_routes(
             from omnigent.runner.routing import routing_host_id
 
             runtime_host_id = await asyncio.to_thread(
-                routing_host_id, parent_conv, conversation_store, ancestry=routing_ancestry
+                routing_host_id,
+                parent_conv,
+                conversation_store,
+                label_keys=ROUTING_LABEL_KEYS if reject_unsafe_mcp_servers else None,
+                ancestry=routing_ancestry,
             )
         await asyncio.to_thread(
             require_runtime_support,
@@ -3305,6 +3317,9 @@ def register_core_routes(
             conversation_store=conversation_store,
             host_store=getattr(request.app.state, "host_store", None),
             parent=parent_conv,
+            # The reject path has read these rows already, so it shares them.
+            ancestry=routing_ancestry if reject_unsafe_mcp_servers else None,
+            known_hosts=known_hosts if reject_unsafe_mcp_servers else None,
         )
         require_codex_plan_launch_support(
             harness=spec_harness(spec),
