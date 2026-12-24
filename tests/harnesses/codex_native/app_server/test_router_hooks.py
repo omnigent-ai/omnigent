@@ -16,6 +16,7 @@ from omnigent.harnesses.codex_native.app_server import (
 )
 from tests.harnesses.codex_native._hook_review_support import (
     HOOK_REVIEW_SCREEN,
+    ONE_HOOK_REVIEW_SCREEN,
     HookReviewTerminal,
     run_hook_review_mirror_until,
 )
@@ -208,7 +209,7 @@ async def test_hook_review_after_startup_trust_is_answered_only_when_retrust_run
     )
     assert await trust_all_codex_hooks(codex.request, cwd=_CWD) == []
     codex.reveal_late_hooks()
-    terminal = HookReviewTerminal(HOOK_REVIEW_SCREEN)
+    terminal = HookReviewTerminal(ONE_HOOK_REVIEW_SCREEN)
     paths: list[str] = []
 
     async def respond(request: httpx.Request) -> httpx.Response:
@@ -224,7 +225,11 @@ async def test_hook_review_after_startup_trust_is_answered_only_when_retrust_run
             session_id="conv_test",
             terminal=terminal,  # type: ignore[arg-type]
             poll_interval_s=0.01,
-            retrust=(lambda: trust_plugin_codex_hooks(codex.request, cwd=_CWD))
+            retrust=(
+                lambda hook_count: trust_plugin_codex_hooks(
+                    codex.request, cwd=_CWD, review_hook_count=hook_count
+                )
+            )
             if retrust_enabled
             else None,
         )
@@ -281,7 +286,9 @@ async def test_mid_session_review_trusts_plugin_hooks_and_cards_project_hooks() 
             session_id="conv_test",
             terminal=terminal,  # type: ignore[arg-type]
             poll_interval_s=0.01,
-            retrust=lambda: trust_plugin_codex_hooks(codex.request, cwd=_CWD),
+            retrust=lambda hook_count: trust_plugin_codex_hooks(
+                codex.request, cwd=_CWD, review_hook_count=hook_count
+            ),
         )
 
     assert len(cards) == 1
@@ -295,6 +302,14 @@ async def test_mid_session_review_trusts_plugin_hooks_and_cards_project_hooks() 
     assert terminal.sent == ["Down", "Enter"]
 
 
+_LISTED_PLUGIN_HOOK = _hook(
+    "plugin", _PLUGIN_COMMAND, "untrusted", "sha256:plugin", source="plugin"
+)
+_TRUSTED_PLUGIN_HOOK = _hook(
+    "plugin", _PLUGIN_COMMAND, "trusted", "sha256:plugin", source="plugin"
+)
+
+
 @pytest.mark.parametrize(
     ("listings", "trust_writes"),
     [
@@ -305,6 +320,14 @@ async def test_mid_session_review_trusts_plugin_hooks_and_cards_project_hooks() 
             id="missing-cwd-entry",
         ),
         pytest.param([{"result": {"data": [{"cwd": _CWD, "hooks": []}]}}], 0, id="no-hooks"),
+        pytest.param(
+            [
+                {"result": {"data": [{"cwd": _CWD, "hooks": [_LISTED_PLUGIN_HOOK]}]}},
+                {"result": {"data": [{"cwd": _CWD, "hooks": [_TRUSTED_PLUGIN_HOOK]}]}},
+            ],
+            0,
+            id="menu-counts-more-hooks",
+        ),
         pytest.param([None, {"result": {"data": []}}], 1, id="missing-verification"),
     ],
 )
@@ -319,12 +342,12 @@ async def test_review_the_listing_cannot_account_for_gets_a_card_not_trust_all(
     """
     codex = _FakeCodexClient(
         hooks=[
-            _hook("plugin", _PLUGIN_COMMAND, "untrusted", "sha256:plugin", source="plugin"),
+            dict(_LISTED_PLUGIN_HOOK),
             _hook("project", _PROJECT_COMMAND, "untrusted", "sha256:project", source="project"),
         ],
         list_overrides=listings,
     )
-    terminal = HookReviewTerminal(HOOK_REVIEW_SCREEN)
+    terminal = HookReviewTerminal(HOOK_REVIEW_SCREEN.replace("3 hooks", "2 hooks"))
     cards: list[str] = []
 
     async def respond(request: httpx.Request) -> httpx.Response:
@@ -341,7 +364,9 @@ async def test_review_the_listing_cannot_account_for_gets_a_card_not_trust_all(
             session_id="conv_test",
             terminal=terminal,  # type: ignore[arg-type]
             poll_interval_s=0.01,
-            retrust=lambda: trust_plugin_codex_hooks(codex.request, cwd=_CWD),
+            retrust=lambda hook_count: trust_plugin_codex_hooks(
+                codex.request, cwd=_CWD, review_hook_count=hook_count
+            ),
         )
 
     assert len(cards) == 1

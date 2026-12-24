@@ -19,6 +19,9 @@ HOOK_REVIEW_SCREEN = (
     "  3. Continue without trusting (hooks won't run)\n"
 )
 
+# The same menu when Codex counts a single hook.
+ONE_HOOK_REVIEW_SCREEN = HOOK_REVIEW_SCREEN.replace("3 hooks are", "1 hook is")
+
 
 class HookReviewTerminal:
     """

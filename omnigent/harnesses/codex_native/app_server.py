@@ -3399,7 +3399,7 @@ class CodexNativeAppServer:
             client_name="omnigent-policy-trust",
         )
 
-    async def retrust_plugin_hooks(self) -> list[str] | None:
+    async def retrust_plugin_hooks(self, review_hook_count: int | None) -> list[str] | None:
         """
         Re-run trust for plugin hooks that appeared after startup.
 
@@ -3409,6 +3409,7 @@ class CodexNativeAppServer:
         :func:`trust_plugin_codex_hooks`. It opens a transient client, as
         :meth:`_trust_policy_hooks` does for direct callers.
 
+        :param review_hook_count: How many hooks Codex's review counts, or ``None``.
         :returns: Keys of hooks still untrusted, from any source; empty when every
             hook is trusted; ``None`` when the listing can't account for the review.
         :raises Exception: If the app-server cannot be reached or the trust
@@ -3417,7 +3418,9 @@ class CodexNativeAppServer:
         client = self._transient_trust_client()
         try:
             await client.connect()
-            return await trust_plugin_codex_hooks(client.request, cwd=str(self.cwd))
+            return await trust_plugin_codex_hooks(
+                client.request, cwd=str(self.cwd), review_hook_count=review_hook_count
+            )
         finally:
             await client.close()
 
@@ -4196,7 +4199,9 @@ async def trust_all_codex_hooks(request: CodexRequestFn, *, cwd: str) -> list[st
     return []
 
 
-async def trust_plugin_codex_hooks(request: CodexRequestFn, *, cwd: str) -> list[str] | None:
+async def trust_plugin_codex_hooks(
+    request: CodexRequestFn, *, cwd: str, review_hook_count: int | None
+) -> list[str] | None:
     """
     Persist trust for untrusted plugin hooks only, for a review raised mid-session.
 
@@ -4209,14 +4214,17 @@ async def trust_plugin_codex_hooks(request: CodexRequestFn, *, cwd: str) -> list
         ``client.request``.
     :param cwd: The session cwd the hooks are scoped to, e.g.
         ``"/home/user/repo"``.
+    :param review_hook_count: How many hooks Codex's review counts, e.g. ``2``;
+        ``None`` when the screen shows no count.
     :returns: Keys of hooks still untrusted afterwards, from any source; empty when this
-        pass trusted plugin hooks and nothing is left. ``None`` when the listing shows no
-        untrusted hook for *cwd*, so it can't say what the review lists; nothing is written.
+        pass trusted plugin hooks and nothing is left. ``None`` when the listing's untrusted
+        hooks for *cwd* can't account for every hook the review counts; nothing is written.
     :raises RuntimeError: When the listing after the trust write has no hooks for *cwd*.
     """
     all_hooks = _listed_cwd_hooks(await request("hooks/list", {"cwds": [cwd]}), cwd) or []
     untrusted = [h for h in all_hooks if h.get("trustStatus") not in _TRUSTED_HOOK_STATUSES]
-    if not untrusted:
+    if not untrusted or review_hook_count is None or review_hook_count > len(untrusted):
+        # Trust all would also trust the hooks this listing doesn't show.
         return None
     plugin_untrusted = [h for h in untrusted if h.get("source") == _PLUGIN_HOOK_SOURCE]
     if not plugin_untrusted:

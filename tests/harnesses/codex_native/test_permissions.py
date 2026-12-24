@@ -20,6 +20,7 @@ from omnigent.harnesses.codex_native.permissions import (
 from tests._helpers.polling import poll_until_async
 from tests.harnesses.codex_native._hook_review_support import (
     HOOK_REVIEW_SCREEN,
+    ONE_HOOK_REVIEW_SCREEN,
     HookReviewTerminal,
     run_hook_review_mirror_until,
 )
@@ -424,7 +425,7 @@ async def test_retrust_that_never_answers_times_out_to_a_card(
     monkeypatch.setattr(permissions, "_RETRUST_TIMEOUT_S", 0.01)
     never_answers = asyncio.Event()
 
-    async def retrust() -> list[str]:
+    async def retrust(_hook_count: int | None) -> list[str]:
         await never_answers.wait()
         return []
 
@@ -460,7 +461,7 @@ async def test_review_gone_after_a_failed_key_press_gets_no_card() -> None:
             self.sent.append(keys)
             return {"error": "key not delivered"}
 
-    async def nothing_untrusted() -> list[str]:
+    async def nothing_untrusted(_hook_count: int | None) -> list[str]:
         return []
 
     terminal = RefusedKeysTerminal(HOOK_REVIEW_SCREEN, HOOK_REVIEW_SCREEN, "Codex is ready")
@@ -491,7 +492,7 @@ async def test_declined_card_stops_later_reviews_from_retrusting(
     monkeypatch.setattr(permissions, "_STARTUP_OBSERVATION_WINDOW_S", 0)
     retrust_calls = 0
 
-    async def retrust() -> list[str]:
+    async def retrust(_hook_count: int | None) -> list[str]:
         nonlocal retrust_calls
         retrust_calls += 1
         return ["project:hook"] if retrust_calls == 1 else []
@@ -562,7 +563,7 @@ async def test_committed_trust_card_does_not_promise_that_decline_blocks_trust(
     monkeypatch.setattr(permissions, "_STARTUP_OBSERVATION_WINDOW_S", 0)
     codex = _FakeCodexClient(hooks=[], late_hooks=[_plugin_hook()])
     codex.reveal_late_hooks()
-    terminal = _FirstKeyRefusedTerminal(HOOK_REVIEW_SCREEN)
+    terminal = _FirstKeyRefusedTerminal(ONE_HOOK_REVIEW_SCREEN)
     client = _Client(httpx.Response(200, json={"action": "decline"}))
 
     await run_hook_review_mirror_until(
@@ -571,7 +572,9 @@ async def test_committed_trust_card_does_not_promise_that_decline_blocks_trust(
         session_id="conv_test",
         terminal=terminal,  # type: ignore[arg-type]
         poll_interval_s=0.01,
-        retrust=lambda: trust_plugin_codex_hooks(codex.request, cwd=_CWD),
+        retrust=lambda hook_count: trust_plugin_codex_hooks(
+            codex.request, cwd=_CWD, review_hook_count=hook_count
+        ),
     )
 
     cards = _cards(client)
@@ -597,13 +600,13 @@ async def test_timed_out_trust_card_does_not_promise_that_decline_blocks_trust(
     monkeypatch.setattr(permissions, "_RETRUST_TIMEOUT_S", 0.01)
     codex = _FakeCodexClient(hooks=[], late_hooks=[_plugin_hook()], stall_on_trust=True)
     codex.reveal_late_hooks()
-    terminal = HookReviewTerminal(HOOK_REVIEW_SCREEN)
+    terminal = HookReviewTerminal(ONE_HOOK_REVIEW_SCREEN)
     client = _Client(httpx.Response(200, json={"action": "decline"}))
 
     async def review_returns_after_the_decline() -> None:
         await poll_until_async(lambda: any(url.endswith("/events") for url, _ in client.posts))
         terminal.selected_option = 1
-        terminal.screens = [HOOK_REVIEW_SCREEN]
+        terminal.screens = [ONE_HOOK_REVIEW_SCREEN]
         terminal.pane_went_quiet()
 
     reviewer = asyncio.create_task(review_returns_after_the_decline())
@@ -613,7 +616,9 @@ async def test_timed_out_trust_card_does_not_promise_that_decline_blocks_trust(
         session_id="conv_test",
         terminal=terminal,  # type: ignore[arg-type]
         poll_interval_s=0.01,
-        retrust=lambda: trust_plugin_codex_hooks(codex.request, cwd=_CWD),
+        retrust=lambda hook_count: trust_plugin_codex_hooks(
+            codex.request, cwd=_CWD, review_hook_count=hook_count
+        ),
     )
     await reviewer
 
@@ -633,7 +638,7 @@ async def test_trust_write_that_lands_after_a_decline_was_announced_on_the_card(
     landing = asyncio.Event()
     codex = _FakeCodexClient(hooks=[], late_hooks=[_plugin_hook()], land_trust_after=landing)
     codex.reveal_late_hooks()
-    terminal = HookReviewTerminal(HOOK_REVIEW_SCREEN)
+    terminal = HookReviewTerminal(ONE_HOOK_REVIEW_SCREEN)
     client = _Client(httpx.Response(200, json={"action": "decline"}))
 
     await run_hook_review_mirror_until(
@@ -642,7 +647,9 @@ async def test_trust_write_that_lands_after_a_decline_was_announced_on_the_card(
         session_id="conv_test",
         terminal=terminal,  # type: ignore[arg-type]
         poll_interval_s=0.01,
-        retrust=lambda: trust_plugin_codex_hooks(codex.request, cwd=_CWD),
+        retrust=lambda hook_count: trust_plugin_codex_hooks(
+            codex.request, cwd=_CWD, review_hook_count=hook_count
+        ),
     )
     assert _trust_states(codex) == {"plugin": "untrusted"}
     landing.set()
@@ -665,14 +672,14 @@ async def test_after_an_unfinished_trust_write_later_cards_keep_the_warning(
         hooks=[], late_hooks=[_plugin_hook()], flip_on_trust=False, stall_on_trust=True
     )
     codex.reveal_late_hooks()
-    terminal = HookReviewTerminal(HOOK_REVIEW_SCREEN)
+    terminal = HookReviewTerminal(ONE_HOOK_REVIEW_SCREEN)
     client = _Client(httpx.Response(200, json={"action": "accept"}))
 
     async def review_returns_after_the_approval() -> None:
         await poll_until_async(lambda: any(url.endswith("/events") for url, _ in client.posts))
         codex.stall_on_trust = False
         terminal.selected_option = 1
-        terminal.screens = [HOOK_REVIEW_SCREEN]
+        terminal.screens = [ONE_HOOK_REVIEW_SCREEN]
         terminal.pane_went_quiet()
 
     reviewer = asyncio.create_task(review_returns_after_the_approval())
@@ -682,12 +689,14 @@ async def test_after_an_unfinished_trust_write_later_cards_keep_the_warning(
         session_id="conv_test",
         terminal=terminal,  # type: ignore[arg-type]
         poll_interval_s=0.01,
-        retrust=lambda: trust_plugin_codex_hooks(codex.request, cwd=_CWD),
+        retrust=lambda hook_count: trust_plugin_codex_hooks(
+            codex.request, cwd=_CWD, review_hook_count=hook_count
+        ),
     )
     await reviewer
 
     first, second = _cards(client)[:2]
-    assert "about 3 new or changed hooks" in first["message"]
+    assert "about 1 new or changed hook." in first["message"]
     assert "about 1 new or changed hook." in second["message"]
     for card in (first, second):
         assert "may end up trusted whatever you choose" in card["message"]

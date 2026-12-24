@@ -1072,7 +1072,7 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
         codex_path = "/opt/codex/bin/codex"
         codex_cli_version: tuple[int, int, int] | None = None
 
-        async def retrust_plugin_hooks(self) -> list[str]:
+        async def retrust_plugin_hooks(self, review_hook_count: int | None) -> list[str]:
             return []
 
         def __init__(self) -> None:
@@ -1419,7 +1419,7 @@ async def test_auto_create_codex_terminal_refused_resume_closes_app_server(
         codex_path = "/opt/codex/bin/codex"
         codex_cli_version: tuple[int, int, int] | None = None
 
-        async def retrust_plugin_hooks(self) -> list[str]:
+        async def retrust_plugin_hooks(self, review_hook_count: int | None) -> list[str]:
             return []
 
         def __init__(self) -> None:
@@ -1618,7 +1618,7 @@ async def test_auto_create_codex_terminal_retries_refused_resume_on_same_thread(
         codex_path = "/opt/codex/bin/codex"
         codex_cli_version: tuple[int, int, int] | None = None
 
-        async def retrust_plugin_hooks(self) -> list[str]:
+        async def retrust_plugin_hooks(self, review_hook_count: int | None) -> list[str]:
             return []
 
         def __init__(self) -> None:
@@ -1904,7 +1904,7 @@ async def test_auto_create_codex_terminal_unreadable_thread_starts_fresh(
         codex_path = "/opt/codex/bin/codex"
         codex_cli_version: tuple[int, int, int] | None = None
 
-        async def retrust_plugin_hooks(self) -> list[str]:
+        async def retrust_plugin_hooks(self, review_hook_count: int | None) -> list[str]:
             return []
 
         def __init__(self) -> None:
