@@ -1495,6 +1495,8 @@ def _opaque_created_by_server(
         ("stale", "sessions"),
         ("stale", "created_sessions"),
         ("unmarked_stale", "sessions"),
+        ("unmarked_private", "agents"),
+        ("unmarked_private", "sessions"),
         ("unavailable", "sessions"),
     ],
     ids=[
@@ -1502,6 +1504,8 @@ def _opaque_created_by_server(
         "stale-sessions",
         "stale-created_sessions",
         "unmarked_stale-sessions",
+        "unmarked_private-agents",
+        "unmarked_private-sessions",
         "unavailable-sessions",
     ],
 )
@@ -1509,6 +1513,10 @@ async def test_session_discovery_rejected_continuation(
     tmp_path: Path, listing: str, failure: str
 ) -> None:
     """Expired positions require a restart; transient failures retain their position."""
+    import hashlib
+
+    prefix = "00" + "1" * 18
+    private_cursor = prefix + hashlib.sha256(prefix.encode()).hexdigest()[:12]
     rows = _worker_rows(1_500, {1_001, 1_003})
     for row in rows:
         row["archived"] = False
@@ -1525,7 +1533,10 @@ async def test_session_discovery_rejected_continuation(
             return httpx.Response(404)
         if reject and request.url.path == "/v1/sessions":
             after = request.url.params.get("after")
-            assert after is not None and after.startswith("token-")
+            if failure == "unmarked_private":
+                assert after == private_cursor
+            else:
+                assert after is not None and after.startswith("token-")
             # Recorded session-list response, with the private cursor redacted.
             error: dict[str, object] = {
                 "code": "stale_cursor",
@@ -1534,10 +1545,13 @@ async def test_session_discovery_rejected_continuation(
                     "restart the enumeration without it"
                 ),
             }
-            if failure != "unmarked_stale":
+            if failure not in {"unmarked_stale", "unmarked_private"}:
                 error["details"] = {"private_cursor": True}
             return httpx.Response(503 if failure == "unavailable" else 400, json={"error": error})
-        return serve_sessions(request)
+        response = serve_sessions(request)
+        if failure == "unmarked_private" and request.url.path == "/v1/sessions":
+            return httpx.Response(200, json={**response.json(), "last_id": private_cursor})
+        return response
 
     arguments = {"limit": 1}
     if listing == "created_sessions":
@@ -1557,7 +1571,7 @@ async def test_session_discovery_rejected_continuation(
         cursor = first["page"]["next_cursor"]
         reject = True
         rejected = await call({**arguments, "cursor": cursor})
-        if failure == "stale":
+        if failure in {"stale", "unmarked_private"}:
             assert rejected == {
                 "error": f"{tool}: this listing's position expired; list again without a cursor.",
                 "code": "stale_cursor",

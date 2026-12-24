@@ -35,6 +35,10 @@ from omnigent.server.server_config import (
     SESSION_TITLE_INSTRUCTIONS_MAX_CHARS,
     normalize_session_title_instructions,
 )
+from omnigent.util.session_list_cursor import SESSION_LIST_CURSOR_SLOTS
+from omnigent.util.session_list_cursor import (
+    is_private_session_list_cursor as is_private_session_list_cursor,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -47,21 +51,7 @@ MAIN_SESSION_ID_KEY = "main_session.v1.session_id"
 # A stored session id is a short JSON string; readers stop past this.
 _MAX_MAIN_SESSION_VALUE_BYTES = 512
 _SESSION_LIST_CURSOR_PREFIX = "server.session_list_cursor.v1."
-_SESSION_LIST_CURSOR_SLOTS = 64
 _SESSION_LIST_CURSOR_TTL_SECONDS = 900
-
-
-def is_private_session_list_cursor(token: str) -> bool:
-    """Recognize an opaque position independently of its evictable slot."""
-    try:
-        token = uuid.UUID(token).hex
-    except (ValueError, AttributeError):
-        return False
-    # Raw ids match this 48-bit check with negligible probability. A forged
-    # match only causes a harmless cursor-free restart, never access to a position.
-    return int(token[:2], 16) < _SESSION_LIST_CURSOR_SLOTS and secrets.compare_digest(
-        token[20:], hashlib.sha256(token[:20].encode()).hexdigest()[:12]
-    )
 
 
 def _decode_main_session_id(raw: bytes | str | memoryview | None) -> str | None:
@@ -102,7 +92,7 @@ class UserSettingsStore:
         now = int(time.time())
         preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
         keys = [
-            f"{_SESSION_LIST_CURSOR_PREFIX}{slot:02}" for slot in range(_SESSION_LIST_CURSOR_SLOTS)
+            f"{_SESSION_LIST_CURSOR_PREFIX}{slot:02}" for slot in range(SESSION_LIST_CURSOR_SLOTS)
         ]
 
         def write(session: Session) -> tuple[str | None, str | None]:
@@ -132,7 +122,7 @@ class UserSettingsStore:
                 except (ValueError, TypeError, zstandard.ZstdError):
                     expiries[key] = 0
             slot = min(
-                range(_SESSION_LIST_CURSOR_SLOTS), key=lambda index: expiries.get(keys[index], 0)
+                range(SESSION_LIST_CURSOR_SLOTS), key=lambda index: expiries.get(keys[index], 0)
             )
             tokens = {}
             for direction, position in (("before", before), ("after", after)):
@@ -174,7 +164,7 @@ class UserSettingsStore:
             slot = int(token[:2], 16)
         except (ValueError, AttributeError):
             return None
-        if slot >= _SESSION_LIST_CURSOR_SLOTS or direction not in ("before", "after"):
+        if slot >= SESSION_LIST_CURSOR_SLOTS or direction not in ("before", "after"):
             return None
         preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
         with self._session("resolve_session_list_cursor") as session:

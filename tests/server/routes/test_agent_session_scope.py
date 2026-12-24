@@ -874,6 +874,8 @@ async def test_with_factory_off_an_agent_reaches_what_its_person_does_and_no_sco
 async def test_agent_list_workspace_factory_off_matches_main_statement_count(
     multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
 ) -> None:
+    import hashlib
+
     import sqlalchemy as sa
 
     from omnigent.db.db_models import SqlConversation
@@ -914,6 +916,28 @@ async def test_agent_list_workspace_factory_off_matches_main_statement_count(
     assert not any(
         "FROM (SELECT session_permissions.user_id AS user_id" in statement
         for statement in statements
+    )
+
+    prefix = "00" + "1" * 18
+    forged = prefix + hashlib.sha256(prefix.encode()).hexdigest()[:12]
+    stale = await multi_user_client.get(
+        "/v1/sessions", params={"after": forged}, headers=alice["agent"]
+    )
+    assert stale.status_code == 400
+    assert (
+        stale.content
+        == json.dumps(
+            {
+                "error": {
+                    "code": "stale_cursor",
+                    "message": (
+                        f"pagination cursor {forged!r} no longer exists; "
+                        "restart the enumeration without it"
+                    ),
+                }
+            },
+            separators=(",", ":"),
+        ).encode()
     )
 
 
@@ -1317,11 +1341,26 @@ async def test_shared_boundary_owner_controls_private_cursor(
                             cursor_store.save_session_list_cursors(
                                 user_id=ALICE, query="replacement", before=None, after=last
                             )
-                    stale = await client.get(
-                        "/v1/sessions", params=following, headers=alice["agent"]
-                    )
-                    assert stale.status_code == 400 and hidden not in stale.text
+                stale = await client.get("/v1/sessions", params=following, headers=alice["agent"])
+                assert stale.status_code == 400 and hidden not in stale.text
+                if failure == "evicted":
                     assert stale.json()["error"]["details"] == {"private_cursor": True}
+                else:
+                    assert (
+                        stale.content
+                        == json.dumps(
+                            {
+                                "error": {
+                                    "code": "stale_cursor",
+                                    "message": (
+                                        f"pagination cursor {page['last_id']!r} no longer exists; "
+                                        "restart the enumeration without it"
+                                    ),
+                                }
+                            },
+                            separators=(",", ":"),
+                        ).encode()
+                    )
                 rejected = json.loads(
                     await execute_tool(
                         tool_name="sys_session_list",
@@ -1431,7 +1470,10 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     ):
         invalid = await client.get("/v1/sessions", params=changed, headers=caller)
         assert invalid.status_code == 400 and hidden not in invalid.text
-        assert invalid.json()["error"]["details"] == {"private_cursor": True}
+        if caller == headers:
+            assert invalid.json()["error"]["details"] == {"private_cursor": True}
+        else:
+            assert "details" not in invalid.json()["error"]
 
     # Side chats disappear before agent scope, so their boundary rows must be checked too.
     store = SqlAlchemyConversationStore(db_uri)

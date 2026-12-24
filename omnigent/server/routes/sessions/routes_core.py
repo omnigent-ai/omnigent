@@ -392,7 +392,6 @@ from omnigent.stores.host_store import host_is_live
 from omnigent.stores.permission_store import PermissionStore, read_all_grants
 from omnigent.stores.project_store import ProjectStore, factory_config_enabled
 from omnigent.stores.session_pull_request_store import SessionSummary
-from omnigent.stores.user_settings_store import is_private_session_list_cursor
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY, resolve_session_surface
 from omnigent.util.claude_launch_args import (
     claude_legacy_launch_prompt,
@@ -409,6 +408,7 @@ from omnigent.util.reasoning_effort import (
 from omnigent.util.session_lifecycle import (
     labels_with_closed_status,
 )
+from omnigent.util.session_list_cursor import is_private_session_list_cursor
 from omnigent.util.uuid import normalize_uuid, uuid_to_bytes
 from omnigent.version import VERSION
 
@@ -4230,10 +4230,13 @@ def register_core_routes(
                             uncached_ids = [
                                 row_id for row_id in conv_ids if row_id not in perms_by_conv
                             ]
-                            for permission_ids in batched(uncached_ids, _SESSION_GRANT_BATCH_SIZE):
+                            for permission_batch in batched(
+                                uncached_ids, _SESSION_GRANT_BATCH_SIZE
+                            ):
+                                permission_ids = set(permission_batch)
                                 perms_by_conv.update(
                                     permission_store.list_for_sessions(
-                                        list(permission_ids),
+                                        list(permission_batch),
                                         after_user_ids={
                                             row_id: owner.grants[-1].user_id
                                             for row_id, owner in partial_owners.items()
@@ -4285,13 +4288,8 @@ def register_core_routes(
                 reads = await asyncio.to_thread(_read_page)
                 break
             except StaleCursorError as error:
-                if error.cursor_id in private_cursors or (
-                    (not scope_can_filter or cursor_store is None)
-                    and is_private_session_list_cursor(error.cursor_id)
-                ):
-                    private_error = StaleCursorError(
-                        private_cursors.get(error.cursor_id, error.cursor_id)
-                    )
+                if error.cursor_id in private_cursors:
+                    private_error = StaleCursorError(private_cursors[error.cursor_id])
                     private_error.details = {"private_cursor": True}
                     raise private_error from None
                 direction = "after" if error.cursor_id == after else "before"

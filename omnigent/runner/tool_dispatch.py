@@ -179,6 +179,7 @@ from omnigent.util.session_lifecycle import (
     is_session_closed,
     title_without_closed_marker,
 )
+from omnigent.util.session_list_cursor import is_private_session_list_cursor
 
 _logger = logging.getLogger(__name__)
 
@@ -985,7 +986,9 @@ def _parse_discovery_page(body: object) -> _DiscoveryPage:
     return _DiscoveryPage(rows, has_more, cast(str | None, last_id))
 
 
-def _discovery_response_page(response: httpx.Response) -> _DiscoveryPage:
+def _discovery_response_page(
+    response: httpx.Response, *, sent_cursor: str | None
+) -> _DiscoveryPage:
     """Distinguish expired positions from retryable discovery read failures."""
     try:
         body = response.json()
@@ -995,7 +998,9 @@ def _discovery_response_page(response: httpx.Response) -> _DiscoveryPage:
         error = body.get("error")
         if isinstance(error, dict) and error.get("code") == ErrorCode.STALE_CURSOR:
             details = error.get("details")
-            if isinstance(details, dict) and details.get("private_cursor") is True:
+            if (isinstance(details, dict) and details.get("private_cursor") is True) or (
+                sent_cursor is not None and is_private_session_list_cursor(sent_cursor)
+            ):
                 return _DiscoveryPage([], False, cursor_expired=True)
     if response.status_code != 200:
         return _DiscoveryPage([], False, failed=True)
@@ -7828,7 +7833,7 @@ async def _agent_list_fetch(
         resp = await server_client.get(path, params=params, timeout=30.0)
     except Exception:  # noqa: BLE001
         return _DiscoveryPage([], False, failed=True)
-    return _discovery_response_page(resp)
+    return _discovery_response_page(resp, sent_cursor=after)
 
 
 def _scan_local_agent_configs(configs_dir: Path) -> list[_JsonObject]:
@@ -8771,7 +8776,7 @@ async def _collect_global_sessions(
         )
     except Exception:  # noqa: BLE001
         return _DiscoveryPage([], False, failed=True)
-    page = _discovery_response_page(resp)
+    page = _discovery_response_page(resp, sent_cursor=after)
     if page.failed or page.cursor_expired:
         return page
     rows = page.rows
