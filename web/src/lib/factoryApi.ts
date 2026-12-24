@@ -804,18 +804,25 @@ export interface FactoryTemplatePreview {
   revision: string;
 }
 
-export function exportFactoryTemplate(projectId: string): Promise<unknown> {
-  return request(projectPath(projectId, "/factory/template"));
+export async function exportFactoryTemplate(projectId: string): Promise<string> {
+  const response = await authenticatedFetch(projectPath(projectId, "/factory/template"), {
+    headers: { Accept: "application/yaml" },
+  });
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  if (response.headers.get("content-type")?.split(";")[0] !== "application/yaml") {
+    throw new Error("This server does not support YAML templates yet.");
+  }
+  return response.text();
 }
 
-// Keep the exact JSON for the server's duplicate-key checks and the confirmed revision.
+// Keep the exact YAML for the server's duplicate-key checks and the confirmed revision.
 export function previewFactoryTemplate(
   projectId: string,
   body: string,
 ): Promise<FactoryTemplatePreview> {
   return request(projectPath(projectId, "/factory/template/preview"), {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/yaml" },
     body,
     retryRateLimited: true,
   });
@@ -828,7 +835,7 @@ export function importFactoryTemplate(
 ): Promise<FactoryTemplatePreview> {
   return request(projectPath(projectId, "/factory/template"), {
     method: "PUT",
-    headers: { "Content-Type": "application/json", "If-Match": revision },
+    headers: { "Content-Type": "application/yaml", "If-Match": revision },
     body,
     retryRateLimited: true,
   });

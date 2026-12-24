@@ -17,6 +17,7 @@ from typing import Any
 import httpx
 import pytest
 import pytest_asyncio
+import yaml
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 from sqlalchemy.orm import Session
@@ -2149,21 +2150,22 @@ async def test_config_template_round_trip(server: Any, db_uri: str) -> None:
     client, _, _ = await server("factory,factory_config_templates")
     source = await _project(client, db_uri)
     target = await _project(client, db_uri)
-    await _set_mandate(client, source, "Write docs.")
+    mandate = "Write docs.\nCheck: café #1\n\nKeep newlines.\n"
+    await _set_mandate(client, source, mandate)
     identities = SqlAlchemyProjectIdentityStore(db_uri)
     role = identities.create_identity(
         source,
         actor_user_id=ALICE,
-        name="Writer",
-        instructions="Check links.",
+        name="yes",
+        instructions="00123",
         session_overrides={"effort": "high"},
     )
     identities.update_identity(
-        source, LEAD_IDENTITY_UUID, actor_user_id=ALICE, instructions="Coordinate."
+        source, LEAD_IDENTITY_UUID, actor_user_id=ALICE, instructions="null"
     )
     settings = await _view(client, source)
     stages = settings["stages"]["stages"]
-    stages[0]["instructions"] = "Triage."
+    stages[0]["instructions"] = "false"
     edited = await client.put(
         f"/v1/projects/{source}/factory/stages",
         headers=AS_ALICE,
@@ -2177,7 +2179,7 @@ async def test_config_template_round_trip(server: Any, db_uri: str) -> None:
             "work_rules": {
                 "action": "add",
                 "value": "Docs",
-                "start": {"instructions": "Check sources."},
+                "start": {"instructions": "2026-12-24"},
             }
         },
     )
@@ -2185,30 +2187,38 @@ async def test_config_template_round_trip(server: Any, db_uri: str) -> None:
     _share(db_uri, source, LEVEL_MANAGE)
     source_url = f"/v1/projects/{source}/factory/template"
     target_url = f"/v1/projects/{target}/factory/template"
-    response = await client.get(source_url, headers=AS_ALICE)
+    accept = {**AS_ALICE, "Accept": "application/yaml"}
+    response = await client.get(source_url, headers=accept)
     assert response.status_code == 200, response.text
-    template = response.json()
+    assert response.headers["content-type"] == "application/yaml"
+    assert 'filename="factory-template.yaml"' in response.headers["content-disposition"]
+    assert "mandate: |" in response.text
+    payload = response.content
+    template = yaml.safe_load(payload)
+    assert template["mandate"] == mandate
+    assert template == (await client.get(source_url, headers=AS_ALICE)).json()
+    upload = {**AS_ALICE, "Content-Type": "application/yaml"}
     assert set(template) == {"version", "mandate", "lead_charter", "roles", "kinds", "stages"}
-    assert template["roles"] == [{"name": "Writer", "instructions": "Check links."}]
+    assert template["roles"] == [{"name": "yes", "instructions": "00123"}]
     assert all(value not in response.text for value in (source, role.id, BOB, "effort"))
-    assert template["lead_charter"] == "Coordinate."
-    assert template["kinds"] == [{"name": "Docs", "start": {"instructions": "Check sources."}}]
-    assert template["stages"][0]["instructions"] == "Triage."
+    assert template["lead_charter"] == "null"
+    assert template["kinds"] == [{"name": "Docs", "start": {"instructions": "2026-12-24"}}]
+    assert template["stages"][0]["instructions"] == "false"
     before = _stored_text(db_uri, target)
-    preview = await client.post(target_url + "/preview", headers=AS_ALICE, json=template)
+    preview = await client.post(target_url + "/preview", headers=upload, content=payload)
     assert preview.status_code == 200, preview.text
     assert len(preview.json()["changes"]) == 5
     assert not preview.json()["conflicts"]
     assert _stored_text(db_uri, target) == before
-    headers = {**AS_ALICE, "If-Match": preview.json()["revision"]}
-    applied = await client.put(target_url, headers=headers, json=template)
+    headers = {**upload, "If-Match": preview.json()["revision"]}
+    applied = await client.put(target_url, headers=headers, content=payload)
     assert applied.status_code == 200, applied.text
-    assert (await client.get(target_url, headers=AS_ALICE)).json() == template
-    repeat = await client.post(target_url + "/preview", headers=AS_ALICE, json=template)
+    assert yaml.safe_load((await client.get(target_url, headers=accept)).content) == template
+    repeat = await client.post(target_url + "/preview", headers=upload, content=payload)
     assert repeat.json()["changes"] == repeat.json()["conflicts"] == []
     saved = _stored_text(db_uri, target)
     response = await client.put(
-        target_url, headers={**AS_ALICE, "If-Match": repeat.json()["revision"]}, json=template
+        target_url, headers={**upload, "If-Match": repeat.json()["revision"]}, content=payload
     )
     assert response.status_code == 200
     assert _stored_text(db_uri, target) == saved
@@ -2248,9 +2258,23 @@ async def test_config_template_refusals(server: Any, db_uri: str) -> None:
         assert response.status_code in (400, 422), response.text
     assert (await client.put(url, headers=AS_ALICE, json=template)).status_code in (400, 422)
     assert _stored_text(db_uri, project) == before
-    for malformed in (b"{", b'{"version":1,"version":1}', b"x" * (512 * 1024 + 1)):
+    valid = yaml.safe_dump(template).encode()
+    for malformed in (
+        b"mandate: [",
+        valid + b"version: 1\n",
+        valid + b"---\nversion: 1\n",
+        valid.replace(b"Proposed", b"!!python/object:builtins.object {}"),
+        valid.replace(b"Proposed", b"&shared [*shared]"),
+        valid.replace(b"Proposed", b"[" * 30 + b"]" * 30),
+        valid.replace(b"Proposed", b"[a," + b"a," * 2100 + b"]"),
+        valid.replace(b"roles: []", b"roles: [{name: X, name: Y, instructions: ok}]"),
+        b"x" * (512 * 1024 + 1),
+    ):
         refused = await client.post(url + "/preview", headers=AS_ALICE, content=malformed)
-        assert refused.status_code in (400, 422)
+        assert refused.status_code in (400, 422), refused.text
+        refused = await client.put(url, headers={**AS_ALICE, **revision}, content=malformed)
+        assert refused.status_code in (400, 422), refused.text
+    assert _stored_text(db_uri, project) == before
     changed = await client.put(
         url, headers={**AS_ALICE, **revision}, json={**template, "mandate": "Changed"}
     )
