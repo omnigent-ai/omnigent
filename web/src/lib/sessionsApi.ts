@@ -2168,12 +2168,14 @@ async function withFullCardOutputs(
       (FILE_EDIT_TOOL_NAMES.includes(tool) && /^\s*[[{]/.test(item.output))
     );
   };
+  const results = await Promise.allSettled(
+    items.filter(needsFull).map((item) => fetchSessionItem(sessionId, item.id, signal)),
+  );
+  signal?.throwIfAborted();
   const full = new Map(
-    (
-      await Promise.all(
-        items.filter(needsFull).map((item) => fetchSessionItem(sessionId, item.id, signal)),
-      )
-    ).map((item) => [item.id, item]),
+    results.flatMap((result) =>
+      result.status === "fulfilled" ? [[result.value.id, result.value] as const] : [],
+    ),
   );
   return items.map((item) => full.get(item.id) ?? item);
 }

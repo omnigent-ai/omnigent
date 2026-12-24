@@ -2265,7 +2265,7 @@ describe("fetchSessionItemsPage", () => {
     );
   });
 
-  it("asks for tool output previews and loads card, JSON edit and orphan results in full", async () => {
+  it("asks for tool output previews, loads card, JSON edit and orphan results in full, and keeps a preview whose full read fails", async () => {
     const call = (id: string, name: string) => ({
       id: `fc_${id}`,
       response_id: "resp_1",
@@ -2303,6 +2303,7 @@ describe("fetchSessionItemsPage", () => {
           has_more: true,
         });
       }
+      if (itemId === "fco_orphan") return mockJsonResponse({}, { ok: false, status: 500 });
       return mockJsonResponse({ id: itemId, type: "function_call_output", output: "full" });
     });
 
@@ -2321,7 +2322,7 @@ describe("fetchSessionItemsPage", () => {
       page.items.filter(isFunctionCallOutputItem).map((item) => [item.id, item.output]),
     );
     expect(outputs).toEqual({
-      fco_orphan: "full",
+      fco_orphan: "head",
       fco_json_edit: "full",
       fco_edit: "The file a.py has been updated.",
       fco_ask: "full",
