@@ -117,15 +117,18 @@ export function sameServerSpacePath(
     const spaceId = decodeURIComponent(segment);
     const own = new URL(spaceLink(spaceId, rebasePath), window.location.href);
     const trim = (part: string) => part.replace(/\/+$/, "");
+    const query = (url: URL) => {
+      const params = new URLSearchParams(url.search);
+      params.sort();
+      return params.toString();
+    };
     if (
       link.origin !== own.origin ||
       trim(link.pathname) !== trim(own.pathname) ||
-      trim(link.hash) !== trim(own.hash)
+      trim(link.hash) !== trim(own.hash) ||
+      query(link) !== query(own)
     ) {
       return null;
-    }
-    for (const [key, value] of own.searchParams) {
-      if (link.searchParams.get(key) !== value) return null;
     }
     return spaceBoardPath(spaceId);
   } catch {

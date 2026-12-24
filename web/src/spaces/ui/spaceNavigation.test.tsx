@@ -94,6 +94,8 @@ describe("the space page a chat link opens on this server", () => {
     ["another page under it", `${origin}/space/space_1/edit`],
     ["a template", `${origin}/space/template/template_1`],
     ["a malformed escape", `${origin}/space/%E0%A4%A`],
+    ["an app-wide query", `${origin}/space/space_1?sidebar=open`],
+    ["a fragment", `${origin}/space/space_1#details`],
   ])("ignores %s", (_label, href) => {
     expect(sameServerSpacePath(href, (path) => path)).toBeNull();
   });
@@ -111,9 +113,7 @@ describe("the space page a chat link opens on this server", () => {
     expect(sameServerSpacePath(`${origin}/omnigent/space/space_1?o=1001`, mounted)).toBe(
       "/space/space_1",
     );
-    expect(sameServerSpacePath(`${origin}/omnigent/space/space_1?x=1&o=1001`, mounted)).toBe(
-      "/space/space_1",
-    );
+    expect(sameServerSpacePath(`${origin}/omnigent/space/space_1?x=1&o=1001`, mounted)).toBeNull();
     expect(sameServerSpacePath(`${origin}/omnigent/space/space_1?o=2002`, mounted)).toBeNull();
     expect(sameServerSpacePath(`${origin}/omnigent/space/space_1`, mounted)).toBeNull();
     expect(sameServerSpacePath(`${origin}/space/space_1?o=1001`, mounted)).toBeNull();
