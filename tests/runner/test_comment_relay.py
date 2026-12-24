@@ -2467,7 +2467,8 @@ async def test_agent_switch_moves_relay_to_new_bridge_dir(
     dir_a = bridge_dir_for_bridge_id(bridge_a)
     dir_b = bridge_dir_for_bridge_id(bridge_b)
     prepare_bridge_dir(bridge_a, workspace=tmp_path)
-    prepare_bridge_dir(bridge_b, workspace=tmp_path)
+    # Production names the conversation in bridge.json; a bridge id here would not match.
+    prepare_bridge_dir(session_id, bridge_id=bridge_b, workspace=tmp_path)
 
     try:
         transport = httpx.ASGITransport(app=app)

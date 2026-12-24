@@ -746,6 +746,70 @@ def _version_supports_waiting_status(server_version: str) -> bool:
         return False
 
 
+# A failed relay start leaves tool_relay.json naming the previous session, and
+# ensure_comment_relay logs such a failure instead of raising, so a transferred
+# Claude session retries until its relay advertises it.
+_CLAUDE_TRANSFER_RELAY_ATTEMPTS = 3
+_CLAUDE_TRANSFER_RELAY_RETRY_BACKOFF_S = 2.0
+
+
+async def _start_claude_relay_for_inbound_transfer(
+    session_id: str,
+    *,
+    server_client: httpx.AsyncClient | None,
+    session_labels: Mapping[str, str] | None,
+    ensure_comment_relay: Callable[..., Awaitable[None]],
+) -> None:
+    """
+    Start the tool relay of a Claude session whose terminal transfers in.
+
+    A ``/clear`` or ``/fork`` rotation hands the live terminal to the new
+    session, so until a relay for it is advertised, ``tool_relay.json`` names
+    the previous session's relay and the bridge's tool calls fail.
+
+    :param session_id: Newly-bound session id, e.g. ``"conv_new"``.
+    :param server_client: Omnigent client to resolve the bridge id label;
+        ``None`` without ``session_labels`` leaves the bridge unknown, so no
+        relay starts.
+    :param session_labels: Labels supplied by the initialization envelope.
+        ``None`` selects the labels callback.
+    :param ensure_comment_relay: The runner's relay starter.
+    :returns: None.
+    """
+    from omnigent.harnesses.claude_native.bridge import (
+        BRIDGE_ID_LABEL_KEY,
+        bridge_dir_for_bridge_id,
+        tool_relay_session_id,
+    )
+
+    labels = session_labels
+    if labels is None:
+        if server_client is None:
+            return
+        labels = await _session_labels_for_runner_spawn(
+            server_client=server_client,
+            session_id=session_id,
+        )
+    bridge_dir = bridge_dir_for_bridge_id(labels.get(BRIDGE_ID_LABEL_KEY) or session_id)
+    _logger.info(
+        "Starting the Claude tool relay for a session whose terminal transfers in: session=%s",
+        session_id,
+        extra={"session_id": session_id},
+    )
+    for attempt in range(1, _CLAUDE_TRANSFER_RELAY_ATTEMPTS + 1):
+        await ensure_comment_relay(session_id, explicit_bridge_dir=bridge_dir, await_notify=False)
+        if tool_relay_session_id(bridge_dir) == session_id:
+            return
+        if attempt < _CLAUDE_TRANSFER_RELAY_ATTEMPTS:
+            await asyncio.sleep(_CLAUDE_TRANSFER_RELAY_RETRY_BACKOFF_S)
+    _logger.warning(
+        "Claude tool relay for a transferred session not advertised after %d attempts: session=%s",
+        _CLAUDE_TRANSFER_RELAY_ATTEMPTS,
+        session_id,
+        extra={"session_id": session_id},
+    )
+
+
 async def _start_codex_relay_for_inbound_transfer(
     session_id: str,
     *,
@@ -4257,10 +4321,12 @@ def create_runner_app(
                 Callable[[], Awaitable[AgentSpec | ResolvedSpec | None]] | None
             ) = None
             _codex_transfer_inbound = False
+            _claude_transfer_inbound = False
 
             if harness_name == "claude-native":
 
                 async def _claude_pre_launch(has_terminal: bool) -> PreLaunchResult:
+                    nonlocal _claude_transfer_inbound
                     # Mirror the inline arm exactly: a rebuild (agent switch) tears
                     # the stale terminal down, but the transfer-inbound check still
                     # runs on the resulting terminal-absent state and, if a sibling
@@ -4289,6 +4355,7 @@ def create_runner_app(
                             resource_registry=resource_registry,
                             session_labels=init_context.labels,
                         )
+                        _claude_transfer_inbound = inbound
                         _logger.info(
                             "Claude terminal transfer-inbound check: session=%s "
                             "terminal_inbound=%s",
@@ -4500,9 +4567,17 @@ def create_runner_app(
                 # that beat it use that same fallback.
                 async def _start_claude_relay_early() -> None:
                     try:
-                        await _ensure_comment_relay_started(
-                            session_id, session_labels=init_context.labels
-                        )
+                        if _claude_transfer_inbound:
+                            await _start_claude_relay_for_inbound_transfer(
+                                session_id,
+                                server_client=server_client,
+                                session_labels=init_context.labels,
+                                ensure_comment_relay=_ensure_comment_relay_started,
+                            )
+                        else:
+                            await _ensure_comment_relay_started(
+                                session_id, session_labels=init_context.labels
+                            )
                     except Exception:
                         _logger.exception(
                             "Failed to pre-start comment relay for %s",
