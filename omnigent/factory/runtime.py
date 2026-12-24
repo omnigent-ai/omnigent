@@ -779,15 +779,22 @@ class FactoryRuntime:
         user_id: str | None = None,
         session_id: str | None = None,
         subject_id: str | None = None,
+        props: dict[str, Any] | None = None,
     ) -> None:
-        """Queue optional usage without waiting for beta storage on the request path."""
+        """Queue optional usage and its debug mirror without waiting for beta storage."""
         try:
             if not self.may_be_enabled() or not self.beta_ready():
                 return
-            from omnigent.factory.beta.usage import EVENT_PROPERTIES, UsageDelivery, count_dropped
+            from omnigent.factory.beta.usage import (
+                EVENT_PROPERTIES,
+                UsageDelivery,
+                clean_properties,
+                count_dropped,
+            )
 
             if name not in EVENT_PROPERTIES:
                 return
+            properties = clean_properties(name, props)
             created_at = int(time.time())
             if not self._lock.acquire(blocking=False):
                 count_dropped("busy_lock")
@@ -806,6 +813,7 @@ class FactoryRuntime:
                         user_id=user_id,
                         session_id=session_id,
                         subject_id=subject_id,
+                        props=properties,
                         created_at=created_at,
                     )
                 )

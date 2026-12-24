@@ -357,5 +357,16 @@ def approve_sign_off(
     if result is None:
         raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
     factory.ticket_events_written(result[0], result[1])
+    factory.queue_usage(
+        "ticket.approved",
+        project_id=caller.project.id,
+        user_id=None if caller.source_session_id else caller.user_id,
+        session_id=caller.source_session_id,
+        subject_id=result[0].id,
+        props={
+            "action": "withdraw" if withdraw else "approve",
+            "kind": "custom" if custom else "builtin",
+        },
+    )
     assert rules is not None
     return _view(current, result[0], rules, grants)
