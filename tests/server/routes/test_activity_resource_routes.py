@@ -60,9 +60,10 @@ _SHELL_RESULT = {
 
 
 class _FailingObserver(RecordingObserver):
-    """An observer whose every report raises."""
+    """An observer that records each report it's handed, then raises."""
 
     async def handle(self, activity: ServerActivity) -> None:
+        await super().handle(activity)
         raise RuntimeError(f"observer down on {type(activity).__name__}")
 
 
@@ -312,12 +313,17 @@ async def test_an_observer_that_raises_never_fails_a_shell_command(
     shell_client: tuple[httpx.AsyncClient, str],
 ) -> None:
     client, session_id = shell_client
-    _observe(_FailingObserver())
+    observer = _FailingObserver()
+    _observe(observer)
 
     assert (await _shell(client, session_id)).status_code == 200
     refused = await _shell(client, session_id, runner_status=409)
     assert refused.status_code == 409
     assert refused.json() == {"detail": "refused"}
+    # The observer was handed both, so its exceptions were what the route survived.
+    ran, refusal = observer.activities
+    assert isinstance(ran, ShellCommandRun) and ran.error is None
+    assert isinstance(refusal, ShellCommandRun) and refusal.error is not None
 
 
 # -- the default ----------------------------------------------------------------------
