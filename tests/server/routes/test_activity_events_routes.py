@@ -35,6 +35,7 @@ from omnigent.spec.types import SkillSpec
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from omnigent.tools.builtins.load_skill import format_skill_meta_text
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.server._activity_capture import RecordingObserver
@@ -390,6 +391,45 @@ async def test_an_interrupt_or_stop_reports_accepted_with_no_policy_step(
     assert response.status_code == 202, response.text
     (reported,) = observer.activities
     _assert_input(reported, session_id, event, outcome="accepted", policy_verdict=None)
+
+
+async def test_a_codex_side_chat_with_no_turn_reports_each_interrupt_and_stop_accepted(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """With no turn to stop, the first stop closes the side chat and a second finds it closed."""
+    parent_id = await _session(client, _CODEX)
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(parent_id, {"omnigent.wrapper": "codex-native-ui"})
+    store.set_runner_id(parent_id, "runner_parent")
+    started = await _post(
+        client,
+        parent_id,
+        {
+            "type": "external_codex_subagent_start",
+            "data": {"thread_id": "thread-side", "agent_nickname": "Side chat"},
+        },
+    )
+    assert started.status_code == 202, started.text
+    side_chat_id = started.json()["child_session_id"]
+    observer = RecordingObserver()
+    _observe(observer)
+    events = [
+        {"type": "interrupt", "data": {}},
+        {"type": "stop_session", "data": {}},
+        {"type": "stop_session", "data": {}},
+    ]
+
+    for event in events:
+        response = await _post(client, side_chat_id, event)
+        assert response.status_code == 202, response.text
+        assert response.json() == {"queued": False}
+
+    side_chat = store.get_conversation(side_chat_id)
+    assert side_chat is not None
+    assert side_chat.labels[CLOSED_LABEL_KEY] == CLOSED_LABEL_VALUE
+    assert len(observer.activities) == len(events)
+    for reported, event in zip(observer.activities, events, strict=True):
+        _assert_input(reported, side_chat_id, event, outcome="accepted", policy_verdict=None)
 
 
 async def test_a_native_message_with_no_runner_reports_persisted_as_failure(

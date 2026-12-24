@@ -2,15 +2,16 @@
 
 A create, a bundled create and a fork each report the session they made once it
 stands, with the request, its body and the response in hand; a failed create
-reports the error it raised. A rewind, a clear and a role restart each report the
-one session they continue in, and never as a fork. A model set or cleared reports
-once its whole PATCH succeeds, with the session as it was and as it is. With the
-default observer these routes run the statements they always ran, and an
-observer adds none.
+reports the error it raised once what it stored is undone. A rewind, a clear and a
+role restart each report the one session they continue in, and never as a fork. A
+model set or cleared reports once its whole PATCH succeeds, with the session as it
+was and as it is. With the default observer these routes run the statements they
+always ran, and an observer adds none.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
@@ -33,6 +34,7 @@ from omnigent.server.activity_reporting import (
 )
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.session_journal_store import SessionJournalStore
 from tests._helpers.statements import recorded_statements
 from tests.server._activity_capture import RecordingObserver
 from tests.server.helpers import build_agent_bundle, create_test_agent
@@ -56,6 +58,9 @@ from tests.server.test_factory_tools import restart_case as restart_case
 pytestmark = pytest.mark.asyncio
 
 _CLAUDE_SDK = {"type": "omnigent", "config": {"harness": "claude-sdk"}}
+
+# The app answers a cancel that escaped its route with 499.
+_CANCELLED_REQUEST = 499
 
 
 def _observe(observer: RecordingObserver) -> RecordingObserver:
@@ -167,6 +172,52 @@ async def test_a_failed_create_reports_the_error_it_raised(
     assert failed.body.cost_control_mode_override == "off"
     assert (failed.response, failed.conversation) == (None, None)
     assert isinstance(failed.error, OmnigentError)
+
+
+class _CancelledByReport(RecordingObserver):
+    """Records each report, then is cancelled."""
+
+    async def handle(self, activity: activity_reporting.ServerActivity) -> None:
+        await super().handle(activity)
+        raise asyncio.CancelledError
+
+
+async def test_a_create_that_fails_once_stored_is_undone_before_it_is_reported(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An observer cancelled by the failure's report can't leave the stored session behind."""
+    app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: "workflows"})
+    agent = await create_test_agent(client)
+    saved = await client.post(
+        "/v1/workflows",
+        json={
+            "name": "Review changes",
+            "description": "Review the local changes.",
+            "steps": [{"id": "review", "name": "Review the diff", "goal": "Find regressions."}],
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    stored: list[str] = []
+    fault = RuntimeError("journal unavailable")
+
+    def failing_append(self: SessionJournalStore, session_id: str, *args: Any, **kwargs: Any):
+        # The session's row is in; writing its plan is the step after.
+        stored.append(session_id)
+        raise fault
+
+    monkeypatch.setattr(SessionJournalStore, "append", failing_append)
+    observer = _observe(_CancelledByReport())
+
+    resp = await client.post(
+        "/v1/sessions", json={"agent_id": agent["id"], "workflow_id": saved.json()["id"]}
+    )
+
+    assert resp.status_code == _CANCELLED_REQUEST, resp.text
+    (failed,) = observer.activities
+    assert isinstance(failed, SessionCreated)
+    assert (failed.session_id, failed.error) == (None, fault)
+    [session_id] = stored
+    assert SqlAlchemyConversationStore(db_uri).get_conversation(session_id) is None
 
 
 async def test_a_failed_bundled_create_reports_the_error_it_raised(

@@ -2979,6 +2979,7 @@ def register_events_routes(
         if stop_codex_side_chat and is_session_closed(
             conv.labels, conv.title, conversation_id=conv.id
         ):
+            await _report_input("accepted")
             return {"queued": False}
         if body.type == _INTERRUPT_TYPE or stop_codex_side_chat:
             target_session_id = session_id
@@ -3009,6 +3010,7 @@ def register_events_routes(
                             session_id,
                             {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE},
                         )
+                    await _report_input("accepted")
                     return {"queued": False}
                 if (
                     not isinstance(response_id, str)

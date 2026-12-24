@@ -2588,6 +2588,7 @@ def register_core_routes(
         )
         # A create that stops before it is seeded leaves no session. Only a child
         # create stops with its request; a cancelled top-level create runs to its end.
+        create_error: Exception | None = None
         try:
             async with _create_undone_on_failure(
                 undo_cancelled=body.parent_session_id is not None or role_session is not None
@@ -2633,21 +2634,8 @@ def register_core_routes(
                         level_cap=level_cap,
                         role_session=role_session,
                     )
-                except IdentitySessionTaken:
-                    # Not a failed create: the handler below returns the winning session.
-                    raise
                 except Exception as exc:
-                    if activity_reporting.server_activity_observed():
-                        await activity_reporting.report_server_activity(
-                            activity_reporting.SessionCreated(
-                                session_id=None,
-                                http_status=None,
-                                actor_id=user_id,
-                                request=request if role_session is None else None,
-                                body=body,
-                                error=exc,
-                            )
-                        )
+                    create_error = exc
                     raise
                 # Notify the runner about the new session so it can resolve
                 # the spec and cache sub_agent_name before the first turn.
@@ -2870,6 +2858,20 @@ def register_core_routes(
                 liveness_lookup=liveness_lookup,
                 request=request,
             )
+        except Exception as exc:
+            # Reported once the create is undone, so an observer can't cut the undo short.
+            if exc is create_error and activity_reporting.server_activity_observed():
+                await activity_reporting.report_server_activity(
+                    activity_reporting.SessionCreated(
+                        session_id=None,
+                        http_status=None,
+                        actor_id=user_id,
+                        request=request if role_session is None else None,
+                        body=body,
+                        error=exc,
+                    )
+                )
+            raise
 
         try:
             # Host launch: if a host is targeted (caller-supplied or
