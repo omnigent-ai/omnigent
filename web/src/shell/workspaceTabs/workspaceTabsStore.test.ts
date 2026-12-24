@@ -2002,7 +2002,7 @@ describe("the Chrome rail mirror", () => {
   it("reopens an older tab past a Chrome one while Chrome tabs can't open", async () => {
     const { store } = makeStore({ initial: initial([files, chrome("A", hostA)], "A") });
     let allowed = false;
-    const reopen = vi.fn();
+    const reopen = vi.fn(() => "reopen-1");
     store.setChromeActions({
       canOpen: () => allowed,
       drawing: () => false,
@@ -2017,8 +2017,16 @@ describe("the Chrome rail mirror", () => {
     expect(store.findTab(reopened!)?.place).toEqual(files.place);
     expect(reopen).not.toHaveBeenCalled();
     allowed = true;
-    store.reopenClosed();
-    expect(reopen).toHaveBeenCalledOnce();
+    const reopening = store.reopenClosed();
+    // The Chrome tab comes back where it was, first, as a tab opening until the host answers.
+    expect(
+      store
+        .tabs()
+        .map((tab) => tab.id)
+        .slice(0, 2),
+    ).toEqual([reopening, reopened]);
+    expect(store.findTab(reopening!)?.place).toEqual({ kind: "chrome", opening: "reopen-1" });
+    expect(store.snapshot().canReopen).toBe(false);
   });
 
   it("keeps the last tab's pane until a close resolves and retains an unsuccessful reopen", async () => {

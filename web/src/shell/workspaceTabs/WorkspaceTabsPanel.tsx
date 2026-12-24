@@ -471,7 +471,6 @@ function WorkspaceTabsPanelImpl({
   const chromeWaiting = chromeBrowserPending || (showChromeBrowser && sessionOwner === null);
   const chromeDrawing = useChromeBrowserDrawing(conversationId);
   const chromeRailTabs = deriveChromeRailTabs(chrome, chromeAllowed);
-  const highlightedChrome = chromeRailTabs.find((tab) => isHighlightedChrome(tab, chrome));
   const [chromeAddressFocus, setChromeAddressFocus] = useState(false);
   useEffect(() => {
     if (selectedTab?.place.kind !== "chrome") setChromeAddressFocus(false);
@@ -553,7 +552,6 @@ function WorkspaceTabsPanelImpl({
   };
   const showChromeRef = useRef(showChrome);
   showChromeRef.current = showChrome;
-  const chromeSync = useRef({ conversationId: "", waiting: false });
   useEffect(() => {
     const actions = {
       canOpen: () => chromeAllowedRef.current,
@@ -587,7 +585,7 @@ function WorkspaceTabsPanelImpl({
     };
     const releaseChromeActions = store.setChromeActions(actions);
     const selected = store.selectedTab()?.place;
-    const current = chromeRef.current;
+    const current = chromeRef.current.latest();
     const needsSync =
       selected?.kind === "chrome" &&
       current.open &&
@@ -596,7 +594,6 @@ function WorkspaceTabsPanelImpl({
         (selected.opening !== undefined &&
           current.opening.some((tab) => tab.key === selected.opening) &&
           selected.opening !== current.selectedOpeningKey));
-    chromeSync.current = { conversationId, waiting: !!needsSync };
     if (needsSync && selected?.kind === "chrome") actions.select(selected);
     return releaseChromeActions;
   }, [store, conversationId]);
@@ -604,14 +601,14 @@ function WorkspaceTabsPanelImpl({
   useEffect(() => {
     // Without access the tabs stay saved and hidden, so a server or flag blip loses none.
     if (pending || chromeWaiting || !chromeAllowed) return;
-    if (chromeSync.current.conversationId === conversationId && chromeSync.current.waiting) {
-      chromeSync.current.waiting = false;
-      return;
-    }
+    // The controller's latest rail: a store change can render before the controller's does.
+    const rail = chrome.latest();
+    const railTabs = deriveChromeRailTabs(rail, true);
+    const highlighted = railTabs.find((tab) => isHighlightedChrome(tab, rail));
     store.mirrorChromeTabs(
-      chromeRailTabs.map(chromePlace),
-      highlightedChrome ? chromePlace(highlightedChrome) : null,
-      chrome.reported,
+      railTabs.map(chromePlace),
+      highlighted ? chromePlace(highlighted) : null,
+      rail.reported,
     );
   });
   useEffect(() => {
@@ -1256,7 +1253,8 @@ function WorkspaceTabsPanelImpl({
       ? sidebarTabs.find((tab) => !isUnknownTab(tab))?.id
       : undefined;
   useEffect(() => {
-    if (hiddenChromeFallback !== undefined) store.select(hiddenChromeFallback);
+    // In place of the hidden tab's step, so Forward still goes where it went.
+    if (hiddenChromeFallback !== undefined) store.selectInPlace(hiddenChromeFallback);
   }, [store, hiddenChromeFallback]);
 
   const newTab = () => {

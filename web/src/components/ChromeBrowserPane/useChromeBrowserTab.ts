@@ -514,23 +514,12 @@ export function useChromeBrowserTab(conversationId: string) {
     [conversationId, settle, update],
   );
 
-  const tabs = current.tabs?.filter((tab) => !current.closing.includes(tab.id));
-  const opening = current.opening.filter((tab) => !tab.cancelled);
-  const highlighted = highlightedTabId(current);
+  /** The rail as of the last change, which a render may not show yet. */
+  const latest = useCallback(() => railView(latestRef.current), []);
   return {
-    open: current.open,
+    ...railView(current),
+    latest,
     setOpen,
-    /** The session's Chrome tabs, without those closing; undefined until a host lists them. */
-    tabs,
-    /** New tabs the host hasn't opened yet. */
-    opening,
-    /** Whether `tabs` is the host's list rather than the saved one, which keeps only some. */
-    reported: current.reported,
-    /** The Chrome tab the rail shows as selected, or null while a new tab is. */
-    selectedTabId: highlighted,
-    /** The new tab the rail shows as selected, while it opens. */
-    selectedOpeningKey:
-      highlighted === null ? (opening.find((tab) => tab.show)?.key ?? null) : null,
     /** The tab the user picked, for the pane to switch to; null keeps the host's. */
     pickedTabId: current.pick,
     select,
@@ -541,6 +530,26 @@ export function useChromeBrowserTab(conversationId: string) {
     cancelOpening,
     dropOpening,
     applyReport,
+  };
+}
+
+/** What the rail shows of `state`. */
+function railView(state: RailState) {
+  const opening = state.opening.filter((tab) => !tab.cancelled);
+  const highlighted = highlightedTabId(state);
+  return {
+    open: state.open,
+    /** The session's Chrome tabs, without those closing; undefined until a host lists them. */
+    tabs: state.tabs?.filter((tab) => !state.closing.includes(tab.id)),
+    /** New tabs the host hasn't opened yet. */
+    opening,
+    /** Whether `tabs` is the host's list rather than the saved one, which keeps only some. */
+    reported: state.reported,
+    /** The Chrome tab the rail shows as selected, or null while a new tab is. */
+    selectedTabId: highlighted,
+    /** The new tab the rail shows as selected, while it opens. */
+    selectedOpeningKey:
+      highlighted === null ? (opening.find((tab) => tab.show)?.key ?? null) : null,
   };
 }
 

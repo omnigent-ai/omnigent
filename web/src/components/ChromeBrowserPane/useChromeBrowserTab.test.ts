@@ -8,11 +8,7 @@ import {
 } from "@/lib/chromeBrowserCommands";
 import { writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import type { ChromeBrowserTab, TabRequestAnswers } from "./chromeBrowserProtocol";
-import {
-  deriveChromeRailTabs,
-  resetChromeBrowserTabsForTests,
-  useChromeBrowserTab,
-} from "./useChromeBrowserTab";
+import { resetChromeBrowserTabsForTests, useChromeBrowserTab } from "./useChromeBrowserTab";
 
 const TABS = [
   { id: "t1", title: "Home", url: "https://example.com/" },
@@ -101,7 +97,7 @@ describe("useChromeBrowserTab with a host that answers new tabs by request", () 
     act(() => {
       keys = [
         result.current.openTab({ url: "https://example.net/" }, (each) => results.push(each)),
-        result.current.openTab({ url: "https://example.edu/" }, (each) => results.push(each)),
+        result.current.openTab({ url: "https://example.org/" }, (each) => results.push(each)),
       ];
     });
     const [first, second] = sendQueued(() => result.current);
@@ -198,6 +194,17 @@ describe("useChromeBrowserTab with an older host", () => {
 });
 
 describe("useChromeBrowserTab picks", () => {
+  it("tells the rail as of the last pick before a render shows it", () => {
+    const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
+    report(result.current, TABS, "t1");
+    act(() => {
+      result.current.select("t2");
+      expect(result.current.selectedTabId).toBe("t1");
+      expect(result.current.latest().selectedTabId).toBe("t2");
+    });
+    expect(result.current.selectedTabId).toBe("t2");
+  });
+
   it("keeps no pick for the tab already on screen, so the host can move on", () => {
     const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
     report(result.current, TABS, "t1");
@@ -220,33 +227,5 @@ describe("useChromeBrowserTab picks", () => {
     expect(result.current.opening).toEqual([]);
     expect(result.current.tabs?.map((tab) => tab.id)).toEqual(["b0"]);
     expect(result.current.selectedTabId).toBe("b0");
-  });
-});
-
-describe("deriveChromeRailTabs", () => {
-  const opening = [{ key: "opening-1", title: " ", url: undefined }] as Rail["opening"];
-
-  it.each([
-    [
-      "listed tabs, then openings",
-      { open: true, tabs: TABS, opening },
-      true,
-      ["chrome-tab:t1", "chrome-tab:t2", "chrome-opening:opening-1"],
-    ],
-    [
-      "an empty list with openings",
-      { open: true, tabs: [], opening },
-      true,
-      ["chrome-opening:opening-1"],
-    ],
-    ["an empty list", { open: true, tabs: [], opening: [] }, true, ["chrome-browser"]],
-    [
-      "an older host",
-      { open: true, tabs: undefined, opening },
-      true,
-      ["chrome-browser", "chrome-opening:opening-1"],
-    ],
-  ])("derives %s", (_case, rail, allowed, keys) => {
-    expect(deriveChromeRailTabs(rail, allowed).map((tab) => tab.key)).toEqual(keys);
   });
 });

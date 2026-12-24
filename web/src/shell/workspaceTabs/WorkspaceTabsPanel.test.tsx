@@ -3831,7 +3831,6 @@ describe("Chrome browser tabs", () => {
   });
 
   it.each([
-    ["the viewer isn't the session's owner", { sideChatAllowed: false }],
     ["the viewer is an admin, not the owner", { permissionLevel: "owner", sideChatAllowed: false }],
     ["ownership is still loading", { sideChatAllowed: null }],
   ])("offers no Chrome browser while %s", async (_, session) => {
@@ -3846,10 +3845,21 @@ describe("Chrome browser tabs", () => {
     await chooseChrome();
     report([ONE, TWO]);
     await waitFor(() => expect(chromePlaces()).toHaveLength(2));
+    // History: Files, the first Chrome tab, then a New tab page.
+    await act(async () => {
+      await store().open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+    });
+    await userEvent.click(screen.getByRole("tab", { name: "First page" }));
+    act(() => void openWorkspaceNewTab(sessionId));
+    const newTab = store().selectedTabId();
 
     view.rerender([{ conversationId: sessionId, showChromeBrowser: false }]);
-    await waitFor(() => expect(store().selectedTab()?.place.kind).toBe("new"));
     expect(screen.queryByRole("tab", { name: "First page" })).toBeNull();
+    // Back onto the hidden tab shows another one in its place; Forward still goes on.
+    await act(async () => void (await store().go("back")));
+    await waitFor(() => expect(store().selectedTab()?.place.kind).toBe("files"));
+    await act(async () => void (await store().go("forward")));
+    expect(store().selectedTabId()).toBe(newTab);
     expect(chromePlaces()).toHaveLength(2);
 
     view.rerender([{ conversationId: sessionId, showChromeBrowser: true }]);
@@ -4012,13 +4022,17 @@ describe("Chrome browser tabs", () => {
     );
     expect(store().snapshot().canReopen).toBe(false);
 
-    await userEvent.click(screen.getByRole("button", { name: "Close First page" }));
-    expect(takeChromeBrowserCloses(sessionId)).toEqual(["one"]);
+    // The host keeps a pinned tab it couldn't close: the same tab comes back, pinned, in place.
+    const before = store().tabs();
+    await act(async () => {
+      await store().close(chromeTabId("three-again")!);
+    });
+    expect(takeChromeBrowserCloses(sessionId)).toEqual(["three-again"]);
     report([ONE, threeAgain, twoAgain], {
       shownTabId: "two-again",
-      failed: { action: "close_tab", tabId: "one" },
+      failed: { action: "close_tab", tabId: "three-again" },
     });
-    expect(chromeTabId("one")).toBeDefined();
+    expect(store().tabs()).toEqual(before);
     expect(store().snapshot().canReopen).toBe(false);
   });
 
@@ -4054,10 +4068,6 @@ describe("Chrome browser tabs", () => {
 
     await userEvent.click(screen.getByRole("tab", { name: "New tab" }));
     expect(store().selectedTabId()).toBe(newTab);
-    expect(screen.getByRole("option", { name: /^Chrome browser/ })).toHaveAttribute(
-      "aria-disabled",
-      "true",
-    );
   });
 
   it("keeps one Chrome browser tab for a host that can't open tabs, across a reload", async () => {

@@ -762,6 +762,12 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     if (tabId === selectedTabId) return true;
     if (selectedTabId === null || !together.includes(selectedTabId) || !together.includes(tabId))
       return false;
+    return selectInPlace(tabId);
+  }
+
+  /** Select `tabId` in place of the current step, such as for a tab that can't show now. */
+  function selectInPlace(tabId: TabId): boolean {
+    if (tabId === selectedTabId) return true;
     const tab = findTab(tabId);
     if (!tab) return false;
     const onSelected = history.state.visits[history.state.cursor]?.tabId === selectedTabId;
@@ -851,9 +857,17 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     if (removed.id === selectedTabId) landAfterRemoval(index, restore);
     if (reopenable && chromePlace) {
       chromeActions?.close(chromePlace, whileShown, () => {
-        const kept = closed.filter((entry) => entry !== closedEntry);
-        if (kept.length === closed.length) return;
-        closed = kept;
+        // The host kept the tab: the same tab comes back where it was, unless it's back already.
+        closed = closed.filter((entry) => entry !== closedEntry);
+        const back = knownTabs().some(
+          (tab) =>
+            tab.id === removed.id ||
+            (tab.place.kind === "chrome" && tab.place.tab === chromePlace.tab),
+        );
+        if (!back && tabs.length < MAX_WORKSPACE_TABS) {
+          const at = Math.min(index, tabs.length);
+          tabs = [...tabs.slice(0, at), removed, ...tabs.slice(at)];
+        }
         commit();
       });
     }
@@ -1703,6 +1717,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     scopeId,
     mirrorChromeTabs,
     settleChromeOpening,
+    selectInPlace,
     refreshCanReopen,
     /** Let a panel act on Chrome tabs; the returned release leaves a later panel's in place. */
     setChromeActions(actions: ChromeTabActions) {

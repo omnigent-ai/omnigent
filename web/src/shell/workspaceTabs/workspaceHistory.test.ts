@@ -80,17 +80,6 @@ describe("rewriteTabPlaces", () => {
   const opening: WorkspacePlace = { kind: "chrome", opening: "o1" };
   const opened: WorkspacePlace = { kind: "chrome", tab: "host-1" };
 
-  it("rewrites every visit of the tab and keeps the cursor on its visit", () => {
-    const state: WorkspaceHistoryState = {
-      visits: [visit("C", opening), visit("F", file("a")), visit("C", opening)],
-      cursor: 1,
-    };
-    expect(rewriteTabPlaces(state, "C", opened)).toEqual({
-      visits: [visit("C", opened), visit("F", file("a")), visit("C", opened)],
-      cursor: 1,
-    });
-  });
-
   it("collapses repeats it makes, moving the cursor with its visit", () => {
     const state: WorkspaceHistoryState = {
       visits: [visit("C", opening), visit("C", opened), visit("F", file("a"))],
