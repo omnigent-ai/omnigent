@@ -72,6 +72,23 @@ afterEach(() => {
   setOmnigentHostConfig({});
 });
 
+describe("scheduled task ownership", () => {
+  it.each([
+    [undefined, undefined],
+    [null, null],
+    [{ kind: "unverified" }, { kind: "unverified" }],
+    [{ kind: "something_new", project_id: "proj_1" }, { kind: "unverified" }],
+    [{ kind: "slack_binding" }, { kind: "slack_binding" }],
+    [{ kind: "connection_rule" }, { kind: "connection_rule" }],
+  ])("normalizes ownership %j in lists and details", async (managedBy, expected) => {
+    const wire = { ...TASK_WIRE, managed_by: managedBy };
+    fetchMock.mockResolvedValueOnce(mockResponse({ scheduled_tasks: [wire] }));
+    expect((await listScheduledTasks())[0].managedBy).toEqual(expected);
+    fetchMock.mockResolvedValueOnce(mockResponse(wire));
+    expect((await getScheduledTask("st_1")).managedBy).toEqual(expected);
+  });
+});
+
 describe("runScheduledTaskNow", () => {
   it.each([
     [{ triggered: true, id: "st_1", run_id: "run_1" }, "run_1"],

@@ -9,6 +9,7 @@ import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "rea
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateScheduledTaskDialog";
 import factorySlackManager from "@/components/scheduled/__fixtures__/factorySlackManager.json";
+import { FACTORY_WATCHER_UNVERIFIED_MESSAGE } from "@/hooks/useFactoryWatcher";
 import { projectsQueryOptions } from "@/hooks/useConversations";
 import { SCHEDULED_TASKS_KEY, useScheduledTask } from "@/hooks/useScheduledTasks";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
@@ -4063,6 +4064,67 @@ it("keeps mixed PR links usable while GitLab status fails and recovers", async (
 });
 
 const WATCHER_PROVIDERS = ["slack", "jira", "linear", "github", "pagerduty"] as const;
+
+it.each(
+  WATCHER_PROVIDERS.flatMap((provider) =>
+    (["list", "menu", "detail"] as const).flatMap((surface) =>
+      (["active", "paused"] as const).map((state) => ({
+        provider,
+        surface,
+        state,
+        kind: "unverified",
+      })),
+    ),
+  ).concat([{ provider: "jira", surface: "detail", state: "active", kind: "something_new" }]),
+)(
+  "locks $kind ownership with a $provider prompt on $surface when $state",
+  async ({ provider, surface, state, kind }) => {
+    const server = serve();
+    const user = userEvent.setup();
+    server.taskRows = [
+      {
+        ...managedWatcherRow(provider),
+        prompt:
+          provider === "slack"
+            ? factorySlackManager.prompt
+            : sourceAutomation(false, provider).prompt,
+        state,
+        managed_by: { kind },
+      },
+    ];
+    const detail = surface === "detail";
+    const view = mount(
+      <SidebarDataProvider>
+        <Routes>
+          <Route path="/tasks" element={<TasksPage />} />
+          <Route path="/tasks/:taskId" element={<TaskDetailPage />} />
+        </Routes>
+      </SidebarDataProvider>,
+      detail ? "/tasks/managed-watcher" : "/tasks",
+      { ...CONNECTIONS_INFO, scheduled_task_clone: true },
+    );
+    await screen.findByTestId(detail ? "task-detail-page" : "scheduled-task-row");
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    expect(screen.getAllByText(FACTORY_WATCHER_UNVERIFIED_MESSAGE)[0]).toBeVisible();
+    expect(screen.queryByRole("link", { name: "Manage in Connections" })).toBeNull();
+    if (!detail) fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
+    await inOrder(
+      ["edit", "delete", "pause-toggle", "run-now", "share", "clone"],
+      async (action) => {
+        const control = screen.getByTestId(`${detail ? "task-detail" : "task"}-${action}`);
+        if (detail) expect(control).toBeDisabled();
+        else expect(control).toHaveAttribute("aria-disabled", "true");
+        const target = detail ? control.parentElement! : control;
+        await user.click(target);
+        target.focus();
+        await user.keyboard("{Enter} ");
+      },
+    );
+    expect(screen.getAllByText(FACTORY_WATCHER_UNVERIFIED_MESSAGE)[0]).toBeVisible();
+    expect(screen.queryByRole("link", { name: "Manage in Connections" })).toBeNull();
+    expect(server.requests.filter((request) => /^(POST|PATCH|DELETE) /.test(request))).toEqual([]);
+  },
+);
 
 // Authoritative ownership must lock every entry point without a binding lookup.
 it.each(

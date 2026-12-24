@@ -83,7 +83,7 @@ export type ScheduledTaskViewerRole = "owner" | "viewer";
 export type ScheduledTaskRunStatus =
   "scheduled" | "starting" | "running" | "succeeded" | "failed" | "skipped" | "incomplete";
 
-export interface ScheduledTaskManagedBy {
+export interface VerifiedScheduledTaskManagedBy {
   kind: "slack_binding" | "connection_rule";
   project_id: string;
   connection_id: string;
@@ -92,6 +92,8 @@ export interface ScheduledTaskManagedBy {
   slack_channel_id: string | null;
   run_blocked_reason: string | null;
 }
+
+export type ScheduledTaskManagedBy = VerifiedScheduledTaskManagedBy | { kind: "unverified" };
 
 /**
  * A scheduled task, camelCased from the server's `_to_response` shape. The
@@ -486,7 +488,12 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     rrule: wire.rrule,
     triggerConfig: omnigentEventTriggerFromWire(wire.trigger_config),
     ownerUserId: wire.owner_user_id,
-    managedBy: wire.managed_by,
+    managedBy:
+      wire.managed_by != null &&
+      wire.managed_by.kind !== "slack_binding" &&
+      wire.managed_by.kind !== "connection_rule"
+        ? { kind: "unverified" }
+        : wire.managed_by,
     agentId: wire.agent_id,
     timezone: wire.timezone,
     createdAt: wire.created_at,

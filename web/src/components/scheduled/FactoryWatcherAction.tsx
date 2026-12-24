@@ -12,7 +12,7 @@ export function FactoryWatcherGuidance() {
   const navigate = useNavigate();
   // Observe the shell's shared project list without starting requests or polling.
   const { data: projects } = useProjects({ enabled: false });
-  const managedBy = watcher.managedBy;
+  const managedBy = watcher.managedBy?.kind === "unverified" ? null : watcher.managedBy;
   const project = projects?.find((candidate) => candidate.id === managedBy?.project_id);
   function connectionPath(name: string) {
     if (!managedBy) return "";

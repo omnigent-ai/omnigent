@@ -8,6 +8,7 @@ import {
   ScheduledTaskApiError,
   type ScheduledTask,
   type ScheduledTaskManagedBy,
+  type VerifiedScheduledTaskManagedBy,
 } from "@/lib/scheduledTasksApi";
 import { factoryKeys, listSlackLinks, type SlackLink } from "@/lib/factoryApi";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -21,8 +22,11 @@ import {
 export const FACTORY_WATCHER_SETTINGS_MESSAGE =
   "This automation is managed by the project's Slack link. Go to the project's Connections → Manage channel links to Pause, Resume, Repair or Unlink it. Unlink removes the watcher.";
 
+export const FACTORY_WATCHER_UNVERIFIED_MESSAGE =
+  "Factory can't confirm which connection manages this automation, so it can't be changed here. The project owner can check the project's Factory Connections.";
+
 export function factoryWatcherMessage(
-  provider: ScheduledTaskManagedBy["provider"],
+  provider: VerifiedScheduledTaskManagedBy["provider"],
   readOnly = false,
 ): string {
   const names = {
@@ -46,6 +50,7 @@ export function factoryWatcherMessage(
 
 /** Authoritative ownership needs no binding read, including during a repair. */
 export function canRunManagedFactoryWatcher(task: ScheduledTask): boolean {
+  if (task.managedBy?.kind === "unverified") return false;
   const reason = task.managedBy?.run_blocked_reason;
   if (reason !== undefined) return reason === null && task.viewerRole === "owner";
   return (
@@ -84,6 +89,15 @@ export function FactoryWatcherProvider({
   const factoryOff = info !== "loading" && !isFeatureEnabled(info, "factory");
   const managedValue = useMemo(() => {
     const managedBy = task?.managedBy;
+    if (managedBy?.kind === "unverified") {
+      return {
+        restricted: true,
+        canRun: false,
+        message: FACTORY_WATCHER_UNVERIFIED_MESSAGE,
+        runBlockedReason: undefined,
+        managedBy,
+      };
+    }
     return managedBy && task
       ? {
           restricted: true,
