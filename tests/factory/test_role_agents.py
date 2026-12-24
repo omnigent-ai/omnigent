@@ -211,6 +211,13 @@ def test_each_new_role_gets_its_own_agent(board: Any) -> None:
             {"harness": "claude-native", "effort": "low"},
             id="own-effort",
         ),
+        pytest.param(
+            "own",
+            "claude-native",
+            True,
+            {"harness": "claude-native", "model": "role-model"},
+            id="own-matching-explicit-partial",
+        ),
     ],
 )
 def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
