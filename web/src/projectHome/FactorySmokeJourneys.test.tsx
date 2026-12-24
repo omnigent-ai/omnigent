@@ -697,13 +697,14 @@ function mount(
   };
 }
 
-function TicketView() {
+function TicketView({ canEdit = true, active = true }: { canEdit?: boolean; active?: boolean }) {
   return (
     <FactoryTicketPanel
       projectId={PROJECT_ID}
       ticketId={TICKET_ID}
       stages={STAGES}
-      canEdit
+      canEdit={canEdit}
+      activityPaused={!active}
       boardHref="/projects/Payments"
       expanded={false}
       onExpandedChange={() => undefined}
@@ -1755,6 +1756,144 @@ it.each([
     }
   },
 );
+
+describe("Ticket priority", () => {
+  it.each([
+    [0, "No priority"],
+    [1, "Urgent"],
+    [2, "High"],
+    [3, "Medium"],
+    [4, "Low"],
+  ] as const)(
+    "filters by name and saves numeric priority %s from the focused filter",
+    async (priority, name) => {
+      const server = serve();
+      server.ticket.priority = priority === 0 ? 2 : 0;
+      const view = mount(<TicketView />);
+      const currentName = priority === 0 ? "High" : "No priority";
+      fireEvent.click(await screen.findByRole("button", { name: `Priority: ${currentName}` }));
+      const filter = await screen.findByRole("combobox", { name: "Change priority to…" });
+      expect(filter).toHaveFocus();
+      const rows = screen.getAllByRole("option");
+      const names = ["No priority", "Urgent", "High", "Medium", "Low"];
+      expect(rows).toHaveLength(names.length);
+      for (const [index, label] of names.entries()) {
+        expect(rows[index]).toHaveAccessibleName(
+          label === currentName ? `${label} (current)` : label,
+        );
+        expect(rows[index]).not.toHaveAttribute("aria-checked");
+      }
+      fireEvent.change(filter, { target: { value: "High" } });
+      expect(screen.getAllByRole("option")).toHaveLength(1);
+      expect(
+        screen.getByRole("option", { name: currentName === "High" ? "High (current)" : "High" }),
+      ).toBeVisible();
+      await userEvent.type(filter, String(priority));
+      expect(filter).toHaveValue("High");
+      await screen.findByRole("button", { name: `Priority: ${name}` });
+      expect(server.ticket.priority).toBe(priority);
+      expect(
+        server.calls.filter((call) => call.method === "PATCH" && call.path === TICKET).at(-1)?.body,
+      ).toEqual({ priority });
+      expect(
+        view.client.getQueryData<Ticket>(factoryKeys.ticket(PROJECT_ID, TICKET_ID))?.priority,
+      ).toBe(priority);
+    },
+  );
+
+  it("opens with P, selects a row and keeps the saved chip through pending writes and refusals", async () => {
+    const server = serve();
+    server.ticket.priority = 2;
+    const view = mount(<TicketView />);
+    await screen.findByRole("button", { name: "Priority: High" });
+    fireEvent.keyDown(document.body, { key: "p" });
+    const urgent = await screen.findByRole("option", { name: "Urgent" });
+    server.refuseEdit = true;
+    fireEvent.click(urgent);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Edit refused");
+    expect(screen.getByRole("button", { name: "Priority: High" })).toBeVisible();
+    server.refuseEdit = false;
+    let release!: () => void;
+    server.editGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Priority: High" }));
+    fireEvent.click(await screen.findByRole("option", { name: "Urgent" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Priority: High" })).toBeDisabled(),
+    );
+    expect(server.ticket.priority).toBe(2);
+    release();
+    await screen.findByRole("button", { name: "Priority: Urgent" });
+    expect(
+      view.client.getQueryData<Ticket>(factoryKeys.ticket(PROJECT_ID, TICKET_ID))?.priority,
+    ).toBe(1);
+  });
+
+  it.each([undefined, 0, 1, 2, 3, 4] as const)(
+    "gates priority %s for readers and older servers",
+    async (priority) => {
+      const server = serve();
+      server.ticket.priority = priority;
+      mount(<TicketView canEdit={priority === undefined} />);
+      const panel = await screen.findByRole("region", { name: server.ticket.title });
+      const name =
+        priority === undefined
+          ? null
+          : ["No priority", "Urgent", "High", "Medium", "Low"][priority];
+      if (name) expect(within(panel).getByRole("img", { name })).toBeVisible();
+      else expect(within(panel).queryByText("Priority")).toBeNull();
+      expect(screen.queryByRole("button", { name: /^Priority:/ })).toBeNull();
+      fireEvent.keyDown(document.body, { key: "p" });
+      expect(screen.queryByPlaceholderText("Change priority to…")).toBeNull();
+    },
+  );
+
+  it("leaves typing, modifiers, composition and other menus alone and removes the shortcut on unmount", async () => {
+    const server = serve();
+    server.ticket.priority = 0;
+    const view = mount(<TicketView />);
+    await screen.findByRole("button", { name: "Priority: No priority" });
+    const panel = screen.getByTestId("factory-ticket-panel");
+    for (const props of [
+      { ctrlKey: true },
+      { metaKey: true },
+      { altKey: true },
+      { shiftKey: true },
+      { repeat: true },
+      { isComposing: true },
+      { keyCode: 229 },
+    ]) {
+      fireEvent.keyDown(panel, { key: "p", ...props });
+      expect(screen.queryByPlaceholderText("Change priority to…")).toBeNull();
+    }
+    for (const tag of ["input", "textarea", "div"]) {
+      const field = document.createElement(tag);
+      if (tag === "div") field.setAttribute("contenteditable", "true");
+      panel.appendChild(field);
+      fireEvent.keyDown(field, { key: "p" });
+      expect(screen.queryByPlaceholderText("Change priority to…")).toBeNull();
+      field.remove();
+    }
+    for (const attribute of ["hidden", "inert"]) {
+      panel.setAttribute(attribute, "");
+      fireEvent.keyDown(panel, { key: "p" });
+      expect(screen.queryByPlaceholderText("Change priority to…")).toBeNull();
+      panel.removeAttribute(attribute);
+    }
+    const overlay = document.createElement("div");
+    overlay.setAttribute("aria-modal", "true");
+    document.body.appendChild(overlay);
+    fireEvent.keyDown(panel, { key: "p" });
+    expect(screen.queryByPlaceholderText("Change priority to…")).toBeNull();
+    overlay.remove();
+    fireEvent.click(screen.getByRole("button", { name: "Add or remove labels" }));
+    fireEvent.keyDown(panel, { key: "p" });
+    expect(screen.queryByPlaceholderText("Change priority to…")).toBeNull();
+    view.unmount();
+    expect(fireEvent.keyDown(document.body, { key: "p" })).toBe(true);
+  });
+});
 
 it("opens a ticket, edits it, mentions a role and attaches a pull request", async () => {
   const server = serve();
