@@ -137,6 +137,8 @@ with their own terminal retain the switcher.
 - In the desktop app, Control+` or File → New Terminal does the same, also
   while an embedded browser tab has focus. The menu item is disabled whenever
   the chord would be inert.
+- In any terminal, hover a printed workspace file path (`grep -Hn` hits, compiler
+  diagnostics, tracebacks) and click it to open the Files viewer at the cited line.
 - Select an open shell from the rail's shell list; close it from its tab.
   In the Electron desktop app, Cmd/Ctrl+W also closes the selected visible
   workspace tab, using the same terminal confirmation. A read-only viewer's
@@ -320,6 +322,8 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   `tests/runner/test_native_terminal_start_error_payload.py::test_host_setup_error_surfaces_its_remedy`
   (plain `uv run pytest`) checks that a host without a usable tmux shows how
   to fix it, not a runner-log pointer.
+- **`file-path-links`:**
+  `tests/e2e_ui/shells/test_terminal_session_links.py::test_printed_workspace_file_path_opens_in_files_viewer`
 - **`hidden-terminal`:**
   `tests/e2e_ui/chat/test_hidden_terminal_scrollbar.py::test_hidden_terminal_scrollbar_never_paints_over_foreground`
 - **`dialog-routing`:**

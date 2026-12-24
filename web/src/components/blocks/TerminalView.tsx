@@ -55,7 +55,11 @@ import { hasTerminalLocalPathsBridge } from "@/lib/nativeBridge";
 import { terminalLocalPathsAvailable } from "@/lib/terminalLocalPaths";
 import { type TerminalDropTarget, useTerminalFileInput } from "./useTerminalFileInput";
 import { useTerminalFind } from "./useTerminalFind";
-import { fetchWorkspaceFileExists } from "@/hooks/useWorkspaceChangedFiles";
+import {
+  fetchWorkspaceFileExists,
+  useWorkspaceServeable,
+  type WorkspaceAvailability,
+} from "@/hooks/useWorkspaceChangedFiles";
 import {
   useFileViewer,
   useFileViewerConversationId,
@@ -91,6 +95,7 @@ import {
   WS_CLOSE_WRONG_REPLICA,
 } from "./TerminalSession";
 import type { TerminalFilePathLinks } from "./TerminalLinkProvider";
+import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 
 /**
  * Backoff schedule for automatic re-attach after a transport-level
@@ -251,16 +256,22 @@ export function TerminalView({
   const workspacePaths = useWorkspacePaths();
   const fileViewerConversationId = useFileViewerConversationId();
   const queryClient = useContext(QueryClientContext);
+  const availability: WorkspaceAvailability = {
+    serveable: useWorkspaceServeable(fileViewerConversationId),
+    runnerOnline: useSessionRunnerOnline(fileViewerConversationId),
+  };
   const fileLinkRef = useRef({
     openFile,
     queryClient,
     conversationId: fileViewerConversationId,
+    availability,
     ...workspacePaths,
   });
   fileLinkRef.current = {
     openFile,
     queryClient,
     conversationId: fileViewerConversationId,
+    availability,
     ...workspacePaths,
   };
   const openFileTarget = useCallback((target: TerminalWorkspaceFileTarget) => {
@@ -297,6 +308,7 @@ export function TerminalView({
           current.queryClient,
           current.conversationId,
           target.path,
+          current.availability,
         );
         return exists ? target : null;
       },

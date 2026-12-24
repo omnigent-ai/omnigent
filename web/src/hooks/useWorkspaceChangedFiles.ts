@@ -1219,23 +1219,37 @@ function existenceListingQuery(
   };
 }
 
+/** What the session's health reports, read where {@link useWorkspaceFileExists} would. */
+export interface WorkspaceAvailability {
+  /** {@link useWorkspaceServeable}: false only when nothing can serve the workspace. */
+  serveable: boolean | undefined;
+  /** {@link useSessionRunnerOnline}: undefined until health is known. */
+  runnerOnline: boolean | undefined;
+}
+
 /**
  * Whether a parent listing shows ``path`` (workspace-relative or host-absolute) names an
  * existing file, for checks made outside React. Shares {@link useWorkspaceFileExists}'s
  * cache, so a path chat already verified costs no request; a failed listing is false.
+ * Nothing is requested while the workspace can't be served.
  */
 export async function fetchWorkspaceFileExists(
   queryClient: QueryClient,
   conversationId: string,
   path: string,
+  { serveable, runnerOnline }: WorkspaceAvailability,
 ): Promise<boolean> {
+  if (serveable === false) return false;
   let listing: DirListingPage | null;
   try {
     listing = await queryClient.fetchQuery({
       ...existenceListingQuery(queryClient, conversationId, existenceParentDir(path)),
-      // No listing yet, or one kept while the runner was away, is checked again next time.
+      // A listing the runner couldn't give (none yet, or one kept from before) is
+      // checked again once the runner is back, and reused for the interval until then.
       staleTime: (query) =>
-        !query.state.data || query.state.data.fromCache ? 0 : EXISTENCE_LISTING_STALE_MS,
+        (!query.state.data || query.state.data.fromCache) && runnerOnline === true
+          ? 0
+          : EXISTENCE_LISTING_STALE_MS,
     });
   } catch {
     return false;
