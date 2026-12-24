@@ -23,7 +23,9 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
+from sqlalchemy import delete
 
+from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.errors import OmnigentError
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
@@ -100,7 +102,7 @@ def test_file_and_unfile_session_single_user(db_uri: str, request: pytest.Fixtur
     request.addfinalizer(runtime.close)
     app = _single_user_app(db_uri)
     app.add_middleware(ProjectSessionAccessMiddleware, access=runtime)
-    client = TestClient(app)
+    client = TestClient(app, raise_server_exceptions=False)
 
     project = client.post("/v1/projects", json={"name": "Work"}).json()
 
@@ -133,10 +135,21 @@ def test_file_and_unfile_session_single_user(db_uri: str, request: pytest.Fixtur
     unfiled = client.get("/v1/sessions?project=")
     assert conv.id in [s["id"] for s in unfiled.json()["data"]]
 
+    sessions = SqlAlchemyConversationStore(db_uri)
+    missing_metadata = sessions.create_conversation(agent_id=AGENT_ID)
+    with sessions._session("test_remove_session_metadata") as session:
+        session.execute(
+            delete(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == missing_metadata.id,
+            )
+        )
+    missing = client.patch(f"/v1/sessions/{missing_metadata.id}", json={"project_id": ""})
+    assert missing.status_code == 404
+
     SqlAlchemyFactorySettingsStore(db_uri).update(
         project["id"], actor_user_id=None, changes={"enabled": True}
     )
-    sessions = SqlAlchemyConversationStore(db_uri)
     inside = sessions.create_conversation(agent_id=AGENT_ID, project_id=project["id"])
     for moving, destination in ((conv, project["id"]), (inside, "")):
         sessions.set_labels(moving.id, {"purpose": "original"})

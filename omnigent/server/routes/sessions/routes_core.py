@@ -406,7 +406,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import host_is_live
 from omnigent.stores.permission_store import PermissionStore, read_all_grants
-from omnigent.stores.project_store import ProjectStore
+from omnigent.stores.project_store import ProjectStore, factory_config_enabled
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 from omnigent.stores.session_pull_request_store import SessionSummary
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY, resolve_session_surface
@@ -3575,10 +3575,10 @@ def register_core_routes(
     # would otherwise be captured by the ``{session_id}`` path param and 404
     # as a missing conversation.
 
-    @router.get("/sessions/projects")
+    @router.get("/sessions/projects", response_model=list[SessionProjectSummary])
     async def list_session_projects(
         request: Request,
-    ) -> list[SessionProjectSummary]:
+    ) -> JSONResponse:
         """
         Return the caller's project summaries in their preferred display order.
 
@@ -3613,9 +3613,9 @@ def register_core_routes(
                             name=proj.name,
                             icon=icon if isinstance(icon, str) else None,
                             muted=proj.config.get("muted") is True,
-                            factory_enabled=follows_project_acl,
+                            factory_enabled=factory_config_enabled(proj.config),
                             sessions_follow_project_acl=follows_project_acl,
-                            project_sessions_cleanup=True,
+                            project_sessions_cleanup=follows_project_acl,
                         )
                     )
             from omnigent.stores.project_store import apply_project_order
@@ -3628,7 +3628,20 @@ def register_core_routes(
                 project_name=lambda p: p.name,
             )
 
-        return await asyncio.to_thread(_list_projects)
+        summaries = await asyncio.to_thread(_list_projects)
+        return JSONResponse(
+            content=[
+                summary.model_dump(
+                    mode="json",
+                    exclude=(
+                        set()
+                        if summary.sessions_follow_project_acl
+                        else {"sessions_follow_project_acl", "project_sessions_cleanup"}
+                    ),
+                )
+                for summary in summaries
+            ]
+        )
 
     # ── PUT /sessions/{session_id}/read-state ─────────────────────
     #

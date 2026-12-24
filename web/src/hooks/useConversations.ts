@@ -3377,18 +3377,20 @@ export function useDeleteProject() {
         .getQueryData<ProjectSummary[]>(["projects"])
         ?.find((p) => p.id === id);
       const factoryCleanup =
-        project?.factory_enabled === true && project.project_sessions_cleanup === true;
+        project?.sessions_follow_project_acl === true && project.project_sessions_cleanup === true;
       const checkRunning = async (partialCleanup = false): Promise<DeleteProjectResult | null> => {
         if (stopRunning) return null;
         const factoryRunningCount =
-          project?.factory_enabled === true ? await previewProjectSessionCleanup(id) : 0;
+          project?.sessions_follow_project_acl === true
+            ? await previewProjectSessionCleanup(id)
+            : 0;
         const runningCount = Math.max(
           members.filter(isSessionWorking).length,
           typeof factoryRunningCount === "number" ? factoryRunningCount : 0,
         );
         if (
           factoryRunningCount === "unknown" ||
-          (factoryRunningCount === "unsupported" && project?.factory_enabled !== false)
+          (factoryRunningCount === "unsupported" && project?.sessions_follow_project_acl !== false)
         )
           return {
             status: "needs_running_confirmation",

@@ -5302,7 +5302,14 @@ describe("useDeleteProject", () => {
       const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
       queryClient.setQueryData(
         ["projects"],
-        [{ id: "p_1", factory_enabled: true, project_sessions_cleanup: true }],
+        [
+          {
+            id: "p_1",
+            factory_enabled: true,
+            sessions_follow_project_acl: true,
+            project_sessions_cleanup: true,
+          },
+        ],
       );
       const wrapper = ({ children }: { children: ReactNode }) =>
         createElement(QueryClientProvider, { client: queryClient }, children);
@@ -5363,7 +5370,14 @@ describe("useDeleteProject", () => {
       const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
       queryClient.setQueryData(
         ["projects"],
-        [{ id: "p_1", factory_enabled: true, project_sessions_cleanup: true }],
+        [
+          {
+            id: "p_1",
+            factory_enabled: true,
+            sessions_follow_project_acl: true,
+            project_sessions_cleanup: true,
+          },
+        ],
       );
       const invalidate = vi.spyOn(queryClient, "invalidateQueries");
       const wrapper = ({ children }: { children: ReactNode }) =>
@@ -5541,7 +5555,14 @@ describe("useDeleteProject", () => {
     const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
     queryClient.setQueryData(
       ["projects"],
-      [{ id: "p_1", factory_enabled: true, project_sessions_cleanup: true }],
+      [
+        {
+          id: "p_1",
+          factory_enabled: true,
+          sessions_follow_project_acl: true,
+          project_sessions_cleanup: true,
+        },
+      ],
     );
     const wrapper = ({ children }: { children: ReactNode }) =>
       createElement(QueryClientProvider, { client: queryClient }, children);
@@ -5555,20 +5576,21 @@ describe("useDeleteProject", () => {
   });
 
   it.each([
-    [false, true, undefined, 0],
-    [true, undefined, undefined, 0],
-    [true, true, undefined, 0],
-    [true, true, "not_found", 0],
-    [true, true, "factory_off", 0],
-    [true, true, undefined, 1],
-    [true, true, "family_spans_projects", 0],
-    [true, true, undefined, 2],
-    [true, true, "budget", 1],
+    [false, undefined, true, undefined, 0],
+    [true, undefined, true, undefined, 0],
+    [true, true, undefined, undefined, 0],
+    [true, true, true, undefined, 0],
+    [true, true, true, "not_found", 0],
+    [true, true, true, "factory_off", 0],
+    [true, true, true, undefined, 1],
+    [true, true, true, "family_spans_projects", 0],
+    [true, true, true, undefined, 2],
+    [true, true, true, "budget", 1],
   ] as const)(
-    "uses separate cleanup safely (factory=%s, capability=%s, cleanup error=%s, delete races=%s)",
-    async (factoryEnabled, capability, cleanupError, deleteRaces) => {
+    "uses separate cleanup safely (factory=%s, project ACL=%s, capability=%s, cleanup error=%s, delete races=%s)",
+    async (factoryEnabled, followsProjectAcl, capability, cleanupError, deleteRaces) => {
       vi.mocked(projectsApi.deleteProjectTickets).mockRestore();
-      if (!factoryEnabled) vi.mocked(projectsApi.previewProjectSessionCleanup).mockRestore();
+      if (!followsProjectAcl) vi.mocked(projectsApi.previewProjectSessionCleanup).mockRestore();
       fetchMock.mockResolvedValueOnce(
         mockResponse({
           data: [
@@ -5580,7 +5602,7 @@ describe("useDeleteProject", () => {
       );
       fetchMock.mockResolvedValueOnce(mockResponse({ id: "p_1", config: { factory: {} } }));
       fetchMock.mockResolvedValueOnce(mockResponse({ deleted: 0, removed_rows: 0, remaining: 0 }));
-      const serverCleanup = factoryEnabled && capability === true;
+      const serverCleanup = followsProjectAcl === true && capability === true;
       const fallback =
         !serverCleanup || cleanupError === "not_found" || cleanupError === "factory_off";
       const conflict = (cleanupCode: string) =>
@@ -5636,6 +5658,9 @@ describe("useDeleteProject", () => {
             id: "p_1",
             name: "Sprint 42",
             factory_enabled: factoryEnabled,
+            ...(followsProjectAcl === undefined
+              ? {}
+              : { sessions_follow_project_acl: followsProjectAcl }),
             ...(capability === undefined ? {} : { project_sessions_cleanup: capability }),
           },
         ],
@@ -5654,7 +5679,7 @@ describe("useDeleteProject", () => {
         vi.useRealTimers();
       }
       await waitFor(() => {
-        if (!factoryEnabled)
+        if (!followsProjectAcl)
           expect(
             fetchMock.mock.calls.filter(([url]) => String(url).includes("/sessions:cleanup")),
           ).toEqual([]);

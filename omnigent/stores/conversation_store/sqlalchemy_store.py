@@ -4066,11 +4066,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                     meta = session.get(
                         SqlConversationMetadata, (current_workspace_id(), conversation_id)
                     )
-                    actual = (
-                        {meta.id: meta.project_id}
-                        if meta is not None and meta.family_id is None
-                        else {}
-                    )
+                    if meta is None:
+                        return False
+                    actual = {meta.id: meta.project_id} if meta.family_id is None else {}
                     if dict(expected_family_placements) != actual:
                         raise OmnigentError(
                             "Session family changed projects", code=ErrorCode.CONFLICT
@@ -4086,7 +4084,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         SqlConversationMetadata.project_id == expected_project_id
                     )
                 if expected_family_placements is not None:
-                    expected_source = expected_family_placements[conversation_id]
+                    expected_source = expected_family_placements.get(conversation_id)
                     statement = statement.where(
                         SqlConversationMetadata.project_id.is_(None)
                         if expected_source is None
