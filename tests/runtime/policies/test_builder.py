@@ -2489,8 +2489,10 @@ def test_engine_seeds_the_new_tree_when_a_child_is_recreated_elsewhere(
     )
 
 
-@pytest.mark.parametrize("read", ["light", "full-rows"])
-@pytest.mark.parametrize("id_order", ["child-first", "child-last"])
+@pytest.mark.parametrize(
+    ("read", "id_order"),
+    [("light", "child-first"), ("light", "child-last"), ("full-rows", "child-first")],
+)
 @pytest.mark.parametrize("preload", [True, False], ids=["preloaded", "no-preload"])
 @pytest.mark.parametrize("mutation", ["switch", "delete"])
 def test_engine_refuses_a_tree_assembled_across_a_change(

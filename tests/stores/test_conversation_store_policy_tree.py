@@ -3,6 +3,7 @@ policy-engine builds make, with full rows only for the members they read fields 
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,7 @@ from sqlalchemy import event, select
 
 from omnigent.db.db_models import SqlConversation, SqlConversationMetadata
 from omnigent.entities import Conversation
+from omnigent.errors import StaleCursorError
 from omnigent.runtime.policies import builder
 from omnigent.stores.conversation_store import SpawnTreeUsage
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -57,10 +59,39 @@ def test_split_usage_page_statement_count(tmp_path: Path, monkeypatch: pytest.Mo
             usage = builder.load_session_usage(root.id, reader, root_conversation_id=root.id)
         assert usage["total_cost_usd"] == 2000
         counts.append(len([sql for sql in statements if not sql.startswith("PRAGMA")]))
-    assert counts == [3, 2]
+    assert counts == [3, 6]
     metadata_reads = [sql for sql in statements if "conversation_metadata.id IN (" in sql]
     # The first parameter scopes the lookup to the workspace.
-    assert [sql.count("?") - 1 for sql in metadata_reads] == [2001]
+    assert [sql.count("?") - 1 for sql in metadata_reads] == [500, 500, 500, 500, 1]
+
+
+@pytest.mark.parametrize("limit", [2, 5], ids=["remaining-page", "empty-page"])
+def test_usage_page_rejects_a_cursor_moved_to_another_root(tmp_path: Path, limit: int) -> None:
+    store = _store(tmp_path, split=False)
+    root = store.create_conversation(conversation_id="0" * 32)
+    for index in range(1, 5):
+        store.create_conversation(
+            conversation_id=f"{index:032x}", kind="sub_agent", parent_conversation_id=root.id
+        )
+    other_root = store.create_conversation()
+    page = store.list_spawn_tree_usage_page(root.id, limit=limit)
+    assert page is not None and len(page.data) == limit
+    assert page.last_id is not None
+
+    assert asyncio.run(store.delete_conversation(page.last_id))
+    moved = store.create_conversation(
+        conversation_id=page.last_id, kind="sub_agent", parent_conversation_id=other_root.id
+    )
+    assert store.get_conversation(moved.id).root_conversation_id == other_root.id
+    continuation = store.list_spawn_tree_for_policy_page(
+        root.id, full_row_ids=frozenset(), limit=2, after=page.last_id
+    )
+    assert continuation is not None
+    assert len(continuation.data) == (2 if limit == 2 else 0)
+    assert continuation.has_more == (limit == 2)
+
+    with pytest.raises(StaleCursorError):
+        store.list_spawn_tree_usage_page(root.id, limit=2, after=page.last_id)
 
 
 def _tree(store: SqlAlchemyConversationStore) -> dict[str, Any]:
