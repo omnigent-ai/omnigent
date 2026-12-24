@@ -3831,12 +3831,12 @@ describe("Chrome browser tabs", () => {
   });
 
   it.each([
-    ["the viewer isn't the session's owner", false, true],
-    ["ownership is still loading", null, true],
-    ["the feature is off", true, false],
-  ])("offers no Chrome browser while %s", async (_, owner, featureOn) => {
-    queryClient.setQueryData(["session", sessionId], { id: sessionId, sideChatAllowed: owner });
-    renderChrome({ showChromeBrowser: featureOn });
+    ["the viewer isn't the session's owner", { sideChatAllowed: false }],
+    ["the viewer is an admin, not the owner", { permissionLevel: "owner", sideChatAllowed: false }],
+    ["ownership is still loading", { sideChatAllowed: null }],
+  ])("offers no Chrome browser while %s", async (_, session) => {
+    queryClient.setQueryData(["session", sessionId], { id: sessionId, ...session });
+    renderChrome();
     expect(await screen.findByRole("option", { name: /^Browser/ })).toBeInTheDocument();
     expect(screen.queryByRole("option", { name: /^Chrome browser/ })).toBeNull();
   });
@@ -3919,51 +3919,49 @@ describe("Chrome browser tabs", () => {
     expect(error).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps the tab selected before a reload on screen, asking the host for nothing again", async () => {
+  it("keeps the tab selected before a reload on screen, past the tabs the saved list keeps", async () => {
     useRealPane();
-    const one = { kind: "chrome" as const, tab: "one" };
-    const tabs = [
-      {
-        id: "saved-one",
-        place: one,
-        binding: { kind: "chrome" as const },
-        openedBy: "user" as const,
-      },
-      {
-        id: "saved-two",
-        place: { kind: "chrome" as const, tab: "two" },
-        binding: { kind: "chrome" as const },
-        openedBy: "user" as const,
-      },
-    ];
+    // More tabs than the saved Chrome list keeps; the one past it is pinned and selected.
+    const hostTabs = Array.from({ length: 101 }, (_, index) =>
+      hostTab(`t${index}`, `Page ${index}`),
+    );
+    const records = hostTabs.map((tab) => ({
+      id: `saved-${tab.id}`,
+      place: { kind: "chrome" as const, tab: tab.id },
+      binding: { kind: "chrome" as const },
+      openedBy: "user" as const,
+    }));
+    const last = { ...records[100], pinned: true as const };
+    const tabs = [last, ...records.slice(0, 100)];
     saveWorkspaceTabsSession(sessionId, {
       tabs,
-      selectedTabId: "saved-one",
-      timeline: [{ tabId: "saved-one", place: one }],
+      selectedTabId: last.id,
+      timeline: [{ tabId: last.id, place: last.place }],
       cursor: 0,
       closed: [],
     });
-    // The host showed the other tab last.
+    // The host showed another tab last.
     writeSessionWorkspaceState(sessionId, {
       chromeBrowserOpen: true,
-      chromeBrowserTabs: [ONE, TWO],
-      shownChromeBrowserTab: "two",
+      chromeBrowserTabs: hostTabs,
+      shownChromeBrowserTab: "t0",
     });
     renderChrome();
     await waitFor(() => expect(FakeChromeWebSocket.instances).toHaveLength(1));
+    expect(store().tabs()).toEqual(tabs);
     const socket = FakeChromeWebSocket.instances[0];
-    await connect(socket, hostState([ONE, TWO], "two"));
+    await connect(socket, hostState(hostTabs, "t0"));
 
     await waitFor(() =>
-      expect(socket.sentOfType("select_tab")).toEqual([{ type: "select_tab", id: "one" }]),
+      expect(socket.sentOfType("select_tab")).toEqual([{ type: "select_tab", id: "t100" }]),
     );
-    await act(async () => socket.receiveJson(hostState([ONE, TWO], "one")));
-    expect(store().selectedTabId()).toBe("saved-one");
-    expect(chromePlaces()).toEqual([one, { kind: "chrome", tab: "two" }]);
+    await act(async () => socket.receiveJson(hostState(hostTabs, "t100")));
+    expect(store().selectedTabId()).toBe(last.id);
+    expect(store().tabs()).toEqual(tabs);
     expect(socket.sentOfType("new_tab")).toEqual([]);
   });
 
-  it("closes the selected tab to the one before it, reopens it at its page, and brings back a tab the host kept", async () => {
+  it("closes the selected tab to the one before it, reopens each at its page, and brings back a tab the host kept", async () => {
     renderChrome();
     await chooseChrome();
     report([ONE, TWO, THREE]);
@@ -3976,15 +3974,20 @@ describe("Chrome browser tabs", () => {
       "true",
     );
     expect(chromePane.props?.pickedTabId).toBe("one");
-    expect(takeChromeBrowserCloses(sessionId)).toEqual(["two"]);
-    report([ONE, THREE]);
+    await userEvent.click(screen.getByRole("button", { name: "Close Third page" }));
+    expect(takeChromeBrowserCloses(sessionId)).toEqual(["two", "three"]);
+    report([ONE]);
 
+    // Each Reopen asks for its own tab, before the host answers either.
     act(() => void store().reopenClosed());
-    const [request] = takeChromeBrowserNewTabs(sessionId);
-    expect(request).toMatchObject({ url: TWO.url });
-    report([ONE, THREE, { ...TWO, id: "two-again" }], {
+    act(() => void store().reopenClosed());
+    const requests = takeChromeBrowserNewTabs(sessionId);
+    expect(requests).toMatchObject([{ url: THREE.url }, { url: TWO.url }]);
+    const threeAgain = { ...THREE, id: "three-again" };
+    const twoAgain = { ...TWO, id: "two-again" };
+    report([ONE, threeAgain, twoAgain], {
       shownTabId: "two-again",
-      opened: { [request.requestId]: "two-again" },
+      opened: { [requests[0].requestId]: "three-again", [requests[1].requestId]: "two-again" },
     });
     expect(screen.getByRole("tab", { name: "Second page" })).toHaveAttribute(
       "aria-selected",
@@ -3993,16 +3996,20 @@ describe("Chrome browser tabs", () => {
     expect(store().snapshot().canReopen).toBe(false);
 
     await userEvent.click(screen.getByRole("button", { name: "Close Third page" }));
-    expect(takeChromeBrowserCloses(sessionId)).toEqual(["three"]);
-    report([ONE, THREE, { ...TWO, id: "two-again" }], {
+    expect(takeChromeBrowserCloses(sessionId)).toEqual(["three-again"]);
+    report([ONE, threeAgain, twoAgain], {
       shownTabId: "two-again",
-      failed: { action: "close_tab", tabId: "three" },
+      failed: { action: "close_tab", tabId: "three-again" },
     });
-    expect(chromeTabId("three")).toBeDefined();
+    expect(chromeTabId("three-again")).toBeDefined();
     expect(store().snapshot().canReopen).toBe(false);
   });
 
   it("holds the Chrome tabs while Draw is open, and still shows another kind of tab", async () => {
+    cachedInfo.value = {
+      ...FALLBACK_SERVER_INFO,
+      features: { ...FALLBACK_SERVER_INFO.features, chrome_browser: true },
+    };
     renderChrome();
     await chooseChrome();
     report([ONE, TWO, THREE]);
@@ -4021,13 +4028,19 @@ describe("Chrome browser tabs", () => {
       closed = await store().close(chromeTabId("two")!);
     });
     expect(closed).toMatchObject({ ok: false });
+    expect(store().snapshot().canReopen).toBe(false);
     act(() => void store().reopenClosed());
+    act(() => void openLinkInChromeBrowser(sessionId, "https://example.com/linked"));
     expect(takeChromeBrowserCloses(sessionId)).toEqual([]);
     expect(takeChromeBrowserNewTabs(sessionId)).toEqual([]);
-    expect(store().snapshot().canReopen).toBe(true);
+    expect(takeChromeBrowserLink(sessionId)).toBeNull();
 
     await userEvent.click(screen.getByRole("tab", { name: "New tab" }));
     expect(store().selectedTabId()).toBe(newTab);
+    expect(screen.getByRole("option", { name: /^Chrome browser/ })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
   });
 
   it("keeps one Chrome browser tab for a host that can't open tabs, across a reload", async () => {

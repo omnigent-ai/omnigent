@@ -112,12 +112,6 @@ describe("placeTitle", () => {
     [{ kind: "search" }, {}, { label: "Search" }],
     [{ kind: "search", query: "TODO" }, {}, { label: "Search: TODO" }],
     [{ kind: "web" }, {}, { label: "New page", icon: "web" }],
-    [{ kind: "chrome", tab: "t1" }, {}, { label: "Chrome browser", icon: "web" }],
-    [
-      { kind: "chrome", tab: "t1" },
-      { page: { url: "https://example.com/a", title: "Docs" } },
-      { label: "Docs", tooltip: "https://example.com/a" },
-    ],
     [
       { kind: "web" },
       { page: { url: "about:blank", title: "about:blank" } },

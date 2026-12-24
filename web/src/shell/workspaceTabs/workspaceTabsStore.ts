@@ -334,7 +334,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     tabs,
     selectedTabId,
     revision,
-    canReopen: closed.some((entry) => closedEntryRefusal(entry, () => true) === null),
+    canReopen: reopenableIndex(() => true) !== null,
   });
   let snapshot = makeSnapshot();
 
@@ -1127,26 +1127,46 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     return tab.id;
   }
 
-  /** Bring back the last closed tab at its position; shells and gone resources are skipped. */
-  function reopenClosed(isLive: (binding: TabBinding) => boolean = sessionIsLive): TabId | null {
-    if (tabs.length >= MAX_WORKSPACE_TABS) return null;
+  /** The closed entry Reopen brings back, skipping shells, gone resources and Chrome held shut. */
+  function reopenableIndex(isLive: (binding: TabBinding) => boolean): number | null {
     for (let index = closed.length - 1; index >= 0; index -= 1) {
       const entry = closed[index];
       if (closedEntryRefusal(entry, isLive) !== null) continue;
-      if (entry.tab.place.kind !== "chrome") return reopenClosedEntry(index);
+      if (entry.tab.place.kind !== "chrome") return index;
       if (reopeningChrome.has(entry) || !chromeActions?.canOpen()) continue;
-      if (chromeActions.drawing()) return null;
-      reopeningChrome.add(entry);
-      chromeActions.reopen(entry, (opened) => {
-        reopeningChrome.delete(entry);
-        if (!opened) return;
-        const kept = closed.filter((candidate) => candidate !== entry);
-        if (kept.length === closed.length) return;
-        closed = kept;
-        commit();
-      });
-      return null;
+      // Draw holds the Chrome tabs, so Reopen waits rather than reach past this one.
+      return chromeActions.drawing() ? null : index;
     }
+    return null;
+  }
+
+  /** Whether Reopen can act changes with Chrome's state, outside the store. */
+  function refreshCanReopen() {
+    const canReopen = reopenableIndex(() => true) !== null;
+    if (canReopen === snapshot.canReopen) return;
+    snapshot = { ...snapshot, canReopen };
+    for (const listener of [...listeners]) listener();
+  }
+
+  /** Bring back the last closed tab at its position, per {@link reopenableIndex}. */
+  function reopenClosed(isLive: (binding: TabBinding) => boolean = sessionIsLive): TabId | null {
+    if (tabs.length >= MAX_WORKSPACE_TABS) return null;
+    const index = reopenableIndex(isLive);
+    if (index === null) return null;
+    const entry = closed[index];
+    if (entry.tab.place.kind !== "chrome") return reopenClosedEntry(index);
+    reopeningChrome.add(entry);
+    refreshCanReopen();
+    chromeActions?.reopen(entry, (opened) => {
+      reopeningChrome.delete(entry);
+      const kept = closed.filter((candidate) => candidate !== entry);
+      if (!opened || kept.length === closed.length) {
+        refreshCanReopen();
+        return;
+      }
+      closed = kept;
+      commit();
+    });
     return null;
   }
 
@@ -1168,7 +1188,6 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     const recents: RecentPlace[] = [];
     for (let index = closed.length - 1; index >= 0; index -= 1) {
       const entry = closed[index];
-      if (entry.tab.place.kind === "chrome") continue;
       const identity = placeIdentity(entry.tab.place);
       if (identity === null || seen.has(identity) || closedEntryRefusal(entry) !== null) continue;
       seen.add(identity);
@@ -1199,11 +1218,9 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     const page = findTab(pageTabId);
     if (!page || page.place.kind !== "new") return { ok: false, reason: MISSING_TAB_REASON };
     // Recent rows are closed places, but one may have been opened again since it was listed.
-    const openTab = recentTabsOrder(pageTabId).find(
-      (tab) => tab.place.kind !== "chrome" && placeIdentity(tab.place) === identity,
-    );
+    const openTab = recentTabsOrder(pageTabId).find((tab) => placeIdentity(tab.place) === identity);
     const closedIndex = closed.findLastIndex(
-      (entry) => entry.tab.place.kind !== "chrome" && placeIdentity(entry.tab.place) === identity,
+      (entry) => placeIdentity(entry.tab.place) === identity,
     );
     if (openTab) {
       const shown = transact(() => {
@@ -1577,11 +1594,21 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     return next.id;
   }
 
-  /** Mirror the controller's rail without treating host changes as user closes. */
-  function mirrorChromeTabs(places: readonly ChromePlace[], highlighted: ChromePlace | null) {
+  /**
+   * Mirror the controller's rail without treating host changes as user closes. Until the host
+   * has *reported*, the rail is the saved list, which may lack tabs it has: those tabs stay.
+   */
+  function mirrorChromeTabs(
+    places: readonly ChromePlace[],
+    highlighted: ChromePlace | null,
+    reported: boolean,
+  ) {
     const matches = (left: ChromePlace, right: ChromePlace) =>
       left.tab === right.tab && left.opening === right.opening;
-    const selectedWasChrome = findTab(selectedTabId ?? "")?.place.kind === "chrome";
+    const kept = (place: ChromePlace) =>
+      !reported && place.tab !== undefined && !places.some((each) => matches(place, each));
+    const selectedPlace = findTab(selectedTabId ?? "")?.place;
+    const selectedWasChrome = selectedPlace?.kind === "chrome" && !kept(selectedPlace);
     const previousTabs = tabs;
     const previousSelection = selectedTabId;
     for (const place of places) {
@@ -1607,6 +1634,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       for (const tab of knownTabs()) {
         if (
           tab.place.kind !== "chrome" ||
+          kept(tab.place) ||
           places.some((place) => matches(tab.place as ChromePlace, place))
         )
           continue;
@@ -1650,6 +1678,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     scopeId,
     mirrorChromeTabs,
     settleChromeOpening,
+    refreshCanReopen,
     /** Let a panel act on Chrome tabs; the returned release leaves a later panel's in place. */
     setChromeActions(actions: ChromeTabActions) {
       chromeActions = actions;

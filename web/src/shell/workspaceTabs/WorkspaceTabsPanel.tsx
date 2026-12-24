@@ -604,9 +604,8 @@ function WorkspaceTabsPanelImpl({
     const needsSync =
       selected?.kind === "chrome" &&
       current.open &&
-      ((selected.tab !== undefined &&
-        current.tabs?.some((tab) => tab.id === selected.tab) &&
-        selected.tab !== current.selectedTabId) ||
+      // A tab the saved list lacks may still be the host's; the host says once it lists them.
+      ((selected.tab !== undefined && selected.tab !== current.selectedTabId) ||
         (selected.opening !== undefined &&
           current.opening.some((tab) => tab.key === selected.opening) &&
           selected.opening !== current.selectedOpeningKey));
@@ -614,6 +613,7 @@ function WorkspaceTabsPanelImpl({
     if (needsSync && selected?.kind === "chrome") actions.select(selected);
     return releaseChromeActions;
   }, [store, conversationId]);
+  useEffect(() => store.refreshCanReopen(), [store, chromeAllowed, chromeDrawing]);
   useEffect(() => {
     // Without access the tabs stay saved and hidden, so a server or flag blip loses none.
     if (pending || chromeWaiting || !chromeAllowed) return;
@@ -624,6 +624,7 @@ function WorkspaceTabsPanelImpl({
     store.mirrorChromeTabs(
       chromeRailTabs.map(chromePlace),
       highlightedChrome ? chromePlace(highlightedChrome) : null,
+      chrome.reported,
     );
   });
   useEffect(() => {
@@ -1423,7 +1424,10 @@ function WorkspaceTabsPanelImpl({
         key: tab.id,
         label: title.label,
         active: tab.id === sidebarSelectedTabId,
-        closing: chromeDrawing && known?.place.kind === "chrome" && tab.id !== sidebarSelectedTabId,
+        closing: false,
+        ...(chromeDrawing && known?.place.kind === "chrome" && tab.id !== sidebarSelectedTabId
+          ? { availability: unavailableBecause(CHROME_DRAWING_REASON) }
+          : {}),
         closable: closeRefusalFor(tab) === undefined,
       };
     }),

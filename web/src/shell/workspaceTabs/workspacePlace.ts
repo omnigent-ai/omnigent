@@ -103,17 +103,15 @@ export interface Visit {
 
 /**
  * The key a tab is reused by when something opens this place, or null when the
- * place is never reused by identity (the new-tab page, a draft chat, a web page).
+ * place is never reused by identity (the new-tab page, a draft chat, a web or Chrome page).
  * Pull request URLs must already be canonical.
  */
 export function placeIdentity(place: WorkspacePlace): string | null {
   switch (place.kind) {
     case "new":
     case "web":
-      return null;
     case "chrome":
-      if (place.opening !== undefined) return `chrome-opening:${place.opening}`;
-      return place.tab === undefined ? "chrome" : `chrome:${place.tab}`;
+      return null;
     case "files":
       return place.path === undefined ? "files" : `files:${place.path}`;
     case "changes": {

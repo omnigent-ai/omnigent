@@ -53,6 +53,8 @@ export interface OpenWorkspacePanel {
   active: boolean;
   /** It's closing, so it can't be shown. */
   closing: boolean;
+  /** Overrides whether it can be shown or closed, such as while Draw holds the Chrome tabs. */
+  availability?: CommandAvailability;
   /** It has a close button the viewer may use. */
   closable: boolean;
   /** The name its close button uses, when it differs from `label` (file tabs). */
@@ -247,6 +249,12 @@ export function workspaceOpenCommands(facts: WorkspaceCommandFacts): WorkspaceCo
   ];
 }
 
+function openPanelAvailability(panel: OpenWorkspacePanel): CommandAvailability {
+  return panel.closing
+    ? unavailableBecause(PANEL_CLOSING_REASON)
+    : (panel.availability ?? AVAILABLE);
+}
+
 /** One "Show …" per open panel; the picker lists them all, and ⌘K hides the one on screen. */
 export function workspaceShowCommands(facts: WorkspaceCommandFacts): WorkspaceShowCommand[] {
   return facts.openPanels.map((panel) => ({
@@ -257,7 +265,7 @@ export function workspaceShowCommands(facts: WorkspaceCommandFacts): WorkspaceSh
     label: `Show ${panel.label}`,
     menuLabel: panel.label,
     keywords: ["workspace", "panel", "tab", "switch", "select panel"],
-    availability: panel.closing ? unavailableBecause(PANEL_CLOSING_REASON) : AVAILABLE,
+    availability: openPanelAvailability(panel),
   }));
 }
 
@@ -272,7 +280,7 @@ export function workspaceCloseCommands(facts: WorkspaceCommandFacts): WorkspaceC
       label: closeTabLabel(panel.closeName ?? panel.label),
       menuLabel: closeTabLabel(panel.closeName ?? panel.label),
       keywords: ["workspace", "close", "tab", "panel", panel.label],
-      availability: panel.closing ? unavailableBecause(PANEL_CLOSING_REASON) : AVAILABLE,
+      availability: openPanelAvailability(panel),
     }));
 }
 

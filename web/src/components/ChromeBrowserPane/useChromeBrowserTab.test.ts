@@ -227,8 +227,6 @@ describe("deriveChromeRailTabs", () => {
   const opening = [{ key: "opening-1", title: " ", url: undefined }] as Rail["opening"];
 
   it.each([
-    ["not allowed", { open: true, tabs: TABS, opening }, false, []],
-    ["not open", { open: false, tabs: TABS, opening }, true, []],
     [
       "listed tabs, then openings",
       { open: true, tabs: TABS, opening },

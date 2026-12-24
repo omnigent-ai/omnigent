@@ -1961,12 +1961,12 @@ describe("the Chrome rail mirror", () => {
     const { store } = makeStore({
       initial: initial([files, chrome("A", hostA), chrome("B", opening)], "F"),
     });
-    store.mirrorChromeTabs([hostA, opening, { kind: "chrome", tab: "agent" }], hostA);
+    store.mirrorChromeTabs([hostA, opening, { kind: "chrome", tab: "agent" }], hostA, true);
     expect(store.selectedTabId()).toBe("F");
     store.settleChromeOpening("request-b", "host-b");
     expect(store.findTab("B")?.place).toEqual({ kind: "chrome", tab: "host-b" });
     expect(store.tabs().map((tab) => tab.id)).toEqual(["F", "A", "B", "n1"]);
-    store.mirrorChromeTabs([hostA, { kind: "chrome", tab: "agent" }], hostA);
+    store.mirrorChromeTabs([hostA, { kind: "chrome", tab: "agent" }], hostA, true);
     expect(store.findTab("B")).toBeUndefined();
     expect(store.snapshot().canReopen).toBe(false);
     expect(store.selectedTabId()).toBe("F");
@@ -2016,9 +2016,9 @@ describe("the Chrome rail mirror", () => {
     expect(store.selectedTab()?.place).toEqual({ kind: "chrome" });
     expect(store.snapshot().canReopen).toBe(true);
     expect(store.recentPlaces("F")).toEqual([]);
-    store.mirrorChromeTabs([{ kind: "chrome" }], { kind: "chrome" });
+    store.mirrorChromeTabs([{ kind: "chrome" }], { kind: "chrome" }, true);
     refused();
-    store.mirrorChromeTabs([hostA], hostA);
+    store.mirrorChromeTabs([hostA], hostA, true);
     expect(store.selectedTab()?.place).toEqual(hostA);
     expect(store.snapshot().canReopen).toBe(false);
 
@@ -2057,7 +2057,7 @@ describe("the Chrome rail mirror", () => {
     expect(await store.closeMany(["A", "B"], () => undefined)).toEqual({ ok: true });
     expect(store.tabs().map((tab) => tab.id)).toEqual(["F", "A", "B"]);
 
-    store.mirrorChromeTabs([hostB], hostB);
+    store.mirrorChromeTabs([hostB], hostB, true);
     expect(store.findTab("A")).toBeUndefined();
     expect(store.selectedTabId()).toBe("B");
   });
@@ -2095,10 +2095,11 @@ describe("the Chrome rail mirror", () => {
     expect(store.snapshot().canReopen).toBe(true);
     refused();
     expect(store.snapshot().canReopen).toBe(false);
-    store.mirrorChromeTabs([hostA, { kind: "chrome", tab: "host-b" }], {
-      kind: "chrome",
-      tab: "host-b",
-    });
+    store.mirrorChromeTabs(
+      [hostA, { kind: "chrome", tab: "host-b" }],
+      { kind: "chrome", tab: "host-b" },
+      true,
+    );
     expect(
       store.tabs().filter((tab) => "place" in tab && tab.place.kind === "chrome"),
     ).toHaveLength(2);

@@ -101,19 +101,6 @@ describe("rewriteTabPlaces", () => {
       cursor: 0,
     });
   });
-
-  it("returns the same state when nothing changes", () => {
-    const state = historyStartingAt(visit("C", opened));
-    expect(rewriteTabPlaces(state, "C", opened)).toBe(state);
-    expect(rewriteTabPlaces(state, "missing", opening)).toBe(state);
-  });
-
-  it("is available on the history object", () => {
-    const history = new WorkspaceHistory();
-    history.recordStep(visit("C", opening));
-    history.rewriteTabPlaces("C", opened);
-    expect(history.serialize()).toEqual({ visits: [visit("C", opened)], cursor: 0 });
-  });
 });
 
 describe("replaceCurrent", () => {

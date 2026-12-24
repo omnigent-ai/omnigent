@@ -54,6 +54,8 @@ interface RailState {
   opening: OpeningChromeTab[];
   /** The last tab, closed while shown: the Chrome browser closes once the host replaces it. */
   closingLast: string | null;
+  /** The host listed its tabs since they were read from storage, which keeps only some. */
+  reported: boolean;
 }
 
 /** How long closing the last tab waits for the host before the Chrome browser closes anyway. */
@@ -88,6 +90,7 @@ function readRailState(conversationId: string): RailState {
     // A new tab is answered only on the connection that asked, so none outlives a reload.
     opening: pendingBySession.get(conversationId)?.opening ?? [],
     closingLast: pendingBySession.get(conversationId)?.closingLast ?? null,
+    reported: false,
   };
 }
 
@@ -408,6 +411,7 @@ export function useChromeBrowserTab(conversationId: string) {
             pickInFlight: null,
             closing: [],
             opening: [],
+            reported: true,
           };
         }
         let { opening, closing, pick } = previous;
@@ -497,6 +501,7 @@ export function useChromeBrowserTab(conversationId: string) {
           pick,
           closing,
           opening,
+          reported: true,
         };
       });
       if (wake) {
@@ -519,6 +524,8 @@ export function useChromeBrowserTab(conversationId: string) {
     tabs,
     /** New tabs the host hasn't opened yet. */
     opening,
+    /** Whether `tabs` is the host's list rather than the saved one, which keeps only some. */
+    reported: current.reported,
     /** The Chrome tab the rail shows as selected, or null while a new tab is. */
     selectedTabId: highlighted,
     /** The new tab the rail shows as selected, while it opens. */
