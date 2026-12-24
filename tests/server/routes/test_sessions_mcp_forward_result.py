@@ -266,6 +266,31 @@ async def test_a_local_execution_returns_for_review_only_when_a_policy_can_see_i
     )
 
 
+async def test_a_local_result_from_a_caller_other_than_the_bound_runner_is_refused(
+    monkeypatch: pytest.MonkeyPatch, db_uri: str
+) -> None:
+    """Only the session's bound runner can return a locally executed tool's output."""
+    call = _Call(monkeypatch, db_uri, _spec())
+    monkeypatch.setattr(mcp_identity, "runner_authorized", lambda *args, **kwargs: False)
+    response = await _handle_mcp_tools_call(
+        rpc_id=7,
+        session_id=call.session_id,
+        params={
+            "name": _TOOL,
+            "arguments": dict(_ARGUMENTS),
+            MCP_LOCAL_RESULT_PARAM: {"output": _OUTPUT},
+        },
+        conversation_store=call.store,
+        agent_store=object(),  # type: ignore[arg-type]
+        runner_router=None,
+        request=SimpleNamespace(headers={}, state=SimpleNamespace()),  # type: ignore[arg-type]
+    )
+
+    assert json.loads(bytes(response.body))["error"]["message"] == (
+        "Local tool results require the session's bound runner"
+    )
+
+
 async def test_large_result_streams_after_policy_transformation(
     monkeypatch: pytest.MonkeyPatch, db_uri: str
 ) -> None:

@@ -17684,6 +17684,12 @@ async def _handle_mcp_tools_call(
 
     local_result = params.get(MCP_LOCAL_RESULT_PARAM)
     if local_result is not None:
+        from omnigent.server.mcp_identity import runner_authorized
+
+        if request is None or not runner_authorized(request, conv, bound_only=True):
+            return _mcp_error_response(
+                rpc_id, -32000, "Local tool results require the session's bound runner"
+            )
         if not isinstance(local_result, dict) or not isinstance(local_result.get("output"), str):
             return _mcp_error_response(rpc_id, -32000, "Invalid local tool result")
         return await _finish_mcp_tool_call(
