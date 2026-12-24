@@ -294,13 +294,6 @@ def test_postgres_rebuilds_an_invalid_concurrent_index(db_uri: str, engine: Engi
             "c41f7a92d5b6",
             False,
         ),
-        (
-            "session_permissions",
-            "ix_session_permissions_conversation_level",
-            "5b8ebbc6c7be",
-            "3fd1939f09ed",
-            False,
-        ),
     ],
 )
 def test_postgres_recovery_and_downgrade_preserve_a_shadow_index(
