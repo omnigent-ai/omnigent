@@ -24,9 +24,9 @@ from omnigent.factory.beta.connection_rule_reads import (
     session_usable,
 )
 from omnigent.factory.beta.connection_rules import ConnectionRule, ConnectionRuleStore
-from omnigent.factory.beta.kinds import DOC_KINDS
+from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES, DOC_KINDS
 from omnigent.factory.beta.slack_manager import _usable_manager_session
-from omnigent.factory.beta.store import PAGE_MAX, SqlAlchemyBetaFactoryStore
+from omnigent.factory.beta.store import PAGE_MAX, BetaStoreError, SqlAlchemyBetaFactoryStore
 from omnigent.factory.beta.watcher_health import WatcherHealth
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -392,9 +392,15 @@ def test_post_ticket_link_codec_keeps_unknown_keys(connections: Any) -> None:
     read = store.get(project, rule.id)
     assert read == rule and read.post_ticket_link is True
     assert read.extra == {"future_field": {"kept": True}}
-    assert ConnectionRule.from_payload(
-        {**stored, "post_ticket_link": "true"}
-    ).post_ticket_link is (False)
+    assert (
+        ConnectionRule.from_payload({**stored, "post_ticket_link": "true"}).post_ticket_link
+        is False
+    )
+    # A valid next revision, so only the size limit refuses it.
+    oversized = replace(rule, revision=2, filters={"padding": "x" * CONNECTION_RULE_MAX_BYTES})
+    with pytest.raises(BetaStoreError, match="at most"):
+        store.put(oversized, expected_revision=1)
+    assert store.get(project, rule.id) == rule
 
 
 async def _walk(server: Any, user: str, *, provider: str | None, limit: int) -> list[str]:
@@ -434,15 +440,21 @@ async def test_provider_filter_pages_mixed_rules(
 
 async def test_unreadable_rules_are_skipped(rule_server: Any, db_uri: str) -> None:
     app, _, project, _, _, _ = rule_server
-    rules = [_seed(rule_server, PROVIDERS[index % 4]) for index in range(6)]
+    rules = [_seed(rule_server, PROVIDERS[index % 4]) for index in range(8)]
     _damage(db_uri, project.id, rules[0].id)
     beta = app.state.factory.beta
-    for rule, change in zip(
-        rules[1:4], ({"v": 2}, {"events": None}, {"source_scope": None}), strict=True
-    ):
+    changes = (
+        {"v": 2},
+        {"events": None},
+        {"source_scope": None},
+        {"manager_task_id": "not-a-task-id"},
+        # Compresses below the stored bound but decodes past the rule limit.
+        {"filters": {"padding": "x" * CONNECTION_RULE_MAX_BYTES}},
+    )
+    for rule, change in zip(rules[1:6], changes, strict=True):
         document = beta.get_doc_after_gate(project.id, "connection_rule", rule.id)
         assert beta.put_doc(project.id, "connection_rule", rule.id, {**document.payload, **change})
-    readable = rules[4:]
+    readable = rules[6:]
     for user in (OWNER, VIEWER):
         page = (await _get(rule_server, _url(project), user)).json()
         assert [item["id"] for item in page["data"]] == sorted(rule.id for rule in readable)
@@ -450,7 +462,7 @@ async def test_unreadable_rules_are_skipped(rule_server: Any, db_uri: str) -> No
         assert await _walk(rule_server, user, provider=None, limit=1) == sorted(
             rule.id for rule in readable
         )
-        for skipped in rules[:4]:
+        for skipped in rules[:6]:
             filtered = (
                 await _get(rule_server, _url(project) + f"?provider={skipped.provider}", user)
             ).json()
@@ -509,6 +521,37 @@ async def test_route_health_states(rule_server: Any, state: str, expected: dict[
             item = response.json()["data"][0] if url == _url(project) else response.json()
             assert item["desired_state"] == ("paused" if state == "paused" else "active")
             assert item["health"] == (expected if user == OWNER else {"state": expected["state"]})
+
+
+async def test_health_reads_only_continuation_labels(
+    rule_server: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unrelated session labels stay unread, while a label the checks use still applies."""
+    app, _, project, tasks, _, _ = rule_server
+    conversations = app.state.factory.conversation_store
+    rule = _seed(rule_server, state="usable")
+    task = tasks.get(rule.manager_task_id)
+    conversations.set_labels(
+        task.session_id, {f"example.unrelated.{index}": "1" for index in range(50)}
+    )
+    loaded: list[Any] = []
+    read = conversations.get_conversations
+
+    def recording(ids: list[str], **options: Any) -> Any:
+        found = read(ids, **options)
+        loaded.extend(found.values())
+        return found
+
+    monkeypatch.setattr(conversations, "get_conversations", recording)
+    item = (await _get(rule_server, _url(project, rule), OWNER)).json()
+    assert item["health"]["state"] == "lead_not_started"
+    [session] = loaded
+    assert session.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY) == task.id
+    assert not any(key.startswith("example.unrelated.") for key in session.labels)
+    tasks.update(task.id, permission_mode="default")
+    conversations.set_labels(task.session_id, {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"})
+    item = (await _get(rule_server, _url(project, rule), OWNER)).json()
+    assert item["health"]["state"] == "needs_repair"
 
 
 @pytest.mark.parametrize("user", [OWNER, VIEWER])

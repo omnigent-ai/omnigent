@@ -24,13 +24,14 @@ from omnigent.factory.beta.slack_manager import (
     sole_owner_grant,
 )
 from omnigent.factory.beta.watcher_health import WatcherHealth, watcher_health
+from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.factory.ticket_store import parse_id
 from omnigent.server.routes.scheduled_task_permissions import (
     owns_scheduled_task,
     scheduled_task_owner_id,
     scheduled_tasks_with_grants,
 )
-from omnigent.server.scheduled.fire import check_continued_session
+from omnigent.server.scheduled.fire import check_continued_session, continued_session_label_keys
 from omnigent.stores.host_store import Host
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -155,7 +156,9 @@ def _views(
     )
     conversations = factory.conversation_store
     sessions = (
-        conversations.get_conversations(session_ids)
+        conversations.get_conversations(
+            session_ids, label_keys=(*continued_session_label_keys(), MANAGER_TARGET_LABEL)
+        )
         if conversations is not None and session_ids
         else {}
     )

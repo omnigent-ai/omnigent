@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Literal
 
+from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES
 from omnigent.factory.beta.store import (
     PAGE_MAX,
+    BetaStoreError,
     BetaUnreadableDocumentError,
     Page,
     SqlAlchemyBetaFactoryStore,
 )
+from omnigent.util.uuid import parse_uuid
 
 _logger = logging.getLogger(__name__)
 
@@ -111,7 +115,13 @@ def _require_field_types(rule: ConnectionRule) -> None:
         and isinstance(rule.events, list)
         and all(isinstance(event, str) for event in rule.events)
         and type(rule.revision) is int
-        and (rule.manager_task_id is None or isinstance(rule.manager_task_id, str))
+        and (
+            rule.manager_task_id is None
+            or (
+                isinstance(rule.manager_task_id, str)
+                and parse_uuid(rule.manager_task_id) == rule.manager_task_id
+            )
+        )
     ):
         raise ValueError("A connection rule field has an unexpected type")
 
@@ -143,10 +153,17 @@ class ConnectionRuleStore:
             extensions = nested.pop("extra")
             extensions.pop("extra", None)
             payload[name] = {**extensions, **nested}
+        stored = {**extra, **payload, "v": 1}
+        # Readers drop a larger rule, so refuse it rather than save one nobody can read.
+        text = json.dumps(stored, separators=(",", ":"), ensure_ascii=False)
+        if len(text.encode("utf-8")) > CONNECTION_RULE_MAX_BYTES:
+            raise BetaStoreError(
+                f"A connection rule holds at most {CONNECTION_RULE_MAX_BYTES} bytes"
+            )
         return self._store.put_connection_rule(
             rule.project_id,
             rule.id,
-            {**extra, **payload, "v": 1},
+            stored,
             expected_revision=expected_revision,
             expected_version=1,
         )

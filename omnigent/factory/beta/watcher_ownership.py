@@ -44,6 +44,10 @@ OWNERSHIP_READ_ERRORS = (
 )
 
 
+# Each watcher document kind's decoded limit, by stored kind code.
+_DECODED_LIMITS = {kind.code: kind.max_decoded_bytes for kind in DOC_KINDS.values()}
+
+
 def management_documents(
     session: Session, tasks: Iterable[tuple[str, str]]
 ) -> dict[WatcherTarget, dict[str, Any] | None]:
@@ -79,7 +83,11 @@ def management_documents(
                 )
             )
         )
-        payloads = _open_page(current_workspace_id(), [row[3] for row in rows])
+        payloads = _open_page(
+            current_workspace_id(),
+            [row[3] for row in rows],
+            max_decoded_bytes=[_DECODED_LIMITS.get(row[1]) for row in rows],
+        )
         for (project, kind, key, _), payload in zip(rows, payloads, strict=True):
             documents[(project, kind, key)] = payload
     return {

@@ -29,7 +29,7 @@ from omnigent.factory.beta.connection_rules import (
     ConnectionRuleStore,
     ConnectionRuleUnreadableError,
 )
-from omnigent.factory.beta.kinds import DOC_KINDS
+from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES, DOC_KINDS
 from omnigent.factory.beta.slack_link import unlink
 from omnigent.factory.beta.store import BetaRevisionConflictError, SqlAlchemyBetaFactoryStore
 from omnigent.factory.managed_tasks import (
@@ -230,6 +230,7 @@ def test_rule_revisions_do_not_change_watcher_generation(
             "account-unreadable",
             "missing-state",
             "null-events",
+            "oversized",
         )
     ],
 )
@@ -264,6 +265,8 @@ def test_owned_watcher_refuses_mutations(
             payload["account_ref"] = None
         elif document_state == "null-events":
             payload["events"] = None
+        elif document_state == "oversized":
+            payload["filters"] = {"padding": "x" * CONNECTION_RULE_MAX_BYTES}
         else:
             payload.pop("desired_state")
         assert beta.put_doc(project, "connection_rule", expected["connection_id"], payload)
