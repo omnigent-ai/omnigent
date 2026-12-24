@@ -10,7 +10,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { MemoryRouter, Route, Routes, useParams } from "react-router-dom";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import * as identity from "@/lib/identity";
-import { writeSessionFilter } from "@/lib/sessionFilterPreferences";
+import { writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
 import { sidebarConfig, type SidebarConfig } from "@/lib/sidebarConfig";
 import { EXPANDED_PROJECT_SECTIONS_STORAGE_KEY } from "@/shell/sidebarNav";
 import { conversation, conversationPage } from "@/test/sidebarMockHelpers";
@@ -192,7 +192,7 @@ describe("Sidebar open session reveal", () => {
     "lists an archived filed session under its project folder ($filter, expanded: $expanded, pinned: $pinned)",
     async ({ filter, expanded, pinned }) => {
       mocks.projects = [{ id: "proj_1", name: "Customer X" }];
-      writeSessionFilter(filter);
+      writeSidebarOwnerFilter(filter);
       if (expanded)
         localStorage.setItem(EXPANDED_PROJECT_SECTIONS_STORAGE_KEY, JSON.stringify(["Customer X"]));
       const live = conversation("conv_filed", {
@@ -322,7 +322,7 @@ describe("Sidebar open session reveal", () => {
     // My sessions loaded it, but All lists only rows above shared's unloaded tail.
     // The picked row stands in for the Mine cache, which the mocked list hook doesn't write.
     const shared = conversation("conv_shared", { owner: "teammate", updated_at: 150 });
-    writeSessionFilter("all");
+    writeSidebarOwnerFilter("all");
     renderOpenSession("conv_older", [...LOADED, older], older, { sharedWithMore: [shared] });
 
     const row = await findOpenRow(/Older own work/);
@@ -338,7 +338,7 @@ describe("Sidebar open session reveal", () => {
         owner: "teammate",
         permission_level: 1,
       });
-      writeSessionFilter(filter);
+      writeSidebarOwnerFilter(filter);
       renderOpenSession("conv_shared", LOADED, sharedArchived);
 
       await findOpenRow(/Teammate retro/);

@@ -9,9 +9,11 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ComponentProps,
   type FormEvent,
   type KeyboardEvent,
   type RefObject,
+  type ReactNode,
 } from "react";
 import { createPortal, flushSync } from "react-dom";
 import {
@@ -49,18 +51,23 @@ import { insertComposerText } from "@/lib/composerText";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import {
   commentOnTicket,
+  approveTicketSignOff,
   reassignTicketOwner,
   canManageShares,
   type TicketOwnerChange,
+  type TicketSignOffSubmission,
   factoryKeys,
   updateTicket,
   writeErrorMessage,
   type FactoryStage,
+  type FactoryWorkRules,
   type Ticket,
   type TicketEdit,
   type ProjectIdentity,
 } from "@/lib/factoryApi";
+import { isSupersededWrite } from "@/lib/supersededWrite";
 import { activeStages, endStages, isEndStage } from "@/lib/factoryStages";
+import { isLastingRefusal } from "@/lib/queryRetry";
 import { ApiError } from "@/lib/sessionsApi";
 import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { useSearchParams } from "@/lib/routing";
@@ -71,14 +78,19 @@ import { StageIcon } from "./FactoryStageAppearance";
 import { FactoryTicketActivity, parseEventPosition } from "./FactoryTicketActivity";
 import { useInitialUnreadPosition } from "./FactoryTicketUnreadDivider";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
+import { FactoryAvatar } from "./FactoryAvatar";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
+import { FactoryTicketWaitCard } from "./FactoryTicketWaitCard";
+import { askCommentText } from "./factoryTicketEvents";
+import { useLoadedTicketEvents } from "./useFactoryTicketActivity";
+import { FactoryTicketSignOffs } from "./FactoryTicketSignOffs";
 import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
 import {
   TicketAssigneePicker,
   TicketLabelChips,
   TicketLabelEditor,
 } from "./FactoryTicketLabelControls";
-import { ASSIGNEE_LABEL } from "./factoryTicketLabels";
+import { ASSIGNEE_LABEL, personLabel, personName } from "./factoryTicketLabels";
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
 import { ProjectLinkCreate } from "./ProjectLinks";
 import {
@@ -86,7 +98,11 @@ import {
   FactoryTicketDescription,
   type TicketEditField,
 } from "./FactoryTicketInlineEditor";
-import { FactoryTicketPullRequests, refreshTicketPullRequests } from "./FactoryTicketPullRequests";
+import {
+  FactoryTicketPullRequests,
+  refreshTicketPullRequests,
+  useLoadedTicketPullRequests,
+} from "./FactoryTicketPullRequests";
 import { FactoryTicketRoles, useFactoryIdentities, useSessionReadable } from "./FactoryTicketRoles";
 import {
   clearSentFactoryDrafts,
@@ -101,9 +117,10 @@ import { factoryTicketQuery } from "./factoryTicketQuery";
 
 import { FactoryTicketOwner } from "./FactoryTicketOwner";
 import { FactoryTicketMediaEditor, useFactoryTicketMedia } from "./FactoryTicketMediaEditor";
+import { TicketFileLevel } from "./FactoryTicketFileLink";
+import { LEVEL_EDIT, LEVEL_READ } from "@/lib/permissionsApi";
 
 import { ticketMediaEditorText, replaceTicketMediaText } from "./factoryTicketMediaFormat";
-import { FactoryTicketSpend } from "./FactoryTicketSpend";
 import { FactoryTicketNumberCopy, factoryTicketNumberWithFallback } from "./FactoryTicketNumber";
 
 const NO_RELATED: string[] = [];
@@ -121,9 +138,19 @@ interface TicketPanelLayoutProps {
   onClose: () => void;
 }
 
-export function FactoryTicketPanel({
+export function FactoryTicketPanel(props: ComponentProps<typeof FactoryTicketPanelBody>) {
+  const level = props.permissionLevel ?? (props.canEdit ? LEVEL_EDIT : LEVEL_READ);
+  return (
+    <TicketFileLevel.Provider value={level}>
+      <FactoryTicketPanelBody {...props} />
+    </TicketFileLevel.Provider>
+  );
+}
+
+function FactoryTicketPanelBody({
   projectId,
   ticketId,
+  kinds,
   stages,
   stageSettingsFingerprint,
   canEdit,
@@ -131,11 +158,13 @@ export function FactoryTicketPanel({
   activityPaused = false,
   returnFocusSessionId = null,
   onFocusReturned,
+  onAvailabilityChange,
   permissionLevel,
   ...layout
 }: {
   projectId: string;
   ticketId: string;
+  kinds?: FactoryWorkRules["kinds"];
   stages: FactoryStage[];
   stageSettingsFingerprint?: string;
   canEdit: boolean;
@@ -145,6 +174,7 @@ export function FactoryTicketPanel({
   /** The role chat just closed, whose card takes focus back. */
   returnFocusSessionId?: string | null;
   onFocusReturned?: () => void;
+  onAvailabilityChange?: (available: boolean) => void;
   permissionLevel?: number;
 } & TicketPanelLayoutProps) {
   const client = useQueryClient();
@@ -171,7 +201,7 @@ export function FactoryTicketPanel({
     },
     [attachmentContainer],
   );
-  const [search] = useSearchParams();
+  const [search, setSearch] = useSearchParams();
   // A role chat can change data while ticket activity is paused.
   // Refresh the ticket, attachments, linked pull requests and statuses on return.
   const wasPaused = useRef(activityPaused);
@@ -192,6 +222,11 @@ export function FactoryTicketPanel({
   const editor = useTicketEditor(projectId, ticketId, canEdit && !activityPaused);
   const viewerId = useViewerId();
   const identities = useFactoryIdentities(projectId);
+  const loadedEvents = useLoadedTicketEvents(projectId, ticketId);
+  const linkedPullRequests = useLoadedTicketPullRequests(projectId, ticketId);
+  const [scrollRequest, setScrollRequest] = useState<{ position: number; count: number } | null>(
+    null,
+  );
   const assigneeLabelId = useId();
   const ownerReloadKey = factoryKeys.ticketOwnerReload(projectId, ticketId);
   const ownerWrite = useTicketWrite(projectId, ticketId, async (change: TicketOwnerChange) => {
@@ -211,6 +246,9 @@ export function FactoryTicketPanel({
   );
   const answer = useTicketWrite(projectId, ticketId, (text: string) =>
     commentOnTicket(projectId, ticketId, text),
+  );
+  const signOff = useTicketWrite(projectId, ticketId, (submission: TicketSignOffSubmission) =>
+    approveTicketSignOff(projectId, ticketId, submission),
   );
   const attachKey = [...factoryKeys.ticket(projectId, ticketId), "attach-pull-request"];
   const attachWrite = useTicketWrite(
@@ -277,13 +315,25 @@ export function FactoryTicketPanel({
     "description",
     updateDescriptionMedia,
   );
-  const accessLost =
-    ticketQuery.error instanceof ApiError && [401, 403, 404].includes(ticketQuery.error.status);
+  const accessLost = isLastingRefusal(ticketQuery.error);
   useEffect(() => {
     if (accessLost) setEditing(false);
   }, [accessLost, setEditing]);
+  useEffect(() => {
+    if (accessLost || unavailable) onAvailabilityChange?.(false);
+    else if (ticketQuery.isSuccess) onAvailabilityChange?.(true);
+  }, [accessLost, unavailable, ticketQuery.isSuccess, onAvailabilityChange]);
   const commentBox = useRef<HTMLTextAreaElement>(null);
   const ticket = unavailable || accessLost ? undefined : ticketQuery.data;
+  const ask = ticket?.ask;
+  const loadedAskText =
+    typeof ask?.position === "number" ? askCommentText(loadedEvents, ask.position) : null;
+  const askKey = JSON.stringify([ticketKey, ask?.position, ask?.raised_at, ask?.question]);
+  // Retain only the readable ticket's current ask text when historical window pages expire.
+  const [retainedAsk, setRetainedAsk] = useState({ key: askKey, text: loadedAskText });
+  if (retainedAsk.key !== askKey || (loadedAskText !== null && loadedAskText !== retainedAsk.text))
+    setRetainedAsk({ key: askKey, text: loadedAskText });
+  const fullAskText = loadedAskText ?? (retainedAsk.key === askKey ? retainedAsk.text : null);
   if (!ticket) {
     return (
       <FactoryTicketLayout title="Ticket" {...layout}>
@@ -325,7 +375,13 @@ export function FactoryTicketPanel({
   }
   const barPrefix = factoryTicketNumberWithFallback(ticket.number, stage?.name ?? ticket.stage_id);
   // The Assignee picker already shows who has the ticket, so the labels row leaves it out.
-  const rowLabels = ticket.labels.filter((label) => label.key !== ASSIGNEE_LABEL);
+  const rowLabels = ticket.labels
+    .filter((label) => label.key !== ASSIGNEE_LABEL)
+    .map((label) => {
+      if (label.key !== "kind") return label;
+      const kind = kinds?.find((item) => item.id === label.value);
+      return kind ? { ...label, value: kind.name } : label;
+    });
   const attachments = (
     <FactoryTicketAttachments
       projectId={projectId}
@@ -401,9 +457,6 @@ export function FactoryTicketPanel({
               )}
             </dd>
           </div>
-          <div className="flex min-w-0 items-center gap-2 empty:hidden group-data-[columns=2]/ticket:contents">
-            <FactoryTicketSpend projectId={projectId} ticketId={ticketId} />
-          </div>
           {typeof ticket.completed_at === "number" && (
             <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
               <dt className="text-muted-foreground">Finished</dt>
@@ -434,6 +487,7 @@ export function FactoryTicketPanel({
             <FactoryTicketOwner
               projectId={projectId}
               ticket={ticket}
+              viewerId={viewerId}
               canManage={canManageShares(permissionLevel ?? 0) && ownerHandoffsAvailable}
               write={ownerWrite}
             />
@@ -441,7 +495,16 @@ export function FactoryTicketPanel({
           {ticket.requested_by && (
             <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
               <dt className="text-muted-foreground">Requested by</dt>
-              <dd className="min-w-0 break-words">{ticket.requested_by}</dd>
+              <dd
+                className="inline-flex min-w-0 items-center gap-1 break-words"
+                title={ticket.requested_by}
+              >
+                <FactoryAvatar
+                  name={personName(ticket.requested_by)}
+                  colorKey={ticket.requested_by}
+                />
+                <span className="truncate">{personLabel(ticket.requested_by, viewerId)}</span>
+              </dd>
             </div>
           )}
           <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
@@ -456,8 +519,14 @@ export function FactoryTicketPanel({
                 Labels
               </dt>
               <dd data-testid="factory-ticket-labels" className="flex min-w-0 items-start gap-1">
-                <TicketLabelChips labels={rowLabels} ask={ticket.ask} viewerId={viewerId} />
-                {canEdit && <TicketLabelEditor labels={ticket.labels} write={labelWrite} />}
+                <TicketLabelChips
+                  labels={rowLabels}
+                  ask={ticket.ask}
+                  viewerId={viewerId}
+                  fullTextTooltips
+                >
+                  {canEdit && <TicketLabelEditor labels={ticket.labels} write={labelWrite} />}
+                </TicketLabelChips>
               </dd>
             </div>
           )}
@@ -503,6 +572,38 @@ export function FactoryTicketPanel({
       </div>
     </>
   );
+  const renderAsk = (pendingSignOffs?: ReactNode, hasSignableApproval = false) =>
+    ticket.ask ? (
+      <FactoryTicketDecision
+        ask={ticket.ask}
+        hasSignableApproval={hasSignableApproval}
+        linkedPullRequests={linkedPullRequests}
+        viewerId={viewerId}
+        identities={identities.data}
+        canAnswer={canEdit}
+        answer={answer}
+        onReply={() => {
+          commentBox.current?.focus({ preventScroll: true });
+        }}
+        askText={fullAskText}
+        onShowAsk={(position) => {
+          // The timeline seeks to, scrolls to and highlights the linked entry, and
+          // scrolls again on each request, even when that entry was already linked.
+          if (search.get("event") !== String(position))
+            setSearch((current) => {
+              const next = new URLSearchParams(current);
+              next.set("event", String(position));
+              return next;
+            });
+          setScrollRequest((current) => ({
+            position,
+            count: (current?.count ?? 0) + 1,
+          }));
+        }}
+      >
+        {pendingSignOffs}
+      </FactoryTicketDecision>
+    ) : null;
   return (
     <FactoryTicketLayout
       title={ticket.title}
@@ -519,7 +620,11 @@ export function FactoryTicketPanel({
       }
       heading={
         <div className="flex w-full min-w-0 flex-col gap-2">
-          <FactoryTicketNumberCopy number={ticket.number} />
+          <FactoryTicketNumberCopy
+            number={ticket.number}
+            ticketId={ticketId}
+            projectId={projectId}
+          />
           <FactoryTicketTitle
             title={ticket.title}
             value={title}
@@ -534,20 +639,18 @@ export function FactoryTicketPanel({
             onStart={(field) => editor.start(ticket, field)}
             onCancel={() => editor.cancel("title")}
           />
-          <div className="w-full empty:hidden">
-            {ticket.ask && (
-              <FactoryTicketDecision
-                ask={ticket.ask}
-                viewerId={viewerId}
-                requestedBy={ticket.requested_by}
-                identities={identities.data}
-                canAnswer={canEdit}
-                answer={answer}
-                onReply={() => {
-                  commentBox.current?.focus({ preventScroll: true });
-                }}
-              />
-            )}
+          <div className="flex w-full flex-col gap-2 empty:hidden">
+            {ticket.ask?.reason === "question" && renderAsk()}
+            <FactoryTicketSignOffs
+              key={`${projectId}:${ticketId}:${viewerId}`}
+              projectId={projectId}
+              ticket={ticket}
+              viewerId={viewerId}
+              active={!activityPaused}
+              updating={ticketQuery.isFetching}
+              approve={signOff}
+              renderAsk={ticket.ask && ticket.ask.reason !== "question" ? renderAsk : undefined}
+            />
           </div>
         </div>
       }
@@ -556,7 +659,9 @@ export function FactoryTicketPanel({
         activityPaused ? undefined : JSON.stringify(["factory-ticket", projectId, ticketId])
       }
       restoreScroll={parseEventPosition(search.get("event")) === null}
-      actions={<CopyTicketLinkButton ticketId={ticketId} />}
+      actions={
+        <CopyTicketLinkButton ticketId={ticketId} projectId={projectId} number={ticket.number} />
+      }
       footer={
         canEdit && (
           <TicketComment
@@ -586,7 +691,7 @@ export function FactoryTicketPanel({
                 text={description}
                 updateText={updateDescriptionMedia}
                 media={descriptionMedia}
-                disabled={writePending}
+                disabled={editor.busy.description}
               >
                 {input}
               </FactoryTicketMediaEditor>
@@ -619,6 +724,7 @@ export function FactoryTicketPanel({
               }
             }}
           />
+          <FactoryTicketWaitCard projectId={projectId} labels={ticket.labels} />
           {isEndStage(stages, stage) && (
             <FactoryTicketFinalResult
               projectId={projectId}
@@ -629,7 +735,9 @@ export function FactoryTicketPanel({
               fallbackSessionId={leadSessionId}
             />
           )}
-          {changeStage.isError && <WriteError error={changeStage.error} />}
+          {changeStage.isError && !isSupersededWrite(changeStage.error) && (
+            <WriteError error={changeStage.error} />
+          )}
           {!twoColumns && <div ref={placeAttachments} className="w-full has-[>div:empty]:hidden" />}
           <TicketActivity
             projectId={projectId}
@@ -638,6 +746,7 @@ export function FactoryTicketPanel({
             paused={activityPaused}
             viewerId={viewerId}
             fileSessionId={leadSessionId}
+            scrollRequest={scrollRequest}
           />
         </div>
       )}
@@ -979,6 +1088,7 @@ function TicketActivity({
   paused,
   viewerId,
   fileSessionId,
+  scrollRequest,
 }: {
   projectId: string;
   ticketId: string;
@@ -986,6 +1096,7 @@ function TicketActivity({
   paused: boolean;
   viewerId: string | null;
   fileSessionId: string | null;
+  scrollRequest: { position: number; count: number } | null;
 }) {
   const firstUnreadPosition = useInitialUnreadPosition(projectId, ticketId, viewerId, paused);
   return paused ? null : (
@@ -996,6 +1107,7 @@ function TicketActivity({
       firstUnreadPosition={firstUnreadPosition}
       viewerId={viewerId}
       fileSessionId={fileSessionId}
+      scrollRequest={scrollRequest}
     />
   );
 }

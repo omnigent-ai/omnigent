@@ -16,11 +16,11 @@ from typing import Any
 import zstandard
 from sqlalchemy import (
     LargeBinary,
+    Select,
     asc,
     delete,
     select,
     text,
-    tuple_,
     type_coerce,
     update,
 )
@@ -37,6 +37,7 @@ from omnigent.db.db_models import (
     SqlProjectTicketCounter,
     current_workspace_id,
 )
+from omnigent.db.keyset import keyset_after
 from omnigent.db.preference_rows import upsert_preference_row
 from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
@@ -50,8 +51,17 @@ from omnigent.db.utils import (
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
-from omnigent.stores.project_store import FACTORY_CONFIG_KEY, ProjectOrderPreference, ProjectStore
+from omnigent.stores.project_store import (
+    APPROVAL_MEMBERSHIP,
+    FACTORY_CONFIG_KEY,
+    ProjectOrderPreference,
+    ProjectStore,
+)
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH, ProjectAccessProvider
+from omnigent.stores.project_store.factory_seal import (
+    plain_config_length,
+    stored_factory_settings,
+)
 
 # Max serialized length of a project's config blob. The value is persisted
 # verbatim and reflected back on every read, so an unbounded blob is a mild
@@ -66,6 +76,8 @@ _TICKET_NUMBER_INDEX_COLUMNS = ["workspace_id", "project_id", "number"]
 _TICKET_COUNTER_COLUMNS = ["workspace_id", "project_id", "last_number"]
 _TICKET_COUNTER_PRIMARY_KEY = ["workspace_id", "project_id"]
 _TICKET_NUMBER_READINESS_RETRY_SECONDS = 60.0
+# Ownership checks read candidate ids by primary key in batches of this size.
+_ID_BATCH_SIZE = 500
 
 
 @dataclass
@@ -321,26 +333,71 @@ def _ticket_counter_storage_exists(bind: SchemaBind, *, raise_on_sql_error: bool
         return False
 
 
-def encode_config(config: dict[str, Any] | None) -> str | None:
+def encode_config(
+    config: dict[str, Any] | None, *, seal: bool = True, enforce_limit: bool = True
+) -> str | None:
     """Pack a project's config dict into a compact JSON blob for storage.
 
     An empty or ``None`` config stores SQL ``NULL`` rather than ``"{}"``, so
     "no defaults" is one canonical representation.
 
+    The limit applies to the plain config and to the stored form. A sealed Factory
+    part is measured without opening it. With *seal* false, a plain Factory part is
+    stored as it is, so lifecycle and generic writes never reach the cipher.
+
     :param config: The config object, or ``None``.
+    :param seal: Whether a plain Factory part is sealed, if a cipher is registered.
+    :param enforce_limit: Whether the size limits apply. Lifecycle flag writes pass
+        false, so deleting or cleaning up a project works at the limit.
     :returns: Compact JSON object string, or ``None`` when empty.
-    :raises OmnigentError: ``INVALID_INPUT`` if the serialized config exceeds
+    :raises OmnigentError: ``INVALID_INPUT`` if the plain or stored form exceeds
         :data:`_CONFIG_MAX_SERIALIZED_LEN`.
     """
     if not config:
         return None
+    plain_length = plain_config_length(config) if enforce_limit else 0
+    if enforce_limit:
+        _check_config_size(plain_length)
+    factory = config.get(FACTORY_CONFIG_KEY)
+    if seal and isinstance(factory, dict):
+        stored = stored_factory_settings(factory)
+        if stored is not factory:
+            config = {**config, FACTORY_CONFIG_KEY: stored}
     blob = json.dumps(config, separators=(",", ":"))
-    if len(blob) > _CONFIG_MAX_SERIALIZED_LEN:
+    if enforce_limit:
+        _check_sealed_config_size(len(blob), plain_length)
+    return blob
+
+
+def _check_config_size(length: int) -> None:
+    if length > _CONFIG_MAX_SERIALIZED_LEN:
         raise OmnigentError(
-            f"project config too large ({len(blob)} bytes; max {_CONFIG_MAX_SERIALIZED_LEN})",
+            f"project config too large ({length} bytes; max {_CONFIG_MAX_SERIALIZED_LEN})",
             code=ErrorCode.INVALID_INPUT,
         )
-    return blob
+
+
+class SealedConfigTooLargeError(OmnigentError):
+    """A config whose plain text fits, but whose sealed form is over the limit.
+
+    The plain size and the limit ride on the error, so callers can word their own
+    refusal without parsing the message.
+    """
+
+    def __init__(self, plain_length: int, limit: int) -> None:
+        self.plain_length = plain_length
+        self.limit = limit
+        super().__init__(
+            f"project config too large: {plain_length:,} bytes of settings as plain text, "
+            f"which is over the {limit:,}-byte limit once encrypted",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
+def _check_sealed_config_size(stored_length: int, plain_length: int) -> None:
+    """Refuse a config whose plain text fits but whose stored, sealed form does not."""
+    if stored_length > _CONFIG_MAX_SERIALIZED_LEN:
+        raise SealedConfigTooLargeError(plain_length, _CONFIG_MAX_SERIALIZED_LEN)
 
 
 def decode_config(raw: str | None) -> dict[str, Any]:
@@ -351,6 +408,9 @@ def decode_config(raw: str | None) -> dict[str, Any]:
     which would otherwise flow back as a non-dict. Coerce anything that isn't a
     dict to ``{}`` so callers can always treat config as a mapping.
 
+    A sealed ``factory`` value is returned as stored. Read its settings with
+    ``factory_settings`` so that only callers that need them open the seal.
+
     :param raw: The stored JSON blob, or ``None``.
     :returns: The decoded object, or an empty dict when ``NULL`` / empty / non-object.
     """
@@ -360,11 +420,39 @@ def decode_config(raw: str | None) -> dict[str, Any]:
     return decoded if isinstance(decoded, dict) else {}
 
 
+_FACTORY_KEYS = (FACTORY_CONFIG_KEY, APPROVAL_MEMBERSHIP)
+
+
 def _without_factory(config: dict[str, Any] | None) -> dict[str, Any] | None:
     """*config* without the reserved Factory namespace, which only the Factory module writes."""
-    if not config or FACTORY_CONFIG_KEY not in config:
+    if not config:
         return config
-    return {key: value for key, value in config.items() if key != FACTORY_CONFIG_KEY}
+    return {key: value for key, value in config.items() if key not in _FACTORY_KEYS}
+
+
+def owner_page_statement(
+    dialect_name: str,
+    *,
+    user_id: str | None,
+    limit: int | None,
+    after: tuple[int, str] | None,
+) -> Select[tuple[SqlProject]]:
+    """Select the owner's projects after ``(created_at, id)``, up to ``limit`` if given.
+
+    Seeks ``ix_projects_user_id`` on ``(workspace_id, user_id)`` and walks it in
+    ``created_at, id`` order, so a limited page examines ``O(limit)`` rows.
+    """
+    stmt = (
+        select(SqlProject)
+        .where(SqlProject.workspace_id == current_workspace_id())
+        .where(SqlProject.user_id == user_id)
+    )
+    if after is not None:
+        stmt = stmt.where(
+            keyset_after(dialect_name, (SqlProject.created_at, SqlProject.id), after)
+        )
+    stmt = stmt.order_by(asc(SqlProject.created_at), asc(SqlProject.id))
+    return stmt if limit is None else stmt.limit(limit)
 
 
 def project_entity(row: SqlProject) -> Project:
@@ -624,6 +712,10 @@ class SqlAlchemyProjectStore(ProjectStore):
         check-then-write, it cannot close the concurrency window — two
         simultaneous creates or renames to the same name can both land.
 
+        Known limitation: ``name`` is not in ``ix_projects_user_id``, so a miss
+        still examines every one of the owner's projects; ``LIMIT 1`` only stops
+        a hit early. Only create and rename run this probe.
+
         :param session: The active SQLAlchemy session.
         :param user_id: The owner scope.
         :param name: The candidate name.
@@ -637,7 +729,7 @@ class SqlAlchemyProjectStore(ProjectStore):
         )
         if exclude_id is not None:
             stmt = stmt.where(SqlProject.id != exclude_id)
-        return session.execute(stmt).first() is not None
+        return session.execute(stmt.limit(1)).first() is not None
 
     def create(
         self,
@@ -698,17 +790,45 @@ class SqlAlchemyProjectStore(ProjectStore):
         with self._session("select_projects_for_access") as session:
             return {row.id: project_entity(row) for row in session.scalars(stmt)}
 
-    def list(self, *, user_id: str | None) -> list[Project]:
-        """List the owner's projects ordered by ``created_at ASC, id ASC``."""
+    def _select_page(
+        self,
+        session: Session,
+        *,
+        user_id: str | None,
+        limit: int | None,
+        after: tuple[int, str] | None,
+    ) -> builtins.list[SqlProject]:
+        """Read the owner's rows after ``(created_at, id)``, up to ``limit`` if given."""
+        stmt = owner_page_statement(
+            self._engine.dialect.name, user_id=user_id, limit=limit, after=after
+        )
+        return list(session.execute(stmt).scalars())
+
+    def list(self, *, user_id: str | None) -> builtins.list[Project]:
+        """List every owned project by ``created_at, id``; ``list_page`` is the bounded read."""
         with self._session("list_projects") as session:
-            stmt = (
-                select(SqlProject)
-                .where(SqlProject.workspace_id == current_workspace_id())
-                .where(SqlProject.user_id == user_id)
-                .order_by(asc(SqlProject.created_at), asc(SqlProject.id))
-            )
-            rows = session.execute(stmt).scalars().all()
-            return [project_entity(r) for r in rows]
+            rows = self._select_page(session, user_id=user_id, limit=None, after=None)
+            return [project_entity(row) for row in rows]
+
+    def get_many(
+        self, project_ids: Sequence[str], *, user_id: str | None
+    ) -> builtins.list[Project]:
+        """Owned projects among ``project_ids``, read by primary key in capped batches."""
+        unique_ids = list(dict.fromkeys(project_ids))
+        rows: builtins.list[SqlProject] = []
+        with self._session("select_owned_projects_by_id") as session:
+            for start in range(0, len(unique_ids), _ID_BATCH_SIZE):
+                rows.extend(
+                    session.scalars(
+                        select(SqlProject).where(
+                            SqlProject.workspace_id == current_workspace_id(),
+                            SqlProject.id.in_(unique_ids[start : start + _ID_BATCH_SIZE]),
+                            SqlProject.user_id == user_id,
+                        )
+                    )
+                )
+        rows.sort(key=lambda row: (row.created_at, row.id))
+        return [project_entity(row) for row in rows]
 
     def list_page(
         self, *, user_id: str | None, limit: int, after_id: str | None = None
@@ -717,20 +837,13 @@ class SqlAlchemyProjectStore(ProjectStore):
         if limit < 1:
             raise ValueError("limit must be positive")
         with self._session("list_projects_page") as session:
-            stmt = (
-                select(SqlProject)
-                .where(SqlProject.workspace_id == current_workspace_id())
-                .where(SqlProject.user_id == user_id)
-            )
+            after: tuple[int, str] | None = None
             if after_id is not None:
-                after = session.get(SqlProject, (current_workspace_id(), after_id))
-                if after is None or after.user_id != user_id:
+                row = session.get(SqlProject, (current_workspace_id(), after_id))
+                if row is None or row.user_id != user_id:
                     raise ValueError("after must be the id of one of your projects")
-                stmt = stmt.where(
-                    tuple_(SqlProject.created_at, SqlProject.id) > (after.created_at, after.id)
-                )
-            stmt = stmt.order_by(asc(SqlProject.created_at), asc(SqlProject.id)).limit(limit + 1)
-            rows = session.execute(stmt).scalars().all()
+                after = (row.created_at, row.id)
+            rows = self._select_page(session, user_id=user_id, limit=limit + 1, after=after)
             return [project_entity(row) for row in rows[:limit]], len(rows) > limit
 
     def update(
@@ -783,12 +896,11 @@ class SqlAlchemyProjectStore(ProjectStore):
                 row.name = name
                 changed = True
             if client_config is not None:
-                stored_factory = stored_config.get(FACTORY_CONFIG_KEY)
-                encoded_config = encode_config(
-                    client_config
-                    if stored_factory is None
-                    else {**client_config, FACTORY_CONFIG_KEY: stored_factory}
-                )
+                full_config = {
+                    **client_config,
+                    **{key: stored_config[key] for key in _FACTORY_KEYS if key in stored_config},
+                }
+                encoded_config = encode_config(full_config, seal=False)
                 if row.config != encoded_config:
                     row.config = encoded_config
                     changed = True
@@ -924,15 +1036,23 @@ class SqlAlchemyProjectStore(ProjectStore):
                     .values(value=_encode_order(preference))
                 )
                 return preference
-            owned = set(
-                session.scalars(
-                    select(SqlProject.id).where(
-                        SqlProject.workspace_id == workspace_id,
-                        SqlProject.user_id == user_id,
-                    )
+            if len(set(ids)) != len(ids) or any(
+                re.fullmatch("[0-9a-f]{32}", project_id) is None for project_id in ids
+            ):
+                raise OmnigentError("Invalid project order", code=ErrorCode.INVALID_INPUT)
+            # Primary-key reads of only the submitted ids, not the owner's whole set.
+            owned_count = 0
+            for start in range(0, len(ids), _ID_BATCH_SIZE):
+                owned_count += len(
+                    session.scalars(
+                        select(SqlProject.id).where(
+                            SqlProject.workspace_id == workspace_id,
+                            SqlProject.id.in_(ids[start : start + _ID_BATCH_SIZE]),
+                            SqlProject.user_id == user_id,
+                        )
+                    ).all()
                 )
-            )
-            if len(set(ids)) != len(ids) or not set(ids).issubset(owned):
+            if owned_count != len(ids):
                 raise OmnigentError("Invalid project order", code=ErrorCode.INVALID_INPUT)
             preference: ProjectOrderPreference = {
                 "sort_mode": "manual",

@@ -101,20 +101,84 @@ describe("a space whose frame is kept when the viewer leaves", () => {
     uninstall();
   });
 
-  const page = (space: Space | null, onReload = vi.fn()) => (
+  // `place` names where the space shows: another name is another place for the same space, as
+  // when a layout change moves it from one to the other.
+  const page = (
+    space: Space | null,
+    onReload = vi.fn(),
+    place = "panel",
+    ticketsProject?: { id: string; name: string },
+  ) => (
     <>
       <SpaceFrameCacheHost />
       {space && (
         <SpaceView
+          key={place}
           space={space}
           sessionId="conv_1"
           onReloadSpace={onReload}
           toolbarTarget={null}
           renderToolbar={(commentsButton) => commentsButton}
+          ticketsProject={ticketsProject}
+          ticketsActive={ticketsProject !== undefined}
         />
       )}
     </>
   );
+
+  it("does not show a frame kept from a project's Home anywhere else, where it could read tickets", async () => {
+    const home = { id: "project-1", name: "Payments" };
+    const { rerender } = renderWithSpaces(page(BOARD, vi.fn(), "panel", home));
+    const inHome = await screen.findByLabelText("Frame input");
+
+    // The same space opened on its own, then as another project's Home: a new page each time.
+    rerender(page(null));
+    rerender(page(BOARD));
+    const standalone = await screen.findByLabelText("Frame input");
+    expect(standalone).not.toBe(inHome);
+
+    rerender(page(null));
+    rerender(page(BOARD, vi.fn(), "panel", { id: "project-2", name: "Billing" }));
+    const inOtherHome = await screen.findByLabelText("Frame input");
+    expect(inOtherHome).not.toBe(inHome);
+    expect(inOtherHome).not.toBe(standalone);
+  });
+
+  it("keeps a draft typed in a project's Home and one typed in the space on its own, each in its place", async () => {
+    const home = { id: "project-1", name: "Payments" };
+    const inHomePage = () => page(BOARD, vi.fn(), "panel", home);
+    // The page on screen: a kept one waits in the cache's parking, outside any place.
+    const shown = () => document.querySelector("[data-space-frame-slot] input");
+    const { rerender } = renderWithSpaces(inHomePage());
+    await screen.findByTestId("space-frame");
+    const inHome = await useFrame();
+    fireEvent.change(inHome, { target: { value: "home draft" } });
+
+    rerender(page(null));
+    rerender(page(BOARD));
+    await waitFor(() => expect(shown()).not.toBeNull());
+    expect(shown()).not.toBe(inHome);
+    const standalone = shown() as HTMLInputElement;
+    standalone.focus();
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"));
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    fireEvent.change(standalone, { target: { value: "standalone draft" } });
+
+    // Home again, then the space on its own again: each shows the page the viewer left there.
+    rerender(page(null));
+    rerender(inHomePage());
+    await waitFor(() => expect(shown()).toBe(inHome));
+    expect(inHome).toHaveValue("home draft");
+
+    rerender(page(null));
+    rerender(page(BOARD));
+    await waitFor(() => expect(shown()).toBe(standalone));
+    expect(standalone).toHaveValue("standalone draft");
+  });
 
   it("still asks before a newer version replaces a page they used, left and came back to", async () => {
     const onReload = vi.fn();
@@ -149,21 +213,7 @@ describe("a space whose frame is kept when the viewer leaves", () => {
 
   it("still asks when the page that used it is replaced by another in the same step", async () => {
     const onReload = vi.fn();
-    // Two places for the same space, as when a layout change moves it from one to the other.
-    const placed = (place: string, space: Space = BOARD) => (
-      <>
-        <SpaceFrameCacheHost />
-        <SpaceView
-          key={place}
-          space={space}
-          sessionId="conv_1"
-          onReloadSpace={onReload}
-          toolbarTarget={null}
-          renderToolbar={(commentsButton) => commentsButton}
-        />
-      </>
-    );
-    const { rerender } = renderWithSpaces(placed("panel"));
+    const { rerender } = renderWithSpaces(page(BOARD, onReload));
     await screen.findByTestId("space-frame");
     const input = await useFrame();
     fireEvent.change(input, { target: { value: "half written" } });
@@ -171,7 +221,7 @@ describe("a space whose frame is kept when the viewer leaves", () => {
     act(() => frameProps?.onRevisionChanged());
 
     // The new place renders before the old one lets the frame go.
-    rerender(placed("drawer"));
+    rerender(page(BOARD, onReload, "drawer"));
     await waitFor(() =>
       expect(
         screen.getByLabelText("Frame input").closest("[data-space-frame-slot]"),
@@ -181,7 +231,7 @@ describe("a space whose frame is kept when the viewer leaves", () => {
     // It took the page's notes with the frame: used, and with a newer version waiting.
     expect(screen.getByText(/New version available\./)).toBeVisible();
 
-    rerender(placed("drawer", { ...BOARD, published_revision: "rev-2" }));
+    rerender(page({ ...BOARD, published_revision: "rev-2" }, onReload, "drawer"));
     expect(onReload).not.toHaveBeenCalled();
     expect(screen.getByLabelText("Frame input")).toBe(input);
     expect(input).toHaveValue("half written");
@@ -191,21 +241,8 @@ describe("a space whose frame is kept when the viewer leaves", () => {
 
   it("keeps a used page of the older revision when another place takes over with the newer one known", async () => {
     const onReload = vi.fn();
-    const placed = (place: string, space: Space) => (
-      <>
-        <SpaceFrameCacheHost />
-        <SpaceView
-          key={place}
-          space={space}
-          sessionId="conv_1"
-          onReloadSpace={onReload}
-          toolbarTarget={null}
-          renderToolbar={(commentsButton) => commentsButton}
-        />
-      </>
-    );
     const newer = { ...BOARD, published_revision: "rev-2" };
-    const { rerender } = renderWithSpaces(placed("panel", BOARD));
+    const { rerender } = renderWithSpaces(page(BOARD, onReload));
     await screen.findByTestId("space-frame");
     const input = await useFrame();
     fireEvent.change(input, { target: { value: "half written" } });
@@ -216,11 +253,11 @@ describe("a space whose frame is kept when the viewer leaves", () => {
       sdk_version: SPACE_SDK_VERSION,
       capabilities: ["data.read"],
     });
-    rerender(placed("panel", newer));
+    rerender(page(newer, onReload));
     expect(screen.getByText(/New version available\./)).toBeVisible();
 
     // Another place takes the space over in the same step, knowing only the newer version.
-    rerender(placed("drawer", newer));
+    rerender(page(newer, onReload, "drawer"));
     await act(async () => {
       await new Promise<void>((resolve) => {
         setTimeout(resolve, 20);
@@ -806,6 +843,61 @@ describe("a space beside a session", () => {
 
 describe("a space with nothing published", () => {
   const draft = spaceFixture({ id: "draft", published_revision: null });
+
+  it.each([
+    ["running", 3_000],
+    ["idle", 10_000],
+  ] as const)("pauses both build polls while hidden (session: %s)", async (status, interval) => {
+    vi.mocked(getSpaceSessionStatus).mockResolvedValue({ sessionId: "conv_1", status });
+    const published = { ...draft, published_revision: "rev-2" };
+    let finishPoll!: (space: Space) => void;
+    const inFlight = new Promise<Space>((resolve) => {
+      finishPoll = resolve;
+    });
+    vi.mocked(getSpace)
+      .mockResolvedValueOnce(draft)
+      .mockReturnValueOnce(inFlight)
+      .mockResolvedValue(published);
+    const onReload = vi.fn();
+    const panel = (shown: boolean) => (
+      <SpaceView
+        space={draft}
+        sessionId="conv_1"
+        ticketsActive={shown}
+        onReloadSpace={onReload}
+        toolbarTarget={null}
+        renderToolbar={(button) => button}
+      />
+    );
+
+    vi.useFakeTimers();
+    try {
+      const { rerender } = renderWithSpaces(panel(false));
+      expect(getSpaceSessionStatus).not.toHaveBeenCalled();
+      expect(getSpace).not.toHaveBeenCalled();
+
+      rerender(panel(true));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      await act(() => vi.advanceTimersByTimeAsync(interval));
+      expect(getSpaceSessionStatus).toHaveBeenCalledTimes(2);
+      expect(getSpace).toHaveBeenCalledTimes(2);
+
+      rerender(panel(false));
+      finishPoll(published);
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(getSpaceSessionStatus).toHaveBeenCalledTimes(2);
+      expect(getSpace).toHaveBeenCalledTimes(2);
+      expect(onReload).not.toHaveBeenCalled();
+
+      rerender(panel(true));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(getSpaceSessionStatus).toHaveBeenCalledTimes(3);
+      expect(getSpace).toHaveBeenCalledTimes(3);
+      expect(onReload).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it.each([
     ["running", "Building your space…"],
