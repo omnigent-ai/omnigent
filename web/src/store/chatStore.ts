@@ -8401,11 +8401,13 @@ async function reconcileOnReconnect(
     let pending = shellSettlement.pendingUserMessages;
     for (const block of unseen) {
       if (block.type !== "user_message" || isSystemUserContent(block.content)) continue;
-      if (block.origin === undefined) {
-        const humanIndex = pending.findIndex((p) => p.origin === undefined);
-        if (humanIndex !== -1) {
-          pending = pending.filter((_, index) => index !== humanIndex);
-        }
+      const sentIndex = pending.findIndex((p) => p.stableId === block.ctx.itemId);
+      const humanIndex =
+        sentIndex !== -1 || block.origin !== undefined
+          ? sentIndex
+          : pending.findIndex((p) => p.origin === undefined);
+      if (humanIndex !== -1) {
+        pending = pending.filter((_, index) => index !== humanIndex);
       }
     }
     // Native transcripts can rewrite text or prepend attachment markers. Only
@@ -9766,7 +9768,7 @@ export async function pumpStreamEvents(
         };
       },
       () => {
-        // Commit what the stream emitted before a turn edge applies, so the
+        // Commit what the stream emitted before a turn edge or user message applies, so the
         // edge's adoption and cleanup (e.g. of a "Compacting…" spinner) see it.
         flush();
       },
@@ -11705,12 +11707,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           // dropping it strands a duplicate user bubble at the transcript tail.
           // Same precision order as below (named entry, then FIFO head), minus
           // the append.
-          const cleared = event.clearedPendingId;
-          const at = cleared
-            ? s.pendingUserMessages.findIndex(
-                (p) => p.tempId === cleared || p.pendingId === cleared,
-              )
-            : -1;
+          const at = consumedPendingIndex(s.pendingUserMessages, event);
           if (at >= 0) {
             return {
               pendingUserMessages: [
@@ -11742,35 +11739,30 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         }
 
         // 1. Drop by id when the server names the drained entry.
-        const cleared = event.clearedPendingId;
-        if (cleared) {
-          const idx = s.pendingUserMessages.findIndex(
-            (p) => p.tempId === cleared || p.pendingId === cleared,
-          );
-          if (idx >= 0) {
-            const matched = s.pendingUserMessages[idx]!;
-            const content = committedContentFor(event, matched.content);
-            if (content === null) return {};
-            return {
-              pendingUserMessages: [
-                ...s.pendingUserMessages.slice(0, idx),
-                ...s.pendingUserMessages.slice(idx + 1),
-              ],
-              // stableKey = the optimistic bubble's temp id → the
-              // promoted bubble keeps the same React key (no remount).
-              blocks: [
-                ...s.blocks,
-                committedUserBlock(
-                  event.itemId,
-                  content,
-                  matched.tempId,
-                  event.createdBy ?? matched.author,
-                  matched.createdAtS,
-                  origin,
-                ),
-              ],
-            };
-          }
+        const idx = consumedPendingIndex(s.pendingUserMessages, event);
+        if (idx >= 0) {
+          const matched = s.pendingUserMessages[idx]!;
+          const content = committedContentFor(event, matched.content);
+          if (content === null) return {};
+          return {
+            pendingUserMessages: [
+              ...s.pendingUserMessages.slice(0, idx),
+              ...s.pendingUserMessages.slice(idx + 1),
+            ],
+            // stableKey = the optimistic bubble's temp id → the
+            // promoted bubble keeps the same React key (no remount).
+            blocks: [
+              ...s.blocks,
+              committedUserBlock(
+                event.itemId,
+                content,
+                matched.tempId,
+                event.createdBy ?? matched.author,
+                matched.createdAtS,
+                origin,
+              ),
+            ],
+          };
         }
 
         // 2. FIFO head fallback (id not adopted yet / cross-client).
@@ -12291,7 +12283,7 @@ async function* tapSessionEvents(
   events: AsyncIterable<StreamEvent>,
   conversationId: string,
   onElicitationResolved?: (elicitationId: string) => void,
-  beforeTurnEdge?: () => void,
+  flushBuffered?: () => void,
 ): AsyncIterable<StreamEvent> {
   for await (const event of events) {
     const turnEdge = event.type === "session_status" || event.type === "session_interrupted";
@@ -12304,7 +12296,7 @@ async function* tapSessionEvents(
         );
       }
     }
-    if (turnEdge) beforeTurnEdge?.();
+    if (turnEdge || event.type === "session_input_consumed") flushBuffered?.();
     if (event.type === "elicitation_resolved") {
       bumpElicitationVerdictRevision(conversationId, event.elicitationId);
     }
@@ -12315,6 +12307,17 @@ async function* tapSessionEvents(
     pushSseEvent(conversationId, event);
     yield event;
   }
+}
+
+function consumedPendingIndex(
+  pending: readonly PendingUserMessage[],
+  event: SessionInputConsumedEvent,
+): number {
+  const cleared = event.clearedPendingId;
+  const named = cleared
+    ? pending.findIndex((p) => p.tempId === cleared || p.pendingId === cleared)
+    : -1;
+  return named !== -1 ? named : pending.findIndex((p) => p.stableId === event.itemId);
 }
 
 /**
