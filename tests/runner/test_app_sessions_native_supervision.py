@@ -2993,12 +2993,10 @@ async def test_events_interrupt_on_native_session_injects_escape_without_marker(
         # runner's idle edge because the injection task completes before
         # the user-visible Codex turn.
         ("codex-native", ["running"]),
-        # antigravity-native shares codex's shape: the executor's
-        # SendUserCascadeMessage returns as soon as agy accepts the turn, so the
-        # RPC read driver (not the runner injection task) owns idle. Publishing
-        # the runner's idle here fires ~2s before agy's output streams and
-        # prematurely completes the response (the live-e2e "double-idle").
-        ("antigravity-native", ["running"]),
+        # antigravity-native's reader owns idle for a turn it saw start, and the
+        # executor ends a turn only once agy has. A turn the reader never saw, as
+        # here with no reader, gets the runner's idle so it does not stay running.
+        ("antigravity-native", ["running", "idle"]),
         # Non-terminal harnesses have no external lifecycle observer; the
         # runner turn remains their source of truth.
         ("openai-agents", ["running", "idle"]),

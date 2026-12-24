@@ -46,6 +46,9 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from tests._helpers.statements import recorded_statements
 from tests.server.helpers import create_test_agent
 from tests.server.integration.test_browser_action_bridge import _drain_until_action_request
+from tests.server.integration.test_browser_action_bridge import (
+    _keep_action_claimable as _keep_action_claimable,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -525,6 +528,7 @@ async def test_a_session_created_with_a_copied_binding_is_not_bound(
 # ── eligibility: only the session's own runner ───────────────────
 
 
+@pytest.mark.usefixtures("_keep_action_claimable")
 @pytest.mark.parametrize(
     ("headers", "eligible"),
     [
@@ -638,6 +642,7 @@ def _permission_reads(statements: list[str]) -> tuple[int, int]:
     return lookups, len(reads) - lookups
 
 
+@pytest.mark.usefixtures("_keep_action_claimable")
 async def test_publishing_and_claiming_read_the_owners_grant_once_each(
     auth_client: httpx.AsyncClient, session_id: str, db_uri: str
 ) -> None:
@@ -833,6 +838,7 @@ async def test_a_project_that_shares_a_sessions_input_rules_out_mac_chrome(
 # ── mac_chrome claim ─────────────────────────────────────────────
 
 
+@pytest.mark.usefixtures("_keep_action_claimable")
 async def test_the_owners_bound_device_claims_and_resolves(
     auth_client: httpx.AsyncClient, session_id: str
 ) -> None:
@@ -854,6 +860,7 @@ async def test_the_owners_bound_device_claims_and_resolves(
         assert registry == {}
 
 
+@pytest.mark.usefixtures("_keep_action_claimable")
 @pytest.mark.parametrize(
     ("headers", "body", "refused"),
     [
@@ -877,6 +884,7 @@ async def test_a_mac_chrome_claim_needs_the_owner_on_the_bound_device(
     assert winner["claimed"] is True
 
 
+@pytest.mark.usefixtures("_keep_action_claimable")
 async def test_a_mac_chrome_claim_on_an_unbound_session_is_refused(
     auth_client: httpx.AsyncClient, session_id: str
 ) -> None:
@@ -891,6 +899,7 @@ async def test_a_mac_chrome_claim_on_an_unbound_session_is_refused(
         await _abandon(request_task)
 
 
+@pytest.mark.usefixtures("_keep_action_claimable")
 async def test_a_binding_made_after_the_action_does_not_count(
     auth_client: httpx.AsyncClient, session_id: str
 ) -> None:
@@ -904,6 +913,7 @@ async def test_a_binding_made_after_the_action_does_not_count(
         await _abandon(request_task)
 
 
+@pytest.mark.usefixtures("_keep_action_claimable")
 @pytest.mark.parametrize(
     "rebinds",
     [
@@ -940,6 +950,7 @@ async def test_unbinding_or_rebinding_revokes_a_pending_action(
     assert embedded["claimed"] is True
 
 
+@pytest.mark.usefixtures("_keep_action_claimable")
 @pytest.mark.parametrize("new_binding", [None, "device-2"])
 async def test_a_revocation_during_the_owner_lookup_refuses_the_old_device(
     auth_client: httpx.AsyncClient,
@@ -982,6 +993,7 @@ async def test_a_revocation_during_the_owner_lookup_refuses_the_old_device(
     assert sessions_routes._browser_action_claims == {}
 
 
+@pytest.mark.usefixtures("_keep_action_claimable")
 @pytest.mark.parametrize("features", [(), (Feature.CHROME_BROWSER_AGENT_TOOLS,)])
 async def test_a_mac_chrome_claim_is_refused_once_chrome_browser_turns_off(
     auth_app: FastAPI,
@@ -1025,6 +1037,13 @@ def _observe_head_start(action_id: str) -> _ObservedHeadStart:
     return observed
 
 
+@pytest.fixture
+def _extend_bound_device_head_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The action records its deadline when bound_action publishes it.
+    monkeypatch.setattr(sessions_routes, "_BROWSER_ACTION_MAC_CHROME_HEAD_START_S", 5.0)
+
+
+@pytest.mark.usefixtures("_keep_action_claimable", "_extend_bound_device_head_start")
 async def test_the_bound_device_wins_over_an_earlier_embedded_claim(
     auth_client: httpx.AsyncClient, bound_action: tuple[str, dict[str, Any]]
 ) -> None:
@@ -1039,6 +1058,7 @@ async def test_the_bound_device_wins_over_an_earlier_embedded_claim(
     assert await asyncio.wait_for(embedded, 1.0) == {"claimed": False}
 
 
+@pytest.mark.usefixtures("_keep_action_claimable", "_extend_bound_device_head_start")
 async def test_a_non_owner_naming_the_bound_device_keeps_the_head_start(
     auth_client: httpx.AsyncClient, bound_action: tuple[str, dict[str, Any]]
 ) -> None:
@@ -1053,29 +1073,41 @@ async def test_a_non_owner_naming_the_bound_device_keeps_the_head_start(
     assert await asyncio.wait_for(embedded, 1.0) == {"claimed": False}
 
 
+@pytest.mark.usefixtures("_keep_action_claimable", "_extend_bound_device_head_start")
 async def test_an_embedded_claim_takes_the_action_after_the_head_start(
     auth_client: httpx.AsyncClient,
     session_id: str,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.setattr(sessions_routes, "_BROWSER_ACTION_MAC_CHROME_HEAD_START_S", 0.2)
     caplog.set_level(logging.INFO, logger=routes_browser.__name__)
     await _bind(auth_client, session_id, "device-1")
     request_task, event = await _park(auth_client, session_id)
     try:
         assert event is not None
         mac_action = sessions_routes._browser_action_mac_chrome[event["action_id"]]
-        claim = await _claim(auth_client, session_id, event["action_id"])
-        assert claim["claimed"] is True
-        assert asyncio.get_running_loop().time() >= mac_action.head_start_ends_at
-        assert "didn't claim within its head start" in caplog.text
-        late = await _claim(auth_client, session_id, event["action_id"], body=_MAC_CHROME)
-        assert late == {"claimed": False}
+        head_start = _observe_head_start(event["action_id"])
+        embedded = asyncio.create_task(_claim(auth_client, session_id, event["action_id"]))
+        await asyncio.wait_for(head_start.waiting.wait(), 5)
+        assert not embedded.done()
+        loop = asyncio.get_running_loop()
+        assert loop.time() < mac_action.head_start_ends_at
+        real_loop_time = loop.time
+        clock_offset = mac_action.head_start_ends_at - real_loop_time()
+        # Advance the loop clock once the claim waits, so the real timeout expires.
+        with monkeypatch.context() as clock:
+            clock.setattr(loop, "time", lambda: real_loop_time() + clock_offset)
+            claim = await embedded
+            assert claim["claimed"] is True
+            assert loop.time() >= mac_action.head_start_ends_at
+            assert "didn't claim within its head start" in caplog.text
+            late = await _claim(auth_client, session_id, event["action_id"], body=_MAC_CHROME)
+            assert late == {"claimed": False}
     finally:
         await _abandon(request_task)
 
 
+@pytest.mark.usefixtures("_keep_action_claimable")
 @pytest.mark.parametrize(
     ("headers", "body", "answer", "ends_head_start"),
     [
@@ -1142,25 +1174,25 @@ async def test_a_declined_action_goes_to_the_embedded_browser_at_once(
         await _abandon(request_task)
 
 
+@pytest.mark.usefixtures("_keep_action_claimable", "_extend_bound_device_head_start")
 async def test_a_refused_bound_device_ends_the_head_start(
     auth_client: httpx.AsyncClient,
     session_id: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(sessions_routes, "_BROWSER_ACTION_MAC_CHROME_HEAD_START_S", 1.5)
     await _bind(auth_client, session_id, "device-1")
     request_task, event = await _park(auth_client, session_id)
     try:
         assert event is not None
+        mac_action = sessions_routes._browser_action_mac_chrome[event["action_id"]]
         head_start = _observe_head_start(event["action_id"])
-        started = time.monotonic()
         embedded = asyncio.create_task(_claim(auth_client, session_id, event["action_id"]))
         await asyncio.wait_for(head_start.waiting.wait(), 5)
+        assert not embedded.done()
         await _bind(auth_client, session_id, None)
         refused = await _claim(auth_client, session_id, event["action_id"], body=_MAC_CHROME)
         assert refused == {"claimed": False, "refused": "binding_changed"}
         assert (await asyncio.wait_for(embedded, 1.0))["claimed"] is True
-        assert time.monotonic() - started < 1.0
+        assert asyncio.get_running_loop().time() < mac_action.head_start_ends_at
     finally:
         await _abandon(request_task)
 
