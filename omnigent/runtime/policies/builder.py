@@ -23,6 +23,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC
+from functools import partial
 from typing import Any, TypeVar
 
 import cachetools
@@ -38,12 +39,18 @@ from omnigent.policies.base import Policy
 from omnigent.policies.builtins.safety import (
     PI_NATIVE_NO_ASK_TOOLS,
     SCHEDULED_TASK_APPROVAL_TOOLS,
+    ask_on_scheduled_task_change,
+    ask_on_scheduled_task_change_except_reminders,
+    check_scheduled_task_change,
+    role_automation_review,
 )
-from omnigent.policies.function import resolve_function_policy
+from omnigent.policies.function import FunctionPolicy, resolve_function_policy
 from omnigent.policies.registry import function_policy_handler_allowed
 from omnigent.policies.schema import (
     SESSION_COST_ASK_APPROVED_STATE_KEY,
     SESSION_COST_UNPRICED_APPROVED_KEY,
+    PolicyEvent,
+    PolicyResponse,
 )
 from omnigent.policies.types import PolicyLLMClient
 from omnigent.policy_label_guard import reject_policy_label_writes
@@ -589,7 +596,7 @@ class PolicyBuild(enum.Enum):
 
     #: No policy or guard would fire; the evaluation allows without an engine.
     NONE = "none"
-    #: Only a Pi ``ask`` guard fires; :func:`build_guard_policy_engine` suffices.
+    #: Only mandatory approval guards fire; no spawn tree is needed.
     GUARDS = "guards"
     #: A session, agent or admin policy, or a guarded mutation, needs the full build.
     FULL = "full"
@@ -634,10 +641,13 @@ def policy_build_needed(
         :attr:`PolicyBuild.FULL`.
     """
     # The engine appends the approval guards (_required_approval_specs), so their
-    # TOOL_CALL events must always reach it: never fast-path sys_add_policy
-    # or the scheduled-task mutation tools.
+    # TOOL_CALL events must always reach it. Delete needs only live role review
+    # unless configured policies require the full engine.
     if phase == Phase.TOOL_CALL and (
-        tool_name == "sys_add_policy" or tool_name in SCHEDULED_TASK_APPROVAL_TOOLS
+        tool_name == "sys_add_policy"
+        or (
+            tool_name in SCHEDULED_TASK_APPROVAL_TOOLS and tool_name != "sys_scheduled_task_delete"
+        )
     ):
         return PolicyBuild.FULL
     if spec.guardrails and spec.guardrails.policies:
@@ -704,6 +714,27 @@ def any_policies_apply(
     )
 
 
+def _scheduled_task_policy_fallback(
+    policy_spec: PolicySpec,
+) -> Callable[[PolicyEvent], PolicyResponse] | None:
+    """Resolve the ordinary consent rule shared by full and guard-only engines."""
+    if policy_spec is _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC:
+        return ask_on_scheduled_task_change
+    if policy_spec is _CHECK_SCHEDULED_TASK_CHANGE_SPEC:
+        return check_scheduled_task_change
+    if policy_spec is _CHECK_SCHEDULED_TASK_UPDATES_SPEC:
+        return partial(
+            check_scheduled_task_change, config=_CHECK_SCHEDULED_TASK_UPDATES_SPEC.config
+        )
+    if policy_spec is _CHECK_SDK_SCHEDULED_TASK_CHANGE_SPEC:
+        return partial(
+            check_scheduled_task_change, config=_CHECK_SDK_SCHEDULED_TASK_CHANGE_SPEC.config
+        )
+    if policy_spec is _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC:
+        return ask_on_scheduled_task_change_except_reminders
+    return None
+
+
 def build_guard_policy_engine(
     *,
     spec: AgentSpec,
@@ -711,12 +742,15 @@ def build_guard_policy_engine(
     conversation_store: ConversationStore,
     expected_agent_id: str | None = None,
     native_tool_hook: bool = False,
+    automation_factory: Any = None,
+    automation_owner: str | None = None,
 ) -> PolicyEngine:
     """
-    Build an engine holding only the approval guards, for :attr:`PolicyBuild.GUARDS`.
+    Build an engine holding only the mandatory approval guards.
 
     No session, agent or admin policy applies, so the engine needs no spawn tree,
-    usage or pricing: one fresh read of the conversation row decides the guards.
+    usage or pricing. A fresh conversation selects the guards; eligible Factory
+    deletes add only the shared role review's primary-key reads.
     It reads only the labels that pick the guards, and the turn actor the hook
     route attributes the call to.
 
@@ -730,12 +764,18 @@ def build_guard_policy_engine(
     :raises OmnigentError: ``CONFLICT`` when the row is gone or bound to another agent.
     """
     from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
+    from omnigent.server.agent_session_scope import AUTOMATION_SOURCE_LABEL_KEYS
     from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
     from omnigent.server.scheduled.harness_settings import REVIEW_SELECTION_LABEL_KEYS
 
     conv = conversation_store.get_conversation(
         conversation_id,
-        label_keys=(WRAPPER_LABEL_KEY, _TURN_ACTOR_LABEL, *REVIEW_SELECTION_LABEL_KEYS),
+        label_keys=(
+            WRAPPER_LABEL_KEY,
+            _TURN_ACTOR_LABEL,
+            *REVIEW_SELECTION_LABEL_KEYS,
+            *(AUTOMATION_SOURCE_LABEL_KEYS if automation_factory is not None else ()),
+        ),
     )
     if conv is None:
         raise OmnigentError(
@@ -754,11 +794,25 @@ def build_guard_policy_engine(
     required_specs = _required_approval_specs(
         conv, _session_harness(conv, child_spec or spec), native_tool_hook=native_tool_hook
     )
+
+    def instantiate(policy_spec: FunctionPolicySpec) -> Policy:
+        fallback = _scheduled_task_policy_fallback(policy_spec)
+        if automation_factory is not None and fallback is not None:
+            return FunctionPolicy(
+                policy_spec,
+                role_automation_review(
+                    source=conv,
+                    spec=child_spec or spec,
+                    factory=automation_factory,
+                    conversations=conversation_store,
+                    owner=automation_owner,
+                    fallback=fallback,
+                ),
+            )
+        return _instantiate_policy(policy_spec, agent_llm=spec.llm, connection_override=None)
+
     return PolicyEngine(
-        policies=[
-            _instantiate_policy(s, agent_llm=spec.llm, connection_override=None)
-            for s in required_specs
-        ],
+        policies=[instantiate(s) for s in required_specs],
         label_defs={},
         ask_timeout=_engine_ask_timeout(spec, child_spec),
         conversation_id=conversation_id,
@@ -834,6 +888,10 @@ def build_policy_engine(
     server_llm: LLMConfig | None = None,
     host_connection: dict[str, str] | None = None,
     native_tool_hook: bool = False,
+    automation_factory: Any = None,
+    automation_owner: str | None = None,
+    automation_task: Any = None,
+    automation_delete_review: bool = False,
 ) -> PolicyEngine:
     """
     Construct the :class:`PolicyEngine` for one workflow.
@@ -1227,15 +1285,34 @@ def build_policy_engine(
     # Fall back to the server's gateway connection for prompt-policy
     # classifiers (else they default to api.openai.com).
     effective_connection_override = connection_override or server_connection
-    return PolicyEngine(
-        policies=[
-            _instantiate_policy(
-                s,
-                agent_llm=spec.llm,
-                connection_override=effective_connection_override,
+
+    def instantiate(policy_spec: PolicySpec) -> Policy:
+        fallback = _scheduled_task_policy_fallback(policy_spec)
+        if (
+            isinstance(policy_spec, FunctionPolicySpec)
+            and fallback is not None
+            and conv is not None
+            and (automation_factory is not None or automation_delete_review)
+        ):
+            return FunctionPolicy(
+                policy_spec,
+                role_automation_review(
+                    source=conv,
+                    spec=child_spec or spec,
+                    factory=automation_factory,
+                    conversations=conversation_store,
+                    owner=automation_owner,
+                    stored_task=automation_task,
+                    fallback=fallback,
+                    automation_delete_review=automation_delete_review,
+                ),
             )
-            for s in all_policy_specs
-        ],
+        return _instantiate_policy(
+            policy_spec, agent_llm=spec.llm, connection_override=effective_connection_override
+        )
+
+    return PolicyEngine(
+        policies=[instantiate(s) for s in all_policy_specs],
         label_defs=label_defs,
         ask_timeout=_engine_ask_timeout(spec, child_spec),
         conversation_id=conversation_id,

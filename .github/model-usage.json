@@ -83,6 +83,7 @@
     "discord-watch-rotation-maintain.yml",
     "discord-watch-rotation.yml",
     "docker-build.yml",
+    "docs-leftovers.yml",
     "duplicate-prs-test.yml",
     "duplicate-prs.yml",
     "finalize-release.yml",
