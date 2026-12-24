@@ -4066,6 +4066,25 @@ describe("the Chrome browser tab", () => {
     isSelected("First page");
   });
 
+  it("brings the Chrome browser back for a Reopen while access loads after a reload", async () => {
+    const view = renderChrome();
+    await startChrome([ONE]);
+    await closeOthersFromFiles();
+    await waitFor(() => expect(chromeRecords()).toEqual([]));
+
+    view.rerender([]);
+    resetWorkspaceTabsSessionsForTests();
+    resetChromeBrowserTabsForTests();
+    view.rerender([
+      { conversationId: sessionId, showChromeBrowser: false, chromeBrowserPending: true },
+    ]);
+    reopenClosedTab();
+    expect(chromeRecords()).toHaveLength(1);
+    view.rerender([{ conversationId: sessionId, showChromeBrowser: true }]);
+    await connectNext([ONE]);
+    isSelected("First page");
+  });
+
   it("returns focus to the strip after a keyboard close of a Chrome tab", async () => {
     renderChrome();
     await startChrome([ONE, TWO]);

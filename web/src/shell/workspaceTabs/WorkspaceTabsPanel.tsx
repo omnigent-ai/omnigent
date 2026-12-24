@@ -528,10 +528,14 @@ function WorkspaceTabsPanelImpl({
   const shownAsPane = useRef(isHiddenHere);
   shownAsPane.current = isHiddenHere;
   useEffect(() => store.setShownElsewhere((tabId) => shownAsPane.current(tabId)), [store]);
-  // Reopened without access, the Chrome browser's tab would come back hidden.
+  // Reopened without access, the Chrome browser's tab would come back hidden; while access
+  // loads it comes back and opens once access is known.
   useEffect(
-    () => store.setShowsClosed((binding) => binding.kind !== "chrome" || chromeAllowed),
-    [store, chromeAllowed],
+    () =>
+      store.setShowsClosed(
+        (binding) => binding.kind !== "chrome" || chromeAllowed || chromeWaiting,
+      ),
+    [store, chromeAllowed, chromeWaiting],
   );
   const sidebarSelectedTabId =
     selectedTabId !== null && !isHiddenHere(selectedTabId) ? selectedTabId : null;
@@ -990,8 +994,12 @@ function WorkspaceTabsPanelImpl({
   // A Chrome record that just appeared (Reopen) opens the browser; one whose browser closed goes.
   const chromeSeen = useRef<{ store: typeof store; recordId: TabId | undefined } | null>(null);
   useLayoutEffect(() => {
-    if (pending || !chromeAllowed) return;
     const seen = chromeSeen.current;
+    if (pending || !chromeAllowed) {
+      // The record there before access is known, so one reopened meanwhile still opens.
+      if (seen?.store !== store) chromeSeen.current = { store, recordId: chromeRecord?.id };
+      return;
+    }
     chromeSeen.current = { store, recordId: chromeRecord?.id };
     if (!chromeRecord || chrome.open) return;
     if (seen?.store === store && seen.recordId !== chromeRecord.id) chrome.setOpen(true);

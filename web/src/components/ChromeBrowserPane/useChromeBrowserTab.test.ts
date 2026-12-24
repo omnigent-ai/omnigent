@@ -8,7 +8,11 @@ import {
 } from "@/lib/chromeBrowserCommands";
 import { writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import type { ChromeBrowserTab, TabRequestAnswers } from "./chromeBrowserProtocol";
-import { resetChromeBrowserTabsForTests, useChromeBrowserTab } from "./useChromeBrowserTab";
+import {
+  CLOSE_LAST_WAIT_MS,
+  resetChromeBrowserTabsForTests,
+  useChromeBrowserTab,
+} from "./useChromeBrowserTab";
 
 const TABS = [
   { id: "t1", title: "Home", url: "https://example.com/" },
@@ -205,8 +209,8 @@ describe("useChromeBrowserTab closing its last tab", () => {
     act(() => result.current.close("t1", { whileShown: true }));
     act(() => result.current.setOpen(true, options));
     if (end === REPLACED) report(result.current, [blank("b1")], "b1");
-    // The controller waits ten seconds for the host before closing anyway.
-    else act(() => void vi.advanceTimersByTime(10_000));
+    // The controller waits a while for the host before closing anyway.
+    else act(() => void vi.advanceTimersByTime(CLOSE_LAST_WAIT_MS));
     expect(result.current.open).toBe(open);
   });
 });

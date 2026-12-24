@@ -1068,6 +1068,21 @@ describe("pinned tabs", () => {
     expectInvariant(store);
   });
 
+  it("shows the open Chrome browser's tab from a New tab, rather than a second one", () => {
+    const chromeTab: WorkspaceTab = {
+      id: "C",
+      place: { kind: "chrome" },
+      binding: { kind: "chrome" },
+      openedBy: "user",
+    };
+    const blank: WorkspaceTab = { id: "N", place: { kind: "new" }, openedBy: "user" };
+    const { store } = makeStore({ initial: initial([a, chromeTab, blank], "N") });
+    expect(store.fillNewTab("N", { kind: "chrome" })).toBe("C");
+    expect(order(store)).toEqual(["A", "C"]);
+    expect(store.selectedTabId()).toBe("C");
+    expectInvariant(store);
+  });
+
   it("keeps pinned tabs through Close other tabs", async () => {
     const { store } = makeStore({ initial: initial([files, a, b, pulls], "B") });
     store.setPinned(["P"], true);

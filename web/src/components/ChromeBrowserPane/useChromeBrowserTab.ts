@@ -57,7 +57,7 @@ interface RailState {
 }
 
 /** How long closing the last tab waits for the host before the Chrome browser closes anyway. */
-const CLOSE_LAST_WAIT_MS = 10_000;
+export const CLOSE_LAST_WAIT_MS = 10_000;
 
 /** A session's new tabs still opening, kept while another session is shown. */
 const pendingBySession = new Map<string, Pick<RailState, "opening" | "closingLast">>();
