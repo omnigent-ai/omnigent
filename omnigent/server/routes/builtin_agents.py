@@ -13,6 +13,9 @@ User agents belong to one user (``designs/REUSABLE_USER_AGENTS.md``):
 ``DELETE /v1/agents/{id}`` removes one. Uploading a bundle with a new
 session (multipart ``POST /v1/sessions``) also creates one.
 ``GET /v1/agents/{id}`` reads a server agent or the caller's own user agent.
+
+``POST /v1/agents?publish=true`` publishes a server agent instead, for the
+principals ``OMNIGENT_AGENT_PUBLISHERS`` lists (:mod:`omnigent.server.agent_publishing`).
 """
 
 from __future__ import annotations
@@ -37,6 +40,12 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.agent_config import agent_config_object, edit_agent_bundle
+from omnigent.server.agent_publishing import (
+    is_published,
+    may_publish,
+    publish_agent,
+    require_publisher,
+)
 from omnigent.server.auth import AuthProvider
 from omnigent.server.bundles import content_bundle_location, validate_agent_bundle
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_IDS
@@ -57,6 +66,7 @@ from omnigent.server.schemas import (
 from omnigent.spec import AgentSpec
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
+from omnigent.stores.permission_store import PermissionStore
 
 _logger = logging.getLogger(__name__)
 
@@ -328,6 +338,7 @@ def create_builtin_agents_router(
     artifact_store: ArtifactStore | None = None,
     conversation_store: ConversationStore | None = None,
     auth_provider: AuthProvider | None = None,
+    permission_store: PermissionStore | None = None,
 ) -> APIRouter:
     """Build the ``/v1/agents`` router (server agent list, user agents).
 
@@ -343,6 +354,8 @@ def create_builtin_agents_router(
         removing it; ``None`` skips the check.
     :param auth_provider: Optional auth provider; when set, the caller
         must be authenticated.
+    :param permission_store: Admin roles, for the ``role:admin`` publisher
+        entry; ``None`` means no admins.
     :returns: A FastAPI router exposing the list, detail, install, and remove routes.
     """
     router = APIRouter(route_class=_AgentRoute)
@@ -578,7 +591,7 @@ def create_builtin_agents_router(
 
     # Multipart is CORS-safelisted, so a cross-site form post needs the Origin check.
     @router.post("/agents", dependencies=[Depends(require_trusted_origin)])
-    async def install_agent(request: Request) -> AgentObject:
+    async def install_agent(request: Request, publish: bool = Query(default=False)) -> AgentObject:
         """Install (or reinstall) the caller's user agent from a bundle.
 
         Multipart form with one ``bundle`` part: a gzipped tarball, the same
@@ -586,9 +599,13 @@ def create_builtin_agents_router(
         like any tenant upload and never executed here.
 
         :param request: The incoming request carrying the ``bundle`` part.
+        :param publish: Publish a server agent every user can bind; only for
+            the principals ``OMNIGENT_AGENT_PUBLISHERS`` lists, anyone else gets 403.
         :returns: The installed agent as an :class:`AgentObject`.
         """
         user_id = _require_user(request, auth_provider)
+        if publish:
+            await asyncio.to_thread(require_publisher, user_id, permission_store)
         require_user_agents()
         if artifact_store is None:
             raise OmnigentError("artifact store is not configured", code=ErrorCode.INTERNAL_ERROR)
@@ -609,15 +626,26 @@ def create_builtin_agents_router(
         )
         if spec.name is None:  # validate_agent_bundle rejects this; narrows the type
             raise OmnigentError("agent spec has no name", code=ErrorCode.INVALID_INPUT)
-        agent = await asyncio.to_thread(
-            install_user_agent,
-            agent_store,
-            artifact_store,
-            agent_cache,
-            owner=user_id,
-            name=spec.name,
-            bundle_bytes=bundle_bytes,
-        )
+        if publish:
+            agent = await asyncio.to_thread(
+                publish_agent,
+                agent_store,
+                artifact_store,
+                agent_cache,
+                publisher=user_id,
+                name=spec.name,
+                bundle_bytes=bundle_bytes,
+            )
+        else:
+            agent = await asyncio.to_thread(
+                install_user_agent,
+                agent_store,
+                artifact_store,
+                agent_cache,
+                owner=user_id,
+                name=spec.name,
+                bundle_bytes=bundle_bytes,
+            )
         # Loads (extracts) the just-written bundle; keep it off the event loop.
         return await asyncio.to_thread(
             _to_agent_object,
@@ -630,11 +658,11 @@ def create_builtin_agents_router(
     async def remove_agent(
         request: Request, agent_id: str, force: bool = Query(default=False)
     ) -> Any:
-        """Remove one of the caller's user agents.
+        """Remove one of the caller's user agents, or, for a publisher, a published agent.
 
         Sessions using it keep running while their runner holds the spec, then
         report that the agent no longer exists, so while any exist this returns
-        409 with ``sessions_in_use`` unless ``force`` is set. Server agents,
+        409 with ``sessions_in_use`` unless ``force`` is set. Other server agents,
         other users' agents, and unowned rows all read as 404.
 
         :param request: The incoming request (for auth).
@@ -645,7 +673,13 @@ def create_builtin_agents_router(
         user_id = _require_user(request, auth_provider)
         require_user_agents()
         agent = await asyncio.to_thread(agent_store.get, agent_id)
-        if agent is None or agent.operator_authored or agent.created_by != user_id:
+        if agent is None or not (
+            (not agent.operator_authored and agent.created_by == user_id)
+            or (
+                is_published(agent)
+                and await asyncio.to_thread(may_publish, user_id, permission_store)
+            )
+        ):
             raise OmnigentError(f"Agent not found: {agent_id!r}", code=ErrorCode.NOT_FOUND)
         if not force and conversation_store is not None:
             in_use = await asyncio.to_thread(
@@ -668,6 +702,8 @@ def create_builtin_agents_router(
                 )
         # Blobs stay: copies of this agent may share its bundle_location.
         await asyncio.to_thread(agent_store.delete, agent.id)
+        if is_published(agent):
+            _logger.info("%s unpublished agent %s (%s)", user_id, agent.name, agent.id)
         await to_thread_joined(agent_cache.evict, agent.id)
         return {"id": agent.id, "deleted": True}
 

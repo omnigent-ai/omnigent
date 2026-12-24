@@ -1471,6 +1471,20 @@ def installed_agent_id(owner: str | None, name: str) -> str:
     return digest[:32]
 
 
+def published_agent_id(name: str) -> str:
+    """
+    Deterministic id for an agent published to every user, derived from its name.
+
+    Concurrent publishes of one name collide on the primary key, and the id
+    tells a published agent apart from one the operator registered.
+
+    :param name: The agent's name, e.g. ``"orion"``.
+    :returns: A deterministic bare 32-char hex id.
+    """
+    digest = hashlib.sha256(f"published:{name}".encode()).hexdigest()
+    return digest[:32]
+
+
 def uploaded_agent_id(owner: str | None, name: str, content_digest: str, attempt: int = 0) -> str:
     """
     Deterministic id for an uploaded agent, derived from owner, name, and bundle content.
