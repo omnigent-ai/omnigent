@@ -78,10 +78,12 @@ class ImportCliTestCase(unittest.TestCase):
         self.enterContext(mock.patch("httpx.post", side_effect=_post))
 
     def env(self) -> dict[str, str | None]:
-        """A throwaway HOME, with the harness home overrides an ambient shell may set unset."""
+        """A throwaway HOME, with the harness home and server-token overrides an ambient
+        shell may set unset."""
         return {
             "HOME": str(self.home),
             "OMNIGENT_CONFIG_HOME": str(self.home / ".omnigent"),
+            "OMNIGENT_REMOTE_AUTH_TOKEN": None,
             **dict.fromkeys(_HARNESS_HOME_VARS),
         }
 
@@ -327,12 +329,32 @@ class ImportCliStaleHostHintTest(ImportCliTestCase):
         assert suppresses_recovery_hint(self._raised("--session", "no-such-session"))
 
     def test_host_tunnel_failures_keep_the_hint(self) -> None:
-        for status, code in [(409, ImportErrorCode.HOST_OFFLINE), (401, None)]:
-            with self.subTest(status=status):
-                self.replies[_IDS[0]] = _response(
-                    status, {"error": {"message": "no", "import_code": code}}
-                )
-                assert not suppresses_recovery_hint(self._raised("--session", _IDS[0]))
+        self.replies[_IDS[0]] = _response(
+            409, {"error": {"message": "no", "import_code": ImportErrorCode.HOST_OFFLINE}}
+        )
+        assert not suppresses_recovery_hint(self._raised("--session", _IDS[0]))
+
+    def test_rejected_credential_names_its_checks_instead_of_the_hint(self) -> None:
+        for args in (("--session", _IDS[0]), ("--last", "1")):
+            with self.subTest(args=args):
+                self.replies[_IDS[0]] = _response(401, {"detail": "Authentication required"})
+                self.replies[_IDS[2]] = _response(401, {"detail": "Authentication required"})
+                raised = self._raised(*args)
+                assert suppresses_recovery_hint(raised)
+                message = str(raised)
+                assert "DATABRICKS_CONFIG_PROFILE" in message, message
+                assert f"login {_BASE}`" in message, message
+                assert "OMNIGENT_REMOTE_AUTH_TOKEN" not in message, message
+
+    def test_rejected_credential_hint_omits_url_userinfo(self) -> None:
+        from omnigent.cli import _rejected_import_credential_hint
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}, clear=False):
+            os.environ.pop("OMNIGENT_REMOTE_AUTH_TOKEN", None)
+            os.environ["OMNIGENT_CONFIG_HOME"] = str(self.home / ".omnigent")
+            hint = _rejected_import_credential_hint("http://alice:s3cr%40t@127.0.0.1:6767")
+        assert "s3cr" not in hint and "alice" not in hint, hint
+        assert "login http://127.0.0.1:6767`" in hint, hint
 
 
 class ImportCliAlreadyImportedTest(ImportCliTestCase):

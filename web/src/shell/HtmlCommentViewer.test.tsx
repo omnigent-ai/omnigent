@@ -29,6 +29,7 @@ function renderViewer(
   truncated = false,
   embedded = false,
   scrollKey: string | null = null,
+  selectionActionContainer?: HTMLElement | null,
 ) {
   const viewer = (
     <HtmlCommentViewer
@@ -39,6 +40,7 @@ function renderViewer(
       comments={[]}
       activeSelection={null}
       onSetActiveSelection={() => {}}
+      selectionActionContainer={selectionActionContainer}
     />
   );
   return render(embedded ? <EmbeddedProvider>{viewer}</EmbeddedProvider> : viewer);
@@ -371,54 +373,83 @@ describe("HtmlCommentViewer zoom", () => {
     port.close();
   });
 
-  it("places the Add-comment button over a selection at the zoomed position", async () => {
-    renderViewer("<body><p>Quarterly revenue</p></body>");
-    const { iframe, zoomBox } = previewParts();
-    const { port, send } = await connectHtmlPreviewBridge(iframe);
-    const selectRevenue = (reflow = false) =>
-      send({
-        type: BRIDGE_MSG.selection,
-        text: "revenue",
-        occ: 0,
-        rect: { left: 40, top: 30, right: 90, bottom: 45 },
-        reflow,
+  it.each(["document body", "provided container"])(
+    "places the Add-comment button over a selection at the zoomed position in %s",
+    async (portalTarget) => {
+      const selectionActionContainer =
+        portalTarget === "provided container" ? render(<div />).container : undefined;
+      if (selectionActionContainer) {
+        vi.spyOn(selectionActionContainer, "getBoundingClientRect").mockReturnValue(
+          new DOMRect(100, 50, 400, 300),
+        );
+        Object.defineProperties(selectionActionContainer, {
+          offsetWidth: { value: 800 },
+          offsetHeight: { value: 600 },
+          clientLeft: { value: 2 },
+          clientTop: { value: 3 },
+          scrollLeft: { value: 7 },
+          scrollTop: { value: 11 },
+        });
+      }
+      renderViewer(
+        "<body><p>Quarterly revenue</p></body>",
+        false,
+        false,
+        null,
+        selectionActionContainer,
+      );
+      const { iframe, zoomBox } = previewParts();
+      vi.spyOn(iframe, "getBoundingClientRect").mockReturnValue(new DOMRect(130, 80, 200, 150));
+      const { port, send } = await connectHtmlPreviewBridge(iframe);
+      const selectRevenue = (reflow = false) =>
+        send({
+          type: BRIDGE_MSG.selection,
+          text: "revenue",
+          occ: 0,
+          rect: { left: 40, top: 30, right: 90, bottom: 45 },
+          reflow,
+        });
+      selectRevenue();
+      const initialButton = await screen.findByRole("button", { name: "Add comment" });
+      expect(initialButton.parentElement).toBe(selectionActionContainer ?? document.body);
+      expect(initialButton.style.left).toBe(selectionActionContainer ? "145px" : "170px");
+      expect(initialButton.style.top).toBe(selectionActionContainer ? "116px" : "104px");
+      expect(initialButton).toHaveClass(selectionActionContainer ? "absolute" : "fixed");
+      expect(initialButton).not.toHaveClass(selectionActionContainer ? "fixed" : "absolute");
+
+      // A shortcut that leaves the level unchanged keeps the button in place.
+      send({ type: BRIDGE_MSG.zoom, action: "reset" });
+      await waitFor(() =>
+        expect(screen.getByTestId("html-preview-zoom").textContent).toBe("Preview zoom 100%"),
+      );
+      expect(screen.getByRole("button", { name: "Add comment" })).toBeTruthy();
+
+      // A real change hides it until the frame reports the reflowed selection.
+      for (let step = 0; step < 5; step++) send({ type: BRIDGE_MSG.zoom, action: "in" });
+      await waitFor(() => expect(zoomBox.style.transform).toBe("scale(2)"));
+      expect(screen.queryByRole("button", { name: "Add comment" })).toBeNull();
+
+      selectRevenue(true);
+      const button = await screen.findByRole("button", { name: "Add comment" });
+      expect(button.style.left).toBe(selectionActionContainer ? "225px" : "210px");
+      expect(button.style.top).toBe(selectionActionContainer ? "176px" : "134px");
+
+      // Once dismissed, a later resize of the frame does not bring it back.
+      fireEvent.mouseDown(document.body);
+      expect(screen.queryByRole("button", { name: "Add comment" })).toBeNull();
+      const stateFlushed = new Promise((resolve) => {
+        port.onmessage = (event: MessageEvent<{ type: string }>) => {
+          if (event.data.type === BRIDGE_MSG.setComments) resolve(null);
+        };
       });
-    selectRevenue();
-    await screen.findByRole("button", { name: "Add comment" });
-
-    // A shortcut that leaves the level unchanged keeps the button in place.
-    send({ type: BRIDGE_MSG.zoom, action: "reset" });
-    await waitFor(() =>
-      expect(screen.getByTestId("html-preview-zoom").textContent).toBe("Preview zoom 100%"),
-    );
-    expect(screen.getByRole("button", { name: "Add comment" })).toBeTruthy();
-
-    // A real change hides it until the frame reports the reflowed selection.
-    for (let step = 0; step < 5; step++) send({ type: BRIDGE_MSG.zoom, action: "in" });
-    await waitFor(() => expect(zoomBox.style.transform).toBe("scale(2)"));
-    expect(screen.queryByRole("button", { name: "Add comment" })).toBeNull();
-
-    selectRevenue(true);
-    const button = await screen.findByRole("button", { name: "Add comment" });
-    // jsdom puts the frame at the origin, so the button sits at the scaled rect.
-    expect(button.style.left).toBe("80px");
-    expect(button.style.top).toBe("54px");
-
-    // Once dismissed, a later resize of the frame does not bring it back.
-    fireEvent.mouseDown(document.body);
-    expect(screen.queryByRole("button", { name: "Add comment" })).toBeNull();
-    const stateFlushed = new Promise((resolve) => {
-      port.onmessage = (event: MessageEvent<{ type: string }>) => {
-        if (event.data.type === BRIDGE_MSG.setComments) resolve(null);
-      };
-    });
-    selectRevenue(true);
-    // The viewer answers ready with its state, after handling the earlier report.
-    send({ type: BRIDGE_MSG.ready });
-    await act(() => stateFlushed);
-    expect(screen.queryByRole("button", { name: "Add comment" })).toBeNull();
-    port.close();
-  });
+      selectRevenue(true);
+      // The viewer answers ready with its state, after handling the earlier report.
+      send({ type: BRIDGE_MSG.ready });
+      await act(() => stateFlushed);
+      expect(screen.queryByRole("button", { name: "Add comment" })).toBeNull();
+      port.close();
+    },
+  );
 
   it("does not activate a draft comment from a reflow report", async () => {
     const content = "<body><p>Quarterly revenue</p></body>";

@@ -528,6 +528,11 @@ async def test_filesystem_marks_reach_scope_for_the_owner_only(
         assert resp.status_code == 400, resp.text
         assert runner_client.gets == []
         return
+    if caller == "viewer@example.com" and "conv_child" in url:
+        # The child does not share its workspace with read-only collaborators.
+        assert resp.status_code == 403, resp.text
+        assert runner_client.gets == []
+        return
     assert resp.status_code == 200, resp.text
     assert len(runner_client.gets) == 1
     assert ("scope=reach" in runner_client.gets[0]) is (marked and scope is None)

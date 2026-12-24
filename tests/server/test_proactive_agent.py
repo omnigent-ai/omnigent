@@ -21,11 +21,17 @@ from fastapi.routing import APIRoute
 from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.utils import builtin_agent_id
 from omnigent.planes.routes import iter_effective_routes, original_route
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
 from omnigent.runner.policy import RunnerToolPolicyGate
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import proactive_agent
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.app import _ensure_default_agents, _ensure_extra_builtin_agents, create_app
+from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
 from omnigent.server.proactive_agent import (
     PROACTIVE_AGENT_ID,
@@ -309,6 +315,20 @@ async def test_a_user_who_turned_it_off_gets_no_task_until_they_turn_it_on(
     assert store.get(proactive_task_id(None)) is not None
 
 
+def _runner_headers(
+    app: FastAPI, owner: str | None = None, permissions: SqlAlchemyPermissionStore | None = None
+) -> dict[str, str]:
+    """Pass the guarded routes' origin check so the proactive task check runs."""
+    token = uuid.uuid4().hex
+    store = app.state.test_conversations
+    source = store.create_conversation()
+    store.set_runner_id(source.id, token_bound_runner_id(token))
+    if owner is not None and permissions is not None:
+        permissions.grant(owner, source.id, LEVEL_OWNER)
+    return {ORCHESTRATION_SOURCE_HEADER: source.id, RUNNER_TUNNEL_TOKEN_HEADER: token}
+
+
+@pytest.mark.parametrize("path", ["/v1/scheduled-tasks", "/v1/scheduled-tasks/guarded"])
 @pytest.mark.parametrize(
     "agent_id",
     [
@@ -319,12 +339,13 @@ async def test_a_user_who_turned_it_off_gets_no_task_until_they_turn_it_on(
     ids=["canonical", "dashed", "legacy-prefix"],
 )
 async def test_users_cannot_schedule_the_proactive_agent(
-    client: httpx.AsyncClient, agent_id: str
+    client: httpx.AsyncClient, agent_id: str, path: str
 ) -> None:
     app: Any = client.app  # type: ignore[attr-defined]
     app.state.seed_builtin_agents()
     resp = await client.post(
-        "/v1/scheduled-tasks",
+        path,
+        headers=_runner_headers(app) if path.endswith("/guarded") else {},
         json={
             "name": "copy",
             "prompt": "go",
@@ -334,7 +355,8 @@ async def test_users_cannot_schedule_the_proactive_agent(
         },
     )
 
-    assert resp.status_code == 400
+    assert resp.status_code == 400, resp.text
+    assert "This agent runs only on its built-in schedule" in resp.text
     assert app.state.scheduled_task_store.list() == []
 
 
@@ -364,6 +386,7 @@ async def test_users_cannot_move_a_task_onto_the_proactive_agent(
 # Bodies that pass validation, so these routes reach their task lookup.
 _PROBE_BODIES: dict[tuple[str, str], dict[str, Any]] = {
     ("PATCH", "/v1/scheduled-tasks/{scheduled_task_id}"): {"name": "renamed"},
+    ("PATCH", "/v1/scheduled-tasks/{scheduled_task_id}/guarded"): {"name": "renamed"},
     ("PATCH", "/v1/scheduled-tasks/{scheduled_task_id}/trigger-subscription"): {
         "mute_session_ids": ["a" * 32]
     },
@@ -374,10 +397,11 @@ _PROBE_BODIES: dict[tuple[str, str], dict[str, Any]] = {
 }
 
 
-# Create is not probed: test_users_cannot_schedule_the_proactive_agent covers it.
+# test_users_cannot_schedule_the_proactive_agent exercises both create routes.
 # The default-timezone route reads no task and echoes only the caller's zone.
 _UNPROBED_ROUTES = {
     ("POST", "/v1/scheduled-tasks"),
+    ("POST", "/v1/scheduled-tasks/guarded"),
     ("PUT", "/v1/scheduled-tasks/default-timezone"),
 }
 
@@ -461,7 +485,12 @@ async def test_no_scheduled_task_route_reveals_the_proactive_task(
             # An unfilled parameter would 404 for its own reason, not the task's.
             assert "{" not in url, f"give {path} a value for each path parameter"
             resp = await client.request(
-                method, url, json=_PROBE_BODIES.get((method, path)), headers=as_user
+                method,
+                url,
+                json=_PROBE_BODIES.get((method, path)),
+                headers={**as_user, **_runner_headers(app, user, permissions)}
+                if path.endswith("/guarded")
+                else as_user,
             )
             assert resp.status_code == 404, (user, method, path, resp.status_code, resp.text)
 

@@ -12,7 +12,7 @@ resolving another's parked Future.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
@@ -26,6 +26,22 @@ _harness_elicitation_registry: WorkspaceScopedCache[str, asyncio.Future[Elicitat
 # the PATCH handler can verify the caller owns the elicitation
 # before resolving the Future.
 _harness_elicitation_owners: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+
+
+@dataclass
+class _HarnessElicitationEffects:
+    """
+    How a parking request handled its verdict, for hook retries joined to it.
+
+    :param done: Set once the request stops handling the verdict.
+    :param applied: ``True`` once the verdict's side effects all landed, e.g.
+        an approval's label writes or a decline's interrupt.
+    :param error: What stopped them, e.g. a failed label write, or ``None``.
+    """
+
+    done: asyncio.Event = field(default_factory=asyncio.Event)
+    applied: bool = False
+    error: Exception | None = None
 
 
 @dataclass
@@ -61,6 +77,16 @@ class _ParkedHarnessElicitation:
         re-park only adopts the verdict for the SAME logical question
         (harness ids can be reused across distinct requests). ``None``
         when the caller supplied no params to fingerprint.
+    :param joined_retries: Hook retries with this id waiting on this prompt,
+        e.g. ``1``. The wait outlives its own request while one is attached.
+    :param retry_left: Set each time a joined retry stops waiting.
+    :param ended: Set when the wait ends, after ``verdict`` is recorded.
+    :param verdict: The web verdict the wait settled on, e.g.
+        ``ElicitationResult(action="accept")``, or ``None`` when it ended
+        without one.
+    :param effects: How the parking caller handled the verdict; joined retries
+        answer only once it's done. ``None`` lets them answer as soon as the
+        wait ends.
     """
 
     session_id: str
@@ -68,6 +94,11 @@ class _ParkedHarnessElicitation:
     tool_input: dict[str, Any] | None
     resolved_elsewhere: asyncio.Event
     request_fingerprint: str | None = None
+    joined_retries: int = 0
+    retry_left: asyncio.Event = field(default_factory=asyncio.Event)
+    ended: asyncio.Event = field(default_factory=asyncio.Event)
+    verdict: ElicitationResult | None = None
+    effects: _HarnessElicitationEffects | None = None
 
 
 @dataclass(frozen=True)
@@ -101,6 +132,7 @@ class _PreResolvedHarnessElicitation:
         re-parked within a short window.
     :param expired_on_runner_crash: Reject late user verdicts for an MCP
         prompt cancelled when its runner crashed.
+    :param question_claim: Parent reservation that wrote an undelivered verdict.
     """
 
     session_id: str
@@ -108,6 +140,7 @@ class _PreResolvedHarnessElicitation:
     result: ElicitationResult | None = None
     request_fingerprint: str | None = None
     expired_on_runner_crash: bool = False
+    question_claim: str | None = None
 
 
 # Maps ``elicitation_id`` to its parked-elicitation state. Populated
@@ -124,6 +157,17 @@ _harness_parked_elicitations: WorkspaceScopedCache[str, _ParkedHarnessElicitatio
 _harness_pre_resolved_elicitations: WorkspaceScopedCache[str, _PreResolvedHarnessElicitation] = (
     WorkspaceScopedCache()
 )
+
+
+def _discard_pre_resolved_harness_elicitation(
+    session_id: str, elicitation_id: str, entry: _PreResolvedHarnessElicitation
+) -> None:
+    """Remove only the caller's cached verdict, preserving any replacement."""
+    if (
+        entry.session_id == session_id
+        and _harness_pre_resolved_elicitations.get(elicitation_id) is entry
+    ):
+        _harness_pre_resolved_elicitations.pop(elicitation_id, None)
 
 
 def reset_for_tests() -> None:
@@ -144,6 +188,7 @@ def reset_for_tests() -> None:
 
 
 __all__ = [
+    "_HarnessElicitationEffects",
     "_ParkedHarnessElicitation",
     "_PreResolvedHarnessElicitation",
     "_harness_elicitation_owners",

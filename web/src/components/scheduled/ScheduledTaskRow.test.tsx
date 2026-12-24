@@ -127,6 +127,19 @@ describe("next-run text (server-sourced, relative delta)", () => {
     renderRow(task({ nextRunAt: null }));
     expect(screen.queryByTestId("task-next-run")).toBeNull();
   });
+
+  it("names the events of an event trigger in place of its server-kept schedule", () => {
+    const future = new Date(NOW.getTime() + 60 * 60 * 1000).toISOString();
+    renderRow(
+      task({
+        rrule: "FREQ=WEEKLY",
+        nextRunAt: future,
+        triggerConfig: { provider: "omnigent", events: ["turn.completed"] },
+      }),
+    );
+    expect(screen.getByTestId("task-schedule-line")).toHaveTextContent("Runs on Turn completed");
+    expect(screen.queryByTestId("task-next-run")).toBeNull();
+  });
 });
 
 describe("⋯ menu actions", () => {

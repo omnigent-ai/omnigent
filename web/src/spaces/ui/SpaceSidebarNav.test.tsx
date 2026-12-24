@@ -30,7 +30,12 @@ import {
 } from "@/spaces/api/spaceApi";
 import { openSpaceInSession, spaceRailKey } from "@/spaces/host/spaceSession";
 import { PINNED_SPACES_COLLAPSED_STORAGE_KEY, SpaceSidebarNav } from "./SpaceSidebarNav";
-import { SPACE_SHELF_KEY, spaceSessionKey, useShowSpaceInSession } from "./spaceQueries";
+import {
+  SPACE_SHELF_KEY,
+  sessionSpacesKey,
+  spaceSessionKey,
+  useShowSpaceInSession,
+} from "./spaceQueries";
 import { SpaceOpenPage } from "./SpaceOpenPage";
 import { renderWithSpaces, SPACES_INFO, spaceFixture } from "./testUtils";
 import { useChatStore } from "@/store/chatStore";
@@ -745,6 +750,21 @@ describe("Space in the sidebar", () => {
     expect(screen.queryByRole("link", { name: "Spaces" })).toBeNull();
     expect(getSpaceShelf).not.toHaveBeenCalled();
     expect(getSpaceSession).not.toHaveBeenCalled();
+  });
+
+  it("renders nothing while the viewer hides Spaces, and still syncs a session's spaces", async () => {
+    vi.mocked(getSpaceShelf).mockResolvedValue({
+      pinned: [{ id: "board", name: "Launch board" }],
+      hasOwned: true,
+    });
+    const linked = [spaceFixture({ id: "board" })];
+    vi.mocked(linkSpaceToSession).mockResolvedValue(linked);
+    const { queryClient } = renderWithSpaces(<SpaceSidebarNav active={false} hidden />);
+
+    await act(() => openSpaceInSession("board", "session-1", () => {}));
+    expect(queryClient.getQueryData(sessionSpacesKey("session-1"))).toEqual(linked);
+    expect(screen.queryByRole("link", { name: "Spaces" })).toBeNull();
+    expect(screen.queryByRole("list", { name: "Pinned spaces" })).toBeNull();
   });
 
   describe("a pinned space's session state", () => {

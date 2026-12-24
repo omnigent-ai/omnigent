@@ -48,14 +48,17 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_availability import HarnessAvailability, is_harness_availability
 
 # A host is considered live only if its row was touched (connect or
-# heartbeat) within this window. The host tunnel's ping loop writes a
-# heartbeat every PING_INTERVAL_S (30s); three missed heartbeats means
-# the host is gone. This freshness gate is the safety net for every
-# path that never runs set_offline — hard crash, OOM, deploy/replica
-# restart, silent network drop, or a connect that died after the online
-# upsert. It must stay >= the tunnel's ping-miss window
-# (PING_INTERVAL_S * PING_MISS_THRESHOLD) so a healthy host that is
-# still heart-beating is never falsely aged out.
+# heartbeat) within this window. The host tunnel writes a heartbeat with
+# every ping (every PING_INTERVAL_S, 30s, by default). A deployment's slower
+# cadence is capped at this window minus PING_INTERVAL_S (host_ping_interval_s),
+# so a connected host's row stays inside this window at any cadence. This freshness
+# gate is the safety net for every path that never runs set_offline — hard
+# crash, OOM, deploy/replica restart, silent network drop, or a connect that
+# died after the online upsert. It must stay >= the tunnel's ping-miss window
+# at the default cadence (PING_INTERVAL_S * PING_MISS_THRESHOLD). A deployment
+# can configure another window (create_app(host_liveness_ttl_s=...)) for the
+# host list and detail, the absent-host answer and the import offline message
+# (host_is_live's ttl_s); every other check keeps this one.
 HOST_LIVENESS_TTL_S = 90
 
 # Expire recovery ownership after a minute without renewal.
@@ -175,25 +178,32 @@ ManagedSandboxScanCursor = tuple[str, int, str]
 ManagedSandboxScanRow = tuple[int, Host]
 
 
-def host_is_live(host: Host, now: int | None = None) -> bool:
+def host_is_live(host: Host, now: int | None = None, ttl_s: int | None = None) -> bool:
     """
     Return whether a :class:`Host` is online and recently seen.
 
     Pure helper over an already-loaded entity (no DB access), so
     callers that already hold a :class:`Host` — or a list of them —
     don't re-query per row. A host is live only when its ``status`` is
-    ``"online"`` **and** its last-seen (``updated_at``) is within
-    :data:`HOST_LIVENESS_TTL_S`; the freshness half is what catches a
-    host that died without a graceful disconnect.
+    ``"online"`` **and** its last-seen (``updated_at``) is within the
+    freshness window; the freshness half is what catches a host that
+    died without a graceful disconnect.
 
     :param host: The host entity to evaluate.
     :param now: Unix epoch seconds to measure freshness against;
         defaults to the current time. Pass an explicit value to
         classify many hosts against one consistent clock.
+    :param ttl_s: Freshness window in seconds; a row older than this is
+        aged out even if still ``"online"``. Defaults to
+        :data:`HOST_LIVENESS_TTL_S`. The host list and detail, the
+        absent-host answer and the import offline message pass the
+        deployment's configured window here; every other caller keeps the
+        default.
     :returns: ``True`` when the host is online and fresh.
     """
     ref = now if now is not None else now_epoch()
-    return host.status == "online" and host.updated_at >= ref - HOST_LIVENESS_TTL_S
+    window = ttl_s if ttl_s is not None else HOST_LIVENESS_TTL_S
+    return host.status == "online" and host.updated_at >= ref - window
 
 
 _logger = logging.getLogger(__name__)
@@ -816,9 +826,9 @@ class HostStore:
 
         Bumps ``updated_at`` to now so the liveness freshness gate
         (see :data:`HOST_LIVENESS_TTL_S`) keeps treating the host as
-        online. Called from the host tunnel's ping loop every
-        ``PING_INTERVAL_S``. Does not change ``status`` — a host whose
-        ping loop is running is, by construction, still ``"online"``.
+        online. Called from the host tunnel's heartbeat writer with every
+        ping. Does not change ``status`` — a host whose ping loop is running
+        is, by construction, still ``"online"``.
 
         A managed tunnel also renews its current launch token. Only an already
         authenticated connection may request renewal, including after expiry;

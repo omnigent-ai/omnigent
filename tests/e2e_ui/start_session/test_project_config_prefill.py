@@ -355,16 +355,8 @@ async def _drive_sandbox_prefill(base_url: str, session_id: str) -> None:
 def test_composer_files_new_session_into_project(seeded_session: tuple[str, str]) -> None:
     """A ``?project=`` visit files the new session at create time (born filed).
 
-    The sidebar's per-project "new session" pencil lands here with the project
-    pre-scoped. On Send the session must be *born filed*: the create
-    ``POST /v1/sessions`` carries the legacy ``omni_project`` label so the
-    sidebar groups the new row under its project from its first appearance —
-    instead of briefly showing it under the ungrouped "Sessions" section until
-    the follow-up ``project_id`` move (``moveConversationToProject``) catches up
-    in the search-indexed session list. The sidebar, the ``?project=`` folder
-    query, and the project list all dual-read membership from this label OR the
-    first-class ``project_id`` the move then sets, so there is no ungrouped
-    window either way.
+    The pre-scoped composer sends ``project_id`` in ``POST /v1/sessions`` so
+    the first list appearance is already grouped under its project.
     """
     base_url, session_id = seeded_session
     _run_in_fresh_loop(_drive_born_filed(base_url, session_id))

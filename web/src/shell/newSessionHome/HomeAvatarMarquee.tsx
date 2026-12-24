@@ -1,10 +1,5 @@
 import { Component, createRef, useEffect, useRef, useState } from "react";
-import {
-  PixelOmni,
-  PIXEL_SCENES,
-  type PixelOmniProps,
-  type PixelScene,
-} from "@/components/pixelAvatars";
+import { PixelOmni, type PixelOmniProps, type PixelScene } from "@/components/pixelAvatars";
 import { otto } from "@/components/pixelAvatars/avatars/otto";
 import { pip } from "@/components/pixelAvatars/avatars/pip";
 import { rivet } from "@/components/pixelAvatars/avatars/rivet";
@@ -25,6 +20,7 @@ import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { BRAND_HARNESSES, HarnessBrandIcon } from "@/components/onboarding/harnessBrand";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { AVATAR_DISSOLVE_MS } from "./pixelAvatarDissolve";
+import { createMarqueeSceneQueue } from "./marqueeSceneQueue";
 import { useHomeAvatarSwaps } from "./useHomeAvatarSwaps";
 
 const INITIAL_AVATARS = [
@@ -45,19 +41,26 @@ const INITIAL_AVATARS = [
   orbit,
   tilda,
 ];
-const AVATAR_SLOTS = [...INITIAL_AVATARS, ...INITIAL_AVATARS].map((avatar, index) => ({
-  id: `${avatar.seed}:${index < INITIAL_AVATARS.length ? "first" : "repeat"}`,
+const AVATAR_SLOTS = INITIAL_AVATARS.map((avatar, index) => ({
+  id: `${avatar.seed}:first`,
   index,
 }));
-const ACTIVITY_SCENES = PIXEL_SCENES.filter((scene) => scene.id !== "default").map(
-  (scene) => scene.id,
-);
+const AVATAR_STEP = 68;
+const MARQUEE_SPEED = 13.823;
+const CYCLE_WIDTH = INITIAL_AVATARS.length * AVATAR_STEP;
+
+function wrappedPosition(index: number, offset: number): number {
+  return (
+    ((((index * AVATAR_STEP + offset + AVATAR_STEP) % CYCLE_WIDTH) + CYCLE_WIDTH) % CYCLE_WIDTH) -
+    AVATAR_STEP
+  );
+}
 interface ActionSnapshot {
   display: string;
   paths: Map<string, string>;
 }
 
-// Preserve the outgoing scene until the package's animation effect takes over.
+// Preserve the outgoing scene until the renderer's animation effect takes over.
 class MarqueePixelAvatar extends Component<PixelOmniProps, unknown, ActionSnapshot | null> {
   private svg = createRef<SVGSVGElement>();
 
@@ -65,8 +68,8 @@ class MarqueePixelAvatar extends Component<PixelOmniProps, unknown, ActionSnapsh
     if (
       previous.scene === this.props.scene ||
       previous.avatar.seed !== this.props.avatar.seed ||
-      !previous.animated ||
-      !this.props.animated
+      previous.animated === false ||
+      this.props.animated === false
     )
       return null;
     const action = this.svg.current?.querySelector<SVGGElement>("[data-pixel-action]");
@@ -104,6 +107,9 @@ class MarqueePixelAvatar extends Component<PixelOmniProps, unknown, ActionSnapsh
 
 export function HomeAvatarMarquee() {
   const viewport = useRef<HTMLDivElement>(null);
+  const slots = useRef<(HTMLDivElement | null)[]>([]);
+  const offset = useRef(-12);
+  const viewportWidth = useRef(0);
   const protectedSlots = useRef<ReadonlySet<number>>(new Set());
   const reduced = usePrefersReducedMotion();
   const [visible, setVisible] = useState(false);
@@ -118,8 +124,7 @@ export function HomeAvatarMarquee() {
     protectedSlots,
   );
   const [activity, setActivity] = useState<{ index: number; scene: PixelScene } | null>(null);
-  const [leaving, setLeaving] = useState<number | null>(null);
-  const sceneBag = useRef<PixelScene[]>([]);
+  const [nextScene] = useState(createMarqueeSceneQueue);
 
   useEffect(() => {
     const update = () => setPageVisible(!document.hidden);
@@ -137,80 +142,120 @@ export function HomeAvatarMarquee() {
   }, []);
 
   useEffect(() => {
-    setActivity(null);
-    setLeaving(null);
-    protectedSlots.current = new Set();
-    if (!playing || !viewport.current || typeof IntersectionObserver === "undefined") return;
-    let target: number | null = null;
+    const element = viewport.current;
+    if (!element) return;
+    let target = -1;
     let active: number | null = null;
+    let leaving: number | null = null;
+    let enterAfter = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let disposed = false;
-    const drawScene = () => {
-      if (!sceneBag.current.length) sceneBag.current = [...ACTIVITY_SCENES];
-      return sceneBag.current.splice(Math.floor(Math.random() * sceneBag.current.length), 1)[0];
+    let animationFrame = 0;
+    let previousTime: number | null = null;
+    const normalize = (index: number) =>
+      ((index % INITIAL_AVATARS.length) + INITIAL_AVATARS.length) % INITIAL_AVATARS.length;
+    const protect = () => {
+      protectedSlots.current = new Set([
+        normalize(target - 1),
+        target,
+        normalize(target + 1),
+        ...(leaving === null ? [] : [leaving]),
+      ]);
     };
     const enter = () => {
-      if (disposed || target === null) return;
-      if (swappingIndicesRef.current.has(target % INITIAL_AVATARS.length)) {
-        timer = setTimeout(enter, 100);
+      if (disposed) return;
+      if (performance.now() < enterAfter || swappingIndicesRef.current.has(target)) {
+        timer = setTimeout(enter, Math.max(50, enterAfter - performance.now()));
         return;
       }
       active = target;
-      setLeaving(null);
-      setActivity({ index: target, scene: drawScene() });
+      leaving = null;
+      protect();
+      setActivity({ index: active, scene: nextScene() });
     };
-    const observer = new IntersectionObserver(
-      (entries) => {
-        const centered = entries
-          .filter((entry) => entry.isIntersecting && entry.intersectionRatio > 0.5)
-          .sort((left, right) => right.intersectionRatio - left.intersectionRatio)[0];
-        if (!centered) return;
-        const next = Number((centered.target as HTMLElement).dataset.avatarSlot);
-        if (next === target) return;
-        target = next;
-        const count = INITIAL_AVATARS.length;
-        protectedSlots.current = new Set(
-          [next - 1, next, next + 1, ...(active === null ? [] : [active])].map(
-            (index) => (index + count) % count,
-          ),
-        );
-        clearTimeout(timer);
-        if (active !== null) {
-          setLeaving(active);
-          setActivity(null);
-          active = null;
-          timer = setTimeout(enter, AVATAR_DISSOLVE_MS + 70);
-        } else enter();
-      },
-      { root: viewport.current, rootMargin: "0px -40% 0px -40%", threshold: 0.5 },
-    );
-    viewport.current
-      .querySelectorAll("[data-avatar-slot]")
-      .forEach((slot) => observer.observe(slot));
+    const updateCenter = () => {
+      if (!playing || !viewportWidth.current) return;
+      const next = normalize(
+        Math.round((viewportWidth.current / 2 - offset.current - AVATAR_STEP / 2) / AVATAR_STEP),
+      );
+      if (next === target) return;
+      target = next;
+      if (active !== null) {
+        leaving = active;
+        active = null;
+        enterAfter = performance.now() + AVATAR_DISSOLVE_MS + 70;
+        setActivity(null);
+      }
+      protect();
+      clearTimeout(timer);
+      enter();
+    };
+    const paint = () => {
+      for (let index = 0; index < slots.current.length; index++) {
+        const slot = slots.current[index];
+        if (slot) slot.style.transform = `translateX(${wrappedPosition(index, offset.current)}px)`;
+      }
+      updateCenter();
+    };
+    const resize = () => {
+      if (disposed) return;
+      viewportWidth.current = element.clientWidth;
+      paint();
+    };
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(resize);
+    observer?.observe(element);
+    resize();
+    if (playing) {
+      const advance = (time: number) => {
+        if (disposed) return;
+        const delta = previousTime === null ? 0 : Math.max(0, time - previousTime);
+        previousTime = time;
+        offset.current = (offset.current - (delta / 1000) * MARQUEE_SPEED) % CYCLE_WIDTH;
+        paint();
+        animationFrame = requestAnimationFrame(advance);
+      };
+      animationFrame = requestAnimationFrame(advance);
+    } else {
+      setActivity(null);
+      protectedSlots.current = new Set();
+    }
     return () => {
       disposed = true;
       clearTimeout(timer);
-      observer.disconnect();
+      cancelAnimationFrame(animationFrame);
+      observer?.disconnect();
       protectedSlots.current = new Set();
     };
-  }, [playing, swappingIndicesRef]);
+  }, [playing, nextScene, swappingIndicesRef]);
 
   return (
     <div ref={viewport} className="home-avatar-marquee" data-playing={playing} aria-hidden="true">
       <div className="home-avatar-track">
         {AVATAR_SLOTS.map(({ id, index }) => {
-          const avatar = avatars[index % avatars.length];
-          const swap = swaps.find((item) => item.index === index % avatars.length);
+          const avatar = avatars[index];
+          const swap = swaps.find((item) => item.index === index);
           const harness = BRAND_HARNESSES[index % BRAND_HARNESSES.length];
           return (
-            <div key={id} className="home-avatar-slot" data-avatar-slot={index}>
+            <div
+              key={id}
+              ref={(node) => {
+                slots.current[index] = node;
+              }}
+              className="home-avatar-slot"
+              data-avatar-slot={index}
+              style={{ transform: `translateX(${wrappedPosition(index, offset.current)}px)` }}
+            >
               <MarqueePixelAvatar
                 avatar={swap?.frame ?? avatar}
                 size={56}
                 background={false}
                 decorative
                 scene={playing && activity?.index === index ? activity.scene : "default"}
-                animated={playing && (activity?.index === index || leaving === index) && !swap}
+                animated={playing && !swap}
+                transition="dissolve"
+                data-marquee-scene={
+                  playing && activity?.index === index ? activity.scene : "default"
+                }
               />
               <span className="home-avatar-harness">
                 {harness === "codex" ? (

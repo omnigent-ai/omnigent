@@ -1,5 +1,6 @@
 // Guards card polling policies, authoritative readability, and late-frame isolation.
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
@@ -18,6 +19,8 @@ import { TicketMarkdown } from "./FactoryTicketMarkdown";
 import { getCachedServerInfo, resolveServerInfo } from "@/lib/capabilities";
 import { rememberOpenSessionRow } from "@/hooks/useOpenSessionRow";
 import { conversation } from "@/test/sidebarMockHelpers";
+import type { ProjectIdentity } from "@/lib/factoryApi";
+import { TERMINAL_PROMPT_BLOCKED_ON } from "@/lib/events";
 
 async function pollingPolicy(enabled: boolean) {
   const info = await resolveServerInfo();
@@ -66,6 +69,100 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
+
+async function renderRoleRows(
+  responseReason?: "question" | "approval" | "terminal" | "terminal-question",
+  harness: string | null = null,
+) {
+  const terminalWait = responseReason === "terminal" || responseReason === "terminal-question";
+  const title = "Helper session with a very long title describing its implementation work";
+  const description =
+    "Coordinates implementation, reviews the complete change, and answers detailed questions about the ticket";
+  const reviewerName = "Reviewer with a very long role name describing the review responsibility";
+  const lead: ProjectIdentity = {
+    id: "orchestrator",
+    name: "Lead",
+    is_lead: true,
+    instructions: "Coordinate work",
+    session_overrides: {},
+    active_session_id: "lead-session",
+    created_by_session_id: null,
+    router: true,
+    retired: null,
+  };
+  vi.stubGlobal("fetch", async (input: string | Request) => {
+    const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
+    const body = url.pathname.endsWith("/identities")
+      ? {
+          data: [
+            lead,
+            {
+              ...lead,
+              id: "reviewer",
+              name: reviewerName,
+              is_lead: false,
+              active_session_id: null,
+            },
+          ],
+          next_cursor: null,
+        }
+      : url.pathname === "/v1/sessions/lead-session"
+        ? conversation("lead-session")
+        : url.pathname === "/v1/sessions/helper-session"
+          ? {
+              ...conversation("helper-session", {
+                title,
+                harness,
+                status: terminalWait ? "running" : "idle",
+                blocked_on: terminalWait ? TERMINAL_PROMPT_BLOCKED_ON : null,
+              }),
+              pending_elicitations: responseReason === "approval" ? [{}] : [],
+            }
+          : url.pathname.endsWith("/sessions")
+            ? {
+                data: [
+                  { session_id: "lead-session", involvement: description },
+                  { session_id: "helper-session", involvement: "Implements the fix" },
+                ],
+                next_cursor: null,
+              }
+            : {};
+    return new Response(JSON.stringify(body));
+  });
+  await pollingPolicy(false);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  function Location() {
+    return <output aria-label="Location">{useLocation().pathname}</output>;
+  }
+  const view = render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <TooltipProvider>
+          <FactoryTicketRoles
+            projectId="demo"
+            ticketId="ticket"
+            labels={[{ key: "assignee", value: reviewerName }]}
+            ask={
+              responseReason === "question" || responseReason === "terminal-question"
+                ? {
+                    reason: "question",
+                    question: "Which approach?",
+                    raised_by_session_id: "helper-session",
+                  }
+                : null
+            }
+          />
+          <Location />
+        </TooltipProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  const helper = await screen.findByRole("link", { name: new RegExp(title) });
+  await waitFor(() =>
+    expect(screen.getAllByTestId("factory-role-status")[0]).toBeEmptyDOMElement(),
+  );
+  return { ...view, client, title, description, reviewerName, helper };
+}
 
 async function cardSocketJourney(
   initialReadFails: boolean,
@@ -218,9 +315,9 @@ async function cardSocketJourney(
   await act(async () => {
     await vi.advanceTimersByTimeAsync(310);
   });
-  expect(screen.getByTestId("factory-role-status")).toHaveTextContent(
-    initialReadFails ? "Unavailable" : "Idle",
-  );
+  if (initialReadFails)
+    expect(screen.getByTestId("factory-role-status")).toHaveTextContent("Unavailable");
+  else expect(screen.getByTestId("factory-role-status")).toBeEmptyDOMElement();
   const socket = CardSocket.instances.at(-1)!;
   if (insertAfterUnmount) {
     // A watches the sidebar; B adds the card; C removes its last observer.
@@ -377,7 +474,9 @@ async function cardSocketJourney(
     expect(reads()).toBe(onReads);
     expect(CardSocket.instances).toHaveLength(socketCount);
     expect(screen.getByLabelText("Session readable")).toHaveTextContent("true");
-    expect(screen.getByTestId("factory-role-status")).toHaveTextContent("Running");
+    expect(screen.getByLabelText("Session running")).toBeVisible();
+    expect(screen.getByTestId("running-dot")).toHaveClass("animate-spin");
+    expect(screen.queryByText("Running", { exact: true })).toBeNull();
     view.unmount();
     client.clear();
     return;
@@ -420,7 +519,7 @@ async function cardSocketJourney(
     await vi.advanceTimersByTimeAsync(1_010);
   });
   expect(reads()).toBe(beforeDisconnect + 1);
-  expect(screen.getByTestId("factory-role-status")).toHaveTextContent("Idle");
+  expect(screen.getByTestId("factory-role-status")).toBeEmptyDOMElement();
   view.rerender(<App cards={false} />);
   await act(async () => {
     await vi.advanceTimersByTimeAsync(300);
@@ -708,3 +807,154 @@ it("validates a freshly remembered session immediately when its id activates", a
   view.unmount();
   client.clear();
 });
+
+it("truncates long names and descriptions while exposing their complete text", async () => {
+  const user = userEvent.setup();
+  const { client, unmount, title, description, reviewerName, helper } = await renderRoleRows();
+  for (const text of [title, description, reviewerName]) {
+    expect(screen.getByText(text)).toHaveClass("truncate", "min-w-0");
+  }
+  expect(helper).toHaveAccessibleName(new RegExp(title));
+  expect(screen.getByRole("link", { name: new RegExp(description) })).toHaveAccessibleName(
+    new RegExp(description),
+  );
+  await user.tab();
+  expect(screen.getByRole("link", { name: new RegExp(description) })).toHaveFocus();
+  expect(await screen.findByRole("tooltip")).toHaveTextContent(`Lead ${description}`);
+  await user.tab();
+  expect(helper).toHaveFocus();
+  const tooltip = await screen.findByRole("tooltip");
+  expect(tooltip).toHaveTextContent(`${title} Implements the fix`);
+  expect(tooltip.closest('[data-slot="tooltip-content"]')).toHaveClass(
+    "max-w-72",
+    "whitespace-pre-wrap",
+    "wrap-anywhere",
+  );
+  await user.click(tooltip);
+  expect(screen.getByLabelText("Location")).toHaveTextContent(/^\/$/);
+  unmount();
+  client.clear();
+});
+
+it("exposes an unbound role's full name and description by tabbing to its row", async () => {
+  const user = userEvent.setup();
+  const { client, unmount, reviewerName } = await renderRoleRows();
+  await user.tab();
+  await user.tab();
+  await user.tab();
+  const row = screen.getByText(reviewerName).closest('[data-testid="factory-role-card"]');
+  expect(row).toHaveFocus();
+  expect(row).toHaveAttribute("tabindex", "0");
+  expect(row).toHaveClass("focus-visible:ring-2", "focus-visible:ring-ring");
+  const tooltip = await screen.findByRole("tooltip");
+  expect(tooltip).toHaveTextContent(`${reviewerName} Assigned to this ticket`);
+  expect(tooltip.closest('[data-slot="tooltip-content"]')).toHaveClass(
+    "max-w-72",
+    "whitespace-pre-wrap",
+    "wrap-anywhere",
+  );
+  unmount();
+  client.clear();
+});
+
+it.each([null, "codex-native"])(
+  "aligns name and status on the first narrow row through idle and running states (%s harness)",
+  async (harness) => {
+    const { client, unmount, helper, title } = await renderRoleRows(undefined, harness);
+    expect(helper).toHaveTextContent(title);
+    if (harness) {
+      expect(helper.querySelector('[data-harness-icon="codex"]')).toHaveClass("size-5");
+      expect(helper.querySelector(".lucide-bot")).toBeNull();
+    } else {
+      expect(helper.querySelector("[data-harness-icon]")).toBeNull();
+      expect(helper.querySelector(".lucide-bot")).not.toBeNull();
+    }
+    const list = screen.getByRole("list");
+    expect(list).toHaveClass(
+      "grid",
+      "grid-cols-[minmax(0,1fr)_auto]",
+      "@xl/roles:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_auto]",
+    );
+    const rows = within(list).getAllByRole("listitem");
+    expect(rows).toHaveLength(3);
+    const statuses = rows.map((row) => within(row).getByTestId("factory-role-status"));
+    expect(statuses[0]).toBeEmptyDOMElement();
+    expect(statuses[2]).toHaveTextContent(/^No session$/);
+    expect(within(list).queryByText("Idle", { exact: true })).not.toBeInTheDocument();
+    expect(statuses[1]).toBeEmptyDOMElement();
+    expect(helper).toHaveAccessibleName(new RegExp(`^${title}\\s*Implements the fix$`));
+    act(() => {
+      client.setQueryData<ReturnType<typeof conversation>>(
+        ["conversation-backfill", "helper-session"],
+        (previous) => previous && { ...previous, status: "running" },
+      );
+    });
+    await waitFor(() =>
+      expect(within(statuses[1]).getByRole("img", { name: "Session running" })).toBeVisible(),
+    );
+    expect(within(statuses[1]).getByTestId("running-dot")).toHaveClass("animate-spin");
+    expect(within(statuses[1]).queryByText("Running", { exact: true })).not.toBeInTheDocument();
+    expect(helper).toHaveAccessibleName(
+      new RegExp(`^${title}\\s*Implements the fix\\s*Session running$`),
+    );
+    for (const row of rows) {
+      expect(row).toHaveClass("col-span-full", "grid-cols-subgrid", "min-w-0");
+      const card = within(row).getByTestId("factory-role-card");
+      expect(card).toHaveClass("grid-cols-subgrid");
+      const name = card.children[0];
+      expect(name).toHaveClass("col-start-1", "row-start-1", "min-w-0");
+      expect(card.children[1]).toHaveClass("row-start-2", "col-span-full", "truncate");
+      expect(card.children).toHaveLength(3);
+      expect(within(row).queryByTestId("factory-role-action")).not.toBeInTheDocument();
+    }
+    for (const status of statuses) {
+      expect(status.className).toBe(statuses[0].className);
+      expect(status).not.toHaveClass("text-brand-accent");
+      expect(status).toHaveClass(
+        "col-start-2",
+        "row-start-1",
+        "shrink-0",
+        "whitespace-nowrap",
+        "justify-end",
+        "text-right",
+        "@xl/roles:col-start-3",
+      );
+    }
+    expect(within(list).queryByText("Open chat")).not.toBeInTheDocument();
+    expect(within(list).queryByText("Respond")).not.toBeInTheDocument();
+    expect(within(rows[2]).queryByRole("link")).not.toBeInTheDocument();
+    unmount();
+    client.clear();
+  },
+);
+
+it("opens a session by clicking its row", async () => {
+  const user = userEvent.setup();
+  const { client, unmount, helper } = await renderRoleRows();
+  await user.click(helper);
+  expect(screen.getByLabelText("Location")).toHaveTextContent(/^\/c\/helper-session$/);
+  unmount();
+  client.clear();
+});
+
+it.each([
+  ["question", "Needs response"],
+  ["approval", "Needs response"],
+  ["terminal", "May need input"],
+  ["terminal-question", "Needs response"],
+] as const)(
+  "keeps the response highlight and accessible status for a pending %s",
+  async (reason, expectedStatus) => {
+    const { client, unmount, helper } = await renderRoleRows(reason);
+    const status = within(helper).getByTestId("factory-role-status");
+    await waitFor(() => expect(status).toHaveTextContent(new RegExp(`^${expectedStatus}$`)));
+    expect(helper).toHaveClass("bg-brand-accent/10");
+    expect(status).toHaveClass("text-brand-accent");
+    expect(status).not.toHaveClass("text-muted-foreground");
+    expect(helper).toHaveAccessibleName(new RegExp(expectedStatus));
+    expect(within(helper).queryByText("Respond")).not.toBeInTheDocument();
+    expect(within(helper).queryByTestId("factory-role-action")).not.toBeInTheDocument();
+    unmount();
+    client.clear();
+  },
+);
