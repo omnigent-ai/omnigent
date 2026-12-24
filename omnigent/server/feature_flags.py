@@ -127,6 +127,7 @@ class Feature(StrEnum):
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
     BOUNDED_STORE_READS = "bounded_store_reads"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
+    SESSION_UPDATES_PUSH_WAKE = "session_updates_push_wake"
 
 
 class FeatureIntent(StrEnum):
@@ -947,6 +948,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         default_enabled=False,
     ),
     FeatureDefinition(
+        feature=Feature.SESSION_UPDATES_PUSH_WAKE,
+        description=(
+            "Session-list update sockets re-read their watched rows soon after a watched "
+            "session publishes a status, title, prompt or child-status event on this server, "
+            "at most once a second per socket, instead of waiting for the next 4 s read"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
         feature=Feature.TERMINAL_REWIND_CONTINUATION,
         description=(
             "Let Claude Code's own /rewind in a native terminal move the session to a fork "
@@ -1161,6 +1174,11 @@ def bounded_store_reads_enabled() -> bool:
     existing SQL statements unchanged.
     """
     return _serving_feature_enabled(Feature.BOUNDED_STORE_READS)
+
+
+def session_updates_push_wake_enabled() -> bool:
+    """Whether session-list update sockets re-read early when a watched session publishes."""
+    return _serving_feature_enabled(Feature.SESSION_UPDATES_PUSH_WAKE)
 
 
 def factory_ticket_activity_forward_enabled() -> bool:

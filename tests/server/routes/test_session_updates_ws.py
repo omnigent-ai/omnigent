@@ -421,6 +421,36 @@ def test_title_change_pushes_changed_frame(app: FastAPI, stores, fast_rescan: No
         assert items[s1]["title"] == "after"
 
 
+@pytest.mark.parametrize("wake_enabled", [True, False])
+def test_published_title_wakes_a_read_only_when_enabled(
+    app: FastAPI, stores, monkeypatch: pytest.MonkeyPatch, wake_enabled: bool
+) -> None:
+    """A watched session's published title event triggers an early read only with the flag on."""
+    import omnigent.server.routes.sessions.routes_core as routes_core
+    from omnigent.runtime import session_stream
+
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 30.0)
+    monkeypatch.setattr(routes_core, "session_updates_push_wake_enabled", lambda: wake_enabled)
+    conversation_store = stores[0]
+    s1 = _seed_session(stores, owner=ALICE, title="before")
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as ws:
+        ws.send_text(json.dumps({"type": "watch", "session_ids": [s1]}))
+        _recv_until(ws, {"snapshot"})
+        conversation_store.update_conversation(s1, title="after")
+        session_stream.publish(
+            s1, {"type": "session.title", "conversation_id": s1, "title": "after"}
+        )
+        deadline = time.monotonic() + 3.0
+        if wake_enabled:
+            changed = _recv_until(ws, {"changed"}, deadline=deadline)
+            assert changed["items"][0]["title"] == "after"  # type: ignore[index]
+        else:
+            with pytest.raises(TimeoutError):
+                _recv_until(ws, {"changed"}, deadline=deadline)
+
+
 def test_share_change_pushes_owner_shared_flag(app: FastAPI, stores, fast_rescan: None) -> None:
     """Granting and revoking another user reaches the owner's watched row on rescan,
     with no other change to the session."""

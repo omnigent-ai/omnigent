@@ -100,6 +100,7 @@ from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runtime import (
     pending_elicitations,
+    session_list_wakes,
     user_session_stream,
 )
 from omnigent.runtime.agent_cache import AgentCache
@@ -138,7 +139,7 @@ from omnigent.server.bundles import (
 )
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import bound_runner_connection
-from omnigent.server.feature_flags import Feature
+from omnigent.server.feature_flags import Feature, session_updates_push_wake_enabled
 from omnigent.server.host_registry import HostLaunchResult, HostRegistry, RunnerExitReports
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.openapi_request_bodies import SESSION_CREATE_OPENAPI_EXTRA
@@ -4449,6 +4450,43 @@ def register_core_routes(
         # reader (snapshot on watch) and the ticker (interval deltas) so
         # they never interleave updates to ``last_sent``.
         emit_lock = asyncio.Lock()
+        wake_watcher = session_list_wakes.Watcher(loop=asyncio.get_running_loop())
+        last_tick_monotonic = time.monotonic()
+
+        def _sync_wakes() -> None:
+            session_list_wakes.watch(
+                wake_watcher,
+                frozenset(watched) if session_updates_push_wake_enabled() else frozenset(),
+            )
+
+        async def _wait_for_tick() -> None:
+            from omnigent.server.routes import sessions as _sf
+
+            _sync_wakes()
+            while True:
+                remaining = (
+                    last_tick_monotonic + _sf._SESSION_UPDATES_RESCAN_INTERVAL_S - time.monotonic()
+                )
+                if remaining <= 0:
+                    return
+                try:
+                    await asyncio.wait_for(wake_watcher.wake.wait(), remaining)
+                except TimeoutError:
+                    return
+                wake_watcher.wake.clear()
+                if not session_updates_push_wake_enabled():
+                    _sync_wakes()
+                    continue
+                await asyncio.sleep(
+                    max(
+                        _sf._SESSION_UPDATES_WAKE_DEBOUNCE_S,
+                        last_tick_monotonic
+                        + _sf._SESSION_UPDATES_WAKE_MIN_GAP_S
+                        - time.monotonic(),
+                    )
+                )
+                wake_watcher.wake.clear()
+                return
 
         async def _send(frame: dict[str, Any]) -> None:
             """
@@ -4590,6 +4628,7 @@ def register_core_routes(
                 with telemetry.consume_frame_span("session_updates.watch", msg):
                     async with emit_lock:
                         watched = deduped
+                        _sync_wakes()
                         # Drop baselines for ids no longer watched so they
                         # can't surface as spurious "removed" later.
                         for stale in [cid for cid in last_sent if cid not in watched_set]:
@@ -4609,10 +4648,9 @@ def register_core_routes(
 
         async def _ticker() -> None:
             """Emit deltas / heartbeats on a fixed interval."""
+            nonlocal last_tick_monotonic
             while True:
-                from omnigent.server.routes import sessions as _sf
-
-                await asyncio.sleep(_sf._SESSION_UPDATES_RESCAN_INTERVAL_S)
+                await _wait_for_tick()
                 async with emit_lock:
                     try:
                         await _emit_deltas()
@@ -4634,6 +4672,7 @@ def register_core_routes(
                             exc_info=True,
                         )
                     await _emit_extension()
+                last_tick_monotonic = time.monotonic()
 
         async def _discovery() -> None:
             """Push sessions newly made accessible to this user — created,
@@ -4732,6 +4771,7 @@ def register_core_routes(
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            session_list_wakes.watch(wake_watcher, frozenset())
             if extension is not None:
                 extension.close()
             _logger.info(

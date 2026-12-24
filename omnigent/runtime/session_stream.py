@@ -47,7 +47,12 @@ from omnigent.debug_logging import (
 )
 from omnigent.errors import ErrorImpact, ErrorPhase
 from omnigent.native.input_diagnostics import input_attributes
-from omnigent.runtime import disconnect_outcome, inflight_text, pending_elicitations
+from omnigent.runtime import (
+    disconnect_outcome,
+    inflight_text,
+    pending_elicitations,
+    session_list_wakes,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -415,6 +420,7 @@ def publish(
         conversation_id, event, condition=pending_condition
     ):
         return 0
+    session_list_wakes.notify(conversation_id, event.get("type"))
     if live_event is None:
         return 0
     with _lock:
