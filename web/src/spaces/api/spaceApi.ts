@@ -103,13 +103,11 @@ export type SpaceConstraint = {
     }
 );
 
-export interface CreateSpaceRevisionRequest {
-  html: string;
-  sdk_version: 1;
-  capabilities: SpaceCapability[];
-  collections: Record<string, Record<string, unknown>>;
+export interface SpaceRevisionFields {
   /** Collections where each viewer keeps their own records; the others are shared. */
   collection_scopes?: Record<string, "shared" | "viewer">;
+  /** Starter records for spaces created from this one as a template. */
+  collection_defaults?: SpaceRecordDefaults;
   /** Markdown for agents: what the collections mean, conventions and common tasks. */
   guide?: string;
   constraints?: SpaceConstraint[];
@@ -120,6 +118,22 @@ export interface CreateSpaceRevisionRequest {
     params?: Record<string, unknown>;
   }[];
   automation?: SpaceAutomation;
+}
+
+export interface CreateSpaceRevisionRequest extends SpaceRevisionFields {
+  html: string;
+  sdk_version: 1;
+  capabilities: SpaceCapability[];
+  collections: Record<string, Record<string, unknown>>;
+}
+
+export interface CreateDerivedSpaceRevisionRequest extends SpaceRevisionFields {
+  /** Inherits omitted fields (capabilities, collections, rules, actions) from this revision. */
+  base_revision_id: string;
+  html: string;
+  sdk_version?: 1;
+  capabilities?: SpaceCapability[];
+  collections?: Record<string, Record<string, unknown>>;
 }
 
 export interface SpaceRpcRequest {
@@ -566,15 +580,29 @@ function parseRecordDefaults(value: unknown): SpaceRecordDefaults {
   );
 }
 
+function parseCollectionSchemas(value: unknown): Record<string, Record<string, unknown>> {
+  if (!isRecord(value)) return {};
+  const result: Record<string, Record<string, unknown>> = {};
+  for (const [name, schema] of Object.entries(value)) {
+    if (isRecord(schema)) result[name] = schema;
+  }
+  return result;
+}
+
 /**
  * A revision of a space the viewer may publish, with its page and sample records. Used for a
- * template draft's preview.
+ * template draft's preview and merging observed collections on HTML updates.
  */
 export async function getSpaceRevision(
   appId: string,
   revisionId: string,
   signal?: AbortSignal,
-): Promise<SpaceContent & { collection_defaults: SpaceRecordDefaults }> {
+): Promise<
+  SpaceContent & {
+    collections?: Record<string, Record<string, unknown>>;
+    collection_defaults: SpaceRecordDefaults;
+  }
+> {
   const body = await spaceRequest(appPath(appId, `/revisions/${encodeURIComponent(revisionId)}`), {
     signal,
   });
@@ -588,6 +616,9 @@ export async function getSpaceRevision(
     capabilities: Array.isArray(body.capabilities)
       ? body.capabilities.filter((item): item is string => typeof item === "string")
       : [],
+    ...(isRecord(body.collections)
+      ? { collections: parseCollectionSchemas(body.collections) }
+      : {}),
     collection_defaults: parseRecordDefaults(body.collection_defaults),
   };
 }
@@ -666,7 +697,7 @@ export async function discardUnbuiltSpace(appId: string): Promise<boolean> {
 
 export async function createSpaceRevision(
   appId: string,
-  revision: CreateSpaceRevisionRequest,
+  revision: CreateSpaceRevisionRequest | CreateDerivedSpaceRevisionRequest,
 ): Promise<{ id: string }> {
   const body = await spaceRequest(appPath(appId, "/revisions"), {
     method: "POST",

@@ -77,6 +77,7 @@ import {
   EyeOffIcon,
   FileDiffIcon,
   FolderOpenIcon,
+  LayoutGridIcon,
   Link2Icon,
   ListIcon,
   MessageSquareTextIcon,
@@ -87,6 +88,8 @@ import {
   Share2Icon,
   SquareArrowOutUpRightIcon,
   Trash2Icon,
+  UploadIcon,
+  UserPlusIcon,
   WrapTextIcon,
 } from "lucide-react";
 import { useSearchParams, useRebasePath } from "@/lib/routing";
@@ -150,6 +153,9 @@ import { useSessionFileMentions } from "@/hooks/useSessionFileMentions";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { useIOSNativeKeyboardInset } from "@/hooks/useIOSNativeKeyboardInset";
 import { useWorkspaceChangedFiles } from "@/hooks/useWorkspaceChangedFiles";
+import { PermissionsModal } from "@/components/PermissionsModal";
+import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
+import { useHtmlSpacePromotion } from "@/spaces/ui/useHtmlSpacePromotion";
 import { cn } from "@/lib/utils";
 import { SaveStatusChip } from "./SaveStatusChip";
 import {
@@ -1773,6 +1779,23 @@ function FileViewerBody({
             ? "source"
             : fileViewMode;
   const diffViewActive = viewMode === "diff";
+  const spacesEnabled = useSpacesEnabled();
+  // The filesystem PUT route has no atomic compare-and-swap, so FileViewer skips automatic
+  // source write-back and relies on the scoped session fallback (plus any inline Space ID meta).
+  const htmlSpace = useHtmlSpacePromotion({
+    enabled:
+      spacesEnabled &&
+      lang === "html" &&
+      Boolean(fileQuery.data && !fileQuery.data.truncated) &&
+      !diffViewActive &&
+      !isDeletedFile,
+    sourceUnsaved: isEditorDirty || saveStatus === "saving",
+    html: fileQuery.data?.content ?? null,
+    path,
+    locatorKey: project
+      ? `project:${project.projectId}:${project.file.id}`
+      : `session:${conversationId}:${path}`,
+  });
   // Keep cited chart and large Markdown source for the visit so clearing the
   // citation cannot drop unsaved edits by returning to Preview.
   const citedPreviewSource = viewMode === "source" && fileViewMode === "preview";
@@ -2218,6 +2241,93 @@ function FileViewerBody({
   // viewing. The artifact still runs in the same sandboxed, opaque-origin iframe
   // as the in-app preview (isolated from the host app) — just full-screen.
   if (lang === "html" && fileQuery.data && viewMode !== "diff") {
+    if (htmlSpace.enabled) {
+      const unsavedHint = "Wait for edits to finish saving";
+      const actionDisabled = htmlSpace.busy || htmlSpace.sourceUnsaved;
+      if (htmlSpace.linkUnresolved) {
+        const loading = htmlSpace.linkStatus === "loading";
+        toolbarActions.push({
+          key: "space-link-unresolved",
+          label: loading ? "Checking linked Space…" : "Linked Space unavailable",
+          tooltip: loading
+            ? "Checking linked Space…"
+            : "Couldn’t check linked Space. Use Publish as new Space from the menu to fork.",
+          icon: <LayoutGridIcon className="size-4" />,
+          disabled: true,
+          onSelect: () => undefined,
+        });
+      } else if (htmlSpace.linkedSpace && htmlSpace.canPublishToLinked) {
+        if (htmlSpace.hasUnpublishedChanges) {
+          toolbarActions.push({
+            key: "space-update",
+            label: "Update Space",
+            tooltip: htmlSpace.sourceUnsaved
+              ? unsavedHint
+              : `Update “${htmlSpace.linkedSpace.name}”`,
+            textLabel: labelledActions ? "Update Space" : undefined,
+            icon: <UploadIcon className="size-4" />,
+            disabled: actionDisabled,
+            onSelect: () => void htmlSpace.updateLinked(),
+          });
+        }
+        toolbarActions.push({
+          key: "space-open",
+          label: "Open Space",
+          tooltip: `Open “${htmlSpace.linkedSpace.name}”`,
+          textLabel: labelledActions ? "Open Space" : undefined,
+          icon: <LayoutGridIcon className="size-4" />,
+          onSelect: htmlSpace.openLinked,
+        });
+        if (htmlSpace.linkedSpace.permissions.manage && htmlSpace.canShare) {
+          const updateFirst = htmlSpace.hasUnpublishedChanges;
+          toolbarActions.push({
+            key: "space-share",
+            label: updateFirst ? "Update and share" : "Share Space",
+            tooltip: htmlSpace.sourceUnsaved
+              ? unsavedHint
+              : updateFirst
+                ? `Update “${htmlSpace.linkedSpace.name}” and share`
+                : `Share “${htmlSpace.linkedSpace.name}”`,
+            textLabel: labelledActions ? (updateFirst ? "Update and share" : "Share") : undefined,
+            icon: <UserPlusIcon className="size-4" />,
+            disabled: actionDisabled,
+            onSelect: () => void htmlSpace.share(),
+          });
+        }
+      } else {
+        if (htmlSpace.linkedSpace && htmlSpace.canReadLinked) {
+          toolbarActions.push({
+            key: "space-open",
+            label: "Open Space",
+            tooltip: `Open “${htmlSpace.linkedSpace.name}”`,
+            textLabel: labelledActions ? "Open Space" : undefined,
+            icon: <LayoutGridIcon className="size-4" />,
+            onSelect: htmlSpace.openLinked,
+          });
+        }
+        const publishLabel = htmlSpace.linkedSpace ? "Publish as new Space" : "Publish as Space";
+        toolbarActions.push({
+          key: "space-publish",
+          label: publishLabel,
+          tooltip: htmlSpace.sourceUnsaved ? unsavedHint : publishLabel,
+          textLabel: labelledActions ? publishLabel : undefined,
+          icon: <UploadIcon className="size-4" />,
+          disabled: actionDisabled,
+          onSelect: () => void htmlSpace.publishNew(),
+        });
+        if (htmlSpace.canShare) {
+          toolbarActions.push({
+            key: "space-share",
+            label: "Share as Space",
+            tooltip: htmlSpace.sourceUnsaved ? unsavedHint : "Publish and share as Space",
+            textLabel: labelledActions ? "Share" : undefined,
+            icon: <UserPlusIcon className="size-4" />,
+            disabled: actionDisabled,
+            onSelect: () => void htmlSpace.share(),
+          });
+        }
+      }
+    }
     toolbarActions.push({
       key: "open-new-tab",
       label: "Open in new tab",
@@ -2304,6 +2414,19 @@ function FileViewerBody({
       onSelect: copyFileLink,
     },
   ];
+  if (
+    htmlSpace.enabled &&
+    ((htmlSpace.linkedSpace && htmlSpace.canPublishToLinked) || htmlSpace.linkStatus === "error")
+  ) {
+    settingsMenu.push({
+      key: "space-publish-new",
+      label: "Publish as new Space",
+      icon: <UploadIcon className="size-4" />,
+      active: false,
+      disabledReason: htmlSpace.sourceUnsaved ? "Wait for edits to finish saving" : undefined,
+      onSelect: () => void htmlSpace.publishNew(),
+    });
+  }
   if (onManageProjectFile && !projectReadDenied)
     settingsMenu.push({
       key: "manage-project-file",
@@ -2999,6 +3122,7 @@ function FileViewerBody({
                         : undefined
                     }
                     attachToAgent={attachToAgent}
+                    htmlSpacePromotion={htmlSpace.enabled ? htmlSpace : undefined}
                   />
                 )
               )}
@@ -3291,6 +3415,13 @@ function FileViewerBody({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      {htmlSpace.shareTarget && (
+        <PermissionsModal
+          space={htmlSpace.shareTarget}
+          open={htmlSpace.shareOpen}
+          onOpenChange={htmlSpace.setShareOpen}
+        />
+      )}
     </>
   );
 

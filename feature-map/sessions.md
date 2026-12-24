@@ -974,7 +974,14 @@ the header menu), and each place is a separate entry point.
   that session's side panel for the viewer only; the space stays linked for others who
   show it there. A hidden space comes back from the panel's **Open new** menu or the
   session header's **Show space…**, both marked **Hidden** when hidden, and from the
-  Spaces list or a `?space=` link, which shows it in that session again.
+  Spaces list or a `?space=` link, which shows it in that session again. Any HTML file
+  opened in the file viewer can be promoted to a Space from its toolbar (**Publish as Space**,
+  or **Share** to promote and open the Share dialog). Files carrying
+  `<meta name="omnigent-space-id" content="...">` (or promoted in this session) offer
+  **Update Space**, **Open Space**, **Update and share** / **Share Space**, and
+  **Publish as new Space**. HTML files that use `window.omnigent` or carry
+  `<script type="application/json" id="omnigent-space-manifest">` preview in memory and show a
+  **Publish to persist data** banner when they use data calls.
 
 ## How to get to it (user POV)
 
