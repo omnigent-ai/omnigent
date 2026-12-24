@@ -1,7 +1,7 @@
-"""The comment level (3fd1939f09ed) and grant level index (5b8ebbc6c7be) revisions.
+"""The comment level revision (3fd1939f09ed) in the migration chain.
 
-``3fd1939f09ed`` revises ``4ba762d9ce13`` (saved-input index), and the level
-index revises the comment level, so every database follows one chain to the head.
+``3fd1939f09ed`` revises ``4ba762d9ce13`` (saved-input index), so every database
+follows one chain to the head.
 """
 
 from __future__ import annotations
@@ -10,15 +10,11 @@ import itertools
 import os
 from collections.abc import Iterator
 from pathlib import Path
-from unittest.mock import Mock
 
 import pytest
 import sqlalchemy as sa
-from alembic import op
 from alembic.config import Config
-from alembic.runtime.migration import HeadMaintainer
 from alembic.script import ScriptDirectory
-from sqlalchemy.exc import OperationalError
 
 from omnigent.db.utils import (
     _get_head_db_revision,
@@ -32,10 +28,7 @@ from tests.db.test_migration_session_permissions_comment_level import _insert
 _BEFORE_SAVED_INPUTS = "c41f7a92d5b6"
 _SAVED_INPUTS = "4ba762d9ce13"
 _COMMENT_LEVEL = "3fd1939f09ed"
-_REVISION = "5b8ebbc6c7be"
 _TABLE = "session_permissions"
-_INDEX = "ix_session_permissions_conversation_level"
-_COLUMNS = ["workspace_id", "conversation_id", "level", "user_id"]
 _CONVERSATION_INDEX = "ix_session_permissions_conversation_id"
 _SAVED_INPUT_INDEX = "ix_conversation_items_pending_status_position"
 # Levels every revision admits; the comment level (5) needs 3fd1939f09ed.
@@ -66,10 +59,9 @@ def _grants(engine: sa.Engine) -> set[tuple[int, str, int]]:
 
 
 def _assert_head_schema(engine: sa.Engine) -> None:
-    """The earlier schema, the comment level and the level index, under one version row."""
+    """The earlier schema and the comment level, under one version row."""
     assert _versions(engine) == {_get_head_db_revision(engine.url.render_as_string(False))}
     indexes = _indexes(engine, _TABLE)
-    assert indexes[_INDEX] == _COLUMNS
     assert indexes[_CONVERSATION_INDEX] == ["workspace_id", "conversation_id", "user_id"]
     assert _SAVED_INPUT_INDEX in _indexes(engine, "conversation_items")
     # The comment level is admitted, so 3fd1939f09ed's constraint is in place.
@@ -86,13 +78,13 @@ def engine(db_uri: str) -> Iterator[sa.Engine]:
         _migrate_on_one_connection(engine, "head")
 
 
-def test_the_level_revisions_follow_the_saved_input_index() -> None:
+def test_the_comment_level_follows_the_saved_input_index() -> None:
     config = Config()
     config.set_main_option("script_location", os.path.join("omnigent", "db", "migrations"))
     script = ScriptDirectory.from_config(config)
     heads = script.get_heads()
     assert len(heads) == 1
-    chain = [_BEFORE_SAVED_INPUTS, _SAVED_INPUTS, _COMMENT_LEVEL, _REVISION]
+    chain = [_BEFORE_SAVED_INPUTS, _SAVED_INPUTS, _COMMENT_LEVEL]
     for parent, child in itertools.pairwise(chain):
         revision = script.get_revision(child)
         assert revision is not None
@@ -137,64 +129,14 @@ def test_downgrade_to_the_saved_input_index_keeps_its_schema(engine: sa.Engine) 
     commenter = (0, "commenter@example.com", 5)
     _insert(engine, [*_GRANTS, commenter])
 
-    _migrate_on_one_connection(engine, _COMMENT_LEVEL, downgrade=True)
-    assert _versions(engine) == {_COMMENT_LEVEL}
-    assert _INDEX not in _indexes(engine, _TABLE)
-    assert _grants(engine) == {*_GRANTS, commenter}
-
     # Leaving the comment level demotes its grants to read; the earlier schema stays.
     reader = (0, "commenter@example.com", 1)
     _migrate_on_one_connection(engine, _SAVED_INPUTS, downgrade=True)
     assert _versions(engine) == {_SAVED_INPUTS}
-    assert _INDEX not in _indexes(engine, _TABLE)
     assert _CONVERSATION_INDEX in _indexes(engine, _TABLE)
     assert _SAVED_INPUT_INDEX in _indexes(engine, "conversation_items")
     assert _grants(engine) == {*_GRANTS, reader}
 
     _migrate_on_one_connection(engine, "head")
     assert _versions(engine) == {_get_head_db_revision(engine.url.render_as_string(False))}
-    assert _indexes(engine, _TABLE)[_INDEX] == _COLUMNS
     assert _grants(engine) == {*_GRANTS, reader}
-
-
-@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
-def test_retry_after_version_stamp_failure(
-    engine: sa.Engine, monkeypatch: pytest.MonkeyPatch, direction: str
-) -> None:
-    """A retry skips committed DDL and repeats any change that rolled back."""
-    upgrading = direction == "upgrade"
-    start, target = (_COMMENT_LEVEL, _REVISION) if upgrading else (_REVISION, _COMMENT_LEVEL)
-    _migrate_on_one_connection(engine, _COMMENT_LEVEL, downgrade=True)
-    _migrate_on_one_connection(engine, start)
-
-    def fail_stamp(*args: object, **kwargs: object) -> None:
-        raise OperationalError("UPDATE alembic_version", {}, RuntimeError("connection lost"))
-
-    with monkeypatch.context() as patch:
-        patch.setattr(HeadMaintainer, "update_to_step", fail_stamp)
-        with pytest.raises(OperationalError):
-            _migrate_on_one_connection(engine, target, downgrade=not upgrading)
-    assert _versions(engine) == {start}
-    # PostgreSQL's ordinary downgrade drop rolls back with the failed stamp.
-    drop_rolled_back = engine.dialect.name == "postgresql" and not upgrading
-    assert (_INDEX in _indexes(engine, _TABLE)) is (upgrading or drop_rolled_back)
-
-    with monkeypatch.context() as patch:
-        create = Mock(side_effect=AssertionError("repeated create"))
-        drop = (
-            Mock(wraps=op.drop_index)
-            if drop_rolled_back
-            else Mock(side_effect=AssertionError("repeated drop"))
-        )
-        patch.setattr(op, "create_index", create)
-        patch.setattr(op, "drop_index", drop)
-        _migrate_on_one_connection(engine, target, downgrade=not upgrading)
-        create.assert_not_called()
-        if drop_rolled_back:
-            drop.assert_called_once_with(
-                _INDEX, table_name=_TABLE, schema=engine.dialect.default_schema_name
-            )
-        else:
-            drop.assert_not_called()
-    assert _versions(engine) == {target}
-    assert (_INDEX in _indexes(engine, _TABLE)) is upgrading
