@@ -3770,6 +3770,20 @@ describe("Chrome browser tabs", () => {
   };
   const isSelected = (name: string) =>
     expect(screen.getByRole("tab", { name })).toHaveAttribute("aria-selected", "true");
+  /** A saved tab for host tab `tab`. */
+  const savedChromeTab = (tab: string) => ({
+    id: `saved-${tab}`,
+    place: { kind: "chrome" as const, tab },
+    binding: { kind: "chrome" as const },
+    openedBy: "user" as const,
+  });
+  /** Saved Files tabs that fill the strip up to its limit after `taken` other tabs. */
+  const filesFilling = (taken: number) =>
+    Array.from({ length: MAX_WORKSPACE_TABS - taken }, (_, index) => ({
+      id: `saved-files-${index}`,
+      place: { kind: "files" as const, path: `src/file-${index}.ts` },
+      openedBy: "user" as const,
+    }));
   /** Paint a frame of the page, with the stage box Draw needs, and open Draw on it. */
   const openDraw = async () => {
     vi.stubGlobal(
@@ -3961,12 +3975,7 @@ describe("Chrome browser tabs", () => {
     const hostTabs = Array.from({ length: 101 }, (_, index) =>
       hostTab(`t${index}`, `Page ${index}`),
     );
-    const records = hostTabs.map((tab) => ({
-      id: `saved-${tab.id}`,
-      place: { kind: "chrome" as const, tab: tab.id },
-      binding: { kind: "chrome" as const },
-      openedBy: "user" as const,
-    }));
+    const records = hostTabs.map((tab) => savedChromeTab(tab.id));
     const last = { ...records[100], pinned: true as const };
     const tabs = [last, ...records.slice(0, 100)];
     saveWorkspaceTabsSession(sessionId, {
@@ -4027,12 +4036,7 @@ describe("Chrome browser tabs", () => {
       place: { kind: "tasks" as const },
       openedBy: "user" as const,
     };
-    const [one, two] = [ONE, TWO].map((tab) => ({
-      id: `saved-${tab.id}`,
-      place: { kind: "chrome" as const, tab: tab.id },
-      binding: { kind: "chrome" as const },
-      openedBy: "user" as const,
-    }));
+    const [one, two] = [savedChromeTab("one"), savedChromeTab("two")];
     saveWorkspaceTabsSession(sessionId, {
       tabs: [tasks, one, two],
       selectedTabId: one.id,
@@ -4158,21 +4162,6 @@ describe("Chrome browser tabs", () => {
     isSelected("First page");
   });
 
-  /** A saved tab for host tab `tab`. */
-  const savedChromeTab = (tab: string) => ({
-    id: `saved-${tab}`,
-    place: { kind: "chrome" as const, tab },
-    binding: { kind: "chrome" as const },
-    openedBy: "user" as const,
-  });
-  /** Saved Files tabs that fill the strip up to its limit after `taken` other tabs. */
-  const filesFilling = (taken: number) =>
-    Array.from({ length: MAX_WORKSPACE_TABS - taken }, (_, index) => ({
-      id: `saved-files-${index}`,
-      place: { kind: "files" as const, path: `src/file-${index}.ts` },
-      openedBy: "user" as const,
-    }));
-
   it("lists a last Chrome tab Chrome couldn't close again in a full strip, in the tab that stood for it", async () => {
     const one = { ...savedChromeTab("one"), pinned: true as const };
     const others = filesFilling(1);
@@ -4212,6 +4201,61 @@ describe("Chrome browser tabs", () => {
     expect(store().tabs()).toHaveLength(MAX_WORKSPACE_TABS);
     expect(chromePlaces()).toEqual([{ kind: "chrome", tab: "one" }]);
     expect(store().selectedTab()?.place).toEqual({ kind: "chrome", tab: "one" });
+    expect(store().snapshot().canReopen).toBe(false);
+  });
+
+  it("takes a tab Chrome couldn't close out of Reopen when the refusal comes after a reload", async () => {
+    const view = renderChrome();
+    await startChrome([ONE, TWO]);
+    await act(async () => void (await store().close(chromeTabId("two")!)));
+    expect(sent("close_tab")).toEqual([{ type: "close_tab", id: "two" }]);
+
+    // Reloaded before the host answers: the new connection asks again, and Chrome refuses.
+    reload(view);
+    await connectNext([ONE, TWO]);
+    await waitFor(() => expect(sent("close_tab")).toHaveLength(2));
+    expect(chromePlaces()).toEqual([{ kind: "chrome", tab: "one" }]);
+    await act(async () =>
+      socket().receiveJson({
+        type: "notice",
+        message: "Couldn't close the tab.",
+        failed_tab_action: "close_tab",
+        tab_id: "two",
+      }),
+    );
+    await hostSays([ONE, TWO]);
+    expect(chromePlaces()).toEqual([
+      { kind: "chrome", tab: "one" },
+      { kind: "chrome", tab: "two" },
+    ]);
+    expect(store().snapshot().canReopen).toBe(false);
+    act(() => void store().reopenClosed());
+    expect(sent("new_tab")).toEqual([]);
+  });
+
+  it("closes the last Chrome tab in the background with Close other tabs", async () => {
+    renderChrome();
+    await startChrome([ONE]);
+    await act(async () => {
+      await store().open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+    });
+    const files = store().selectedTabId()!;
+    await userEvent.click(screen.getByRole("tab", { name: "First page" }));
+    await connectNext([ONE]);
+
+    await act(async () => void (await store().closeOthers(files, () => undefined)));
+    // No tab stands in for the Chrome browser, and Reopen needn't wait for the host's answer.
+    expect(store().selectedTabId()).toBe(files);
+    expect(chromePlaces()).toEqual([]);
+    expect(store().snapshot().canReopen).toBe(true);
+    act(() => void store().reopenClosed());
+    // The host hasn't closed it yet as the pane connects again; then it answers both.
+    await connectNext([ONE]);
+    await waitFor(() => expect(sent("new_tab")).toHaveLength(1));
+    expect(sent("new_tab")[0].url).toBe(ONE.url);
+    const again = { ...ONE, id: "one-again" };
+    await hostSays([again], "one-again", { [String(sent("new_tab")[0].request_id)]: "one-again" });
+    expect(chromePlaces()).toEqual([{ kind: "chrome", tab: "one-again" }]);
     expect(store().snapshot().canReopen).toBe(false);
   });
 

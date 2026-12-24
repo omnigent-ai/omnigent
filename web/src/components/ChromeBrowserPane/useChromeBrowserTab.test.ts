@@ -126,13 +126,15 @@ describe("useChromeBrowserTab with a host that answers new tabs by request", () 
     let keys: string[] = [];
     act(() => {
       keys = [
-        result.current.openTab({}, () => {}),
-        result.current.openTab({}, () => {}),
         result.current.openTab({ separate: true }, () => {}),
+        result.current.openTab({}, () => {}),
+        result.current.openTab({}, () => {}),
         result.current.openTab({ separate: true }, () => {}),
       ];
     });
-    expect(keys[1]).toBe(keys[0]);
+    // A blank request never joins one asked for apart, and the next blank one joins it.
+    expect(keys[1]).not.toBe(keys[0]);
+    expect(keys[2]).toBe(keys[1]);
     expect(new Set(keys).size).toBe(3);
     expect(result.current.opening).toHaveLength(3);
   });

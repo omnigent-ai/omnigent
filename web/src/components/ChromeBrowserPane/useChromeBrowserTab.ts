@@ -23,7 +23,7 @@ export interface OpeningChromeTab {
   show: boolean;
   /** Taken off the rail before it opened; it closes once it does. */
   cancelled: boolean;
-  /** A blank tab, which a further request for a blank tab joins. */
+  /** A blank tab, which a further request for a blank tab joins; one asked for apart isn't. */
   blank: boolean;
   /** The address asked for; none for a blank tab. */
   url?: string;
@@ -302,7 +302,7 @@ export function useChromeBrowserTab(conversationId: string) {
                   title: options.title ?? "",
                   show: true,
                   cancelled: false,
-                  blank: options.url === undefined,
+                  blank: options.url === undefined && !options.separate,
                   url: options.url,
                   sent: false,
                 },

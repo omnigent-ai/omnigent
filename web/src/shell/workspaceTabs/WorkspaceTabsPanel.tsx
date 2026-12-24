@@ -528,7 +528,7 @@ function WorkspaceTabsPanelImpl({
     const current = chromeRef.current;
     const rail = current.latest();
     // A host that can't open tabs has its one Chrome browser tab: that shows instead.
-    if (!current.open || (rail.reported && rail.tabs === undefined)) {
+    if (!rail.open || (rail.reported && rail.tabs === undefined)) {
       if (showChrome(fromNewTab)) setChromeAddressFocus(true);
       return;
     }
@@ -569,12 +569,17 @@ function WorkspaceTabsPanelImpl({
         else if (place.opening !== undefined) chromeRef.current.selectOpening(place.opening);
       },
       url: (id: string) => chromeRef.current.tabs?.find((tab) => tab.id === id)?.url,
-      close: (place: ChromePlace, whileShown: boolean, onRefused: () => void) => {
-        if (place.tab !== undefined) chromeRef.current.close(place.tab, { whileShown, onRefused });
+      close: (place: ChromePlace, whileShown: boolean) => {
+        if (place.tab !== undefined) chromeRef.current.close(place.tab, { whileShown });
         else if (place.opening !== undefined) chromeRef.current.cancelOpening(place.opening);
         else chromeRef.current.setOpen(false);
       },
-      closing: (id: string) => chromeRef.current.latest().closing.includes(id),
+      // Only a pane on screen hears the host's answer; a close it can't hear yet doesn't hold
+      // Reopen, and a refusal later lists the tab again beside the reopened one.
+      closing: (id: string) =>
+        store.selectedTab()?.place.kind === "chrome" &&
+        chromeRef.current.latest().open &&
+        chromeRef.current.latest().closing.includes(id),
       reopen: (entry: ClosedTab, done: (opened: boolean) => void) => {
         if (!chromeAllowedRef.current || isChromeBrowserDrawing(conversationId)) return null;
         let opening = "";
@@ -608,7 +613,10 @@ function WorkspaceTabsPanelImpl({
     return releaseChromeActions;
   }, [store, conversationId]);
   // A close the host answered may let Reopen act.
-  useEffect(() => store.refreshCanReopen(), [store, chromeAllowed, chromeDrawing, chrome.closing]);
+  useEffect(
+    () => store.refreshCanReopen(),
+    [store, chromeAllowed, chromeDrawing, chrome.closing, chrome.open],
+  );
   // Before paint, so tabs of a Chrome browser closed elsewhere never show.
   useLayoutEffect(() => {
     // Without access the tabs stay saved and hidden, so a server or flag blip loses none.
@@ -689,8 +697,9 @@ function WorkspaceTabsPanelImpl({
   // surface: the strip, All tabs, ⌘K's tab rows and commands, and the selection.
   const isShownAsPane = (tabId: TabId): boolean =>
     appPaneHosts.has(tabId) || isShellInMainSplit(tabId);
+  // While access is still loading, the tabs stay in the strip rather than flash out.
   const isHiddenChrome = (tab: WorkspaceTabRecord) =>
-    !chromeAllowed && !isUnknownTab(tab) && tab.place.kind === "chrome";
+    !chromeAllowed && !chromeWaiting && !isUnknownTab(tab) && tab.place.kind === "chrome";
   const sidebarTabs = tabs.filter((tab) => !isShownAsPane(tab.id) && !isHiddenChrome(tab));
   // The store's placeholder rules leave out the same tabs the strip does.
   const shownAsPane = useRef(isShownAsPane);

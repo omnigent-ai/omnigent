@@ -230,8 +230,8 @@ interface ChromeTabActions {
   drawing: () => boolean;
   select: (place: ChromePlace) => void;
   url: (tabId: string) => string | undefined;
-  close: (place: ChromePlace, whileShown: boolean, onRefused: () => void) => void;
-  /** Whether host tab `tabId` was asked to close and the host hasn't closed it yet. */
+  close: (place: ChromePlace, whileShown: boolean) => void;
+  /** Whether Reopen waits for the host's answer to closing host tab `tabId`. */
   closing: (tabId: string) => boolean;
   /**
    * Ask the host to open `entry` again; returns the new tab's opening key, or null when nothing
@@ -842,7 +842,6 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     }
     tabs = tabs.filter((tab) => tab.id !== tabId);
     recentlySelected = recentlySelected.filter((id) => id !== tabId);
-    let closedEntry: ClosedTab | undefined;
     if (
       reopenable &&
       !isUnknownTab(removed) &&
@@ -851,23 +850,17 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       (!chromePlace || chromePlace.tab !== undefined)
     ) {
       const url = chromePlace?.tab ? chromeActions?.url(chromePlace.tab) : undefined;
-      closedEntry = {
+      const entry = {
         tab: withoutMarks(removed),
         index,
         ...(isPersistableBrowserUrl(url) ? { chromeUrl: url } : {}),
       };
-      closed = [...closed, closedEntry].slice(-MAX_CLOSED_TABS);
+      closed = [...closed, entry].slice(-MAX_CLOSED_TABS);
     }
     const restore = history.removeTab(tabId);
     if (removed.id === selectedTabId) landAfterRemoval(index, restore);
-    if (reopenable && chromePlace) {
-      chromeActions?.close(chromePlace, whileShown, () => {
-        // Chrome couldn't close it: the host lists it again, as a tab of its own, so it leaves
-        // Reopen, which waited for the host's answer.
-        closed = closed.filter((entry) => entry !== closedEntry);
-        commit();
-      });
-    }
+    // A close Chrome refuses lists the tab again, which takes it out of Reopen (see the mirror).
+    if (reopenable && chromePlace) chromeActions?.close(chromePlace, whileShown);
   }
 
   /**
@@ -1017,23 +1010,23 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
 
   /**
    * Remove `targetIds` in one commit, with history and selection landing there too, so nothing
-   * half-closed is ever on screen; `after` runs inside it. Their resources (browser views) are
-   * released afterwards, without holding the store; a failed release never brings a tab back.
+   * half-closed is ever on screen; `before` runs first inside it. Their resources (browser views)
+   * are released afterwards, without holding the store; a failed release never brings a tab back.
    */
   function removeBatch(
     targetIds: readonly TabId[],
     releaseFor: (tab: WorkspaceTab) => (() => Promise<boolean>) | undefined,
-    after?: () => void,
+    before?: () => void,
   ) {
     const releases: { tabId: TabId; release: (() => Promise<boolean>) | undefined }[] = [];
     transact(() => {
+      before?.();
       for (const tabId of targetIds) {
         const tab = findTab(tabId);
         if (!tabs.some((candidate) => candidate.id === tabId)) continue;
         releases.push({ tabId, release: tab ? releaseFor(tab) : undefined });
         removeTab(tabId, true);
       }
-      after?.();
       commit();
     });
     for (const { tabId, release } of releases) releaseDetached(release, tabId);
@@ -1076,6 +1069,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     const guarded = await guardThen(targetIds, "close", () => ({ ok: true as const }));
     if (!guarded.ok) return guarded;
     if (!tabs.some((tab) => tab.id === keepTabId)) return { ok: false, stale: true };
+    // Selected first, so a Chrome tab among the others closes as a tab in the background.
     removeBatch(targetIds, releaseFor, () => {
       if (selectedTabId !== keepTabId) {
         markSelected(keepTabId);
@@ -1643,6 +1637,16 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     const selectedWasChrome = selectedPlace?.kind === "chrome" && !kept(selectedPlace);
     const previousTabs = tabs;
     const previousSelection = selectedTabId;
+    const previousClosed = closed;
+    // A closed tab the host still lists didn't close, as when Chrome refused: it's listed as a
+    // tab again, so Reopen leaves it. This holds across a reload, unlike a callback.
+    if (complete) {
+      closed = closed.filter((entry) => {
+        const host = entry.tab.place.kind === "chrome" ? entry.tab.place.tab : undefined;
+        return host === undefined || !places.some((place) => place.tab === host);
+      });
+      if (closed.length === previousClosed.length) closed = previousClosed;
+    }
     const isChrome = (tab: WorkspaceTab, place: ChromePlace) =>
       tab.place.kind === "chrome" && matches(tab.place, place);
     // The one tab that stood for the Chrome browser until the host listed its tabs becomes the
@@ -1707,7 +1711,8 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     } finally {
       followingChrome = false;
     }
-    if (tabs !== previousTabs || selectedTabId !== previousSelection) commit();
+    if (tabs !== previousTabs || selectedTabId !== previousSelection || closed !== previousClosed)
+      commit();
   }
 
   /** A host answer names the tab an opening became; its strip slot and visits stay. */
