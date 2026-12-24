@@ -21,6 +21,7 @@ from omnigent.host import connect as vendored_connect
 from omnigent.inner import goose_executor, kimi_executor, qwen_executor, sandbox
 from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.sandbox import SandboxPolicy, seed_private_harness_state
+from tests._helpers.polling import poll_until_async
 
 
 @pytest.fixture
@@ -916,13 +917,14 @@ def test_logins_sync_periodically_and_a_failed_sync_does_not_stop_it(
 
     async def turn() -> None:
         task = asyncio.create_task(sandbox.sync_logins_periodically(sync))
-        await asyncio.sleep(0.5)
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        try:
+            await poll_until_async(lambda: len(calls) >= 3)
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
     asyncio.run(turn())
-    assert len(calls) >= 3
 
 
 def test_a_token_rotated_by_another_session_mid_turn_reaches_the_private_home(

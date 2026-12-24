@@ -1074,7 +1074,12 @@ async def test_a_cancelled_write_waits_for_its_commit_and_records_its_changes(
     monkeypatch.setattr(ticket_routes, "_record_triggers", record)
     monkeypatch.setattr(session_triggers, "records_ticket_writes", lambda: True)
     # A bare runtime-shaped object: only the listener bookkeeping the write path touches.
-    fake = SimpleNamespace(_lock=threading.Lock(), _ticket_listeners=[], _activity_listeners=[])
+    fake = SimpleNamespace(
+        _lock=threading.Lock(),
+        _ticket_listeners=[],
+        _activity_listeners=[],
+        _activity_by_project={},
+    )
     factory = SimpleNamespace(
         ticket_events_written=lambda ticket, events=(): FactoryRuntime.ticket_events_written(
             fake, ticket, events

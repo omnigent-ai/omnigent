@@ -190,6 +190,43 @@ def test_rail_new_tab_menu_opens_a_focused_side_chat(
     expect(page.get_by_test_id("side-chat-input")).to_be_focused()
 
 
+@pytest.mark.parametrize("with_question", [False, True], ids=["bare", "with-question"])
+def test_slash_side_opens_a_focused_side_chat(
+    page: Page,
+    seeded_session: tuple[str, str],
+    side_chat_forks: list[str],
+    mock_llm_server_url: str,
+    with_question: bool,
+) -> None:
+    """``/side`` sent with Enter moves focus to the new side chat's composer."""
+    base_url, session_id = seeded_session
+    question = f"slash-focus-{session_id}: answer in the side chat"
+    configure_mock_llm(mock_llm_server_url, [{"text": "Side chat answer."}], match=question)
+    page.goto(f"{base_url}/c/{session_id}")
+    main_composer = page.get_by_placeholder("Send a message…")
+    expect(main_composer).to_be_visible()
+    open_right_rail(page)
+
+    main_composer.click()
+    if with_question:
+        page.keyboard.type(f"/side {question}")
+    else:
+        page.keyboard.type("/side")
+        expect(page.get_by_test_id("slash-menu-item-side")).to_be_visible()
+        page.keyboard.press("Enter")
+        expect(main_composer).to_have_value("/side ")
+    page.keyboard.press("Enter")
+
+    rail = page.get_by_role("complementary", name="Workspace")
+    expect(rail.get_by_role("tab", name="Side chat 1", exact=True)).to_be_visible(timeout=30_000)
+    side_input = page.get_by_test_id("side-chat-input")
+    expect(side_input).to_be_enabled(timeout=30_000)
+    expect(side_input).to_be_focused()
+    page.keyboard.type("follow up")
+    expect(side_input).to_have_value("follow up")
+    expect(main_composer).to_have_value("")
+
+
 def test_typing_after_a_click_in_a_side_chat_goes_to_its_composer(
     page: Page,
     seeded_session: tuple[str, str],

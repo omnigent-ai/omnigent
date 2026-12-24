@@ -1,3 +1,7 @@
+import { ApiError } from "@/lib/apiError";
+import type * as ConversationsModule from "@/hooks/useConversations";
+import type * as ReactQueryModule from "@tanstack/react-query";
+import type * as ProjectsApi from "@/lib/projectsApi";
 import { testAgent } from "@/test/agentFixtures";
 // Tests for the manual create dialog: submit stays disabled until the required
 // fields are filled, the workspace-without-host pairing rule surfaces inline,
@@ -43,6 +47,7 @@ import {
   decodeTriggerPrompt,
   emptyTriggerFields,
   encodeTriggerPrompt,
+  factoryIntakePreset,
   hasTriggerHeader,
   isTaskSessionTriggerPrompt,
   isTriggerPrompt,
@@ -141,11 +146,22 @@ const PROJECTS = [
 const projectsQuery = vi.hoisted(() => ({
   current: { data: undefined as unknown, isPending: false, isSuccess: false, isError: false },
 }));
-const resolveOrCreateProjectId = vi.hoisted(() => vi.fn());
+vi.mock("@tanstack/react-query", async (importOriginal) => ({
+  ...(await importOriginal<typeof ReactQueryModule>()),
+  useQueryClient: () => ({ invalidateQueries: vi.fn() }),
+}));
+vi.mock("@/lib/projectsApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof ProjectsApi>()),
+  createProject: (...args: unknown[]) => createProject(...args),
+  listProjects: (...args: unknown[]) => listProjects(...args),
+}));
+const createProject = vi.hoisted(() => vi.fn());
+const listProjects = vi.hoisted(() => vi.fn());
 const setConversationMuted = vi.hoisted(() => vi.fn());
-vi.mock("@/hooks/useConversations", () => ({
+vi.mock("@/hooks/useConversations", async (importOriginal) => ({
+  ...(await importOriginal<typeof ConversationsModule>()),
   useProjects: () => projectsQuery.current,
-  useResolveOrCreateProjectId: () => resolveOrCreateProjectId,
+  useCreateProject: () => ({ isPending: false }),
   useSetConversationMuted: () => ({ mutateAsync: setConversationMuted }),
 }));
 vi.mock("@/shell/WorkspacePicker", () => ({
@@ -376,7 +392,10 @@ beforeEach(() => {
   projectsQuery.current = { data: PROJECTS, isPending: false, isSuccess: true, isError: false };
   mutateAsync.mockReset().mockResolvedValue({ id: "st_new" });
   updateMutateAsync.mockReset().mockResolvedValue({ id: "st_1" });
-  resolveOrCreateProjectId.mockReset();
+  listProjects.mockReset().mockResolvedValue([]);
+  createProject
+    .mockReset()
+    .mockResolvedValue({ id: "proj_automation", name: "Omnigent Automation" });
   setConversationMuted.mockReset().mockResolvedValue(undefined);
   vi.mocked(agentsHook.useAvailableAgents).mockReturnValue({
     data: AGENTS,
@@ -2464,7 +2483,9 @@ describe("CreateScheduledTaskDialog submit", () => {
 
   it("typing a non-quarter-hour time flows into the submitted RRULE", async () => {
     vi.spyOn(Math, "random").mockReturnValue(0.5);
-    renderDialog();
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
+      info: { features: { automations_v2: true, automation_random_minute: true } },
+    });
     fireEvent.change(screen.getByTestId("task-name-input"), { target: { value: "T" } });
     fireEvent.change(screen.getByTestId("task-prompt-input"), { target: { value: "P" } });
     const time = screen.getByLabelText("Time", { exact: true });
@@ -3514,14 +3535,37 @@ describe("CreateScheduledTaskDialog project", () => {
     return mutateAsync.mock.calls[0][0];
   }
 
+  it("finds the default project in the first-class list before attempting a create", async () => {
+    listProjects.mockResolvedValueOnce([{ id: "proj_existing", name: "Omnigent Automation" }]);
+    renderWithProjects();
+    fillRequired();
+    expect(await submitCreate()).toMatchObject({ projectId: "proj_existing" });
+    expect(listProjects).toHaveBeenCalledTimes(1);
+    expect(createProject).not.toHaveBeenCalled();
+  });
+
   it("files new automations in the default project at save time", async () => {
-    resolveOrCreateProjectId.mockResolvedValueOnce("proj_automation");
+    createProject.mockResolvedValueOnce({ id: "proj_automation" });
     renderWithProjects();
     fillRequired();
     expect(screen.getByTestId("task-project-trigger")).toHaveTextContent("Omnigent Automation");
-    expect(resolveOrCreateProjectId).not.toHaveBeenCalled();
+    expect(createProject).not.toHaveBeenCalled();
     expect(await submitCreate()).toMatchObject({ projectId: "proj_automation" });
-    expect(resolveOrCreateProjectId).toHaveBeenCalledWith("Omnigent Automation");
+    expect(createProject).toHaveBeenCalledWith("Omnigent Automation");
+  });
+
+  it("reuses the default project after a create conflict on a stale list", async () => {
+    createProject.mockRejectedValueOnce(new ApiError("Project already exists", 409, null));
+    const refresh = vi
+      .spyOn(identity, "authenticatedFetch")
+      .mockResolvedValueOnce(
+        Response.json({ data: [{ id: "proj_existing", name: "Omnigent Automation" }] }),
+      );
+    renderWithProjects();
+    fillRequired();
+    expect(await submitCreate()).toMatchObject({ projectId: "proj_existing" });
+    expect(createProject).toHaveBeenCalledTimes(1);
+    expect(refresh).toHaveBeenCalledWith("/v1/projects");
   });
 
   it("allows opting out of the default project", async () => {
@@ -3531,7 +3575,7 @@ describe("CreateScheduledTaskDialog project", () => {
     fireEvent.click(await screen.findByRole("menuitem", { name: /Remove from/ }));
     expect(screen.getByTestId("task-project-trigger")).toHaveTextContent("No project");
     expect(await submitCreate()).not.toHaveProperty("projectId");
-    expect(resolveOrCreateProjectId).not.toHaveBeenCalled();
+    expect(createProject).not.toHaveBeenCalled();
   });
 
   it("files runs into an existing project picked from the menu", async () => {
@@ -3551,9 +3595,9 @@ describe("CreateScheduledTaskDialog project", () => {
       target: { value: "Nightly reports" },
     });
     fireEvent.click(await screen.findByRole("menuitem", { name: /Create\s+Nightly reports/ }));
-    let finishCreate: (id: string) => void = () => undefined;
-    resolveOrCreateProjectId.mockReturnValueOnce(
-      new Promise<string>((resolve) => {
+    let finishCreate: (project: { id: string }) => void = () => undefined;
+    createProject.mockReturnValueOnce(
+      new Promise<{ id: string }>((resolve) => {
         finishCreate = resolve;
       }),
     );
@@ -3561,9 +3605,9 @@ describe("CreateScheduledTaskDialog project", () => {
     fireEvent.click(submit);
     await waitFor(() => expect(submit).toBeDisabled());
     fireEvent.click(submit);
-    finishCreate("proj_new");
+    finishCreate({ id: "proj_new" });
     await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
-    expect(resolveOrCreateProjectId).toHaveBeenCalledTimes(1);
+    expect(createProject).toHaveBeenCalledTimes(1);
   });
 
   it("keeps the picked project when it is renamed before saving", async () => {
@@ -3588,7 +3632,7 @@ describe("CreateScheduledTaskDialog project", () => {
     // The trigger follows the picked project's new name.
     expect(screen.getByTestId("task-project-trigger")).toHaveTextContent("Bugs");
     expect(await submitCreate()).toMatchObject({ projectId: "proj_1" });
-    expect(resolveOrCreateProjectId).not.toHaveBeenCalled();
+    expect(createProject).not.toHaveBeenCalled();
   });
 
   it("keeps the dialog open and retryable when creating its project fails", async () => {
@@ -3599,14 +3643,14 @@ describe("CreateScheduledTaskDialog project", () => {
       target: { value: "Nightly reports" },
     });
     fireEvent.click(await screen.findByRole("menuitem", { name: /Create\s+Nightly reports/ }));
-    resolveOrCreateProjectId.mockRejectedValueOnce(new Error("500 Internal Server Error"));
+    createProject.mockRejectedValueOnce(new Error("500 Internal Server Error"));
     const submit = screen.getByTestId("create-scheduled-task-submit");
     fireEvent.click(submit);
     expect(await screen.findByTestId("create-error")).toHaveTextContent(
       "500 Internal Server Error",
     );
     expect(mutateAsync).not.toHaveBeenCalled();
-    resolveOrCreateProjectId.mockResolvedValueOnce("proj_new");
+    createProject.mockResolvedValueOnce({ id: "proj_new" });
     await waitFor(() => expect(submit).toBeEnabled());
     fireEvent.click(submit);
     await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
@@ -3621,9 +3665,9 @@ describe("CreateScheduledTaskDialog project", () => {
       target: { value: "Nightly reports" },
     });
     fireEvent.click(await screen.findByRole("menuitem", { name: /Create\s+Nightly reports/ }));
-    resolveOrCreateProjectId.mockResolvedValueOnce("proj_new");
+    createProject.mockResolvedValueOnce({ id: "proj_new" });
     expect(await submitCreate()).toMatchObject({ projectId: "proj_new" });
-    expect(resolveOrCreateProjectId).toHaveBeenCalledWith("Nightly reports");
+    expect(createProject).toHaveBeenCalledWith("Nightly reports");
   });
 
   function renderEditingFiledTask() {
@@ -5015,6 +5059,57 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
     return mutateAsync.mock.calls[0][0].prompt;
   }
+
+  it.each([
+    { factoryPreset: true, reset: false },
+    { factoryPreset: true, reset: true },
+    { factoryPreset: false, reset: false },
+  ])(
+    "explains Factory defaults only for a preset ($factoryPreset), with reset ($reset)",
+    async ({ factoryPreset, reset }) => {
+      const preset = factoryIntakePreset(
+        "jira",
+        { id: "project_1", name: "Release planning" },
+        { id: "open", name: "Open" },
+      );
+      render(
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          initialTrigger="jira"
+          factoryIntakePreset={factoryPreset}
+          initialName={preset.name}
+          initialPrompt={factoryPreset ? preset.instructions : undefined}
+        />,
+        { info: { scheduled_task_session_modes: true } },
+      );
+      type("task-trigger-scope", "EXAMPLE");
+      const instructionsTab = screen.getByRole("tab", { name: "Instructions" });
+      fireEvent.focus(instructionsTab);
+      fireEvent.click(instructionsTab);
+      const instructions = screen.getByTestId("task-trigger-instructions");
+      const note = "Factory wrote these default instructions. Edit them to customize.";
+      expect(instructions).toBeVisible();
+      expect(instructions).toHaveValue(factoryPreset ? preset.instructions : "");
+      expect(screen.queryByRole("button", { name: "Reset to default" })).toBeNull();
+      if (factoryPreset) {
+        expect(screen.getByText(note)).toBeVisible();
+        if (reset) {
+          type("task-trigger-instructions", "Create tickets only for urgent items.");
+          fireEvent.click(screen.getByRole("button", { name: "Reset to default" }));
+          expect(instructions).toHaveValue(preset.instructions);
+          expect(screen.queryByRole("button", { name: "Reset to default" })).toBeNull();
+        }
+      } else {
+        expect(screen.queryByText(note)).toBeNull();
+        type("task-trigger-instructions", "Triage it.");
+        expect(screen.queryByRole("button", { name: "Reset to default" })).toBeNull();
+      }
+      expect(decodeTriggerPrompt(await submittedPrompt())?.instructions).toBe(
+        factoryPreset ? preset.instructions : "Triage it.",
+      );
+    },
+  );
 
   it.each([
     { configured: undefined, subhour: true, minutes: 10 },
@@ -7098,6 +7193,7 @@ describe("automation harness settings", () => {
 
   it.each([
     ["codex-native", "Approve for me", ["Full Access", "Bypass approvals & sandbox"]],
+    ["genie", "Approve for me", ["Full Access"]],
     ["claude-native", "Auto", ["Bypass permissions", "Don't ask"]],
   ])(
     "hides %s modes that skip approval from a server that refuses them",
@@ -7121,16 +7217,55 @@ describe("automation harness settings", () => {
     },
   );
 
-  it("starts a new Codex automation on Approve for me", async () => {
-    mockHarness("codex-native");
+  it("saves Genie Full Access only when the server accepts approval-skipping modes", async () => {
+    mockHarness("genie");
     render(
       <CreateScheduledTaskDialog open onOpenChange={vi.fn()} initialName="R" initialPrompt="P" />,
     );
-    expect(screen.getByTestId("task-permission-trigger")).toHaveTextContent("Approve for me");
+    await choose("permission", "Full Access");
     fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
     await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
-    expect(mutateAsync.mock.calls[0][0].permissionMode).toBe("approve-for-me");
+    expect(mutateAsync.mock.calls[0][0].permissionMode).toBe("full-access");
   });
+
+  // Genie's too: nobody watches an automation's runs, so its reviewer approves.
+  it.each(["codex-native", "genie"])(
+    "starts a new %s automation on Approve for me",
+    async (harness) => {
+      mockHarness(harness);
+      render(
+        <CreateScheduledTaskDialog open onOpenChange={vi.fn()} initialName="R" initialPrompt="P" />,
+      );
+      expect(screen.getByTestId("task-permission-trigger")).toHaveTextContent("Approve for me");
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+      await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+      expect(mutateAsync.mock.calls[0][0].permissionMode).toBe("approve-for-me");
+    },
+  );
+
+  // The session runs in its own mode, so a mode the edit added could refuse to continue it.
+  it.each([null, "approve-for-me"])(
+    "leaves a continued Genie session's mode alone when editing (%s)",
+    async (mode) => {
+      const agent = mockHarness("genie");
+      render(
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          editingTask={scheduledTask({
+            agentId: agent.id,
+            permissionMode: mode,
+            sessionMode: "continue",
+            sessionId: "conv_kept",
+            hostId: "host_1",
+          })}
+        />,
+      );
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+      await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+      expect(updateMutateAsync.mock.calls[0][0].input).not.toHaveProperty("permissionMode");
+    },
+  );
 
   it("saves no Codex override when the user picks Default", async () => {
     mockHarness("codex-native");
@@ -7905,7 +8040,10 @@ describe("creating an automation from a session", () => {
   it("saves the session as the source, allows empty instructions, and runs where the session ran", async () => {
     vi.spyOn(Math, "random").mockReturnValue(0.5);
     const onCreated = vi.fn();
-    renderFromSession({ onCreated });
+    renderFromSession({
+      onCreated,
+      info: { features: { automations_v2: true, automation_random_minute: true } },
+    });
 
     expect(screen.getByTestId("create-scheduled-task-submit")).toBeEnabled();
     const input = await submit();
@@ -7924,7 +8062,7 @@ describe("creating an automation from a session", () => {
   });
 
   it("files the session's automation in the default project unless another is picked", async () => {
-    resolveOrCreateProjectId.mockResolvedValueOnce("proj_automation");
+    createProject.mockResolvedValueOnce({ id: "proj_automation" });
     renderFromSession({ info: { scheduled_task_projects: true } });
 
     expect(screen.getByTestId("task-project-trigger")).toHaveTextContent("Omnigent Automation");
@@ -7932,7 +8070,7 @@ describe("creating an automation from a session", () => {
       sourceSessionId: "conv_src",
       projectId: "proj_automation",
     });
-    expect(resolveOrCreateProjectId).toHaveBeenCalledWith("Omnigent Automation");
+    expect(createProject).toHaveBeenCalledWith("Omnigent Automation");
   });
 
   it.each<[string, Record<string, string>]>([
@@ -9673,15 +9811,20 @@ describe("a new automation's random minute", () => {
     scheduled_task_session_modes: true,
     scheduled_task_subhour: true,
     automation_trigger_poll_minutes: 30,
-    features: { automations_v2: true, session_orchestration: true },
+    features: { automations_v2: true, session_orchestration: true, automation_random_minute: true },
   } satisfies Partial<ServerInfo>;
+  const withRandomMinute = (enabled: boolean) => ({
+    ...AUTOMATION_INFO,
+    features: { ...AUTOMATION_INFO.features, automation_random_minute: enabled },
+  });
   const timeField = () => screen.getByLabelText("Time", { exact: true });
 
   function renderCreate(
     props: Partial<React.ComponentProps<typeof CreateScheduledTaskDialog>> = {},
+    info: Partial<ServerInfo> = AUTOMATION_INFO,
   ) {
     const view = render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} {...props} />, {
-      info: AUTOMATION_INFO,
+      info,
     });
     fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
     fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
@@ -9706,18 +9849,22 @@ describe("a new automation's random minute", () => {
   }
 
   it.each([
-    { random: 0, shown: "09:00 AM", minute: 0 },
-    { random: 0.5, shown: "09:30 AM", minute: 30 },
-    { random: 0.999, shown: "09:59 AM", minute: 59 },
-  ])("starts at $shown when Math.random() returns $random", async ({ random, shown, minute }) => {
-    vi.spyOn(Math, "random").mockReturnValue(random);
-    renderCreate();
-    expect(timeField()).toHaveValue(shown);
-    expect(screen.getByTestId("task-schedule-trigger")).toHaveTextContent(
-      `Every day at 9:${String(minute).padStart(2, "0")} AM`,
-    );
-    expect(await submittedRule()).toBe(`FREQ=DAILY;BYHOUR=9;BYMINUTE=${minute}`);
-  });
+    { enabled: true, random: 0, shown: "09:00 AM", minute: 0 },
+    { enabled: true, random: 0.5, shown: "09:30 AM", minute: 30 },
+    { enabled: true, random: 0.999, shown: "09:59 AM", minute: 59 },
+    { enabled: false, random: 0.5, shown: "09:00 AM", minute: 0 },
+  ])(
+    "starts at $shown when automation_random_minute is $enabled and Math.random() returns $random",
+    async ({ enabled, random, shown, minute }) => {
+      vi.spyOn(Math, "random").mockReturnValue(random);
+      renderCreate({}, withRandomMinute(enabled));
+      expect(timeField()).toHaveValue(shown);
+      expect(screen.getByTestId("task-schedule-trigger")).toHaveTextContent(
+        `Every day at 9:${String(minute).padStart(2, "0")} AM`,
+      );
+      expect(await submittedRule()).toBe(`FREQ=DAILY;BYHOUR=9;BYMINUTE=${minute}`);
+    },
+  );
 
   it("keeps the draft's minute through re-renders and frequency changes", async () => {
     // A second draw would show :54.
@@ -9742,17 +9889,29 @@ describe("a new automation's random minute", () => {
     expect(timeField()).toHaveValue("09:15 AM");
   });
 
-  it("keeps the draft's minute when a trigger draft switches to Schedule", async () => {
-    vi.spyOn(Math, "random").mockReturnValueOnce(0.5).mockReturnValue(0.9);
-    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} initialTrigger="slack" />, {
-      info: AUTOMATION_INFO,
-    });
-    await chooseTriggerType("Schedule");
-    expect(timeField()).toHaveValue("09:30 AM");
-    await chooseTriggerType("Slack");
-    await chooseTriggerType("Schedule");
-    expect(timeField()).toHaveValue("09:30 AM");
-  });
+  it.each([
+    { enabled: true, shown: "09:30 AM" },
+    { enabled: false, shown: "09:00 AM" },
+  ])(
+    "keeps the draft's minute when a trigger draft switches to Schedule (feature on: $enabled)",
+    async ({ enabled, shown }) => {
+      vi.spyOn(Math, "random").mockReturnValueOnce(0.5).mockReturnValue(0.9);
+      const dialog = (on: boolean) => (
+        <CapabilitiesProvider info={{ ...SERVER_INFO_OFFLINE_FALLBACK, ...withRandomMinute(on) }}>
+          <CreateScheduledTaskDialog open onOpenChange={vi.fn()} initialTrigger="slack" />
+        </CapabilitiesProvider>
+      );
+      const { rerender } = render(dialog(enabled));
+      // The draft's first settled /v1/info decides; a later answer doesn't draw again.
+      rerender(dialog(!enabled));
+      rerender(dialog(enabled));
+      await chooseTriggerType("Schedule");
+      expect(timeField()).toHaveValue(shown);
+      await chooseTriggerType("Slack");
+      await chooseTriggerType("Schedule");
+      expect(timeField()).toHaveValue(shown);
+    },
+  );
 
   it("keeps the polling interval when a schedule draft switches back to Slack", async () => {
     vi.spyOn(Math, "random").mockReturnValueOnce(0.5).mockReturnValue(0.9);
@@ -9771,24 +9930,43 @@ describe("a new automation's random minute", () => {
 
   it.each([
     {
+      enabled: true,
       preset: "Every day",
       field: "Time",
       value: "9:00 AM",
       rule: "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
     },
     {
+      enabled: true,
       preset: "Every hour",
       field: "Minute of the hour",
       value: "5",
       rule: "FREQ=HOURLY;BYMINUTE=5",
     },
-  ])("saves the $field the user enters ($value)", async ({ preset, field, value, rule }) => {
-    vi.spyOn(Math, "random").mockReturnValue(0.5);
-    renderCreate();
-    selectSchedulePreset(preset);
-    fireEvent.change(screen.getByLabelText(field, { exact: true }), { target: { value } });
-    expect(await submittedRule()).toBe(rule);
-  });
+    {
+      enabled: false,
+      preset: "Every day",
+      field: "Time",
+      value: "5:07 PM",
+      rule: "FREQ=DAILY;BYHOUR=17;BYMINUTE=7",
+    },
+    {
+      enabled: false,
+      preset: "Every hour",
+      field: "Minute of the hour",
+      value: "5",
+      rule: "FREQ=HOURLY;BYMINUTE=5",
+    },
+  ])(
+    "saves the $field the user enters ($value) with automation_random_minute $enabled",
+    async ({ enabled, preset, field, value, rule }) => {
+      vi.spyOn(Math, "random").mockReturnValue(0.5);
+      renderCreate({}, withRandomMinute(enabled));
+      selectSchedulePreset(preset);
+      fireEvent.change(screen.getByLabelText(field, { exact: true }), { target: { value } });
+      expect(await submittedRule()).toBe(rule);
+    },
+  );
 
   it.each([
     {
@@ -9814,21 +9992,27 @@ describe("a new automation's random minute", () => {
     },
   );
 
-  it("leaves an automation's saved schedule as it is", async () => {
-    vi.spyOn(Math, "random").mockReturnValue(0.5);
-    render(
-      <CreateScheduledTaskDialog
-        open
-        onOpenChange={vi.fn()}
-        editingTask={scheduledTask({ rrule: "FREQ=DAILY;BYHOUR=8;BYMINUTE=0" })}
-      />,
-      { info: AUTOMATION_INFO },
-    );
-    openAutomationSection("Schedule");
-    expect(timeField()).toHaveValue("08:00 AM");
-    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Renamed" } });
-    expect(await submittedRule(updateMutateAsync)).toBe("FREQ=DAILY;BYHOUR=8;BYMINUTE=0");
-  });
+  it.each([
+    { enabled: true, rrule: "FREQ=DAILY;BYHOUR=8;BYMINUTE=0", shown: "08:00 AM" },
+    { enabled: false, rrule: "FREQ=DAILY;BYHOUR=8;BYMINUTE=17", shown: "08:17 AM" },
+  ])(
+    "leaves an automation's saved schedule as it is ($rrule, automation_random_minute $enabled)",
+    async ({ enabled, rrule, shown }) => {
+      vi.spyOn(Math, "random").mockReturnValue(0.5);
+      render(
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          editingTask={scheduledTask({ rrule })}
+        />,
+        { info: withRandomMinute(enabled) },
+      );
+      openAutomationSection("Schedule");
+      expect(timeField()).toHaveValue(shown);
+      fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Renamed" } });
+      expect(await submittedRule(updateMutateAsync)).toBe(rrule);
+    },
+  );
 
   it("replaces a saved schedule the form can't show from 9:00", async () => {
     vi.spyOn(Math, "random").mockReturnValue(0.5);
