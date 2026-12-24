@@ -8962,6 +8962,53 @@ describe("Factory board under a rate limit", () => {
     expect(markerReads).toBe(2);
   }, 15_000);
 
+  it("keeps a recovery read's markers when the newer read of the page fails", async () => {
+    await observeServerResponse(() =>
+      Promise.resolve(
+        new Response("{}", {
+          status: 429,
+          headers: { "content-type": "application/json", "Retry-After": "1" },
+        }),
+      ),
+    );
+    // The recovery's read is held; the board refresh's read fails while it waits.
+    let releaseRecovery: () => void = () => {};
+    const recoveryHeld = new Promise<void>((resolve) => {
+      releaseRecovery = resolve;
+    });
+    let markerReads = 0;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: async (_method, path, _body, url) => {
+        if (
+          path !== `/v1/projects/${PROJECT_ID}/read-state` ||
+          url.searchParams.get("stage_id") !== "open"
+        )
+          return undefined;
+        markerReads += 1;
+        if (markerReads > 1) return [500, { error: { message: "unavailable" } }];
+        await recoveryHeld;
+        return undefined;
+      },
+    });
+    const client = renderHome(true, "/projects/Payments", { banner: true });
+    const lane = await screen.findByRole("region", { name: "Open" });
+    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    const marker = () => within(card.parentElement!).getByTestId("factory-card-comments");
+    await waitFor(() => expect(markerReads).toBe(1), { timeout: 5_000 });
+
+    await act(async () => {
+      await client.invalidateQueries({ predicate: (query) => query.queryKey.includes("lane") });
+    });
+    await waitFor(() => expect(markerReads).toBe(2));
+
+    // With the newer read failed, the recovery's answer is the page's only markers.
+    releaseRecovery();
+    await waitFor(() => expect(marker()).toHaveAttribute("data-unread"));
+    expect(markerReads).toBe(2);
+  }, 15_000);
+
   it("reads a page's markers again after its own refused marker read", async () => {
     let markerReads = 0;
     const recorded = serve({

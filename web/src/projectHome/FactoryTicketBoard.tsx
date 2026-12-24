@@ -2286,8 +2286,8 @@ function TicketLane({
   const laneKey = useMemo<unknown[]>(() => JSON.parse(laneKeyText), [laneKeyText]);
   // Pages whose markers were not read during a rate-limit window: [lane view, cursor], as text.
   const unreadPages = useRef(new Set<string>());
-  // Bumped when an ordinary marker read of a page starts or succeeds, so an older recovery
-  // read of that page is dropped instead of overwriting the newer markers.
+  // Bumped when an ordinary marker read of a page succeeds, so an older recovery read of
+  // that page is dropped instead of overwriting the newer markers. A failed read keeps it.
   const markerReadGenerations = useRef(new Map<string, number>());
   const bumpMarkerReadGeneration = (pending: string) =>
     markerReadGenerations.current.set(
@@ -2306,7 +2306,6 @@ function TicketLane({
       unreadPages.current.add(pending);
       return Promise.resolve({ data: [], deferred: true });
     }
-    bumpMarkerReadGeneration(pending);
     return getReadState(projectId, stage.id, cursor).then(
       (page) => {
         unreadPages.current.delete(pending);
@@ -2344,7 +2343,7 @@ function TicketLane({
           if (rateLimitRefusalCount() > refusalsBefore) return true;
           continue;
         }
-        // A newer ordinary read of this page started or landed meanwhile; its markers win.
+        // A newer ordinary read of this page succeeded meanwhile; its markers win.
         if (markerReadGenerations.current.get(pending) !== generationBefore) continue;
         unreadPages.current.delete(pending);
         const markers = withSeenAcknowledgedSince(
