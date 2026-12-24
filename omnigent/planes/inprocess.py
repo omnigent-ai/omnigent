@@ -612,6 +612,15 @@ async def finish_role_restart(
     return await _finish_despite_cancellation(work, name=f"replace-role-{source.id}")
 
 
+async def finish_role_adoption(
+    session_id: str, work: Coroutine[Any, Any, RoleSessionReply]
+) -> RoleSessionReply:
+    """Finish adopting a started role session, and report it, if the caller disconnects."""
+    from omnigent.server.routes.sessions.routes_core import _finish_despite_cancellation
+
+    return await _finish_despite_cancellation(work, name=f"adopt-role-{session_id}")
+
+
 async def ensure_role_session_runner(
     request: Request,
     session: Conversation,

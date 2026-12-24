@@ -1378,11 +1378,28 @@ async def _start_identity_session(
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             ) from exc
         attempt["session_id"] = candidate = started.session_id
-        started = await _adopt_role_session(
-            factory, role_sessions, project.id, snapshot.id, expected, started
-        )
-        if not factory.claim_role_start_report(joining, succeeded=True):
-            attempt["deferred"] = True
+
+        async def adopt_and_report(reply: RoleSessionReply) -> RoleSessionReply:
+            with _identity_session_attempt(
+                factory, caller, identity_id, trigger=trigger, session_id=candidate
+            ) as adoption:
+                adoption["_report"] = joining
+                adopted = await _adopt_role_session(
+                    factory, role_sessions, project.id, snapshot.id, expected, reply
+                )
+                adoption["session_id"] = adopted.session_id
+                adoption["_resumed"] = (
+                    adopted.session_id == expected or adopted.session_id != candidate
+                )
+                if not factory.claim_role_start_report(joining, succeeded=True):
+                    adoption["deferred"] = True
+            return adopted
+
+        from omnigent.planes.inprocess import finish_role_adoption
+
+        # Adoption outlives a cancelled request, so it reports its own outcome.
+        attempt["deferred"] = True
+        started = await finish_role_adoption(candidate, adopt_and_report(started))
     # A resume returns the bound session or another attempt's; a split plane's join can be new.
     attempt["_resumed"] = started.session_id == expected or (
         candidate is not None and started.session_id != candidate

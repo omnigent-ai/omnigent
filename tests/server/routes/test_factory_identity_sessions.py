@@ -1277,6 +1277,7 @@ async def test_a_late_start_is_adopted_once_an_unavailable_plane_answers(
             "shared-joiner-first",
             "timed-out",
             "deadline-adopt",
+            "deadline-cancel-while-ready",
             "deadline-cancel",
             "deadline-lost",
             "deadline-retry",
@@ -1301,7 +1302,7 @@ async def test_a_late_start_is_adopted_once_an_unavailable_plane_answers(
             "deleted-project-off",
         ]
         for form in ("inprocess", "http")
-        if (state, form) != ("deadline-cancel", "http")
+        if not (state in {"deadline-cancel", "deadline-cancel-while-ready"} and form == "http")
         # Only a split plane's caller gives up and retries while the plane still answers.
         and not (
             state.startswith(
@@ -1642,11 +1643,60 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                     "use_worktree": True,
                 },
             )
+            if state == "deadline-cancel-while-ready":
+                from unittest.mock import Mock
+
+                from omnigent.server.routes.sessions import routes_core
+
+                before = routes_core._unattended_work.copy()
+                entered, resume = asyncio.Event(), asyncio.Event()
+                wait_ready = app.state.factory.wait_identity_session_ready
+                usage = Mock()
+                monkeypatch.setattr(app.state.factory, "queue_usage", usage)
+
+                async def hold_readiness(session_id: str) -> Any:
+                    entered.set()
+                    await resume.wait()
+                    return await wait_ready(session_id)
+
+                monkeypatch.setattr(
+                    app.state.factory, "wait_identity_session_ready", hold_readiness
+                )
             pending = asyncio.create_task(_start(first, project_id, identity_id))
             try:
                 async with asyncio.timeout(10):
                     while not worktrees:
                         await asyncio.sleep(0)
+                if state == "deadline-cancel-while-ready":
+                    release.set()
+                    await asyncio.wait_for(entered.wait(), 10)
+                    pending.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await pending
+                    resume.set()
+                    await asyncio.wait_for(
+                        asyncio.gather(*(routes_core._unattended_work - before)), 10
+                    )
+                    [session] = store.list_conversations(limit=10, include_archived=True).data
+                    assert not session.archived
+                    assert (
+                        identities.get_identity(project_id, identity_id).active_session_id
+                        == session.id
+                    )
+                    assert [
+                        (record.event_name, getattr(record, "session_id", None))
+                        for record in caplog.records
+                        if getattr(record, "event_name", "").startswith("factory_role_session_")
+                    ] == [("factory_role_session_started", session.id)]
+                    usage.assert_called_once_with(
+                        "session.started",
+                        project_id=project_id,
+                        user_id=ALICE,
+                        session_id=session.id,
+                        subject_id=identity_id,
+                    )
+                    assert len(worktrees) == 1
+                    return
                 if state == "deadline-adopt" and form == "inprocess":
                     await asyncio.wait({pending}, timeout=0.4)
                     assert not pending.done(), "A connected in-process caller must keep waiting"
@@ -1884,6 +1934,8 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                 assert len(worktrees) == 1
             finally:
                 release.set()
+                if state == "deadline-cancel-while-ready":
+                    resume.set()
                 await asyncio.gather(pending, return_exceptions=True)
                 await asyncio.wait_for(
                     asyncio.gather(
