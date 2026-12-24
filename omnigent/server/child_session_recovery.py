@@ -74,15 +74,25 @@ def is_parent_owned_subagent(conv: Conversation) -> bool:
 def _restorable(conv: Conversation) -> bool:
     from omnigent.server.routes._sessions.common import (
         _intentional_stop_sessions,
+        _interrupt_fence_runners,
         _interrupt_fenced_sessions,
     )
 
+    # A fence pinned to another runner belongs to a Stop of that runner, not this binding.
+    fenced_runner = _interrupt_fence_runners.get(conv.id)
     return (
         conv.agent_id is not None
         and not conv.archived
         and not is_session_closed(conv.labels, conv.title, conversation_id=conv.id)
         and (conv.runner_id is None or _intentional_stop_sessions.get(conv.id) != conv.runner_id)
-        and conv.id not in _interrupt_fenced_sessions
+        and (
+            conv.id not in _interrupt_fenced_sessions
+            or (
+                fenced_runner is not None
+                and conv.runner_id is not None
+                and fenced_runner != conv.runner_id
+            )
+        )
     )
 
 

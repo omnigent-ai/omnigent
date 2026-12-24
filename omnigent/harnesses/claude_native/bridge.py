@@ -106,6 +106,10 @@ from omnigent.native.mcp_startup_trace import trace as _startup_trace
 from omnigent.native.unprompted_tools import UNPROMPTED_MEMORY_TOOLS, UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.runtime.ask_only_mcp import ask_only_mcp_calls
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
+from omnigent.util.json_serialization import (
+    json_value_is_unencodable,
+    json_value_transport_safe,
+)
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
@@ -583,6 +587,8 @@ _ESCAPE_QUITS_DIALOG_HEADLINES = (
     "Settings Error",
     "Accessing workspace",
     "Do you trust the files in this folder",
+    "Trust this folder?",
+    "Trust this repository?",
     "Adding a new directory",
 )
 # Titles of the confirmation dialog Claude Code pops when a switch invalidates
@@ -7790,8 +7796,10 @@ def claude_pane_input_box_shown(pane: str) -> bool:
     :param pane: Captured pane text, e.g. the watcher's last capture.
     :returns: ``False`` when a dialog or picker replaces the input box.
     """
-    return not _detailed_transcript_view_shown(pane) and (
-        _composer_box(pane) is not None or _history_search_overlay_shown(pane)
+    return (
+        not _detailed_transcript_view_shown(pane)
+        and not _dialog_controls_below_composer(pane)
+        and (_composer_box(pane) is not None or _history_search_overlay_shown(pane))
     )
 
 
@@ -8414,6 +8422,14 @@ def _dialog_controls_below_composer(pane: str) -> bool:
         return True
     if not closed:
         return False
+    # A status line or sub-agent row can quote the footer under a live box, so it counts only
+    # with a selected option between the dialog's top rule (or the pane top) and the box.
+    tail_compact = "".join("".join(tail).split())
+    if "Esctocancel" in tail_compact:
+        dialog_top = rules[-3] + 1 if len(rules) >= 3 else 0
+        above_box = lines[dialog_top : rules[-2]]
+        if any(_SELECTED_DIALOG_OPTION_RE.match(line) for line in above_box):
+            return True
     # The footer below the box (status line, sub-agent rows, a history-search query) can carry
     # the same words, so the question counts only with a numbered option after it.
     return any(
@@ -8434,11 +8450,24 @@ class _ComposerBox(NamedTuple):
     framed: bool
 
 
+def _dialog_chrome_outside(lines: list[str], first: int, last: int) -> bool:
+    """Return whether a selected option or decision question lies outside ``first``..``last``."""
+    return any(
+        _SELECTED_DIALOG_OPTION_RE.match(line)
+        or any(phrase in line for phrase in _DECISION_DIALOG_PHRASES)
+        for idx, line in enumerate(lines)
+        if (idx < first or idx > last) and line.strip()
+    )
+
+
 def _composer_frame_rule_indices(lines: list[str]) -> list[int]:
-    """Keep frame edges, excluding further-indented rule text in a draft.
+    """Keep frame edges, excluding further-indented rule text in a draft or dialog content.
 
     The last two rules can be a frame edge and a draft line; the less-indented
-    rule identifies the frame in both a complete and a clipped input box.
+    rule identifies the frame in both a complete and a clipped input box. When a
+    dialog draws an indented box at its bottom, both last rules can be indented
+    rule text, so the pane's least-indented rule takes over only if dialog chrome
+    (a selected option or a decision question) sits outside that indented frame.
     """
     starts: dict[int, int] = {}
     for idx, line in enumerate(lines):
@@ -8449,6 +8478,9 @@ def _composer_frame_rule_indices(lines: list[str]) -> list[int]:
     if len(rules) < 2:
         return rules
     frame_indent = min(starts[idx] for idx in rules[-2:])
+    frame = [idx for idx in rules if starts[idx] == frame_indent]
+    if _dialog_chrome_outside(lines, frame[0], frame[-1]):
+        frame_indent = min(starts.values())
     rules = [idx for idx in rules if starts[idx] == frame_indent]
     last_prompt = next((line for line in lines[rules[-1] + 1 :] if line.strip()), "")
     if (
@@ -9582,7 +9614,8 @@ def start_tool_relay(
         loop,
         closed=closed,
         memory_permission=lambda payload: _claude_memory_permission(
-            payload, relay._managed_memory_tools
+            payload,
+            relay._managed_memory_tools,
         ),
         policy_client=policy_client,
         session_id=session_id,
@@ -10128,6 +10161,7 @@ def _tool_relay_handler_factory(
                 _UNREACHABLE_OR_TORN_ERRORS,
                 evaluation_response_to_hook_output,
                 fail_ask_hook_output,
+                fail_closed_hook_output,
                 hook_payload_to_evaluation_request,
                 policy_hook_deadline,
             )
@@ -10166,6 +10200,34 @@ def _tool_relay_handler_factory(
                 **eval_request,
                 "_omnigent_elicitation_id": f"elicit_evaluate_{secrets.token_hex(16)}",
             }
+            # Pre-execution input that cannot be sent as it is is denied unsent, since asking
+            # falls back to Claude Code's terminal prompt. Judged on the request, not the hook
+            # payload: string arguments are decoded into it, and it drops fields such as
+            # transcript_path.
+            if hook_event in ("PreToolUse", "UserPromptSubmit") and json_value_is_unencodable(
+                request_body
+            ):
+                self._respond_hook_output(
+                    fail_closed_hook_output(hook_event, "tool input cannot be encoded")
+                )
+                return
+            try:
+                # Once, not per attempt: a lone surrogate in a tool result becomes U+FFFD.
+                request_body = json_value_transport_safe(request_body)
+            except (RecursionError, TypeError, ValueError) as exc:
+                # e.g. a non-finite number, or keys a replacement would merge: the same
+                # outcome as the Python hook's encoding failure.
+                _logger.warning(
+                    "policy_eval_relay_unencodable: session=%s hook_event=%s error=%s",
+                    session_id,
+                    hook_event,
+                    type(exc).__name__,
+                    extra={"session_id": session_id},
+                )
+                self._respond_hook_output(
+                    fail_closed_hook_output(hook_event, "policy request could not be encoded")
+                )
+                return
             import urllib.parse as _up
 
             url = f"/v1/sessions/{_up.quote(session_id, safe='')}/policies/evaluate"
@@ -10303,7 +10365,22 @@ def _tool_relay_handler_factory(
                 return
             session_component = urllib.parse.quote(session_id, safe="")
             url = f"/v1/sessions/{session_component}{path}"
-            future = asyncio.run_coroutine_threadsafe(policy_client.post(url, json=payload), loop)
+            from omnigent.native.native_policy_hook import evaluation_request_carries_tool_result
+
+            # Only a tool result has its lone surrogates replaced; anything else that
+            # cannot be sent as it is is refused unsent. 400 is final, unlike a 502:
+            # resending the same body cannot succeed.
+            body: object = payload
+            if evaluation_request_carries_tool_result(payload):
+                try:
+                    body = json_value_transport_safe(payload)
+                except (RecursionError, TypeError, ValueError):
+                    self.send_error(HTTPStatus.BAD_REQUEST, "policy request could not be encoded")
+                    return
+            elif json_value_is_unencodable(payload):
+                self.send_error(HTTPStatus.BAD_REQUEST, "policy request could not be encoded")
+                return
+            future = asyncio.run_coroutine_threadsafe(policy_client.post(url, json=body), loop)
             try:
                 if watch_disconnect and self._client_left_before(future):
                     return
@@ -10391,7 +10468,11 @@ def _tool_relay_handler_factory(
             except ValueError:
                 return None
             if (
-                self.path in ("/hook/observe-tool", "/hook/claude/memory-permission")
+                self.path
+                in (
+                    "/hook/observe-tool",
+                    "/hook/claude/memory-permission",
+                )
                 and not 0 <= length <= 1_048_576
             ):
                 return None

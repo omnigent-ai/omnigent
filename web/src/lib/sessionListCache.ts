@@ -9,7 +9,7 @@
 // useRenameConversation (overlaying the PATCH response after a rename), and
 // the chat store's `session.title` handler (a terminal-side `/rename`).
 
-import type { InfiniteData, QueryClient } from "@tanstack/react-query";
+import type { InfiniteData, QueryClient, QueryFilters } from "@tanstack/react-query";
 import { scopeBoundaryRow } from "@/lib/sidebarData";
 import type { Conversation, ConversationsPage, SessionSortBy } from "@/hooks/useConversations";
 import type { Session } from "@/lib/types";
@@ -88,14 +88,17 @@ export type SessionListWireItem = Partial<Conversation> & { id: string };
  * manage. Converting null → undefined here keeps streamed rows in the list's
  * shape, so a cleared field reads as empty and the sentinel is never tripped.
  *
+ * `host_online` keeps its `null`: it means "not host-bound", distinct from absent
+ * ("not observed"), and list reads fill the same `null` from the liveness ledger.
+ *
  * @param wire - A wire item from a snapshot/changed frame.
- * @returns A copy with every `null` value replaced by `undefined`; keys are
- *   kept (with `undefined` values) so the diff still sees a cleared field.
+ * @returns A copy with `null` values replaced by `undefined` (except
+ *   `host_online`); keys are kept so the diff still sees a cleared field.
  */
 export function nullsToUndefined(wire: SessionListWireItem): SessionListWireItem {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(wire)) {
-    out[key] = value === null ? undefined : value;
+    out[key] = value === null && key !== "host_online" ? undefined : value;
   }
   return out as SessionListWireItem;
 }
@@ -105,9 +108,8 @@ export function nullsToUndefined(wire: SessionListWireItem): SessionListWireItem
  *
  * Lets the merge skip rewriting rows that are already up to date, so a
  * snapshot frame (which restates the whole watch-set, mostly unchanged)
- * doesn't churn the cache and re-render the sidebar. `labels` and
- * `pull_request` are compared structurally because every parsed frame yields
- * a fresh object reference.
+ * doesn't churn the cache and re-render the sidebar. Compare nested fields
+ * structurally because every parsed frame yields a fresh object reference.
  *
  * @param conv - The cached conversation row.
  * @param wire - The incoming wire item overlaying it.
@@ -121,7 +123,12 @@ function changedWireFields(conv: Conversation, wire: SessionListWireItem): Set<s
   const row = conv as unknown as Record<string, unknown>;
   for (const [key, value] of Object.entries(wire)) {
     const current = row[key];
-    if (key === "labels" || key === "pull_request" || key === "family") {
+    if (
+      key === "labels" ||
+      key === "pull_request" ||
+      key === "additional_pull_request_numbers" ||
+      key === "family"
+    ) {
       if (JSON.stringify(current) !== JSON.stringify(value)) changed.add(key);
     } else if (current !== value) {
       changed.add(key);
@@ -289,9 +296,16 @@ export const LIST_ROW_QUERY_ROOTS = ["conversations", "project-sessions"] as con
  * @param queryClient - The app QueryClient.
  * @param id - Conversation id to find.
  */
-export function findCachedListRow(queryClient: QueryClient, id: string): Conversation | undefined {
+export function findCachedListRow(
+  queryClient: QueryClient,
+  id: string,
+  predicate?: QueryFilters["predicate"],
+): Conversation | undefined {
   for (const root of LIST_ROW_QUERY_ROOTS) {
-    const caches = queryClient.getQueriesData<ConversationsInfiniteData>({ queryKey: [root] });
+    const caches = queryClient.getQueriesData<ConversationsInfiniteData>({
+      queryKey: [root],
+      predicate,
+    });
     for (const [, data] of caches) {
       for (const page of data?.pages ?? []) {
         const row = page.data.find((c) => c.id === id);
