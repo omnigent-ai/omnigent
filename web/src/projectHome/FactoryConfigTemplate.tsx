@@ -38,12 +38,12 @@ export function FactoryConfigTemplate({ projectId }: { projectId: string }) {
 
   async function download() {
     const documentData = await exportFactoryTemplate(projectId);
-    const blob = new Blob([JSON.stringify(documentData, null, 2)], { type: "application/json" });
+    const blob = new Blob([documentData], { type: "application/yaml" });
     const url = URL.createObjectURL(blob);
     try {
       const link = document.createElement("a");
       link.href = url;
-      link.download = "factory-template.json";
+      link.download = "factory-template.yaml";
       link.click();
     } finally {
       URL.revokeObjectURL(url);
@@ -51,7 +51,8 @@ export function FactoryConfigTemplate({ projectId }: { projectId: string }) {
   }
 
   async function read(file: File) {
-    if (file.size > 512 * 1024) throw new Error("Choose a JSON file up to 512 KiB.");
+    if (!/\.ya?ml$/i.test(file.name)) throw new Error("Choose a .yaml or .yml file.");
+    if (file.size > 512 * 1024) throw new Error("Choose a YAML file up to 512 KiB.");
     const body = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
     const result = await previewFactoryTemplate(projectId, body);
     setPreview({ ...result, body });
@@ -68,9 +69,9 @@ export function FactoryConfigTemplate({ projectId }: { projectId: string }) {
     <section aria-label="Project template" className="space-y-2">
       <h4 className="font-medium">Project template</h4>
       <p className="text-muted-foreground">
-        Copy the mandate, Lead charter, active role names and instructions, ticket kinds and stages.
-        Access, approvals, routing, credentials, session settings, sessions and tickets stay in
-        their projects. Check instructions for sensitive text before sharing.
+        Use a YAML file to copy the mandate, Lead charter, active role names and instructions,
+        ticket kinds and stages. Access, approvals, routing, credentials, session settings, sessions
+        and tickets stay in their projects. Check instructions for sensitive text before sharing.
       </p>
       {preview ? (
         <div className="space-y-2 rounded-md border p-3">
@@ -94,7 +95,7 @@ export function FactoryConfigTemplate({ projectId }: { projectId: string }) {
             dir="ltr"
             className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded bg-muted p-2 text-xs"
           >
-            {JSON.stringify(JSON.parse(preview.body), null, 2)}
+            {preview.body}
           </pre>
           <div className="flex flex-wrap gap-2">
             <Button
@@ -127,7 +128,7 @@ export function FactoryConfigTemplate({ projectId }: { projectId: string }) {
             hidden
             ref={picker}
             type="file"
-            accept=".json,application/json"
+            accept=".yaml,.yml,application/yaml,text/yaml"
             aria-label="Template file"
             onChange={(event) => {
               const file = event.target.files?.[0];
