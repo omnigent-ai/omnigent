@@ -2319,6 +2319,36 @@ describe("omnigent SDK runtime", () => {
         expect(requestsWithMethod(port, "data.v1.changes")).toHaveLength(1);
       });
 
+      it("reads an own write that lands during a read as soon as that read settles", async () => {
+        const cardSnapshots: { items: { id: string }[] }[] = [];
+        client.data.collection("cards").watch((snapshot) => cardSnapshots.push(snapshot));
+        await answerChangeCheck(hostPort);
+        const firstRead = requestIdOf(hostPort, "data.v1.list");
+
+        // The write lands while the first read is still in flight.
+        const write = client.data.collection("cards").create({ title: "Written during a read" });
+        respond(hostPort, {
+          id: lastRequestId(hostPort),
+          ok: true,
+          result: { id: "card-7", version: "1" },
+        });
+        await write;
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(1);
+
+        // The stale read lands; the follow-up goes out at once, not after the change spacing.
+        respond(hostPort, { id: firstRead, ok: true, result: { items: [], nextCursor: null } });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
+        respond(hostPort, {
+          id: requestsWithMethod(hostPort, "data.v1.list").at(-1)?.id,
+          ok: true,
+          result: { items: [{ id: "card-7", version: "1", value: {} }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(cardSnapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-7"]);
+      });
+
       it("reads an own write at once for a watch that is backing off a failed read", async () => {
         const cardSnapshots: { items: { id: string }[] }[] = [];
         client.data

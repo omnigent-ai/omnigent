@@ -1053,6 +1053,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         var controller = null;
         var inFlight = false;
         var dirty = false;
+        // Whether an own write landed during the read in flight, so its follow-up read is not spaced.
+        var ownWriteDirty = false;
         // A read due while the page is hidden waits for it to show.
         var pendingWhileHidden = false;
         // When the safety read is due: a jittered interval after the last read finished.
@@ -1144,8 +1146,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           }
           if (timer === null || dueAt > due) {
             armAt(due);
+            spacedReadDue = true;
           }
-          spacedReadDue = true;
         }
         function poll() {
           timer = null;
@@ -1163,6 +1165,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           pendingWhileHidden = false;
           spacedReadDue = false;
           dirty = false;
+          ownWriteDirty = false;
           inFlight = true;
           readStartedAt = Date.now();
           readSettledAt = null;
@@ -1189,7 +1192,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               emit();
               if (dirty) {
                 dirty = false;
-                pollSpaced();
+                if (ownWriteDirty) {
+                  poll();
+                } else {
+                  pollSpaced();
+                }
               } else if (changeFeed.state === 'unsupported' && !pushLive) {
                 // A peer without the feed polls at the watch's own interval.
                 schedule(intervalMs);
@@ -1222,8 +1229,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               if (terminal) {
                 stopAfterTerminalError();
               } else {
-                // A change that arrived meanwhile is read at the retry, not before it. A read that
-                // failed slowly, such as a timeout, waits at least as long as it took before retrying.
+                // A change that arrived meanwhile is read at the retry, not before it. The retry waits
+                // the longer of the backoff and how long the failed read took, up to the backoff cap.
                 var backoffMs = Math.max(intervalMs * Math.pow(2, failures), readSettledAt - readStartedAt);
                 schedule(Math.min(backoffMs, LIMITS.maxWatchBackoffMs));
               }
@@ -1328,6 +1335,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             failures = 0;
             clearTimeout(timer);
             timer = null;
+            if (inFlight) {
+              ownWriteDirty = true;
+            }
             poll();
           },
           hide: function () {
