@@ -1062,9 +1062,14 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
  */
 export class BlockStream {
   private flushThreshold: number;
+  private liveState: ReducerState | null = null;
 
   constructor(opts?: { textFlushThreshold?: number }) {
     this.flushThreshold = opts?.textFlushThreshold ?? DEFAULT_FLUSH_THRESHOLD;
+  }
+
+  reset(): void {
+    this.liveState = null;
   }
 
   /**
@@ -1072,9 +1077,9 @@ export class BlockStream {
    * Use this in the streaming hook (Phase 1).
    */
   async *reduce(events: AsyncIterable<StreamEvent>): AsyncIterable<AnyBlock> {
-    const state = createState(this.flushThreshold);
     for await (const event of events) {
-      yield* processEvent(state, event);
+      this.liveState ??= createState(this.flushThreshold);
+      yield* processEvent(this.liveState, event);
     }
   }
 

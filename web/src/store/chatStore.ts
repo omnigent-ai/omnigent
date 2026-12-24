@@ -141,6 +141,7 @@ import {
   SSE_STALL_TIMEOUT_MS,
   parseEvent,
   parseSseStream,
+  parseStreamReady,
   withStallGuard,
   type SseStreamResult,
 } from "@/lib/sse";
@@ -7028,9 +7029,12 @@ async function bindStream(
   // The slot is held for the pump's whole lifetime; released when it exits (a
   // terminal close, an abort from switchTo/dispose, or eviction) unless a
   // rebind's pump has taken it over.
-  void startStreamPump(id, controller, set, get, ignoredNativeMessageIds).finally(() =>
-    releaseOwnedStreamSlot(id, controller),
-  );
+  let snapshotApplied = false;
+  let backfillSubscriptionGap = null as (() => void) | null;
+  void startStreamPump(id, controller, set, get, ignoredNativeMessageIds, (backfill) => {
+    backfillSubscriptionGap = backfill;
+    if (snapshotApplied) backfill();
+  }).finally(() => releaseOwnedStreamSlot(id, controller));
 
   // Background tabs can miss the `response.elicitation_resolved` SSE event
   // (browser throttling), so a pending ApprovalCard that was answered on
@@ -7307,6 +7311,8 @@ async function bindStream(
     if (session.costHidden && queryClient !== null) invalidateAgentCosts(queryClient, true);
     if (session.usageIncluded === false) void hydrateSessionUsage(id);
     racedNativeModelOptions.delete(id);
+    snapshotApplied = true;
+    backfillSubscriptionGap?.();
   } catch (err) {
     if (isConversationDisposed(id)) return;
     set({
@@ -7441,7 +7447,8 @@ function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
  * ApprovalCard here would orphan the parked prompt until a full page
  * refresh.
  */
-function markLivePreviewsInterrupted(id: string, set: Setter): void {
+function markLivePreviewsInterrupted(id: string, set: Setter): string[] {
+  const marked: string[] = [];
   set((state) => {
     if (
       state.conversationId !== id ||
@@ -7452,9 +7459,29 @@ function markLivePreviewsInterrupted(id: string, set: Setter): void {
     ) {
       return {};
     }
+    const blocks = state.blocks.map((block) => {
+      if (
+        !isLiveProvisionalBlock(block) ||
+        block.type !== "text_done" ||
+        block.previewInterrupted
+      ) {
+        return block;
+      }
+      if (block.ctx.itemId) marked.push(block.ctx.itemId);
+      return { ...block, previewInterrupted: true };
+    });
+    return blocks.some((block, index) => block !== state.blocks[index]) ? { blocks } : {};
+  });
+  return marked;
+}
+
+function clearPreviewInterruptions(id: string, set: Setter, itemIds: ReadonlySet<string>): void {
+  if (itemIds.size === 0) return;
+  set((state) => {
+    if (state.conversationId !== id) return {};
     const blocks = state.blocks.map((block) =>
-      isLiveProvisionalBlock(block) && block.type === "text_done" && !block.previewInterrupted
-        ? { ...block, previewInterrupted: true }
+      block.type === "text_done" && block.previewInterrupted && itemIds.has(block.ctx.itemId ?? "")
+        ? { ...block, previewInterrupted: false }
         : block,
     );
     return blocks.some((block, index) => block !== state.blocks[index]) ? { blocks } : {};
@@ -8540,9 +8567,14 @@ export async function startStreamPump(
   set: Setter,
   get: Getter,
   ignoredNativeMessageIds: Set<string> = new Set<string>(),
+  onColdStreamReady?: (backfill: () => void) => void,
 ): Promise<void> {
   nativePreviewTombstonesByController.set(controller, ignoredNativeMessageIds);
   let failedOpens = 0;
+  let resumeCursor = null as { epoch: string; lastSeq: number } | null;
+  let recycledGap: string | null = null;
+  const previewsInterruptedByDrop = new Set<string>();
+  const blockStream = new BlockStream();
   let statusReconcileInFlight = false;
   // Ordinary failed opens still use bindStream's initial snapshot; successful
   // connections and host readdresses need reconnect reconciliation.
@@ -8553,6 +8585,7 @@ export async function startStreamPump(
   const missedEventRecovery: MissedEventRecovery = {
     recycleStream: () => {
       if (liveAttempt === null || !hasConnected) return false;
+      resumeCursor = null;
       liveAttempt.abort();
       return true;
     },
@@ -8685,9 +8718,17 @@ export async function startStreamPump(
       let streamOpened = false;
       try {
         const idle = presenceIdle.idleNow();
+        const resumeFrom =
+          resumeCursor === null
+            ? undefined
+            : { epoch: resumeCursor.epoch, afterSeq: resumeCursor.lastSeq };
         let streamRes: Response;
         try {
-          streamRes = await openSessionStream(id, attempt.signal, { idle });
+          streamRes = await openSessionStream(
+            id,
+            attempt.signal,
+            resumeFrom === undefined ? { idle } : { idle, resumeFrom },
+          );
         } catch (err) {
           if (err instanceof Error && err.name === "AbortError") {
             if (controller.signal.aborted || isConversationDisposed(id)) break;
@@ -8787,10 +8828,12 @@ export async function startStreamPump(
         presenceIdle.noteReported(idle);
         streamAttemptActivity.set(attempt, Date.now());
         maxAgeTimer = setTimeout(() => attempt.abort(), SSE_MAX_STREAM_AGE_MS);
-        if (reconnecting) {
-          if (previousStreamEpoch === null || streamEpoch === null) {
+        const priorStreamEpoch = previousStreamEpoch;
+        const dropInFlight = (): void => {
+          blockStream.reset();
+          if (priorStreamEpoch === null || streamEpoch === null) {
             nativePreviewBaselines.clear();
-          } else if (previousStreamEpoch !== streamEpoch) {
+          } else if (priorStreamEpoch !== streamEpoch) {
             nativePreviewBaselines.clear();
             for (const block of get().blocks) {
               if (isLiveProvisionalBlock(block) && block.type === "text_done" && block.ctx.itemId) {
@@ -8811,7 +8854,56 @@ export async function startStreamPump(
             set,
             nativePreviewBaselines.size > 0 ? nativePreviewBaselines : null,
           );
+        };
+        let decidingResume = reconnecting && resumeFrom !== undefined;
+        let resolveResumed: (resumed: boolean) => void = () => {};
+        const resumeDecision = new Promise<boolean>((resolve) => {
+          resolveResumed = resolve;
+        });
+        if (reconnecting && !decidingResume) {
+          dropInFlight();
+          previewsInterruptedByDrop.clear();
+          resolveResumed(false);
         }
+        let awaitingStreamReady = true;
+        let sawReadyHeartbeat = false;
+        let readySeq = 0;
+        const onFrame = (eventType: string, data: Record<string, unknown>): void => {
+          if (awaitingStreamReady) {
+            if (eventType === "session.heartbeat" && !sawReadyHeartbeat) {
+              sawReadyHeartbeat = true;
+              return;
+            }
+            awaitingStreamReady = false;
+            const ready = eventType === "session.stream_ready" ? parseStreamReady(data) : null;
+            const resumed = ready?.resumed === true && ready.epoch === resumeCursor?.epoch;
+            if (ready === null) {
+              resumeCursor = null;
+            } else {
+              readySeq = ready.sessionSeq;
+              if (!resumed) resumeCursor = { epoch: ready.epoch, lastSeq: ready.sessionSeq };
+              if (!reconnecting) onColdStreamReady?.(() => void missedEventRecovery.backfill(true));
+            }
+            if (decidingResume) {
+              decidingResume = false;
+              if (resumed) clearPreviewInterruptions(id, set, previewsInterruptedByDrop);
+              else dropInFlight();
+              previewsInterruptedByDrop.clear();
+              resolveResumed(resumed);
+            }
+            if (ready !== null) return;
+          }
+          const seq = data.session_seq;
+          if (typeof seq !== "number" || resumeCursor === null) return;
+          if (eventType !== "session.heartbeat") {
+            resumeCursor.lastSeq = Math.max(resumeCursor.lastSeq, seq);
+          } else if (seq > Math.max(resumeCursor.lastSeq, readySeq)) {
+            const gap = `${resumeCursor.epoch}:${resumeCursor.lastSeq}`;
+            if (gap === recycledGap) return;
+            recycledGap = gap;
+            attempt.abort();
+          }
+        };
         previousStreamEpoch = streamEpoch;
         // Guard the byte stream with a silence watchdog: the server
         // heartbeats every 15 s, so a longer gap means a half-open socket
@@ -8839,8 +8931,24 @@ export async function startStreamPump(
           get,
           undefined,
           ignoredNativeMessageIds,
+          onFrame,
+          blockStream,
         );
-        if (reconnecting) {
+        const resumed =
+          reconnecting &&
+          (await Promise.race([
+            resumeDecision,
+            pumpPromise.then(
+              () => false,
+              () => false,
+            ),
+          ]));
+        if (decidingResume) {
+          decidingResume = false;
+          dropInFlight();
+          previewsInterruptedByDrop.clear();
+        }
+        if (reconnecting && !resumed) {
           await missedEventRecovery.backfill(true);
           // reconcileOnReconnect can read a stale "running" when the server
           // just restarted and hasn't reprocessed the turn's completion yet,
@@ -8850,7 +8958,7 @@ export async function startStreamPump(
           // idempotent, and scoped to the active conversation by
           // reconcileActiveSessionStatus itself.
           scheduleStatusCatchup(true);
-        } else {
+        } else if (!reconnecting) {
           // A launch's `ready` sent before this first open subscribed is in no snapshot
           // read yet, so re-read its stage over the next ~20 s while it still shows.
           scheduleStatusCatchup(false);
@@ -8865,7 +8973,9 @@ export async function startStreamPump(
         // Only a transport drop is reconnectable; everything else ends the loop.
         if (reason !== "dropped") break;
         if (!controller.signal.aborted && !isConversationDisposed(id)) {
-          markLivePreviewsInterrupted(id, set);
+          for (const itemId of markLivePreviewsInterrupted(id, set)) {
+            previewsInterruptedByDrop.add(itemId);
+          }
         }
       } finally {
         if (streamOpened) noteSessionStreamClosed(id);
@@ -9610,12 +9720,16 @@ export async function pumpStreamEvents(
   get: Getter,
   scheduler: FrameScheduler = createRafScheduler(),
   ignoredMessages: Set<string> = new Set<string>(),
+  onFrame?: (eventType: string, data: Record<string, unknown>) => void,
+  stream: BlockStream = new BlockStream(),
 ): Promise<StreamEndReason> {
-  const stream = new BlockStream();
   const sseResult: SseStreamResult = { sawDone: false };
   // Native live deltas commit once per frame with the buffered blocks below.
   const live = createLiveDeltaBuffer(id, ignoredMessages, set, controller.signal);
-  const rawEvents = drainLiveDeltasBeforeOtherEvents(parseSseStream(body, sseResult), live);
+  const rawEvents = drainLiveDeltasBeforeOtherEvents(
+    parseSseStream(body, sseResult, onFrame),
+    live,
+  );
   // Blocks awaiting their coalesced flush; `seenItemIds` dedupes against
   // both committed and still-buffered blocks. Lives for the whole stream
   // (one SSE connection); bounded by item count like `blocks` itself.
@@ -10021,7 +10135,10 @@ export async function pumpStreamEvents(
     flush();
     return sseResult.sawDone ? "server_closed" : "dropped";
   } catch (err) {
-    if (err instanceof Error && err.name === "AbortError") return "aborted";
+    if (err instanceof Error && err.name === "AbortError") {
+      if (!controller.signal.aborted) flush();
+      return "aborted";
+    }
     if (isConversationDisposed(id)) return "switched";
     // A reader/parse error (e.g. net::ERR_HTTP2_PROTOCOL_ERROR from the
     // ingress resetting the stream). Commit the tail and report a drop;

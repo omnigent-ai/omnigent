@@ -2306,9 +2306,16 @@ export async function postEvent(
 export function openSessionStream(
   sessionId: string,
   signal: AbortSignal,
-  opts?: { idle?: boolean },
+  opts?: { idle?: boolean; resumeFrom?: { epoch: string; afterSeq: number } },
 ): Promise<Response> {
-  const query = opts?.idle ? "?idle=true" : "";
+  const params = new URLSearchParams();
+  if (opts?.idle) params.set("idle", "true");
+  if (opts?.resumeFrom) {
+    params.set("epoch", opts.resumeFrom.epoch);
+    params.set("after_seq", String(opts.resumeFrom.afterSeq));
+  }
+  const search = params.toString();
+  const query = search ? `?${search}` : "";
   return authenticatedFetch(`/v1/sessions/${encodeURIComponent(sessionId)}/stream${query}`, {
     headers: { Accept: "text/event-stream" },
     signal,
