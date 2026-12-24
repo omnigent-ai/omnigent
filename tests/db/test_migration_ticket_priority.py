@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterator
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +18,7 @@ from omnigent.db.db_models import SqlProjectTicket, workspace_scope
 from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, seal, seal_text
 from omnigent.db.utils import _build_alembic_config
 from tests._helpers.migrations import migration_connection, scratch_migration_engine
+from tests._helpers.statements import recorded_statements
 
 _PREVIOUS = "4ba762d9ce13"
 _REVISION = "0d7f9b3e6a21"
@@ -183,6 +186,192 @@ def _assert_priority_index(engine: sa.Engine) -> None:
         else {}
     )
     assert (index.get("column_sorting") or {}) in ({}, default_sorting)
+
+
+@pytest.mark.parametrize(
+    ("definition", "field"),
+    [
+        pytest.param("TEXT NULL", "type", id="text-null-no-default"),
+        pytest.param("SMALLINT NULL DEFAULT 0", "nullable", id="nullable"),
+        pytest.param("SMALLINT NOT NULL DEFAULT 1", "default", id="nonzero-default"),
+        pytest.param("BIGINT NOT NULL DEFAULT 0", "type", id="wrong-integer-type"),
+        pytest.param("SMALLINT NOT NULL DEFAULT 0", "integer_check", id="sqlite-no-check"),
+        pytest.param(
+            "SMALLINT NOT NULL DEFAULT 0 CONSTRAINT ck_project_tickets_priority_integer "
+            "CHECK (priority IS NULL OR typeof(priority) = 'INTEGER')",
+            "integer_check_text",
+            id="sqlite-wrong-check-text",
+        ),
+        pytest.param(
+            "SMALLINT GENERATED ALWAYS AS (workspace_id) VIRTUAL NOT NULL",
+            "computed",
+            id="sqlite-generated",
+        ),
+    ],
+)
+def test_upgrade_rejects_wrong_existing_column(
+    previous_revision_engine: sa.Engine, definition: str, field: str
+) -> None:
+    engine = previous_revision_engine
+    sqlite_only = {"integer_check", "integer_check_text", "computed"}
+    if field in sqlite_only and engine.dialect.name != "sqlite":
+        pytest.skip("requires SQLite CHECK or generated-column syntax")
+    if engine.dialect.name == "sqlite" and field not in sqlite_only:
+        definition += (
+            " CONSTRAINT ck_project_tickets_priority_integer "
+            "CHECK (priority IS NULL OR typeof(priority) = 'integer')"
+        )
+    with migration_connection(engine) as connection:
+        connection.execute(sa.text(f"ALTER TABLE {_TABLE} ADD COLUMN priority {definition}"))
+    column = next(c for c in sa.inspect(engine).get_columns(_TABLE) if c["name"] == "priority")
+
+    with pytest.raises(
+        RuntimeError, match=r"project_tickets.priority has definition .*; expected"
+    ) as error:
+        _migrate(engine, "upgrade", _REVISION)
+    actual, expected = str(error.value).split("; expected ", 1)
+    if field == "type":
+        type_sql = column["type"].compile(dialect=engine.dialect).upper()
+        assert f"'type': {type_sql!r}" in actual
+        assert "'type': 'SMALLINT'" in expected
+    elif field == "nullable":
+        assert "'type': 'SMALLINT'" in actual and "'default': 0" in actual
+        assert "'nullable': True" in actual and "'nullable': False" in expected
+    elif field == "default":
+        assert "'type': 'SMALLINT'" in actual and "'nullable': False" in actual
+        assert f"'default': {column['default']!r}" in actual
+        assert "'default': 0" in expected
+    elif field == "integer_check":
+        assert "'integer_check': None" in actual
+        assert "typeof(priority) = 'integer'" in expected
+    elif field == "integer_check_text":
+        assert "typeof(priority) = 'INTEGER'" in actual
+        assert "typeof(priority) = 'integer'" in expected
+    else:
+        assert "'computed': {" in actual and "'computed': None" in expected
+
+
+@pytest.mark.parametrize(
+    ("default", "expected"),
+    [
+        ("0", 0),
+        ("'0'", 0),
+        ("(0)", 0),
+        ("('0'::smallint)", 0),
+        ("0:::INT2", 0),
+        ("0:::INT8", 0),
+        (None, None),
+        ("1", "1"),
+        ("'0'::text", "'0'::text"),
+        ("0 + 1", "0 + 1"),
+        ("(0) + (1)", "(0) + (1)"),
+    ],
+)
+def test_priority_default_accepts_only_zero_literals(
+    default: str | None, expected: object
+) -> None:
+    migration = import_module("omnigent.db.migrations.versions.0d7f9b3e6a21_add_ticket_priority")
+    assert migration._normalize_priority_default(default) == expected
+
+
+@pytest.mark.parametrize("missing_check", [False, True])
+def test_d1_priority_column_uses_declared_type_and_named_check(
+    tmp_path: Path, missing_check: bool
+) -> None:
+    import_module("tests.db.test_migration_conversation_metadata_sidebar_live_state")
+    path = tmp_path / "d1.db"
+    with scratch_migration_engine(path, _PREVIOUS, root_uri=None):
+        engine = sa.create_engine(f"cloudflare_d1+local_sqlite:///{path}")
+        try:
+            if missing_check:
+                with engine.begin() as connection:
+                    connection.execute(
+                        sa.text(
+                            "ALTER TABLE project_tickets ADD COLUMN "
+                            "priority SMALLINT NOT NULL DEFAULT 0"
+                        )
+                    )
+                with pytest.raises(RuntimeError, match="'integer_check': None"):
+                    _migrate(engine, "upgrade", _REVISION)
+            else:
+                _migrate(engine, "upgrade", _REVISION)
+                _migrate(engine, "stamp", _PREVIOUS)
+                _migrate(engine, "upgrade", _REVISION)
+        finally:
+            engine.dispose()
+
+
+def test_orm_insert_priority_uses_one_statement(previous_revision_engine: sa.Engine) -> None:
+    engine = previous_revision_engine
+    _migrate(engine, "upgrade", "head")
+    ticket = SqlProjectTicket(
+        workspace_id=0,
+        project_id="1" * 32,
+        id="2" * 32,
+        title="title",
+        description="description",
+        stage_id="open",
+        labels=[],
+        latest_update="",
+        comment_count=0,
+        next_event_position=0,
+        created_at=1,
+        updated_at=1,
+    )
+    with workspace_scope(0), Session(engine) as session:
+        with recorded_statements(engines=[engine]) as statements:
+            session.add(ticket)
+            session.flush()
+            if engine.dialect.insert_returning:
+                assert ticket.priority == 0
+            else:
+                # Without RETURNING, raiseload prevents a lazy SELECT for the default.
+                with pytest.raises(sa.exc.InvalidRequestError, match="raiseload"):
+                    _ = ticket.priority
+        statements = [
+            statement
+            for statement in statements
+            if statement.split(None, 1)[0].upper() not in {"BEGIN", "COMMIT", "SAVEPOINT", "SET"}
+        ]
+        assert len(statements) == 1, statements
+        match = re.fullmatch(
+            r"INSERT INTO project_tickets \(([^)]+)\) VALUES \((.*?)\)(?: RETURNING (.+))?",
+            statements[0],
+        )
+        assert match is not None, statements
+        columns = [
+            "workspace_id",
+            "project_id",
+            "id",
+            "title",
+            "description",
+            "stage_id",
+            "tags",
+            "related_ids",
+            "latest_update",
+            "requested_by",
+            "comment_count",
+            "next_event_position",
+            "created_at",
+            "updated_at",
+        ]
+        assert match[1].split(", ") == columns
+        placeholders = match[2].split(", ")
+        assert len(placeholders) == len(columns)
+        for name, placeholder in zip(columns, placeholders, strict=True):
+            expected_bind = (
+                f"%({name})s"
+                if engine.dialect.paramstyle == "pyformat"
+                else "%s"
+                if engine.dialect.paramstyle == "format"
+                else "?"
+            )
+            assert placeholder.split("::", 1)[0] == expected_bind
+        if engine.dialect.insert_returning:
+            assert match[3] in {"priority", "project_tickets.priority"}
+        else:
+            assert match[3] is None
+        assert session.execute(sa.text("SELECT priority FROM project_tickets")).scalar_one() == 0
 
 
 @pytest.mark.parametrize(

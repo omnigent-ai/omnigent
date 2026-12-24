@@ -16,6 +16,8 @@ PostgreSQL builds concurrently and recovers invalid interrupted builds. Other
 engines use the existing ticket indexes' plain builds, which may block writes.
 A valid same-name index with a different definition stops the upgrade until an
 operator drops it; an invalid interrupted PostgreSQL build is rebuilt automatically.
+An existing priority column must match the type, nullability, zero default and
+SQLite-family integer CHECK before the migration proceeds.
 
 Deploy this migration everywhere before deploying priority-using server code.
 No application readers or writers are introduced here. Roll back that code
@@ -26,6 +28,7 @@ migration after establishing that values are dispensable, renaming the column
 and observing it, and validating queries before staged index removal.
 """
 
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -41,6 +44,8 @@ _TABLE = "project_tickets"
 _INDEX = "ix_project_tickets_stage_priority"
 _INDEX_COLUMNS = ["workspace_id", "project_id", "stage_id", "priority", "created_at", "id"]
 _SQLITE_FAMILY = frozenset({"sqlite", "cloudflare_d1"})
+_INTEGER_CHECK = "ck_project_tickets_priority_integer"
+_INTEGER_CHECK_SQL = "priority IS NULL OR typeof(priority) = 'integer'"
 
 
 def _publish_schema_changes() -> None:
@@ -49,6 +54,93 @@ def _publish_schema_changes() -> None:
     if bind.dialect.name == "cockroachdb":
         bind.commit()
         bind.execute(sa.text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
+
+
+def _priority_column() -> Mapping[str, Any] | None:
+    return next(
+        (c for c in sa.inspect(op.get_bind()).get_columns(_TABLE) if c["name"] == "priority"),
+        None,
+    )
+
+
+def _normalize_priority_default(default: str | None) -> int | str | None:
+    if default is None:
+        return None
+    value = default.strip()
+    while value.startswith("(") and value.endswith(")"):
+        value = value[1:-1].strip()
+    # PostgreSQL and CockroachDB may render an integer type cast on the literal.
+    value = re.sub(r"::(?::)?(?:smallint|int2|integer|int4|bigint|int8)$", "", value, flags=re.I)
+    value = value.strip()
+    while value.startswith("(") and value.endswith(")"):
+        value = value[1:-1].strip()
+    return 0 if value in {"0", "'0'"} else default
+
+
+def _validate_writable_column(column: Mapping[str, Any]) -> None:
+    actual = {"computed": column.get("computed"), "identity": column.get("identity")}
+    expected = {"computed": None, "identity": None}
+    if actual != expected:
+        raise RuntimeError(f"{_TABLE}.priority has definition {actual!r}; expected {expected!r}")
+
+
+def _priority_integer_check() -> str | None:
+    bind = op.get_bind()
+    if bind.dialect.name == "cloudflare_d1":
+        # D1 has no CHECK inspector; read the exact named guard from its stored DDL.
+        ddl = bind.execute(
+            sa.text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = :name"),
+            {"name": _TABLE},
+        ).scalar_one()
+        match = re.search(
+            rf'\bCONSTRAINT\s+"?{_INTEGER_CHECK}"?\s+CHECK\s*\('
+            r"(priority\s+IS\s+NULL\s+OR\s+typeof\s*\(\s*priority\s*\)\s*=\s*'integer')\s*\)",
+            ddl,
+            re.I,
+        )
+        return match[1] if match is not None else None
+    return next(
+        (
+            check["sqltext"]
+            for check in sa.inspect(bind).get_check_constraints(_TABLE)
+            if check["name"] == _INTEGER_CHECK
+        ),
+        None,
+    )
+
+
+def _validate_priority_column(column: Mapping[str, Any]) -> None:
+    _validate_writable_column(column)
+    bind = op.get_bind()
+    type_sql = column["type"].compile(dialect=bind.dialect).upper()
+    if bind.dialect.name == "mysql":
+        # Older MySQL versions reflect the display width, which does not change storage.
+        type_sql = re.sub(r"^SMALLINT\([0-9]+\)$", "SMALLINT", type_sql)
+    elif bind.dialect.name == "cloudflare_d1":
+        # D1's inspector collapses SMALLINT and BIGINT to INTEGER.
+        type_sql = next(
+            row["type"].upper()
+            for row in bind.execute(sa.text(f"PRAGMA table_info({_TABLE})")).mappings()
+            if row["name"] == "priority"
+        )
+    actual = {
+        "type": type_sql,
+        "nullable": bool(column["nullable"]),
+        "default": _normalize_priority_default(column["default"]),
+    }
+    expected = {"type": "SMALLINT", "nullable": False, "default": 0}
+    if actual != expected:
+        raise RuntimeError(f"{_TABLE}.priority has definition {actual!r}; expected {expected!r}")
+    if bind.dialect.name in _SQLITE_FAMILY:
+        sqltext = _priority_integer_check()
+        actual_check = re.sub(r"\s+", "", sqltext).lower() if sqltext is not None else None
+        expected_check = re.sub(r"\s+", "", _INTEGER_CHECK_SQL).lower()
+        if actual_check != expected_check or "'integer'" not in (sqltext or ""):
+            actual = {"integer_check": sqltext}
+            expected = {"integer_check": _INTEGER_CHECK_SQL}
+            raise RuntimeError(
+                f"{_TABLE}.priority has definition {actual!r}; expected {expected!r}"
+            )
 
 
 def _is_default_index_option(name: str, value: Any, *, dialect_name: str | None) -> bool:
@@ -222,13 +314,12 @@ def _index() -> dict[str, Any] | None:
 
 def upgrade() -> None:
     _publish_schema_changes()
-    if "priority" not in {c["name"] for c in sa.inspect(op.get_bind()).get_columns(_TABLE)}:
+    if _priority_column() is None:
         if op.get_bind().dialect.name in _SQLITE_FAMILY:
             # Inline checks preserve the table and match sqlite_value_checks.
             op.execute(
                 f"ALTER TABLE {_TABLE} ADD COLUMN priority SMALLINT NOT NULL DEFAULT 0 "
-                f"CONSTRAINT ck_{_TABLE}_priority_integer "
-                "CHECK (priority IS NULL OR typeof(priority) = 'integer')"
+                f"CONSTRAINT {_INTEGER_CHECK} CHECK ({_INTEGER_CHECK_SQL})"
             )
         else:
             op.add_column(
@@ -236,6 +327,9 @@ def upgrade() -> None:
                 sa.Column("priority", sa.SmallInteger(), nullable=False, server_default="0"),
             )
         _publish_schema_changes()
+    column = _priority_column()
+    assert column is not None
+    _validate_priority_column(column)
     if op.get_bind().dialect.name == "postgresql":
         # Inspect inside the block so the read cannot start an unowned transaction.
         with op.get_context().autocommit_block():
