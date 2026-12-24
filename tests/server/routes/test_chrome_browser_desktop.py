@@ -1073,6 +1073,7 @@ async def test_a_non_owner_naming_the_bound_device_keeps_the_head_start(
     assert await asyncio.wait_for(embedded, 1.0) == {"claimed": False}
 
 
+@pytest.mark.usefixtures("_keep_action_claimable")
 async def test_an_embedded_claim_takes_the_action_after_the_head_start(
     auth_client: httpx.AsyncClient,
     session_id: str,
@@ -1163,6 +1164,7 @@ async def test_a_declined_action_goes_to_the_embedded_browser_at_once(
         await _abandon(request_task)
 
 
+@pytest.mark.usefixtures("_keep_action_claimable")
 async def test_a_refused_bound_device_ends_the_head_start(
     auth_client: httpx.AsyncClient,
     session_id: str,
