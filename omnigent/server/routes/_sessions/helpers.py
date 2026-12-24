@@ -8519,6 +8519,7 @@ async def _provision_managed_sandbox(
     agent_name: str | None = None,
     host_id: str | None = None,
     relaunch_slice_key_enabled: bool = False,
+    registration_timeout_s: float | None = None,
 ) -> ManagedHostLaunch | None:
     """
     Run the provision phase of a background managed launch.
@@ -8547,6 +8548,8 @@ async def _provision_managed_sandbox(
         identity.
     :param relaunch_slice_key_enabled: On a relaunch, whether the host routes
         by its own id, as at its first launch.
+    :param registration_timeout_s: For a first launch, how long its provider
+        calls may take before it fails, or ``None`` to wait for them.
     :returns: The launch result, or ``None`` when the launch failed
         (the tracker entry is already settled with the reason).
     """
@@ -8587,6 +8590,7 @@ async def _provision_managed_sandbox(
             on_stage=_on_stage,
             host_id=host_id,
             launch_state=tracker.get(session_id),
+            registration_timeout_s=registration_timeout_s,
         )
     except HTTPException as exc:
         _logger.warning(
