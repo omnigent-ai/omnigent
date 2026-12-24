@@ -2088,7 +2088,7 @@ describe("the Chrome browser tab", () => {
   it("publishes whether Reopen can bring a tab back as a host's check comes and goes", async () => {
     const { store } = makeStore({ initial: initial([files, chrome], "B") });
     await store.close("B");
-    // What each subscriber hears, read as it's told.
+    // Record canReopen at each notification.
     const heard: boolean[] = [];
     store.subscribe(() => heard.push(store.snapshot().canReopen));
     const stop = store.setShowsClosed(noChrome);
