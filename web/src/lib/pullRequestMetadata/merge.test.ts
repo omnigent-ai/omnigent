@@ -217,4 +217,24 @@ describe("mergeEntries", () => {
     expect(merged.validators.pull).toBeUndefined();
     expect(mergeEntries(entry(), mine).validators.pull).toEqual({ ...PULL_ETAG, readAt: 10 });
   });
+
+  it("keeps the review decision only with the reviews it was read with", () => {
+    const decided = entry();
+    const undecided = entry();
+    const reviews = { reviews: [{ login: "approver-user", state: "APPROVED" as const }] };
+    const decision = { decision: "REVIEW_REQUIRED" as const, headSha: HEAD };
+    applyRead(decided, {
+      readAt: 10,
+      data: reviews,
+      fields: ["reviews"],
+      reviewDecision: decision,
+    });
+    // An older tab's newer reviews carry no decision.
+    applyRead(undecided, { readAt: 20, data: reviews, fields: ["reviews"] });
+
+    expect(mergeEntries(undecided, decided).reviewDecision).toBeUndefined();
+    expect(mergeEntries(entry(), decided).reviewDecision).toEqual(decision);
+    applyMissing(decided, 30);
+    expect(decided.reviewDecision).toBeUndefined();
+  });
 });

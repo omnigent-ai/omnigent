@@ -15,6 +15,7 @@ const ACTIVE: CatalogReader = {
   login: "active-user",
 };
 const SAVED: CatalogReader = { ...ACTIVE, login: "saved-user" };
+const HEAD = "a".repeat(40);
 const SCOPE = JSON.stringify(["https://omnigent.example.com", "/api"]);
 
 function namespace(userId: string): Namespace {
@@ -89,6 +90,46 @@ describe("persistence", () => {
     const next = await tab();
 
     expect(title(next)).toBe("Kept");
+  });
+
+  it("keeps a cold fill's review decision for the next load, beside the reviews", async () => {
+    const first = await tab();
+    first.recordRead(ACTIVE, URL, {
+      readAt: 10,
+      data: { reviews: [{ login: "approver-user", state: "APPROVED" }] },
+      fields: ["reviews"],
+      reviewDecision: { decision: "REVIEW_REQUIRED", headSha: HEAD },
+    });
+    await first.flush();
+    first.close();
+
+    const next = await tab();
+
+    expect(next.get({ pr: PR, reader: ACTIVE })?.reviewDecision).toEqual({
+      decision: "REVIEW_REQUIRED",
+      headSha: HEAD,
+    });
+  });
+
+  it("drops only a malformed review decision, keeping the rest of the entry", async () => {
+    const first = await tab();
+    first.recordRead(ACTIVE, URL, {
+      readAt: 10,
+      data: { title: "Kept", reviews: [{ login: "approver-user", state: "APPROVED" }] },
+      fields: ["title", "reviews"],
+      reviewDecision: { decision: "APPROVED", headSha: HEAD },
+    });
+    await first.flush();
+    first.close();
+    // A shape a later version might write.
+    await editStored((entry) => {
+      (entry as { reviewDecision?: unknown }).reviewDecision = { decision: "MAYBE", head: HEAD };
+    });
+
+    const next = await tab();
+
+    expect(title(next)).toBe("Kept");
+    expect(next.get({ pr: PR, reader: ACTIVE })?.reviewDecision).toBeUndefined();
   });
 
   it("hides another namespace's entries, and deletes another viewer's on this server", async () => {
