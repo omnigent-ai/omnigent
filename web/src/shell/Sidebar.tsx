@@ -9316,7 +9316,7 @@ export function useProjectFolderMenu(
   const [menuOpen, setMenuOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   // Set once the first Delete click finds members whose agents are working.
-  const [deleteRunningCount, setDeleteRunningCount] = useState<number | null>(null);
+  const [deleteRunningCount, setDeleteRunningCount] = useState<number | "unknown" | null>(null);
   const [deleteTicketCount, setDeleteTicketCount] = useState<number | "unknown" | null>(null);
   const [deleteTicketsRemaining, setDeleteTicketsRemaining] = useState<number | null>(null);
   const [renameOpen, setRenameOpen] = useState(false);
@@ -9435,6 +9435,13 @@ export function useProjectFolderMenu(
           </span>{" "}
           and archives <span className="font-medium">all of its sessions</span>. Their history is
           kept. You can find and restore them anytime from Settings.
+        </DialogDescription>
+      );
+    if (deleteRunningCount === "unknown")
+      return (
+        <DialogDescription data-testid="delete-project-running-warning">
+          Some sessions may have agents still working. Deleting this project archives its sessions
+          and stops their agents.
         </DialogDescription>
       );
     return (

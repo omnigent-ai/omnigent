@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -351,20 +352,80 @@ def test_admin_access_alone_does_not_fire(stores: _Stores) -> None:
     assert stores.events(task) == []
 
 
-def test_only_sessions_the_owner_holds_a_grant_on_fire(stores: _Stores) -> None:
+@pytest.mark.parametrize("factory_project", [False, True], ids=["non-project", "factory-project"])
+def test_only_sessions_the_owner_holds_a_grant_on_fire(
+    stores: _Stores, db_uri: str, factory_project: bool, request: pytest.FixtureRequest
+) -> None:
+    from tests._helpers.statements import recorded_statements
+
+    project_id = None
+    if factory_project:
+        from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+        from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+        project_id = uuid.uuid4().hex
+        SqlAlchemyProjectStore(db_uri).create(project_id, "Work", BOB)
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=BOB, changes={"enabled": True}
+        )
+        from omnigent.factory.runtime import FactoryRuntime
+        from omnigent.factory.share_provider import SqlProjectShareProvider
+
+        runtime = FactoryRuntime(
+            db_uri,
+            enabled_for=lambda _: True,
+            access_provider=SqlProjectShareProvider(db_uri),
+            project_store=SqlAlchemyProjectStore(db_uri),
+        )
+        request.addfinalizer(runtime.close)
+        session_triggers.configure(
+            stores.tasks,
+            stores.conversations,
+            stores.permissions,
+            factory_runtime=runtime,
+            listen_for_tickets=False,
+        )
     task = stores.task()
+    owner_task = stores.task(owner=BOB)
     bobs = stores.session(owner=BOB)
     public = stores.session(owner=BOB)
     stores.permissions.grant(RESERVED_USER_PUBLIC, public.id, LEVEL_READ)
-    shared = stores.session(owner=BOB)
+    shared = stores.session(owner=BOB, project_id=project_id, title="Project work")
     stores.permissions.grant(ALICE, shared.id, LEVEL_READ)
+    other_observer = None
+    if factory_project:
+        observer = "viewer@example.com"
+        stores.permissions.ensure_user(observer)
+        stores.permissions.grant(observer, shared.id, LEVEL_READ)
+        other_observer = stores.task(owner=observer)
     child = stores.conversations.create_conversation(
-        agent_id=AGENT, parent_conversation_id=shared.id, kind="sub_agent"
+        agent_id=AGENT, parent_conversation_id=shared.id, kind="sub_agent", title="Child work"
     )
+    project_reads = []
     for conv in (bobs, public, shared, child):
-        _notify("turn.completed", conv.id, occurrence="r")
+        with recorded_statements(db_uri) as statements:
+            _notify("turn.completed", conv.id, occurrence="r")
+        project_reads.append(sum("FROM projects" in sql for sql in statements))
     # A sub-agent is read through its root session's grants.
-    assert {e["session_id"] for e in stores.events(task)} == {shared.id, child.id}
+    assert {e["session_id"] for e in stores.events(task)} == (
+        set() if factory_project else {shared.id, child.id}
+    )
+    assert {e["session_id"] for e in stores.events(owner_task)} == {
+        bobs.id,
+        public.id,
+        shared.id,
+        child.id,
+    }
+    assert project_reads == [0, 0, int(factory_project), int(factory_project)]
+    if other_observer is not None:
+        assert stores.events(other_observer) == []
+    if factory_project:
+        for session in (shared, child):
+            key = f"event:omnigent:{session.id}:turn.completed:r"
+            assert '"title"' not in render_event_prompt("Review.", key, owner_user_id=ALICE)
+            assert f'"title": "{session.title}"' in render_event_prompt(
+                "Review.", key, owner_user_id=BOB
+            )
 
 
 def test_a_task_without_an_owner_hears_only_the_local_users_sessions(stores: _Stores) -> None:
@@ -1293,9 +1354,10 @@ def test_events_of_one_session_read_its_grant_once_per_render(
     from omnigent.server.scheduled.session_triggers import render_events_prompt
     from tests._helpers.statements import recorded_statements
 
-    conv = stores.session(title="Deploy")
+    conv = stores.session(owner=BOB, title="Deploy")
+    stores.permissions.grant(ALICE, conv.id, LEVEL_READ)
     child = stores.conversations.create_conversation(
-        agent_id=AGENT, parent_conversation_id=conv.id
+        agent_id=AGENT, parent_conversation_id=conv.id, project_id=uuid.uuid4().hex
     )
     keys = [
         f"event:omnigent:{conv.id}:turn.completed:r1",
@@ -1316,6 +1378,11 @@ def test_events_of_one_session_read_its_grant_once_per_render(
     # The grant was found, so the details the owner can read are there.
     assert rendered.count('"title": "Deploy"') == 2
     assert left_out == []
+
+    with recorded_statements(db_uri) as child_statements:
+        render_events_prompt("Review.", [keys[1]], owner_user_id=ALICE)
+    conversation_reads = [sql for sql in child_statements if "FROM conversations" in sql]
+    assert len(conversation_reads) == 1, conversation_reads
 
 
 def test_only_the_first_listed_tasks_sessions_wake_the_scheduler(
@@ -1469,3 +1536,60 @@ def test_the_recorders_grouping_is_independent_of_the_scheduler_wake(stores: _St
         assert session_triggers.max_event_runs_per_minute(task) == 10
     finally:
         session_triggers.install_scheduler_wake(None)
+
+
+def test_cleanup_event_reads_only_matching_trigger_labels(stores: _Stores, db_uri: str) -> None:
+    import sqlalchemy as sa
+
+    from omnigent.db.utils import get_or_create_engine
+
+    matching = stores.task(events=["session.archived"], labels={"env": "prod"})
+    excluded = stores.task(events=["session.archived"], labels={"env": "staging"})
+    continued = stores.session(project_id=uuid.uuid4().hex)
+    stores.task(events=["session.archived"], session_mode="continue", session_id=continued.id)
+    conv = stores.session(labels={"env": "prod", **{f"extra.{i}": "x" for i in range(256)}})
+    engine = get_or_create_engine(db_uri)
+    reads: list[str] = []
+
+    def record(_conn, _cursor, statement, _params, _ctx, _many):
+        sql = " ".join(statement.lower().replace('"', "").split())
+        if sql.startswith("select") and "conversation_labels" in sql:
+            reads.append(sql)
+
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        _notify("session.archived", conv.id, bounded_labels=True)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+    assert stores.events(matching) == [{"type": "session.archived", "session_id": conv.id}]
+    assert stores.events(excluded) == []
+    assert reads
+    assert all(".key in (" in sql for sql in reads), reads
+
+
+def test_cleanup_event_rechecks_edited_trigger_during_hold(
+    stores: _Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    matched = stores.task(events=["session.archived"], labels={"env": "prod"})
+    excluded = stores.task(events=["session.archived"], labels={"env": "staging"})
+    conv = stores.session(labels={"env": "prod", "region": "west"})
+    held: list[Any] = []
+    event = session_triggers.SessionEvent(
+        type="session.archived", session_id=conv.id, occurrence=uuid.uuid4().hex
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(session_triggers, "_worker", SimpleNamespace(hold=held.append))
+        session_triggers._record(event, None, bounded_labels=True)
+    assert [item.task.id for item in held] == [matched.id]
+
+    stores.conversations.set_labels(conv.id, {"env": "changed", "region": "east"})
+    stores.tasks.update(
+        matched.id,
+        trigger_config={**matched.trigger_config, "labels": {"env": "prod", "region": "east"}},
+    )
+    stores.tasks.update(
+        excluded.id, trigger_config={**excluded.trigger_config, "labels": {"env": "changed"}}
+    )
+    assert session_triggers._record_held(held)
+    assert stores.events(matched) == [{"type": "session.archived", "session_id": conv.id}]
+    assert stores.events(excluded) == []

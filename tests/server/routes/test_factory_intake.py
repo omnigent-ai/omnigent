@@ -260,10 +260,11 @@ async def test_cross_board_intake_contract(
                 board, source, headers, transport, None if actor == "fallback" else person
             )
     if transport in {"http-missing", "http", "http-gate-off"}:
+        # Admission and local continuation share their source and target project reads.
         assert tuple(
             sum(f"FROM {table}" in sql for sql in statements)
             for table in ("projects", "conversations")
-        ) == ((7, 7) if transport == "http-missing" else (13, 7))
+        ) == (5, 7)
     assert not failed, receipt
     assert set(receipt) == {"object", "project_id", "id"}
     ticket = board.factory.tickets.get_ticket(board.target, receipt["id"])

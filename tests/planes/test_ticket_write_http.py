@@ -145,11 +145,11 @@ def plane(db_uri: str) -> Iterator[Any]:
         ("agent", "valid", 401),
         ("plane", None, 422),
         ("plane", "valid", 200),
-        ("plane", "edit", 200),
+        ("plane", "edit", 403),
         ("plane", "read", 403),
         ("plane", "admin", 200),
         ("plane", "project-edit", 200),
-        ("plane", "public-edit", 200),
+        ("plane", "public-edit", 403),
         ("plane", "no-grant", 403),
         ("plane", "intake-route", 403),
         ("plane", "intake-legacy", 403),
@@ -540,7 +540,7 @@ async def test_single_dispatch_and_safe_fallback(
 async def test_live_gate_preserves_local_actions(plane: Any, mode: str) -> None:
     factory = plane.board.factory
     assert factory.ticket_writes_enabled is False
-    plane.permissions.grant(MEMBER, plane.source.root_conversation_id, LEVEL_EDIT)
+    factory.grant_project(plane.project, MEMBER, LEVEL_EDIT, actor=OWNER)
     plane.board.conversations.set_labels(plane.source.id, {_TURN_ACTOR_LABEL: OWNER})
     plane.source = plane.board.conversations.get_conversation(plane.source.id)
     target = plane.board.project()

@@ -1870,6 +1870,8 @@ class ConversationStore(ABC):
         terminal_launch_args: list[str] | None = None,
         archived: bool | None = None,
         reported_model: str | None = None,
+        *,
+        label_keys: tuple[str, ...] | None = None,
     ) -> Conversation | None:
         """
         Update mutable fields on a conversation.
@@ -1925,10 +1927,17 @@ class ConversationStore(ABC):
         :param archived: New archived state. ``True`` archives
             (hides from the default listing), ``False`` unarchives,
             ``None`` leaves unchanged.
+        :param label_keys: Exact labels to include in the returned row, or all when ``None``.
         :returns: The updated :class:`Conversation`, or ``None``
             if the conversation does not exist.
         """
         ...
+
+    def archive_conversation_if_project(
+        self, conversation_id: str, *, expected_project_id: str
+    ) -> bool:
+        """Archive while the session still belongs to the expected project."""
+        raise NotImplementedError
 
     def archive_conversation_if_runner(
         self,
@@ -1971,11 +1980,14 @@ class ConversationStore(ABC):
         archived: bool | None = None,
         reported_model: str | None = None,
         label_updates: dict[str, str] | None = None,
+        *,
+        label_keys: tuple[str, ...] | None = None,
     ) -> ConversationUpdateResult | None:
         """Update a conversation and report requested model-setting changes.
 
         ``label_updates`` merges labels atomically with model and effort
-        settings; omitted labels remain unchanged.
+        settings; omitted labels remain unchanged. ``label_keys`` restricts the
+        returned labels without changing which labels are written.
 
         The returned change flags describe only the explicitly requested
         ``reasoning_effort`` and ``model_override`` updates. A request that
@@ -2353,11 +2365,27 @@ class ConversationStore(ABC):
         """Move one independent session into a nest, or detach it with ``None``."""
         raise NotImplementedError
 
-    def get_session_family(self, session_id: str) -> list[Conversation]:
-        """Return family members in stable creation order, including archived members."""
+    def get_session_family(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> list[Conversation]:
+        """Return members in stable order, with exact label keys or all when omitted."""
         raise NotImplementedError
 
-    def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:
+    def get_project_cleanup_family(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> list[Conversation]:
+        """Return surviving family members when project cleanup's source history is missing."""
+        if label_keys is None:
+            return self.get_session_family(session_id)
+        return self.get_session_family(session_id, label_keys=label_keys)
+
+    def get_session_family_placements(self, session_id: str) -> dict[str, str | None]:
+        """Return metadata project placements for a family, including missing history rows."""
+        return {member.id: member.project_id for member in self.get_session_family(session_id)}
+
+    def get_session_families(
+        self, family_ids: list[str], *, label_keys: tuple[str, ...] | None = None
+    ) -> dict[str, list[Conversation]]:
         """Batch-load bounded families in stable creation order, including archived members."""
         raise NotImplementedError
 
@@ -2370,6 +2398,11 @@ class ConversationStore(ABC):
         self,
         conversation_id: str,
         project_id: str | None,
+        *,
+        expected_project_id: str | None = None,
+        expected_family_placements: Mapping[str, str | None] | None = None,
+        protected_project_ids: Collection[str] | None = None,
+        require_archived: bool = False,
     ) -> bool:
         """
         File a conversation into a first-class project (or unfile it).
@@ -2379,8 +2412,12 @@ class ConversationStore(ABC):
 
         :param conversation_id: The conversation to update, e.g. ``"conv_abc"``.
         :param project_id: The project id to file under, or ``None`` to unfile.
+        :param expected_project_id: Required source project for every updated member.
+        :param expected_family_placements: Required family member and source placement snapshot.
+        :param protected_project_ids: Projects that cannot be entered or left by this move.
+        :param require_archived: Detach only if every member remains archived through commit.
         :returns: ``True`` if a metadata row was updated; ``False`` if the
-            conversation has no metadata row.
+            conversation has no matching metadata row. A changed family raises a conflict.
         """
 
     @abstractmethod

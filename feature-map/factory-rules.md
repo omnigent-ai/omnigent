@@ -7,6 +7,11 @@ Only project owners can edit **Approvals**.
 
 ## Sub-features
 
+- `session-project-share`: a Factory session's **Project Share** link opens its
+  project's sharing dialog through `share=open`. Project Viewer access still permits
+  reading role sessions. Existing sessions cannot move into or out of a live Factory
+  project; create the session in its intended project instead.
+
 - `navigation`: `tab=rules` selects Config. Its seven sections are Mandate (the
   default), Stages, Ticket kinds, Approvals, Agent teams, Ownership & access, and Advanced. The
   `rules_section` values are `mandate`, `stages`, `kinds`, `approvals`, `team`, `people`, and

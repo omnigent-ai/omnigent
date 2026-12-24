@@ -374,6 +374,7 @@ class _ProjectReader:
     """Reads a project by id in the current workspace, whoever owns it."""
 
     def __init__(self, storage_location: str) -> None:
+        self._storage_location = storage_location
         self._session = make_named_managed_session_maker(
             get_or_create_engine(storage_location), query_name_prefix="omnigent.factory.runtime"
         )
@@ -382,9 +383,14 @@ class _ProjectReader:
         parsed = parse_id(project_id)
         if parsed is None:
             return None
-        with self._session("select_factory_project") as session:
-            row = session.get(SqlProject, (current_workspace_id(), parsed))
-            return project_entity(row) if row is not None else None
+        from omnigent.server.session_sharing import session_policy_project
+
+        def load() -> Project | None:
+            with self._session("select_factory_project") as session:
+                row = session.get(SqlProject, (current_workspace_id(), parsed))
+                return project_entity(row) if row is not None else None
+
+        return session_policy_project(self._storage_location, parsed, load)
 
 
 IDENTITY_START_TIMEOUT_SECONDS = 300
@@ -818,15 +824,22 @@ class FactoryRuntime:
         self, label_keys: tuple[str, ...], *, active_projects: Sequence[Project] = ()
     ) -> Iterator[None]:
         """Project session reads and reuse ownership and already-active projects per operation."""
-        reads = _SessionReads(self, label_keys)
-        reads.active_projects.update(
-            ((current_workspace_id(), project.id), project) for project in active_projects
+        from omnigent.server.session_sharing import (
+            project_policy_read_scope,
+            remember_active_session_projects,
         )
-        token = _SESSION_READS.set(reads)
-        try:
-            yield
-        finally:
-            _SESSION_READS.reset(token)
+
+        with project_policy_read_scope():
+            remember_active_session_projects(self._storage_location, active_projects)
+            reads = _SessionReads(self, label_keys)
+            reads.active_projects.update(
+                ((current_workspace_id(), project.id), project) for project in active_projects
+            )
+            token = _SESSION_READS.set(reads)
+            try:
+                yield
+            finally:
+                _SESSION_READS.reset(token)
 
     def session_conversation(
         self, session_id: str, *, label_keys: tuple[str, ...] | None = None
@@ -1043,7 +1056,17 @@ class FactoryRuntime:
         parsed = parse_id(project_id)
         if parsed is None:
             return False
-        turned_on = project is not None and self.project_active(project)
+        from omnigent.server.session_sharing import (
+            project_activity,
+            remember_session_policy_project,
+        )
+
+        remember_session_policy_project(self._storage_location, parsed, project)
+        turned_on = (
+            project is not None
+            and self.enabled_for(project.user_id)
+            and project_activity(self._storage_location, project, self.project_active)
+        )
         owner_id = project.user_id if project is not None else None
         key = (current_workspace_id(), parsed)
         with self._lock:
@@ -2004,11 +2027,17 @@ class FactoryRuntime:
         )
         for key in known:
             wanted.pop(key)
-        for chunk in batched(wanted, MAX_LEVELS_BATCH):
-            projects.update(self._project_store.get_for_access(chunk))
+        from omnigent.server.session_sharing import project_activity, session_policy_projects
+
+        projects.update(session_policy_projects(self._project_store, list(wanted)))
         return {
             **known,
-            **{key: project for key, project in projects.items() if self.project_active(project)},
+            **{
+                key: project
+                for key, project in projects.items()
+                if self.enabled_for(project.user_id)
+                and project_activity(self._storage_location, project, self.project_active)
+            },
         }
 
     def _session_projects(

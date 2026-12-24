@@ -212,6 +212,10 @@ async def test_launch_records_exhausted_instruction_reads_after_runner_acceptanc
     launch: str,
 ) -> None:
     # Every launch path persists its notice only after the runner accepts initialization.
+    from sqlalchemy import event
+
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.factory import instructions as factory_instructions
     from omnigent.factory.instructions import FactoryInstructionsProvider
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -261,18 +265,19 @@ async def test_launch_records_exhausted_instruction_reads_after_runner_acceptanc
         assert sessions.set_runner_id(parent_id, RUNNER)
 
     attempts = 0
-    identities = factory.settings._identities
-    identity_exists = identities.identity_exists
 
-    def unavailable_identity(project_id: str, identity_id: str) -> bool:
+    def unavailable_identity(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
         nonlocal attempts
-        attempts += 1
-        # Fail the launch read after the project refresh established its owner.
-        if attempts % 2 == 0:
+        # Fail the instruction read after its owner is resolved, regardless of cached reads.
+        if (
+            "FROM project_identities" in statement
+            and factory_instructions._notice_owner.get() is not None
+        ):
+            attempts += 1
             raise ConnectionError("The identity store is temporarily unavailable")
-        return identity_exists(project_id, identity_id)
 
-    monkeypatch.setattr(identities, "identity_exists", unavailable_identity)
+    database = get_or_create_engine(db_uri)
+    event.listen(database, "before_cursor_execute", unavailable_identity)
     monkeypatch.setattr(session_instructions, "_providers", [FactoryInstructionsProvider(factory)])
     elapsed = 0.0
 
@@ -327,7 +332,10 @@ async def test_launch_records_exhausted_instruction_reads_after_runner_acceptanc
         assert len(notices) == 1
     finally:
         release.set()
-        await pending
-        await project_create_app.state.runner_session_initializer.shutdown()
-        await runner.aclose()
-        factory.close()
+        try:
+            await pending
+        finally:
+            event.remove(database, "before_cursor_execute", unavailable_identity)
+            await project_create_app.state.runner_session_initializer.shutdown()
+            await runner.aclose()
+            factory.close()

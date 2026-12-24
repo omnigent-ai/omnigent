@@ -21,6 +21,7 @@ from omnigent.entities import NewConversationItem
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, ROUTER_SETTING
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.role_launch import ROLE_APPROVAL_REQUIRED_LABEL_KEY
+from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.tools import FactoryTools
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.runner import create_runner_app, pending_approvals
@@ -30,6 +31,7 @@ from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runtime import pending_elicitations, pending_inputs, session_stream
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
 from omnigent.server.auth import LEVEL_READ, SharingMode
+from omnigent.server.permissions import project_session_access_scope
 from omnigent.server.routes._sessions.common import _interrupt_fenced_sessions
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.sharing_settings import write_sharing_mode_override
@@ -41,6 +43,7 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_SOURCE_LABEL_KEY,
 )
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.runner.test_routing import _FakeWebSocket
@@ -58,17 +61,28 @@ from tests.server.routes.test_factory_identity_sessions import (
 from tests.server.routes.test_factory_routes import _project
 from tests.server.test_factory_beta_slack_link import _sql_hook
 from tests.server.test_factory_tools import _rpc, _session_of, _with_tools
-from tests.server.test_project_access_provider import BOB, _seed_session
+from tests.server.test_project_access_provider import ALICE, BOB, _seed_session
 
 pytestmark = pytest.mark.asyncio
 
 
 async def _board(
-    make_client: Any, db_uri: str, *, configured_router: bool = False, ask: bool = False
+    make_client: Any,
+    db_uri: str,
+    *,
+    configured_router: bool = False,
+    ask: bool = False,
+    project_viewer: bool = False,
 ):
     client = make_client("factory")
     _with_tools(client, db_uri)
-    project, role = await _project_with_identity(client, db_uri, factory_on=True)
+    if project_viewer:
+        project, role = await _project_with_identity(client, db_uri, factory_on=True, owner=BOB)
+        owner_project = SqlAlchemyProjectStore(db_uri).get(project, user_id=BOB)
+        assert owner_project is not None
+        SqlProjectShareProvider(db_uri).grant(owner_project, ALICE, LEVEL_READ, actor=BOB)
+    else:
+        project, role = await _project_with_identity(client, db_uri, factory_on=True)
     app = client._transport.app
     if ask:
         agent = await create_test_agent(
@@ -195,6 +209,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
         db_uri,
         configured_router=state == "configured-router",
         ask=state.startswith(("remote", "ask-")),
+        project_viewer=state == "remote-read-only",
     )
     app = client._transport.app
     remote = state.startswith("remote")
@@ -383,6 +398,8 @@ async def test_lead_interrupt_matches_a_persons_stop(
 
             for as_tool in (True,) if no_stop else (False, True):
                 target, _ = _session_of(_agent_in(db_uri, project))
+                if state == "remote-read-only":
+                    assert app.state.permission_store.revoke(ALICE, target)
                 if remote:
                     store.set_host_id(target, host_id, workspace="/work/target")
                 parent_id = None
@@ -422,12 +439,13 @@ async def test_lead_interrupt_matches_a_persons_stop(
                     monkeypatch.setenv(
                         "OMNIGENT_ADMIN_CREDENTIALS_PATH", str(tmp_path / "admin-credentials")
                     )
-                    write_sharing_mode_override(SharingMode.OFF)
                     if state == "remote-read-only":
-                        app.state.permission_store.grant(
-                            HEADERS["X-Forwarded-Email"], target, LEVEL_READ
-                        )
+                        write_sharing_mode_override(SharingMode.ON)
+                        active_project = app.state.factory.project(project)
+                        assert active_project is not None
+                        assert app.state.factory.project_level(active_project, ALICE) == LEVEL_READ
                     else:
+                        write_sharing_mode_override(SharingMode.OFF)
                         assert app.state.permission_store.revoke(
                             HEADERS["X-Forwarded-Email"], target
                         )
@@ -466,13 +484,17 @@ async def test_lead_interrupt_matches_a_persons_stop(
                             store.set_labels(source, {CREATED_BY_SESSION_LABEL_KEY: creator})
                             conversation = store.get_conversation(source, label_keys=())
                             # The previous Stop's background writes may still be reading.
-                            with recorded_statements(db_uri, own_work_only=True) as statements:
-                                error = await FactoryTools(app.state.factory).preflight_interrupt(
-                                    conversation,
-                                    {"session_id": target},
-                                    {"run_as": HEADERS["X-Forwarded-Email"]},
-                                    request,
-                                )
+                            # A direct preflight call needs the HTTP route's Factory ACL scope.
+                            with project_session_access_scope(app.state.factory):
+                                with recorded_statements(db_uri, own_work_only=True) as statements:
+                                    error = await FactoryTools(
+                                        app.state.factory
+                                    ).preflight_interrupt(
+                                        conversation,
+                                        {"session_id": target},
+                                        {"run_as": HEADERS["X-Forwarded-Email"]},
+                                        request,
+                                    )
                             assert refusal_message in error
                             if state in ("remote-read-denied", "remote-read-only"):
                                 assert error in local.text

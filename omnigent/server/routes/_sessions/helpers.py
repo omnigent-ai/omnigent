@@ -7522,7 +7522,12 @@ def _runner_rebind_signal(session_id: str) -> Iterator[asyncio.Event]:
 _OWNERSHIP_ANCESTOR_LOOKUP_LIMIT = 16
 
 
-async def _owns_host_runner(conv: Conversation, conversation_store: ConversationStore) -> bool:
+async def _owns_host_runner(
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    *,
+    label_keys: tuple[str, ...] | None = None,
+) -> bool:
     """
     Whether ``conv`` owns the host runner it is bound to.
 
@@ -7550,7 +7555,14 @@ async def _owns_host_runner(conv: Conversation, conversation_store: Conversation
             break
         visited.add(ancestor_id)
         try:
-            ancestor = await asyncio.to_thread(conversation_store.get_conversation, ancestor_id)
+            if label_keys is None:
+                ancestor = await asyncio.to_thread(
+                    conversation_store.get_conversation, ancestor_id
+                )
+            else:
+                ancestor = await asyncio.to_thread(
+                    conversation_store.get_conversation, ancestor_id, label_keys=label_keys
+                )
         except Exception:  # noqa: BLE001
             _logger.warning(
                 "Runner ownership check for %s could not read ancestor %s; leaving the runner up",
@@ -9693,10 +9705,16 @@ async def _stop_session_via_runner_impl(
     from omnigent.runtime import get_runner_client
 
     if conversation is None:
-        runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
+        runner_client = await _get_runner_client(
+            session_id, runner_router, for_control=True, label_keys=ROUTING_LABEL_KEYS
+        )
     else:
         runner_client = await _get_runner_client(
-            session_id, runner_router, conversation=conversation, for_control=True
+            session_id,
+            runner_router,
+            conversation=conversation,
+            for_control=True,
+            label_keys=ROUTING_LABEL_KEYS,
         )
     if runner_client is None and conversation is None:
         runner_client = cast("httpx.AsyncClient | None", get_runner_client())
@@ -9738,6 +9756,7 @@ async def _stop_session_host_runner(
     host_registry: Any,
     *,
     expect_already_stopped: bool = False,
+    accept_unknown: bool = True,
     attempt: _HostRunnerStopAttempt | None = None,
 ) -> bool:
     """
@@ -9776,10 +9795,10 @@ async def _stop_session_host_runner(
     :param host_registry: The :class:`HostRegistry` tracking live host
         tunnels on this replica, or ``None`` when host support is not wired
         (in-process / test setups without a host tunnel).
-    :param expect_already_stopped: Log a host-reported ``failed`` at debug
-        instead of warning, for callers that race another reaper for the same
-        runner (the relaunch belt: see
-        :func:`_spawn_superseded_runner_stop`). Delivery failures still warn.
+    :param expect_already_stopped: Accept the host's exact unknown-runner error
+        as success and log other host-reported failures at debug. Delivery
+        failures still warn.
+    :param accept_unknown: Accept an exact unknown-runner response when requested.
     :param attempt: Optional caller-owned progress record that survives cancellation.
     :returns: ``True`` after a successful acknowledgement; ``False`` for an
         unavailable host, rejected send, timeout, or host-reported failure.
@@ -9839,6 +9858,12 @@ async def _stop_session_host_runner(
     finally:
         conn.pending_stops.pop(request_id, None)
     if result.get("status") == "failed":
+        if (
+            expect_already_stopped
+            and accept_unknown
+            and result.get("error") == f"unknown runner: {runner_id}"
+        ):
+            return True
         if attempt is not None:
             attempt.rejected = True
         # An unknown runner means someone already reaped it. Expected for the
@@ -9853,7 +9878,7 @@ async def _stop_session_host_runner(
             extra={"session_id": session_id},
         )
         return False
-    return True
+    return result.get("status") == "stopped"
 
 
 def _build_new_item(

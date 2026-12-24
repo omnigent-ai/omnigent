@@ -206,6 +206,7 @@ def _build_app(
     provider: ProjectAccessProvider | None,
     features: str | FeatureFlags = "",
     *,
+    conversation_store: SqlAlchemyConversationStore | None = None,
     project_store: SqlAlchemyProjectStore | None = None,
     plane: str | None = None,
     scheduled_task_store: Any = None,
@@ -218,7 +219,7 @@ def _build_app(
         ticket_activity_peer=ticket_activity_peer,
         agent_store=SqlAlchemyAgentStore(db_uri),
         file_store=SqlAlchemyFileStore(db_uri),
-        conversation_store=SqlAlchemyConversationStore(db_uri),
+        conversation_store=conversation_store or SqlAlchemyConversationStore(db_uri),
         artifact_store=artifacts,
         agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
         project_store=None

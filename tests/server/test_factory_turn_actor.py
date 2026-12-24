@@ -190,7 +190,12 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
         "different-author-child-access-check-cost",
     }:
         permissions.ensure_user(opener_author)
-        permissions.grant(opener_author, parent_id or session_id, LEVEL_EDIT)
+        from omnigent.factory.share_provider import SqlProjectShareProvider
+        from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+        project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+        assert project is not None
+        SqlProjectShareProvider(db_uri).grant(project, opener_author, LEVEL_EDIT, actor=ALICE)
     forwarded_item_ids: list[str] = []
 
     def accept(request: httpx.Request) -> httpx.Response:
@@ -279,7 +284,7 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             )
             assert not failed, before_events
             assert before_events["data"][0]["user_id"] == opener_author
-            permissions.revoke(opener_author, session_id)
+            SqlProjectShareProvider(db_uri).revoke(project, opener_author, actor=ALICE)
         elif case == "missing-item":
             with store._session("test_setup") as session:
                 session.execute(
@@ -548,7 +553,11 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             assert events["data"][-1]["session_id"] == session_id
         if baseline_reads is not None:
             reads = [sql for sql in statements if sql.startswith("SELECT")]
-            extra_reads = 1 if case == "access-check-cost" else 3
+            # Project authorization adds the public fallback, grant lookup and Lead witness.
+            extra_reads = 1 if case == "access-check-cost" else 6
+            assert sum("FROM projects" in sql for sql in reads) == sum(
+                "FROM projects" in sql for sql in baseline
+            )
             admin_reads = sum("FROM users" in sql for sql in reads) - sum(
                 "FROM users" in sql for sql in baseline
             )
@@ -894,7 +903,14 @@ async def test_the_home_space_tool_acts_only_on_proof_the_owner_opened_the_turn(
     permissions = SqlAlchemyPermissionStore(db_uri)
     if editor_opened or case == "owner-opened-shared-session":
         permissions.ensure_user("editor@example.com")
-        permissions.grant("editor@example.com", session_id, LEVEL_EDIT)
+        from omnigent.factory.share_provider import SqlProjectShareProvider
+        from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+        project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+        assert project is not None
+        SqlProjectShareProvider(db_uri).grant(
+            project, "editor@example.com", LEVEL_EDIT, actor=ALICE
+        )
     store = SqlAlchemyConversationStore(db_uri)
     conversation = store.get_conversation(session_id)
     assert conversation is not None
@@ -936,7 +952,7 @@ async def test_the_home_space_tool_acts_only_on_proof_the_owner_opened_the_turn(
             factory=None,
         )
     if "grant-revoked" in case:
-        permissions.revoke("editor@example.com", session_id)
+        SqlProjectShareProvider(db_uri).revoke(project, "editor@example.com", actor=ALICE)
     called = await client.post(
         endpoint,
         headers={

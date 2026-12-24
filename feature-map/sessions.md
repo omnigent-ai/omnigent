@@ -9,6 +9,19 @@ the header menu), and each place is a separate entry point.
 
 ## Sub-features
 
+- `factory-project-sharing`: a session governed by a live Factory project's ACL offers
+  **Project Share** in its header and menu. Session Share commands are hidden, and
+  opening its sharing dialog shows **Project access** with a Project Share link.
+  Execution children follow their root's project, including children with no filing.
+  The project summary must affirm `sessions_follow_project_acl`; `factory_enabled`
+  alone (including older servers) keeps ordinary Share. A child uses its governing
+  project only when its parent chain is already cached; otherwise Share stays visible
+  and the server provides project-sharing guidance on refusal. No reads start for this UI check.
+  Existing session grants are retained and count again when the owner's live Factory
+  flag or the project's Factory setting turns off. When some owners enable Factory,
+  filtering another owner's legacy grant may read its project by primary key before
+  discovering that owner's flag is off. Missing governing roots are read in batches of 200.
+
 - `siblings`: **Add nested agent** creates a private, fresh conversation in the
   same sidebar family. Its composer follows the server's Add Agent destination
   policy and offers only the clicked member's ephemeral host among existing
@@ -573,9 +586,9 @@ the header menu), and each place is a separate entry point.
   canonical Factory role rows show their project as information and hide direct
   project/nest reassignment in the header, sidebar, drag actions, bulk filing and
   session palette. Rename, pin and reorder remain available. Factory off restores
-  the normal actions. This is a UI convenience: an ordinary nest representative
-  can still file its whole family, including a hidden role member; API and CLI
-  filing rules are unchanged.
+  the normal actions. The server also refuses moves into or out of a Factory
+  project, including through a family representative. The project owner can
+  archive and unfile its members when deleting the project.
   `omnigent claude|codex --project NAME` files a new native session at creation,
   creating the project if missing and keeping the launch directory as workspace.
 - `project-create-run-on`: New project's **Run on** picks a connected host or a
@@ -1388,8 +1401,23 @@ same toasts. Delete project
 archives every session in the folder; when any of them has an agent working,
 awaiting approval, or running background work, the dialog says how many and
 that deleting stops them, then asks again with Delete anyway.
+For Factory projects the preview includes collaborators' sessions; an incomplete
+preview stops deletion, and an unavailable status or older server asks for
+confirmation without claiming a count. Activity is a snapshot and can change
+after the final check.
 For a Factory project with tickets, it also asks before permanently removing tickets
-and their activity. Both confirmations precede any session changes. After sessions
+and their activity. Both confirmations precede any session changes. For an active
+Factory project, the project owner's confirmation archives and unfiles every
+member's sessions in bounded batches and stops their runners. When a family
+runs on several hosts, cleanup continues on the corresponding servers before
+the family leaves the project. Clients preview and confirm, repeat session cleanup
+until no members remain, then DELETE the empty project. An older client that sends
+only project DELETE receives a conflict with `cleanup_code="members_remaining"`
+and must upgrade and run cleanup. DELETE never archives, unfiles or stops sessions,
+and never contacts hosts. A refusal leaves sessions and runners unchanged.
+Completed work is retained between cleanup passes; a family is unfiled only after
+all its members are archived and their runner teardown is acknowledged. A session moved to
+another project during cleanup is not archived by that cleanup. After sessions
 are archived, ticket cleanup reports progress in bounded batches; an error keeps
 the dialog open for retry. Cancelling before cleanup starts leaves data unchanged;
 closing after a partial failure keeps the changes already completed.
@@ -2080,6 +2108,11 @@ feature overrides cannot enable unavailable ticket routes.
   `tests/e2e_ui/sessions/test_header_move_to_project.py::test_header_folder_tag_moves_session_into_existing_project`.
   Repeat from the header menu's Add to project by hand and expect the row to
   regroup under that project.
+- **`project`, Factory deletion and older clients:**
+  `tests/server/test_factory_access.py::test_factory_project_session_cleanup_and_delete`
+  covers the current cleanup flow; `tests/server/test_factory_access.py::test_legacy_project_delete_refuses_remaining_members_without_changes`
+  covers the legacy DELETE refusal without session or runner changes. `tests/server/test_project_cleanup_label_budget.py` checks
+  bounded label reads, routing, and refusal to archive a session moved during cleanup.
 - **`siblings`, moving existing sessions:** use an owned active session and nest.
   Drag into the nest, then onto **Remove from nest** in the footer. Repeat through
   the sidebar kebab and right-click **Move session → Nests**, search by a nest or
@@ -2705,6 +2738,14 @@ its discoverability.
 
 ## Gotchas
 
+- Nonempty Factory projects require a client that previews, confirms and runs bounded
+  session cleanup before DELETE. Cleanup follows the owning host's replica through
+  replay-safe routing refusals; work is never queued for host heartbeats. Older
+  replicas keep their existing behavior, and cleanup needs no additional schema or
+  background gate. With Factory off, deletion follows the existing non-Factory path.
+  Cleanup reads only the labels needed for routing, teardown and matching event triggers.
+  Ordinary moves, including the legacy archive-and-unfile PATCH, cannot cross a
+  Factory project's boundary.
 - UI flag overrides require a known server identity and reported flags. Turning
   QuickPick off suspends the other overrides and hides the header flag. The flag
   is also absent where the app header is hidden, including the desktop terminal

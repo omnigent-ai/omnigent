@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import httpx
 import pytest
 
-from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.server.routes.usage import (
     _build_usage_report,
     _day_offset,
@@ -14,6 +17,7 @@ from omnigent.server.routes.usage import (
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
 _DAY = 86_400
 # Agent ids are stored as 16-byte uuids, so tests use a valid 32-char hex id.
@@ -260,3 +264,83 @@ def test_sum_daily_cost_range(db_uri: str) -> None:
     assert store.sum_daily_cost("alice", "0000-00-00") == 7.0  # all-time
     assert store.sum_daily_cost("alice", "2026-08-01") == 0.0  # nothing in range
     assert store.sum_daily_cost("nobody", "0000-00-00") == 0.0
+
+
+@pytest.mark.asyncio
+async def test_usage_applies_live_factory_access_before_loading_session_costs(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    from tests.server.test_factory_access import (
+        AS_ALICE,
+        AS_BOB,
+        _app,
+        _client,
+        _file,
+        _set_opt_in,
+        _shares,
+    )
+    from tests.server.test_project_access_provider import ALICE, BOB, _seed_session
+
+    app, _provider = _app(db_uri, tmp_path, "factory")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    sessions: dict[str, float] = {}
+
+    async def seed_project_session(
+        client: httpx.AsyncClient,
+        *,
+        name: str,
+        cost: float,
+        shared: bool,
+    ) -> tuple[str, str]:
+        session_id = _seed_session(db_uri, ALICE)
+        created = await client.post("/v1/projects", json={"name": name}, headers=AS_ALICE)
+        assert created.status_code == 200, created.text
+        project_id = created.json()["id"]
+        await _file(client, session_id, project_id)
+        _set_opt_in(db_uri, project_id, enabled=True)
+        if shared:
+            _shares(db_uri, project_id, LEVEL_READ)
+        # These are deliberately stale session-level grants. Live Factory project
+        # policy decides whether they remain effective once a project is active.
+        permissions.grant(BOB, session_id, LEVEL_READ)
+        conversations.set_session_usage(session_id, {"total_cost_usd": cost})
+        sessions[session_id] = cost
+        return session_id, project_id
+
+    try:
+        async with _client(app) as client:
+            shared, _shared_project = await seed_project_session(
+                client,
+                name="Shared board",
+                cost=1.25,
+                shared=True,
+            )
+            unshared, unshared_project = await seed_project_session(
+                client,
+                name="Unshared board",
+                cost=2.5,
+                shared=False,
+            )
+
+            bob_report = (await client.get("/v1/usage", headers=AS_BOB)).json()
+            alice_report = (await client.get("/v1/usage", headers=AS_ALICE)).json()
+            _set_opt_in(db_uri, unshared_project, enabled=False)
+            bob_report_after_opt_out = (await client.get("/v1/usage", headers=AS_BOB)).json()
+
+        assert {session["id"] for session in bob_report["sessions"]} == {shared}
+        assert {session["id"] for session in alice_report["sessions"]} == {
+            shared,
+            unshared,
+        }
+        assert {session["id"]: session["cost_usd"] for session in bob_report["sessions"]} == {
+            shared: sessions[shared],
+        }
+        assert {session["id"] for session in bob_report_after_opt_out["sessions"]} == {
+            shared,
+            unshared,
+        }
+    finally:
+        app.state.factory.close()

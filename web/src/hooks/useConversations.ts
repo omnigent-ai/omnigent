@@ -87,6 +87,9 @@ import {
   deleteProject as apiDeleteProject,
   deleteProjectTickets,
   clearProjectTickets,
+  cleanupProjectSessions,
+  previewProjectSessionCleanup,
+  type ProjectSessionCleanupBudget,
   getProject as apiGetProject,
   listProjects as apiListProjects,
   type ProjectConfig,
@@ -2776,8 +2779,11 @@ export function useAutomationsEnabled(): boolean {
 export interface ProjectSummary {
   id: string;
   name: string;
-  /** Whether the project's config enables Factory; absent from older servers. */
+  /** Whether Factory is enabled for the project. Older servers also return this. */
   factory_enabled?: boolean;
+  sessions_follow_project_acl?: boolean;
+  /** Whether Factory session cleanup is available; absent on older servers. */
+  project_sessions_cleanup?: boolean;
   /** Chosen emoji icon (a unicode grapheme), or null/absent for the default
       folder glyph. Sourced from the project's `config.icon`. */
   icon?: string | null;
@@ -3342,10 +3348,15 @@ async function archiveAndUnfileConversation(id: string): Promise<Conversation> {
 
 export type DeleteProjectResult =
   | { status: "deleted"; succeeded: string[]; failed: string[] }
-  | { status: "needs_running_confirmation"; runningCount: number }
+  | {
+      status: "needs_running_confirmation";
+      runningCount: number | "unknown";
+      partialCleanup?: boolean;
+    }
   | { status: "needs_ticket_confirmation"; ticketCount: number | "unknown" };
 
 /** Archive and unfile every member before deleting its project container.
+ * Factory servers with session cleanup handle members first; others use per-session PATCHes.
  * Running agents and Factory tickets require confirmation before any writes. */
 export function useDeleteProject() {
   const queryClient = useQueryClient();
@@ -3362,15 +3373,81 @@ export function useDeleteProject() {
       onTicketProgress?: (remaining: number) => void;
     }): Promise<DeleteProjectResult> => {
       const members = await fetchAllProjectSessions(name);
-      if (!stopRunning) {
-        const runningCount = members.filter(isSessionWorking).length;
-        if (runningCount > 0) return { status: "needs_running_confirmation", runningCount };
-      }
+      const project = queryClient
+        .getQueryData<ProjectSummary[]>(["projects"])
+        ?.find((p) => p.id === id);
+      const factoryCleanup =
+        project?.sessions_follow_project_acl === true && project.project_sessions_cleanup === true;
+      const checkRunning = async (partialCleanup = false): Promise<DeleteProjectResult | null> => {
+        if (stopRunning) return null;
+        const factoryRunningCount =
+          project?.sessions_follow_project_acl === true
+            ? await previewProjectSessionCleanup(id)
+            : 0;
+        const runningCount = Math.max(
+          members.filter(isSessionWorking).length,
+          typeof factoryRunningCount === "number" ? factoryRunningCount : 0,
+        );
+        if (
+          factoryRunningCount === "unknown" ||
+          (factoryRunningCount === "unsupported" && project?.sessions_follow_project_acl !== false)
+        )
+          return {
+            status: "needs_running_confirmation",
+            runningCount: "unknown",
+            ...(partialCleanup && { partialCleanup }),
+          };
+        if (runningCount > 0)
+          return {
+            status: "needs_running_confirmation",
+            runningCount,
+            ...(partialCleanup && { partialCleanup }),
+          };
+        return null;
+      };
+      const initialWarning = await checkRunning();
+      if (initialWarning !== null) return initialWarning;
       const preview = await deleteProjectTickets(id, true);
       if (!deleteTickets && preview && (preview.remaining === "unknown" || preview.remaining > 0)) {
         return { status: "needs_ticket_confirmation", ticketCount: preview.remaining };
       }
       const ids = members.map((member) => member.id);
+      let ticketsCleared = false;
+      const cleanupBudget: ProjectSessionCleanupBudget = { requests: 0 };
+      const beforeCleanup = await checkRunning();
+      if (beforeCleanup !== null) return beforeCleanup;
+      if (factoryCleanup && (await cleanupProjectSessions(id, cleanupBudget))) {
+        if (deleteTickets && preview.remaining !== "unknown" && preview.remaining > 0) {
+          await clearProjectTickets(id, onTicketProgress);
+          ticketsCleared = true;
+        }
+        let cleaned = true;
+        const beforeDelete = await checkRunning(true);
+        if (beforeDelete !== null) return beforeDelete;
+        try {
+          await apiDeleteProject(id);
+        } catch (error) {
+          if (
+            !(error instanceof ApiError) ||
+            error.status !== 409 ||
+            error.code !== "conflict" ||
+            error.errorFields.cleanup_code !== "members_remaining"
+          )
+            throw error;
+          const beforeRetry = await checkRunning(true);
+          if (beforeRetry !== null) return beforeRetry;
+          cleaned = await cleanupProjectSessions(id, cleanupBudget);
+          if (cleaned) {
+            const beforeFinalDelete = await checkRunning(true);
+            if (beforeFinalDelete !== null) return beforeFinalDelete;
+            await apiDeleteProject(id);
+          }
+        }
+        if (cleaned) {
+          for (const member of members) markConversationSeen(member.id, member.updated_at);
+          return { status: "deleted", succeeded: ids, failed: [] };
+        }
+      }
       const representatives = new Map(
         members
           .filter(
@@ -3410,16 +3487,23 @@ export function useDeleteProject() {
           total: ids.length,
         });
       }
-      if (deleteTickets && preview.remaining !== "unknown" && preview.remaining > 0) {
+      if (
+        deleteTickets &&
+        !ticketsCleared &&
+        preview.remaining !== "unknown" &&
+        preview.remaining > 0
+      ) {
         await clearProjectTickets(id, onTicketProgress);
       }
+      const beforeFinalDelete = await checkRunning(true);
+      if (beforeFinalDelete !== null) return beforeFinalDelete;
       await apiDeleteProject(id);
       return { status: "deleted", succeeded, failed };
     },
     onSettled: (result, _error, variables) => {
       // Nothing was written while the caller is still confirming.
       if (
-        result?.status === "needs_running_confirmation" ||
+        (result?.status === "needs_running_confirmation" && !result.partialCleanup) ||
         result?.status === "needs_ticket_confirmation"
       )
         return;

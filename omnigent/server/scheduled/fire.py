@@ -124,7 +124,7 @@ from omnigent.server.managed_hosts import (
     read_managed_repo_workspaces,
     read_provider_recovery_hint,
 )
-from omnigent.server.permissions import check_session_access
+from omnigent.server.permissions import check_session_access, project_session_access_scope
 from omnigent.server.proactive_agent import fire_skip_reason, is_proactive_task
 from omnigent.server.routes._session_create_validation import (
     validate_existing_host_workspace,
@@ -1038,6 +1038,7 @@ async def _run_fire(
             with (
                 account_authority_scope(task.user_id, task.account_generation),
                 host_owner_scope(task.user_id, task.account_generation),
+                project_session_access_scope(getattr(deps.app_state, "factory", None), fresh=True),
             ):
                 await _run_fire_for_task(
                     deps,
@@ -4726,6 +4727,11 @@ class ClaimedRunExecutor:
             self._deps, task, lease, registration_timeout_s=self._registration_timeout_s
         )
         async with contextlib.AsyncExitStack() as stack:
+            stack.enter_context(
+                project_session_access_scope(
+                    getattr(self._deps.app_state, "factory", None), fresh=True
+                )
+            )
             # Lets a failed startup tell whether its prompt was ever sent, so only an
             # unsent one is retried.
             progress_token = _PROMPT_SEND_PROGRESS.set(_PromptSendProgress(recorder.dispatching))

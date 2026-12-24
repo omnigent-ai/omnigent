@@ -66,6 +66,7 @@ from omnigent.server.schemas import (
     SandboxStatus,
     ServerStreamEvent,
 )
+from omnigent.server.session_live_state import session_status_cache as _session_status_cache
 from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL as _TURN_LEVEL_CAP_LABEL
 from omnigent.spec.types import (
     StateUpdate,
@@ -690,7 +691,6 @@ _SESSION_TURN_END_HISTORY_LIMIT = 8
 _status_intake_sequence = count(1)
 
 
-_session_status_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 _session_last_applied_intake: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
 # Intake of the latest applied running or waiting edge, changed status or not, so a new
 # turn that starts on a stale cached running is still seen as newer.

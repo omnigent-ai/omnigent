@@ -10798,7 +10798,9 @@ async def test_sys_session_share_maps_error_statuses(
     from omnigent.runner.tool_dispatch import execute_tool
 
     async def _server_handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(status_code, json={"detail": "x"})
+        return httpx.Response(
+            status_code, json={"error": {"code": "forbidden", "message": "Access denied"}}
+        )
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(_server_handler),
@@ -10815,6 +10817,7 @@ async def test_sys_session_share_maps_error_statuses(
     result = json.loads(output)
     assert result["error"] == expected_error
     assert result["session_id"] == "conv_x"
+    assert "detail" not in result
 
 
 @pytest.mark.asyncio

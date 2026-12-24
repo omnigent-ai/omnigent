@@ -8,10 +8,16 @@ plain values, not a request, so background paths can call them too.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Protocol
 
+from omnigent.db.db_models import current_workspace_id
+from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -24,6 +30,7 @@ from omnigent.server.auth import (
     workspace_sharing_blocked,
 )
 from omnigent.server.sharing_settings import PublicSharingMaxLevel
+from omnigent.stores.project_store import ProjectStore, factory_config_enabled
 
 _logger = logging.getLogger(__name__)
 
@@ -54,6 +61,183 @@ SPACE_GRANT_LEVELS_BY_MODE: dict[str, frozenset[int]] = {
     "space": frozenset({LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE}),
     "template": frozenset({LEVEL_SPACE_TEMPLATE}),
 }
+
+
+class FactorySessionPolicy(Protocol):
+    """The live, owner-specific Factory gate; policy reads never open sealed settings."""
+
+    def may_be_enabled(self) -> bool: ...
+
+    def enabled_for(self, owner_id: str | None) -> bool: ...
+
+
+@dataclass
+class _ProjectPolicyReads:
+    projects: dict[tuple[str, int, str], Project | None] = field(default_factory=dict)
+    active: dict[tuple[str, int, str], bool] = field(default_factory=dict)
+    lock: Any = field(default_factory=threading.RLock)
+
+
+_factory_policy: ContextVar[FactorySessionPolicy | None] = ContextVar(
+    "factory_session_policy", default=None
+)
+_project_policy_reads: ContextVar[_ProjectPolicyReads | None] = ContextVar(
+    "project_policy_reads", default=None
+)
+
+
+@contextmanager
+def factory_session_policy_scope(factory: FactorySessionPolicy | None) -> Iterator[None]:
+    """Supply the live gate without caching its answer across operations."""
+    token = _factory_policy.set(factory)
+    try:
+        yield
+    finally:
+        _factory_policy.reset(token)
+
+
+@contextmanager
+def project_policy_read_scope(*, fresh: bool = False) -> Iterator[None]:
+    """Share project facts within one authorization, list pull, or trigger event."""
+    if not fresh and _project_policy_reads.get() is not None:
+        yield
+        return
+    token = _project_policy_reads.set(_ProjectPolicyReads())
+    try:
+        yield
+    finally:
+        _project_policy_reads.reset(token)
+
+
+def factory_session_policy_enabled() -> bool:
+    """Whether any project can use Factory now, without a store read."""
+    factory = _factory_policy.get()
+    return factory is not None and factory.may_be_enabled()
+
+
+def project_uses_factory(project: Project) -> bool:
+    """Honor the owner's live flag and the project's plain Factory setting."""
+    factory = _factory_policy.get()
+    return (
+        factory is not None
+        and factory.may_be_enabled()
+        and factory.enabled_for(project.user_id)
+        and factory_config_enabled(project.config)
+    )
+
+
+def session_policy_project(
+    storage_location: str, project_id: str, load: Callable[[], Project | None]
+) -> Project | None:
+    """Reuse a primary-key row loaded by another project-policy consumer."""
+    reads = _project_policy_reads.get()
+    key = (storage_location, current_workspace_id(), project_id)
+    if reads is None:
+        return load()
+    with reads.lock:
+        if key not in reads.projects:
+            reads.projects[key] = load()
+        return reads.projects[key]
+
+
+def remember_session_policy_project(
+    storage_location: str, project_id: str, project: Project | None
+) -> None:
+    """Refresh facts when a write supplies a newer project row in this operation."""
+    reads = _project_policy_reads.get()
+    if reads is not None:
+        key = (storage_location, current_workspace_id(), project_id)
+        with reads.lock:
+            if reads.projects.get(key) != project:
+                reads.active.pop(key, None)
+            reads.projects[key] = project
+
+
+def remember_active_session_projects(storage_location: str, projects: Sequence[Project]) -> None:
+    """Seed facts from an authoritative, already-active project read."""
+    reads = _project_policy_reads.get()
+    if reads is not None:
+        with reads.lock:
+            for project in projects:
+                key = (storage_location, current_workspace_id(), project.id)
+                reads.projects[key] = project
+                reads.active[key] = True
+
+
+def session_policy_projects(
+    projects: ProjectStore, project_ids: Sequence[str]
+) -> dict[str, Project]:
+    """Read bounded project candidates once in the current operation, including misses."""
+    from itertools import batched
+
+    from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
+
+    reads = _project_policy_reads.get()
+    from contextlib import nullcontext
+
+    with reads.lock if reads is not None else nullcontext():
+        wanted = dict.fromkeys(project_ids)
+        known: dict[str, Project] = {}
+        if reads is not None:
+            for project_id in list(wanted):
+                key = (projects.storage_location, current_workspace_id(), project_id)
+                if key in reads.projects:
+                    project = reads.projects[key]
+                    if project is not None:
+                        known[project_id] = project
+                    wanted.pop(project_id)
+        for chunk in batched(wanted, MAX_LEVELS_BATCH):
+            found = projects.get_for_access(chunk)
+            known.update(found)
+            if reads is not None:
+                for project_id in chunk:
+                    reads.projects[
+                        (projects.storage_location, current_workspace_id(), project_id)
+                    ] = found.get(project_id)
+        return known
+
+
+def project_activity(
+    storage_location: str, project: Project, active: Callable[[Project], bool]
+) -> bool:
+    """Reuse the runtime's activity witness within this operation."""
+    reads = _project_policy_reads.get()
+    key = (storage_location, current_workspace_id(), project.id)
+    if reads is None:
+        return active(project)
+    with reads.lock:
+        if key not in reads.active:
+            reads.active[key] = active(project)
+        return reads.active[key]
+
+
+def factory_projects(storage_location: str, project_ids: list[str]) -> dict[str, Project]:
+    """Project facts governed by live Factory policy, read once per operation."""
+    if not project_ids or not factory_session_policy_enabled():
+        return {}
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    return {
+        project.id: project
+        for project in session_policy_projects(
+            SqlAlchemyProjectStore(storage_location), project_ids
+        ).values()
+        if project_uses_factory(project)
+    }
+
+
+def factory_project_ids(storage_location: str, project_ids: list[str]) -> set[str]:
+    """Projects governed by the live Factory policy, with one read per operation."""
+    return set(factory_projects(storage_location, project_ids))
+
+
+def require_session_share_allowed(storage_location: str, project_id: str | None) -> None:
+    """Refuse session grants in a Factory project; its project's Share manages access."""
+    if project_id and factory_project_ids(storage_location, [project_id]):
+        raise OmnigentError(
+            "This session gets access from its Factory project. Use the project's Share instead.",
+            code=ErrorCode.FORBIDDEN,
+        )
 
 
 def is_reserved_grantee(user_id: str) -> bool:

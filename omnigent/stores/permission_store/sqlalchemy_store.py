@@ -1263,21 +1263,40 @@ class SqlAlchemyPermissionStore(PermissionStore):
         user_id: str | None,
         conversation_id: str,
         required_level: int,
+        *,
+        project_id: str | None = None,
     ) -> bool:
-        """Check grant-level access. See base class for contract."""
+        """Check grant-level access, retaining project inheritance through the store seam."""
         if user_id is None:
             return False
-
         grant = self.get(user_id, conversation_id)
-        if grant is not None and grant.level >= required_level:
-            return True
-
-        public_grant = self.get(RESERVED_USER_PUBLIC, conversation_id)
-        public_level = effective_public_level(public_grant.level if public_grant else None)
-        if public_level is not None and public_level >= required_level:
-            return True
-
-        return False
+        user_level = grant.level if grant is not None else None
+        public_level = None
+        if user_level is None or user_level < required_level:
+            public_grant = self.get(RESERVED_USER_PUBLIC, conversation_id)
+            public_level = public_grant.level if public_grant is not None else None
+        if not any(
+            level is not None and level >= required_level
+            for level in (user_level, effective_public_level(public_level))
+        ):
+            return False
+        access = (
+            self.filter_session_access(
+                user_id,
+                conversation_id,
+                ResolvedAccess(False, user_level, public_level),
+                project_id=project_id,
+            )
+            if project_id is not None
+            else ResolvedAccess(False, user_level, public_level)
+        )
+        return any(
+            level is not None and level >= required_level
+            for level in (
+                access.user_grant_level,
+                effective_public_level(access.public_grant_level),
+            )
+        )
 
     def get_permission_level(
         self,

@@ -75,6 +75,7 @@ from omnigent.planes.session_harness import (
 )
 from omnigent.runtime import pending_elicitations
 from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
+from omnigent.server.session_sharing import project_policy_read_scope
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
@@ -467,11 +468,10 @@ async def _authorized_start_identity_session(
     attempt: dict[str, Any],
 ) -> dict[str, Any]:
     def is_live_router(*, refresh_project: bool = False) -> bool:
-        project = (
-            factory.project(caller.project.id, refresh_gate=False)
-            if refresh_project
-            else caller.project
-        )
+        project = caller.project
+        if refresh_project:
+            with project_policy_read_scope(fresh=True):
+                project = factory.project(caller.project.id, refresh_gate=False)
         if project is None:
             return False
         router_id = router_identity(factory, project)
@@ -590,6 +590,7 @@ async def _replace_identity_session(
     )
     actor = TurnActor(caller.user_id, caller.level_cap)
 
+    @project_policy_read_scope(fresh=True)
     def current_target() -> tuple[Any, ProjectIdentity, Conversation, Conversation | None]:
         if not factory.may_be_enabled() or not factory.enabled_for(caller.project.user_id):
             raise OmnigentError("Factory is no longer enabled", code=ErrorCode.FORBIDDEN)

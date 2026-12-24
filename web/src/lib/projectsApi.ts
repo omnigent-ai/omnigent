@@ -12,6 +12,8 @@
 
 import { authenticatedFetch } from "./identity";
 import { ApiError } from "./apiError";
+import { routingRefusal } from "./managerRouting";
+import { SLICE_KEY_HEADER } from "./routingKey";
 import { apiErrorFromResponse } from "./sessionsApi";
 
 /**
@@ -198,18 +200,129 @@ export async function updateProjectConfig(id: string, config: ProjectConfig): Pr
   return (await res.json()) as Project;
 }
 
-/**
- * Delete a project. Only the container is removed; member sessions are kept
- * (never cascade-deleted). Their `project_id` is left dangling server-side, but
- * the dual-read listing joins against the (now-absent) project, so they surface
- * as unfiled. Returns 404 if not found / not owned.
- */
+/** Delete the container. A members_remaining refusal leaves sessions untouched.
+ * Callers preview and confirm before cleanupProjectSessions, then retry DELETE. */
 export async function deleteProject(id: string): Promise<void> {
   const res = await authenticatedFetch(`/v1/projects/${encodeURIComponent(id)}`, {
     method: "DELETE",
     retryRateLimited: true,
   });
-  if (!res.ok) throw new Error(await readError(res));
+  if (!res.ok) throw await apiErrorFromResponse(res);
+}
+
+export interface ProjectSessionCleanupBudget {
+  requests: number;
+}
+
+/** Count working Factory members; distinguish older servers from Factory-off projects. */
+export async function previewProjectSessionCleanup(
+  id: string,
+): Promise<number | "unknown" | "unsupported" | null> {
+  let after: string | undefined;
+  let working = 0;
+  let uncertain = false;
+  for (let page = 0; page < 20; page++) {
+    const query = after ? `?after=${encodeURIComponent(after)}` : "";
+    // Each cursor comes from the preceding page.
+    // oxlint-disable-next-line no-await-in-loop
+    const response = await authenticatedFetch(
+      `/v1/projects/${encodeURIComponent(id)}/sessions:cleanup-preview${query}`,
+    );
+    if (response.status === 404 || response.status === 405) return "unsupported";
+    if (!response.ok) {
+      // oxlint-disable-next-line no-await-in-loop
+      const error = await apiErrorFromResponse(response);
+      if (error.status === 409 && error.errorFields.cleanup_code === "factory_off") return null;
+      throw error;
+    }
+    // oxlint-disable-next-line no-await-in-loop
+    const progress = (await response.json()) as {
+      working?: unknown;
+      uncertain?: unknown;
+      next_after?: unknown;
+    };
+    if (
+      typeof progress.working !== "number" ||
+      !Number.isSafeInteger(progress.working) ||
+      progress.working < 0 ||
+      typeof progress.uncertain !== "boolean" ||
+      (progress.next_after !== null &&
+        (typeof progress.next_after !== "string" ||
+          !progress.next_after ||
+          progress.next_after <= (after ?? "")))
+    )
+      throw new Error("Invalid session cleanup preview.");
+    working += progress.working;
+    uncertain ||= progress.uncertain;
+    if (progress.next_after === null) return uncertain ? "unknown" : working;
+    after = progress.next_after as string;
+  }
+  throw new Error("Session cleanup preview is incomplete. Retry deleting the project.");
+}
+
+/** Clean up Factory sessions; false asks the caller to use session PATCHes. */
+export async function cleanupProjectSessions(
+  id: string,
+  budget: ProjectSessionCleanupBudget = { requests: 0 },
+): Promise<boolean> {
+  let sliceKey: string | undefined;
+  const routesTried = new Set<string>();
+  while (budget.requests < CLEANUP_REQUESTS_PER_CLICK) {
+    if (budget.requests > 0) {
+      // oxlint-disable-next-line no-await-in-loop
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 250 * budget.requests);
+      });
+    }
+    budget.requests++;
+    // Every batch must commit before another request can resume it.
+    // oxlint-disable-next-line no-await-in-loop
+    const res = await authenticatedFetch(
+      `/v1/projects/${encodeURIComponent(id)}/sessions:cleanup`,
+      {
+        method: "POST",
+        headers: sliceKey === undefined ? undefined : { [SLICE_KEY_HEADER]: sliceKey },
+        retryRouting: false,
+        retryRateLimited: true,
+      },
+    );
+    if (!res.ok) {
+      // A host can move between batches. Replay only a refusal issued before any writes.
+      // oxlint-disable-next-line no-await-in-loop
+      const refusal = await routingRefusal(res, true);
+      if (refusal !== null) {
+        const nextKey = refusal.slice_key ?? "";
+        if (nextKey === sliceKey || routesTried.has(nextKey))
+          throw new Error("The session host changed. Retry deleting the project to continue.");
+        routesTried.add(nextKey);
+        sliceKey = nextKey;
+        continue;
+      }
+      // oxlint-disable-next-line no-await-in-loop
+      const error = await apiErrorFromResponse(res);
+      if (
+        error.status === 409 &&
+        error.errorFields.cleanup_code === "partly_completed" &&
+        error.retryable === true
+      )
+        continue;
+      if (
+        error.status === 404 ||
+        (error.status === 409 &&
+          error.code === "conflict" &&
+          error.errorFields.cleanup_code === "factory_off")
+      )
+        return false;
+      throw error;
+    }
+    // oxlint-disable-next-line no-await-in-loop
+    const progress = (await res.json()) as { remaining?: unknown };
+    if (typeof progress.remaining !== "boolean")
+      throw new Error("Invalid session cleanup response.");
+    if (!progress.remaining) return true;
+    routesTried.clear();
+  }
+  throw new Error("Session cleanup is incomplete. Retry deleting the project to continue.");
 }
 
 export interface TicketDeletionProgress {
@@ -260,8 +373,8 @@ export async function deleteProjectTickets(
   return progress;
 }
 
-// Each request removes up to 5,000 rows (25 batches of 200), so one click clears up to
-// 50,000 rows. Larger boards need another click.
+// Bound member and ticket cleanup requests per click. Ticket requests remove up to
+// 5,000 rows each, so one click clears at most 50,000 ticket rows.
 const CLEANUP_REQUESTS_PER_CLICK = 10;
 
 /** Clear tickets with bounded retries, including tickets spanning several batches. */

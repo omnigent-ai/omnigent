@@ -1,4 +1,5 @@
 import { ApiError } from "./apiError";
+import { SLICE_KEY_HEADER } from "./routingKey";
 // Unit tests for `projectsApi.ts` — the `/v1/projects` first-class CRUD
 // client. Happy-path requests with a mocked `fetch`, plus error-path coverage
 // that surfaces the server's structured `{error: {message}}` shape.
@@ -9,6 +10,8 @@ import {
   projectAfterCreateConflict,
   deleteProjectTickets,
   clearProjectTickets,
+  cleanupProjectSessions,
+  previewProjectSessionCleanup,
   deleteProject,
   getProject,
   listProjects,
@@ -196,18 +199,119 @@ describe("renameProject", () => {
   });
 });
 
-describe("deleteProject", () => {
-  it("DELETEs /v1/projects/{id}", async () => {
-    fetchMock.mockResolvedValueOnce(mockResponse({ deleted: true }));
-    await deleteProject("p_1");
-    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("/v1/projects/p_1");
-    expect(init.method).toBe("DELETE");
-  });
+describe("session cleanup", () => {
+  it.each(["completed", "routing-cycle", "uncertified"] as const)(
+    "resumes cleanup at the member's host (%s)",
+    async (scenario) => {
+      vi.useFakeTimers();
+      try {
+        const routes: (string | null)[] = [];
+        const archived = new Set<string>();
+        const routeTo = (sliceKey: string | null) =>
+          Response.json(
+            {
+              error: {
+                code: "wrong_replica",
+                message: "Host moved",
+                slice_key: sliceKey,
+                replay_safe: scenario !== "uncertified",
+              },
+            },
+            { status: 400 },
+          );
+        fetchMock.mockImplementation(async (url: string, init: RequestInit) => {
+          expect(url).toBe("/v1/projects/p_1/sessions:cleanup");
+          expect(init.method).toBe("POST");
+          const key = new Headers(init.headers).get(SLICE_KEY_HEADER);
+          routes.push(key);
+          if (key === null) return routeTo("host-a");
+          if (scenario === "routing-cycle") return routeTo(key === "host-a" ? null : "host-a");
+          if (!archived.has("first") && key === "host-a") {
+            archived.add("first");
+            return Response.json({ remaining: true });
+          }
+          // The second host is on the default replica.
+          if (key !== "") return routeTo(null);
+          archived.add("second");
+          return Response.json({ remaining: false });
+        });
+        const result = cleanupProjectSessions("p_1");
+        const checked =
+          scenario === "completed"
+            ? expect(result).resolves.toBe(true)
+            : expect(result).rejects.toThrow(
+                scenario === "routing-cycle" ? "Retry deleting" : "Host moved",
+              );
+        await vi.runAllTimersAsync();
+        await checked;
+        if (scenario === "completed") {
+          expect([...archived]).toEqual(["first", "second"]);
+          expect(routes).toEqual([null, "host-a", "host-a", ""]);
+        } else {
+          expect(archived.size).toBe(0);
+          expect(routes).toEqual(scenario === "routing-cycle" ? [null, "host-a", ""] : [null]);
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
-  it("throws on non-2xx", async () => {
-    fetchMock.mockResolvedValueOnce(mockResponse({}, { ok: false, status: 404 }));
-    await expect(deleteProject("missing")).rejects.toThrow();
+  it.each([false, true])("bounds POST batches and backs off (exhausted=%s)", async (exhausted) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    try {
+      const callTimes: number[] = [];
+      fetchMock.mockResolvedValueOnce(
+        mockResponse({ working: 2, uncertain: false, next_after: null }),
+      );
+      expect(await previewProjectSessionCleanup("p_1")).toBe(2);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      // The caller has shown the count and confirmed stopping collaborators.
+      fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
+        if (init.method === "DELETE") return mockResponse({ deleted: true });
+        callTimes.push(Date.now());
+        if (callTimes.length === 2)
+          return mockResponse(
+            { error: { code: "conflict", cleanup_code: "partly_completed", retryable: true } },
+            { ok: false, status: 409 },
+          );
+        return mockResponse({ remaining: exhausted || callTimes.length < 3 });
+      });
+      const outcome = cleanupProjectSessions("p_1").then(
+        (value) => ({ value, error: undefined }),
+        (error: Error) => ({ value: undefined, error }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(callTimes).toEqual([0]);
+      await vi.advanceTimersByTimeAsync(249);
+      expect(callTimes).toEqual([0]);
+      await vi.runAllTimersAsync();
+      const settled = await outcome;
+      if (exhausted) {
+        expect(settled.error?.message).toContain("Retry deleting");
+        expect(callTimes).toEqual([0, 250, 750, 1500, 2500, 3750, 5250, 7000, 9000, 11250]);
+      } else {
+        expect(settled.value).toBe(true);
+        expect(callTimes).toEqual([0, 250, 750]);
+        await deleteProject("p_1");
+      }
+      const [previewUrl, previewInit] = fetchMock.mock.calls[0];
+      expect(previewUrl).toBe("/v1/projects/p_1/sessions:cleanup-preview");
+      expect(previewInit?.method).toBeUndefined();
+      const writes = fetchMock.mock.calls.slice(1);
+      if (!exhausted) {
+        const [deleteUrl, deleteInit] = writes.pop()!;
+        expect(deleteUrl).toBe("/v1/projects/p_1");
+        expect(deleteInit.method).toBe("DELETE");
+      }
+      for (const [url, init] of writes) {
+        expect(url).toBe("/v1/projects/p_1/sessions:cleanup");
+        expect(init.method).toBe("POST");
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

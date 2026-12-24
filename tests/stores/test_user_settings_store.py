@@ -53,6 +53,115 @@ def _write_raw_value(
         )
 
 
+def test_session_list_cursor_slots_are_private_scoped_and_expire(
+    store: UserSettingsStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import SqlPreference
+    from omnigent.stores.preference_store.sqlalchemy_store import SqlAlchemyPreferenceStore
+
+    clock = [1000]
+    monkeypatch.setattr("omnigent.stores.user_settings_store.time.time", lambda: clock[0])
+    before, after = store.save_session_list_cursors(
+        user_id=ALICE, query="query-a", before="hidden-first", after="hidden-last"
+    )
+    assert before and after
+    other_replica = UserSettingsStore(db_uri)
+    assert (
+        other_replica.resolve_session_list_cursor(
+            after, user_id=ALICE, query="query-a", direction="after"
+        )
+        == "hidden-last"
+    )
+    assert (
+        store.resolve_session_list_cursor(
+            before, user_id=ALICE, query="query-a", direction="before"
+        )
+        == "hidden-first"
+    )
+    assert (
+        store.resolve_session_list_cursor(
+            after, user_id=ALICE, query="query-a", direction="before"
+        )
+        is None
+    )
+    assert (
+        store.resolve_session_list_cursor(after, user_id=BOB, query="query-a", direction="after")
+        is None
+    )
+    assert (
+        store.resolve_session_list_cursor(after, user_id=ALICE, query="query-b", direction="after")
+        is None
+    )
+    with workspace_scope(101):
+        assert (
+            store.resolve_session_list_cursor(
+                after, user_id=ALICE, query="query-a", direction="after"
+            )
+            is None
+        )
+    with get_or_create_engine(db_uri).connect() as conn:
+        values = (
+            conn.execute(select(SqlPreference.value).where(SqlPreference.user_id == ALICE))
+            .scalars()
+            .all()
+        )
+    assert all(after not in value and before not in value for value in values)
+    shared = SqlAlchemyPreferenceStore(db_uri, authority_id="test-authority")
+    public_page = shared.read(user_id=ALICE, limit=20)
+    assert "hidden-first" not in public_page.model_dump_json()
+    assert "hidden-last" not in public_page.model_dump_json()
+    clock[0] += 900
+    assert (
+        store.resolve_session_list_cursor(after, user_id=ALICE, query="query-a", direction="after")
+        is None
+    )
+
+
+def test_session_list_cursor_slots_serialize_and_evict_oldest(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setattr("omnigent.stores.user_settings_store._SESSION_LIST_CURSOR_SLOTS", 2)
+    clock = [1000]
+    monkeypatch.setattr("omnigent.stores.user_settings_store.time.time", lambda: clock[0])
+    store = UserSettingsStore(db_uri)
+    barrier = threading.Barrier(2)
+
+    def save(position: str) -> str:
+        barrier.wait()
+        _, cursor = UserSettingsStore(db_uri).save_session_list_cursors(
+            user_id=ALICE, query="q", before=None, after=position
+        )
+        assert cursor is not None
+        return cursor
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(save, "first")
+        second = pool.submit(save, "second")
+        cursors = [first.result(), second.result()]
+    assert {
+        store.resolve_session_list_cursor(token, user_id=ALICE, query="q", direction="after")
+        for token in cursors
+    } == {"first", "second"}
+    clock[0] += 1
+    _, replacement = store.save_session_list_cursors(
+        user_id=ALICE, query="q", before=None, after="third"
+    )
+    assert replacement is not None
+    surviving = [
+        store.resolve_session_list_cursor(token, user_id=ALICE, query="q", direction="after")
+        for token in cursors
+    ]
+    assert sum(value is None for value in surviving) == 1
+    assert (
+        store.resolve_session_list_cursor(replacement, user_id=ALICE, query="q", direction="after")
+        == "third"
+    )
+
+
 def test_save_round_trips_stripped_instructions(store: UserSettingsStore) -> None:
     saved = store.save_session_title_instructions("  Start with an emoji.  ", user_id=ALICE)
 

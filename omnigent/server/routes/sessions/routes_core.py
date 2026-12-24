@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import dataclasses
 import functools
+import hashlib
 import json
 import re
 import secrets
@@ -57,6 +58,8 @@ from omnigent.entities import (
     Agent,
     CommentsFingerprint,
     Conversation,
+    Project,
+    ResolvedAccess,
     ScheduledTask,
     StoredFile,
     synthesize_conversation_title,
@@ -70,6 +73,7 @@ from omnigent.errors import (
     ErrorImpact,
     ErrorPhase,
     OmnigentError,
+    StaleCursorError,
     WrongReplicaError,
 )
 from omnigent.harnesses.codex_native.side_chat import EFFORT_RESET_LABEL, is_side_chat_child
@@ -96,7 +100,12 @@ from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
 )
-from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
+from omnigent.runner.routing import (
+    ROUTING_LABEL_KEYS,
+    RunnerRouter,
+    routing_host_id,
+    routing_host_session,
+)
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runtime import (
     pending_elicitations,
@@ -124,6 +133,7 @@ from omnigent.server.auth import (
     LEVEL_MANAGE,
     LEVEL_OWNER,
     LEVEL_READ,
+    RESERVED_USER_PUBLIC,
     AuthProvider,
 )
 from omnigent.server.background_session_titles import (
@@ -145,6 +155,7 @@ from omnigent.server.openapi_request_bodies import SESSION_CREATE_OPENAPI_EXTRA
 from omnigent.server.permissions import (
     check_session_access,
     project_session_levels,
+    session_access_roots,
     session_owner_id,
 )
 from omnigent.server.proactive_agent import (
@@ -153,6 +164,12 @@ from omnigent.server.proactive_agent import (
 from omnigent.server.proactive_agent import reject_proactive_agent_id
 from omnigent.server.proactive_agent import (
     start_provisioning as start_proactive_provisioning,
+)
+from omnigent.server.project_session_cleanup import (
+    archive_project_member,
+    preflight_project_family_archive,
+    require_family_in_project,
+    unfile_archived_project_family,
 )
 from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import SessionAccess
@@ -354,6 +371,11 @@ from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.session_sharing import (
     CONTINUATION_MAX_GRANTS,
     drop_disallowed_continuation_grants,
+    factory_project_ids,
+    factory_projects,
+    factory_session_policy_enabled,
+    project_policy_read_scope,
+    project_uses_factory,
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
@@ -385,6 +407,7 @@ from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import host_is_live
 from omnigent.stores.permission_store import PermissionStore, read_all_grants
 from omnigent.stores.project_store import ProjectStore, factory_config_enabled
+from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 from omnigent.stores.session_pull_request_store import SessionSummary
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY, resolve_session_surface
 from omnigent.util.claude_launch_args import (
@@ -444,6 +467,106 @@ _MAX_LABEL_KEYS = 16
 # chats. Past this a long run of side chats returns a short page with
 # ``has_more``, and the client continues from ``last_id``.
 _SIDE_CHAT_PAGE_REREADS = 3
+
+
+def _filter_project_session_grants(
+    user_id: str | None,
+    conversations: Sequence[Conversation],
+    perms_by_conv: dict[str, list[SessionPermission]],
+    user_is_admin: bool,
+    permission_store: PermissionStore,
+    conversation_store: ConversationStore,
+) -> tuple[set[str], dict[str, int]]:
+    """Resolve root policy once for a list/watch batch, then derive its inherited levels."""
+    if user_is_admin or user_id is None or not factory_session_policy_enabled():
+        return set(), _project_levels(user_id, conversations, perms_by_conv, user_is_admin)
+    roots = session_access_roots(conversation_store, conversations)
+    candidates = [
+        root
+        for conv in conversations
+        if (root := roots.get(conv.id)) is not None
+        and root.project_id
+        and (
+            conv.parent_conversation_id is not None
+            or (
+                (
+                    level := _permission_level_from_grants(
+                        user_id, perms_by_conv.get(conv.id, []), False
+                    )
+                )
+                is not None
+                and (
+                    level < LEVEL_OWNER
+                    or any(
+                        grant.user_id not in (user_id, RESERVED_USER_PUBLIC)
+                        for grant in perms_by_conv.get(conv.id, [])
+                    )
+                )
+            )
+        )
+    ]
+    enabled_projects = factory_projects(
+        permission_store.storage_location,
+        [root.project_id for root in candidates if root.project_id],
+    )
+    governed = {
+        conv.id: root
+        for conv in conversations
+        if (root := roots.get(conv.id)) is not None and root.project_id in enabled_projects
+    }
+    governing_roots = {root.id: root for root in governed.values()}
+    missing_grants = [root_id for root_id in governing_roots if root_id not in perms_by_conv]
+    grantee_roots = {user_id: missing_grants, RESERVED_USER_PUBLIC: missing_grants}
+    for root_id in missing_grants:
+        root = governing_roots[root_id]
+        assert root.project_id is not None
+        owner_id = enabled_projects[root.project_id].user_id
+        if owner_id is not None and owner_id not in (user_id, RESERVED_USER_PUBLIC):
+            grantee_roots.setdefault(owner_id, []).append(root_id)
+    for grantee, root_ids in grantee_roots.items():
+        for chunk in batched(root_ids, MAX_LEVELS_BATCH):
+            grants_by_root = permission_store.list_for_sessions(list(chunk), user_id=grantee)
+            for root_id, grants in grants_by_root.items():
+                perms_by_conv.setdefault(root_id, []).extend(grants)
+    for root in governing_roots.values():
+        grants = perms_by_conv.get(root.id, [])
+        access = permission_store.filter_session_access(
+            user_id,
+            root.id,
+            ResolvedAccess(
+                False,
+                max((grant.level for grant in grants if grant.user_id == user_id), default=None),
+                max(
+                    (grant.level for grant in grants if grant.user_id == RESERVED_USER_PUBLIC),
+                    default=None,
+                ),
+            ),
+            project_id=root.project_id,
+            factory_project=True,
+        )
+        kept = [grant for grant in grants if grant.level == LEVEL_OWNER]
+        if access.user_grant_level is not None:
+            kept.append(SessionPermission(user_id, root.id, access.user_grant_level))
+        if access.public_grant_level is not None:
+            kept.append(
+                SessionPermission(RESERVED_USER_PUBLIC, root.id, access.public_grant_level)
+            )
+        perms_by_conv[root.id] = kept
+    root_levels = _project_levels(
+        user_id,
+        list({root.id: root for root in roots.values() if root is not None}.values()),
+        perms_by_conv,
+        user_is_admin,
+    )
+    levels = {}
+    for conv in conversations:
+        root = governed.get(conv.id)
+        if root is not None:
+            perms_by_conv[conv.id] = list(perms_by_conv.get(root.id, []))
+        governing_id = root.id if root is not None else conv.id
+        if governing_id in root_levels:
+            levels[conv.id] = root_levels[governing_id]
+    return set(governed), levels
 
 
 def _project_levels(
@@ -598,52 +721,6 @@ async def _require_role_sessions_stay(
             "Its session family can't be moved to another project or unfiled.",
             code=ErrorCode.CONFLICT,
         )
-
-
-async def _refuse_role_project_move(
-    request: Request,
-    session_id: str,
-    body: UpdateSessionRequest,
-    *,
-    user_id: str | None,
-    conversation_store: ConversationStore,
-    permission_store: PermissionStore | None,
-    project_store: ProjectStore | None,
-) -> list[Conversation] | None:
-    """Refuse a project move that would take a role session out of its project, before writes.
-
-    A role's session belongs to its Factory project, and filing a family moves every
-    member. Runs no query unless the deployment may enable Factory, and checks the caller
-    owns each member before saying why.
-
-    :returns: The family it read for a project move, so the move doesn't read it again.
-    :raises OmnigentError: ``CONFLICT`` when a role session would leave its project.
-    """
-    factory = getattr(request.app.state, "factory", None)
-    if factory is None or not factory.may_be_enabled():
-        return None
-    if body.project_id is None:
-        return None
-    members = await asyncio.to_thread(conversation_store.get_session_family, session_id)
-    # The move path's own representative check, first as there, so a member gets that error.
-    active = [member for member in members if not member.archived]
-    if members and (active or members)[0].id != session_id:
-        raise OmnigentError(
-            "Only the family representative can move or pin the family",
-            code=ErrorCode.CONFLICT,
-        )
-    for member in members:
-        await _require_access(
-            user_id, member.id, LEVEL_OWNER, permission_store, conversation_store
-        )
-    # Deleting a project archives and unfiles each family: a role session archived by this
-    # request may leave, but unfiling moves the whole family, so no other live role may.
-    if body.archived is True and not body.project_id:
-        others = [member for member in members if member.id != session_id and not member.archived]
-        await _require_role_sessions_stay(factory, project_store, others, None)
-        return members
-    await _require_role_sessions_stay(factory, project_store, members, body.project_id or None)
-    return members
 
 
 def _without_side_chats(conversations: list[Conversation]) -> list[Conversation]:
@@ -819,11 +896,15 @@ async def _require_archive_teardown_replica(
     host_store = getattr(request.app.state, "host_store", None)
     if host_registry is None or host_store is None:
         return
-    conv = conversation or await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    conv = conversation or await asyncio.to_thread(
+        conversation_store.get_conversation, session_id, label_keys=ROUTING_LABEL_KEYS
+    )
     if conv is None or conv.runner_id is None:
         return
     # A sub-agent or side chat on its ancestor's runner inherits that ancestor's host.
-    owner = await asyncio.to_thread(routing_host_session, conv, conversation_store)
+    owner = await asyncio.to_thread(
+        routing_host_session, conv, conversation_store, label_keys=ROUTING_LABEL_KEYS
+    )
     if owner is None or owner.host_id is None or owner.runner_id != conv.runner_id:
         return
     host_id = owner.host_id
@@ -860,12 +941,14 @@ async def _require_archive_spares_source_runner(
     source_id = normalize_uuid(raw_source)
     if not source_id or source_id == normalize_uuid(session_id):
         return
-    target = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-    source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
+    target = await asyncio.to_thread(
+        conversation_store.get_conversation, session_id, label_keys=()
+    )
+    source = await asyncio.to_thread(conversation_store.get_conversation, source_id, label_keys=())
     if target is None or source is None or not source.runner_id:
         return
     if source.runner_id == target.runner_id and await _owns_host_runner(
-        target, conversation_store
+        target, conversation_store, label_keys=()
     ):
         raise OmnigentError(
             "An agent cannot archive a session that owns the runner it runs on",
@@ -966,6 +1049,8 @@ class _SessionPageReads:
     family_info: dict[str, SessionFamily] = dataclasses.field(default_factory=dict)
     user_is_admin: bool = False
     batches: list[_SessionBatchReads] = dataclasses.field(default_factory=list)
+    side_boundaries: list[Conversation] = dataclasses.field(default_factory=list)
+    denied_side_boundaries: set[str] = dataclasses.field(default_factory=set)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3490,10 +3575,10 @@ def register_core_routes(
     # would otherwise be captured by the ``{session_id}`` path param and 404
     # as a missing conversation.
 
-    @router.get("/sessions/projects")
+    @router.get("/sessions/projects", response_model=list[SessionProjectSummary])
     async def list_session_projects(
         request: Request,
-    ) -> list[SessionProjectSummary]:
+    ) -> JSONResponse:
         """
         Return the caller's project summaries in their preferred display order.
 
@@ -3520,6 +3605,7 @@ def register_core_routes(
                         user_id=user_id,
                     )
                 for proj in projects:
+                    follows_project_acl = project_uses_factory(proj)
                     icon = proj.config.get("icon")
                     summaries.append(
                         SessionProjectSummary(
@@ -3528,6 +3614,8 @@ def register_core_routes(
                             icon=icon if isinstance(icon, str) else None,
                             muted=proj.config.get("muted") is True,
                             factory_enabled=factory_config_enabled(proj.config),
+                            sessions_follow_project_acl=follows_project_acl,
+                            project_sessions_cleanup=follows_project_acl,
                         )
                     )
             from omnigent.stores.project_store import apply_project_order
@@ -3540,7 +3628,20 @@ def register_core_routes(
                 project_name=lambda p: p.name,
             )
 
-        return await asyncio.to_thread(_list_projects)
+        summaries = await asyncio.to_thread(_list_projects)
+        return JSONResponse(
+            content=[
+                summary.model_dump(
+                    mode="json",
+                    exclude=(
+                        set()
+                        if summary.sessions_follow_project_acl
+                        else {"sessions_follow_project_acl", "project_sessions_cleanup"}
+                    ),
+                )
+                for summary in summaries
+            ]
+        )
 
     # ── PUT /sessions/{session_id}/read-state ─────────────────────
     #
@@ -3838,10 +3939,10 @@ def register_core_routes(
 
         :param limit: Maximum number of sessions to return
             (1-1000, default 20).
-        :param after: Cursor — return sessions after this
-            session ID in sort order, e.g. ``"conv_abc123"``.
-        :param before: Cursor — return sessions before this
-            session ID.
+        :param after: Forward cursor, from a prior page's ``last_id``.
+        :param before: Backward cursor, from a prior page's ``first_id``.
+            Cursors may be opaque and expire; restart when one is stale.
+            Pages may be empty while ``has_more`` is true.
         :param agent_id: When set, only return sessions bound
             to this agent, e.g. ``"ag_abc123"``. ``None``
             returns sessions across all agents.
@@ -3913,6 +4014,27 @@ def register_core_routes(
         after = after or None
         before = before or None
         normalized_query = search_query if search_query else None
+        cursor_query = hashlib.sha256(
+            json.dumps(
+                [
+                    agent_id,
+                    agent_name,
+                    order,
+                    sort_by,
+                    normalized_query,
+                    search_scope,
+                    include_archived,
+                    kind,
+                    project,
+                    pinned,
+                    expand_families,
+                    visibility,
+                ],
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
+        cursor_store = getattr(request.app.state, "user_settings_store", None)
+        private_cursors: dict[str, str] = {}
         # Map the visibility filter to store-level ACL params.
         # "mine": only sessions the caller owns — no accessible_by needed
         #   because owner-level implies access.
@@ -3963,11 +4085,20 @@ def register_core_routes(
             include_archived_param = include_archived
             archived_only_param = False
 
+        policy_can_filter = (
+            permission_store is not None
+            and user_id is not None
+            and factory_session_policy_enabled()
+        ) or agent_scope_enabled(request)
+        backwards = policy_can_filter and before is not None and after is None
+
+        raw_rows: dict[str, Conversation] = {}
+
         def _list_store_page(page_limit: int) -> PagedList[Conversation]:
-            return conversation_store.list_conversations(
+            page = conversation_store.list_conversations(
                 limit=page_limit,
-                after=after,
-                before=before,
+                after=before if backwards else after,
+                before=None if backwards else before,
                 agent_id=agent_id,
                 agent_name=agent_name,
                 accessible_by=accessible_by_param,
@@ -3978,7 +4109,7 @@ def register_core_routes(
                 # spells that ``kind=any`` to keep the param required-ish
                 # and pattern-validated.
                 kind=None if kind == "any" else kind,
-                order=order,
+                order=("asc" if order == "desc" else "desc") if backwards else order,
                 sort_by=sort_by,
                 search_query=normalized_query,
                 search_scope=search_scope,
@@ -3989,7 +4120,13 @@ def register_core_routes(
                 # Pins are per-user: filter to the caller's own pin key.
                 pinned_owner=user_id,
             )
+            raw_rows.update((row.id, row) for row in page.data)
+            if backwards:
+                page.data.reverse()
+                page.first_id, page.last_id = page.last_id, page.first_id
+            return page
 
+        @project_policy_read_scope()
         def _read_page() -> _SessionPageReads:
             # One read-only burst over a single pool checkout per engine: the
             # page query, family projection and every per-row enrichment read
@@ -3998,6 +4135,13 @@ def register_core_routes(
                 page = _list_page_without_side_chats(
                     _list_store_page, limit, allow_reread=before is None
                 )
+                # Presentation-hidden side chats need a cursor only if policy denies them.
+                side_boundaries = [
+                    raw_rows[row_id]
+                    for row_id in {page.first_id, page.last_id}
+                    if row_id in raw_rows
+                    and SIDE_CHAT_LABEL_KEY in (raw_rows[row_id].labels or {})
+                ]
                 boundary_row = page.data[-1] if page.data else None
                 page_boundary = (
                     {
@@ -4021,9 +4165,34 @@ def register_core_routes(
                 )
                 user_is_admin = (
                     permission_store.is_admin(user_id)
-                    if page.data and permission_store is not None and user_id is not None
+                    if (page.data or side_boundaries)
+                    and permission_store is not None
+                    and user_id is not None
                     else False
                 )
+                denied_side_boundaries: set[str] = set()
+                if side_boundaries and permission_store is not None and policy_can_filter:
+                    boundary_grants = permission_store.list_for_sessions(
+                        [row.id for row in side_boundaries]
+                    )
+                    restricted, levels = _filter_project_session_grants(
+                        user_id,
+                        side_boundaries,
+                        boundary_grants,
+                        user_is_admin,
+                        permission_store,
+                        conversation_store,
+                    )
+                    denied_side_boundaries = {
+                        row.id
+                        for row in side_boundaries
+                        if row.id in restricted
+                        and row.id not in levels
+                        and _permission_level_from_grants(
+                            user_id, boundary_grants.get(row.id, []), user_is_admin
+                        )
+                        is None
+                    }
                 batches: list[_SessionBatchReads] = []
                 # Expanded families can contain many more rows than the source page.
                 for list_batch in batched(page.data, _SESSION_LIST_BATCH_SIZE):
@@ -4037,16 +4206,34 @@ def register_core_routes(
                         if permission_store is not None
                         else {}
                     )
+                    restricted_sessions, project_levels = (
+                        _filter_project_session_grants(
+                            user_id,
+                            list_batch,
+                            perms_by_conv,
+                            user_is_admin,
+                            permission_store,
+                            conversation_store,
+                        )
+                        if permission_store is not None
+                        else (set(), {})
+                    )
+                    visible_batch = [
+                        conv
+                        for conv in list_batch
+                        if conv.id not in restricted_sessions
+                        or conv.id in project_levels
+                        or _permission_level_from_grants(
+                            user_id, perms_by_conv.get(conv.id, []), user_is_admin
+                        )
+                        is not None
+                    ]
                     batches.append(
                         _SessionBatchReads(
-                            conversations=list(list_batch),
+                            conversations=visible_batch,
                             conv_ids=conv_ids,
                             perms_by_conv=perms_by_conv,
-                            project_levels=(
-                                _project_levels(user_id, list_batch, perms_by_conv, user_is_admin)
-                                if permission_store is not None
-                                else {}
-                            ),
+                            project_levels=project_levels,
                             agents_by_id=_session_agents(list_batch),
                             child_ids_by_parent=(
                                 conversation_store.list_child_conversation_ids_by_parent(conv_ids)
@@ -4068,9 +4255,34 @@ def register_core_routes(
                 family_info=family_info,
                 user_is_admin=user_is_admin,
                 batches=batches,
+                side_boundaries=side_boundaries,
+                denied_side_boundaries=denied_side_boundaries,
             )
 
-        reads = await asyncio.to_thread(_read_page)
+        while True:
+            try:
+                reads = await asyncio.to_thread(_read_page)
+                break
+            except StaleCursorError as error:
+                if error.cursor_id in private_cursors:
+                    raise StaleCursorError(private_cursors[error.cursor_id]) from None
+                direction = "after" if error.cursor_id == after else "before"
+                if cursor_store is None or error.cursor_id not in (after, before):
+                    raise
+                position = await asyncio.to_thread(
+                    cursor_store.resolve_session_list_cursor,
+                    error.cursor_id,
+                    user_id=user_id,
+                    query=cursor_query,
+                    direction=direction,
+                )
+                if position is None:
+                    raise
+                private_cursors[position] = error.cursor_id
+                if direction == "after":
+                    after = position
+                else:
+                    before = position
         page = reads.page
         family_info = reads.family_info
         user_is_admin = reads.user_is_admin
@@ -4135,13 +4347,50 @@ def register_core_routes(
         # Skip per-item liveness (runner_online / host_online) to keep connectivity
         # and host queries off GET /v1/sessions; web clients get liveness from WS
         # /v1/sessions/updates (preserved across HTTP refreshes) and /health.
+        hidden: set[str] = set()
         if agent_scope_enabled(request):
             # An agent lists only its own project's sessions, ones it started, and unfiled ones.
-            listed = [conv for batch in reads.batches for conv in batch.conversations]
+            listed = [
+                conv for batch in reads.batches for conv in batch.conversations
+            ] + reads.side_boundaries
             hidden = await asyncio.to_thread(
                 request.app.state.agent_session_scope.hidden_ids, request, listed
             )
             items = [item for item in items if item.id not in hidden]
+        visible_ids = {item.id for item in items}
+        side_ids = {row.id for row in reads.side_boundaries}
+        # Agent scope is an independent access rule, even when owner flags are off.
+        denied_ids = reads.denied_side_boundaries | hidden
+
+        def boundary_is_hidden(row_id: str | None) -> bool:
+            return bool(
+                row_id
+                and policy_can_filter
+                and (
+                    row_id in denied_ids or (row_id not in side_ids and row_id not in visible_ids)
+                )
+            )
+
+        hidden_first = page.first_id if boundary_is_hidden(page.first_id) else None
+        hidden_last = page.last_id if boundary_is_hidden(page.last_id) else None
+        first_id, last_id = page.first_id, page.last_id
+        if hidden_first is not None or hidden_last is not None:
+            if cursor_store is None:
+                raise OmnigentError(
+                    "Session list continuation unavailable", code=ErrorCode.CONFLICT
+                )
+            private_first, private_last = await asyncio.to_thread(
+                cursor_store.save_session_list_cursors,
+                user_id=user_id,
+                query=cursor_query,
+                before=hidden_first,
+                after=hidden_last,
+            )
+            first_id = private_first if hidden_first is not None else first_id
+            last_id = private_last if hidden_last is not None else last_id
+        page_boundary = reads.page_boundary
+        if policy_can_filter and page_boundary and page_boundary["id"] not in visible_ids:
+            page_boundary = None
         result = PaginatedList(
             # Preserve FastAPI's SQLAlchemy-prefix label filtering without
             # recursively re-encoding every field of these JSON-ready rows.
@@ -4152,11 +4401,11 @@ def register_core_routes(
                 )
                 for item in items
             ],
-            first_id=page.first_id,
-            last_id=page.last_id,
+            first_id=first_id,
+            last_id=last_id,
             has_more=page.has_more,
         ).model_dump()
-        result["page_boundary"] = reads.page_boundary
+        result["page_boundary"] = page_boundary
         return JSONResponse(content=result)
 
     def _comments_fingerprints_sync(
@@ -4262,6 +4511,7 @@ def register_core_routes(
         if not watched:
             return []
 
+        @project_policy_read_scope()
         def _read_watched() -> tuple[
             list[Conversation],
             dict[str, list[SessionPermission]],
@@ -4286,10 +4536,17 @@ def register_core_routes(
                     for cid in watched
                     if (conv := by_id.get(cid)) is not None and conv.agent_id is not None
                 ]
-                project_levels = (
-                    _project_levels(user_id, convs, perms_by_conv, user_is_admin)
+                _, project_levels = (
+                    _filter_project_session_grants(
+                        user_id,
+                        convs,
+                        perms_by_conv,
+                        user_is_admin,
+                        permission_store,
+                        conversation_store,
+                    )
                     if permission_store is not None
-                    else {}
+                    else (set(), {})
                 )
                 if permission_store is not None:
                     convs = [
@@ -4963,9 +5220,13 @@ def register_core_routes(
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
         withdraw_startup: bool = False,
+        cleanup_project_id: str | None = None,
+        wait_for_stop: bool = False,
     ) -> bool:
         """Persist archive state and schedule teardown only after a successful write."""
         if expected_runner is not None:
+            if cleanup_project_id is not None and expected_runner.project_id != cleanup_project_id:
+                return False
             archive_options: dict[str, Any] = (
                 {"expected_identity": expected_identity, "stopped_by": stopped_by}
                 if expected_identity is not None
@@ -4982,9 +5243,17 @@ def register_core_routes(
             if updated is None:
                 return False
         else:
-            updated = await asyncio.to_thread(
-                conversation_store.update_conversation, session_id, archived=archived
-            )
+            if cleanup_project_id is not None:
+                if not await asyncio.to_thread(
+                    conversation_store.archive_conversation_if_project,
+                    session_id,
+                    expected_project_id=cleanup_project_id,
+                ):
+                    return False
+            else:
+                updated = await asyncio.to_thread(
+                    conversation_store.update_conversation, session_id, archived=archived
+                )
         # Archiving hides the session from the default view (and its unread
         # dot), so drop its per-user read-state to bound in-memory growth.
         # Only on archive→true; unarchiving leaves it pruned (reads as seen).
@@ -4999,18 +5268,55 @@ def register_core_routes(
             # waits for that turn to end. The canonical id keys the pending stop and
             # the store and status reads, whatever spelling the path used.
             lifecycle_id = normalize_uuid(session_id) or session_id
-            _spawn_archive_stop(
-                lifecycle_id,
-                conversation_store,
-                runner_router,
-                getattr(request.app.state, "host_registry", None),
-                delete_worktree=delete_worktree,
-                host_store=getattr(request.app.state, "host_store", None),
-                sandbox_config=getattr(request.app.state, "sandbox_config", None),
-                host_session_recoverer=getattr(request.app.state, "host_session_recoverer", None),
-                after_turn=normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
+            options: dict[str, Any] = {
+                "delete_worktree": delete_worktree,
+                "host_store": getattr(request.app.state, "host_store", None),
+                "sandbox_config": getattr(request.app.state, "sandbox_config", None),
+                "host_session_recoverer": getattr(
+                    request.app.state, "host_session_recoverer", None
+                ),
+                "after_turn": normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
                 == lifecycle_id,
-            )
+                "cleanup_factory": getattr(request.app.state, "factory", None),
+            }
+            if wait_for_stop:
+                from omnigent.db.db_models import current_workspace_id
+
+                tasks = getattr(request.app.state, "project_cleanup_stop_tasks", None)
+                if tasks is None:
+                    tasks = {}
+                    request.app.state.project_cleanup_stop_tasks = tasks
+                key = (current_workspace_id(), lifecycle_id)
+                task = tasks.get(key)
+                if task is None:
+                    task = _spawn_archive_stop(
+                        lifecycle_id,
+                        conversation_store,
+                        runner_router,
+                        getattr(request.app.state, "host_registry", None),
+                        require_stop_ack=True,
+                        **options,
+                    )
+                    tasks[key] = task
+
+                    def forget(done: asyncio.Task[bool]) -> None:
+                        if tasks.get(key) is done:
+                            tasks.pop(key, None)
+
+                    task.add_done_callback(forget)
+                try:
+                    if not await asyncio.wait_for(asyncio.shield(task), timeout=30.0):
+                        return False
+                except TimeoutError:
+                    return False
+            else:
+                _spawn_archive_stop(
+                    lifecycle_id,
+                    conversation_store,
+                    runner_router,
+                    getattr(request.app.state, "host_registry", None),
+                    **options,
+                )
         elif archived is False:
             # Cancel local teardown immediately; the deferred flag check handles
             # Undo arriving on another replica.
@@ -5020,19 +5326,56 @@ def register_core_routes(
 
     async def archive_session_for_person(
         request: Request,
-        user_id: str,
+        user_id: str | None,
         session_id: str,
         *,
+        cleanup_project: Project | None = None,
         expected_runner: Conversation | None = None,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
         withdraw_startup: bool = False,
+        wait_for_stop: bool = False,
     ) -> bool:
-        """Archive a session for a verified owner through the normal lifecycle path."""
-        await _require_access(
-            user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+        """Archive under session ownership or verified Factory project ownership."""
+        member: Conversation | None = None
+        if cleanup_project is None:
+            await _require_access(
+                user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+            )
+        else:
+            current_project = (
+                await asyncio.to_thread(project_store.get, cleanup_project.id, user_id=user_id)
+                if project_store is not None
+                else None
+            )
+            if current_project is None or not project_uses_factory(current_project):
+                raise OmnigentError(
+                    "Factory is off; archive and unfile sessions individually.",
+                    code=ErrorCode.CONFLICT,
+                    fields={"cleanup_code": "factory_off"},
+                )
+            member = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id, label_keys=ROUTING_LABEL_KEYS
+            )
+            if (
+                cleanup_project.user_id != user_id
+                or member is None
+                or member.project_id != cleanup_project.id
+            ):
+                raise OmnigentError("Project member changed", code=ErrorCode.CONFLICT)
+            if request.headers.get(ORCHESTRATION_SOURCE_HEADER):
+                await asyncio.to_thread(
+                    require_archive_outside_source_lineage, request, session_id, conversation_store
+                )
+                await _require_archive_spares_source_runner(
+                    request, session_id, conversation_store
+                )
+        await _require_archive_teardown_replica(
+            request,
+            session_id,
+            conversation_store,
+            member if cleanup_project is not None else None,
         )
-        await _require_archive_teardown_replica(request, session_id, conversation_store)
         if not await _set_session_archived(
             request,
             session_id,
@@ -5041,12 +5384,17 @@ def register_core_routes(
             expected_identity=expected_identity,
             stopped_by=stopped_by,
             withdraw_startup=withdraw_startup,
+            cleanup_project_id=cleanup_project.id if cleanup_project is not None else None,
+            wait_for_stop=wait_for_stop,
         ):
             return False
         await asyncio.to_thread(
             conversation_store.delete_label, session_id, pinned_label_key(user_id)
         )
-        session_triggers.notify("session.archived", session_id)
+        if cleanup_project is not None and member is not None and not member.archived:
+            session_triggers.notify("session.archived", session_id, bounded_labels=True)
+        elif cleanup_project is None:
+            session_triggers.notify("session.archived", session_id)
         return True
 
     if register_session_archive is not None:
@@ -5517,20 +5865,131 @@ def register_core_routes(
             )
             snapshot.side_chat_allowed = await side_chat_allowed(user_id, session_id)
             return snapshot
-        # Last check before the first write, so the validations above reject first.
-        role_checked_family = (
-            await _refuse_role_project_move(
-                request,
-                session_id,
-                body,
-                user_id=user_id,
-                conversation_store=conversation_store,
-                permission_store=permission_store,
-                project_store=project_store,
-            )
-            if set_project
-            else None
-        )
+        # Validate membership and nesting before runner or session writes.
+        family_placements: dict[str, str | None] | None = None
+        protected_factory_project_ids: set[str] = set()
+        if set_project or family_pin_value is not None:
+            members = await asyncio.to_thread(conversation_store.get_session_family, session_id)
+            if family_pin_value is not None and (conv is None or conv.family_id is None):
+                raise OmnigentError("Session has no family", code=ErrorCode.INVALID_INPUT)
+            active = [member for member in members if not member.archived]
+            if members and (active or members)[0].id != session_id:
+                raise OmnigentError(
+                    "Only the family representative can move or pin the family",
+                    code=ErrorCode.CONFLICT,
+                )
+            if set_project:
+                for member in members:
+                    await _require_access(
+                        user_id,
+                        member.id,
+                        LEVEL_OWNER,
+                        permission_store,
+                        conversation_store,
+                    )
+                if body.project_id is None:
+                    raise OmnigentError(
+                        'project_id must be a project id or "" to unfile; '
+                        "omit the field to leave membership unchanged",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+                factory = getattr(request.app.state, "factory", None)
+                if factory is not None and factory.may_be_enabled():
+                    protected = members
+                    if body.archived is True and body.project_id == "":
+                        protected = [
+                            member
+                            for member in members
+                            if member.id != session_id and not member.archived
+                        ]
+                    await _require_role_sessions_stay(
+                        factory, project_store, protected, body.project_id or None
+                    )
+                target_factory = False
+                if body.project_id:
+                    if project_store is None:
+                        raise OmnigentError(
+                            "Filing a session into a project is not supported by this server",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
+                    owned = await asyncio.to_thread(
+                        project_store.get, body.project_id, user_id=user_id
+                    )
+                    if owned is None:
+                        raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+                    target_factory = project_uses_factory(owned)
+                if factory_session_policy_enabled():
+                    family_placements = await asyncio.to_thread(
+                        conversation_store.get_session_family_placements, session_id
+                    )
+                    target_project_id = body.project_id or None
+                    moving_sources = {
+                        source_project_id
+                        for source_project_id in family_placements.values()
+                        if source_project_id != target_project_id
+                    }
+                    protected_factory_project_ids = (
+                        await asyncio.to_thread(
+                            factory_project_ids,
+                            conversation_store.storage_location,
+                            sorted(project_id for project_id in moving_sources if project_id),
+                        )
+                        if moving_sources and not target_factory
+                        else set()
+                    )
+                    if moving_sources and (target_factory or protected_factory_project_ids):
+                        raise OmnigentError(
+                            "Sessions cannot move into or out of a Factory project. "
+                            "Create a new session in the project instead.",
+                            code=ErrorCode.FORBIDDEN,
+                        )
+        if set_nest:
+            from omnigent.server.session_orchestration import require_owned_session
+
+            if user_id is None or permission_store is None:
+                raise OmnigentError("Moving sessions requires an owner", code=ErrorCode.FORBIDDEN)
+            if body.nest_source_id is not None and not request.app.state.feature_flags.enabled(
+                Feature.SIBLING_SESSIONS
+            ):
+                raise OmnigentError("Nested agents are disabled", code=ErrorCode.FORBIDDEN)
+            nest_rows: dict[str, Conversation] = {}
+            for participant_id in dict.fromkeys([session_id, body.nest_source_id]):
+                if participant_id is None:
+                    continue
+                nest_rows[participant_id] = await asyncio.to_thread(
+                    require_owned_session,
+                    participant_id,
+                    user_id,
+                    conversation_store,
+                    permission_store,
+                )
+            factory = getattr(request.app.state, "factory", None)
+            nest_source = nest_rows.get(body.nest_source_id) if body.nest_source_id else None
+            if (
+                nest_source is not None
+                and body.nest_source_id != session_id
+                and factory is not None
+                and factory.may_be_enabled()
+            ):
+                # Joining a nest copies the source's project onto the joining session.
+                await _require_role_sessions_stay(
+                    factory, project_store, [nest_rows[session_id]], nest_source.project_id
+                )
+            nest_session = nest_rows[session_id]
+            if nest_source is not None and nest_source.project_id != nest_session.project_id:
+                if await asyncio.to_thread(
+                    factory_project_ids,
+                    conversation_store.storage_location,
+                    [
+                        project_id
+                        for project_id in (nest_session.project_id, nest_source.project_id)
+                        if project_id
+                    ],
+                ):
+                    raise OmnigentError(
+                        "Sessions cannot move into or out of a Factory project.",
+                        code=ErrorCode.FORBIDDEN,
+                    )
         previous_runner_id = conv.runner_id
         previous_runner_binding = conv
         profile_catalog = getattr(request.app.state, "sandbox_profiles", None)
@@ -5901,75 +6360,7 @@ def register_core_routes(
                 request, conv, conversation_store, runner_router
             )
 
-        if set_project or family_pin_value is not None:
-            members = (
-                role_checked_family
-                if role_checked_family is not None
-                else await asyncio.to_thread(conversation_store.get_session_family, session_id)
-            )
-            if family_pin_value is not None and (conv is None or conv.family_id is None):
-                raise OmnigentError("Session has no family", code=ErrorCode.INVALID_INPUT)
-            active = [member for member in members if not member.archived]
-            if members and (active or members)[0].id != session_id:
-                raise OmnigentError(
-                    "Only the family representative can move or pin the family",
-                    code=ErrorCode.CONFLICT,
-                )
-            if set_project:
-                # The role check already confirmed the caller owns every member it read.
-                for member in members if role_checked_family is None else []:
-                    await _require_access(
-                        user_id, member.id, LEVEL_OWNER, permission_store, conversation_store
-                    )
-                if body.project_id is None:
-                    raise OmnigentError(
-                        'project_id must be a project id or "" to unfile; '
-                        "omit the field to leave membership unchanged",
-                        code=ErrorCode.INVALID_INPUT,
-                    )
-                if body.project_id:
-                    if project_store is None:
-                        raise OmnigentError(
-                            "Filing a session into a project is not supported by this server",
-                            code=ErrorCode.INVALID_INPUT,
-                        )
-                    owned = await asyncio.to_thread(
-                        project_store.get, body.project_id, user_id=user_id
-                    )
-                    if owned is None:
-                        raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         if set_nest:
-            from omnigent.server.session_orchestration import require_owned_session
-
-            if user_id is None or permission_store is None:
-                raise OmnigentError("Moving sessions requires an owner", code=ErrorCode.FORBIDDEN)
-            if body.nest_source_id is not None and not request.app.state.feature_flags.enabled(
-                Feature.SIBLING_SESSIONS
-            ):
-                raise OmnigentError("Nested agents are disabled", code=ErrorCode.FORBIDDEN)
-            nest_rows: dict[str, Conversation] = {}
-            for participant_id in dict.fromkeys([session_id, body.nest_source_id]):
-                if participant_id is None:
-                    continue
-                nest_rows[participant_id] = await asyncio.to_thread(
-                    require_owned_session,
-                    participant_id,
-                    user_id,
-                    conversation_store,
-                    permission_store,
-                )
-            factory = getattr(request.app.state, "factory", None)
-            nest_source = nest_rows.get(body.nest_source_id) if body.nest_source_id else None
-            if (
-                nest_source is not None
-                and body.nest_source_id != session_id
-                and factory is not None
-                and factory.may_be_enabled()
-            ):
-                # Joining a nest copies the source's project onto the joining session.
-                await _require_role_sessions_stay(
-                    factory, project_store, [nest_rows[session_id]], nest_source.project_id
-                )
             await asyncio.to_thread(
                 conversation_store.set_session_nest,
                 session_id,
@@ -6338,7 +6729,11 @@ def register_core_routes(
             )
         if set_project:
             filed = await asyncio.to_thread(
-                conversation_store.set_conversation_project, session_id, body.project_id or None
+                conversation_store.set_conversation_project,
+                session_id,
+                body.project_id or None,
+                expected_family_placements=family_placements,
+                protected_project_ids=protected_factory_project_ids,
             )
             if not filed:
                 raise _session_not_found()
@@ -6411,6 +6806,14 @@ def register_core_routes(
                     str(exc),
                     code=ErrorCode.INVALID_INPUT,
                 ) from exc
+        return await updated_session_snapshot(request, user_id, session_id, include_usage)
+
+    async def updated_session_snapshot(
+        request: Request,
+        user_id: str | None,
+        session_id: str,
+        include_usage: bool,
+    ) -> SessionResponse:
         access = await _require_access_and_level(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
         )

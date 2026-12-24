@@ -131,7 +131,7 @@ from omnigent.runner.mcp_execution_registry import (
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
     RUNNER_MCP_EXECUTION_DETACHED_MESSAGE,
 )
-from omnigent.runner.routing import RunnerRouter, routing_host_id
+from omnigent.runner.routing import ROUTING_LABEL_KEYS, RunnerRouter, routing_host_id
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runner.subagent_routing import (
     ROUTING_DECISION_LABEL_KEY,
@@ -558,6 +558,7 @@ from omnigent.stores.conversation_store import (
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
@@ -1142,7 +1143,7 @@ def _cancel_runner_relays(session_ids: list[str]) -> None:
 # Strong references to detached archive stops so the tasks can't be
 # garbage-collected mid-stop (asyncio only holds weak refs to tasks).
 # custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
-_detached_stop_tasks: set[asyncio.Task[None]] = set()
+_detached_stop_tasks: set[asyncio.Task[bool]] = set()
 
 # Deferred archive stops still inside the undo grace, keyed by session id.
 # Scheduling a stop cancels the session's prior pending one, and an unarchive
@@ -1151,7 +1152,7 @@ _detached_stop_tasks: set[asyncio.Task[None]] = set()
 # fast path; the persisted ``archived`` re-check in _archive_stop is the
 # cross-replica backstop. One entry per session.
 # custom-lint: disable-next=workspace-scoped-cache -- undo-window teardown timers
-_pending_archive_stops: dict[str, asyncio.Task[None]] = {}
+_pending_archive_stops: dict[str, asyncio.Task[bool]] = {}
 
 # When the deferred archive stop re-reads the row and that read fails, retry a
 # few times before giving up: a transient blip must not force a blind stop-or-
@@ -1175,6 +1176,8 @@ async def _stop_host_runner_intentionally(
     conversation_store: ConversationStore,
     *,
     host_session_recoverer: HostSessionRecoverer | None = None,
+    expect_already_stopped: bool = False,
+    accept_unknown: bool = True,
 ) -> bool:
     """Carry stop intent to the active sessions sharing the terminated runner.
 
@@ -1240,15 +1243,22 @@ async def _stop_host_runner_intentionally(
 
         if host_session_recoverer is not None:
             for related_id in stop_targets:
-                related = await asyncio.to_thread(conversation_store.get_conversation, related_id)
+                related = await asyncio.to_thread(
+                    conversation_store.get_conversation, related_id, label_keys=()
+                )
                 if related is not None:
                     await asyncio.to_thread(host_session_recoverer.stop_recovery, related)
 
         acknowledged = False
         attempt = _HostRunnerStopAttempt()
         try:
+            options: dict[str, Any] = (
+                {"expect_already_stopped": True} if expect_already_stopped else {}
+            )
+            if not accept_unknown:
+                options["accept_unknown"] = False
             acknowledged = await _facade._stop_session_host_runner(
-                session_id, host_id, runner_id, host_registry, attempt=attempt
+                session_id, host_id, runner_id, host_registry, attempt=attempt, **options
             )
         finally:
             if not acknowledged and (not attempt.dispatched or attempt.rejected):
@@ -1302,7 +1312,9 @@ async def _archive_stop(
     host_store: HostStore | None = None,
     sandbox_config: ManagedSandboxDeployment | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
-) -> None:
+    require_stop_ack: bool = False,
+    cleanup_factory: Any = None,
+) -> bool:
     """
     Stop an archived session and tear down its host-launched runner.
 
@@ -1347,10 +1359,20 @@ async def _archive_stop(
     # down. So retry a transient blip a few times; only give up (and skip, the
     # conservative choice that never kills a live session) on a sustained
     # outage, which a later lifecycle event then reaps.
+    from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
+
+    label_keys = (
+        *ROUTING_LABEL_KEYS,
+        CREATED_BY_SESSION_LABEL_KEY,
+        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+        WORKTREE_ROOT_LABEL_KEY,
+    )
     conv: Any = None
     for _attempt in range(_ARCHIVE_STOP_LOOKUP_ATTEMPTS):
         try:
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            conv = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id, label_keys=label_keys
+            )
             break
         except Exception:  # noqa: BLE001
             if _attempt + 1 >= _ARCHIVE_STOP_LOOKUP_ATTEMPTS:
@@ -1362,12 +1384,12 @@ async def _archive_stop(
                     exc_info=True,
                     extra={"session_id": session_id},
                 )
-                return
+                return False
             await asyncio.sleep(_ARCHIVE_STOP_LOOKUP_RETRY_S)
     # Confirmed read: skip when the session is no longer archived (an Undo,
     # possibly on another replica) — it's live again, so leave its runner alone.
     if conv is None or not conv.archived:
-        return
+        return False
     # Past the point of no return: unregister so a late cancel (an Undo racing
     # this teardown) can't interrupt it mid-stop and strand the intentional-
     # stop marker below, which would exclude the session from child recovery.
@@ -1376,9 +1398,15 @@ async def _archive_stop(
     await _facade._best_effort_stop(session_id, conversation_store, runner_router)
     # Idle native workers retain processes too. Release only this session's
     # resources so children sharing an ancestor's runner leave the ancestor up.
+    runner_teardown_ok = True
+    runner_client = None
     try:
         runner_client = await _facade._get_runner_client(
-            session_id, runner_router, conversation=conv, for_control=True
+            session_id,
+            runner_router,
+            conversation=conv,
+            for_control=True,
+            label_keys=ROUTING_LABEL_KEYS,
         )
         if runner_client is not None:
             # Tunnel transports ignore HTTPX timeouts; bound headers and body consumption.
@@ -1389,26 +1417,106 @@ async def _archive_stop(
                 timeout=_ARCHIVE_SESSION_TEARDOWN_TIMEOUT_S,
             )
             response.raise_for_status()
+        elif conv.runner_id is not None:
+            runner_teardown_ok = False
     except Exception:  # noqa: BLE001
+        runner_teardown_ok = False
         _logger.warning(
             "Archive runner-session teardown failed for %s",
             session_id,
             exc_info=True,
             extra={"session_id": session_id},
         )
-    if conv.host_id and conv.runner_id:
+    receipt_host = None
+    if require_stop_ack and not runner_teardown_ok and runner_client is None and conv.runner_id:
+        from omnigent.server.project_session_cleanup import runner_stop_receipt_host
+
+        receipt_host = await asyncio.to_thread(runner_stop_receipt_host, conv, conversation_store)
+    teardown_host_id = conv.host_id
+    if require_stop_ack and conv.runner_id and teardown_host_id is None:
+        from omnigent.runner.routing import routing_host_session
+
+        owner = await asyncio.to_thread(
+            routing_host_session, conv, conversation_store, label_keys=ROUTING_LABEL_KEYS
+        )
+        if owner is not None and owner.runner_id == conv.runner_id:
+            teardown_host_id = owner.host_id
+        if teardown_host_id is None:
+            teardown_host_id = receipt_host
+    if teardown_host_id and conv.runner_id:
         try:
-            # A sub-agent riding an ancestor's runner leaves it up for the owner.
-            if await _owns_host_runner(conv, conversation_store):
-                await _stop_host_runner_intentionally(
-                    session_id,
-                    conv.host_id,
-                    conv.runner_id,
-                    host_registry,
-                    conversation_store,
-                    host_session_recoverer=host_session_recoverer,
+            owns_runner = await _owns_host_runner(conv, conversation_store, label_keys=())
+            if require_stop_ack and not runner_teardown_ok and runner_client is None:
+                receipt = receipt_host == teardown_host_id
+                host_conn = (
+                    host_registry.get(teardown_host_id) if host_registry is not None else None
                 )
+                if host_conn is not None and (receipt or not owns_runner):
+                    status = await _query_host_runner_status(
+                        host_conn, host_registry, conv.runner_id
+                    )
+                    runner_teardown_ok = status == "dead" or (status == "unknown" and receipt)
+                else:
+                    runner_teardown_ok = receipt and host_conn is None
+            if owns_runner:
+                options = (
+                    {"expect_already_stopped": True, "accept_unknown": False}
+                    if require_stop_ack
+                    else {}
+                )
+                if not (require_stop_ack and runner_teardown_ok and runner_client is None):
+                    runner_teardown_ok = await _stop_host_runner_intentionally(
+                        session_id,
+                        conv.host_id,
+                        conv.runner_id,
+                        host_registry,
+                        conversation_store,
+                        host_session_recoverer=host_session_recoverer,
+                        **options,
+                    )
+                if require_stop_ack and not runner_teardown_ok and host_registry is not None:
+                    host_conn = host_registry.get(teardown_host_id)
+                    if host_conn is not None:
+                        runner_teardown_ok = (
+                            await _query_host_runner_status(
+                                host_conn, host_registry, conv.runner_id
+                            )
+                        ) == "dead"
+                record_stop = require_stop_ack
+                if (
+                    not record_stop
+                    and runner_teardown_ok
+                    and cleanup_factory is not None
+                    and conv.project_id
+                    and cleanup_factory.may_be_enabled()
+                ):
+                    from omnigent.server.session_sharing import (
+                        factory_session_policy_scope,
+                        project_uses_factory,
+                    )
+
+                    project = await asyncio.to_thread(
+                        cleanup_factory.project, conv.project_id, refresh_gate=False
+                    )
+                    with factory_session_policy_scope(cleanup_factory):
+                        record_stop = project is not None and project_uses_factory(project)
+                if record_stop and runner_teardown_ok:
+                    from omnigent.server.project_session_cleanup import (
+                        _STOP_RECEIPT_LABEL,
+                        _stop_receipt_value,
+                    )
+
+                    await asyncio.to_thread(
+                        conversation_store.set_labels,
+                        session_id,
+                        {
+                            _STOP_RECEIPT_LABEL: _stop_receipt_value(
+                                session_id, conv.host_id, conv.runner_id
+                            )
+                        },
+                    )
         except Exception:  # noqa: BLE001
+            runner_teardown_ok = False
             _logger.debug(
                 "Archive host-runner teardown failed for %s",
                 session_id,
@@ -1439,9 +1547,22 @@ async def _archive_stop(
                 exc_info=True,
                 extra={"session_id": session_id},
             )
+    if require_stop_ack and runner_teardown_ok:
+        latest = await asyncio.to_thread(
+            conversation_store.get_conversation, session_id, label_keys=()
+        )
+        if (
+            latest is None
+            or not latest.archived
+            or latest.runner_id != conv.runner_id
+            or latest.host_id != conv.host_id
+            or latest.project_id != conv.project_id
+        ):
+            return False
     # Last: the worktree cleanup above needs the sandbox's host online.
     if host_store is not None:
         await stop_archived_session_sandbox(conv, host_store, conversation_store, sandbox_config)
+    return runner_teardown_ok
 
 
 async def _await_archived_turn_end(session_id: str, conversation_store: ConversationStore) -> bool:
@@ -1503,7 +1624,9 @@ def _spawn_archive_stop(
     sandbox_config: ManagedSandboxDeployment | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
     after_turn: bool = False,
-) -> None:
+    require_stop_ack: bool = False,
+    cleanup_factory: Any = None,
+) -> asyncio.Task[bool]:
     """
     Defer :func:`_archive_stop` past the undo grace, as a retained task.
 
@@ -1541,18 +1664,22 @@ def _spawn_archive_stop(
     # Replace any pending stop from an earlier archive of this session.
     _cancel_pending_archive_stop(session_id)
 
-    async def _stop_after_grace() -> None:
+    async def _stop_after_grace() -> bool:
         # Resolve through the facade so a test's monkeypatch of the grace
         # constant is honored here.
         from omnigent.server.routes import sessions as _facade
 
         try:
-            await asyncio.sleep(_facade._ARCHIVE_STOP_UNDO_GRACE_S)
+            if not require_stop_ack:
+                await asyncio.sleep(_facade._ARCHIVE_STOP_UNDO_GRACE_S)
             if after_turn and not await _await_archived_turn_end(session_id, conversation_store):
-                return
+                return False
         except asyncio.CancelledError:
-            return
-        await _archive_stop(
+            return False
+        options: dict[str, Any] = {"require_stop_ack": True} if require_stop_ack else {}
+        if cleanup_factory is not None:
+            options["cleanup_factory"] = cleanup_factory
+        return await _archive_stop(
             session_id,
             conversation_store,
             runner_router,
@@ -1561,13 +1688,14 @@ def _spawn_archive_stop(
             host_store=host_store,
             sandbox_config=sandbox_config,
             host_session_recoverer=host_session_recoverer,
+            **options,
         )
 
     task = asyncio.create_task(_stop_after_grace())
     _pending_archive_stops[session_id] = task
     _detached_stop_tasks.add(task)
 
-    def _done(t: asyncio.Task[None]) -> None:
+    def _done(t: asyncio.Task[bool]) -> None:
         _detached_stop_tasks.discard(t)
         # Clear the map entry only if it still points at this task — a
         # re-archive may have already replaced it.
@@ -1575,6 +1703,7 @@ def _spawn_archive_stop(
             del _pending_archive_stops[session_id]
 
     task.add_done_callback(_done)
+    return task
 
 
 def _cancel_pending_archive_stop(session_id: str) -> None:
@@ -18670,6 +18799,7 @@ async def _get_session_snapshot(
     request: Request | None = None,
     include_usage: bool = True,
     agent: Agent | None = None,
+    bounded_family_labels: bool = False,
 ) -> SessionResponse:
     """
     Read a full session snapshot from the store.
@@ -18981,7 +19111,13 @@ async def _get_session_snapshot(
         if request is not None:
             from omnigent.server.session_families import project_families
 
-            _, families = project_families(conv_store, permission_store, [conv], viewer_id)
+            _, families = project_families(
+                conv_store,
+                permission_store,
+                [conv],
+                viewer_id,
+                bounded_labels=bounded_family_labels,
+            )
         return liveness, usage, host, pending, families
 
     liveness, subtree_usage, host_for_resume, pending_events, families = await asyncio.to_thread(

@@ -62,7 +62,8 @@ import { updateSession } from "@/lib/sessionsApi";
 import { getOmnigentUserSearch, type UserSuggestion } from "@/lib/host";
 import { getSessionSharePath, getShareableSessionLink } from "@/lib/shareLink";
 import { workspaceSharingBlocked } from "@/lib/permissionsApi";
-import { useRebasePath } from "@/lib/routing";
+import { Link, useRebasePath } from "@/lib/routing";
+import { useFactorySessionProjectSharePath } from "@/projectHome/useFactorySessionRole";
 import { automationSharePath } from "@/lib/automationFromSession";
 import type { ScheduledTask } from "@/lib/scheduledTasksApi";
 import type { SavedWorkflow } from "@/hooks/useSavedWorkflows";
@@ -262,6 +263,15 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
   const sharingOff = sharingMode === "off";
   const sharingReadOnly = sharingMode === "read_only" || sharingMode === "restricted_read_only";
   const { session, error: sessionError } = useSession(open && !sharingOff ? sessionId : null);
+  const projectSharePath = useFactorySessionProjectSharePath(
+    sessionId !== null && session?.id === sessionId
+      ? {
+          id: session.id,
+          project_id: session.projectId,
+          parent_session_id: session.parentSessionId,
+        }
+      : null,
+  );
   const sharingWorkspace = workspace ?? (filePath ? session?.workspace : undefined);
   const workspaceBlocked =
     sharingMode === "restricted_read_only" && workspaceSharingBlocked(sharingWorkspace);
@@ -548,6 +558,22 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
     description = "This link opens the selected file in full screen.";
   } else if (sharingReadOnly) {
     description = "This server allows read-only sharing, so people can only be added as Viewers.";
+  }
+
+  if (projectSharePath) {
+    return (
+      <Dialog open={open} onOpenChange={onOpenChange}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Project access</DialogTitle>
+            <DialogDescription>This session gets access from its project.</DialogDescription>
+          </DialogHeader>
+          <Link to={projectSharePath} onClick={() => onOpenChange(false)}>
+            Project Share
+          </Link>
+        </DialogContent>
+      </Dialog>
+    );
   }
 
   // "off" short-circuit: sharing is disabled server-wide, so skip the whole

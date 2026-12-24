@@ -4264,7 +4264,7 @@ class SessionPageBoundary(BaseModel):
 
 
 class SessionList(BaseModel):
-    """Paginated list of sessions; ``data`` is a page of ``SessionListItem``."""
+    """Session page. Cursors may be opaque; an empty page may still have more results."""
 
     object: Literal["list"] = "list"
     data: list[SessionListItem] = Field(default_factory=list)
@@ -6847,6 +6847,8 @@ class SessionProjectSummary(BaseModel):
     :param icon: Chosen emoji icon from ``config``, or ``None`` when unset.
     :param muted: Whether the owner muted the project's notifications.
     :param factory_enabled: Whether the project's config enables Factory.
+    :param sessions_follow_project_acl: Whether live policy enforces project-only session access.
+    :param project_sessions_cleanup: Whether the Factory session cleanup endpoint is available.
     """
 
     id: str
@@ -6854,6 +6856,8 @@ class SessionProjectSummary(BaseModel):
     icon: str | None = None
     muted: bool = False
     factory_enabled: bool = False
+    sessions_follow_project_acl: bool = False
+    project_sessions_cleanup: bool = False
 
 
 class CreateProjectRequest(BaseModel):

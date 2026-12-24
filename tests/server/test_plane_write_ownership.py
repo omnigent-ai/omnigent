@@ -245,6 +245,8 @@ class WriteInventory:
                     if result - {"typing.Any", "typing_extensions.Any"}:
                         return result
                 current = self.parents.get(current)
+            if expression.id == "str":
+                return {"builtins.str"}
             return set(self.policy["receivers"].get(expression.id, []))
         if isinstance(expression, ast.Attribute):
             result, fields = set(), set()
@@ -336,7 +338,14 @@ class WriteInventory:
                 receiver = (
                     ast.unparse(reference.value) if isinstance(reference, ast.Attribute) else ""
                 )
-                resolved = self.resolve(reference, scope) & self.nodes.keys()
+                targets = self.resolve(reference, scope)
+                if (
+                    reference is not node.func
+                    and "builtins.str" in targets
+                    and not targets & self.nodes.keys()
+                ):
+                    continue
+                resolved = targets & self.nodes.keys()
                 declarations = {
                     target for target in resolved if self.store_declaration(target, receiver)
                 }
@@ -702,6 +711,8 @@ def test_model_ownership_rejects_unknown_tables():
             "New session-plane",
         ),
         ("keyword_unresolved", "database.add(instance=unknown_row)", "Unresolved writes/calls"),
+        ("string_value", "store = self; read_location(store.storage_location)", None),
+        ("string_call", "store = self; store.storage_location()", "Unresolved writes/calls"),
         (
             "dict_literal",
             'database.execute(update(SqlConversationMetadata).values({"project_id": '
@@ -801,6 +812,8 @@ from omnigent.db.db_models import (
 class ProjectRepository(Protocol):
     def write(self): ...
 class ConcreteStore(ProjectRepository):
+    def __init__(self, storage_location: str):
+        self.storage_location = storage_location
     def delete(self): pass
     def write(self):
         def transaction(database: Database):

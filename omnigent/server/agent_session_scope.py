@@ -37,6 +37,7 @@ from omnigent.server.routes._agent_origin import (
 )
 from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.server.scheduled.harness_settings import SCHEDULED_PERMISSION_LABEL_KEYS
+from omnigent.server.session_sharing import project_policy_read_scope
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.stores import ConversationStore, PermissionStore, ProjectStore
 from omnigent.stores.conversation_store import (
@@ -676,7 +677,8 @@ class AgentSessionScope:
         if source.project_id is None:
             return None
         if project is None or project.id != source.project_id:
-            project = factory.project(source.project_id, refresh_gate=False)
+            with project_policy_read_scope(fresh=fresh):
+                project = factory.project(source.project_id, refresh_gate=False)
         if project is None:
             return None
         if connection.scope.get("type") == "http":

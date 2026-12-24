@@ -1050,6 +1050,52 @@ async def test_a_capped_runner_confirmation_never_rebinds_or_restarts_a_relay(
         assert "/v1/sessions" in posts
 
 
+async def test_agent_scope_cursor_hides_denied_boundary_when_owner_flag_is_off(
+    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    import sqlalchemy as sa
+
+    from omnigent.db.db_models import SqlConversation
+    from omnigent.db.utils import get_or_create_engine
+    from tests._helpers.statements import is_write_statement
+
+    _set_factory(multi_user_app, True)
+    multi_user_app.state.feature_flags = _CallerFactoryOffFlags(
+        enabled_features=multi_user_app.state.feature_flags.enabled_features
+    )
+    alice = await _alice_with_two_projects(multi_user_client, db_uri, factory_source=True)
+    denied = alice["other_session"]
+    with get_or_create_engine(db_uri).begin() as conn:
+        conn.execute(sa.update(SqlConversation).values(created_at=2))
+        conn.execute(
+            sa.update(SqlConversation).where(SqlConversation.id == denied).values(created_at=1)
+        )
+    assert (
+        await multi_user_client.get(f"/v1/sessions/{denied}", headers=alice["agent"])
+    ).status_code == 404
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        page = await multi_user_client.get(
+            "/v1/sessions",
+            params={"order": "asc", "sort_by": "created_at", "limit": 1},
+            headers=alice["agent"],
+        )
+    assert page.status_code == 200, page.text
+    assert denied not in page.text
+    assert page.json()["data"] == []
+    assert any(map(is_write_statement, statements))
+    continuation = await multi_user_client.get(
+        "/v1/sessions",
+        params={
+            "order": "asc",
+            "sort_by": "created_at",
+            "limit": 1,
+            "after": page.json()["last_id"],
+        },
+        headers=alice["agent"],
+    )
+    assert continuation.status_code == 200, continuation.text
+
+
 async def test_agent_can_read_a_directly_shared_session_in_an_ordinary_project(
     multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
 ) -> None:

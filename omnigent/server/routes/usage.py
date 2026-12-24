@@ -20,7 +20,7 @@ from omnigent.server.routes._sessions.helpers import (
     _resolve_llm_model,
 )
 from omnigent.server.schemas import DailyCost, SessionUsage, UsageReport
-from omnigent.stores import ConversationStore
+from omnigent.stores import ConversationStore, PermissionStore
 
 # The daily rollup floor for an "all-time" sum: earlier than any real row, so
 # ``sum_daily_cost`` with this lower bound totals every recorded day.
@@ -120,6 +120,7 @@ def _build_usage_report(
     conversation_store: ConversationStore,
     user_id: str | None,
     *,
+    permission_store: PermissionStore | None = None,
     include_page_details: bool = False,
 ) -> UsageReport:
     """
@@ -138,7 +139,8 @@ def _build_usage_report(
     The per-session detail is a separate view over each top-level session's
     cumulative ``session_usage`` (rolled up across its sub-agent subtree via
     :func:`load_session_usage_and_tree`), newest activity first, carrying the
-    authoritative session cost and the per-model breakdown.
+    authoritative session cost and the per-model breakdown. Live Factory access
+    is applied to each bounded page before loading any session usage or metadata.
 
     :param conversation_store: Store to read the rollup and sessions from.
     :param user_id: The caller / ACL scope. ``None`` in single-user mode maps
@@ -161,6 +163,12 @@ def _build_usage_report(
 
     sessions: list[SessionUsage] = []
     after: str | None = None
+    user_is_admin: bool | None = None
+    factory_policy_enabled = False
+    if user_id is not None and permission_store is not None:
+        from omnigent.server.session_sharing import factory_session_policy_enabled
+
+        factory_policy_enabled = factory_session_policy_enabled()
     while True:
         page = conversation_store.list_conversations(
             limit=200,
@@ -171,7 +179,46 @@ def _build_usage_report(
             order="desc",
             sort_by="updated_at",
         )
-        for conv in page.data:
+        conversations = page.data
+        if (
+            user_id is not None
+            and permission_store is not None
+            and conversations
+            and factory_policy_enabled
+        ):
+            # Factory project access supersedes stale per-session grants. Keep
+            # this in the same bounded page as the later usage reads, so a
+            # revoked project grant cannot expose the session's costs or cause
+            # any session-tree enrichment to run. The usage page lists only
+            # top-level sessions, whose loaded rows are their own ACL roots.
+            from omnigent.server.routes._sessions.helpers import _permission_level_from_grants
+            from omnigent.server.routes.sessions.routes_core import (
+                _filter_project_session_grants,
+            )
+
+            if user_is_admin is None:
+                user_is_admin = permission_store.is_admin(user_id)
+            if not user_is_admin:
+                conversation_ids = [conv.id for conv in conversations]
+                grants = permission_store.list_for_sessions(conversation_ids, user_id=user_id)
+                restricted_sessions, project_levels = _filter_project_session_grants(
+                    user_id,
+                    conversations,
+                    grants,
+                    False,
+                    permission_store,
+                    conversation_store,
+                )
+                conversations = [
+                    conv
+                    for conv in conversations
+                    if conv.id not in restricted_sessions
+                    or conv.id in project_levels
+                    or _permission_level_from_grants(user_id, grants.get(conv.id, []), False)
+                    is not None
+                ]
+
+        for conv in conversations:
             if conv.agent_id is None:
                 continue
             # The list page already holds each row, so pass its root to skip
@@ -232,6 +279,7 @@ def create_usage_router(
     conversation_store: ConversationStore,
     *,
     auth_provider: AuthProvider | None = None,
+    permission_store: PermissionStore | None = None,
     feature_flags: FeatureFlags | None = None,
 ) -> APIRouter:
     """
@@ -243,6 +291,8 @@ def create_usage_router(
     :param conversation_store: Store for the daily rollup and session reads.
     :param auth_provider: Auth provider for user identity. ``None`` disables
         auth (single-user / local mode).
+    :param permission_store: Store for session grants, used to apply live
+        Factory project access before returning per-session usage.
     :param feature_flags: Immutable deployment release-feature snapshot.
         When omitted, resolves ``OMNIGENT_FEATURES`` at router construction.
     :returns: The configured router (mounted under ``/v1``).
@@ -265,6 +315,7 @@ def create_usage_router(
             _build_usage_report,
             conversation_store,
             user_id,
+            permission_store=permission_store,
             include_page_details=flags.enabled(Feature.USAGE_PAGE),
         )
 

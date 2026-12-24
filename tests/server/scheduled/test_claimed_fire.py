@@ -3364,10 +3364,15 @@ def _set_timer(
 
 
 def _claim_timer(
-    store: SqlAlchemyScheduledTaskStore, *, repeat: bool, loop_prompt: str | None = None
+    store: SqlAlchemyScheduledTaskStore,
+    *,
+    repeat: bool,
+    loop_prompt: str | None = None,
+    task: ScheduledTask | None = None,
 ) -> _Claimed:
-    """Save a 30-second timer due now for the test session, then claim it as a poll would."""
-    task = _set_timer(store, repeat=repeat, loop_prompt=loop_prompt)
+    """Claim a saved timer, creating a due timer for the test session when omitted."""
+    if task is None:
+        task = _set_timer(store, repeat=repeat, loop_prompt=loop_prompt)
     now = task.next_run_at
     assert now is not None
     clock = FakeClock(now)
@@ -3375,7 +3380,7 @@ def _claim_timer(
         task,
         now=now,
         next_run_at=next_scheduled_time(task, now),
-        host_id=_HOST_ID,
+        host_id=occurrence_host_id(task, scheduled_trigger_key(now)),
         lease_seconds=_LEASE_SECONDS,
     )
     assert run is not None
@@ -3613,6 +3618,120 @@ async def test_a_timer_stops_without_waking_a_session_it_may_no_longer_wake(
     # The timer is gone, so no later tick tries the session again.
     assert store.get(claimed.task.id) is None
     assert store.list_due_tasks(claimed.task.next_run_at + 3600) == []
+
+
+async def test_a_saved_timer_follows_live_project_access(
+    runtime_init: None, store: SqlAlchemyScheduledTaskStore, db_uri: str, tmp_path, caplog
+) -> None:
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.server.session_sharing import project_policy_read_scope, session_policy_projects
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+    from tests.server.test_factory_access import (
+        AS_BOB,
+        BOB,
+        _app,
+        _client,
+        _seed,
+        _set_opt_in,
+        _shares,
+        _statements,
+    )
+
+    features = "automations,automations_v2,session_timers"
+    app, _ = _app(db_uri, tmp_path, features, scheduled_task_store=store)
+    sessions = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    projects = SqlAlchemyProjectStore(db_uri)
+    delivered: list[str] = []
+
+    async def dispatch(conv: Any, _task: ScheduledTask) -> None:
+        delivered.append(conv.id)
+
+    deps = FireDeps(
+        scheduled_task_store=store,
+        agent_store=app.state.agent_store,
+        conversation_store=sessions,
+        permission_store=permissions,
+        host_store=None,
+        host_registry=None,
+        project_store=projects,
+        app_state=app.state,
+    )
+    executor = ClaimedRunExecutor(deps, launch_dispatch=dispatch)
+    caplog.set_level(logging.INFO)
+    try:
+        async with _client(app) as client:
+            session_id, project_id = await _seed(db_uri, client, opted_in=False, level=None)
+            permissions.grant(BOB, session_id, LEVEL_EDIT)
+            url = f"/v1/sessions/{session_id}/timers"
+            created = await client.post(url, headers=AS_BOB, json={"seconds": 300, "repeat": True})
+            assert created.status_code == 201, created.text
+            timer_id = created.json()["timer_id"]
+            task = store.get(timer_id)
+            assert task is not None and task.user_id == BOB
+
+            baseline = _claim_timer(store, repeat=True, task=task)
+            with _statements(db_uri) as baseline_statements:
+                await ClaimedRunExecutor(
+                    replace(deps, app_state=None), launch_dispatch=dispatch
+                ).fire(baseline.task, baseline.lease)
+            saved = store.get(timer_id)
+            assert saved is not None
+            off = _claim_timer(store, repeat=True, task=saved)
+            with _statements(db_uri) as off_statements:
+                await executor.fire(off.task, off.lease)
+            assert off_statements == baseline_statements
+            assert delivered == [session_id, session_id]
+
+            # A caller's cached opt-out must not survive into a later fire.
+            with project_policy_read_scope(fresh=True):
+                session_policy_projects(projects, [project_id])
+                _set_opt_in(db_uri, project_id, enabled=True)
+                app.state.feature_flags = resolve_feature_flags(
+                    {"OMNIGENT_FEATURES": features + ",factory"}
+                )
+                with project_policy_read_scope(fresh=True):
+                    denied = await client.get(f"/v1/sessions/{session_id}", headers=AS_BOB)
+                assert denied.status_code == 404, denied.text
+                saved = store.get(timer_id)
+                assert saved is not None
+                revoked = _claim_timer(store, repeat=True, task=saved)
+                with _statements(db_uri) as denied_statements:
+                    await executor.fire(revoked.task, revoked.lease)
+            assert delivered == [session_id, session_id]
+            assert store.get(timer_id) is None
+            assert store.list_due_tasks(int(revoked.clock.now()) + 3600) == []
+            assert _startup_outcomes(caplog)[-1] == ("skipped", "timer_session_unavailable")
+            assert any("can no longer send" in record.getMessage() for record in caplog.records)
+            direct_grant = permissions.get_direct(BOB, session_id)
+            assert direct_grant is not None and direct_grant.level == LEVEL_EDIT
+
+            _shares(db_uri, project_id, LEVEL_EDIT)
+            granted = await client.post(url, headers=AS_BOB, json={"seconds": 300, "repeat": True})
+            assert granted.status_code == 201, granted.text
+            task = store.get(granted.json()["timer_id"])
+            assert task is not None
+            allowed = _claim_timer(store, repeat=True, task=task)
+            with _statements(db_uri) as allowed_statements:
+                await executor.fire(allowed.task, allowed.lease)
+            assert delivered == [session_id, session_id, session_id]
+            assert store.get(task.id) is not None
+            policy_reads = [
+                "omnigent.project_store.select_projects_for_access",
+                "omnigent.factory.identity_store.check_project_identity_exists",
+                "omnigent.factory.share_provider.select_project_session_levels",
+                "omnigent.factory.project_settings.select_projects_with_lead",
+            ]
+            for statements in (denied_statements, allowed_statements):
+                extra = [(name, sql) for name, sql in statements if name in policy_reads]
+                assert [name for name, _ in extra] == policy_reads
+                assert all(sql.lstrip().upper().startswith("SELECT") for _, sql in extra)
+            # An allowed tick adds only these four reads; a refusal also retires the timer.
+            assert [
+                (name, sql) for name, sql in allowed_statements if name not in policy_reads
+            ] == baseline_statements
+    finally:
+        app.state.factory.close()
 
 
 @pytest.mark.parametrize("names", ["another loop", "no loop", "this loop, but superseded"])

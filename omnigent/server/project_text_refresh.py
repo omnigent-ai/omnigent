@@ -24,6 +24,7 @@ from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.runner.session_init_protocol import SESSION_INIT_PAYLOAD_KEY
 from omnigent.runtime.project_instructions_notice import CAP_PROJECT_INSTRUCTION_REFRESH
 from omnigent.server.session_instructions import with_session_instructions
+from omnigent.server.session_sharing import project_policy_read_scope
 from omnigent.stores.conversation_store import FORK_SOURCE_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY
 
 _logger = logging.getLogger(__name__)
@@ -116,7 +117,8 @@ async def _run_project_refresh(
     try:
         scope = identity_id
         while _enabled(app, owner_id):
-            await _refresh_project_sessions(app, project_id, owner_id, scope)
+            with project_policy_read_scope(fresh=True):
+                await _refresh_project_sessions(app, project_id, owner_id, scope)
             if not refresh.dirty:
                 return
             # One dirty scope covers the next pass; several cover the whole project.

@@ -865,7 +865,7 @@ async def test_the_lead_links_and_replaces_the_owners_published_space_and_the_ca
 
         # The gateway's read of the calling session is the only one authorizing the Lead
         # needs: its conversation, metadata and label reads are each counted once, and the
-        # project is read by the gateway gate, the call's caller and the locked write.
+        # project read is shared by the gateway and caller, then locked for the write.
         def reads(pattern: str) -> int:
             return sum(1 for sql in statements if re.search(pattern, sql))
 
@@ -877,9 +877,10 @@ async def test_the_lead_links_and_replaces_the_owners_published_space_and_the_ca
         assert reads(row) == 4, statements
         assert reads(r"FROM omnigent_conversation_metadata") == 6
         assert reads(r"FROM conversation_labels") == 6
-        # The gateway gate, the caller and the locked write: authorizing reads no more.
-        assert reads(r"\bFROM projects\b") == 3
-        # One bounded project-share scan gates linking; session grants still enforce privacy.
+        # Gateway and caller share one project read; the locked write reads it again.
+        assert reads(r"\bFROM projects\b") == 2
+        # One bounded read of the project's grants; session grants are read four times in
+        # all, the gateway's access checks and the capped privacy check among them.
         assert reads(r"\bFROM project_shares\b") == 1, statements
         assert reads(r"\bFROM session_permissions\b") == 4, statements
         # One read of the owner's account serves registration and validity.

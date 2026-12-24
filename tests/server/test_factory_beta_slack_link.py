@@ -1004,6 +1004,8 @@ async def test_a_claim_follows_its_link_through_unlink_and_project_delete(
     # So does deleting the project: its claim stays for the sweep to release, and
     # another project takes the channel over meanwhile, which its audit says.
     await linked(first)
+    cleaned = await client.post(f"/v1/projects/{first}/sessions:cleanup")
+    assert cleaned.status_code == 200 and cleaned.json() == {"remaining": False}, cleaned.text
     assert (await client.delete(f"/v1/projects/{first}")).is_success
     claim = _claim(app)
     assert claim is not None and claim["project_id"] == first
@@ -1916,8 +1918,9 @@ async def test_a_connected_repair_carries_the_checkpoint_into_the_first_prompt(
     assert stored() == checked
 
 
-# Queries one bound connected poll runs, excluding connection PRAGMAs.
-BOUND_CONNECTED_POLL_STATEMENTS = 47
+# SQL statements in one bound connected poll, excluding connection PRAGMAs.
+# The fire scope reuses the project read; usage retains the full-row tree walk.
+BOUND_CONNECTED_POLL_STATEMENTS = 46
 
 
 # Guards the connected-host poll's cost; a reviewer would miss an added per-poll read because

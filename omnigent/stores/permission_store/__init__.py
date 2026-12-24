@@ -443,6 +443,8 @@ class PermissionStore(ABC):
         user_id: str | None,
         conversation_id: str,
         required_level: int,
+        *,
+        project_id: str | None = None,
     ) -> bool:
         """Check whether *user_id* has a grant at *required_level* or above.
 
@@ -453,9 +455,50 @@ class PermissionStore(ABC):
         :param user_id: The authenticated user, or ``None`` if unauthenticated.
         :param conversation_id: The session to check.
         :param required_level: Minimum numeric level needed.
+        :param project_id: The loaded root session's project, when checking session access.
+            Apply :meth:`filter_session_access` before accepting its stored grants.
         :returns: ``True`` if a sufficient grant exists, ``False`` otherwise.
         """
         ...
+
+    def filter_session_access(
+        self,
+        user_id: str | None,
+        conversation_id: str,
+        access: ResolvedAccess,
+        *,
+        project_id: str | None,
+        factory_project: bool | None = None,
+    ) -> ResolvedAccess:
+        """Keep ownership and inherited access, ignoring session shares in Factory projects.
+
+        The default SQL policy drops non-owner and public session grants. A store
+        providing folder inheritance must override this to retain that inherited
+        level, including when it returns no project ``session_levels``. No grant
+        rows are deleted. A supplied ``factory_project`` reuses a page's batch read;
+        otherwise only a granted non-owner in a project incurs one project PK read.
+        """
+        del user_id, conversation_id
+        from omnigent.server.auth import LEVEL_OWNER
+        from omnigent.server.session_sharing import factory_project_ids
+        from omnigent.server.sharing_settings import effective_public_level
+
+        if (
+            project_id is None
+            or access.user_grant_level == LEVEL_OWNER
+            or (
+                access.user_grant_level is None
+                and effective_public_level(access.public_grant_level) is None
+            )
+        ):
+            return access
+        if factory_project is None:
+            factory_project = project_id in factory_project_ids(
+                self.storage_location, [project_id]
+            )
+        if not factory_project:
+            return access
+        return ResolvedAccess(access.is_admin, None, None)
 
     @abstractmethod
     def get_permission_level(

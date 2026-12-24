@@ -5261,7 +5261,141 @@ describe("useDeleteProject", () => {
       .spyOn(projectsApi, "deleteProjectTickets")
       .mockResolvedValue({ deleted: 0, removed_rows: 0, remaining: 0 });
     onTestFinished(() => preview.mockRestore());
+    const sessionPreview = vi
+      .spyOn(projectsApi, "previewProjectSessionCleanup")
+      .mockResolvedValue(0);
+    onTestFinished(() => sessionPreview.mockRestore());
   });
+
+  it.each(["working", "incomplete", "limit", "uncertain", "older-server"] as const)(
+    "previews all Factory members before deletion (%s)",
+    async (scenario) => {
+      vi.mocked(projectsApi.previewProjectSessionCleanup).mockRestore();
+      const calls: string[] = [];
+      let page = 0;
+      fetchMock.mockImplementation(async (input, init) => {
+        const url = String(input);
+        calls.push(`${init?.method ?? "GET"} ${url}`);
+        if (url.startsWith("/v1/sessions?"))
+          return mockResponse({ data: [{ id: "owner", status: "idle" }], has_more: false });
+        if (url.includes("sessions:cleanup-preview")) {
+          if (scenario === "older-server") return mockResponse({}, { status: 404, ok: false });
+          if (scenario === "limit")
+            return mockResponse({
+              working: 0,
+              uncertain: false,
+              next_after: String(++page).padStart(4, "0"),
+            });
+          if (!url.includes("after="))
+            return mockResponse({ working: 0, uncertain: false, next_after: "a" });
+          if (scenario === "incomplete") return mockResponse({}, { status: 503, ok: false });
+          return mockResponse({
+            working: scenario === "uncertain" ? 0 : 1,
+            uncertain: scenario === "uncertain",
+            next_after: null,
+          });
+        }
+        if (url.endsWith("sessions:cleanup")) return mockResponse({ remaining: false });
+        if (init?.method === "DELETE") return mockResponse({ deleted: true });
+        throw new Error(`Unexpected request: ${url}`);
+      });
+      const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+      queryClient.setQueryData(
+        ["projects"],
+        [
+          {
+            id: "p_1",
+            factory_enabled: true,
+            sessions_follow_project_acl: true,
+            project_sessions_cleanup: true,
+          },
+        ],
+      );
+      const wrapper = ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client: queryClient }, children);
+      const { result } = renderHook(() => useDeleteProject(), { wrapper });
+      await act(async () => {
+        if (scenario === "incomplete" || scenario === "limit") {
+          await expect(result.current.mutateAsync({ id: "p_1", name: "Board" })).rejects.toThrow();
+        } else {
+          expect(await result.current.mutateAsync({ id: "p_1", name: "Board" })).toEqual({
+            status: "needs_running_confirmation",
+            runningCount: scenario === "working" ? 1 : "unknown",
+          });
+        }
+      });
+      expect(calls.every((call) => call.startsWith("GET "))).toBe(true);
+      if (scenario === "limit") expect(page).toBe(20);
+      if (scenario !== "incomplete" && scenario !== "limit") {
+        await act(async () => {
+          expect(
+            await result.current.mutateAsync({ id: "p_1", name: "Board", stopRunning: true }),
+          ).toMatchObject({ status: "deleted" });
+        });
+        expect(
+          calls.some((call) => call.startsWith("POST ") && call.endsWith("sessions:cleanup")),
+        ).toBe(true);
+        expect(calls.some((call) => call.startsWith("DELETE "))).toBe(true);
+      }
+    },
+  );
+
+  it.each(["before-cleanup", "before-retry"] as const)(
+    "rechecks activity %s without stopping a newly working member",
+    async (phase) => {
+      vi.mocked(projectsApi.previewProjectSessionCleanup).mockRestore();
+      let previews = 0;
+      const calls: string[] = [];
+      fetchMock.mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        calls.push(`${method} ${url}`);
+        if (url.startsWith("/v1/sessions?")) return mockResponse({ data: [], has_more: false });
+        if (url.includes("sessions:cleanup-preview")) {
+          previews++;
+          return mockResponse({
+            working: previews === (phase === "before-cleanup" ? 2 : 4) ? 1 : 0,
+            uncertain: false,
+            next_after: null,
+          });
+        }
+        if (url.endsWith("sessions:cleanup")) return mockResponse({ remaining: false });
+        if (method === "DELETE")
+          return mockResponse(
+            { error: { code: "conflict", cleanup_code: "members_remaining" } },
+            { ok: false, status: 409 },
+          );
+        throw new Error(`Unexpected request: ${url}`);
+      });
+      const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+      queryClient.setQueryData(
+        ["projects"],
+        [
+          {
+            id: "p_1",
+            factory_enabled: true,
+            sessions_follow_project_acl: true,
+            project_sessions_cleanup: true,
+          },
+        ],
+      );
+      const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+      const wrapper = ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client: queryClient }, children);
+      const { result } = renderHook(() => useDeleteProject(), { wrapper });
+      await act(async () => {
+        expect(await result.current.mutateAsync({ id: "p_1", name: "Board" })).toEqual({
+          status: "needs_running_confirmation",
+          runningCount: 1,
+          ...(phase === "before-retry" && { partialCleanup: true }),
+        });
+      });
+      expect(
+        calls.filter((call) => call.includes("POST ") && call.endsWith("sessions:cleanup")),
+      ).toHaveLength(phase === "before-retry" ? 1 : 0);
+      if (phase === "before-retry") expect(invalidate).toHaveBeenCalled();
+    },
+  );
 
   it("confirms tickets before any session change and preserves running confirmation", async () => {
     vi.mocked(projectsApi.deleteProjectTickets).mockResolvedValue({
@@ -5411,66 +5545,190 @@ describe("useDeleteProject", () => {
     });
   }
 
-  it("archives + unfiles every member, then deletes the first-class project", async () => {
-    // 1st call: page of project members. Then one PATCH per member, then the
-    // DELETE of the first-class container.
+  it("skips ticket deletion for an empty Factory project", async () => {
+    const clear = vi.spyOn(projectsApi, "clearProjectTickets");
+    onTestFinished(() => clear.mockRestore());
     fetchMock
-      .mockResolvedValueOnce(
+      .mockResolvedValueOnce(mockResponse({ data: [], has_more: false }))
+      .mockResolvedValueOnce(mockResponse({ remaining: false }))
+      .mockResolvedValueOnce(mockResponse({ id: "p_1", deleted: true }));
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    queryClient.setQueryData(
+      ["projects"],
+      [
+        {
+          id: "p_1",
+          factory_enabled: true,
+          sessions_follow_project_acl: true,
+          project_sessions_cleanup: true,
+        },
+      ],
+    );
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useDeleteProject(), { wrapper });
+    await act(async () => {
+      expect(
+        await result.current.mutateAsync({ id: "p_1", name: "Board", deleteTickets: true }),
+      ).toMatchObject({ status: "deleted" });
+    });
+    expect(clear).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [false, undefined, true, undefined, 0],
+    [true, undefined, true, undefined, 0],
+    [true, true, undefined, undefined, 0],
+    [true, true, true, undefined, 0],
+    [true, true, true, "not_found", 0],
+    [true, true, true, "factory_off", 0],
+    [true, true, true, undefined, 1],
+    [true, true, true, "family_spans_projects", 0],
+    [true, true, true, undefined, 2],
+    [true, true, true, "budget", 1],
+  ] as const)(
+    "uses separate cleanup safely (factory=%s, project ACL=%s, capability=%s, cleanup error=%s, delete races=%s)",
+    async (factoryEnabled, followsProjectAcl, capability, cleanupError, deleteRaces) => {
+      vi.mocked(projectsApi.deleteProjectTickets).mockRestore();
+      if (!followsProjectAcl) vi.mocked(projectsApi.previewProjectSessionCleanup).mockRestore();
+      fetchMock.mockResolvedValueOnce(
         mockResponse({
           data: [
             { id: "conv_a", object: "conversation", title: "A", created_at: 0, updated_at: 1 },
             { id: "conv_b", object: "conversation", title: "B", created_at: 0, updated_at: 2 },
           ],
-          first_id: "conv_a",
-          last_id: "conv_b",
           has_more: false,
         }),
-      )
-      .mockResolvedValueOnce(archivedConv("conv_a"))
-      .mockResolvedValueOnce(archivedConv("conv_b"))
-      .mockResolvedValueOnce(mockResponse({ id: "p_1", object: "project.deleted", deleted: true }));
-
-    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
-    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
-    const wrapper = ({ children }: { children: ReactNode }) =>
-      createElement(QueryClientProvider, { client: queryClient }, children);
-    const { result } = renderHook(() => useDeleteProject(), { wrapper });
-
-    result.current.mutate({ id: "p_1", name: "Sprint 42" });
-    await waitFor(() => expect(result.current.isSuccess).toBe(true));
-
-    // The list fetch is filtered by project and includes archived members.
-    const listUrl = fetchMock.mock.calls[0][0] as string;
-    expect(listUrl).toContain("project=Sprint+42");
-    expect(listUrl).toContain("include_archived=true");
-    expect(listUrl).toContain("visibility=all");
-
-    // Each member is archived AND detached (project_id cleared + label removed)
-    // via PATCH — never deleted.
-    const patches = (fetchMock.mock.calls.slice(1, 3) as [string, RequestInit][]).map(
-      ([url, init]) => ({ url, init }),
-    );
-    expect(patches.map((p) => p.url).sort()).toEqual([
-      "/v1/sessions/conv_a",
-      "/v1/sessions/conv_b",
-    ]);
-    for (const { init } of patches) {
-      expect(init.method).toBe("PATCH");
-      expect(JSON.parse(init.body as string)).toEqual({
-        archived: true,
-        project_id: "",
-        labels: { omni_project: "" },
+      );
+      fetchMock.mockResolvedValueOnce(mockResponse({ id: "p_1", config: { factory: {} } }));
+      fetchMock.mockResolvedValueOnce(mockResponse({ deleted: 0, removed_rows: 0, remaining: 0 }));
+      const serverCleanup = followsProjectAcl === true && capability === true;
+      const fallback =
+        !serverCleanup || cleanupError === "not_found" || cleanupError === "factory_off";
+      const conflict = (cleanupCode: string) =>
+        mockResponse(
+          {
+            error: {
+              code: "conflict",
+              cleanup_code: cleanupCode,
+              message: "An owner must move the family's representative.",
+            },
+          },
+          { ok: false, status: 409 },
+        );
+      const budgetCase = cleanupError === "budget";
+      if (budgetCase) {
+        vi.useFakeTimers();
+        onTestFinished(() => {
+          vi.useRealTimers();
+        });
+        for (let request = 0; request < 9; request++) {
+          fetchMock.mockResolvedValueOnce(mockResponse({ remaining: true }));
+        }
+      }
+      if (serverCleanup) {
+        fetchMock.mockResolvedValueOnce(
+          cleanupError === "not_found"
+            ? mockResponse({}, { ok: false, status: 404 })
+            : cleanupError && !budgetCase
+              ? conflict(cleanupError)
+              : mockResponse({ remaining: false }),
+        );
+      }
+      if (fallback) {
+        fetchMock.mockResolvedValueOnce(archivedConv("conv_a"));
+        fetchMock.mockResolvedValueOnce(archivedConv("conv_b"));
+      }
+      if (deleteRaces > 0) {
+        fetchMock.mockResolvedValueOnce(conflict("members_remaining"));
+        fetchMock.mockResolvedValueOnce(mockResponse({ remaining: false }));
+      }
+      if (cleanupError !== "family_spans_projects") {
+        fetchMock.mockResolvedValueOnce(
+          deleteRaces === 2
+            ? conflict("members_remaining")
+            : mockResponse({ id: "p_1", object: "project.deleted", deleted: true }),
+        );
+      }
+      const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+      queryClient.setQueryData(
+        ["projects"],
+        [
+          {
+            id: "p_1",
+            name: "Sprint 42",
+            factory_enabled: factoryEnabled,
+            ...(followsProjectAcl === undefined
+              ? {}
+              : { sessions_follow_project_acl: followsProjectAcl }),
+            ...(capability === undefined ? {} : { project_sessions_cleanup: capability }),
+          },
+        ],
+      );
+      const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+      const wrapper = ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client: queryClient }, children);
+      const { result } = renderHook(() => useDeleteProject(), { wrapper });
+      result.current.mutate({ id: "p_1", name: "Sprint 42" });
+      const failed = cleanupError === "family_spans_projects" || deleteRaces === 2 || budgetCase;
+      if (budgetCase) {
+        await act(async () => {
+          await vi.runAllTimersAsync();
+        });
+        expect(result.current.isError).toBe(true);
+        vi.useRealTimers();
+      }
+      await waitFor(() => {
+        if (!followsProjectAcl)
+          expect(
+            fetchMock.mock.calls.filter(([url]) => String(url).includes("/sessions:cleanup")),
+          ).toEqual([]);
+        expect(failed ? result.current.isError : result.current.isSuccess).toBe(true);
       });
-    }
-
-    // Finally the first-class container is removed.
-    const [delUrl, delInit] = fetchMock.mock.calls[3] as [string, RequestInit];
-    expect(delUrl).toBe("/v1/projects/p_1");
-    expect(delInit.method).toBe("DELETE");
-
-    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["conversations"] });
-    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["projects"] });
-  });
+      if (budgetCase) {
+        expect(result.current.error?.message).toContain("Session cleanup is incomplete");
+      } else if (failed) {
+        expect(result.current.error?.message).toBe(
+          "An owner must move the family's representative.",
+        );
+      } else {
+        expect(result.current.data).toEqual({
+          status: "deleted",
+          succeeded: ["conv_a", "conv_b"],
+          failed: [],
+        });
+      }
+      const listUrl = fetchMock.mock.calls[0][0] as string;
+      expect(listUrl).toContain("project=Sprint+42");
+      expect(listUrl).toContain("include_archived=true");
+      expect(listUrl).toContain("visibility=all");
+      const patches = fetchMock.mock.calls.filter(([, init]) => init?.method === "PATCH");
+      expect(patches.map(([url]) => url).sort()).toEqual(
+        fallback ? ["/v1/sessions/conv_a", "/v1/sessions/conv_b"] : [],
+      );
+      for (const [, init] of patches)
+        expect(JSON.parse(init!.body as string)).toEqual({
+          archived: true,
+          project_id: "",
+          labels: { omni_project: "" },
+        });
+      const posts = fetchMock.mock.calls.filter(([url]) =>
+        String(url).endsWith("/sessions:cleanup"),
+      );
+      expect(posts).toHaveLength(
+        budgetCase ? 10 : serverCleanup ? 1 + (deleteRaces > 0 ? 1 : 0) : 0,
+      );
+      for (const [url] of posts) expect(url).toBe("/v1/projects/p_1/sessions:cleanup");
+      const deletes = fetchMock.mock.calls.filter(([, init]) => init?.method === "DELETE");
+      expect(deletes).toHaveLength(
+        cleanupError === "family_spans_projects" ? 0 : budgetCase ? 1 : deleteRaces > 0 ? 2 : 1,
+      );
+      for (const [url] of deletes) expect(url).toBe("/v1/projects/p_1");
+      if (fallback) expect(fetchMock.mock.calls.at(-1)?.[1]?.method).toBe("DELETE");
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["conversations"] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["projects"] });
+    },
+  );
 
   it("unfiles the family through its representative before archiving peers", async () => {
     const family = { id: "family", representative_id: "a", pinned: false };

@@ -19,6 +19,7 @@ import pytest
 import pytest_asyncio
 import sqlalchemy as sa
 from fastapi import FastAPI, Request
+from fastapi.testclient import TestClient
 from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
@@ -167,7 +168,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
     clients: list[httpx.AsyncClient] = []
 
     def make(
-        features: str,
+        features: str | FeatureFlags,
         *,
         conversations: SqlAlchemyConversationStore | None = None,
         permissions: SqlAlchemyPermissionStore | None = None,
@@ -209,7 +210,11 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
             if authenticated
             else None,
             account_store=account_store,
-            feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
+            feature_flags=(
+                features
+                if isinstance(features, FeatureFlags)
+                else resolve_feature_flags({"OMNIGENT_FEATURES": features})
+            ),
             plane=plane,
             mount_factory_gateway=mount_factory_gateway,
             space_store=space_store,
@@ -236,7 +241,7 @@ async def _project_with_identity(
     response = await client.post(
         "/v1/projects",
         json={"name": "Board", "config": {"agent_id": PROJECT_AGENT_ID, "workspace": "/work/p"}},
-        headers=HEADERS,
+        headers=HEADERS if owner is None else {"X-Forwarded-Email": owner},
     )
     assert response.status_code == 200, response.text
     project_id = response.json()["id"]
@@ -6509,7 +6514,6 @@ async def test_factory_worker_checks_owner_before_loading_a_different_parent_age
 async def test_uploaded_child_uses_the_project_owners_factory_flag(
     client_for: Any,
     db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
     scenario: str,
     expected: str | None,
 ) -> None:
@@ -6518,7 +6522,17 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
     from tests.server.integration.test_session_orchestration import _upload_native_worker
 
     globally_off = scenario == "direct-grant-globally-off"
-    client = client_for("" if globally_off else "factory")
+    enabled_users = {ALICE}
+    if scenario == "direct-grant-collaborator-only":
+        enabled_users = {BOB}
+    elif globally_off or scenario.endswith("owner-off"):
+        enabled_users = set()
+
+    class OwnerFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return user_id in enabled_users if feature is Feature.FACTORY else False
+
+    client = client_for("" if globally_off else OwnerFlags())
     project_id, identity_id = await _project_with_identity(
         client, db_uri, factory_on=scenario != "project-off"
     )
@@ -6527,14 +6541,6 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
     if scenario == "collaborator":
         _share(db_uri, project_id, LEVEL_EDIT)
     client.headers.update(AS_BOB if collaborator else HEADERS)
-    enabled_users = {ALICE}
-    if scenario == "direct-grant-collaborator-only":
-        enabled_users = {BOB}
-    elif globally_off or scenario.endswith("owner-off"):
-        enabled_users = set()
-    monkeypatch.setattr(
-        client._transport.app.state.factory, "_enabled_for", enabled_users.__contains__
-    )
     agent_id = NATIVE_AGENT_ID
     parent_args = (
         None if collaborator or scenario == "claude-bundle" else ["--permission-mode", "plan"]
@@ -6581,6 +6587,9 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
         uploaded = await post_session_bundle(
             client.post, "/v1/sessions", bundle, metadata=metadata
         )
+    if scenario == "direct-grant":
+        assert uploaded.status_code == 404, uploaded.text
+        return
     assert uploaded.status_code == 201, uploaded.text
     child = store.get_conversation(uploaded.json()["session_id"])
     assert child is not None
@@ -6745,20 +6754,25 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
     )
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.grant(ALICE, session.id, LEVEL_OWNER)
-    permissions.grant(BOB, session.id, LEVEL_EDIT)
+    _share(db_uri, project_id, LEVEL_EDIT)
     runner = install_recording_runner(monkeypatch)
     try:
         url = f"/v1/sessions/{session.id}"
+        readable = await client.get(url, headers=AS_BOB)
+        assert readable.status_code == 200, readable.text
+        assert readable.json()["permission_level"] == LEVEL_EDIT
         refused = await client.patch(url, json={picker: selected}, headers=AS_BOB)
         assert refused.status_code == 403, refused.text
-        assert (
-            store.get_conversation(session.id).terminal_launch_args == session.terminal_launch_args
-        )
+        unchanged = store.get_conversation(session.id)
+        assert unchanged is not None
+        assert unchanged.terminal_launch_args == session.terminal_launch_args
+        assert unchanged.labels == session.labels
         response = await client.patch(url, json={picker: selected}, headers=HEADERS)
         assert response.status_code == 200, response.text
         resumed = store.get_conversation(session.id)
         assert resumed is not None
         assert resumed.terminal_launch_args == role_permission_args(harness, selected)
+        assert resumed.labels[ROLE_PERMISSION_MODE_LABEL_KEY] == selected
         assert role_session_permission_args(
             harness, resumed.labels, resumed.terminal_launch_args
         ) == (role_permission_args(harness, selected))
@@ -8620,6 +8634,63 @@ async def _filed_session(client: httpx.AsyncClient, project_id: str, **fields: A
     return response.json()["id"]
 
 
+async def test_list_and_watch_keep_factory_root_sharing_metadata_stable(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    active_project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    root_id = await _filed_session(client, active_project_id, agent_id=PROJECT_AGENT_ID)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(BOB)
+    permissions.grant(BOB, root_id, LEVEL_READ)
+
+    def watched_rows(session_ids: list[str]) -> dict[str, dict[str, Any]]:
+        with TestClient(client._transport.app).websocket_connect(
+            "/v1/sessions/updates", headers=HEADERS
+        ) as socket:
+            socket.send_json({"type": "watch", "session_ids": session_ids})
+            snapshot = socket.receive_json()
+        assert snapshot["type"] == "snapshot"
+        return {row["id"]: row for row in snapshot["items"]}
+
+    async def listed_rows(kind: str) -> dict[str, dict[str, Any]]:
+        response = await client.get(f"/v1/sessions?kind={kind}&limit=1000", headers=HEADERS)
+        assert response.status_code == 200, response.text
+        return {row["id"]: row for row in response.json()["data"]}
+
+    # An owned root with a historical direct grant is filtered even when it is
+    # the only row in the authorization batch.
+    assert (await listed_rows("default"))[root_id]["shared_with_others"] is False
+    assert watched_rows([root_id])[root_id]["shared_with_others"] is False
+
+    child = conversations.create_conversation(
+        kind="sub_agent",
+        title="child",
+        parent_conversation_id=root_id,
+        project_id=active_project_id,
+        agent_id=IDENTITY_AGENT_ID,
+    )
+    permissions.grant(ALICE, child.id, LEVEL_OWNER)
+    all_rows = await listed_rows("any")
+    assert {root_id, child.id} <= all_rows.keys()
+    assert all_rows[root_id]["shared_with_others"] is False
+    assert watched_rows([root_id, child.id])[root_id]["shared_with_others"] is False
+
+    # Projects opted out of Factory keep their stored session grants.
+    inactive_project = await client.post(
+        "/v1/projects",
+        json={"name": "Opt out", "config": {"agent_id": PROJECT_AGENT_ID}},
+        headers=HEADERS,
+    )
+    assert inactive_project.status_code == 200, inactive_project.text
+    inactive_project_id = inactive_project.json()["id"]
+    inactive_root_id = await _filed_session(client, inactive_project_id, agent_id=PROJECT_AGENT_ID)
+    permissions.grant(BOB, inactive_root_id, LEVEL_READ)
+    assert (await listed_rows("default"))[inactive_root_id]["shared_with_others"] is True
+    assert watched_rows([inactive_root_id])[inactive_root_id]["shared_with_others"] is True
+
+
 # A role session stays in its Factory project on every move path, which the UI's row gate
 # can't promise for a family's hidden role member or for API callers.
 async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_moves(
@@ -8684,37 +8755,49 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     )
     assert joined.status_code == 200, joined.text
     # A refused move writes nothing, not even the runner detach it carries.
-    assert conversations.set_runner_id(solo_role, "f" * 32)
-    before = conversations.get_conversation(solo_role)
-    items_before = (await on.get(f"/v1/sessions/{solo_role}", headers=HEADERS)).json()["items"]
-    combined = await on.patch(
-        f"/v1/sessions/{solo_role}",
-        json={"project_id": other_id, "runner_id": ""},
-        headers=HEADERS,
-    )
-    assert combined.status_code == 409, combined.text
-    after = conversations.get_conversation(solo_role)
-    assert after == before and after is not None and after.runner_id == "f" * 32
-    shown = (await on.get(f"/v1/sessions/{solo_role}", headers=HEADERS)).json()
-    assert shown["items"] == items_before
-    # A bulk move sends one request per session: only the plain session leaves.
+    for session_id, destination, status in ((solo_role, other_id, 409), (solo_plain, "", 403)):
+        assert conversations.set_runner_id(session_id, "f" * 32)
+        before = conversations.get_conversation(session_id)
+        items_before = (await on.get(f"/v1/sessions/{session_id}", headers=HEADERS)).json()[
+            "items"
+        ]
+        combined = await on.patch(
+            f"/v1/sessions/{session_id}",
+            json={"project_id": destination, "runner_id": ""},
+            headers=HEADERS,
+        )
+        assert combined.status_code == status, combined.text
+        after = conversations.get_conversation(session_id)
+        assert after == before and after is not None
+        assert after.runner_id == "f" * 32 and after.project_id == project_id
+        shown = (await on.get(f"/v1/sessions/{session_id}", headers=HEADERS)).json()
+        assert shown["items"] == items_before
+    # A bulk move sends one request per session; the project retains every member.
     bulk = await asyncio.gather(*(move(on, s, other_id) for s in (solo_plain, solo_role, plain)))
-    assert [r.status_code for r in bulk] == [200, 409, 409]
-    stored = {s: conversations.get_conversation(s) for s in (plain, solo_role, hidden_role)}
+    assert [r.status_code for r in bulk] == [403, 409, 409]
+    stored = {
+        s: conversations.get_conversation(s) for s in (solo_plain, plain, solo_role, hidden_role)
+    }
     assert all(row is not None and row.project_id == project_id for row in stored.values())
 
-    # Deleting the project archives and unfiles each family in one request, a role's included.
+    # A legacy archive-and-unfile request cannot bypass the Factory boundary.
     writer = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
         project_id, actor_user_id=ALICE, name="Writer", agent_id=IDENTITY_AGENT_ID
     )
     leaving_role = await _filed_session(on, project_id, project_identity_id=writer.id)
     unfile = {"archived": True, "project_id": "", "labels": {"omni_project": ""}}
-    deleting = await on.patch(f"/v1/sessions/{leaving_role}", json=unfile, headers=HEADERS)
-    assert deleting.status_code == 200, deleting.text
-    left = conversations.get_conversation(leaving_role)
-    assert left is not None and left.archived and left.project_id is None
-    # Archiving a representative unfiles its family, so a live role sibling still holds it.
-    holding = await on.patch(f"/v1/sessions/{plain}", json=unfile, headers=HEADERS)
+    before = conversations.get_conversation(leaving_role)
+    assert before is not None and not before.archived
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        deleting = await on.patch(f"/v1/sessions/{leaving_role}", json=unfile, headers=HEADERS)
+    assert deleting.status_code == 403, deleting.text
+    assert deleting.json()["error"]["code"] == "forbidden"
+    assert not any(map(is_write_statement, statements)), statements
+    assert conversations.get_conversation(leaving_role) == before
+    # Other combined edits still cannot unfile the representative's live role sibling.
+    holding = await on.patch(
+        f"/v1/sessions/{plain}", json={**unfile, "title": "Rename"}, headers=HEADERS
+    )
     assert holding.status_code == 409, holding.text
     assert {m.project_id for m in conversations.get_session_family(plain)} == {project_id}
 
@@ -8726,10 +8809,16 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     # An exact real-route SQL budget: the off path reads no session owner. Five are the
     # Mac Chrome write middleware's one-time look at this session's provenance stamp on a
     # fresh app, which it then remembers.
-    assert len(statements) == 75, statements
+    assert len(statements) == 69, statements
+    # Only the destination ownership check reads a project while Factory is off.
+    assert sum("FROM projects" in sql for sql in statements) == 1, statements
     unfiled = await move(off, plain, "")
     assert unfiled.status_code == 200, unfiled.text
     assert {m.project_id for m in conversations.get_session_family(plain)} == {None}
+    deleting = await off.patch(f"/v1/sessions/{solo_role}", json=unfile, headers=HEADERS)
+    assert deleting.status_code == 200, deleting.text
+    left = conversations.get_conversation(solo_role)
+    assert left is not None and left.archived and left.project_id is None
 
 
 @pytest.mark.parametrize("hide_codex", [False, True], ids=["prefer-codex", "hidden-from-picker"])
