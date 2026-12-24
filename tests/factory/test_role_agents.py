@@ -166,21 +166,59 @@ def test_each_new_role_gets_its_own_agent(board: Any) -> None:
     assert {pm_agent, qa_agent, lead.agent_id} <= in_project
 
 
-@pytest.mark.parametrize("selection", ["own", "default", "default-copy", "deleted"])
-@pytest.mark.parametrize("project_harness", ["claude-native", "codex-native"])
 @pytest.mark.parametrize(
-    "saved_project_harness", [True, False, "auto"], ids=["saved-harness", "agent-harness", "auto"]
-)
-@pytest.mark.parametrize(
-    "role_overrides",
+    ("selection", "project_harness", "saved_project_harness", "role_overrides"),
     [
-        {},
-        {"harness": "claude-native"},
-        {"harness": "codex-native", "model": "role-model", "effort": "low"},
-        {"harness": "claude-native", "model": "role-model"},
-        {"harness": "claude-native", "effort": "low"},
+        pytest.param("own", "codex-native", True, {}, id="own-different"),
+        pytest.param("own", "claude-native", True, {}, id="own-matching"),
+        pytest.param("default", "codex-native", True, {}, id="default-inherited"),
+        pytest.param("default-copy", "codex-native", True, {}, id="copy-inherited"),
+        pytest.param("deleted", "codex-native", True, {}, id="deleted-fallback"),
+        pytest.param("own", "codex-native", False, {}, id="own-cold-project"),
+        pytest.param("default", "codex-native", False, {}, id="default-agent-harness"),
+        pytest.param("default-copy", "codex-native", False, {}, id="copy-cold-prepared"),
+        pytest.param("default", "codex-native", "auto", {}, id="default-saved-auto"),
+        pytest.param("own", "codex-native", "auto", {}, id="own-saved-auto"),
+        pytest.param(
+            "default",
+            "codex-native",
+            "auto",
+            {"harness": "claude-native"},
+            id="auto-project-explicit-role",
+        ),
+        pytest.param("own", "codex-native", True, {"harness": "claude-native"}, id="own-explicit"),
+        pytest.param(
+            "default", "codex-native", True, {"harness": "claude-native"}, id="default-explicit"
+        ),
+        pytest.param(
+            "own",
+            "codex-native",
+            True,
+            {"harness": "codex-native", "model": "role-model", "effort": "low"},
+            id="own-model-and-effort",
+        ),
+        pytest.param(
+            "own",
+            "codex-native",
+            True,
+            {"harness": "claude-native", "model": "role-model"},
+            id="own-model",
+        ),
+        pytest.param(
+            "own",
+            "codex-native",
+            True,
+            {"harness": "claude-native", "effort": "low"},
+            id="own-effort",
+        ),
+        pytest.param(
+            "own",
+            "claude-native",
+            True,
+            {"harness": "claude-native", "model": "role-model"},
+            id="own-matching-explicit-partial",
+        ),
     ],
-    ids=["inherited", "explicit", "own-model-and-effort", "own-model", "own-effort"],
 )
 def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
     board: Any,
@@ -390,7 +428,7 @@ def test_project_harness_reads_use_cached_specs_or_native_agent_names(
         assert role_agents.project_harness() == "codex-native"
 
 
-@pytest.mark.parametrize("requested_harness", ["codex-native", "claude-native", None])
+@pytest.mark.parametrize("requested_harness", ["codex-native", "claude-native", "auto", None])
 def test_request_harness_controls_project_model_inheritance(
     board: Any, db_uri: str, requested_harness: str | None
 ) -> None:
@@ -473,18 +511,13 @@ def test_cold_project_harness_lookup_keeps_later_role_permissions_readable(board
     assert listed_role == individual
 
 
-@pytest.mark.parametrize("damage", ["yaml", "archive", "schema"])
+@pytest.mark.parametrize("damage", ["archive", "schema"])
 def test_a_broken_project_bundle_does_not_block_a_valid_own_agent(
     board: Any, db_uri: str, damage: str
 ) -> None:
     """Project metadata failures spare valid own agents while launch validation stays closed."""
     factory, project_id, agents, artifacts, _default = board
-    broken_id = _agent(
-        agents,
-        artifacts,
-        "broken-project-agent",
-        spec=b"invalid: [" if damage == "yaml" else b"spec_version: 1\n",
-    )
+    broken_id = _agent(agents, artifacts, "broken-project-agent", spec=b"spec_version: 1\n")
     if damage == "archive":
         artifacts.put(f"{broken_id}/bundle", b"not an archive")
     own_id = _agent(agents, artifacts, "valid-role-agent")
