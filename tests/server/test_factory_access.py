@@ -1350,13 +1350,18 @@ async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("archive_mode", ["cleanup", "ordinary", "host_dead"])
+@pytest.mark.parametrize(
+    ("archive_mode", "child_has_host"),
+    [("cleanup", False), ("ordinary", False), ("host_dead", False), ("cleanup", True)],
+    ids=["cleanup", "ordinary", "host_dead", "explicit_child_host"],
+)
 async def test_cleanup_shared_runner_uses_owner_stop_receipt(
     runtime_init: None,
     db_uri: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     archive_mode: str,
+    child_has_host: bool,
 ) -> None:
     import json
     from types import SimpleNamespace
@@ -1403,14 +1408,20 @@ async def test_cleanup_shared_runner_uses_owner_stop_receipt(
     def send(conn: Any, text: str) -> None:
         frame = json.loads(text)
         if frame["kind"] == "host.session_stop_status":
+            # Without lifetime evidence, only the owner has a witnessed exit.
+            exit_status = "unknown"
+            if frame["session_id"] == root:
+                exit_status = (
+                    "stopped"
+                    if status[0] != "alive"
+                    and (stops or (archive_mode == "host_dead" and status[0] == "dead"))
+                    else "running"
+                )
             conn.pending_session_stop_status[frame["request_id"]].set_result(
                 {
                     "session_id": frame["session_id"],
                     "runner_id": frame["runner_id"],
-                    "status": "stopped"
-                    if status[0] != "alive"
-                    and (stops or (archive_mode == "host_dead" and status[0] == "dead"))
-                    else "running",
+                    "status": exit_status,
                 }
             )
         elif frame["kind"] == "host.runner_status":
@@ -1462,8 +1473,14 @@ async def test_cleanup_shared_runner_uses_owner_stop_receipt(
             )
             assert created.status_code == 201, created.text
             child = stores.get_conversation(created.json()["id"])
+            assert child is not None
+            if child_has_host:
+                stores.set_host_id(child.id, host_id, workspace="/tmp/demo")
+                child = stores.get_conversation(child.id)
+                assert child is not None
             assert _STOP_RECEIPT_LABEL not in child.labels
             assert child.kind == "sub_agent"
+            assert child.host_id == (host_id if child_has_host else None)
             assert child.runner_id == runner_id and child.parent_conversation_id == root
             assert child.family_id != root
             from omnigent.stores.conversation_store import (
@@ -1486,6 +1503,8 @@ async def test_cleanup_shared_runner_uses_owner_stop_receipt(
                     request, ALICE, project, child, stores, wait_for_stop=True
                 )
             assert stores.get_conversation(child.id).project_id == project_id
+            parent = stores.get_conversation(root)
+            assert parent is not None and parent.project_id == project_id
             assert stops == []
             status[0] = "unknown"
             with pytest.raises(OmnigentError):
@@ -1493,6 +1512,10 @@ async def test_cleanup_shared_runner_uses_owner_stop_receipt(
                     request, ALICE, project, child, stores, wait_for_stop=True
                 )
             assert stops == []
+            parent = stores.get_conversation(root)
+            assert parent is not None and parent.project_id == project_id
+            before_exit = stores.get_conversation(child.id)
+            assert before_exit is not None and before_exit.project_id == project_id
             if archive_mode == "host_dead":
                 status[0] = "dead"
                 stop_result[0] = {"status": "failed", "error": f"unknown runner: {runner_id}"}
@@ -1532,6 +1555,8 @@ async def test_cleanup_shared_runner_uses_owner_stop_receipt(
                 )
                 assert response.status_code == 200 and response.json()["remaining"] is False
             assert stores.get_conversation(child.id).project_id is None
+            parent = stores.get_conversation(root)
+            assert parent is not None and parent.project_id is None
             kept_side_chat = stores.get_conversation(side_chat.id)
             assert kept_side_chat is not None and kept_side_chat.archived
             assert kept_side_chat.project_id is None

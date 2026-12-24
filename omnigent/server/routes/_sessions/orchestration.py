@@ -1170,7 +1170,10 @@ async def _best_effort_stop(
 
     async def _stop(target_id: str) -> None:
         try:
-            await _stop_session_via_runner(target_id, runner_router)
+            if cleanup:
+                await _stop_session_via_runner(target_id, runner_router, cleanup=True)
+            else:
+                await _stop_session_via_runner(target_id, runner_router)
         except Exception:  # noqa: BLE001
             _logger.debug(
                 "Best-effort stop failed for %s; proceeding anyway",
@@ -1520,11 +1523,12 @@ async def _archive_stop(
         SCHEDULED_TASK_ORIGIN_LABEL_KEY,
         WORKTREE_ROOT_LABEL_KEY,
     )
+    lookup_options: dict[str, Any] = {"label_keys": label_keys} if require_stop_ack else {}
     conv: Any = None
     for _attempt in range(_ARCHIVE_STOP_LOOKUP_ATTEMPTS):
         try:
             conv = await asyncio.to_thread(
-                conversation_store.get_conversation, session_id, label_keys=label_keys
+                conversation_store.get_conversation, session_id, **lookup_options
             )
             break
         except Exception:  # noqa: BLE001
@@ -1556,13 +1560,16 @@ async def _archive_stop(
     # resources so children sharing an ancestor's runner leave the ancestor up.
     runner_teardown_ok = True
     runner_client = None
+    routing_options: dict[str, Any] = (
+        {"label_keys": ROUTING_LABEL_KEYS} if require_stop_ack else {}
+    )
     try:
         runner_client = await _facade._get_runner_client(
             session_id,
             runner_router,
             conversation=conv,
             for_control=True,
-            label_keys=ROUTING_LABEL_KEYS,
+            **routing_options,
         )
         if runner_client is not None:
             # Tunnel transports ignore HTTPX timeouts; bound headers and body consumption.
@@ -1607,7 +1614,8 @@ async def _archive_stop(
             teardown_host_id = receipt_host
     if teardown_host_id and conv.runner_id:
         try:
-            owns_runner = await _owns_host_runner(conv, conversation_store, label_keys=())
+            ownership_options: dict[str, Any] = {"label_keys": ()} if require_stop_ack else {}
+            owns_runner = await _owns_host_runner(conv, conversation_store, **ownership_options)
             if require_stop_ack and (not owns_runner or not runner_teardown_ok):
                 receipt = receipt_host == teardown_host_id
                 host_conn = (

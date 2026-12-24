@@ -17,7 +17,7 @@ from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.inner._subprocess_lifecycle import await_joined
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
-from omnigent.runner.routing import ROUTING_LABEL_KEYS, routing_host_session
+from omnigent.runner.routing import ROUTING_LABEL_KEYS
 from omnigent.server.session_orchestration import require_archive_outside_source_lineage
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.project_store import factory_config_enabled
@@ -31,7 +31,6 @@ _ARCHIVE_CONCURRENCY = 32
 
 # This prefix is already protected from client writes by older replicas.
 _STOP_RECEIPT_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.stopped_runner.v2"
-_STOP_RECEIPT_ANCESTOR_LIMIT = 16
 _MEMBER_TEARDOWN_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.member.v1"
 
 
@@ -50,16 +49,17 @@ def runner_stop_receipt_host(
     member: Conversation, conversation_store: ConversationStore
 ) -> str | None:
     """Return the host attested by the owner of this exact runner generation."""
+    from omnigent.server.routes._sessions.helpers import _host_runner_owner
+
     if not member.runner_id:
         return None
     label_keys = (*ROUTING_LABEL_KEYS, _STOP_RECEIPT_LABEL)
     current = conversation_store.get_conversation(member.id, label_keys=label_keys)
     if current is None or current.runner_id != member.runner_id:
         return None
-    owner = routing_host_session(
+    owner = _host_runner_owner(
         current,
         conversation_store,
-        max_ancestor_reads=_STOP_RECEIPT_ANCESTOR_LIMIT - 1,
         label_keys=label_keys,
     )
     if owner is None:
@@ -97,11 +97,12 @@ async def query_session_stop_status(
     )
     from omnigent.server.project_cleanup_walks import current_cleanup_budget
     from omnigent.server.routes import sessions as facade
+    from omnigent.server.routes._sessions.helpers import _host_runner_owner
 
     if not member.runner_id or registry is None:
         return None
     owner = await asyncio.to_thread(
-        routing_host_session, member, conversation_store, label_keys=ROUTING_LABEL_KEYS
+        _host_runner_owner, member, conversation_store, label_keys=ROUTING_LABEL_KEYS
     )
     if owner is None or owner.runner_id != member.runner_id or owner.host_id is None:
         return None
@@ -139,7 +140,7 @@ async def query_session_stop_status(
         )
         current_owner = (
             await asyncio.to_thread(
-                routing_host_session, current, conversation_store, label_keys=ROUTING_LABEL_KEYS
+                _host_runner_owner, current, conversation_store, label_keys=ROUTING_LABEL_KEYS
             )
             if current is not None
             else None
@@ -336,11 +337,23 @@ async def preflight_project_family_archive(
                     continue
         if request.headers.get(ORCHESTRATION_SOURCE_HEADER):
             await asyncio.to_thread(
-                require_archive_outside_source_lineage, request, member.id, conversation_store
+                require_archive_outside_source_lineage,
+                request,
+                member.id,
+                conversation_store,
+                wait_for_stop=reconcile_archived,
             )
-            await _require_archive_spares_source_runner(request, member.id, conversation_store)
+            await _require_archive_spares_source_runner(
+                request, member.id, conversation_store, wait_for_stop=reconcile_archived
+            )
         try:
-            await _require_archive_teardown_replica(request, member.id, conversation_store, member)
+            await _require_archive_teardown_replica(
+                request,
+                member.id,
+                conversation_store,
+                member,
+                wait_for_stop=reconcile_archived,
+            )
         except WrongReplicaError as error:
             remote.append((member, error))
         else:

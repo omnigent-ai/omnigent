@@ -115,7 +115,12 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runner.launch_failure import classify_native_turn_error, diagnose_model_unavailable
-from omnigent.runner.routing import ROUTING_LABEL_KEYS, RoutedRunner, RunnerRouter
+from omnigent.runner.routing import (
+    ROUTING_LABEL_KEYS,
+    RoutedRunner,
+    RunnerRouter,
+    routing_host_session,
+)
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runner.subagent_routing import ROUTING_DECISION_LABEL_KEY
 from omnigent.runner.transports.ws_tunnel.registry import RunnerSession, TunnelRegistry
@@ -7592,14 +7597,46 @@ async def _owns_host_runner(
     """
     if not conv.host_id or not conv.runner_id:
         return False
+    if conv.parent_conversation_id is None:
+        return True
+    owner = await asyncio.to_thread(
+        _host_runner_owner,
+        conv,
+        conversation_store,
+        label_keys=label_keys,
+        resolve_shared=False,
+    )
+    return owner is not None
+
+
+def _host_runner_owner(
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    *,
+    label_keys: tuple[str, ...] | None = None,
+    resolve_shared: bool = True,
+) -> Conversation | None:
+    """Resolve runner ownership within the bounded ancestor walk.
+
+    Ordinary stop checks refuse inherited runners immediately; cleanup resolves
+    their owning ancestor so evidence uses the owner's session identity.
+    """
+    if resolve_shared and conv.host_id is None:
+        routed = routing_host_session(conv, conversation_store, label_keys=label_keys)
+        if routed is None:
+            return None
+        conv = routed
+    if not conv.host_id or not conv.runner_id:
+        return None
     from omnigent.server.project_cleanup_walks import current_cleanup_budget
 
     budget = current_cleanup_budget()
+    owner = conv
     visited = {conv.id}
     ancestor_id = conv.parent_conversation_id
     for _ in range(_OWNERSHIP_ANCESTOR_LOOKUP_LIMIT):
         if ancestor_id is None:
-            return True
+            return owner
         if ancestor_id in visited:
             break
         visited.add(ancestor_id)
@@ -7607,13 +7644,9 @@ async def _owns_host_runner(
             budget.take(1)
         try:
             if label_keys is None:
-                ancestor = await asyncio.to_thread(
-                    conversation_store.get_conversation, ancestor_id
-                )
+                ancestor = conversation_store.get_conversation(ancestor_id)
             else:
-                ancestor = await asyncio.to_thread(
-                    conversation_store.get_conversation, ancestor_id, label_keys=label_keys
-                )
+                ancestor = conversation_store.get_conversation(ancestor_id, label_keys=label_keys)
         except Exception:  # noqa: BLE001
             _logger.warning(
                 "Runner ownership check for %s could not read ancestor %s; leaving the runner up",
@@ -7622,17 +7655,19 @@ async def _owns_host_runner(
                 exc_info=True,
                 extra={"session_id": conv.id},
             )
-            return False
+            return None
         # A missing or unbound ancestor row could hide the owner, so leave the runner up.
-        if (
-            ancestor is None
-            or ancestor.runner_id == conv.runner_id
-            or (ancestor.runner_id is None and ancestor.host_id == conv.host_id)
-        ):
-            return False
+        if ancestor is None or (ancestor.runner_id is None and ancestor.host_id == conv.host_id):
+            return None
+        if ancestor.runner_id == conv.runner_id:
+            if not resolve_shared:
+                return None
+            if ancestor.host_id not in (None, conv.host_id):
+                return None
+            owner = ancestor
         ancestor_id = ancestor.parent_conversation_id
     if ancestor_id is None:
-        return True
+        return owner
     _logger.warning(
         "Runner ownership check for %s stopped at ancestor %s (cycle or more than %d "
         "ancestors); leaving the runner up",
@@ -7641,7 +7676,7 @@ async def _owns_host_runner(
         _OWNERSHIP_ANCESTOR_LOOKUP_LIMIT,
         extra={"session_id": conv.id},
     )
-    return False
+    return None
 
 
 def _spawn_superseded_runner_stop(
@@ -9717,6 +9752,7 @@ async def _stop_session_via_runner_impl(
     runner_router: Any,
     *,
     conversation: Conversation | None = None,
+    cleanup: bool = False,
 ) -> bool:
     """
     Forward a ``stop_session`` request to the bound runner, surfacing
@@ -9756,9 +9792,10 @@ async def _stop_session_via_runner_impl(
     """
     from omnigent.runtime import get_runner_client
 
+    routing_options: dict[str, Any] = {"label_keys": ROUTING_LABEL_KEYS} if cleanup else {}
     if conversation is None:
         runner_client = await _get_runner_client(
-            session_id, runner_router, for_control=True, label_keys=ROUTING_LABEL_KEYS
+            session_id, runner_router, for_control=True, **routing_options
         )
     else:
         runner_client = await _get_runner_client(
@@ -9766,7 +9803,7 @@ async def _stop_session_via_runner_impl(
             runner_router,
             conversation=conversation,
             for_control=True,
-            label_keys=ROUTING_LABEL_KEYS,
+            **routing_options,
         )
     if runner_client is None and conversation is None:
         runner_client = cast("httpx.AsyncClient | None", get_runner_client())

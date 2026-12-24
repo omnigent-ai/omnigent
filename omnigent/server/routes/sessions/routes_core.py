@@ -822,6 +822,8 @@ async def _require_archive_teardown_replica(
     session_id: str,
     conversation_store: ConversationStore,
     conversation: Conversation | None = None,
+    *,
+    wait_for_stop: bool = False,
 ) -> None:
     """
     Reject an archive this replica cannot tear down, before the flag commits.
@@ -846,14 +848,15 @@ async def _require_archive_teardown_replica(
     host_store = getattr(request.app.state, "host_store", None)
     if host_registry is None or host_store is None:
         return
+    lookup_options: dict[str, Any] = {"label_keys": ROUTING_LABEL_KEYS} if wait_for_stop else {}
     conv = conversation or await asyncio.to_thread(
-        conversation_store.get_conversation, session_id, label_keys=ROUTING_LABEL_KEYS
+        conversation_store.get_conversation, session_id, **lookup_options
     )
     if conv is None or conv.runner_id is None:
         return
     # A sub-agent or side chat on its ancestor's runner inherits that ancestor's host.
     owner = await asyncio.to_thread(
-        routing_host_session, conv, conversation_store, label_keys=ROUTING_LABEL_KEYS
+        routing_host_session, conv, conversation_store, **lookup_options
     )
     if owner is None or owner.host_id is None or owner.runner_id != conv.runner_id:
         return
@@ -872,6 +875,8 @@ async def _require_archive_spares_source_runner(
     request: Request,
     session_id: str,
     conversation_store: ConversationStore,
+    *,
+    wait_for_stop: bool = False,
 ) -> None:
     """
     Refuse an agent-tool archive whose teardown would stop the caller's runner.
@@ -891,14 +896,17 @@ async def _require_archive_spares_source_runner(
     source_id = normalize_uuid(raw_source)
     if not source_id or source_id == normalize_uuid(session_id):
         return
+    lookup_options: dict[str, Any] = {"label_keys": ()} if wait_for_stop else {}
     target = await asyncio.to_thread(
-        conversation_store.get_conversation, session_id, label_keys=()
+        conversation_store.get_conversation, session_id, **lookup_options
     )
-    source = await asyncio.to_thread(conversation_store.get_conversation, source_id, label_keys=())
+    source = await asyncio.to_thread(
+        conversation_store.get_conversation, source_id, **lookup_options
+    )
     if target is None or source is None or not source.runner_id:
         return
     if source.runner_id == target.runner_id and await _owns_host_runner(
-        target, conversation_store, label_keys=()
+        target, conversation_store, **lookup_options
     ):
         raise OmnigentError(
             "An agent cannot archive a session that owns the runner it runs on",
@@ -5343,6 +5351,7 @@ def register_core_routes(
             budget.reserve_consumer(len(cleanup_descendant_ids) + 1)
             cleanup_walk = budget.descendant_snapshots[normalize_uuid(session_id) or session_id]
             cleanup_runner_ids = set(cleanup_walk.runner_ids)
+        cleanup_overflow = False
         updated: Conversation | None = None
         if expected_runner is not None:
             if cleanup_project_id is not None and expected_runner.project_id != cleanup_project_id:
@@ -5376,6 +5385,7 @@ def register_core_routes(
                 )
         if cleanup_descendant_ids is not None:
             from omnigent.server.project_cleanup_walks import (
+                CleanupCollectionTooLarge,
                 current_cleanup_budget,
                 discard_cleanup_walks,
             )
@@ -5384,13 +5394,20 @@ def register_core_routes(
             for runner_id in cleanup_runner_ids:
                 discard_cleanup_walks(lifecycle_id, runner_id)
             discard_cleanup_walks(lifecycle_id)
-            current_descendant_ids = await _prepare_cleanup_descendant_stop(
-                lifecycle_id, conversation_store
-            )
-            budget = current_cleanup_budget()
-            assert budget is not None
-            budget.reserve_consumer(len(set(current_descendant_ids) - set(cleanup_descendant_ids)))
-            cleanup_descendant_ids = current_descendant_ids
+            try:
+                current_descendant_ids = await _prepare_cleanup_descendant_stop(
+                    lifecycle_id, conversation_store
+                )
+            except CleanupCollectionTooLarge:
+                # The archive committed; stop its validated targets before retrying.
+                cleanup_overflow = True
+            else:
+                budget = current_cleanup_budget()
+                assert budget is not None
+                budget.reserve_consumer(
+                    len(set(current_descendant_ids) - set(cleanup_descendant_ids))
+                )
+                cleanup_descendant_ids = current_descendant_ids
         # Archiving hides the session from the default view (and its unread
         # dot), so drop its per-user read-state to bound in-memory growth.
         # Only on archive→true; unarchiving leaves it pruned (reads as seen).
@@ -5419,6 +5436,10 @@ def register_core_routes(
             }
             if wait_for_stop:
                 from omnigent.db.db_models import current_workspace_id
+                from omnigent.server.project_cleanup_walks import (
+                    CleanupCollectionTooLarge,
+                    CleanupPending,
+                )
 
                 tasks = getattr(request.app.state, "project_cleanup_stop_tasks", None)
                 if tasks is None:
@@ -5444,14 +5465,21 @@ def register_core_routes(
 
                     task.add_done_callback(forget)
                 try:
-                    if not await asyncio.wait_for(asyncio.shield(task), timeout=30.0):
-                        return False
+                    stopped = await asyncio.wait_for(asyncio.shield(task), timeout=30.0)
                 except TimeoutError:
-                    return False
+                    stopped = False
                 except asyncio.CancelledError:
                     caller = asyncio.current_task()
                     if caller is not None and caller.cancelling():
                         raise
+                    stopped = False
+                except CleanupCollectionTooLarge:
+                    if not cleanup_overflow:
+                        raise
+                    stopped = False
+                if cleanup_overflow:
+                    raise CleanupPending
+                if not stopped:
                     return False
             else:
                 _spawn_archive_stop(
@@ -5517,16 +5545,21 @@ def register_core_routes(
                 raise OmnigentError("Project member changed", code=ErrorCode.CONFLICT)
             if request.headers.get(ORCHESTRATION_SOURCE_HEADER):
                 await asyncio.to_thread(
-                    require_archive_outside_source_lineage, request, session_id, conversation_store
+                    require_archive_outside_source_lineage,
+                    request,
+                    session_id,
+                    conversation_store,
+                    wait_for_stop=wait_for_stop,
                 )
                 await _require_archive_spares_source_runner(
-                    request, session_id, conversation_store
+                    request, session_id, conversation_store, wait_for_stop=wait_for_stop
                 )
         await _require_archive_teardown_replica(
             request,
             session_id,
             conversation_store,
             member if cleanup_project is not None else None,
+            wait_for_stop=wait_for_stop,
         )
         if not await _set_session_archived(
             request,

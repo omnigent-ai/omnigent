@@ -190,6 +190,7 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
     app, _ = _app(db_uri, tmp_path, FactoryOn())
     store = SqlAlchemyConversationStore(db_uri)
     engine = get_or_create_engine(db_uri)
+    root = ""
     children: list[str] = []
     stopped: list[str] = []
     injected = False
@@ -230,6 +231,8 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
             assert child.project_id is None
             children.append(child.id)
             common._session_status_cache[child.id] = "running"
+        if race == "overflow":
+            common._session_status_cache[root] = "running"
         if race == "pause":
             budget.keys_left = budget.statements_left = 0
 
@@ -253,9 +256,9 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
             assert injected
             current = store.get_conversation(root)
             if race == "overflow":
-                assert response.status_code == 409, response.text
-                assert response.json()["error"]["cleanup_code"] == "cleanup_collection_too_large"
-                assert current.archived and current.project_id == project and not stopped
+                assert response.status_code == 200 and response.json()["remaining"], response.text
+                assert current is not None and current.archived and current.project_id == project
+                assert stopped == [root]
             elif race in {"pause", "reserve"}:
                 assert response.status_code == 200 and response.json()["remaining"], response.text
                 assert current.archived is (race == "pause")
@@ -280,6 +283,7 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
                 assert store.get_conversation(root).project_id is None
     finally:
         set_runner_client(previous_client)
+        common._session_status_cache.pop(root, None)
         for child_id in children:
             common._session_status_cache.pop(child_id, None)
         app.state.factory.close()
@@ -406,9 +410,13 @@ async def test_cleanup_routes_side_chat_by_projected_ancestor_labels(
 
 
 @pytest.mark.asyncio
-async def test_archive_stop_runner_routing_uses_projected_labels(db_uri: str) -> None:
+@pytest.mark.parametrize("cleanup", [True, False], ids=["cleanup", "ordinary"])
+async def test_archive_stop_runner_routing_uses_projected_labels(
+    db_uri: str, cleanup: bool
+) -> None:
     from omnigent.runner.routing import RunnerRouter
     from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+    from omnigent.server.project_cleanup_walks import cleanup_walk_scope
     from omnigent.server.routes._sessions import common
 
     store = SqlAlchemyConversationStore(db_uri)
@@ -427,11 +435,16 @@ async def test_archive_stop_runner_routing_uses_projected_labels(db_uri: str) ->
 
     sa.event.listen(engine, "before_cursor_execute", record)
     try:
-        await orchestration._archive_stop(session.id, store, router, host_registry=None)
+        with cleanup_walk_scope():
+            await orchestration._archive_stop(
+                session.id, store, router, host_registry=None, require_stop_ack=cleanup
+            )
     finally:
         sa.event.remove(engine, "before_cursor_execute", record)
         common._session_status_cache.pop(session.id, None)
-    assert reads and all(".key in (" in sql for sql in reads), reads
+    assert reads
+    projected_reads = [sql for sql in reads if ".key in (" in sql]
+    assert projected_reads == (reads if cleanup else []), reads
 
 
 @pytest.mark.asyncio
