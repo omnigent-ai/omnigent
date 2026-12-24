@@ -1067,15 +1067,30 @@ async def _prepare_cleanup_descendant_stop(
     session_id: str,
     conversation_store: ConversationStore,
 ) -> list[str]:
-    """Collect and reserve cleanup stop work before the archive write."""
-    from omnigent.server.project_cleanup_walks import current_cleanup_budget
+    """Check descendant and runner-sharing cleanup limits before the archive write."""
+    from omnigent.server.project_cleanup_walks import descendant_walks
 
     descendant_ids = await _collect_descendant_conversation_ids(
         conversation_store, session_id, cleanup=True
     )
-    budget = current_cleanup_budget()
-    assert budget is not None
-    budget.reserve_consumer(len(descendant_ids) + 1)
+    checked_runners: set[str] = set()
+    for target_id in [session_id, *descendant_ids]:
+        target = await asyncio.to_thread(
+            conversation_store.get_conversation, target_id, label_keys=()
+        )
+        if (
+            target is not None
+            and target.runner_id is not None
+            and target.runner_id not in checked_runners
+            and await _owns_host_runner(target, conversation_store, label_keys=())
+        ):
+            descendant_walks[session_id].runner_ids.add(target.runner_id)
+            lock = _intentional_runner_stop_locks.setdefault(target.runner_id, asyncio.Lock())
+            async with lock:
+                await _collect_runner_stop_statuses(
+                    target_id, target.runner_id, conversation_store, cleanup=True
+                )
+            checked_runners.add(target.runner_id)
     return descendant_ids
 
 
@@ -1108,7 +1123,7 @@ async def _best_effort_stop(
     :returns: The sub-agent descendant ids it looked up, so the caller can
         clean them up too; empty when the lookup failed.
     """
-    from omnigent.server.project_cleanup_walks import CleanupPending
+    from omnigent.server.project_cleanup_walks import CleanupPending, current_cleanup_budget
 
     try:
         if cleanup:
@@ -1117,6 +1132,10 @@ async def _best_effort_stop(
                 if cleanup_descendant_ids is not None
                 else await _prepare_cleanup_descendant_stop(session_id, conversation_store)
             )
+            if cleanup_descendant_ids is None:
+                budget = current_cleanup_budget()
+                assert budget is not None
+                budget.reserve_consumer(len(descendant_ids) + 1)
         else:
             descendant_ids = await _collect_descendant_conversation_ids(
                 conversation_store, session_id
@@ -1204,6 +1223,90 @@ _SELF_ARCHIVE_TURN_WAIT_S = 60 * 60
 _RUNNER_STOP_STATUS_BATCH_SIZE = 200
 
 
+async def _collect_runner_stop_statuses(
+    session_id: str,
+    runner_id: str,
+    conversation_store: ConversationStore,
+    *,
+    cleanup: bool = False,
+) -> dict[str, str | None]:
+    """Collect runner stop targets, retaining bounded cleanup walks for reuse."""
+    from omnigent.server.project_cleanup_walks import (
+        CLEANUP_WALK_MEMBER_CAP,
+        CleanupCollectionTooLarge,
+        CleanupPending,
+        RunnerStatusWalk,
+        current_cleanup_budget,
+        require_cleanup_collection_size,
+        runner_status_walks,
+    )
+
+    budget = current_cleanup_budget() if cleanup else None
+    walk = (
+        runner_status_walks.setdefault(runner_id, RunnerStatusWalk())
+        if budget is not None
+        else RunnerStatusWalk()
+    )
+    if budget is not None:
+        budget.runner_snapshots[runner_id] = walk
+    statuses = walk.statuses
+    after = walk.after
+    try:
+        while not walk.complete:
+            limit = (
+                budget.take(CLEANUP_WALK_MEMBER_CAP + 1 - len(statuses))
+                if budget is not None
+                else _RUNNER_STOP_STATUS_BATCH_SIZE
+            )
+            batch = await asyncio.to_thread(
+                conversation_store.list_runner_session_statuses,
+                runner_id,
+                after=after,
+                limit=limit,
+            )
+            if budget is not None:
+                budget.read(len(batch), limit)
+            if cleanup:
+                size = walk.payload_bytes + sum(
+                    len(key.encode()) + len((value or "").encode()) + 32 for key, value in batch
+                )
+                require_cleanup_collection_size(len(statuses) + len(batch), size)
+                walk.payload_bytes = size
+            statuses.update(batch)
+            if len(batch) < limit:
+                walk.complete = True
+                break
+            after = walk.after = batch[-1][0]
+        if cleanup:
+            require_cleanup_collection_size(
+                len(statuses) + (session_id not in statuses),
+                walk.payload_bytes + len(session_id.encode()) + 32,
+            )
+    except CleanupCollectionTooLarge:
+        runner_status_walks.pop(runner_id, None)
+        raise
+    except CleanupPending:
+        raise
+    except Exception:
+        if cleanup:
+            raise
+        # Keep Stop available during a store outage; only known sessions can
+        # inherit intent, so unseen cold sessions keep normal disconnect handling.
+        _logger.warning(
+            "Cannot load all sessions for intentionally stopped runner %s; "
+            "using partial results and live relays",
+            runner_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+    if not cleanup:
+        for related_id, handle in _runner_relay_tasks.items():
+            if handle.runner_id == runner_id and not handle.task.done():
+                statuses.setdefault(related_id, None)
+    statuses.setdefault(session_id, None)
+    return statuses
+
+
 async def _stop_host_runner_intentionally(
     session_id: str,
     host_id: str,
@@ -1226,116 +1329,58 @@ async def _stop_host_runner_intentionally(
     # An unsuccessful concurrent stop must not roll back a delivered stop's intent.
     lock = _intentional_runner_stop_locks.setdefault(runner_id, asyncio.Lock())
     async with lock:
-        from omnigent.server.project_cleanup_walks import (
-            CLEANUP_WALK_MEMBER_CAP,
-            CleanupCollectionTooLarge,
-            CleanupPending,
-            RunnerStatusWalk,
-            current_cleanup_budget,
-            require_cleanup_collection_size,
-            runner_status_walks,
-        )
+        from omnigent.server.project_cleanup_walks import current_cleanup_budget
 
-        walk = (
-            runner_status_walks.setdefault(runner_id, RunnerStatusWalk())
-            if cleanup_ack
-            else RunnerStatusWalk()
+        statuses = await _collect_runner_stop_statuses(
+            session_id, runner_id, conversation_store, cleanup=cleanup_ack
         )
-        statuses = walk.statuses
-        after = walk.after
         budget = current_cleanup_budget() if cleanup_ack else None
-        try:
-            while not walk.complete:
-                limit = (
-                    budget.take(CLEANUP_WALK_MEMBER_CAP + 1 - len(statuses))
-                    if budget is not None
-                    else _RUNNER_STOP_STATUS_BATCH_SIZE
-                )
-                batch = await asyncio.to_thread(
-                    conversation_store.list_runner_session_statuses,
-                    runner_id,
-                    after=after,
-                    limit=limit,
-                )
-                if budget is not None:
-                    budget.read(len(batch), limit)
-                if cleanup_ack:
-                    size = walk.payload_bytes + sum(
-                        len(key.encode()) + len((value or "").encode()) + 32
-                        for key, value in batch
-                    )
-                    require_cleanup_collection_size(len(statuses) + len(batch), size)
-                    walk.payload_bytes = size
-                statuses.update(batch)
-                if len(batch) < limit:
-                    walk.complete = True
-                    break
-                after = walk.after = batch[-1][0]
-        except CleanupCollectionTooLarge:
-            runner_status_walks.pop(runner_id, None)
-            raise
-        except CleanupPending:
-            raise
-        except Exception:
-            if cleanup_ack:
-                raise
-            # Keep Stop available during a store outage; only known sessions can
-            # inherit intent, so unseen cold sessions keep normal disconnect handling.
-            _logger.warning(
-                "Cannot load all sessions for intentionally stopped runner %s; "
-                "using partial results and live relays",
-                runner_id,
-                exc_info=True,
-                extra={"session_id": session_id},
-            )
-        if not cleanup_ack:
-            for related_id, handle in _runner_relay_tasks.items():
-                if handle.runner_id == runner_id and not handle.task.done():
-                    statuses.setdefault(related_id, None)
-        if cleanup_ack:
-            require_cleanup_collection_size(
-                len(statuses) + (session_id not in statuses),
-                walk.payload_bytes + len(session_id.encode()) + 32,
-            )
-        statuses.setdefault(session_id, None)
-        if cleanup_ack:
-            if budget is not None:
-                # Includes conversation, recovery, settlement and control work.
-                budget.reserve_consumer(len(statuses))
+        if budget is not None:
+            # Includes conversation, recovery, settlement and control work.
+            budget.reserve_consumer(len(statuses))
         marked: set[str] = set()
         stop_targets: set[str] = set()
         completed_stop_relays: dict[str, tuple[_RelayHandle, int]] = {}
-        for related_id, persisted_status in statuses.items():
-            handle = _runner_relay_tasks.get(related_id)
-            if handle is not None and handle.runner_id != runner_id:
-                continue
-            live_status = _session_status_cache.get(related_id, persisted_status)
-            # Earlier task failures keep their outcome. An idle session without a
-            # relay is covered too: the exiting runner can still publish its activity.
-            if related_id != session_id and live_status not in (*_MID_TURN_STATUSES, None):
-                if live_status != "idle" or handle is not None:
-                    continue
-            stop_targets.add(related_id)
-            if _intentional_stop_sessions.get(related_id) != runner_id:
-                marked.add(related_id)
-            # Each Stop needs a fresh disconnect window, including repeated requests.
-            _intentional_stop_sessions[related_id] = runner_id
-            if handle is not None:
-                if handle.intentional_stop_turn_ended:
-                    completed_stop_relays[related_id] = (handle, handle.running_event_count)
-                handle.intentional_stop_turn_ended = False
-
-        if host_session_recoverer is not None:
-            for related_id in stop_targets:
-                related = await asyncio.to_thread(
-                    conversation_store.get_conversation, related_id, label_keys=()
-                )
-                if related is not None:
-                    await asyncio.to_thread(host_session_recoverer.stop_recovery, related)
-
+        recovery_stops: list[tuple[str, SessionRecovery | None, SessionRecovery]] = []
         acknowledged = False
         attempt = _HostRunnerStopAttempt()
+
+        def fence_recovery(related: Conversation) -> None:
+            assert host_session_recoverer is not None
+            change = host_session_recoverer.stop_recovery(related)
+            if change is not None:
+                previous, stopped = change
+                recovery_stops.append((related.id, previous, stopped))
+
         try:
+            for related_id, persisted_status in statuses.items():
+                handle = _runner_relay_tasks.get(related_id)
+                if handle is not None and handle.runner_id != runner_id:
+                    continue
+                live_status = _session_status_cache.get(related_id, persisted_status)
+                # Earlier task failures keep their outcome. An idle session without a
+                # relay is covered too: the exiting runner can still publish its activity.
+                if related_id != session_id and live_status not in (*_MID_TURN_STATUSES, None):
+                    if live_status != "idle" or handle is not None:
+                        continue
+                stop_targets.add(related_id)
+                if _intentional_stop_sessions.get(related_id) != runner_id:
+                    marked.add(related_id)
+                # Each Stop needs a fresh disconnect window, including repeated requests.
+                _intentional_stop_sessions[related_id] = runner_id
+                if handle is not None:
+                    if handle.intentional_stop_turn_ended:
+                        completed_stop_relays[related_id] = (handle, handle.running_event_count)
+                    handle.intentional_stop_turn_ended = False
+
+            if host_session_recoverer is not None:
+                for related_id in stop_targets:
+                    related = await asyncio.to_thread(
+                        conversation_store.get_conversation, related_id, label_keys=()
+                    )
+                    if related is not None:
+                        await to_thread_joined(fence_recovery, related)
+
             options: dict[str, Any] = (
                 {"expect_already_stopped": True} if expect_already_stopped else {}
             )
@@ -1346,9 +1391,6 @@ async def _stop_host_runner_intentionally(
             )
         finally:
             if not acknowledged and (not attempt.dispatched or attempt.rejected):
-                for related_id in marked:
-                    if _intentional_stop_sessions.get(related_id) == runner_id:
-                        _intentional_stop_sessions.pop(related_id, None)
                 # Rejection must not revive stale intent from an earlier completed turn.
                 for related_id, (handle, running_event_count) in completed_stop_relays.items():
                     if (
@@ -1359,6 +1401,13 @@ async def _stop_host_runner_intentionally(
                             handle.intentional_stop_turn_ended = True
                         else:
                             _intentional_stop_sessions.pop(related_id, None)
+                for related_id in marked:
+                    if _intentional_stop_sessions.get(related_id) == runner_id:
+                        _intentional_stop_sessions.pop(related_id, None)
+                for related_id, previous, stopped in reversed(recovery_stops):
+                    await to_thread_joined(
+                        conversation_store.replace_session_recovery, related_id, stopped, previous
+                    )
         if acknowledged:
             # Native forwarders can publish activity after the relay closes.
             # The host acknowledgement confirms those publishers have exited.

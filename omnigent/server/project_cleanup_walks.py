@@ -44,6 +44,8 @@ class CleanupBudget:
     keys_left: int = 500
     statements_left: int = 1024
     progressed: bool = False
+    descendant_snapshots: dict[str, DescendantWalk] = field(default_factory=dict)
+    runner_snapshots: dict[str, RunnerStatusWalk] = field(default_factory=dict)
 
     def reserve_consumer(self, count: int) -> None:
         statements = count * CLEANUP_CONSUMER_STATEMENTS_PER_MEMBER
@@ -72,6 +74,7 @@ class DescendantWalk:
     descendants: list[str] = field(default_factory=list)
     complete: bool = False
     payload_bytes: int = 0
+    runner_ids: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -92,6 +95,18 @@ runner_status_walks: WorkspaceScopedCache[str, RunnerStatusWalk] = WorkspaceScop
 _cleanup_budget: ContextVar[CleanupBudget | None] = ContextVar("cleanup_budget", default=None)
 
 
+def discard_cleanup_walks(session_id: str, runner_id: str | None = None) -> None:
+    """Invalidate continuation when an archive attempt fails or is undone."""
+    walk = descendant_walks.pop(session_id, None)
+    if walk is not None:
+        for descendant_id in walk.descendants:
+            descendant_walks.pop(descendant_id, None)
+        for related_runner_id in walk.runner_ids:
+            runner_status_walks.pop(related_runner_id, None)
+    if runner_id is not None:
+        runner_status_walks.pop(runner_id, None)
+
+
 def current_cleanup_budget() -> CleanupBudget | None:
     return _cleanup_budget.get()
 
@@ -103,4 +118,11 @@ def cleanup_walk_scope() -> Iterator[CleanupBudget]:
     try:
         yield budget
     finally:
+        # Completed snapshots belong to one attempt, including pauses after preflight.
+        for key, walk in budget.descendant_snapshots.items():
+            if walk.complete and descendant_walks.get(key) is walk:
+                descendant_walks.pop(key, None)
+        for key, walk in budget.runner_snapshots.items():
+            if walk.complete and runner_status_walks.get(key) is walk:
+                runner_status_walks.pop(key, None)
         _cleanup_budget.reset(token)

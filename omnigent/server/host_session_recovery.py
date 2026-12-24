@@ -145,10 +145,10 @@ def _stop_recovery(
     *,
     only_pending: bool = False,
     response_id: str | None = None,
-) -> None:
+) -> tuple[SessionRecovery | None, SessionRecovery] | None:
     """Fence one episode without superseding newly accepted input."""
     if conv.host_id is None or conv.runner_id is None:
-        return
+        return None
     previous = store.get_session_recovery(conv.id)
     if (previous is None and only_pending) or (
         response_id is not None
@@ -156,7 +156,7 @@ def _stop_recovery(
             previous is None or response_id != (previous.next_response_id or previous.response_id)
         )
     ):
-        return
+        return None
     while True:
         stopped = replace(
             previous or SessionRecovery(conv.host_id, conv.runner_id, now_epoch()),
@@ -166,24 +166,24 @@ def _stop_recovery(
         )
         # Already fenced at this response: rewriting the same row changes nothing.
         if stopped == previous:
-            return
+            return None
         # Accepted input clears the episode atomically; output must not defeat its fence.
         if store.replace_session_recovery(
             conv.id, previous, stopped, expected_conversation=conv if previous is None else None
         ):
-            return
+            return previous, stopped
         # Stores without this optional contract must keep their normal Stop path.
         current = store.get_session_recovery(conv.id)
         if current is None or current == previous:
-            return
+            return None
         if previous is None:
             latest = store.get_conversation(conv.id, label_keys=())
             if latest is None or latest.next_position != conv.next_position:
-                return
+                return None
         elif (current.next_response_id or current.response_id) != (
             previous.next_response_id or previous.response_id
         ) or current.host_id != previous.host_id:
-            return
+            return None
         from omnigent.server.project_cleanup_walks import current_cleanup_budget
 
         budget = current_cleanup_budget()
@@ -287,9 +287,13 @@ class HostSessionRecoverer:
             conversation=conversation,
         )
 
-    def stop_recovery(self, conv: Conversation, *, only_pending: bool = False) -> None:
+    def stop_recovery(
+        self, conv: Conversation, *, only_pending: bool = False
+    ) -> tuple[SessionRecovery | None, SessionRecovery] | None:
+        """Fence recovery and return the exact change for a conditional rollback."""
         if self.store.supports_session_recovery:
-            _stop_recovery(self.store, conv, only_pending=only_pending)
+            return _stop_recovery(self.store, conv, only_pending=only_pending)
+        return None
 
     def admit_turn(self, session_id: str, recovery_id: str) -> bool:
         """Revalidate durable authorization after runner setup, before starting work."""

@@ -5334,6 +5334,7 @@ def register_core_routes(
             if archived and wait_for_stop
             else None
         )
+        updated: Conversation | None = None
         if expected_runner is not None:
             if cleanup_project_id is not None and expected_runner.project_id != cleanup_project_id:
                 return False
@@ -5400,6 +5401,11 @@ def register_core_routes(
                 key = (current_workspace_id(), lifecycle_id)
                 task = tasks.get(key)
                 if task is None:
+                    from omnigent.server.project_cleanup_walks import current_cleanup_budget
+
+                    budget = current_cleanup_budget()
+                    assert budget is not None
+                    budget.reserve_consumer(len(cleanup_descendant_ids or []) + 1)
                     task = _spawn_archive_stop(
                         lifecycle_id,
                         conversation_store,
@@ -5421,6 +5427,11 @@ def register_core_routes(
                         return False
                 except TimeoutError:
                     return False
+                except asyncio.CancelledError:
+                    caller = asyncio.current_task()
+                    if caller is not None and caller.cancelling():
+                        raise
+                    return False
             else:
                 _spawn_archive_stop(
                     lifecycle_id,
@@ -5430,6 +5441,12 @@ def register_core_routes(
                     **options,
                 )
         elif archived is False:
+            from omnigent.server.project_cleanup_walks import discard_cleanup_walks
+
+            discard_cleanup_walks(
+                normalize_uuid(session_id) or session_id,
+                updated.runner_id if updated is not None else None,
+            )
             # Cancel local teardown immediately; the deferred flag check handles
             # Undo arriving on another replica.
             _cancel_pending_archive_stop(normalize_uuid(session_id) or session_id)

@@ -569,6 +569,8 @@ def create_projects_router(
         Ordinary projects use owner-checked session PATCHes instead.
         """
         user_id = require_user(request, auth_provider)
+        if agent_scope_enabled(request):
+            raise OmnigentError("This agent cannot change that session", code=ErrorCode.FORBIDDEN)
         await _require_private_source(request, user_id)
         project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
         if project is None:

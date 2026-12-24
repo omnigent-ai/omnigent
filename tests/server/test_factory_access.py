@@ -117,11 +117,16 @@ async def _file(client: httpx.AsyncClient, session_id: str, project_id: str) -> 
 
 
 async def _seed(
-    db_uri: str, client: httpx.AsyncClient, *, opted_in: bool, level: int | None
+    db_uri: str,
+    client: httpx.AsyncClient,
+    *,
+    opted_in: bool,
+    level: int | None,
+    name: str = "Board",
 ) -> tuple[str, str]:
     """Alice's session filed in her project, shared with Bob at *level*."""
     session_id = _seed_session(db_uri, ALICE)
-    created = await client.post("/v1/projects", json={"name": "Board"}, headers=AS_ALICE)
+    created = await client.post("/v1/projects", json={"name": name}, headers=AS_ALICE)
     project_id = created.json()["id"]
     await _file(client, session_id, project_id)
     if opted_in:
@@ -579,6 +584,7 @@ async def test_ticketed_project_delete_leaves_sessions_untouched(
     [
         "live",
         "manager",
+        "agent-scope",
         "off",
         "capped-orphan",
         "split-family",
@@ -609,6 +615,32 @@ async def test_factory_project_session_cleanup_and_delete(
             session_id, project_id = await _seed(db_uri, client, opted_in=True, level=LEVEL_MANAGE)
             cleanup_url = f"/v1/projects/{project_id}/sessions:cleanup"
             delete_url = f"/v1/projects/{project_id}"
+            if cleanup_case == "agent-scope":
+                from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+                from tests.server.integration.test_sessions_attribution import _bind_runner
+
+                source_id, _ = await _seed(
+                    db_uri, client, opted_in=True, level=None, name="Source"
+                )
+                before = sessions.get_conversation(session_id)
+                headers = {
+                    **AS_ALICE,
+                    **_bind_runner(db_uri, source_id),
+                    ORCHESTRATION_SOURCE_HEADER: source_id,
+                }
+                with _statements(db_uri) as statements:
+                    refused = await client.post(cleanup_url, headers=headers)
+                assert refused.status_code == 403, refused.text
+                assert (
+                    refused.json()["error"]["message"] == "This agent cannot change that session"
+                )
+                assert not any(is_write_statement(sql) for _name, sql in statements), statements
+                assert sessions.get_conversation(session_id) == before
+                assert not any(
+                    name and name.endswith("list_project_conversation_ids_page")
+                    for name, _sql in statements
+                )
+                return
             if cleanup_case == "manager":
                 permissions.revoke(ALICE, session_id)
                 permissions.grant(BOB, session_id, LEVEL_OWNER)
@@ -1059,8 +1091,13 @@ async def test_project_cleanup_routes_each_family_member_to_its_host(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_target", ["caller", "teardown"])
 async def test_cancelled_cleanup_joins_archive_write_and_host_stop(
-    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_target: str,
 ) -> None:
     import json
     from types import SimpleNamespace
@@ -1114,14 +1151,20 @@ async def test_cancelled_cleanup_joins_archive_write_and_host_stop(
     monkeypatch.setattr(app.state.host_registry, "send_text", send_text)
     entered, release = threading.Event(), threading.Event()
     engine = get_or_create_engine(db_uri)
+    held = False
 
     def block_archive(
         conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, executemany: bool
     ) -> None:
-        if (
-            statement.lower().lstrip().startswith("update conversations set")
-            and "archived" in statement.lower()
-        ):
+        nonlocal held
+        from omnigent.server.routes._sessions import orchestration
+
+        archive_write = statement.lower().lstrip().startswith("update conversations set")
+        teardown_read = (current_query_name() or "").endswith(
+            "select_conversation_by_id"
+        ) and session_id in orchestration._pending_archive_stops
+        if not held and (archive_write if cancel_target == "caller" else teardown_read):
+            held = True
             entered.set()
             assert release.wait(10)
 
@@ -1135,6 +1178,21 @@ async def test_cancelled_cleanup_joins_archive_write_and_host_stop(
                 client.post(f"/v1/projects/{project_id}/sessions:cleanup", headers=AS_ALICE)
             )
             assert await asyncio.to_thread(entered.wait, 10)
+            if cancel_target == "teardown":
+                undone = await client.patch(
+                    f"/v1/sessions/{session_id}", json={"archived": False}, headers=AS_ALICE
+                )
+                assert undone.status_code == 200, undone.text
+                release.set()
+                paused = await asyncio.wait_for(cleanup, 10)
+                assert paused.status_code == 409, paused.text
+                assert paused.json()["error"]["cleanup_code"] == "partly_completed"
+                assert paused.json()["error"]["retryable"] is True
+                assert paused.json()["error"]["remaining_members"] == 1
+                current = stores.get_conversation(session_id)
+                assert not current.archived and current.project_id == project_id
+                assert not frames
+                return
             cleanup.cancel()
             await asyncio.sleep(0)
             assert not cleanup.done()

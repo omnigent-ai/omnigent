@@ -317,7 +317,9 @@ async def test_archive_stop_runner_routing_uses_projected_labels(db_uri: str) ->
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("walk_kind", ["descendants", "runner_statuses"])
+@pytest.mark.parametrize(
+    "walk_kind", ["descendants", "runner_statuses", "failed_restart", "recovery_pause"]
+)
 async def test_cleanup_walks_resume_with_a_total_read_budget(
     runtime_init: None, db_uri: str, walk_kind: str
 ) -> None:
@@ -347,21 +349,35 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(
         store.create_conversation(
             agent_id=AGENT_ID, parent_conversation_id=root.id, runner_id=runner_id
         ).id
-        for _ in range(CLEANUP_WALK_MEMBER_CAP - 1)
+        for _ in range(
+            1 if walk_kind in {"failed_restart", "recovery_pause"} else CLEANUP_WALK_MEMBER_CAP - 1
+        )
     }
     for session_id in {root.id, *children}:
         store.set_host_id(session_id, host_id, workspace="/tmp/demo")
         store.set_session_live_status(session_id, "running")
         common._session_status_cache[session_id] = "running"
     frames = []
-    connection = SimpleNamespace(pending_stops={})
+    connection = SimpleNamespace(
+        hello=SimpleNamespace(capabilities=["session_stop_status"]),
+        pending_stops={},
+        pending_session_stop_status={},
+    )
 
     def send(conn, text):
         frame = json.loads(text)
         frames.append(frame)
-        conn.pending_stops[frame["request_id"]].set_result(
-            {"status": "stopped", "exit_confirmed": True}
-        )
+        if frame["kind"] == "host.session_stop_status":
+            conn.pending_session_stop_status[frame["request_id"]].set_result(
+                {"session_id": frame["session_id"], "runner_id": runner_id, "status": "running"}
+            )
+        else:
+            conn.pending_stops[frame["request_id"]].set_result(
+                {
+                    "status": "failed" if walk_kind == "failed_restart" else "stopped",
+                    "exit_confirmed": walk_kind != "failed_restart",
+                }
+            )
 
     registry = SimpleNamespace(get=lambda _: connection, send_text=send)
     router = RunnerRouter(registry=TunnelRegistry(), conversation_store=store)
@@ -381,6 +397,92 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(
         )
 
     try:
+        if walk_kind == "failed_restart":
+            store.update_conversation(root.id, archived=True)
+            with cleanup_walk_scope():
+                prepared = await orchestration._prepare_cleanup_descendant_stop(root.id, store)
+                assert not await orchestration._archive_stop(
+                    root.id,
+                    store,
+                    router,
+                    registry,
+                    require_stop_ack=True,
+                    cleanup_descendant_ids=prepared,
+                )
+            assert root.id not in descendant_walks and runner_id not in runner_status_walks
+            store.update_conversation(root.id, archived=False)
+            child = store.create_conversation(agent_id=AGENT_ID, parent_conversation_id=root.id)
+            sharer = store.create_conversation(agent_id=AGENT_ID, runner_id=runner_id)
+            with cleanup_walk_scope():
+                prepared = await orchestration._prepare_cleanup_descendant_stop(root.id, store)
+                assert set(prepared) == children | {child.id}
+                assert sharer.id in runner_status_walks[runner_id].statuses
+            return
+        if walk_kind == "recovery_pause":
+            from omnigent.db import current_query_name
+            from omnigent.db.db_models import SqlConversationLabel
+            from omnigent.server.project_cleanup_walks import current_cleanup_budget
+            from omnigent.session_recovery import RECOVERY_LABEL_PREFIX, SessionRecovery
+
+            members = {root.id, *children}
+            for session_id in members:
+                assert store.replace_session_recovery(
+                    session_id, None, SessionRecovery(host_id, runner_id, 1, phase="active")
+                )
+                common._runner_relay_tasks[session_id] = common._RelayHandle(
+                    runner_id,
+                    asyncio.current_task(),
+                    asyncio.Event(),
+                    intentional_stop_turn_ended=True,
+                )
+            engine = get_or_create_engine(db_uri)
+            probe = sa.create_engine(db_uri)
+            attempts = 0
+
+            def race_recovery(_conn, _cursor, statement, _params, _ctx, _many):
+                nonlocal attempts
+                if statement.upper() != "BEGIN IMMEDIATE" or not (
+                    current_query_name() or ""
+                ).endswith("replace_session_recovery"):
+                    return
+                attempts += 1
+                if attempts != 2:
+                    return
+                pending = next(
+                    session_id
+                    for session_id in members
+                    if store.get_session_recovery(session_id).phase == "active"
+                )
+                with probe.begin() as transaction:
+                    transaction.execute(
+                        sa.update(SqlConversationLabel)
+                        .where(
+                            SqlConversationLabel.conversation_id == pending,
+                            SqlConversationLabel.key == RECOVERY_LABEL_PREFIX + "attempts",
+                        )
+                        .values(value="1")
+                    )
+                budget = current_cleanup_budget()
+                assert budget is not None
+                budget.keys_left = budget.statements_left = 0
+
+            sa.event.listen(engine, "before_cursor_execute", race_recovery)
+            try:
+                with cleanup_walk_scope():
+                    with pytest.raises(CleanupPending):
+                        await consume()
+                assert attempts >= 3 and not frames
+                for session_id in members:
+                    assert session_id not in common._intentional_stop_sessions
+                    assert common._runner_relay_tasks[session_id].intentional_stop_turn_ended
+                    assert store.get_session_recovery(session_id).phase == "active"
+                assert sum(store.get_session_recovery(key).attempts for key in members) == 1
+            finally:
+                sa.event.remove(engine, "before_cursor_execute", race_recovery)
+                probe.dispose()
+                for session_id in members:
+                    common._runner_relay_tasks.pop(session_id, None)
+            return
         calls = 0
         while True:
             calls += 1
@@ -497,6 +599,7 @@ async def test_cleanup_acknowledgements_preserve_default_stop_contract(
         "lost_acknowledgement",
         "stop_timeout",
         "oversized_family",
+        "oversized_runner",
         "normal_exit",
         "expired_sharer_archive",
         "host_restarted",
@@ -707,14 +810,24 @@ async def test_cleanup_recovers_exact_session_stop_status(
             store.set_runner_id(root, runner_id)
             store.update_conversation(
                 root,
-                archived=state not in {"lost_acknowledgement", "stop_timeout", "oversized_family"},
+                archived=state
+                not in {
+                    "lost_acknowledgement",
+                    "stop_timeout",
+                    "oversized_family",
+                    "oversized_runner",
+                },
             )
             tracking.started(root, runner_id)
-            if state == "oversized_family":
+            if state in {"oversized_family", "oversized_runner"}:
                 from omnigent.server.project_cleanup_walks import CLEANUP_WALK_MEMBER_CAP
 
-                for _ in range(CLEANUP_WALK_MEMBER_CAP + 1):
-                    store.create_conversation(agent_id=AGENT_ID, parent_conversation_id=root)
+                for _ in range(CLEANUP_WALK_MEMBER_CAP + (state == "oversized_family")):
+                    store.create_conversation(
+                        agent_id=AGENT_ID,
+                        parent_conversation_id=root if state == "oversized_family" else None,
+                        runner_id=runner_id if state == "oversized_runner" else None,
+                    )
                 response = await client.post(
                     f"/v1/projects/{project}/sessions:cleanup", headers=AS_ALICE
                 )

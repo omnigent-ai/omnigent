@@ -1872,6 +1872,7 @@ async def _collect_descendant_conversation_ids(
         budget = current_cleanup_budget()
         assert budget is not None
         walk = descendant_walks.setdefault(root_id, DescendantWalk([(root_id, None)], {root_id}))
+        budget.descendant_snapshots[root_id] = walk
         try:
             while walk.pending:
                 limit = budget.take(CLEANUP_WALK_MEMBER_CAP + 1 - len(walk.descendants))

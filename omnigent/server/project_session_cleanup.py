@@ -204,19 +204,28 @@ async def archive_project_member(
     options: dict[str, Any] = {"cleanup_project": project}
     if wait_for_stop:
         options["wait_for_stop"] = True
-    from omnigent.server.project_cleanup_walks import cleanup_walk_scope, current_cleanup_budget
+    from omnigent.server.project_cleanup_walks import (
+        CleanupPending,
+        cleanup_walk_scope,
+        current_cleanup_budget,
+        discard_cleanup_walks,
+    )
 
     with cleanup_walk_scope() if current_cleanup_budget() is None else nullcontext():
-        if not await await_joined(
-            request.app.state.session_archive(request, user_id, member.id, **options)
-        ):
-            raise OmnigentError("Session archive failed", code=ErrorCode.CONFLICT)
-    if wait_for_stop:
-        from omnigent.server.project_cleanup_walks import descendant_walks, runner_status_walks
-
-        descendant_walks.pop(member.id, None)
-        if member.runner_id is not None:
-            runner_status_walks.pop(member.runner_id, None)
+        try:
+            if not await await_joined(
+                request.app.state.session_archive(request, user_id, member.id, **options)
+            ):
+                raise OmnigentError("Session archive failed", code=ErrorCode.CONFLICT)
+        except CleanupPending:
+            raise
+        except BaseException:
+            if wait_for_stop:
+                discard_cleanup_walks(member.id, member.runner_id)
+            raise
+        else:
+            if wait_for_stop:
+                discard_cleanup_walks(member.id, member.runner_id)
     if wait_for_stop and member.runner_id is None:
         await asyncio.to_thread(
             conversation_store.set_labels,
