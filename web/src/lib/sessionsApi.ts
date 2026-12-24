@@ -136,6 +136,7 @@ interface SessionResponseWire {
    */
   host_id?: string | null;
   runner_online?: boolean | null;
+  runner_observed_at?: number | null;
   host_online?: boolean | null;
   /**
    * Whether this session is bound to a dormant managed host the server can

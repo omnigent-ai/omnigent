@@ -39,6 +39,7 @@ export interface SessionLiveness {
   runner_online: boolean;
   host_online: boolean | null;
   host_version: string | null;
+  runner_observed_at?: number | null;
 }
 
 const POLL_INTERVAL_MS = 10_000;
@@ -79,7 +80,12 @@ function notifyPollListeners(liveness: Map<string, SessionLiveness>, scheduled: 
 interface BatchHealthResponse {
   sessions?: Record<
     string,
-    { runner_online: boolean; host_online?: boolean | null; host_version?: string | null }
+    {
+      runner_online: boolean;
+      host_online?: boolean | null;
+      host_version?: string | null;
+      runner_observed_at?: number | null;
+    }
   >;
 }
 

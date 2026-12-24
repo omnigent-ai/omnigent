@@ -355,16 +355,27 @@ def test_runner_offline_pushes_changed_frame(
     ``host_online: true`` — this is the runner-down-but-host-alive state the
     open view uses, and it lets the client retire its /health poll."""
     s1 = _seed_session(stores, owner=ALICE, title="live")
+    liveness_state[s1] = SessionLiveness(
+        runner_online=True, host_online=None, runner_observed_at=100.0
+    )
     with TestClient(app).websocket_connect(
         "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
     ) as ws:
         ws.send_text(json.dumps({"type": "watch", "session_ids": [s1]}))
         snapshot = _recv_until(ws, {"snapshot"})
         assert snapshot["items"][0]["runner_online"] is True  # type: ignore[index]
+        assert snapshot["items"][0]["runner_observed_at"] == 100.0  # type: ignore[index]
+        liveness_state[s1] = SessionLiveness(
+            runner_online=True, host_online=None, runner_observed_at=101.0
+        )
+        for _ in range(3):
+            assert json.loads(ws.receive_text())["type"] == "heartbeat"
         # Runner goes offline but the host stays alive; the next rescan must
         # diff both fields and push them. A broken fold (a field missing or
         # not diffed) would yield only heartbeats and hang this wait.
-        liveness_state[s1] = SessionLiveness(runner_online=False, host_online=True)
+        liveness_state[s1] = SessionLiveness(
+            runner_online=False, host_online=True, runner_observed_at=102.0
+        )
         changed = _recv_until(ws, {"changed"})
         items = {item["id"]: item for item in changed["items"]}  # type: ignore[index]
         # Strict runner_online flipped to False while host_online reports the
@@ -372,6 +383,7 @@ def test_runner_offline_pushes_changed_frame(
         # the runner with a message" from "host offline, must reconnect".
         assert items[s1]["runner_online"] is False
         assert items[s1]["host_online"] is True
+        assert items[s1]["runner_observed_at"] == 102.0
 
 
 def test_list_sessions_omits_liveness_fields(

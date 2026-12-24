@@ -2532,6 +2532,9 @@ class SessionResponse(BaseModel):
         ``False`` here, not ``True``) — the open-session view pairs
         it with ``host_online`` to decide what to show. ``None``
         when the server has no runner liveness lookup wired.
+    :param runner_observed_at: Server epoch seconds when the
+        ``runner_online`` evidence was observed, so clients keep the
+        newer of two readings. ``None`` when unknown.
     :param host_online: Whether the session's host tunnel is live
         (status online and fresh within the host liveness TTL).
         ``None`` when the session has no ``host_id`` (CLI/local).
@@ -2787,6 +2790,7 @@ class SessionResponse(BaseModel):
     # Derived from the parent runner's live handshake, never persisted on the child.
     side_chat_settings_supported: bool = False
     runner_online: bool | None = None
+    runner_observed_at: float | None = None
     host_online: bool | None = None
     host_resumable: bool = False
     reasoning_effort: str | None = None
@@ -4104,6 +4108,9 @@ class SessionListItem(BaseModel):
         host-relaunch optimism folded in), unlike the legacy
         conflated value. ``None`` when the server has no runner
         liveness lookup wired.
+    :param runner_observed_at: Server epoch seconds when the
+        ``runner_online`` evidence was observed, so clients keep the
+        newer of two readings. ``None`` when unknown.
     :param host_online: Whether the session's host tunnel is live
         (status online and fresh within the host liveness TTL).
         ``None`` when the session has no ``host_id`` (CLI/local).
@@ -4223,6 +4230,7 @@ class SessionListItem(BaseModel):
     runner_id: str | None = None
     host_id: str | None = None
     runner_online: bool | None = None
+    runner_observed_at: float | None = None
     host_online: bool | None = None
     reasoning_effort: str | None = None
     permission_level: int | None = None

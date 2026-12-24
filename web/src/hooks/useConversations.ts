@@ -311,6 +311,8 @@ export interface Conversation {
    * (`undefined`) in focused test routers or older servers.
    */
   runner_online?: boolean | null;
+  /** Server epoch seconds when `runner_online` was observed; absent from older servers. */
+  runner_observed_at?: number | null;
   /**
    * Whether the host that launched this session's runner is reachable —
    * the host tunnel is live even if the runner itself isn't. Distinct
