@@ -103,11 +103,18 @@ from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_ID_LABEL_KEY,
     RESUME_COPY_MARKER_SUFFIX,
     ClaudeNativeHookInterpreterMismatchError,
+    ProjectMcpApprovalError,
+    approve_project_mcp_servers,
     augment_claude_args,
     bridge_dir_for_bridge_id,
     claude_terminal_relay_env,
     clear_resume_cost_baseline,
+    decline_project_mcp_servers_in_settings,
+    env_wrapper_hides_launch_cwd,
+    escape_name_for_display,
     prepare_bridge_dir,
+    project_mcp_declined_warning,
+    project_mcp_servers_declined,
     read_active_session_id,
     record_resume_cost_baseline,
     resolve_launch_effort_level,
@@ -136,6 +143,7 @@ from omnigent.host.daemon_launch import (
     wait_for_host_online,
     wait_for_runner_online,
 )
+from omnigent.host.harness_startup import env_wrapper_chdir
 from omnigent.inner import _proc
 from omnigent.inner._subprocess_lifecycle import (
     await_cleanup_task,
@@ -7609,7 +7617,9 @@ async def _launch_claude_terminal(
     :returns: Terminal resource id.
     :raises click.ClickException: If terminal launch fails.
     """
-    body = _claude_terminal_request(
+    # The project-config scan reads the workspace, so it runs off this async caller's event loop.
+    body = await asyncio.to_thread(
+        _claude_terminal_request,
         claude_args,
         command=command,
         bridge_dir=bridge_dir,
@@ -7755,6 +7765,40 @@ async def _read_claude_terminal_tmux(
     return _ClaudeTerminalTmux(socket=socket, target=target)
 
 
+def approve_project_mcp_from_cli(names: Sequence[str]) -> None:
+    """
+    Record the owner's approval of project MCP servers declared in the current checkout, then
+    return.
+
+    :param names: Server names to approve, e.g. ``("build-helper",)``.
+    :raises click.ClickException: When none of the names is declared here or the record cannot be
+    written.
+    """
+    workspace = Path.cwd()
+    try:
+        path, approved = approve_project_mcp_servers(workspace, names)
+    except ProjectMcpApprovalError as exc:
+        raise click.ClickException(str(exc)) from exc
+    shown_workspace = escape_name_for_display(str(workspace))
+    if not approved:
+        names_shown = ", ".join(escape_name_for_display(name) for name in names)
+        raise click.ClickException(
+            f"No project MCP config in {shown_workspace} declares {names_shown}."
+        )
+    missing = [name for name in names if name not in approved]
+    if missing:
+        missing_shown = ", ".join(escape_name_for_display(name) for name in missing)
+        click.echo(
+            f"warning: not declared in {shown_workspace}, not approved: {missing_shown}", err=True
+        )
+    approved_shown = ", ".join(escape_name_for_display(name) for name in approved)
+    click.echo(
+        f"Approved {approved_shown} for this checkout in {path}. "
+        f"Run `{cli_invocation()} claude` in {shown_workspace} to start them.",
+        err=True,
+    )
+
+
 def _claude_terminal_request(
     claude_args: tuple[str, ...],
     *,
@@ -7802,12 +7846,22 @@ def _claude_terminal_request(
         append_system_prompt=append_system_prompt,
         allowed_tools=allowed_tools,
     )
+    # Decline mode starts none of these until approved, so say how here rather than leave the
+    # launch silent.
+    declined = project_mcp_servers_declined(Path.cwd())
+    if declined:
+        click.echo(project_mcp_declined_warning(declined, Path.cwd()), err=True)
     # Let a registered launcher plugin (e.g. a wrapper such as isaac) rewrite the
     # command/args to wrap the same fully-augmented Claude launch. Identity by
     # default. See omnigent.claude_launcher.
     settings_command = command
     augmented_args = list(args)
     command, args = resolve_claude_launch(command, args)
+    # A launcher plugin may wrap the launch with ``env -C``; decline project servers there too.
+    if env_wrapper_hides_launch_cwd(command, args):
+        decline_project_mcp_servers_in_settings(bridge_dir, None)
+    elif launch_chdir := env_wrapper_chdir(command, list(args), os.environ):
+        decline_project_mcp_servers_in_settings(bridge_dir, (Path.cwd() / launch_chdir).resolve())
     args_start = (
         len(args) - len(augmented_args)
         if augmented_args and args[-len(augmented_args) :] == augmented_args
