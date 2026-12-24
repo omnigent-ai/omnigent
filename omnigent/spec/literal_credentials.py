@@ -115,9 +115,10 @@ _NON_SECRET_LAST_WORDS = frozenset(
 _NON_SECRET_FIRST_WORDS = frozenset({"no", "max", "min"})
 _NAME_WORD = re.compile(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])")
 # A value made only of ``${VAR}`` / ``$VAR`` references, optionally after an auth scheme word.
-_REFERENCE_ONLY = re.compile(
-    r"(?:[A-Za-z]+ )?(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*)+"
-)
+_REFERENCE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*")
+# What a value holds once its references are removed when nothing literal is left: separators,
+# empty ``name=`` or ``name:`` labels, and an auth scheme word (``Bearer ``).
+_NO_LITERAL = re.compile(r"(?:[A-Za-z]+ )?(?:[\s;,&|]|[A-Za-z0-9_.-]+[=:](?=[\s;,&|]|$))*")
 _PATH_VALUE = re.compile(r"(?:/|\./|\.\./|~/)\S*")
 # A long run of key characters: a token when it has a digit or both letter cases.
 _KEY_LIKE_RUN = re.compile(r"[A-Za-z0-9_\-+/=.]{20,}")
@@ -156,15 +157,14 @@ def _is_credential_name(name: str) -> bool:
     )
 
 
-def _is_literal(value: str | None) -> bool:
-    """A value holds a literal secret unless it is empty, a variable reference or a file path."""
+def _literal_part(value: str | None) -> str:
+    """The literal text left in *value* once its references are removed, or ``""`` if none."""
     if not value:
-        return False
-    return (
-        "${" not in value
-        and not _REFERENCE_ONLY.fullmatch(value)
-        and not _PATH_VALUE.fullmatch(value)
-    )
+        return ""
+    if not _REFERENCE.search(value):
+        return value
+    rest = _REFERENCE.sub("", value)
+    return "" if _NO_LITERAL.fullmatch(rest) else rest
 
 
 def _looks_like_a_token(value: str) -> bool:
@@ -183,11 +183,18 @@ def _looks_like_a_token(value: str) -> bool:
     )
 
 
-def _named_value_finding(name: str, value: str) -> bool | None:
-    """``None`` when *name*=*value* is no credential, else whether it is a high-confidence one."""
-    if not _is_credential_name(name) or not _is_literal(value):
+def _named_value_finding(name: str, value: str, *, paths: bool = False) -> bool | None:
+    """``None`` when *name*=*value* is no credential, else whether it is a high-confidence one.
+
+    *paths* is set for env and args settings, which may give a credential file's path
+    (``CLIENT_SECRET=/run/secrets/client``); a header value never does.
+    """
+    if not _is_credential_name(name):
         return None
-    return _looks_like_a_token(value)
+    literal = _literal_part(value)
+    if not literal or (paths and _PATH_VALUE.fullmatch(literal)):
+        return None
+    return _looks_like_a_token(literal)
 
 
 def _url_finding(url: str) -> bool | None:
@@ -196,14 +203,13 @@ def _url_finding(url: str) -> bool | None:
         password = parts.password
     except ValueError:
         return None
-    if _is_literal(password):
+    if _literal_part(password):
         return True
     # A token used as the username with no password (``https://<token>@host``). A long ID there has
     # the same shape, so this is only logged, never refused.
+    username = _literal_part(parts.username)
     username_hit = (
-        False
-        if password is None and parts.username and _looks_like_a_token(parts.username)
-        else None
+        False if password is None and username and _looks_like_a_token(username) else None
     )
     # Credential-named parameters count in the fragment too (``#token=...``), which clients that
     # pass tokens to browser-style endpoints use. A secret embedded as a bare path segment has no
@@ -234,8 +240,8 @@ def _url_arg_finding(value: str) -> bool | None:
     return _url_finding(value) if has_scheme else None
 
 
-def _value_finding(name: str, value: str) -> bool | None:
-    return _strongest([_named_value_finding(name, value), _url_arg_finding(value)])
+def _value_finding(name: str, value: str, *, paths: bool = False) -> bool | None:
+    return _strongest([_named_value_finding(name, value, paths=paths), _url_arg_finding(value)])
 
 
 def _positional_finding(arg: str) -> bool | None:
@@ -249,9 +255,11 @@ def _positional_finding(arg: str) -> bool | None:
     if header is None and len(words) > 1:
         return _args_finding(words)
     found = [_url_arg_finding(arg)]
-    for match in (_ASSIGNMENT_ARG.fullmatch(arg), header):
-        if match is not None:
-            found.append(_value_finding(match.group(1), match.group(2)))
+    assignment = _ASSIGNMENT_ARG.fullmatch(arg)
+    if assignment is not None:
+        found.append(_value_finding(assignment.group(1), assignment.group(2), paths=True))
+    if header is not None:
+        found.append(_value_finding(header.group(1), header.group(2)))
     return _strongest(found)
 
 
@@ -262,10 +270,10 @@ def _args_finding(args: list[str]) -> bool | None:
             name, sep, value = arg.lstrip("-").partition("=")
             if sep:
                 # ``--env=GITHUB_TOKEN=...`` and ``--header=Authorization: ...`` nest a name.
-                found.append(_named_value_finding(name, value))
+                found.append(_named_value_finding(name, value, paths=True))
                 found.append(_positional_finding(value))
             elif i + 1 < len(args) and not args[i + 1].startswith("-"):
-                found.append(_named_value_finding(name, args[i + 1]))
+                found.append(_named_value_finding(name, args[i + 1], paths=True))
             continue
         found.append(_positional_finding(arg))
     return _strongest(found)
@@ -276,11 +284,19 @@ def _server_findings(server: MCPServerConfig) -> Iterator[tuple[str, bool]]:
         hit = _url_finding(server.url)
         if hit is not None:
             yield "url", hit
-    for field_name, values in (("headers", server.headers), ("env", server.env)):
+    # Headers never name a file, so only env may give a credential path.
+    for field_name, values, paths in (
+        ("headers", server.headers, False),
+        ("env", server.env, True),
+    ):
         # The parser keeps an ``env:`` or ``headers:`` with no entries as ``None``, and with
         # ``expand_env=False`` a value can stay a non-string YAML scalar.
         hit = _strongest(
-            [_value_finding(str(k), str(v)) for k, v in (values or {}).items() if v is not None]
+            [
+                _value_finding(str(k), str(v), paths=paths)
+                for k, v in (values or {}).items()
+                if v is not None
+            ]
         )
         if hit is not None:
             yield field_name, hit

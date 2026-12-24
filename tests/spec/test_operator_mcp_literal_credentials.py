@@ -6,8 +6,10 @@ import os
 import tempfile
 import textwrap
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 
+import pytest
 import yaml
 
 from omnigent import cli
@@ -173,6 +175,37 @@ _CASES = [
         ["args"],
     ),
     (MCPServerConfig(name="a", url=f"https://{_TOKEN}@mcp.example.com/sse"), ["url"]),
+    # A literal next to a reference is found, and a value of references only is not.
+    (
+        MCPServerConfig(
+            name="a",
+            url="https://mcp.example.com",
+            headers={"Cookie": f"session={_TOKEN}; tenant=${{TENANT}}"},
+        ),
+        ["headers"],
+    ),
+    (
+        MCPServerConfig(
+            name="a",
+            url="https://mcp.example.com",
+            headers={"Cookie": "session=${SESSION}; tenant=${TENANT}"},
+        ),
+        [],
+    ),
+    # A token-shaped header is found even when it starts with a slash.
+    (
+        MCPServerConfig(
+            name="a", url="https://mcp.example.com", headers={"X-Api-Key": f"/{_TOKEN}"}
+        ),
+        ["headers"],
+    ),
+    # A reference used as the URL username is not a token.
+    (
+        MCPServerConfig(
+            name="a", url="https://${MCP_ACCOUNT_V2_PRODUCTION_SERVICE}@mcp.example.com/sse"
+        ),
+        [],
+    ),
     (
         MCPServerConfig(name="a", url=f"https://mcp.example.com/sse?sv=2024&sig={_LITERAL}"),
         ["url"],
@@ -208,7 +241,16 @@ _NON_SECRETS = [
     MCPServerConfig(
         name="a", transport="stdio", command="x", env={"CLIENT_SECRET_PATH": "secrets/c.json"}
     ),
+    MCPServerConfig(
+        name="a",
+        transport="stdio",
+        command="x",
+        env={"CLIENT_SECRET": "/run/secrets/Client_Secret_v2"},
+    ),
     MCPServerConfig(name="a", transport="stdio", command="x", args=["--max-tokens", "4096"]),
+    MCPServerConfig(
+        name="a", transport="stdio", command="x", args=["--credentials", "/secrets/sa.json"]
+    ),
     MCPServerConfig(
         name="a", transport="stdio", command="x", args=["--token-file", "/run/secrets/t"]
     ),
@@ -227,7 +269,7 @@ _NON_SECRETS = [
 ]
 
 
-# Auth settings that name where or how to authenticate, not a credential (a review round).
+# Auth settings that name where or how to authenticate, not a credential.
 _AUTH_SETTINGS = [
     MCPServerConfig(
         name="a",
@@ -294,6 +336,16 @@ def _release(handler: _Capture) -> None:
 
 def _spec(*servers: MCPServerConfig) -> AgentSpec:
     return AgentSpec(spec_version=1, name="ops-agent", mcp_servers=list(servers))
+
+
+@pytest.fixture(autouse=True)
+def _restore_refusal_switch(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    # monkeypatch restores the switch's prior value after each test.
+    monkeypatch.setenv(
+        cli.REFUSE_OPERATOR_MCP_LITERAL_CREDENTIALS_ENV,
+        os.environ.get(cli.REFUSE_OPERATOR_MCP_LITERAL_CREDENTIALS_ENV, ""),
+    )
+    yield
 
 
 def _set_refusal(value: str | None) -> None:
