@@ -54,8 +54,8 @@ from omnigent.entities.scheduled_task import (
 )
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.managed_tasks import manager_ownership_policy, request_managed_tasks
 from omnigent.factory.slack_manager_edits import manager_mutation_guard
-from omnigent.factory.slack_trigger import manager_marker_policy
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task, await_joined
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.runtime import pending_elicitations
@@ -670,6 +670,7 @@ def _to_response(
     next_run_at: str | None = None,
     viewer_role: ScheduledTaskViewerRole = "owner",
     owner_display_name: str | None = None,
+    managed_by: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Serialize a :class:`ScheduledTask` to a JSON-safe dict.
 
@@ -692,6 +693,7 @@ def _to_response(
     """
     workflow_id, workflow_details = _task_workflow(task)
     return {
+        "managed_by": managed_by,
         "id": task.id,
         "name": task.name,
         "prompt": task.prompt,
@@ -2194,7 +2196,7 @@ def create_scheduled_tasks_router(
         )
         if task.kind != "automation":
             raise OmnigentError("Only an automation can be cloned", code=ErrorCode.INVALID_INPUT)
-        manager_marker_policy(task.prompt, "clone")
+        await asyncio.to_thread(manager_ownership_policy, request, task, "clone")
         if body is not None and body.host_id is not None and body.host_id != task.host_id:
             raise OmnigentError(
                 "host_id must be the automation's own host", code=ErrorCode.INVALID_INPUT
@@ -2668,11 +2670,13 @@ def create_scheduled_tasks_router(
         await asyncio.to_thread(force_fail_stale_runs, store, running)
         latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, task_ids)
         hide_trigger_rrule = _hides_trigger_rrule(request)
+        ownership = await asyncio.to_thread(request_managed_tasks, request, tasks)
         return await _encoded_task_list(
             lambda: {
                 "scheduled_tasks": [
                     _to_response(
                         t,
+                        managed_by=ownership.get(t.id),
                         shareable=scheduled_task_shareable(permission_store, t.id),
                         hide_trigger_rrule=hide_trigger_rrule,
                         last_run_status=latest_status.get(t.id),
@@ -2814,11 +2818,13 @@ def create_scheduled_tasks_router(
         latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, ids)
         names = await _owner_display_names(tasks)
         hide_trigger_rrule = _hides_trigger_rrule(request)
+        ownership = await asyncio.to_thread(request_managed_tasks, request, tasks)
         return await _encoded_task_list(
             lambda: {
                 "scheduled_tasks": [
                     _to_response(
                         task,
+                        managed_by=ownership.get(task.id),
                         shareable=scheduled_task_shareable(permission_store, task.id),
                         hide_trigger_rrule=hide_trigger_rrule,
                         last_run_status=latest_status.get(task.id),
@@ -2857,6 +2863,9 @@ def create_scheduled_tasks_router(
             next_run_at=_next_run_at(task, request),
             viewer_role=role,
             owner_display_name=owner_name,
+            managed_by=(await asyncio.to_thread(request_managed_tasks, request, [task])).get(
+                task.id
+            ),
         )
 
     @router.get("/scheduled-tasks/{scheduled_task_id}/runs")

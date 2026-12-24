@@ -386,6 +386,21 @@ class _ProjectReader:
             row = session.get(SqlProject, (current_workspace_id(), parsed))
             return project_entity(row) if row is not None else None
 
+    def get_many(self, project_ids: Iterable[str]) -> dict[str, Project]:
+        """Read distinct project primary keys in the current workspace for any owner."""
+        from sqlalchemy import select
+
+        parsed = {value for project_id in project_ids if (value := parse_id(project_id))}
+        if not parsed:
+            return {}
+        with self._session("select_factory_projects") as session:
+            rows = session.scalars(
+                select(SqlProject).where(
+                    SqlProject.workspace_id == current_workspace_id(), SqlProject.id.in_(parsed)
+                )
+            )
+            return {row.id: project_entity(row) for row in rows}
+
 
 IDENTITY_START_TIMEOUT_SECONDS = 300
 
@@ -2336,6 +2351,11 @@ class FactoryRuntime:
         if refresh_gate:
             self.refresh_project_gate(project_id, project)
         return project
+
+    def projects(self, project_ids: Iterable[str]) -> dict[str, Project]:
+        """Read distinct projects for any owner in one query."""
+        reader = self._store("projects", lambda: _ProjectReader(self._storage_location))
+        return reader.get_many(project_ids)
 
     @property
     def settings(self) -> SqlAlchemyFactorySettingsStore:
