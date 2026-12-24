@@ -22,7 +22,12 @@ import {
   resolveServerInfo,
   refreshServerInfoIfStale,
 } from "@/lib/capabilities";
-import { getOmnigentServerIdentity, isHostRoutingEnabled, resolveWebSocketUrl } from "@/lib/host";
+import {
+  getOmnigentServerIdentity,
+  isHostRoutingEnabled,
+  resolveWebSocketUrl,
+  runHostBackgroundTask,
+} from "@/lib/host";
 import { getCurrentUserId, resolveIdentity } from "@/lib/identity";
 import { randomUUID } from "@/lib/randomUUID";
 import { isPageHidden, nextReconnectDelay, RECONNECT_MAX_MS } from "@/lib/reconnectBackoff";
@@ -564,7 +569,13 @@ export class SessionUpdatesSocket implements UpdatesTransport {
       const answered = this.unansweredWatches.shift();
       if (answered !== undefined) this.serverWatched = new Set(answered);
     }
-    for (const listener of this.listeners) listener(frame);
+    const dispatch = () => {
+      for (const listener of this.listeners) listener(frame);
+    };
+    // A heartbeat only proves liveness. Any other frame can make listeners
+    // refetch, so it runs as its own host task.
+    if (frame.type === "heartbeat") dispatch();
+    else runHostBackgroundTask("session_update", dispatch);
   }
 }
 
