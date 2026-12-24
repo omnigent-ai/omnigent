@@ -5874,6 +5874,15 @@ describe("Right workspace card visibility", () => {
     expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Files" }));
     expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "b.ts");
+    const fileTabCount = screen.getAllByTitle(/^[ab]\.ts$/).length;
+
+    // Collapsing from the strip drops the file from the address; reopening Files restores it.
+    fireEvent.click(screen.getByRole("button", { name: "Files" }));
+    expect(screen.getByTestId("url-params")).not.toHaveTextContent("file=");
+    fireEvent.click(screen.getByRole("button", { name: "Files" }));
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "b.ts");
+    expect(screen.getByTestId("url-params")).toHaveTextContent("file=b.ts");
+    expect(screen.getAllByTitle(/^[ab]\.ts$/)).toHaveLength(fileTabCount);
   });
 
   it.each([

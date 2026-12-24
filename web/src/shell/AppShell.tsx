@@ -4156,6 +4156,7 @@ function AppShellImpl() {
                     chromeBrowserPending={serverInfo === "loading"}
                     onReveal={revealRightPanel}
                     onHide={rightPanelOpen ? toggleRightPanel : undefined}
+                    onRestoreFileUrl={restoreSelectedFileUrl}
                     changedCount={changedCount}
                     subagentsWorking={subagentsWorking}
                     agentCount={agentCount}
