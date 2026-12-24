@@ -17,8 +17,8 @@ replaces a live identity session; this route resumes it.
 # annotations, which are local to the router factory, as real objects.
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import ExitStack, asynccontextmanager, nullcontext
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import replace
 from typing import Annotated, Any, NamedTuple
 from weakref import WeakValueDictionary
@@ -31,15 +31,19 @@ from omnigent.entities import Agent, Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryAccess, FactoryAuthority, FactoryCaller, factory_for
 from omnigent.factory.agent_rules import require_agent_keeps_approval, usable_by_identities
-from omnigent.factory.identities import router_identity
+from omnigent.factory.agent_selection import resolve_fallback_agent
+from omnigent.factory.identities import _RoleAgents, identity_launch_settings, router_identity
 from omnigent.factory.identity_store import (
+    IDENTITY_PAGE_MAX,
     LEAD_IDENTITY_UUID,
+    ROUTER_SETTING,
     ProjectIdentity,
     api_identity_id,
     identity_key,
 )
 from omnigent.factory.module import gate
 from omnigent.factory.notifications import TurnActor, turn_level
+from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.role_agents import (
     default_role_agent,
     effective_native_copy,
@@ -47,15 +51,17 @@ from omnigent.factory.role_agents import (
     native_copy_id,
     native_role_copy_source,
     role_agent_id,
+    split_agent_reference,
 )
-from omnigent.factory.runtime import FactoryRuntime, IdentityStart
+from omnigent.factory.runtime import FactoryRuntime, IdentityStart, role_session_event
 from omnigent.factory.session_overlay import (
+    SANDBOX_HOST_CHOICE,
     identity_start_key,
     uses_sandbox_placement,
     with_project_defaults,
 )
-from omnigent.harness_availability import harness_launch_availability
-from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
+from omnigent.inference_config import normalize_inference_harness
+from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
 from omnigent.planes.api import (
     RoleSessionAuthority,
     RoleSessionReply,
@@ -63,6 +69,10 @@ from omnigent.planes.api import (
     RoleSessions,
 )
 from omnigent.planes.http_client import HttpRoleSessions, _record_kept_role_session
+from omnigent.planes.session_harness import (
+    resolve_continuation_harness,
+    resolve_session_harness,
+)
 from omnigent.runtime import pending_elicitations
 from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import (
@@ -88,6 +98,24 @@ _ROLE_START_WAIT = 40.0
 # A pending start retries an unavailable session plane after 1 s, then backs off to once a minute.
 _PENDING_RETRY_BASE_S = 1.0
 _PENDING_RETRY_MAX_S = 60.0
+
+
+def unbound_sandbox_start(
+    session: Conversation,
+    *,
+    sandbox_placement: bool,
+    launch_pending: Callable[[], bool] | None = None,
+) -> bool:
+    """Whether a sandbox role is starting or failed before its host and runner bind."""
+    return (
+        session.host_id is None
+        and session.runner_id is None
+        and sandbox_placement
+        and (
+            session.labels.get(STARTUP_LABEL) in {"pending", "failed"}
+            or (launch_pending is not None and launch_pending())
+        )
+    )
 
 
 class _IdentityLifecycleLock:
@@ -308,15 +336,28 @@ async def _adopt_role_session(
     return await _ready_role_session(factory, project_id, identity_id, started)
 
 
+def _role_agent_launch_settings(project: Project, identity: ProjectIdentity) -> dict[str, Any]:
+    """Keep sandbox placement while merging settings for the role's agent choice."""
+    saved_host = identity.session_overrides.get("host_id") or project.config.get("host_id")
+    sandbox = saved_host == SANDBOX_HOST_CHOICE or uses_sandbox_placement(
+        identity.session_overrides, project.config
+    )
+    settings = identity_launch_settings(project, identity, managed=sandbox)
+    settings["host_id"] = SANDBOX_HOST_CHOICE if sandbox else saved_host
+    return settings
+
+
 def default_project_agent(
     request: Request | None,
     factory: FactoryRuntime,
     host_id: str | None,
     *,
+    project: Project,
     configured_harnesses: Mapping[str, object] | None,
     by_name: dict[str, Agent | None] | None = None,
+    router_session: Conversation | None = None,
 ) -> tuple[Agent | None, list[str]]:
-    """Choose a registered default, sharing name lookups across hosts on one page."""
+    """Choose a registered default, reusing name lookups and a validated router session."""
     suppressed = getattr(request.app.state, "suppressed_agent_names", ()) if request else ()
     cache = by_name if by_name is not None else {}
 
@@ -325,25 +366,89 @@ def default_project_agent(
             cache[name] = factory.agent_store.get_by_name(name) if factory.agent_store else None
         return cache[name]
 
-    unavailable = []
-    for native in NATIVE_CODING_AGENTS:
-        if native.agent_name in suppressed:
-            continue
-        available, _ = harness_launch_availability(
-            native.harness, configured_harnesses if host_id else None
+    if host_id == SANDBOX_HOST_CHOICE and request is not None:
+        # A sibling gets a fresh sandbox; the live router reports the image's harnesses.
+        # During the first Lead start there is no sandbox report yet.
+        hosts = getattr(request.app.state, "host_store", None)
+        router = router_session
+        if router is None and hosts is not None:
+            router = factory.live_router_session(project)
+        host = hosts.get_host(router.host_id) if hosts and router and router.host_id else None
+        configured_harnesses = (
+            host.configured_harnesses if host and host.sandbox_provider else None
         )
-        if available is False:
-            unavailable.append(native)
-            continue
-        agent = lookup(native.agent_name)
-        if agent is not None and agent.operator_authored:
-            return agent, []
-    blocked_harnesses = []
-    for native in unavailable:
-        agent = lookup(native.agent_name)
-        if agent is not None and agent.operator_authored:
-            blocked_harnesses.append(native.display_name)
-    return None, blocked_harnesses
+    curation = getattr(request.app.state, "picker_curation", None) if request else None
+    return resolve_fallback_agent(
+        default_agent_name=curation.default_agent_name if curation else None,
+        lookup=lookup,
+        usable=lambda agent: usable_by_identities(agent, project),
+        configured_harnesses=configured_harnesses if host_id else None,
+        agent_cache=factory.agent_cache,
+        suppressed_agent_names=suppressed,
+    )
+
+
+@contextmanager
+def _identity_session_attempt(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    identity_id: str,
+    *,
+    trigger: str,
+    stop: bool = False,
+    session_id: str | None = None,
+) -> Iterator[dict[str, Any]]:
+    # "_trigger", "_resumed" and "_report" are for telemetry only; they never reach the reply.
+    result: dict[str, Any] = {"session_id": session_id, "_trigger": trigger}
+    try:
+        yield result
+    except Exception as exc:
+        result.pop("_trigger", None)
+        result.pop("_resumed", None)
+        # A retry that joined a late start shares its one failure report with the finisher.
+        report = result.pop("_report", None)
+        if result.pop("deferred", False) or not factory.claim_role_start_report(
+            report, succeeded=False
+        ):
+            raise
+        _logger.warning(
+            "Factory role session stop failed" if stop else "Factory role session start failed",
+            extra=role_session_event(
+                "factory_role_session_stopped" if stop else "factory_role_session_start_failed",
+                project_id=caller.project.id,
+                identity_id=identity_id,
+                session_id=result.get("session_id"),
+                trigger=trigger,
+                error=exc,
+                **({"outcome": "failed"} if stop else {}),
+            ),
+        )
+        raise
+    result.pop("_trigger", None)
+    result.pop("_report", None)
+    resumed = result.pop("_resumed", False)
+    if stop:
+        _logger.info(
+            "Factory role session stopped",
+            extra=role_session_event(
+                "factory_role_session_stopped",
+                project_id=caller.project.id,
+                identity_id=identity_id,
+                session_id=result.get("session_id"),
+                trigger=trigger,
+                outcome="succeeded" if result.get("session_id") else "no_session",
+            ),
+        )
+    elif not result.pop("deferred", False):
+        factory.record_identity_session_started(
+            project_id=caller.project.id,
+            # Like ticket usage: the person who acted, never an agent turn's audit asker.
+            user_id=None if caller.source_session_id else caller.user_id,
+            identity_id=identity_id,
+            session_id=result["session_id"],
+            created=not resumed,
+            trigger=trigger,
+        )
 
 
 async def start_identity_session(
@@ -353,6 +458,31 @@ async def start_identity_session(
     identity_id: str,
     *,
     created_identity_id: str | None = None,
+    trigger: str | None = None,
+) -> dict[str, Any]:
+    trigger = trigger or ("automatic" if caller.source_session_id is not None else "manual")
+    with _identity_session_attempt(factory, caller, identity_id, trigger=trigger) as result:
+        result.update(
+            await _authorized_start_identity_session(
+                request,
+                factory,
+                caller,
+                identity_id,
+                created_identity_id=created_identity_id,
+                attempt=result,
+            )
+        )
+    return result
+
+
+async def _authorized_start_identity_session(
+    request: Request,
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    identity_id: str,
+    *,
+    created_identity_id: str | None = None,
+    attempt: dict[str, Any],
 ) -> dict[str, Any]:
     def is_live_router(*, refresh_project: bool = False) -> bool:
         project = (
@@ -424,6 +554,7 @@ async def start_identity_session(
                 if manager_start or router_start
                 else caller,
                 identity_id,
+                attempt=attempt,
                 started_by=started_by,
                 starter_authority=starter_authority,
                 router_start=router_start,
@@ -439,6 +570,25 @@ async def replace_identity_session(
     caller: FactoryCaller,
     identity_id: str,
     expected_session_id: str,
+) -> dict[str, Any]:
+    trigger = "automatic" if caller.source_session_id is not None else "manual"
+    with _identity_session_attempt(factory, caller, identity_id, trigger=trigger) as result:
+        result.update(
+            await _replace_identity_session(
+                request, factory, caller, identity_id, expected_session_id, attempt=result
+            )
+        )
+    return result
+
+
+async def _replace_identity_session(
+    request: Request,
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    identity_id: str,
+    expected_session_id: str,
+    *,
+    attempt: dict[str, Any],
 ) -> dict[str, Any]:
     """Continue a stuck teammate in its workspace, or retry an unbound sandbox launch."""
     replace_session = getattr(request.app.state, "role_session_replace", None)
@@ -458,7 +608,7 @@ async def replace_identity_session(
     )
     actor = TurnActor(caller.user_id, caller.level_cap)
 
-    def current_target() -> tuple[Any, ProjectIdentity, Conversation]:
+    def current_target() -> tuple[Any, ProjectIdentity, Conversation, Conversation | None]:
         if not factory.may_be_enabled() or not factory.enabled_for(caller.project.user_id):
             raise OmnigentError("Factory is no longer enabled", code=ErrorCode.FORBIDDEN)
         project = factory.project(caller.project.id, refresh_gate=False)
@@ -472,7 +622,10 @@ async def replace_identity_session(
                 "The initiating actor's project access changed; retry",
                 code=ErrorCode.FORBIDDEN,
             )
-        lead_id = router_identity(factory, project)
+        router_identities = factory.identities.list_identities(
+            project.id, limit=IDENTITY_PAGE_MAX
+        ).items
+        lead_id = router_identity(factory, project, router_identities)
         lead = (
             factory.identities.get_identity(project.id, lead_id) if lead_id is not None else None
         )
@@ -489,6 +642,16 @@ async def replace_identity_session(
             )
         if target.id == lead.id:
             raise OmnigentError("The Lead cannot restart itself", code=ErrorCode.FORBIDDEN)
+        # live_router_session requires the canonical Lead, even with a selected router.
+        router_session = (
+            source
+            if any(identity.id == LEAD_IDENTITY_UUID for identity in router_identities)
+            and (
+                lead.id == LEAD_IDENTITY_UUID
+                or lead.id == factory_settings(project.config).get(ROUTER_SETTING)
+            )
+            else None
+        )
         factory.check_identity_start(
             project, target, source_session_id=source_session_id, from_agent=True
         )
@@ -523,29 +686,32 @@ async def replace_identity_session(
                 code=ErrorCode.CONFLICT,
             )
         if (
-            session.host_id is None
-            and session.runner_id is None
-            and request.app.state.sandbox_config is not None
+            request.app.state.sandbox_config is not None
             and request.app.state.sandbox_config.managed_launch_supported
-            and uses_sandbox_placement(target.session_overrides, project.config)
-            and (
-                session.labels.get(STARTUP_LABEL) in {"pending", "failed"}
-                or request.app.state.managed_launches.get(session.id) is not None
+            and unbound_sandbox_start(
+                session,
+                sandbox_placement=uses_sandbox_placement(target.session_overrides, project.config),
+                launch_pending=lambda: (
+                    request.app.state.managed_launches.get(session.id) is not None
+                ),
             )
         ):
-            return project, target, session
+            return project, target, session, router_session
         if session.host_id is None or session.workspace is None:
             raise OmnigentError(
                 "The teammate has no workspace to preserve", code=ErrorCode.CONFLICT
             )
-        return project, target, session
+        return project, target, session, router_session
 
-    project, target, session = await asyncio.to_thread(current_target)
+    project, target, session, _router_session = await asyncio.to_thread(current_target)
+    # Only a validated session id reaches telemetry, never the caller's text.
+    attempt["session_id"] = session.id
 
     async def replace_bound(
         current_project: Project,
         current_target_identity: ProjectIdentity,
         current_session: Conversation,
+        current_router_session: Conversation | None,
     ) -> tuple[str, bool]:
         lifecycle = _identity_lifecycle_lock(current_project.id, current_target_identity.id)
 
@@ -561,7 +727,10 @@ async def replace_identity_session(
             return True
 
         async def revalidate() -> Conversation:
-            next_project, next_target, next_session = await asyncio.to_thread(current_target)
+            nonlocal current_project, current_target_identity, current_router_session
+            next_project, next_target, next_session, next_router = await asyncio.to_thread(
+                current_target
+            )
             if (
                 next_project.id != current_project.id
                 or next_project.user_id != current_project.user_id
@@ -579,25 +748,106 @@ async def replace_identity_session(
                 await asyncio.to_thread(
                     permissions.validate_account_authority, current_project.user_id
                 )
+            current_project, current_target_identity = next_project, next_target
+            current_router_session = next_router
             return next_session
 
         async def release() -> None:
             lifecycle.release()
 
+        async def resolve_launch(current_session: Conversation) -> tuple[str | None, Agent | None]:
+            launch_settings = _role_agent_launch_settings(current_project, current_target_identity)
+            model_override = launch_settings.get("model")
+            source_agent: Agent | None = None
+            if model_override is not None:
+                explicit, automatic = split_agent_reference(
+                    current_project, current_target_identity.id, current_target_identity.agent_id
+                )
+                role_agent = await asyncio.to_thread(
+                    _RoleAgents(
+                        factory,
+                        current_project,
+                        request,
+                        router_session=current_router_session,
+                    ).resolve,
+                    explicit,
+                    launch_settings,
+                    role_copy=(current_target_identity.id, automatic) if automatic else None,
+                )
+                source_agent = role_agent
+                if source_agent is None or source_agent.id != current_session.agent_id:
+                    if factory.agent_store is None or current_session.agent_id is None:
+                        return None, None
+                    source_agent = await asyncio.to_thread(
+                        factory.agent_store.get, current_session.agent_id
+                    )
+                if source_agent is None:
+                    return None, None
+                role_harness = await asyncio.to_thread(
+                    resolve_session_harness,
+                    replace(
+                        current_session,
+                        agent_id=role_agent.id if role_agent is not None else None,
+                        harness_override=launch_settings.get("harness"),
+                    ),
+                    agent=role_agent,
+                    agent_store=factory.agent_store,
+                    agent_cache=factory.agent_cache,
+                    preserve_acp_namespace=True,
+                )
+                source_harness = await asyncio.to_thread(
+                    resolve_continuation_harness,
+                    current_session,
+                    agent=source_agent,
+                    agent_store=factory.agent_store,
+                    agent_cache=factory.agent_cache,
+                    preserve_acp_namespace=True,
+                )
+                # A continuation keeps its source harness after Team changes the role.
+                # Named ACP agents have independent model catalogs.
+                if (
+                    role_harness is None
+                    or source_harness is None
+                    or normalize_inference_harness(role_harness)
+                    != normalize_inference_harness(source_harness)
+                ):
+                    model_override = None
+
+            return model_override, source_agent
+
         return await replace_session(
-            request, current_session, current_project.user_id, claim, revalidate, release
+            request,
+            current_session,
+            current_project.user_id,
+            claim,
+            revalidate,
+            release,
+            resolve_launch,
         )
 
     async def replace_current() -> tuple[str, bool]:
+        # The restart outlives a cancelled caller, so it reports its own outcome.
+        attempt["deferred"] = True
+        with _identity_session_attempt(
+            factory, caller, identity_id, trigger=attempt["_trigger"], session_id=session.id
+        ) as restart:
+            replacement_id, old_archived = await restart_work(restart)
+            restart["session_id"] = replacement_id
+        return replacement_id, old_archived
+
+    async def restart_work(restart: dict[str, Any]) -> tuple[str, bool]:
         authority = RoleSessionAuthority.capture()
         scope = await asyncio.to_thread(request.app.state.factory_owner_scope, project.user_id)
         with ExitStack() as stack:
             if authority is not None:
                 stack.enter_context(target_account_scope(authority.user_id, authority.generation))
             stack.enter_context(scope)
-            current_project, current_target_identity, current_session = await asyncio.to_thread(
-                current_target
-            )
+            (
+                current_project,
+                current_target_identity,
+                current_session,
+                current_router,
+            ) = await asyncio.to_thread(current_target)
             if (
                 current_project.id != project.id
                 or current_project.user_id != project.user_id
@@ -612,7 +862,7 @@ async def replace_identity_session(
                 raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
             if current_session.host_id is not None:
                 return await replace_bound(
-                    current_project, current_target_identity, current_session
+                    current_project, current_target_identity, current_session, current_router
                 )
 
             # Archive only if provisioning hasn't bound a workspace in the meantime.
@@ -628,8 +878,12 @@ async def replace_identity_session(
                 raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
 
         # Start under the original caller's authority, just as a separate Start would.
-        started = await start_identity_session(
-            request, factory, replace(caller, project=current_project), identity_id
+        started = await _authorized_start_identity_session(
+            request,
+            factory,
+            replace(caller, project=current_project),
+            identity_id,
+            attempt=restart,
         )
         return started["session_id"], old_archived
 
@@ -652,6 +906,7 @@ async def _start_identity_session(
     caller: FactoryCaller,
     identity_id: str,
     *,
+    attempt: dict[str, Any],
     started_by: str | None = None,
     starter_authority: RoleSessionAuthority | None = None,
     router_start: bool = False,
@@ -732,10 +987,9 @@ async def _start_identity_session(
         the role already holds a copy. With *keep_on_miss* (a role on a copy of a
         native default), a connected host that resolves no usable native default
         returns ``None``, and the role keeps its copy; otherwise that refuses too."""
-        saved_host = identity.session_overrides.get("host_id") or project.config.get("host_id")
-        sandbox = saved_host == "__sandbox__" or uses_sandbox_placement(
-            identity.session_overrides, project.config
-        )
+        launch_settings = _role_agent_launch_settings(project, identity)
+        saved_host = launch_settings.get("host_id")
+        sandbox = saved_host == SANDBOX_HOST_CHOICE
         hosts = request.app.state.host_store
         host = None
         if saved_host and not sandbox and hosts is not None:
@@ -760,7 +1014,11 @@ async def _start_identity_session(
         memo_key = (saved_host, repr(sorted(harnesses.items())) if harnesses else "")
         if memo_key not in native_defaults:
             native_defaults[memo_key] = default_project_agent(
-                request, factory, saved_host, configured_harnesses=harnesses
+                request,
+                factory,
+                SANDBOX_HOST_CHOICE if sandbox else saved_host,
+                project=project,
+                configured_harnesses=harnesses,
             )
         agent, blocked_harnesses = native_defaults[memo_key]
         if agent is None:
@@ -847,12 +1105,14 @@ async def _start_identity_session(
                 )
             )
             if effective is not None and effective is not loaded_copy:
-                # Run the host's default by reference until the start claims the role's copy.
+                # Only native wrappers have recognizable automatic copy IDs. A custom
+                # deployment default stays inherited so it can follow the next host.
                 fields["agent_id"] = effective.id
                 agent = effective
-                claim = _CopyClaim(
-                    effective, native_copy_id(project.id, identity.id, effective.name)
-                )
+                if native_coding_agent_for_agent_name(effective.name) is not None:
+                    claim = _CopyClaim(
+                        effective, native_copy_id(project.id, identity.id, effective.name)
+                    )
         if not (fields.get("agent_id") or project.config.get("agent_id")):
             # A chosen agent that is gone or unusable, with no project default to fall back on.
             raise OmnigentError(
@@ -1026,9 +1286,13 @@ async def _start_identity_session(
             starter_authority=starter_authority,
         )
 
+    attempt["session_id"] = snapshot.active_session_id
+    # Captured now: a late finisher reports after the attempt has returned.
+    trigger = attempt.get("_trigger", "automatic")
     expected, create_request = await asyncio.to_thread(
         factory.identities.prepare_session_start, project.id, identity_id, prepare
     )
+    candidate: str | None = None
     if isinstance(create_request, RoleSessionReply):
         await require_starter_access()
         started = await _ready_role_session(factory, project.id, snapshot.id, create_request)
@@ -1051,6 +1315,17 @@ async def _start_identity_session(
             create_request = LocalManagedRoleSessionRequest(
                 **dict(create_request), expected_session_id=expected
             )
+        authority = create_request.authority
+        key = (
+            create_request.workspace_id,
+            create_request.project_id,
+            create_request.identity_id,
+            create_request.user_id,
+            authority.generation if authority else None,
+            create_request.start_key,
+        )
+        # A retry joining an earlier attempt's late start shares that start's one report.
+        joining = attempt["_report"] = factory.role_start_report(key)
         pending = asyncio.create_task(role_sessions.create(create_request))
 
         async def finish_pending() -> None:
@@ -1081,9 +1356,20 @@ async def _start_identity_session(
                             raise
             if remote:
                 ready = ready.model_copy(update={"joined": True})
-            await _adopt_role_session(
+            candidate = ready.session_id
+            ready = await _adopt_role_session(
                 factory, role_sessions, project.id, snapshot.id, expected, ready
             )
+            if factory.claim_role_start_report(factory.role_start_report(key), succeeded=True):
+                factory.record_identity_session_started(
+                    project_id=project.id,
+                    user_id=None if caller.source_session_id else caller.user_id,
+                    identity_id=snapshot.id,
+                    session_id=ready.session_id,
+                    # Losing the bind returns another attempt's session, which this one joined.
+                    created=ready.session_id == candidate and ready.session_id != expected,
+                    trigger=trigger,
+                )
 
         try:
             async with asyncio.timeout(
@@ -1097,32 +1383,57 @@ async def _start_identity_session(
                 raise
             if isinstance(exc, OmnigentError) and exc.code != ErrorCode.RUNNER_UNAVAILABLE:
                 raise
-            authority = create_request.authority
-            key = (
-                create_request.workspace_id,
-                create_request.project_id,
-                create_request.identity_id,
-                create_request.user_id,
-                authority.generation if authority else None,
-                create_request.start_key,
-            )
-            if not factory.finish_role_start(key, finish_pending):
+            late = factory.finish_role_start(key, finish_pending, trigger=trigger, report=joining)
+            if late != "finishing":
                 pending.cancel()
+            if late != "unavailable":
+                # This attempt's or an earlier attempt's finisher reports the outcome.
+                attempt["deferred"] = True
             if isinstance(exc, asyncio.CancelledError):
                 raise
             raise OmnigentError(
                 "The role session is still starting; retry the request",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             ) from exc
-        started = await _adopt_role_session(
-            factory, role_sessions, project.id, snapshot.id, expected, started
-        )
-    return {
+        attempt["session_id"] = candidate = started.session_id
+
+        async def adopt_and_report(reply: RoleSessionReply) -> RoleSessionReply:
+            with _identity_session_attempt(
+                factory, caller, identity_id, trigger=trigger, session_id=candidate
+            ) as adoption:
+                adoption["_report"] = joining
+                adopted = await _adopt_role_session(
+                    factory, role_sessions, project.id, snapshot.id, expected, reply
+                )
+                adoption["session_id"] = adopted.session_id
+                adoption["_resumed"] = (
+                    adopted.session_id == expected or adopted.session_id != candidate
+                )
+                if not factory.claim_role_start_report(joining, succeeded=True):
+                    adoption["deferred"] = True
+            return adopted
+
+        from omnigent.planes.inprocess import finish_role_adoption
+
+        # Adoption outlives a cancelled request, so it reports its own outcome.
+        attempt["deferred"] = True
+        started = await finish_role_adoption(candidate, adopt_and_report(started))
+    # A resume returns the bound session or another attempt's; a split plane's join can be new.
+    attempt["_resumed"] = started.session_id == expected or (
+        candidate is not None and started.session_id != candidate
+    )
+    result = {
         "object": "project.identity.session",
         "identity_id": api_identity_id(snapshot.id),
         "session_id": started.session_id,
         "created": not started.joined,
     }
+    if snapshot.active_session_id and snapshot.active_session_id != started.session_id:
+        result["previous_session_id"] = snapshot.active_session_id
+        result["session_notice"] = (
+            "Started a new session because the previous session is no longer resumable."
+        )
+    return result
 
 
 def create_identity_session_router(access: FactoryAccess) -> APIRouter:
@@ -1158,6 +1469,18 @@ def create_identity_session_router(access: FactoryAccess) -> APIRouter:
         caller: owner,
     ) -> dict[str, Any]:
         factory = factory_for(request, caller.project.user_id)
+        with _identity_session_attempt(
+            factory, caller, identity_id, trigger="manual", stop=True
+        ) as attempt:
+            return await _stop_lead_session(request, factory, caller, identity_id, attempt)
+
+    async def _stop_lead_session(
+        request: Request,
+        factory: FactoryRuntime,
+        caller: FactoryCaller,
+        identity_id: str,
+        attempt: dict[str, Any],
+    ) -> dict[str, Any]:
         if (
             identity_key(identity_id) != LEAD_IDENTITY_UUID
             or caller.level < LEVEL_MANAGE
@@ -1187,6 +1510,7 @@ def create_identity_session_router(access: FactoryAccess) -> APIRouter:
             if identity.active_session_id
             else None
         )
+        attempt["session_id"] = session.id if session else None
         stopped = False
         if session is not None:
             if (
@@ -1213,16 +1537,44 @@ def create_identity_session_router(access: FactoryAccess) -> APIRouter:
                             request.app.state.factory_owner_scope, caller.project.user_id
                         )
                     )
-                stopped = await request.app.state.session_archive(
+
+                async def require_same_session() -> None:
+                    if not caller.is_owner:
+                        level = await asyncio.to_thread(
+                            factory.project_level, caller.project, caller.user_id
+                        )
+                        if level is None or level < LEVEL_MANAGE:
+                            raise OmnigentError(
+                                "Only the project owner or a Manager can stop the Lead in person",
+                                code=ErrorCode.FORBIDDEN,
+                            )
+                    current = await asyncio.to_thread(
+                        conversations.get_conversation,
+                        session.id,
+                        label_keys=(PROJECT_IDENTITY_LABEL_KEY,),
+                    )
+                    if current is None or (
+                        current.project_id != caller.project.id
+                        or current.labels.get(PROJECT_IDENTITY_LABEL_KEY) != identity.id
+                        or current.host_id != session.host_id
+                        or current.runner_id != session.runner_id
+                    ):
+                        raise OmnigentError(
+                            "The role session changed; retry", code=ErrorCode.CONFLICT
+                        )
+
+                stop = getattr(request.app.state, "role_session_stop", None)
+                if stop is None:
+                    raise OmnigentError(
+                        "Session stopping is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
+                    )
+                await stop(
                     request,
-                    caller.project.user_id,
                     session.id,
-                    expected_runner=session,
-                    expected_identity=(caller.project.id, identity.id),
-                    stopped_by=caller.user_id if not caller.is_owner else None,
+                    caller.project.user_id,
+                    before_stop=require_same_session,
                 )
-            if not stopped:
-                raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
+                stopped = True
         return {
             "object": "project.identity.session",
             "session_id": session.id if session else None,

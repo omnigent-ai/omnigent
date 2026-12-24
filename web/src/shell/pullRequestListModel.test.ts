@@ -132,6 +132,27 @@ describe("pullRequestReviewStatus", () => {
       pullRequestReviewStatus([reviewer("cy", "APPROVED"), reviewer("bo", "CHANGES_REQUESTED")]),
     ).toBe("changes_requested");
   });
+
+  it("doesn't call approvals approved while GitHub's decision still requires review", () => {
+    const approval = reviewer("cy", "APPROVED");
+    expect(pullRequestReviewStatus([approval, reviewer("bo", "PENDING")], "REVIEW_REQUIRED")).toBe(
+      "review_requested",
+    );
+    expect(pullRequestReviewStatus([approval], "REVIEW_REQUIRED")).toBe("review_required");
+    expect(
+      pullRequestReviewStatus([approval, reviewer("bo", "CHANGES_REQUESTED")], "REVIEW_REQUIRED"),
+    ).toBe("changes_requested");
+    expect(pullRequestReviewStatus([reviewer("bo", "COMMENTED")], "REVIEW_REQUIRED")).toBe(
+      undefined,
+    );
+    expect(pullRequestReviewStatus([approval], "APPROVED")).toBe("approved");
+    // A re-requested reviewer shows as pending while their requested changes still block merging.
+    expect(
+      pullRequestReviewStatus([approval, reviewer("bo", "PENDING")], "CHANGES_REQUESTED"),
+    ).toBe("changes_requested");
+    // No review rule applies, or the host predates the decision.
+    expect(pullRequestReviewStatus([approval], null)).toBe("approved");
+  });
 });
 
 describe("reviewRequestedFrom", () => {
@@ -259,6 +280,8 @@ describe("pullRequestListRow", () => {
       state: "MERGED",
       labels: [{ name: "bug", color: null, description: null }],
       checks: { ...NO_CHECKS, partial: true },
+      reviewers: [reviewer("cy", "APPROVED"), reviewer("bo", "PENDING")],
+      review_decision: "REVIEW_REQUIRED",
     });
     expect(pullRequestListRow(stored, live, "ada")).toMatchObject({
       title: "New title",
@@ -268,6 +291,7 @@ describe("pullRequestListRow", () => {
       labels: ["bug"],
       checksIncomplete: true,
       inferred: true,
+      review: "review_requested",
     });
   });
 

@@ -61,28 +61,25 @@ def _no_proxy_env() -> dict[str, str]:
     return env
 
 
-@pytest.fixture(params=[True, False], ids=["capture-on", "capture-off"])
-def bad_flag_codex_session(
-    built_spa: None,
+@contextlib.contextmanager
+def _codex_startup_rig(
     mock_llm_server_url: str,
-    tmp_path_factory: pytest.TempPathFactory,
-    request: pytest.FixtureRequest,
-) -> Iterator[tuple[str, str, bool]]:
-    """A codex-native session whose TUI exits 2 at startup on a bad launch arg.
+    work: Path,
+    harness_yaml: str,
+    capture_enabled: bool,
+) -> Iterator[tuple[str, str]]:
+    """Run a dedicated server + runner whose codex-native TUI is set up to fail.
 
-    Spawns a dedicated server + runner (so the injected config and empty
-    ``CODEX_HOME`` cannot leak into other tests), configures a mock provider
-    that routes the codex harness, and injects an unsupported launch arg so
-    the real Codex TUI dies immediately. Both values of
-    ``OMNIGENT_HARNESS_STDERR_ENABLED`` exercise the startup-text export gate.
+    A dedicated pair keeps the injected config and empty ``CODEX_HOME`` out of
+    other tests; a mock provider routes the codex harness so no login is needed.
 
-    :returns: ``(base_url, session_id, capture_enabled)``.
+    :param mock_llm_server_url: Mock LLM base URL, e.g. ``"http://127.0.0.1:9000"``.
+    :param work: Empty scratch directory for homes, logs and the database.
+    :param harness_yaml: The ``harness.codex-native`` body, indented four spaces,
+        e.g. ``'    args:\n      - "--bad"\n'``.
+    :param capture_enabled: Value of ``OMNIGENT_HARNESS_STDERR_ENABLED``.
+    :returns: ``(base_url, session_id)``.
     """
-    if shutil.which("codex") is None:
-        pytest.skip("codex CLI is required for the codex-native early-startup rig")
-
-    capture_enabled = bool(request.param)
-    work = tmp_path_factory.mktemp("codex_early_startup")
     config_home = work / "config-home"
     codex_home = work / "codex-home"
     home_dir = work / "home"
@@ -103,9 +100,7 @@ def bad_flag_codex_session(
         "      models:\n"
         "        default: gpt-4o\n"
         "harness:\n"
-        "  codex-native:\n"
-        "    args:\n"
-        f'      - "{_BAD_FLAG}"\n'
+        "  codex-native:\n" + harness_yaml
     )
 
     port = find_free_port()
@@ -193,7 +188,7 @@ def bad_flag_codex_session(
             )
 
         session_id = _create_native_codex_session(base_url, runner_id)
-        yield (base_url, session_id, capture_enabled)
+        yield (base_url, session_id)
     finally:
         if session_id is not None:
             with contextlib.suppress(httpx.HTTPError):
@@ -210,6 +205,67 @@ def bad_flag_codex_session(
                     proc.wait(timeout=5)
         server_handle.close()
         runner_handle.close()
+
+
+@pytest.fixture(params=[True, False], ids=["capture-on", "capture-off"])
+def bad_flag_codex_session(
+    built_spa: None,
+    mock_llm_server_url: str,
+    tmp_path_factory: pytest.TempPathFactory,
+    request: pytest.FixtureRequest,
+) -> Iterator[tuple[str, str, bool]]:
+    """A codex-native session whose TUI exits 2 at startup on a bad launch arg.
+
+    The real Codex TUI dies immediately on the unsupported arg. Both values of
+    ``OMNIGENT_HARNESS_STDERR_ENABLED`` exercise the startup-text export gate.
+
+    :returns: ``(base_url, session_id, capture_enabled)``.
+    """
+    if shutil.which("codex") is None:
+        pytest.skip("codex CLI is required for the codex-native early-startup rig")
+    capture_enabled = bool(request.param)
+    with _codex_startup_rig(
+        mock_llm_server_url,
+        tmp_path_factory.mktemp("codex_early_startup"),
+        f'    args:\n      - "{_BAD_FLAG}"\n',
+        capture_enabled,
+    ) as (base_url, session_id):
+        yield (base_url, session_id, capture_enabled)
+
+
+@pytest.fixture
+def process_limited_codex_session(
+    built_spa: None,
+    mock_llm_server_url: str,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[tuple[str, str]]:
+    """A codex-native session whose TUI hits the host's process and thread limit.
+
+    The configured command execs the real ``codex`` under ``RLIMIT_NPROC=1``, so
+    the TUI cannot start a thread and aborts before ``thread/start``, as on a
+    host that ran out of processes. The app-server runs unrestricted.
+
+    :returns: ``(base_url, session_id)``.
+    """
+    codex_path = shutil.which("codex")
+    if codex_path is None:
+        pytest.skip("codex CLI is required for the codex-native early-startup rig")
+    if os.geteuid() == 0:
+        pytest.skip("RLIMIT_NPROC does not limit root, so the TUI would start normally")
+    work = tmp_path_factory.mktemp("codex_process_limit")
+    wrapper = work / "codex-process-limited"
+    wrapper.write_text(
+        f"#!{sys.executable}\n"
+        "import os, resource, sys\n"
+        "resource.setrlimit(resource.RLIMIT_NPROC, (1, 1))\n"
+        f"os.execv({codex_path!r}, [{codex_path!r}, *sys.argv[1:]])\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    with _codex_startup_rig(
+        mock_llm_server_url, work, f"    command: {wrapper}\n", capture_enabled=True
+    ) as rig:
+        yield rig
 
 
 @pytest.mark.timeout(400)
@@ -278,3 +334,39 @@ def test_codex_early_tui_startup_failure_reports_cause_not_timeout(
         f"'never started a thread' cause instead of the real exit status: "
         f"{no_thread[0][:500]}"
     )
+
+
+@pytest.mark.timeout(400)
+def test_codex_tui_at_host_process_limit_reports_host_cause(
+    page: Page,
+    process_limited_codex_session: tuple[str, str],
+) -> None:
+    """A TUI that cannot start a thread names the host's process limit.
+
+    Journey: open a codex-native session whose TUI aborts at startup because
+    the host's process limit is reached, send the first chat message, and
+    require the turn error to carry ``host_process_limit`` and its next step
+    instead of the generic ``codex_thread_not_started``.
+    """
+    base_url, session_id = process_limited_codex_session
+    page.goto(f"{base_url}/c/{session_id}")
+    _ensure_chat_view(page)
+
+    _send(page, "Run a harmless command and report the result.")
+    expect(page.locator(_ERROR_PILL).first).to_be_visible(
+        timeout=int(_TURN_OUTCOME_TIMEOUT_S * 1000)
+    )
+
+    items = _client.get(f"{base_url}/v1/sessions/{session_id}/items?limit=50", timeout=10.0)
+    items.raise_for_status()
+    errors = [item for item in items.json()["data"] if item.get("type") == "error"]
+    assert errors, "The visible startup error must be recorded in the transcript."
+    codes = [str(item.get("code", "")) for item in errors]
+    assert "host_process_limit" in codes, (
+        f"Expected the host process limit to be named; got codes {codes!r}: "
+        f"{[str(item.get('message', ''))[:300] for item in errors]!r}"
+    )
+    assert "codex_thread_not_started" not in codes, codes
+    [limited] = [item for item in errors if item.get("code") == "host_process_limit"]
+    assert "The host ran out of processes" in str(limited.get("message", ""))
+    expect(page.locator(_ERROR_PILL).first).to_contain_text("ran out of processes")
