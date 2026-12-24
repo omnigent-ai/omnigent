@@ -82,6 +82,8 @@ OWNER_KEYS = READER_KEYS | {
     "account_user_id",
 }
 REPAIR = {"state": "needs_repair", "action": "repair_watcher", "reason": None}
+# A second chunk of sessions reads its rows, labels and metadata again.
+SECOND_LABEL_CHUNK_STATEMENTS = 3
 
 
 class UnsupportedPermissionStore(SqlAlchemyPermissionStore):
@@ -575,7 +577,8 @@ async def test_sql_store_statement_budget(rule_server: Any, db_uri: str, user: s
             shared = next(entry for entry in items if entry["id"] == first.id)
             assert shared["health"]["state"] == "needs_repair"
     assert batch_session_permissions(rule_server[4])
-    assert counts["list", 1] == counts["list", 50]
+    # Past 25 sessions the label read takes a second chunk (the 500-key IN limit).
+    assert counts["list", 50] == counts["list", 1] + SECOND_LABEL_CHUNK_STATEMENTS
     assert counts["item", 1] == counts["item", 50]
 
 

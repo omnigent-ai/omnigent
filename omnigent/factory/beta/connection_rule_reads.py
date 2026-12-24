@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from typing import Any, Literal, TypeGuard
@@ -155,13 +156,12 @@ def _views(
         dict.fromkeys(task.session_id for task in tasks.values() if task.session_id)
     )
     conversations = factory.conversation_store
-    sessions = (
-        conversations.get_conversations(
-            session_ids, label_keys=(*continued_session_label_keys(), MANAGER_TARGET_LABEL)
-        )
-        if conversations is not None and session_ids
-        else {}
-    )
+    label_keys = (*continued_session_label_keys(), MANAGER_TARGET_LABEL)
+    sessions: dict[str, Conversation] = {}
+    if conversations is not None:
+        # Sessions times label keys stay within the 500-key limit of one statement.
+        for chunk in itertools.batched(session_ids, 500 // len(label_keys)):
+            sessions.update(conversations.get_conversations(list(chunk), label_keys=label_keys))
     permissions = factory.slack_manager_permissions
     shared_tasks = scheduled_tasks_with_grants(permissions, list(tasks))
     # Two direct grants are enough to tell a sole owner grant from a shared session.

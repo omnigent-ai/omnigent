@@ -493,7 +493,11 @@ class EnvelopedJSON(BoundedBinary):
 
     def process_result_value(self, value: bytes | memoryview | None, dialect: Dialect) -> Any:
         del dialect
-        return None if value is None else open_envelope(value, domain=self.domain)
+        return (
+            None
+            if value is None
+            else open_envelope(value, domain=self.domain, max_decoded_bytes=self.max_decoded_bytes)
+        )
 
 
 class EnvelopedText(BoundedBinary):

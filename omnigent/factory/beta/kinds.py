@@ -213,8 +213,9 @@ RESERVED_QUEUE_CODES = frozenset({100})
 #: The first code a feature's kind or stream may take.
 FEATURE_CODE_MIN = 100
 
-#: Largest JSON one connection rule may hold, enforced on read and write.
-CONNECTION_RULE_MAX_BYTES = 64 * 1024
+#: Largest JSON one connection rule may hold, enforced on read and write. It keeps a
+#: 50-rule page to about 200 KiB of JSON for the server to encode.
+CONNECTION_RULE_MAX_BYTES = 4 * 1024
 
 #: Feature document kinds by name. A later change brings back the Inbox's attention
 #: list, so its code, 109, stays reserved. Never give it to another kind.
