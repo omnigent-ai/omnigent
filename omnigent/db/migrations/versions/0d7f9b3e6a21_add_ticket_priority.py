@@ -31,7 +31,6 @@ from typing import Any
 
 import sqlalchemy as sa
 from alembic import op
-from sqlalchemy.engine.interfaces import ReflectedIndex
 
 revision: str = "0d7f9b3e6a21"
 down_revision: str | None = "4ba762d9ce13"
@@ -67,13 +66,15 @@ def _is_default_index_option(name: str, value: Any, *, dialect_name: str | None)
 def _raise_index_definition_error(definition: Mapping[str, Any]) -> None:
     details = ", ".join(f"{name}={value!r}" for name, value in definition.items())
     postgres_fields = (
-        "access_method='btree', expressions=False, "
+        "access_method='btree', expressions=False, default_opclasses=True, "
+        "default_collations=True, "
         if op.get_bind().dialect.name == "postgresql"
         else ""
     )
+    sqlite_fields = "collations='BINARY', " if op.get_bind().dialect.name == "sqlite" else ""
     raise RuntimeError(
         f"{_INDEX} exists with {details}; expected columns {_INDEX_COLUMNS!r}, "
-        f"unique=False, partial=False, {postgres_fields}"
+        f"unique=False, partial=False, {postgres_fields}{sqlite_fields}"
         "include_columns=False, default sort direction and dialect options; "
         "drop it and rerun the migration."
     )
@@ -102,8 +103,9 @@ def _validate_index(index: Mapping[str, Any], *, dialect_name: str | None) -> No
         bool(index["unique"]),
         has_nondefault_options,
         bool(index.get("include_columns")),
+        bool(index.get("collations")),
     )
-    expected = (_INDEX_COLUMNS, False, False, False)
+    expected = (_INDEX_COLUMNS, False, False, False, False)
     if actual != expected or partial:
         _raise_index_definition_error(
             {
@@ -113,6 +115,7 @@ def _validate_index(index: Mapping[str, Any], *, dialect_name: str | None) -> No
                 "dialect_options": dialect_options,
                 "column_sorting": column_sorting,
                 "include_columns": bool(index.get("include_columns")),
+                "collations": index.get("collations") or {},
             }
         )
 
@@ -128,8 +131,10 @@ def _validate_postgres_index(index: Mapping[str, Any]) -> None:
         bool(index["uses_plain_columns"]),
         bool(index["has_only_key_columns"]),
         all(option == 0 for option in index["indoption"]),
+        bool(index["default_opclasses"]),
+        bool(index["default_collations"]),
     )
-    expected = ("btree", True, True, True, True)
+    expected = ("btree", True, True, True, True, True, True)
     if actual != expected:
         _raise_index_definition_error(
             {
@@ -140,6 +145,8 @@ def _validate_postgres_index(index: Mapping[str, Any]) -> None:
                 "expressions": not index["uses_plain_columns"],
                 "include_columns": not index["has_only_key_columns"],
                 "indoption": list(index["indoption"]),
+                "default_opclasses": bool(index["default_opclasses"]),
+                "default_collations": bool(index["default_collations"]),
             }
         )
 
@@ -155,6 +162,8 @@ def _postgres_index() -> dict[str, Any] | None:
                 "i.indexprs IS NULL AS uses_plain_columns, "
                 "i.indnkeyatts = i.indnatts AS has_only_key_columns, "
                 "i.indoption::int2[] AS indoption, "
+                "bool_and(opc.opcdefault) AS default_opclasses, "
+                "bool_and(ic.collation = a.attcollation) AS default_collations, "
                 "array_agg(a.attname ORDER BY k.ordinality) AS columns "
                 "FROM pg_index i "
                 "JOIN pg_class c ON c.oid = i.indexrelid "
@@ -162,6 +171,11 @@ def _postgres_index() -> dict[str, Any] | None:
                 "JOIN pg_am am ON am.oid = c.relam "
                 "JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(attnum, ordinality) "
                 "ON k.ordinality <= i.indnkeyatts "
+                "JOIN LATERAL unnest(i.indclass) WITH ORDINALITY oc(opclass, ordinality) "
+                "ON oc.ordinality = k.ordinality "
+                "JOIN pg_opclass opc ON opc.oid = oc.opclass "
+                "JOIN LATERAL unnest(i.indcollation) WITH ORDINALITY ic(collation, ordinality) "
+                "ON ic.ordinality = k.ordinality "
                 "LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum "
                 "WHERE i.indrelid = to_regclass(:table) AND c.relname = :name "
                 "GROUP BY i.indisvalid, n.nspname, i.indisunique, am.amname, "
@@ -176,18 +190,20 @@ def _postgres_index() -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
-def _index() -> ReflectedIndex | None:
+def _index() -> dict[str, Any] | None:
     bind = op.get_bind()
     index = next(
-        (i for i in sa.inspect(bind).get_indexes(_TABLE) if i["name"] == _INDEX),
+        (dict(i) for i in sa.inspect(bind).get_indexes(_TABLE) if i["name"] == _INDEX),
         None,
     )
     # D1 PRAGMA support is unconfirmed; sort inspection only follows a lost stamp.
     if index is not None and bind.dialect.name == "sqlite":
+        keys = list(bind.execute(sa.text(f"PRAGMA index_xinfo('{_INDEX}')")).mappings())
         index["column_sorting"] = {
-            row["name"]: ("desc",)
-            for row in bind.execute(sa.text(f"PRAGMA index_xinfo('{_INDEX}')")).mappings()
-            if row["key"] and row["desc"]
+            row["name"]: ("desc",) for row in keys if row["key"] and row["desc"]
+        }
+        index["collations"] = {
+            row["name"]: row["coll"] for row in keys if row["key"] and row["coll"] != "BINARY"
         }
     elif index is not None and bind.dialect.name == "mysql":
         # MySQL's inspector also omits sort direction.
@@ -199,6 +215,7 @@ def _index() -> ReflectedIndex | None:
             ).mappings()
             if row["Collation"] == "D"
         }
+    # MySQL follows column collation; CockroachDB uses its reflected index options.
     return index
 
 
