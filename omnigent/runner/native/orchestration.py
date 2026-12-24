@@ -6037,7 +6037,10 @@ async def _auto_create_codex_terminal(
                 codex_path=_codex_cli_path, launch=_catalog_launch, outcome=_profile_outcome
             )
             # An authoritative empty profile list reads as no list for the pick checks.
-            _profile_listed_empty = _launch_models is not None and not _launch_models.rows
+            # A stale empty one is kept, so the pick check and the builder refresh it first.
+            _profile_listed_empty = (
+                _launch_models is not None and not _launch_models.rows and not _launch_models.stale
+            )
             if _profile_listed_empty:
                 _launch_models = None
             _profile_listing_attempted = (

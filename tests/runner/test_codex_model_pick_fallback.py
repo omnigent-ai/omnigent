@@ -1636,3 +1636,70 @@ async def test_unpinned_profile_launch_whose_listing_fails_lists_once(
 
     assert len(requests) == 1
     assert harness.builds[0]["servable_models"] == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale", [True, False], ids=["stale-empty", "fresh-empty"])
+async def test_stored_empty_profile_list_is_refreshed_only_when_stale(
+    stale: bool,
+    codex_launch_harness: _LaunchHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale empty stored list is re-listed before an alias resolves; a fresh one stands."""
+    harness = codex_launch_harness
+    assert isinstance(harness.agent_spec, AgentSpec)
+    harness.agent_spec.executor.config["profile"] = "session-provider"
+    harness.use_real_launch_building(monkeypatch)
+    monkeypatch.setattr(
+        codex_app,
+        "build_codex_remote_args",
+        lambda **_kwargs: ["--remote", "ws://runner.test"],
+    )
+    pick = "databricks-gpt-6-2-sol"
+    canonical = "system.ai.gpt-6-2-sol"
+    harness.snapshot["model_override"] = pick
+    fingerprint = model_catalog_store.fingerprint_of(
+        "session-provider", "https://workspace.example.com"
+    )
+    model_catalog_store.write_catalog("codex-native-databricks-profile", fingerprint, [])
+    if stale:
+        old = time.time() - model_catalog_store.CATALOG_STALE_AFTER_S - 60
+        path = model_catalog_store.catalog_path("codex-native-databricks-profile", fingerprint)
+        os.utime(path, (old, old))
+    requests: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        service = {
+            "name": f"model-services/{canonical}",
+            "supported_api_types": ["codex/v1/responses"],
+        }
+        return httpx.Response(200, json={"model_services": [service]})
+
+    transport = httpx.MockTransport(answer)
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kwargs: real_client(**{**kwargs, "transport": transport})
+    )
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_codex_models",
+        _REAL_DISCOVER_CODEX_MODELS,
+    )
+
+    await harness.launch()
+
+    if not stale:
+        # A fresh empty list is authoritative: no listing, and the builder gets no ids.
+        assert requests == []
+        assert harness.builds[0]["servable_models"] == ()
+        assert f'model="{canonical}"' not in harness.servers[0].config_overrides
+        assert harness.resets == []
+        return
+    assert len(requests) == 1
+    assert harness.builds[0]["servable_models"] == (canonical,)
+    assert f'model="{canonical}"' in harness.servers[0].config_overrides
+    assert harness.resets == []
+    assert harness.notices == []
+    assert harness.snapshot["model_override"] == pick
+    stored = model_catalog_store.read_catalog("codex-native-databricks-profile", fingerprint)
+    assert [row["id"] for row in stored or []] == [canonical]
