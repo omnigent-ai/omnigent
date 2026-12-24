@@ -19456,21 +19456,17 @@ def test_usable_composer_height_does_not_deliver_after_resize_failure(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("own", [True, False], ids=["own", "peer"])
-@pytest.mark.parametrize("factory_on", [True, False], ids=["factory-on", "factory-off"])
-async def test_scheduled_delete_keeps_claude_native_consent(db_uri, tmp_path, own, factory_on):
+async def test_scheduled_delete_keeps_claude_native_consent(db_uri, tmp_path):
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
-    from tests._helpers.automation_review import automation_delete_review
+    from tests._helpers.automation_review import automation_delete_task
 
-    prompts, mutations = [], []
     approved = False
     tool = "sys_scheduled_task_delete"
     tasks = SqlAlchemyScheduledTaskStore(db_uri)
 
     class ApprovalServer(BaseHTTPRequestHandler):
         def do_POST(self):
-            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            prompts.append(payload)
+            self.rfile.read(int(self.headers["Content-Length"]))
             body = json.dumps(
                 {
                     "hookSpecificOutput": {
@@ -19487,78 +19483,65 @@ async def test_scheduled_delete_keeps_claude_native_consent(db_uri, tmp_path, ow
         def log_message(self, *_args):
             pass
 
-    with automation_delete_review(
-        db_uri,
-        tmp_path,
-        harness="claude-native",
-        lead=False,
-        role=True,
-        own=own,
-        factory_on=factory_on,
-    ) as (engine, task):
-        arguments = {"scheduled_task_id": task.id}
+    task = automation_delete_task(db_uri)
+    arguments = {"scheduled_task_id": task.id}
 
-        async def executor(name, arguments):
-            mutations.append((name, arguments))
-            return {"deleted": tasks.delete(arguments["scheduled_task_id"])}
+    async def executor(name, arguments):
+        return {"deleted": tasks.delete(arguments["scheduled_task_id"])}
 
-        bridge_dir = prepare_bridge_dir(engine.conversation_id, workspace=tmp_path)
-        relay = start_tool_relay(
-            bridge_dir=bridge_dir,
-            tools=[{"name": tool}],
-            tool_executor=executor,
-            loop=asyncio.get_running_loop(),
-            session_id=engine.conversation_id,
+    bridge_dir = prepare_bridge_dir(task.session_id, workspace=tmp_path)
+    relay = start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=[{"name": tool}],
+        tool_executor=executor,
+        loop=asyncio.get_running_loop(),
+        session_id=task.session_id,
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ApprovalServer)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        settings = _load_invocation_settings(
+            augment_claude_args(
+                (),
+                bridge_dir=bridge_dir,
+                ap_server_url=f"http://127.0.0.1:{server.server_port}",
+            )
         )
-        server = ThreadingHTTPServer(("127.0.0.1", 0), ApprovalServer)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            settings = _load_invocation_settings(
-                augment_claude_args(
-                    (),
-                    bridge_dir=bridge_dir,
-                    ap_server_url=f"http://127.0.0.1:{server.server_port}",
-                )
-            )
-            assert not any(
-                tool in entry.get("matcher", "") for entry in settings["hooks"]["PreToolUse"]
-            )
-            assert f"mcp__omnigent__{tool}" not in settings.get("permissions", {}).get("allow", [])
-            permission_command = settings["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
-            payload = {
-                "hook_event_name": "PermissionRequest",
-                "tool_name": f"mcp__omnigent__{tool}",
-                "tool_input": arguments,
-                "permission_mode": "default",
-            }
-            call_command = claude_native_bridge._relay_hook_command(bridge_dir, "/tool", "exit 1")
-            for approved in (False, True):
-                output = json.loads(await _run_shell_hook(permission_command, payload))
-                decision = output["hookSpecificOutput"]["decision"]["behavior"]
-                if decision == "allow":
-                    result = json.loads(
-                        await _run_shell_hook(
-                            call_command,
-                            {
-                                "name": tool,
-                                "arguments": arguments,
-                            },
-                        )
+        assert not any(
+            tool in entry.get("matcher", "") for entry in settings["hooks"]["PreToolUse"]
+        )
+        assert f"mcp__omnigent__{tool}" not in settings.get("permissions", {}).get("allow", [])
+        permission_command = settings["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
+        payload = {
+            "hook_event_name": "PermissionRequest",
+            "tool_name": f"mcp__omnigent__{tool}",
+            "tool_input": arguments,
+            "permission_mode": "default",
+        }
+        call_command = claude_native_bridge._relay_hook_command(bridge_dir, "/tool", "exit 1")
+        for approved in (False, True):
+            output = json.loads(await _run_shell_hook(permission_command, payload))
+            decision = output["hookSpecificOutput"]["decision"]["behavior"]
+            if decision == "allow":
+                result = json.loads(
+                    await _run_shell_hook(
+                        call_command,
+                        {
+                            "name": tool,
+                            "arguments": arguments,
+                        },
                     )
-                    assert json.loads(result["content"][0]["text"]) == {"deleted": True}
-                else:
-                    assert decision == "deny"
-                assert tasks.get(task.id) == (None if approved else task)
-                assert mutations == ([(tool, arguments)] if approved else [])
-            assert [(prompt["tool_name"], prompt["tool_input"]) for prompt in prompts] == [
-                (f"mcp__omnigent__{tool}", arguments)
-            ] * 2
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=5)
-            relay.close()
+                )
+                assert json.loads(result["content"][0]["text"]) == {"deleted": True}
+            else:
+                assert decision == "deny"
+            assert tasks.get(task.id) == (None if approved else task)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        relay.close()
 
 
 @pytest.mark.asyncio

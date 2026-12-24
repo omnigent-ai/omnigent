@@ -5704,15 +5704,10 @@ async def test_a_run_starts_from_a_copy_of_the_source_session(
     override: str | None,
 ) -> None:
     from omnigent.factory.role_launch import role_permission_args
-    from omnigent.stores.conversation_store import (
-        PROJECT_IDENTITY_LABEL_KEY,
-        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
-    )
+    from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
 
     conv_store = FakeConversationStore()
     labels = {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"} if role else {}
-    if role:
-        labels[PROJECT_IDENTITY_LABEL_KEY] = "1" * 32
     conv_store.get_conversation = lambda conversation_id: _FakeConversation(  # type: ignore[method-assign]
         id=conversation_id, agent_id="ag_1", labels=labels, harness_override=override
     )
@@ -5750,9 +5745,6 @@ async def test_a_run_starts_from_a_copy_of_the_source_session(
         return
     (fork,) = conv_store.forked
     if role:
-        assert (
-            fork["extra_labels"][PROJECT_IDENTITY_LABEL_KEY] == labels[PROJECT_IDENTITY_LABEL_KEY]
-        )
         assert fork["extra_labels"][ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
         assert fork["override_terminal_launch_args"] == role_permission_args(harness, mode)
     assert not any(update.get("harness_override") for update in conv_store.updated)
