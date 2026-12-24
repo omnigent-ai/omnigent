@@ -10,12 +10,14 @@ import {
   goBack,
   goForward,
   historyStartingAt,
+  mergeTabVisits,
   moveCursorTo,
   recordStep,
   removeTab,
   replaceCurrent,
   replaceNewTab,
   restoreHistory,
+  rewriteTabPlaces,
   serializeHistory,
   swapCurrent,
   WORKSPACE_HISTORY_LIMIT,
@@ -72,6 +74,34 @@ describe("recordStep", () => {
     expect(describeHistory(recordStep(EMPTY_WORKSPACE_HISTORY, visit("F", file("a"))))).toBe(
       "[F:a*]",
     );
+  });
+});
+
+describe("rewriteTabPlaces", () => {
+  const opening: WorkspacePlace = { kind: "chrome", opening: "o1" };
+  const opened: WorkspacePlace = { kind: "chrome", tab: "host-1" };
+
+  it("collapses repeats it makes, moving the cursor with its visit", () => {
+    const state: WorkspaceHistoryState = {
+      visits: [visit("C", opening), visit("C", opened), visit("F", file("a"))],
+      cursor: 1,
+    };
+    expect(rewriteTabPlaces(state, "C", opened)).toEqual({
+      visits: [visit("C", opened), visit("F", file("a"))],
+      cursor: 0,
+    });
+  });
+});
+
+describe("mergeTabVisits", () => {
+  it("gives one tab's visits to another, collapsing the repeats it makes and keeping the cursor", () => {
+    const chrome = { kind: "chrome", tab: "host-b" } as const;
+    const [f, a, b] = [visit("F", file("f")), visit("A", file("a")), visit("B", chrome)];
+    const duplicate = visit("D", chrome);
+    expect(mergeTabVisits({ visits: [f, b, duplicate, a, duplicate], cursor: 4 }, "D", b)).toEqual({
+      visits: [f, b, a, b],
+      cursor: 3,
+    });
   });
 });
 

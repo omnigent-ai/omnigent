@@ -44,6 +44,7 @@ const ICONS: Record<string, LucideIcon> = {
   tasks: ListChecksIcon,
   "side-chat": MessageSquarePlusIcon,
   browser: GlobeIcon,
+  "chrome-browser": GlobeIcon,
   search: TextSearchIcon,
   space: PanelsTopLeftIcon,
 };

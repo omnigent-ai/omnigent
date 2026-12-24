@@ -8,6 +8,8 @@ import {
   WORKSPACE_TABS_STORAGE_KEY,
   type WorkspaceTabsSessionState,
 } from "./workspaceTabsPersistence";
+import type { WorkspacePlace } from "./workspacePlace";
+import type { WorkspaceTab } from "./workspaceTab";
 
 const state: WorkspaceTabsSessionState = {
   tabs: [
@@ -59,6 +61,101 @@ afterEach(() => {
 });
 
 describe("workspace tab storage", () => {
+  describe("Chrome tabs", () => {
+    const chromeTab = (id: string, place: WorkspacePlace): WorkspaceTab => ({
+      id,
+      place,
+      binding: { kind: "chrome" },
+      openedBy: "user",
+    });
+    const host = chromeTab("h", { kind: "chrome", tab: "host-1" });
+    const single = chromeTab("s", { kind: "chrome" });
+    const opening = chromeTab("o", { kind: "chrome", opening: "o1" });
+
+    it("saves host tabs and the single tab, and leaves openings out with their visits", () => {
+      const saved: WorkspaceTabsSessionState = {
+        tabs: [host, single, opening],
+        selectedTabId: "o",
+        timeline: [
+          { tabId: "h", place: host.place },
+          { tabId: "s", place: single.place },
+          { tabId: "o", place: opening.place },
+        ],
+        cursor: 2,
+        closed: [
+          { tab: opening, index: 0 },
+          { tab: host, index: 1, chromeUrl: "https://example.com/page" },
+        ],
+      };
+      expect(saveWorkspaceTabsSession("c1", saved)).toBe("saved");
+      expect(window.localStorage.getItem(WORKSPACE_TABS_STORAGE_KEY)).not.toContain("o1");
+      expect(readWorkspaceTabsSession("c1")).toEqual({
+        status: "saved",
+        state: {
+          tabs: [host, single],
+          // The tab Back from the opening shows.
+          selectedTabId: "s",
+          timeline: [
+            { tabId: "h", place: host.place },
+            { tabId: "s", place: single.place },
+          ],
+          cursor: 1,
+          closed: [{ tab: host, index: 1, chromeUrl: "https://example.com/page" }],
+        },
+      });
+    });
+
+    it("saves the next visit in place of an opening with none before it", () => {
+      saveWorkspaceTabsSession("c4", {
+        tabs: [host, opening],
+        selectedTabId: "o",
+        timeline: [
+          { tabId: "o", place: opening.place },
+          { tabId: "h", place: host.place },
+        ],
+        cursor: 0,
+        closed: [],
+      });
+      expect(readWorkspaceTabsSession("c4")).toEqual({
+        status: "saved",
+        state: {
+          tabs: [host],
+          selectedTabId: "h",
+          timeline: [{ tabId: "h", place: host.place }],
+          cursor: 0,
+          closed: [],
+        },
+      });
+    });
+
+    it("keeps a closed entry's address only when it is safe to save", () => {
+      const closed = [
+        { tab: host, index: 0, chromeUrl: "https://example.com/?token=private" },
+        { tab: host, index: 1, chromeUrl: "javascript:alert(1)" },
+        { tab: { ...host, id: "g", binding: undefined, place: { kind: "files" } }, index: 2 },
+      ] as WorkspaceTabsSessionState["closed"];
+      saveWorkspaceTabsSession("c2", { ...state, closed });
+      const read = readWorkspaceTabsSession("c2");
+      expect(read).toMatchObject({ status: "saved" });
+      expect(JSON.stringify(read)).not.toContain("chromeUrl");
+      expect(window.localStorage.getItem(WORKSPACE_TABS_STORAGE_KEY)).not.toContain("private");
+
+      // An address saved unchecked, as by an older build, is dropped as it's read.
+      saveWorkspaceTabsSession("c3", {
+        ...state,
+        closed: [{ tab: host, index: 0, chromeUrl: "https://example.com/safe" }],
+      });
+      const tampered = window.localStorage
+        .getItem(WORKSPACE_TABS_STORAGE_KEY)!
+        .replace("https://example.com/safe", "javascript:alert(1)");
+      expect(tampered).toContain("javascript:alert(1)");
+      window.localStorage.setItem(WORKSPACE_TABS_STORAGE_KEY, tampered);
+      const reread = readWorkspaceTabsSession("c3");
+      expect(reread).toMatchObject({ status: "saved" });
+      expect(JSON.stringify(reread)).not.toContain("chromeUrl");
+    });
+  });
+
   it("restores what it saved", () => {
     expect(saveWorkspaceTabsSession("s1", state)).toBe("saved");
     expect(readWorkspaceTabsSession("s1")).toEqual({ status: "saved", state });

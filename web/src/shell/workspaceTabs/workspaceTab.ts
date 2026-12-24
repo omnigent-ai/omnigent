@@ -50,6 +50,8 @@ export function isUnknownTab(tab: WorkspaceTabRecord): tab is UnknownWorkspaceTa
 export interface ClosedTab {
   tab: WorkspaceTab;
   index: number;
+  /** A Chrome tab's last page, kept only when it is safe to save; reopening opens it. */
+  chromeUrl?: string;
 }
 
 /** Why a tab refuses a place, as the refusal says it. */
@@ -59,6 +61,8 @@ export function refusalForTab(tab: WorkspaceTab): string {
       return "That tab shows a shell.";
     case "browser-view":
       return "That tab shows a web page.";
+    case "chrome":
+      return "That tab shows the Chrome browser.";
     case "chat":
       return "That tab shows a side chat.";
     case "agent":
