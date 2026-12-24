@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
-import re
 from typing import Any
 
 import httpx
@@ -16,13 +16,11 @@ from omnigent.harnesses.codex_native.permissions import (
     _request_hook_review,
     parse_codex_hook_review_prompt,
 )
-
-_HOOK_REVIEW = (
-    "Hooks need review\n"
-    "3 hooks are new or changed.\n"
-    "› 1. Review hooks\n"
-    "  2. Trust all and continue\n"
-    "  3. Continue without trusting (hooks won't run)\n"
+from tests._helpers.polling import poll_until_async
+from tests.harnesses.codex_native._hook_review_support import (
+    HOOK_REVIEW_SCREEN,
+    HookReviewTerminal,
+    run_hook_review_mirror_until,
 )
 
 
@@ -36,42 +34,8 @@ class _Client:
         return self.response
 
 
-class _Terminal:
-    def __init__(self, *screens: str) -> None:
-        self.screens = list(screens)
-        self.sent: list[str] = []
-        self.selected_option = 1
-
-    async def read(self, *, join_wrapped: bool) -> dict[str, str]:
-        assert join_wrapped
-        screen = self.screens.pop(0) if len(self.screens) > 1 else self.screens[0]
-        if "Hooks need review" in screen:
-            lines = []
-            for line in screen.splitlines():
-                match = re.match(r"\s*[›>❯]?\s*(\d+)\.(.*)", line)
-                if match:
-                    option = int(match.group(1))
-                    marker = "›" if option == self.selected_option else " "
-                    line = f"{marker} {option}.{match.group(2)}"
-                lines.append(line)
-            screen = "\n".join(lines)
-        return {"screen": screen}
-
-    async def send(self, *, keys: str) -> dict[str, str]:
-        self.sent.append(keys)
-        if keys == "Down":
-            self.selected_option += 1
-        elif keys == "Up":
-            self.selected_option -= 1
-        elif keys.isdigit():
-            self.selected_option = int(keys)
-        elif keys == "Enter":
-            self.screens = ["Codex is ready"]
-        return {"status": "sent"}
-
-
 def test_parse_hook_review_screen_with_options_and_count() -> None:
-    prompt = parse_codex_hook_review_prompt(_HOOK_REVIEW)
+    prompt = parse_codex_hook_review_prompt(HOOK_REVIEW_SCREEN)
     assert prompt is not None
     assert prompt.hook_count == 3
     assert prompt.selected_option == 1
@@ -79,7 +43,7 @@ def test_parse_hook_review_screen_with_options_and_count() -> None:
     assert prompt.continue_option == 3
     assert "Approve trusts the listed hooks" in prompt.message
 
-    single = parse_codex_hook_review_prompt(_HOOK_REVIEW.replace("3 hooks are", "1 hook is"))
+    single = parse_codex_hook_review_prompt(HOOK_REVIEW_SCREEN.replace("3 hooks are", "1 hook is"))
     assert single is not None and single.hook_count == 1
 
 
@@ -99,8 +63,8 @@ async def test_web_verdict_selects_codex_hook_review_option(
     action: str, expected_keys: list[str]
 ) -> None:
     client = _Client(httpx.Response(200, json={"action": action}))
-    terminal = _Terminal(_HOOK_REVIEW)
-    prompt = parse_codex_hook_review_prompt(_HOOK_REVIEW)
+    terminal = HookReviewTerminal(HOOK_REVIEW_SCREEN)
+    prompt = parse_codex_hook_review_prompt(HOOK_REVIEW_SCREEN)
     assert prompt is not None
 
     delivered = await _request_hook_review(
@@ -118,11 +82,13 @@ async def test_web_verdict_selects_codex_hook_review_option(
     assert payload["policy_name"] == "codex_native_hook_review"
 
 
-@pytest.mark.parametrize("screen", ["Codex is ready", _HOOK_REVIEW.replace("3 hooks", "4 hooks")])
+@pytest.mark.parametrize(
+    "screen", ["Codex is ready", HOOK_REVIEW_SCREEN.replace("3 hooks", "4 hooks")]
+)
 async def test_verdict_does_not_send_keys_after_terminal_prompt_changes(screen: str) -> None:
     client = _Client(httpx.Response(200, json={"action": "accept"}))
-    terminal = _Terminal(screen)
-    prompt = parse_codex_hook_review_prompt(_HOOK_REVIEW)
+    terminal = HookReviewTerminal(screen)
+    prompt = parse_codex_hook_review_prompt(HOOK_REVIEW_SCREEN)
     assert prompt is not None
 
     delivered = await _request_hook_review(
@@ -139,7 +105,7 @@ async def test_verdict_does_not_send_keys_after_terminal_prompt_changes(screen: 
 
 @pytest.mark.parametrize("lost_arrow", [False, True])
 async def test_approval_waits_for_codex_to_redraw_the_selection(lost_arrow: bool) -> None:
-    class SlowTerminal(_Terminal):
+    class SlowTerminal(HookReviewTerminal):
         stale_frame = True
 
         async def read(self, *, join_wrapped: bool) -> dict[str, str]:
@@ -147,11 +113,11 @@ async def test_approval_waits_for_codex_to_redraw_the_selection(lost_arrow: bool
                 self.stale_frame = False
                 if lost_arrow:
                     self.selected_option = 1
-                return {"screen": _HOOK_REVIEW}
+                return {"screen": HOOK_REVIEW_SCREEN}
             return await super().read(join_wrapped=join_wrapped)
 
-    terminal = SlowTerminal(_HOOK_REVIEW)
-    prompt = parse_codex_hook_review_prompt(_HOOK_REVIEW)
+    terminal = SlowTerminal(HOOK_REVIEW_SCREEN)
+    prompt = parse_codex_hook_review_prompt(HOOK_REVIEW_SCREEN)
     assert prompt is not None
     delivered = await _request_hook_review(
         _Client(httpx.Response(200, json={"action": "accept"})),  # type: ignore[arg-type]
@@ -183,8 +149,8 @@ async def test_rate_limited_review_retries_only_while_prompt_is_present(
         return httpx.Response(200, json={"action": "accept"})
 
     monkeypatch.setattr(retry, "_sleep", no_wait)
-    terminal = _Terminal("Codex is ready" if stale else _HOOK_REVIEW)
-    prompt = parse_codex_hook_review_prompt(_HOOK_REVIEW)
+    terminal = HookReviewTerminal("Codex is ready" if stale else HOOK_REVIEW_SCREEN)
+    prompt = parse_codex_hook_review_prompt(HOOK_REVIEW_SCREEN)
     assert prompt is not None
     async with httpx.AsyncClient(
         base_url="https://example.test", transport=httpx.MockTransport(respond)
@@ -227,7 +193,7 @@ async def test_supervisor_reconnects_the_same_card_and_applies_its_verdict(
     monkeypatch: pytest.MonkeyPatch,
     interruption: str,
 ) -> None:
-    terminal = _Terminal(_HOOK_REVIEW)
+    terminal = HookReviewTerminal(HOOK_REVIEW_SCREEN)
     requests: list[dict[str, Any]] = []
     resolved: list[str] = []
 
@@ -245,13 +211,11 @@ async def test_supervisor_reconnects_the_same_card_and_applies_its_verdict(
 
     monkeypatch.setattr(permissions, "_STARTUP_OBSERVATION_WINDOW_S", 0)
     monkeypatch.setattr(permissions, "retry_wait_seconds", lambda *_args, **_kwargs: 0)
-    async with (
-        httpx.AsyncClient(
-            base_url="https://example.test", transport=httpx.MockTransport(respond)
-        ) as client,
-        asyncio.timeout(5),
-    ):
-        await permissions.supervise_codex_hook_review_mirror(
+    async with httpx.AsyncClient(
+        base_url="https://example.test", transport=httpx.MockTransport(respond)
+    ) as client:
+        await run_hook_review_mirror_until(
+            terminal.answered.is_set,
             client=client,
             session_id="conv_test",
             terminal=terminal,  # type: ignore[arg-type]
@@ -267,16 +231,17 @@ async def test_supervisor_reconnects_the_same_card_and_applies_its_verdict(
 async def test_failed_delivery_does_not_reopen_the_same_review(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class UnresponsiveTerminal(_Terminal):
+    class UnresponsiveTerminal(HookReviewTerminal):
         async def send(self, *, keys: str) -> dict[str, str]:
             self.sent.append(keys)
             return {"error": "key not delivered"}
 
-    later = _HOOK_REVIEW.replace("3 hooks", "4 hooks")
-    terminal = UnresponsiveTerminal(*[_HOOK_REVIEW] * 6, *[later] * 6, "Codex is ready")
+    later = HOOK_REVIEW_SCREEN.replace("3 hooks", "4 hooks")
+    terminal = UnresponsiveTerminal(*[HOOK_REVIEW_SCREEN] * 6, *[later] * 6, "Codex is ready")
     client = _Client(httpx.Response(200, json={"action": "accept"}))
     monkeypatch.setattr(permissions, "_STARTUP_OBSERVATION_WINDOW_S", 0)
-    await permissions.supervise_codex_hook_review_mirror(
+    await run_hook_review_mirror_until(
+        lambda: len(terminal.sent) >= 2,
         client=client,  # type: ignore[arg-type]
         session_id="conv_test",
         terminal=terminal,  # type: ignore[arg-type]
@@ -297,7 +262,11 @@ async def test_supervisor_releases_the_pending_card(
     monkeypatch: pytest.MonkeyPatch,
     shutdown: bool,
 ) -> None:
-    terminal = _Terminal(_HOOK_REVIEW) if shutdown else _Terminal(_HOOK_REVIEW, "Codex is ready")
+    terminal = (
+        HookReviewTerminal(HOOK_REVIEW_SCREEN)
+        if shutdown
+        else HookReviewTerminal(HOOK_REVIEW_SCREEN, "Codex is ready")
+    )
     parked = asyncio.Event()
     released = asyncio.Event()
     events: list[tuple[str, str]] = []
@@ -338,7 +307,10 @@ async def test_supervisor_releases_the_pending_card(
             with pytest.raises(asyncio.CancelledError):
                 await supervisor
         else:
-            await supervisor
+            await poll_until_async(lambda: len(events) == 3)
+            supervisor.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await supervisor
 
     elicitation_id = events[0][1]
     assert events == [
@@ -347,3 +319,40 @@ async def test_supervisor_releases_the_pending_card(
         ("disconnected", elicitation_id),
     ]
     assert terminal.sent == []
+
+
+async def test_review_after_the_startup_window_still_gets_a_card(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A review that appears after the startup window is still mirrored.
+
+    The window only bounds the screen polling. Once it has passed, the next
+    pane-quiet edge brings the review in, so a hook that lands late is not left
+    waiting on a menu nobody can see.
+    """
+    monkeypatch.setattr(permissions, "_STARTUP_OBSERVATION_WINDOW_S", 0)
+    terminal = HookReviewTerminal("Codex is ready")
+    client = _Client(httpx.Response(200, json={"action": "accept"}))
+
+    async def review_appears_late() -> None:
+        await poll_until_async(lambda: terminal.reads >= 1)
+        terminal.screens = [HOOK_REVIEW_SCREEN]
+        terminal.pane_went_quiet()
+
+    reviewer = asyncio.create_task(review_appears_late())
+    await run_hook_review_mirror_until(
+        terminal.answered.is_set,
+        client=client,  # type: ignore[arg-type]
+        session_id="conv_test",
+        terminal=terminal,  # type: ignore[arg-type]
+        poll_interval_s=0.01,
+    )
+    await reviewer
+
+    cards = [
+        payload for url, payload in client.posts if url.endswith("/native-permission-request")
+    ]
+    assert len(cards) == 1
+    assert "3 new or changed hooks" in cards[0]["message"]
+    assert terminal.sent == ["Down", "Enter"]

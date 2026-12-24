@@ -1337,6 +1337,8 @@ class TerminalInstance:
     _idle_stop_event: threading.Event | None = field(default=None, repr=False)
     # Pulls a backed-off watcher back to base cadence on turn/client/close events.
     _idle_wake_signal: _WakeSignal | None = field(default=None, repr=False)
+    # Copy-on-write so the watcher thread can iterate without a lock.
+    _idle_listeners: tuple[Callable[[], None], ...] = field(default=(), repr=False)
     # Monotonic timestamp of the last client interaction observed on this
     # terminal's web attach (keystroke / focus / mouse / resize / connect /
     # disconnect — see :meth:`note_client_interaction`). The idle watcher
@@ -1417,6 +1419,28 @@ class TerminalInstance:
         wake_signal = self._idle_wake_signal
         if wake_signal is not None:
             wake_signal.wake(expect_output=expect_output)
+
+    def add_idle_listener(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """
+        Call *callback* on the watcher thread each time the pane goes quiet.
+
+        Fires on the same edge as the threaded watcher's ``on_idle``, whether
+        or not that callback was registered, so a caller can react to a
+        finished screen draw without a poll of its own. Keep it cheap and
+        non-blocking; a raising callback is logged and skipped.
+
+        :param callback: Zero-argument callable, e.g. one that schedules an
+            ``asyncio.Event.set`` on the caller's loop.
+        :returns: A function that removes this listener again.
+        """
+        self._idle_listeners = (*self._idle_listeners, callback)
+
+        def _remove() -> None:
+            self._idle_listeners = tuple(
+                listener for listener in self._idle_listeners if listener is not callback
+            )
+
+        return _remove
 
     def client_interaction_within(self, window_s: float) -> bool:
         """
@@ -2928,6 +2952,9 @@ class TerminalInstance:
                 and not self._fire_watch_callback(on_idle, "idle")
             ):
                 return
+            if idle_fired:
+                for listener in self._idle_listeners:
+                    self._fire_watch_callback(listener, "idle")
 
     def _wait_next_idle_tick(
         self,

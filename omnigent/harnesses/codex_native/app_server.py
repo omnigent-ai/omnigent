@@ -3330,16 +3330,7 @@ class CodexNativeAppServer:
         """
         owns_client = client is None
         if client is None:
-            if self.listen_url and self.listen_url.startswith("ws://"):
-                client = CodexAppServerClient(
-                    ws_url=self.listen_url,
-                    client_name="omnigent-policy-trust",
-                )
-            else:
-                client = CodexAppServerClient(
-                    self.socket_path,
-                    client_name="omnigent-policy-trust",
-                )
+            client = self._transient_trust_client()
         try:
             if owns_client:
                 await client.connect()
@@ -3386,6 +3377,43 @@ class CodexNativeAppServer:
         finally:
             if owns_client:
                 await client.close()
+
+    def _transient_trust_client(self) -> CodexAppServerClient:
+        """
+        Return an unconnected client for this app-server's listener.
+
+        ``--listen`` may be a loopback websocket (host runner) or a unix socket
+        (local CLI); both transports are handled.
+        """
+        if self.listen_url and self.listen_url.startswith("ws://"):
+            return CodexAppServerClient(
+                ws_url=self.listen_url,
+                client_name="omnigent-policy-trust",
+            )
+        return CodexAppServerClient(
+            self.socket_path,
+            client_name="omnigent-policy-trust",
+        )
+
+    async def retrust_all_hooks(self) -> list[str]:
+        """
+        Re-run the trust-all pass for hooks that appeared after startup.
+
+        A plugin refresh can add hooks after the startup pass, and Codex then
+        raises its review screen. The hook-review mirror calls this before it
+        posts a card. It opens a transient client, as :meth:`_trust_policy_hooks`
+        does for direct callers.
+
+        :returns: Keys of hooks still untrusted; empty when every hook is trusted.
+        :raises Exception: If the app-server cannot be reached or the trust
+            write fails; the caller decides the fallback.
+        """
+        client = self._transient_trust_client()
+        await client.connect()
+        try:
+            return await trust_all_codex_hooks(client.request, cwd=str(self.cwd))
+        finally:
+            await client.close()
 
     def _codex_config_error_hint(self) -> str:
         """

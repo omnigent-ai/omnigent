@@ -127,11 +127,19 @@ class _FakeCodexClient:
 
     :param hooks: Initial hook metadata (mutated as trust is written).
     :param flip_on_trust: Whether a matching trusted_hash flips trust.
+    :param late_hooks: Hook metadata that is not listed until
+        :meth:`reveal_late_hooks`, e.g. a plugin hook that lands after startup.
     """
 
     hooks: list[dict[str, Any]]
     flip_on_trust: bool = True
+    late_hooks: list[dict[str, Any]] = field(default_factory=list)
     requests: list[_Req] = field(default_factory=list)
+
+    def reveal_late_hooks(self) -> None:
+        """Make the late hooks listed, as a plugin refresh after startup does."""
+        self.hooks.extend(self.late_hooks)
+        self.late_hooks = []
 
     async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """

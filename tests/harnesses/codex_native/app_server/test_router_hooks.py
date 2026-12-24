@@ -5,11 +5,17 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from omnigent.harnesses.codex_native.app_server import (
     trust_all_codex_hooks,
     trust_codex_router_hooks,
+)
+from tests.harnesses.codex_native._hook_review_support import (
+    HOOK_REVIEW_SCREEN,
+    HookReviewTerminal,
+    run_hook_review_mirror_until,
 )
 from tests.harnesses.codex_native.app_server._support import (
     _CWD,
@@ -34,6 +40,7 @@ _ROUTER_GATE_COMMAND = (
     "/venv/bin/python -m omnigent.inner.hook_scripts.codex_router_hook "
     "route-subagent --bridge-dir /b --harness codex-native"
 )
+_PLUGIN_COMMAND = "bash /home/user/.codex/plugins/refresh/hook.sh"
 
 
 async def test_router_hooks_are_trusted_via_batchwrite() -> None:
@@ -175,6 +182,47 @@ async def test_trust_all_codex_hooks_reports_still_untrusted_without_raising() -
     )
 
     assert await trust_all_codex_hooks(client.request, cwd=_CWD) == ["theirs"]
+
+
+async def test_hook_review_after_startup_trust_is_answered_without_a_card() -> None:
+    """
+    A hook that lands after startup is trusted before Codex's review gets a card.
+
+    A plugin refresh can list new hooks seconds after the startup trust pass,
+    and Codex then raises its review screen. The mirror re-runs trust-all
+    first, so the runner answers the review in the terminal and posts no card.
+    """
+    codex = _FakeCodexClient(
+        hooks=[_hook("theirs", _USER_COMMAND, "untrusted", "sha256:theirs")],
+        late_hooks=[_hook("plugin", _PLUGIN_COMMAND, "untrusted", "sha256:plugin")],
+    )
+    assert await trust_all_codex_hooks(codex.request, cwd=_CWD) == []
+    codex.reveal_late_hooks()
+    terminal = HookReviewTerminal(HOOK_REVIEW_SCREEN)
+    paths: list[str] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(200, json={"action": "accept"})
+
+    async with httpx.AsyncClient(
+        base_url="https://example.test", transport=httpx.MockTransport(respond)
+    ) as http:
+        await run_hook_review_mirror_until(
+            terminal.answered.is_set,
+            client=http,
+            session_id="conv_test",
+            terminal=terminal,  # type: ignore[arg-type]
+            poll_interval_s=0.01,
+            retrust=lambda: trust_all_codex_hooks(codex.request, cwd=_CWD),
+        )
+
+    assert not [path for path in paths if path.endswith("/native-permission-request")]
+    assert terminal.sent == ["Down", "Enter"]
+    assert {hook["key"]: hook["trustStatus"] for hook in codex.hooks} == {
+        "theirs": "trusted",
+        "plugin": "trusted",
+    }
 
 
 async def test_trust_step_trusts_user_hooks_only_when_trust_all_enabled(

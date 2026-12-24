@@ -93,6 +93,43 @@ def contains_subsequence(values: list[str], expected: list[str]) -> bool:
     )
 
 
+def test_threaded_idle_watcher_notifies_idle_listeners_until_removed(tmp_path: Path) -> None:
+    """
+    Idle listeners hear the pane go quiet, without an ``on_idle`` callback.
+
+    The Codex hook-review mirror waits on this edge after its startup window.
+    A removed listener must not be called.
+
+    :param tmp_path: Temporary directory used for placeholder tmux paths.
+    """
+    instance = TerminalInstance(
+        name="runtime",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+        running=True,
+    )
+    kept_fired = threading.Event()
+    removed_fired = threading.Event()
+    instance._capture_pane_state_or_none = (  # type: ignore[method-assign]
+        lambda: (False, "idle screen\n")
+    )
+    remove = instance.add_idle_listener(removed_fired.set)
+    remove()
+    instance.add_idle_listener(kept_fired.set)
+
+    instance.start_idle_watcher_thread(
+        on_exit=lambda: None,
+        poll_interval_s=0.01,
+        idle_threshold_s=0.0,
+    )
+    try:
+        assert kept_fired.wait(timeout=2.0)
+        assert not removed_fired.is_set()
+    finally:
+        instance._stop_idle_watcher_thread()
+
+
 def test_threaded_idle_watcher_reports_terminal_exit(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
