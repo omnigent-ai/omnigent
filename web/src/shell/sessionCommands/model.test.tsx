@@ -12,6 +12,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Conversation, useMoveToProject } from "@/hooks/useConversations";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, SHARING_OFF_REASON } from "@/lib/capabilities";
+import { factoryKeys, type IdentityPage, type ProjectIdentity } from "@/lib/factoryApi";
 import { clearSessionMuteState, MUTED_LABEL_KEY, setMutedProjects } from "@/lib/sessionMute";
 import { PinCapacityContext } from "@/lib/sidebarConfig";
 import { AVAILABLE, HIDDEN, isCommandListed } from "@/store/paletteCommands";
@@ -21,6 +22,7 @@ import {
   OWNER_ONLY_REASONS,
   PIN_CAPACITY_REASON,
   PIN_SAVING_REASON,
+  type SessionCommand,
   type SessionCommandFacts,
   sessionCommand,
   sessionCommands,
@@ -224,8 +226,11 @@ const conversation: Conversation = {
   permission_level: null,
 };
 
-/** The row menu's items for `facts`: their names, and which of them are greyed. */
-function rowMenu(facts: SessionCommandFacts) {
+/**
+ * The row menu's items for `facts`: their names, and which of them are greyed.
+ * A *roleActiveSession* caches a roster that names it as the role's current session.
+ */
+function rowMenu(facts: SessionCommandFacts, roleActiveSession?: string) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   onTestFinished(() => queryClient.clear());
   const labels: Record<string, string> = facts.muted ? { [MUTED_LABEL_KEY]: "1" } : {};
@@ -234,6 +239,12 @@ function rowMenu(facts: SessionCommandFacts) {
   if (facts.mutedByProject) {
     setMutedProjects([{ id: "proj_muted", name: "Muted project", muted: true }], null);
     row.project_id = "proj_muted";
+  }
+  if (roleActiveSession) {
+    row.project_id = "proj_team";
+    const role = { id: "reviewer-role", active_session_id: roleActiveSession } as ProjectIdentity;
+    const roster: IdentityPage = { data: [role], next_cursor: null, router_identity_id: null };
+    queryClient.setQueryData(factoryKeys.identities(row.project_id), roster);
   }
   queryClient.setQueryData(["conversation-backfill", row.id], row);
   forkRestriction.reason = facts.forkDisabledReason;
@@ -329,6 +340,20 @@ describe("sessionOwnership", () => {
   });
 });
 
+const listedCommands = (facts: SessionCommandFacts) =>
+  sessionCommands(facts).filter((command) => isCommandListed(command.availability));
+
+/** Expects the row menu to list *commands* in order, greying the unavailable ones. */
+function expectMenuToList(menu: ReturnType<typeof rowMenu>, commands: SessionCommand[]) {
+  expect(commands.map((command) => command.label)).toEqual(menu.names);
+  expect(
+    commands.filter((command) => !command.availability.available).map((command) => command.label),
+  ).toEqual(menu.greyed);
+}
+
+const isPinOrArchive = (command: SessionCommand) =>
+  ["pin", "unpin", "archive", "unarchive"].includes(command.id);
+
 describe("sessionCommands against the sidebar row's menu", () => {
   afterEach(() => {
     cleanup();
@@ -337,7 +362,6 @@ describe("sessionCommands against the sidebar row's menu", () => {
 
   it.each([
     ["the owner's session", FACTS],
-    ["a Factory role session", { ...FACTS, factoryRole: true }],
     ["a session shared with the viewer", { ...FACTS, owner: false, canCreateAutomation: false }],
     ["an archived session", { ...FACTS, archived: true }],
     ["a session that can't be forked", { ...FACTS, forkDisabledReason: "Fork is off." }],
@@ -367,13 +391,40 @@ describe("sessionCommands against the sidebar row's menu", () => {
       { ...FACTS, owner: false, server: { ...FACTS.server, sharingOff: true } },
     ],
   ] as const)("lists and greys what the row menu does for %s", (_name, facts) => {
-    const commands = sessionCommands(facts).filter((command) =>
-      isCommandListed(command.availability),
+    expectMenuToList(rowMenu(facts), listedCommands(facts));
+  });
+
+  it("matches the row menu for a role's old session, once its cached roster names another", () => {
+    const facts = { ...FACTS, factoryRole: true };
+    expectMenuToList(rowMenu(facts, "conv_current"), listedCommands(facts));
+  });
+
+  // The palette still offers Pin and Archive there; only the menus leave them out.
+  it.each([
+    {
+      session: "a role session with no cached roster",
+      facts: { ...FACTS, factoryRole: true },
+      paletteOnly: ["Pin", "Archive"],
+    },
+    {
+      session: "a role's pinned current session",
+      facts: { ...FACTS, factoryRole: true, pinned: true },
+      active: conversation.id,
+      paletteOnly: ["Unpin", "Archive"],
+    },
+    {
+      session: "a role's archived current session",
+      facts: { ...FACTS, factoryRole: true, archived: true },
+      active: conversation.id,
+      paletteOnly: ["Unarchive"],
+    },
+  ])("lists all but Pin and Archive in the row menu for $session", (row) => {
+    const { facts, active, paletteOnly } = row;
+    const commands = listedCommands(facts);
+    expect(commands.filter(isPinOrArchive).map((command) => command.label)).toEqual(paletteOnly);
+    expectMenuToList(
+      rowMenu(facts, active),
+      commands.filter((command) => !isPinOrArchive(command)),
     );
-    const menu = rowMenu(facts);
-    expect(commands.map((command) => command.label)).toEqual(menu.names);
-    expect(
-      commands.filter((command) => !command.availability.available).map((command) => command.label),
-    ).toEqual(menu.greyed);
   });
 });

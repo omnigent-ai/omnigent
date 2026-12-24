@@ -203,7 +203,7 @@ it.each([false, true])("keeps a Factory role's project fixed on mobile=%s", (mob
 
 it.each([
   { session: "the Lead's", roleLabel: LEAD_LABEL, shown: false },
-  { session: "the Lead's current", roleLabel: LEAD_LABEL, active: "conv-1", shown: false },
+  { session: "the Lead's replaced", roleLabel: LEAD_LABEL, active: "conv-2", shown: true },
   { session: "another role's", roleLabel: "reviewer-role", shown: false },
   { session: "an ordinary", shown: true },
   { session: "a replaced role's", roleLabel: "reviewer-role", active: "conv-2", shown: true },

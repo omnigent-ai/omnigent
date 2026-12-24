@@ -2055,7 +2055,6 @@ describe("pinned row project flyout", () => {
 
 describe("Factory role sessions", () => {
   it.each([
-    { session: "the Lead's", roleLabel: "00000000000000000000000000000001", shown: false },
     { session: "another role's", roleLabel: "reviewer-role", shown: false },
     { session: "an ordinary", shown: true },
     { session: "a replaced role's", roleLabel: "reviewer-role", active: "conv_2", shown: true },
