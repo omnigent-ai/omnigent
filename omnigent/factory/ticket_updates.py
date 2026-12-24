@@ -201,6 +201,12 @@ class SocketBoard:
                 if ticket_id not in hint.ticket_stages:
                     self._ids = None
                     break
+                if (
+                    ticket_id in self._ids
+                    and self._ids[ticket_id] != hint.ticket_stages[ticket_id]
+                ):
+                    self._ids = None
+                    break
                 self._ids[ticket_id] = hint.ticket_stages[ticket_id]
             if self._ids is not None and len(self._ids) > BOARD_TICKET_IDS_MAX:
                 self._ids = None

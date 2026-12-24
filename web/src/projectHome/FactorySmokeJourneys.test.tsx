@@ -1284,6 +1284,26 @@ it.each([false, true])("board push moves an unopened non-beta card (flag: %s)", 
     expect(boardReads()).toBe(before);
     expect(detailReads()).toBe(detailsBefore);
   }
+  if (flag) {
+    const done = await screen.findByTestId("factory-lane-done");
+    server.ticket.stage_id = "done";
+    server.ticket.last_position += 1;
+    act(() => {
+      for (const stage of ["done", "review"])
+        sockets[0].frame({
+          type: "board_ticket_changed",
+          project_id: PROJECT_ID,
+          tickets: [{ id: TICKET_ID, stage_id: stage }],
+        });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2100);
+    });
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    await within(done).findByText(server.ticket.title);
+    expect(within(review).queryByText(server.ticket.title)).toBeNull();
+    expect(screen.getAllByText(server.ticket.title)).toHaveLength(1);
+  }
 });
 
 it.each([false, true])(

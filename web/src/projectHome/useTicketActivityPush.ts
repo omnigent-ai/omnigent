@@ -92,6 +92,14 @@ export function useFactoryUpdatesProject(
       else if (pending !== null) {
         pending ??= new Map();
         for (const ticket of tickets) {
+          if (
+            authoritative &&
+            pending.has(ticket.id) &&
+            pending.get(ticket.id) !== ticket.stage_id
+          ) {
+            pending = null;
+            break;
+          }
           if (authoritative || !pending.has(ticket.id)) pending.set(ticket.id, ticket.stage_id);
           if (pending.size > 5) {
             pending = null;

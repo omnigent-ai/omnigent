@@ -248,6 +248,8 @@ def test_board_only_socket_pushes_changes_when_enabled(
     "kind",
     [
         "union",
+        "same_stage",
+        "conflicting_stages",
         "overflow",
         "project",
         "legacy",
@@ -290,6 +292,12 @@ def test_board_push_coalesces_and_stops_on_access_or_flag_changes(
             app.state.factory.revoke_project(found, BOB, actor=ALICE)
 
         async def publish() -> None:
+            if kind in {"same_stage", "conflicting_stages"}:
+                for stage in ("done", "review" if kind == "conflicting_stages" else "done"):
+                    app.state.factory.ticket_activity_hinted(
+                        project, [ticket], ticket_stages={ticket: stage}
+                    )
+                return
             for changed in ids:
                 app.state.factory.ticket_activity_hinted(
                     project, [changed], ticket_stages={changed: "open"}
@@ -319,16 +327,14 @@ def test_board_push_coalesces_and_stops_on_access_or_flag_changes(
                 "project_id": project,
                 **(
                     {"ticket_ids": None}
-                    if kind in {"overflow", "project", "legacy"}
+                    if kind in {"overflow", "project", "legacy", "delete", "conflicting_stages"}
                     else {
                         "tickets": [
                             {
                                 "id": changed,
-                                "stage_id": None
-                                if kind == "delete" and changed == ticket
-                                else "open",
+                                "stage_id": "done" if kind == "same_stage" else "open",
                             }
-                            for changed in sorted(ids)
+                            for changed in sorted([ticket] if kind == "same_stage" else ids)
                         ]
                     }
                 ),
