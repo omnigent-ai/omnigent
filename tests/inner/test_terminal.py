@@ -2198,6 +2198,42 @@ async def test_is_alive_preserves_running_state_when_probe_cannot_start(
 
 
 @pytest.mark.asyncio
+async def test_liveness_refusals_are_timed_until_a_probe_starts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Back-to-back EAGAIN probe refusals keep one start time; a probe that starts resets it."""
+    refuse = True
+
+    async def fake_create_subprocess_exec(*cmd: str, stdout: object, stderr: object) -> object:
+        del cmd, stdout, stderr
+        if refuse:
+            raise BlockingIOError(errno.EAGAIN, "resource temporarily unavailable")
+        return SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b"0 \n", b"")))
+
+    monkeypatch.setattr(
+        terminal_mod.asyncio, "create_subprocess_exec", fake_create_subprocess_exec
+    )
+    instance = TerminalInstance(
+        name="codex",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+        running=True,
+    )
+
+    assert instance.liveness_refused_seconds() == 0.0
+    assert await instance.is_alive() is True
+    first = instance.liveness_refused_seconds()
+    assert await instance.is_alive() is True
+    assert instance.liveness_refused_seconds() >= first > 0.0
+
+    refuse = False
+    assert await instance.is_alive() is True
+    assert instance.liveness_refused_seconds() == 0.0
+
+
+@pytest.mark.asyncio
 async def test_is_alive_false_when_probe_start_failure_is_permanent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

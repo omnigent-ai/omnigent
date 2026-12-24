@@ -373,6 +373,50 @@ async def test_classified_pre_thread_exit_records_specific_code(
         assert "error_code" not in record.attributes
 
 
+@pytest.mark.parametrize("refused_for_limit", [True, False])
+async def test_starting_pane_the_host_refuses_to_probe_fails_with_its_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    startup: _Startup,
+    refused_for_limit: bool,
+) -> None:
+    """A pane whose probes the host refuses long enough fails as the limit, not a wait."""
+    terminal = TerminalInstance(
+        name="codex",
+        session_key="main",
+        socket_path=startup.bridge_dir / "terminal.sock",
+        private_dir=startup.bridge_dir / "terminal",
+        running=True,
+    )
+    limit = orchestration._CODEX_STARTUP_LIVENESS_REFUSED_LIMIT_S
+    refused_seconds = limit if refused_for_limit else limit - 1
+    monkeypatch.setattr(terminal, "is_alive", AsyncMock(return_value=True))
+    monkeypatch.setattr(terminal, "liveness_refused_seconds", lambda: refused_seconds)
+
+    async def thread_never_starts(*_args: object, **_kwargs: object) -> str:
+        await asyncio.Future()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(forwarder, "wait_for_thread_started", thread_never_starts)
+    discovery = _discover(startup, terminal_instance=terminal, thread_start_timeout_seconds=120)
+    with caplog.at_level(logging.ERROR, logger="omnigent.runner.app"):
+        if not refused_for_limit:
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(discovery, timeout=0.5)
+            assert read_bridge_startup_failure(startup.bridge_dir) is None
+            return
+        await asyncio.wait_for(discovery, timeout=1)
+
+    failure = read_bridge_startup_failure(startup.bridge_dir)
+    assert failure is not None
+    assert failure.code == "host_process_limit"
+    assert failure.title == "The host ran out of processes"
+    assert f"refused the runner new processes for {limit:.0f}s" in failure.message
+    [record] = _failure_records(caplog)
+    assert record.attributes["reason"] == "liveness_refused"
+    assert record.attributes["error_code"] == "host_process_limit"
+
+
 @pytest.mark.parametrize("capture", [None, "1"])
 async def test_timeout_captures_tui_exit_when_discovery_misses_it(
     monkeypatch: pytest.MonkeyPatch,
