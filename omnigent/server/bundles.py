@@ -354,8 +354,28 @@ def unsafe_mcp_server_reason(
     return None
 
 
+def read_host_once(host_store: Any, host_id: str, known_hosts: dict[str, Any] | None) -> Any:
+    """
+    Return the host row for *host_id*, reusing a row already read into *known_hosts*.
+
+    :param host_store: Persistent host registrations.
+    :param host_id: The host to read.
+    :param known_hosts: A request-scoped map filled by each read here, or ``None`` to read
+        without sharing.
+    :returns: The host row, or ``None`` when there is none.
+    """
+    if known_hosts is None:
+        return host_store.get_host(host_id)
+    if host_id not in known_hosts:
+        known_hosts[host_id] = host_store.get_host(host_id)
+    return known_hosts[host_id]
+
+
 def caller_owns_connected_host(
-    user_id: str | None, host_id: str | None, host_store: Any | None
+    user_id: str | None,
+    host_id: str | None,
+    host_store: Any | None,
+    known_hosts: dict[str, Any] | None = None,
 ) -> bool:
     """
     Return whether *host_id* is a machine *user_id* connected, where its stdio and loopback MCP
@@ -368,11 +388,12 @@ def caller_owns_connected_host(
         only on a single-user local server, where there is one user.
     :param host_id: The session's host, or ``None`` when it has none.
     :param host_store: Persistent host registrations, or ``None``.
+    :param known_hosts: Request-scoped host rows already read, shared with later checks.
     :returns: ``True`` only for a known, caller-owned, non-sandbox host.
     """
     if host_id is None or host_store is None:
         return False
-    host = host_store.get_host(host_id)
+    host = read_host_once(host_store, host_id, known_hosts)
     if host is None or host.sandbox_provider is not None:
         return False
     if user_id is None:
@@ -428,7 +449,9 @@ def bundle_mcp_server_guard_flags() -> tuple[bool, bool]:
     return reject(), count()
 
 
-def _check_uploaded_unsafe_mcp_servers(spec: AgentSpec, *, refuse: bool) -> None:
+def _check_uploaded_unsafe_mcp_servers(
+    spec: AgentSpec, *, refuse: bool, caller_owns_host: bool | Callable[[], bool]
+) -> None:
     """
     Count uploaded MCP servers the session routes would refuse, and when *refuse* reject them.
 
@@ -439,13 +462,19 @@ def _check_uploaded_unsafe_mcp_servers(spec: AgentSpec, *, refuse: bool) -> None
     (``dns_error``, or ``not_resolved`` past the lookup time) is refused. When *refuse* is off,
     the walk only counts. The error lists every refused server, not only the first.
 
+    *caller_owns_host* is evaluated at most once, and only when a server would be refused, so the
+    caller's placement check runs only for an upload that needs it.
+
     :param spec: The parsed uploaded spec.
-    :param refuse: Reject the bundle (the ``reject`` gate; a host the caller owns is not refused).
+    :param refuse: Reject the bundle (the ``reject`` gate).
+    :param caller_owns_host: Whether the upload's machine is one the caller connected, or a
+        callable that decides it; such a host is counted but not refused.
     :raises OmnigentError: ``FORBIDDEN`` naming each refused server, when *refuse*.
     """
     stack, seen = [spec], set()
     refused: list[str] = []
     lookups = _HostLookups()
+    exempt: bool | None = None
     while stack:
         agent = stack.pop()
         if id(agent) in seen:
@@ -456,7 +485,9 @@ def _check_uploaded_unsafe_mcp_servers(spec: AgentSpec, *, refuse: bool) -> None
             if found is None:
                 continue
             reason, message = found
-            rejected = refuse and reason != "unresolved"
+            if refuse and reason != "unresolved" and exempt is None:
+                exempt = caller_owns_host() if callable(caller_owns_host) else caller_owns_host
+            rejected = refuse and reason != "unresolved" and not exempt
             _unsafe_bundle_mcp_servers_counter().add(
                 1,
                 attributes={
@@ -485,7 +516,7 @@ def validate_agent_bundle(
     validate_policy_params: bool = False,
     reject_unsafe_mcp_servers: bool = False,
     count_unsafe_mcp_servers: bool = False,
-    caller_owns_host: bool = False,
+    caller_owns_host: bool | Callable[[], bool] = False,
 ) -> AgentSpec:
     """
     Validate an agent bundle and return the parsed spec.
@@ -520,6 +551,7 @@ def validate_agent_bundle(
         without rejecting anything. With both flags off, no MCP server is inspected or resolved.
     :param caller_owns_host: The upload targets a host the caller owns, so the server is
         counted but never refused there (stdio and loopback servers run on the caller's machine).
+        A callable is called only when a server would be refused.
     :returns: The validated :class:`AgentSpec`.
     :raises OmnigentError: If the bundle is invalid, the spec is
         missing a name, or (when *enforce_handler_allowlist*) a policy
@@ -568,7 +600,9 @@ def validate_agent_bundle(
             # stored-bundle rereads keep loading.
             if reject_unsafe_mcp_servers or count_unsafe_mcp_servers:
                 _check_uploaded_unsafe_mcp_servers(
-                    spec, refuse=reject_unsafe_mcp_servers and not caller_owns_host
+                    spec,
+                    refuse=reject_unsafe_mcp_servers,
+                    caller_owns_host=caller_owns_host,
                 )
 
         # Terminals and nested agents can override the session working directory.

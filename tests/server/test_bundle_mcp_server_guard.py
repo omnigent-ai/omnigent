@@ -26,8 +26,10 @@ import socket
 import tarfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from fastapi import APIRouter, FastAPI, Request
@@ -36,10 +38,14 @@ from fastapi.testclient import TestClient
 
 from omnigent.db.utils import clear_engine_cache
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runner.routing import routing_host_id
 from omnigent.server import bundles
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.bundles import caller_owns_connected_host, validate_agent_bundle
+from omnigent.server.routes import _host_launch
+from omnigent.server.routes.sessions import routes_agent
 from omnigent.server.routes.sessions.routes_agent import (
+    _AGENT_EXEMPTION_SESSION_BUDGET,
     _AGENT_SESSION_PAGE_SIZE,
     _own_host_exempts_agent_update,
     register_agent_routes,
@@ -48,6 +54,7 @@ from omnigent.server.routes.sessions.routes_core import _bundled_create_runs_on_
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
 _CONFIG = b"spec_version: 1\nname: example\nexecutor:\n  config:\n    harness: claude-sdk\n"
@@ -124,7 +131,11 @@ def lookups(monkeypatch: pytest.MonkeyPatch) -> _Lookups:
 
 
 def _upload(
-    bundle: bytes, *, reject: bool = False, count: bool = False, caller_owns_host: bool = False
+    bundle: bytes,
+    *,
+    reject: bool = False,
+    count: bool = False,
+    caller_owns_host: bool | Callable[[], bool] = False,
 ):
     return validate_agent_bundle(
         bundle,
@@ -800,9 +811,76 @@ def test_bundled_create_is_judged_by_the_host_its_runner_runs_on(
             inherits_runner,
             stores.conversations,
             _HOSTS,
+            ancestry={},
+            known_hosts={},
         )
         is owned
     )
+
+
+class _CountingHostStore(_HostStore):
+    def __init__(self, hosts: dict[str, _Host]) -> None:
+        super().__init__(hosts)
+        self.reads: list[str] = []
+
+    def get_host(self, host_id: str) -> _Host | None:
+        self.reads.append(host_id)
+        return super().get_host(host_id)
+
+
+def test_create_reads_the_requested_host_once_for_the_guard_and_the_workspace_check() -> None:
+    store = _CountingHostStore(dict(_HOSTS.hosts))
+    known_hosts: dict = {}
+
+    assert caller_owns_connected_host(_OWNER, _OWN_MACHINE, store, known_hosts) is True
+    host = _host_launch.resolve_host_owner(
+        user_id=_OWNER,
+        host_id=_OWN_MACHINE,
+        host_store=cast(HostStore, store),
+        known_hosts=known_hosts,
+    )
+
+    assert host.user_id == _OWNER
+    assert store.reads == [_OWN_MACHINE]
+
+
+def test_inherited_placement_routes_its_parent_once_across_guard_and_runtime_check(
+    session_on_host, monkeypatch
+) -> None:
+    stores, session_id = session_on_host(_OWN_MACHINE)
+    agent_id = stores.conversations.get_conversation(session_id).agent_id
+    child = stores.conversations.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=session_id,
+        agent_id=agent_id,
+        sub_agent_name="helper",
+    )
+    reads: list[str] = []
+    real_get = stores.conversations.get_conversation
+
+    def recording_get(conversation_id, *args, **kwargs):
+        reads.append(conversation_id)
+        return real_get(conversation_id, *args, **kwargs)
+
+    monkeypatch.setattr(stores.conversations, "get_conversation", recording_get)
+    ancestry: dict = {}
+
+    assert (
+        _bundled_create_runs_on_callers_machine(
+            _OWNER,
+            None,
+            child,
+            True,
+            stores.conversations,
+            _HOSTS,
+            ancestry=ancestry,
+            known_hosts={},
+        )
+        is True
+    )
+    assert routing_host_id(child, stores.conversations, ancestry=ancestry) == _OWN_MACHINE
+
+    assert reads.count(session_id) == 1
 
 
 def test_no_authenticated_user_owns_no_host_on_a_multi_tenant_server() -> None:
@@ -844,33 +922,189 @@ def _spy_store_reads(stores: _Stores, monkeypatch, names: tuple[str, ...]) -> li
     return calls
 
 
-@pytest.mark.parametrize("elsewhere", [False, True])
-def test_exemption_walk_pages_through_every_session_and_stops_at_the_first_elsewhere(
-    session_on_host, monkeypatch, elsewhere
+def _walk(stores: _Stores, session_id: str, host_id: str = _OWN_MACHINE) -> bool:
+    conversation = stores.conversations.get_conversation(session_id)
+    agent = (
+        stores.agents.get(conversation.agent_id)
+        if conversation and conversation.agent_id
+        else None
+    )
+    assert agent is not None
+    return _own_host_exempts_agent_update(
+        _OWNER, host_id, agent, stores.conversations, cast(Any, _HOSTS), {}
+    )
+
+
+def test_exemption_walk_pages_in_index_order_and_stops_at_the_first_elsewhere(
+    session_on_host, monkeypatch
 ) -> None:
-    # 250 sessions on the caller's machine need three pages; a session elsewhere last is found on
-    # the third.
+    # 150 sessions on the caller's machine need two pages; a session elsewhere last is found on
+    # the second, so the walk stops there.
     stores, session_id = session_on_host(_OWN_MACHINE)
     agent_id = stores.conversations.get_conversation(session_id).agent_id
-    for _ in range(249):
+    for _ in range(149):
         stores.conversations.create_conversation(
             agent_id=agent_id, host_id=_OWN_MACHINE, workspace="/home/owner/repo"
         )
-    if elsewhere:
-        stores.conversations.create_conversation(
-            agent_id=agent_id, host_id=_OTHER_MACHINE, workspace="/srv/other"
-        )
-    calls = _spy_store_reads(
-        stores, monkeypatch, ("list_conversations", "count_sessions_for_agent")
+    # The largest id sorts last in index order, so the elsewhere session falls on the second page.
+    stores.conversations.create_conversation(
+        conversation_id="f" * 32,
+        agent_id=agent_id,
+        host_id=_OTHER_MACHINE,
+        workspace="/srv/other",
     )
+    calls = _spy_store_reads(stores, monkeypatch, ("list_conversations",))
 
-    exempt = _own_host_exempts_agent_update(
-        _OWNER, _OWN_MACHINE, stores.agents.get(agent_id), stores.conversations, _HOSTS
-    )
+    assert _walk(stores, session_id) is False
 
-    assert exempt is (not elsewhere)
-    assert [call["name"] for call in calls] == ["list_conversations"] * 3
+    assert len(calls) == 2
+    assert all(call["sort_by"] == "id" and call["order"] == "asc" for call in calls)
     assert all(call["limit"] == _AGENT_SESSION_PAGE_SIZE for call in calls)
+
+
+def test_exemption_walk_allows_a_row_it_finishes_within_the_budget(
+    session_on_host, monkeypatch
+) -> None:
+    stores, session_id = session_on_host(_OWN_MACHINE)
+    agent_id = stores.conversations.get_conversation(session_id).agent_id
+    for _ in range(149):
+        stores.conversations.create_conversation(
+            agent_id=agent_id, host_id=_OWN_MACHINE, workspace="/home/owner/repo"
+        )
+    calls = _spy_store_reads(stores, monkeypatch, ("list_conversations",))
+
+    assert _walk(stores, session_id) is True
+    assert len(calls) == 2
+
+
+def test_exemption_walk_declines_a_row_past_the_session_budget(
+    session_on_host, monkeypatch
+) -> None:
+    # Every session is on the caller's machine, but the row holds more than the budget: the walk
+    # stops at the budget and declines, rather than reading the rest of the row.
+    stores, session_id = session_on_host(_OWN_MACHINE)
+    agent_id = stores.conversations.get_conversation(session_id).agent_id
+    for _ in range(_AGENT_EXEMPTION_SESSION_BUDGET):
+        stores.conversations.create_conversation(
+            agent_id=agent_id, host_id=_OWN_MACHINE, workspace="/home/owner/repo"
+        )
+    calls = _spy_store_reads(stores, monkeypatch, ("list_conversations",))
+
+    assert _walk(stores, session_id) is False
+
+    assert len(calls) == _AGENT_EXEMPTION_SESSION_BUDGET // _AGENT_SESSION_PAGE_SIZE
+
+
+def test_exemption_is_only_evaluated_when_a_server_needs_it() -> None:
+    evaluated: list[bool] = []
+
+    def caller_owns_host() -> bool:
+        evaluated.append(True)
+        return True
+
+    _upload(
+        _bundle({"config.yaml": _CONFIG, "tools/mcp/public.yaml": _PUBLIC_URL}),
+        reject=True,
+        caller_owns_host=caller_owns_host,
+    )
+    assert evaluated == []
+
+    _upload(
+        _bundle(
+            {
+                "config.yaml": _CONFIG,
+                "tools/mcp/shell.yaml": _STDIO,
+                "tools/mcp/loop.yaml": _LOOPBACK_URL,
+            }
+        ),
+        reject=True,
+        caller_owns_host=caller_owns_host,
+    )
+    assert evaluated == [True]
+
+
+def test_safe_replacement_with_reject_on_walks_no_session_row(
+    counter, session_on_host, monkeypatch
+) -> None:
+    stores, session_id = session_on_host(_OWN_MACHINE)
+    agent_id = stores.conversations.get_conversation(session_id).agent_id
+    _fork(stores, agent_id, _OTHER_MACHINE)
+    calls = _spy_store_reads(stores, monkeypatch, ("list_conversations",))
+    public_bundle = _bundle(
+        {"config.yaml": _USER_AGENT_CONFIG, "tools/mcp/public.yaml": _PUBLIC_URL}
+    )
+
+    response = _replace_agent(stores, session_id, public_bundle)
+
+    assert response.status_code == 200, response.text
+    assert calls == []
+
+
+def test_replacement_shares_a_parent_read_across_sub_agents(
+    counter, session_on_host, monkeypatch
+) -> None:
+    # Each sub-agent with no host routes through the shared parent, so the request reads the
+    # parent once however many sub-agents it has.
+    stores, session_id = session_on_host(_OWN_MACHINE)
+    agent_id = stores.conversations.get_conversation(session_id).agent_id
+    reads: list[str] = []
+    real_get = stores.conversations.get_conversation
+
+    def recording_get(conversation_id, *args, **kwargs):
+        reads.append(conversation_id)
+        return real_get(conversation_id, *args, **kwargs)
+
+    monkeypatch.setattr(stores.conversations, "get_conversation", recording_get)
+    assert _replace_agent(stores, session_id, _UNSAFE_USER_AGENT_BUNDLE).status_code == 200
+    without_sub_agents = reads.count(session_id)
+    reads.clear()
+
+    for index in range(5):
+        stores.conversations.create_conversation(
+            kind="sub_agent",
+            parent_conversation_id=session_id,
+            agent_id=agent_id,
+            sub_agent_name=f"helper-{index}",
+        )
+    assert _replace_agent(stores, session_id, _UNSAFE_USER_AGENT_BUNDLE).status_code == 200
+
+    assert reads.count(session_id) - without_sub_agents == 1
+
+
+def test_invalid_replacement_with_both_flags_off_routes_nothing_before_validation(
+    counter, session_on_host, monkeypatch
+) -> None:
+    # An authorized sub-agent with no host of its own would be routed through its parent before
+    # the bundle is checked. With both flags off, validation rejects the bundle first.
+    stores, session_id = session_on_host(_OWN_MACHINE)
+    agent_id = stores.conversations.get_conversation(session_id).agent_id
+    sub_agent = stores.conversations.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=session_id,
+        agent_id=agent_id,
+        sub_agent_name="helper",
+    )
+    stores.permissions.grant(_OWNER, sub_agent.id, LEVEL_OWNER)
+    routed: list[str] = []
+
+    def recording_routing(conv, *args, **kwargs):
+        routed.append(conv.id)
+        return routing_host_id(conv, *args, **kwargs)
+
+    monkeypatch.setattr(routes_agent, "routing_host_id", recording_routing)
+    invalid_bundle = _bundle(
+        {"config.yaml": b"spec_version: 1\nname: custom-agent\nexecutor: [\n"}
+    )
+
+    response = _replace_agent(stores, sub_agent.id, invalid_bundle, reject=False)
+
+    assert response.status_code == 400, response.text
+    assert routed == []
+
+    response = _replace_agent(stores, sub_agent.id, _UNSAFE_USER_AGENT_BUNDLE, reject=False)
+
+    assert response.status_code == 200, response.text
+    assert routed == [sub_agent.id]
 
 
 def test_replacement_with_both_flags_off_reads_no_session_rows(

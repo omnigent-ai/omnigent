@@ -455,6 +455,9 @@ def _bundled_create_runs_on_callers_machine(
     inherits_runner: bool,
     conversation_store: ConversationStore,
     host_store: Any | None,
+    *,
+    ancestry: dict[str, Conversation | None],
+    known_hosts: dict[str, Any],
 ) -> bool:
     """
     Whether a bundled create's MCP servers run on a machine the caller connected.
@@ -465,13 +468,17 @@ def _bundled_create_runs_on_callers_machine(
     :param host_id: The host the request names, or ``None``.
     :param parent_conv: The authorized parent, or ``None`` for a top-level create.
     :param inherits_runner: The child shares its parent's runner.
+    :param ancestry: The request's routing reads, shared with the later runtime check.
+    :param known_hosts: The request's host rows, shared with the later workspace check.
     :returns: ``True`` only for a known, caller-owned, non-sandbox host.
     """
     if inherits_runner:
         host_id = (
-            routing_host_id(parent_conv, conversation_store) if parent_conv is not None else None
+            routing_host_id(parent_conv, conversation_store, ancestry=ancestry)
+            if parent_conv is not None
+            else None
         )
-    return caller_owns_connected_host(user_id, host_id, host_store)
+    return caller_owns_connected_host(user_id, host_id, host_store, known_hosts)
 
 
 def _project_levels(
@@ -3143,6 +3150,9 @@ def register_core_routes(
         reject_unsafe_mcp_servers, count_unsafe_mcp_servers = await asyncio.to_thread(
             bundle_mcp_server_guard_flags
         )
+        # Routing reads and host rows are shared with the runtime and workspace checks below.
+        routing_ancestry: dict[str, Conversation | None] = {}
+        known_hosts: dict[str, Any] = {}
         # A machine the caller connected runs its stdio and loopback servers, so they are counted
         # only. A server-managed sandbox is not such a machine. A child that inherits its parent's
         # runner is judged by the parent's routed host, not the request's host_id.
@@ -3154,6 +3164,8 @@ def register_core_routes(
             inherited_runner_id is not None,
             conversation_store,
             getattr(request.app.state, "host_store", None),
+            ancestry=routing_ancestry,
+            known_hosts=known_hosts,
         )
         # Validate the bundle BEFORE any row exists: the external-host
         # branch below needs the spec's os_env.cwd for workspace
@@ -3211,6 +3223,7 @@ def register_core_routes(
                 spec_cwd=getattr(os_env, "cwd", None) if os_env is not None else None,
                 host_store=getattr(request.app.state, "host_store", None),
                 host_registry=getattr(request.app.state, "host_registry", None),
+                known_hosts=known_hosts,
             )
             parsed_metadata = parsed_metadata.model_copy(update={"workspace": canonical_workspace})
 
@@ -3232,7 +3245,7 @@ def register_core_routes(
             from omnigent.runner.routing import routing_host_id
 
             runtime_host_id = await asyncio.to_thread(
-                routing_host_id, parent_conv, conversation_store
+                routing_host_id, parent_conv, conversation_store, ancestry=routing_ancestry
             )
         await asyncio.to_thread(
             require_runtime_support,

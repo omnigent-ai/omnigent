@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
@@ -223,8 +224,10 @@ async def _factory_tools_on(
         return False
 
 
-# Page size for walking every session on an agent row.
+# Sessions read per page while walking an agent row, and the most sessions one walk examines.
+# A walk that reaches the budget with sessions left declines the exemption.
 _AGENT_SESSION_PAGE_SIZE = 100
+_AGENT_EXEMPTION_SESSION_BUDGET = 200
 
 
 def _own_host_exempts_agent_update(
@@ -233,21 +236,24 @@ def _own_host_exempts_agent_update(
     agent: Agent,
     conversation_store: ConversationStore,
     host_store: Any | None,
+    ancestry: dict[str, Conversation | None],
 ) -> bool:
     """
     Whether the bundle's own-machine MCP servers are counted, not refused, on this replacement.
 
     True only when every session that uses *agent*, archived ones included, routes to a machine
     the caller connected, so the new bundle runs on no other host. Stops at the first session
-    elsewhere. Runs only with the reject gate on and a caller-owned replacing host, so the walk
-    never runs for other uploads.
+    elsewhere. Pages the row in ``id`` order, which its index serves, and examines at most
+    ``_AGENT_EXEMPTION_SESSION_BUDGET`` sessions; a row with more declines the exemption.
+    Called only when an unsafe declaration would be refused.
 
-    :param host_id: The replacing session's routed host, checked first so a session elsewhere
-        reads nothing more.
+    :param host_id: The replacing session's routed host, already resolved by the route.
+    :param ancestry: The request's routing reads, shared so each ancestor is read once.
     """
     if not caller_owns_connected_host(user_id, host_id, host_store):
         return False
     owned: dict[str | None, bool] = {host_id: True}
+    examined = 0
     after: str | None = None
     while True:
         page = conversation_store.list_conversations(
@@ -257,17 +263,21 @@ def _own_host_exempts_agent_update(
             agent_id=agent.id,
             include_archived=True,
             order="asc",
+            sort_by="id",
         )
+        examined += len(page.data)
         for conv in page.data:
             # Resolved as the route resolves it, so a sub-agent that inherits its parent's runner
             # is judged by the parent's host.
-            session_host = routing_host_id(conv, conversation_store)
+            session_host = routing_host_id(conv, conversation_store, ancestry=ancestry)
             if session_host not in owned:
                 owned[session_host] = caller_owns_connected_host(user_id, session_host, host_store)
             if not owned[session_host]:
                 return False
         if not page.has_more or page.last_id is None:
             return True
+        if examined >= _AGENT_EXEMPTION_SESSION_BUDGET:
+            return False
         after = page.last_id
 
 
@@ -734,22 +744,30 @@ def register_agent_routes(
             )
 
         bundle_bytes = await bundle.read()
-        routed_host_id = await asyncio.to_thread(routing_host_id, conv, conversation_store)
         # Gates may read a rollout flag that blocks, so they run off the event loop.
         reject_unsafe_mcp_servers, count_unsafe_mcp_servers = await asyncio.to_thread(
             bundle_mcp_server_guard_flags
         )
-        # A session on a machine the caller connected runs its stdio and loopback servers there,
-        # so they are counted only, as on create, when every session on the row runs on one.
-        # The walk runs only with the reject gate on; see _own_host_exempts_agent_update.
-        caller_owns_host = reject_unsafe_mcp_servers and await asyncio.to_thread(
-            _own_host_exempts_agent_update,
-            user_id,
-            routed_host_id,
-            agent,
-            conversation_store,
-            getattr(request.app.state, "host_store", None),
-        )
+        # With the reject gate off, routing runs after validation, as before. With it on, routing
+        # is needed first and is computed once here, then reused below.
+        routed_host_id: str | None = None
+        routing_ancestry: dict[str, Conversation | None] = {}
+        caller_owns_host: Callable[[], bool] | bool = False
+        if reject_unsafe_mcp_servers:
+            routed_host_id = await asyncio.to_thread(
+                routing_host_id, conv, conversation_store, ancestry=routing_ancestry
+            )
+            # A session on a machine the caller connected runs its stdio and loopback servers
+            # there, so they are counted only. The placement walk runs only if a server needs it.
+            caller_owns_host = functools.partial(
+                _own_host_exempts_agent_update,
+                user_id,
+                routed_host_id,
+                agent,
+                conversation_store,
+                getattr(request.app.state, "host_store", None),
+                routing_ancestry,
+            )
         # Run bundle validation (tar extraction + spec parse, both
         # blocking) off the event loop -- mirrors the POST
         # /sessions/bundled path. A malicious bundle that blocks here
@@ -785,6 +803,9 @@ def register_agent_routes(
                 sub_agent_name=conv.sub_agent_name,
                 harness_override=conv.harness_override,
             )
+
+        if not reject_unsafe_mcp_servers:
+            routed_host_id = await asyncio.to_thread(routing_host_id, conv, conversation_store)
 
         from omnigent.server.runtime_compatibility import (
             registry_services,

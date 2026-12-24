@@ -578,6 +578,7 @@ async def _authorize_host_for_workspace(
     host_id: str,
     host_store: Any | None,
     host_registry: Any,
+    known_hosts: dict[str, Any] | None = None,
 ) -> str | None:
     """
     Authorize host ownership and classify a wrong-replica landing.
@@ -606,6 +607,7 @@ async def _authorize_host_for_workspace(
         user_id=user_id,
         host_id=host_id,
         host_store=host_store,
+        known_hosts=known_hosts,
     )
     # Wrong-replica classification, same as the /v1/hosts/* endpoints and
     # RunnerRouter: validate_workspace does a local host_registry miss
@@ -725,6 +727,7 @@ async def validate_uploaded_bundle_host_workspace(
     spec_cwd: str | None,
     host_store: Any | None,
     host_registry: Any | None,
+    known_hosts: dict[str, Any] | None = None,
 ) -> str:
     """
     Validate a connected-host workspace for a bundle-upload create.
@@ -747,6 +750,7 @@ async def validate_uploaded_bundle_host_workspace(
     :param host_registry: Live host tunnels on this replica.
     :returns: The canonical workspace path to persist on the session
         row.
+    :param known_hosts: Request-scoped host rows already read, reused for the ownership check.
     :raises OmnigentError: On any validation failure; ``INTERNAL_ERROR``
         when the server has no host registry.
     """
@@ -761,6 +765,7 @@ async def validate_uploaded_bundle_host_workspace(
         host_id=host_id,
         host_store=host_store,
         host_registry=host_registry,
+        known_hosts=known_hosts,
     )
     return await _canonical_workspace_or_invalid_input(
         host_registry=host_registry,
