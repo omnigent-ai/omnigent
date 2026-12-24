@@ -92,6 +92,8 @@ _MINT_RATE_LIMIT_CALLBACK_WAIT_S = 45.0
 # The backoff never holds the mint past this long before that wait ends, so a limit
 # that lifts while callbacks wait still gets a mint in time.
 _MINT_RATE_LIMIT_LAST_TRY_LEAD_S = 2.0
+# Winsock's "connection forcibly closed by the remote host", as OSError.winerror.
+_WSAECONNRESET = 10054
 _logger = logging.getLogger(__name__)
 
 # Module-level singleton set once at runner startup. All later
@@ -2425,6 +2427,33 @@ def create_app(
     return app
 
 
+def _is_loopback_reset_teardown(exc: BaseException, callback: object) -> bool:
+    """Whether *callback* is a Windows transport teardown whose loopback peer had already reset.
+
+    The Proactor transport shuts its socket down after telling the protocol the
+    connection is lost, and that raises ``WinError 10054`` when the peer reset first.
+    """
+    from asyncio.proactor_events import _ProactorBasePipeTransport
+
+    from omnigent.runner.agent_navigation_policy import _is_loopback_address
+
+    if (
+        not isinstance(exc, ConnectionResetError)
+        or getattr(exc, "winerror", None) != _WSAECONNRESET
+        # A protocol's own connection_lost failure is chained under the reset.
+        or exc.__context__ is not None
+    ):
+        return False
+    transport = getattr(callback, "__self__", None)
+    if (
+        not isinstance(transport, _ProactorBasePipeTransport)
+        or getattr(callback, "__name__", None) != "_call_connection_lost"
+    ):
+        return False
+    peer = transport.get_extra_info("peername")
+    return isinstance(peer, tuple) and bool(peer) and _is_loopback_address(str(peer[0]))
+
+
 def _handle_loop_exception(
     loop: asyncio.AbstractEventLoop,  # noqa: ARG001 — asyncio handler signature
     context: dict[str, object],
@@ -2457,12 +2486,14 @@ def _handle_loop_exception(
         if isinstance(future, asyncio.Task)
         else "other",
     )
-    if isinstance(exc, asyncio.CancelledError | ConnectionClosedOK):
-        _logger.debug("asyncio teardown completed", exc_info=exc, extra=extra)
-    elif isinstance(exc, BaseException):
-        _logger.error("asyncio callback or task failed", exc_info=exc, extra=extra)
-    else:
+    if not isinstance(exc, BaseException):
         _logger.error("asyncio reported an unhandled failure", extra=extra)
+    elif isinstance(
+        exc, asyncio.CancelledError | ConnectionClosedOK
+    ) or _is_loopback_reset_teardown(exc, callback):
+        _logger.debug("asyncio teardown completed", exc_info=exc, extra=extra)
+    else:
+        _logger.error("asyncio callback or task failed", exc_info=exc, extra=extra)
 
 
 def _on_tunnel_reconnect(
