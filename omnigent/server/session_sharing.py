@@ -14,7 +14,6 @@ from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Any, Protocol
 
-from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import (
     LEVEL_COMMENT,
@@ -28,7 +27,6 @@ from omnigent.server.auth import (
     workspace_sharing_blocked,
 )
 from omnigent.server.sharing_settings import PublicSharingMaxLevel
-from omnigent.stores.project_store import factory_config_enabled
 
 _logger = logging.getLogger(__name__)
 
@@ -83,17 +81,6 @@ def factory_session_policy_scope(factory: FactorySessionPolicy | None) -> Iterat
         yield
     finally:
         _factory_policy.reset(token)
-
-
-def project_uses_factory(project: Project) -> bool:
-    """Honor the owner's live flag and the project's plain Factory setting."""
-    factory = _factory_policy.get()
-    return (
-        factory is not None
-        and factory.may_be_enabled()
-        and factory.enabled_for(project.user_id)
-        and factory_config_enabled(project.config)
-    )
 
 
 def is_reserved_grantee(user_id: str) -> bool:

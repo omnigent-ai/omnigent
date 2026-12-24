@@ -925,7 +925,12 @@ async def test_a_persons_requests_never_reach_the_scope(
 
     monkeypatch.setattr(AgentSessionScope, "hidden_ids", unreachable)
     monkeypatch.setattr(AgentSessionScope, "source", unreachable)
-    assert alice["other_session"] in _listed(await client.get(_LIST, headers=_as_user(ALICE)))
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        assert alice["other_session"] in _listed(await client.get(_LIST, headers=_as_user(ALICE)))
+    assert not any(
+        "FROM (SELECT session_permissions.user_id AS user_id" in statement
+        for statement in statements
+    ), statements
     response = await client.get(f"/v1/sessions/{alice['other_session']}", headers=_as_user(ALICE))
     assert response.status_code == 200, response.text
 
@@ -1077,6 +1082,98 @@ async def test_a_capped_runner_confirmation_never_rebinds_or_restarts_a_relay(
         assert "/v1/sessions" in posts
 
 
+@pytest.mark.parametrize(
+    "owner_enabled,caller_enabled,cursor_storage",
+    [(True, False, True), (False, True, True), (True, True, False)],
+    ids=["owner_on", "owner_off", "storage_unavailable"],
+)
+async def test_shared_boundary_owner_controls_private_cursor(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    owner_enabled: bool,
+    caller_enabled: bool,
+    cursor_storage: bool,
+) -> None:
+    import sqlalchemy as sa
+
+    from omnigent.db.db_models import SqlConversation
+    from omnigent.db.utils import get_or_create_engine
+    from tests._helpers.statements import is_write_statement
+
+    enabled_owners = set()
+    if owner_enabled:
+        enabled_owners.add(BOB)
+    if caller_enabled:
+        enabled_owners.add(ALICE)
+
+    class OwnerFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return (
+                user_id in enabled_owners
+                if feature is Feature.FACTORY
+                else super().enabled_for(feature, user_id)
+            )
+
+    _set_factory(multi_user_app, True)
+    client = multi_user_client
+    alice = await _alice_with_two_projects(client, db_uri, factory_source=True)
+    first, hidden, last = (alice[key] for key in ("own_session", "other_session", "started"))
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.revoke(ALICE, hidden)
+    permissions.grant(BOB, hidden, LEVEL_OWNER)
+    permissions.grant(ALICE, hidden, LEVEL_READ)
+    with get_or_create_engine(db_uri).begin() as connection:
+        for position, session_id in enumerate((first, hidden, last), 1):
+            connection.execute(
+                sa.update(SqlConversation)
+                .where(SqlConversation.id == session_id)
+                .values(title="Owner selection", created_at=position, updated_at=position)
+            )
+    multi_user_app.state.feature_flags = OwnerFlags(
+        enabled_features=multi_user_app.state.feature_flags.enabled_features
+    )
+    if not cursor_storage:
+        multi_user_app.state.user_settings_store = None
+    params = {
+        "order": "asc",
+        "sort_by": "created_at",
+        "limit": 1,
+        "search_query": "Owner selection",
+        "search_scope": "title",
+    }
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        response = await client.get(
+            "/v1/sessions", params={**params, "after": first}, headers=alice["agent"]
+        )
+    assert response.status_code == 200, response.text
+    page = response.json()
+    if not owner_enabled or not cursor_storage:
+        assert page == {
+            "object": "list",
+            "data": [],
+            "first_id": hidden,
+            "last_id": hidden,
+            "has_more": True,
+            "page_boundary": {"id": hidden, "created_at": 2, "updated_at": 2},
+        }
+        assert not any(map(is_write_statement, statements))
+        return
+    assert hidden not in response.text and page["page_boundary"] is None
+    assert any(map(is_write_statement, statements))
+    following = {**params, "after": page["last_id"]}
+    assert _listed(await client.get("/v1/sessions", params=following, headers=alice["agent"])) == {
+        last
+    }
+    backward = await client.get(
+        "/v1/sessions", params={**params, "before": page["first_id"]}, headers=alice["agent"]
+    )
+    assert _listed(backward) == {first}
+    enabled_owners.remove(BOB)
+    disabled = await client.get("/v1/sessions", params=following, headers=alice["agent"])
+    assert disabled.status_code == 400 and hidden not in disabled.text
+
+
 @pytest.mark.parametrize("order", ["asc", "desc"])
 @pytest.mark.parametrize("sort_by", ["created_at", "updated_at"])
 async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
@@ -1136,20 +1233,22 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     ):
         invalid = await client.get("/v1/sessions", params=changed, headers=caller)
         assert invalid.status_code == 400 and hidden not in invalid.text
-    backward = await client.get("/v1/sessions", params={**params, "before": last}, headers=headers)
-    assert backward.status_code == 200, backward.text
-    assert backward.json()["data"] == [] and hidden not in backward.text
-    assert _listed(
-        await client.get(
-            "/v1/sessions",
-            params={**params, "before": backward.json()["first_id"]},
-            headers=headers,
-        )
-    ) == {first}
+    raw_backward = await client.get(
+        "/v1/sessions", params={**params, "before": last}, headers=headers
+    )
+    assert _listed(raw_backward) == {first}
+    previous = await client.get(
+        "/v1/sessions", params={**params, "before": forward["first_id"]}, headers=headers
+    )
+    assert _listed(previous) == {first}
 
     # Side chats disappear before agent scope, so their boundary rows must be checked too.
     store = SqlAlchemyConversationStore(db_uri)
     store.set_labels(hidden, {"omnigent.side_chat": "1"})
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlConversation).where(SqlConversation.id == first).values(title="Outside")
+        )
     with recorded_statements(db_uri, own_work_only=True) as statements:
         side = await client.get("/v1/sessions", params={**params, "before": last}, headers=headers)
     assert side.status_code == 200, side.text
@@ -1163,20 +1262,12 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     ]
     assert grant_reads and all("session_permissions.user_id =" in query for query in grant_reads)
     store.delete_label(hidden, "omnigent.side_chat")
-
-    from omnigent.server.permissions import project_session_access_scope
-    from omnigent.server.session_sharing import factory_session_policy_scope, project_uses_factory
-
-    project = SqlAlchemyProjectStore(db_uri).get(
-        store.get_conversation(first).project_id, user_id=ALICE
-    )
-    assert not project_uses_factory(project)
-    with project_session_access_scope(multi_user_app.state.factory):
-        assert project_uses_factory(project)
-        with factory_session_policy_scope(None):
-            assert not project_uses_factory(project)
-        assert project_uses_factory(project)
-    assert not project_uses_factory(project)
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlConversation)
+            .where(SqlConversation.id == first)
+            .values(title="Cursor selection")
+        )
 
     # Turning the owner's gate off restores the raw boundaries without cursor writes.
     multi_user_app.state.feature_flags = _CallerFactoryOffFlags(
@@ -1194,8 +1285,6 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
         "page_boundary": {"id": hidden, "created_at": 2, "updated_at": 2},
     }
     assert not any(map(is_write_statement, statements))
-    with project_session_access_scope(multi_user_app.state.factory):
-        assert not project_uses_factory(project)
     disabled_cursor = await client.get("/v1/sessions", params=following, headers=headers)
     assert disabled_cursor.status_code == 400 and hidden not in disabled_cursor.text
     _set_factory(multi_user_app, True)
@@ -1206,7 +1295,7 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
 
 @pytest.mark.parametrize("order", ["asc", "desc"])
 @pytest.mark.parametrize("sort_by", ["created_at", "updated_at"])
-async def test_agent_scope_before_preserves_order_with_tied_times(
+async def test_agent_scope_raw_and_private_before_with_tied_times(
     multi_user_app: FastAPI,
     multi_user_client: httpx.AsyncClient,
     db_uri: str,
@@ -1247,6 +1336,26 @@ async def test_agent_scope_before_preserves_order_with_tied_times(
     )
     assert previous.status_code == 200, previous.text
     result = previous.json()
+    assert [row["id"] for row in result["data"]] == [row["id"] for row in full[:2]]
+    assert result["first_id"] == full[0]["id"] and result["last_id"] == full[1]["id"]
+    hidden = full[4]["id"]
+    store.set_conversation_project(
+        hidden, store.get_conversation(alice["other_session"]).project_id
+    )
+    denied = await client.get(
+        "/v1/sessions",
+        params={**params, "limit": 1, "after": full[3]["id"]},
+        headers=alice["agent"],
+    )
+    assert denied.status_code == 200 and hidden not in denied.text
+    assert denied.json()["data"] == []
+    private_previous = await client.get(
+        "/v1/sessions",
+        params={**params, "limit": 2, "before": denied.json()["first_id"]},
+        headers=alice["agent"],
+    )
+    assert private_previous.status_code == 200, private_previous.text
+    result = private_previous.json()
     assert [row["id"] for row in result["data"]] == [row["id"] for row in full[2:4]]
     assert result["first_id"] == full[2]["id"] and result["last_id"] == full[3]["id"]
 

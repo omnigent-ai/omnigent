@@ -380,6 +380,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     STARTUP_LABEL,
     STARTUP_SETTLED_BY_LABEL,
+    BoundedSessionOwner,
     ConversationNotFoundError,
     muted_label_key,
     pinned_label_key,
@@ -3918,25 +3919,7 @@ def register_core_routes(
         after = after or None
         before = before or None
         normalized_query = search_query if search_query else None
-        cursor_query = hashlib.sha256(
-            json.dumps(
-                [
-                    agent_id,
-                    agent_name,
-                    order,
-                    sort_by,
-                    normalized_query,
-                    search_scope,
-                    include_archived,
-                    kind,
-                    project,
-                    pinned,
-                    expand_families,
-                    visibility,
-                ],
-                separators=(",", ":"),
-            ).encode()
-        ).hexdigest()
+        cursor_query: str | None = None
         cursor_store = getattr(request.app.state, "user_settings_store", None)
         private_cursors: dict[str, str] = {}
         # Map the visibility filter to store-level ACL params.
@@ -3990,12 +3973,61 @@ def register_core_routes(
             archived_only_param = False
 
         factory = getattr(request.app.state, "factory", None)
-        policy_can_filter = (
-            agent_scope_enabled(request) and factory is not None and factory.enabled_for(user_id)
+        scope_can_filter = (
+            agent_scope_enabled(request) and factory is not None and cursor_store is not None
         )
-        backwards = policy_can_filter and before is not None and after is None
+        policy_can_filter = False
+        backwards = False
 
+        def _cursor_fingerprint() -> str:
+            nonlocal cursor_query
+            if policy_can_filter and cursor_query is None:
+                cursor_query = hashlib.sha256(
+                    json.dumps(
+                        [
+                            agent_id,
+                            agent_name,
+                            order,
+                            sort_by,
+                            normalized_query,
+                            search_scope,
+                            include_archived,
+                            kind,
+                            project,
+                            pinned,
+                            expand_families,
+                            visibility,
+                        ],
+                        separators=(",", ":"),
+                    ).encode()
+                ).hexdigest()
+            return cursor_query or ""
+
+        raw_pages: list[list[Conversation]] = []
         raw_rows: dict[str, Conversation] = {}
+        owners: dict[str, BoundedSessionOwner] = {}
+        live_boundary_ids: set[str] = set()
+
+        def _owner_policy_enabled(row: Conversation) -> bool:
+            if not scope_can_filter:
+                return False
+            if permission_store is None:
+                return factory.enabled_for(None)
+            root_id = row.root_conversation_id
+            if root_id not in owners:
+                owners[root_id] = conversation_store.get_session_owner_bounded(root_id)
+            owner = owners[root_id]
+            return (
+                owner.complete and owner.user_id is not None and factory.enabled_for(owner.user_id)
+            )
+
+        def _private_cursor_query(position: str) -> str | None:
+            nonlocal policy_can_filter
+            row = conversation_store.get_conversation(position, label_keys=())
+            if row is None or not _owner_policy_enabled(row):
+                return None
+            policy_can_filter = True
+            return _cursor_fingerprint()
 
         def _list_store_page(page_limit: int) -> PagedList[Conversation]:
             page = conversation_store.list_conversations(
@@ -4023,25 +4055,45 @@ def register_core_routes(
                 # Pins are per-user: filter to the caller's own pin key.
                 pinned_owner=user_id,
             )
-            raw_rows.update((row.id, row) for row in page.data)
             if backwards:
                 page.data.reverse()
                 page.first_id, page.last_id = page.last_id, page.first_id
+            if scope_can_filter:
+                raw_pages.append(page.data)
             return page
 
         def _read_page() -> _SessionPageReads:
+            nonlocal policy_can_filter
             # One read-only burst over a single pool checkout per engine: the
             # page query, family projection and every per-row enrichment read
             # they feed. Nothing here waits on a runner or host.
             with shared_read_scope():
+                raw_pages.clear()
                 page = _list_page_without_side_chats(
                     _list_store_page, limit, allow_reread=before is None
                 )
+                live_boundary_ids.clear()
+                if scope_can_filter:
+                    boundary_ids = {page.first_id, page.last_id}
+                    if page.data:
+                        boundary_ids.add(page.data[-1].id)
+                    boundary_rows = {
+                        row.id: row
+                        for raw_page in raw_pages
+                        for row in raw_page
+                        if row.id in boundary_ids
+                    }
+                    live_boundary_ids.update(
+                        row.id for row in boundary_rows.values() if _owner_policy_enabled(row)
+                    )
+                    policy_can_filter = bool(live_boundary_ids)
+                    if policy_can_filter:
+                        raw_rows.update(boundary_rows)
                 # Presentation-hidden side chats need a cursor only if policy denies them.
                 side_boundaries = [
                     raw_rows[row_id]
                     for row_id in {page.first_id, page.last_id}
-                    if policy_can_filter
+                    if row_id in live_boundary_ids
                     and row_id in raw_rows
                     and SIDE_CHAT_LABEL_KEY in (raw_rows[row_id].labels or {})
                 ]
@@ -4078,9 +4130,7 @@ def register_core_routes(
                     boundary_ids = [row.id for row in side_boundaries]
                     grantees = {user_id, RESERVED_USER_PUBLIC}
                     for row in side_boundaries:
-                        owner = conversation_store.get_session_owner_bounded(
-                            row.root_conversation_id
-                        )
+                        owner = owners[row.root_conversation_id]
                         if owner.complete and owner.user_id is not None:
                             grantees.add(owner.user_id)
                     boundary_grants: dict[str, list[SessionPermission]] = {
@@ -4160,7 +4210,7 @@ def register_core_routes(
                     raise StaleCursorError(private_cursors[error.cursor_id]) from None
                 direction = "after" if error.cursor_id == after else "before"
                 if (
-                    not policy_can_filter
+                    not scope_can_filter
                     or cursor_store is None
                     or error.cursor_id not in (after, before)
                 ):
@@ -4169,7 +4219,7 @@ def register_core_routes(
                     cursor_store.resolve_session_list_cursor,
                     error.cursor_id,
                     user_id=user_id,
-                    query=cursor_query,
+                    query=_private_cursor_query,
                     direction=direction,
                 )
                 if position is None:
@@ -4179,6 +4229,7 @@ def register_core_routes(
                     after = position
                 else:
                     before = position
+                    backwards = after is None
         page = reads.page
         family_info = reads.family_info
         user_is_admin = reads.user_is_admin
@@ -4260,7 +4311,7 @@ def register_core_routes(
         def boundary_is_hidden(row_id: str | None) -> bool:
             return bool(
                 row_id
-                and policy_can_filter
+                and row_id in live_boundary_ids
                 and (
                     row_id in denied_ids or (row_id not in side_ids and row_id not in visible_ids)
                 )
@@ -4269,22 +4320,22 @@ def register_core_routes(
         hidden_first = page.first_id if boundary_is_hidden(page.first_id) else None
         hidden_last = page.last_id if boundary_is_hidden(page.last_id) else None
         first_id, last_id = page.first_id, page.last_id
-        if hidden_first is not None or hidden_last is not None:
-            if cursor_store is None:
-                raise OmnigentError(
-                    "Session list continuation unavailable", code=ErrorCode.CONFLICT
-                )
+        if cursor_store is not None and (hidden_first is not None or hidden_last is not None):
             private_first, private_last = await asyncio.to_thread(
                 cursor_store.save_session_list_cursors,
                 user_id=user_id,
-                query=cursor_query,
+                query=_cursor_fingerprint(),
                 before=hidden_first,
                 after=hidden_last,
             )
             first_id = private_first if hidden_first is not None else first_id
             last_id = private_last if hidden_last is not None else last_id
         page_boundary = reads.page_boundary
-        if policy_can_filter and page_boundary and page_boundary["id"] not in visible_ids:
+        if (
+            page_boundary
+            and page_boundary["id"] in live_boundary_ids
+            and page_boundary["id"] not in visible_ids
+        ):
             page_boundary = None
         result = PaginatedList(
             # Preserve FastAPI's SQLAlchemy-prefix label filtering without

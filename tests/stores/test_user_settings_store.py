@@ -94,6 +94,32 @@ def test_session_list_cursor_slots_are_private_scoped_and_expire(
         store.resolve_session_list_cursor(after, user_id=ALICE, query="query-b", direction="after")
         is None
     )
+    checked_positions = []
+
+    def query_for_position(position: str) -> str:
+        checked_positions.append(position)
+        return "query-a"
+
+    assert (
+        store.resolve_session_list_cursor(
+            after, user_id=ALICE, query=query_for_position, direction="after"
+        )
+        == "hidden-last"
+    )
+    assert checked_positions == ["hidden-last"]
+    assert (
+        store.resolve_session_list_cursor(
+            after, user_id=BOB, query=query_for_position, direction="after"
+        )
+        is None
+    )
+    assert checked_positions == ["hidden-last"]
+    assert (
+        store.resolve_session_list_cursor(
+            after, user_id=ALICE, query=lambda _position: None, direction="after"
+        )
+        is None
+    )
     with workspace_scope(101):
         assert (
             store.resolve_session_list_cursor(

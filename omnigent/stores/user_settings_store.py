@@ -145,9 +145,14 @@ class UserSettingsStore:
         return run_write_transaction(self._session_immediate, "save_session_list_cursor", write)
 
     def resolve_session_list_cursor(
-        self, token: str, *, user_id: str | None, query: str, direction: str
+        self,
+        token: str,
+        *,
+        user_id: str | None,
+        query: str | Callable[[str], str | None],
+        direction: str,
     ) -> str | None:
-        """Resolve only a live, matching cursor in the caller's workspace and slot."""
+        """Resolve a live matching cursor; a query callback may first gate its position."""
         try:
             token = uuid.UUID(token).hex
             slot = int(token[:2], 16)
@@ -175,13 +180,19 @@ class UserSettingsStore:
                 or not secrets.compare_digest(
                     value["digests"][direction], hashlib.sha256(token.encode()).hexdigest()
                 )
-                or value.get("query") != query
                 or type(value.get("expires")) is not int
                 or value["expires"] <= int(time.time())
             ):
                 return None
             position = value.get(direction)
-            return position if isinstance(position, str) else None
+            if not isinstance(position, str):
+                return None
+            expected_query = query(position) if callable(query) else query
+            return (
+                position
+                if isinstance(expected_query, str) and value.get("query") == expected_query
+                else None
+            )
         except (ValueError, TypeError, zstandard.ZstdError):
             return None
 
