@@ -408,7 +408,7 @@ function SettingSelect({
         <SelectTrigger aria-label={label} className="w-full">
           <SelectValue />
         </SelectTrigger>
-        <SelectContent>
+        <SelectContent position="popper" side="bottom" align="start">
           {options.map((option) => (
             <SelectItem key={option.value} value={option.value}>
               {option.icon}
@@ -539,11 +539,13 @@ function OwnerSettings({
     !ownerSet.some((key) => ["agent_id", "harness"].includes(key));
   const inheritsMode =
     !mode && permission?.saved_permission_mode == null && !ownerSet.includes("permission_mode");
-  const projectMode =
-    !overrides.harness &&
+  // The project's mode reaches a role only while the role keeps the project's harness.
+  const projectModeWith = (roleOverrides: SessionOverrides) =>
+    !roleOverrides.harness &&
     identityPermissionModes(projectConfig?.harness, roleModes).find(
       (option) => option.value === projectConfig?.permission_mode,
     );
+  const projectMode = projectModeWith(overrides);
   const defaultLabel = projectDefaultLabel(
     permissionModeLabel(
       harness,
@@ -552,9 +554,8 @@ function OwnerSettings({
         roleModes?.[harness],
     ),
   );
-  const needsExplicitMode = (target: string, roleAgent: string) =>
-    (target === "cursor-native" || target === "devin-native") &&
-    (Boolean(roleAgent) || !projectMode);
+  const needsExplicitMode = (target: string, roleAgent: string, inherited = projectMode) =>
+    (target === "cursor-native" || target === "devin-native") && (Boolean(roleAgent) || !inherited);
   const displayedMode = harness === "codex-native" && mode === "default" ? "approve-for-me" : mode;
   const modeOptions = needsExplicitMode(harness, ownAgent)
     ? modes
@@ -575,7 +576,9 @@ function OwnerSettings({
     {
       value: INHERIT,
       label: projectDefaultLabel(
-        nativeCodingAgentForHarness(defaultHarness)?.displayName ??
+        defaultAgent?.display_name ||
+          defaultAgent?.name ||
+          nativeCodingAgentForHarness(defaultHarness)?.displayName ||
           BRAIN_HARNESS_LABELS[defaultHarness],
       ),
       icon: defaultAgent ? <ComposerAgentIcon agent={defaultAgent} /> : undefined,
@@ -600,17 +603,28 @@ function OwnerSettings({
   );
   function chooseAgent(next: string) {
     if (!resolved || !agentSelectionSupported) return;
-    let changed = overrides;
+    const pickedHarness = next
+      ? nativeCodingAgentForAvailableAgent(agentFor(next))?.harness
+      : undefined;
+    const inheritedHarness = canonicalNativeHarness(
+      projectConfig?.harness || harnessOf(next || projectConfig?.agent_id || "") || "",
+    );
+    const nextHarness = canonicalNativeHarness(pickedHarness || inheritedHarness);
+    let changed = withOverride(
+      overrides,
+      "harness",
+      nextHarness !== inheritedHarness ? nextHarness : undefined,
+    );
     onAgentChange(next || null);
-    // A mode belongs to its agent's harness, so one the new agent doesn't offer goes.
-    const nextHarness = effectiveHarness(next || projectConfig?.agent_id || "");
     const offered = identityPermissionModes(nextHarness, roleModes);
-    const comparableMode =
-      nextHarness === "codex-native" && mode === "default" ? "approve-for-me" : mode;
-    if (!offered.some((option) => option.value === comparableMode)) {
-      const needsMode = needsExplicitMode(nextHarness, next);
-      changed = withOverride(changed, "permission_mode", needsMode ? offered[0]?.value : "");
+    if (nextHarness !== canonicalNativeHarness(harness)) {
+      changed = withOverride(changed, "model", undefined);
+      changed = withOverride(changed, "effort", undefined);
+      changed = withOverride(changed, "permission_mode", undefined);
     }
+    // A Cursor or Devin role with no mode to inherit, even on the same harness, needs its own.
+    if (!changed.permission_mode && needsExplicitMode(nextHarness, next, projectModeWith(changed)))
+      changed = withOverride(changed, "permission_mode", offered[0]?.value);
     onChange(changed);
   }
   return (
@@ -633,6 +647,14 @@ function OwnerSettings({
         />
         {routingFields(harness)}
       </div>
+      {harness && (
+        <p className="text-muted-foreground">
+          Effective harness:{" "}
+          {nativeCodingAgentForHarness(harness)?.displayName ??
+            BRAIN_HARNESS_LABELS[harness] ??
+            harness}
+        </p>
+      )}
       {!agentSelectionSupported && (
         <p className="text-muted-foreground">Agent selection is unavailable on this server.</p>
       )}

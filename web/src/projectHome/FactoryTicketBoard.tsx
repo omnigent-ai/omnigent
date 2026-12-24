@@ -124,7 +124,7 @@ import {
   FactorySetupProjectSender,
   LEAD_STARTING_STATUS,
   useLeadTranscriptEmpty,
-  useSetupCommandQueued,
+  useSetupCommandPending,
   useSetupPromptVisible,
 } from "./FactorySetupProject";
 import { FactoryTeamDialog, teamAccess } from "./FactoryTeamDialog";
@@ -136,7 +136,11 @@ import {
   availableProjectTool,
   type FactoryProjectToolId,
 } from "./FactoryProjectToolsRail";
-import { REVIEWER_SETUP_ATTENTION, useReviewerSetupNeeded } from "./FactoryReviewerStatus";
+import {
+  REVIEWER_SETUP_ATTENTION,
+  resolveReviewStageName,
+  useReviewerSetupNeeded,
+} from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
@@ -742,11 +746,9 @@ function FactoryProjectHome({
           )
           ?.focus();
       } else {
-        const links = boardRef.current?.querySelectorAll<HTMLAnchorElement>("a[href]");
-        const card = Array.from(links ?? []).find(
-          (link) =>
-            new URL(link.href).searchParams.get(PROJECT_PANEL_TICKET_PARAM) ===
-            previousTicket.current,
+        const cards = boardRef.current?.querySelectorAll<HTMLElement>("[data-ticket-id]");
+        const card = Array.from(cards ?? []).find(
+          (element) => element.dataset.ticketId === previousTicket.current,
         );
         card?.focus();
       }
@@ -975,9 +977,9 @@ function FactoryProjectHome({
   const leadTranscriptEmpty = useLeadTranscriptEmpty(
     sessionPanelIdentity?.is_lead ? sessionPanelId : null,
   );
-  // Only while the sender below is mounted, so a send or a failure always ends it.
-  const setupQueued =
-    useSetupCommandQueued(projectId, sessionPanelIdentity?.is_lead ? sessionPanelId : null) &&
+  // Only while the sender below is mounted, so the command showing or a failure always ends it.
+  const setupPending =
+    useSetupCommandPending(projectId, sessionPanelIdentity?.is_lead ? sessionPanelId : null) &&
     setupEligible;
 
   if (settings.isPending) {
@@ -1002,6 +1004,7 @@ function FactoryProjectHome({
     );
   }
   const { stages } = settings.data.stages;
+  const reviewStageName = resolveReviewStageName(settings.data);
   const initialStageId = stages[0]?.id ?? "";
   const level = settings.data.permission_level;
   return (
@@ -1054,6 +1057,7 @@ function FactoryProjectHome({
           />
         ) : (
           <FactoryTeamPanel
+            reviewStageName={reviewStageName}
             projectId={projectId}
             reviewerSetupNeeded={reviewerSetupNeeded}
             focusOnOpen={loadedTool !== "team"}
@@ -1095,6 +1099,8 @@ function FactoryProjectHome({
             "home_space_id" in settings.data &&
             !settings.data.home_space_id
           }
+          // An owner's board keeps a settings connection, so a change made here is pushed.
+          watchSettings={owner}
         >
           <TicketCardRelationsProvider>
             <FactoryTicketBoard
@@ -1249,7 +1255,7 @@ function FactoryProjectHome({
                 <FactorySetupProject projectId={projectId} placement="chat" />
               ) : undefined
             }
-            emptyStatus={setupQueued ? LEAD_STARTING_STATUS : undefined}
+            emptyStatus={setupPending ? LEAD_STARTING_STATUS : undefined}
             back={
               previousPanelIdentity
                 ? {
@@ -1343,6 +1349,7 @@ function FactoryProjectHome({
       )}
       {teamDialogMember !== null && settings.data.beta_available !== true && (
         <FactoryTeamDialog
+          reviewStageName={reviewStageName}
           projectId={projectId}
           projectName={projectName}
           access={teamAccess(owner, level)}

@@ -19,7 +19,11 @@ import { FactoryTicketSignOffs } from "./FactoryTicketSignOffs";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
 
 const requirement = {
-  key: "risk-ok",
+  id: "risk-ok",
+  name: "Risk approval",
+  stages: [],
+  applies: true,
+  recorded: false,
   scope: "ticket" as const,
   eligible: true,
   action: "approve" as const,
@@ -29,9 +33,19 @@ const initial: TicketSignOffs = {
   snapshot: "a".repeat(64),
   last_position: 1,
   pending: [requirement],
+  approvals: [requirement],
   stored_commits: [],
 };
-const stored = { key: "approved", sha: "c".repeat(40), freshness: "unverified" as const };
+const stored = { id: "approved", sha: "c".repeat(40), freshness: "unverified" as const };
+
+const commitApproval = {
+  ...requirement,
+  id: "approved",
+  name: "Technical review",
+  scope: "commit" as const,
+  recorded: true,
+  action: null,
+};
 
 function Panel({ position = 1, withAsk = false }: { position?: number; withAsk?: boolean }) {
   const client = useQueryClient();
@@ -112,24 +126,92 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("titles pending requirements without an approve action, offering no button", async () => {
-  const pending = [
-    { ...requirement, eligible: false, action: null, unavailable_reason: "Needs Editor access" },
-    { ...requirement, key: "owner-ok", scope: "commit", action: null },
-  ];
-  setup(() => [200, { ...initial, pending }]);
-  const region = await screen.findByRole("region", { name: "Sign-offs are needed" });
+it.each([
+  {
+    name: "an eligible requirement",
+    pending: [
+      {
+        key: "risk-ok",
+        scope: "ticket",
+        eligible: true,
+        action: "approve",
+        unavailable_reason: null,
+      },
+    ],
+    title: "Your approval is needed",
+    canSign: true,
+  },
+  {
+    name: "unavailable and unsupported requirements",
+    pending: [
+      {
+        key: "risk-ok",
+        scope: "ticket",
+        eligible: false,
+        action: "approve",
+        unavailable_reason: "Needs Editor access",
+      },
+      {
+        key: "product-ok",
+        scope: "ticket",
+        eligible: true,
+        action: null,
+        unavailable_reason: null,
+      },
+      {
+        key: "approved",
+        scope: "commit",
+        eligible: true,
+        action: "approve",
+        unavailable_reason: null,
+      },
+      {
+        key: "unknown",
+        scope: "ticket",
+        eligible: true,
+        action: "approve",
+        unavailable_reason: null,
+      },
+    ],
+    title: "Approvals are needed",
+    canSign: false,
+  },
+  { name: "stored commits only", pending: [], title: "Approvals", canSign: false },
+])("shows pending-only legacy responses with $name", async ({ pending, title, canSign }) => {
+  const writes: unknown[] = [];
+  setup((method, body) => {
+    if (method === "POST") writes.push(body);
+    return [
+      200,
+      {
+        snapshot: (writes.length ? "b" : "a").repeat(64),
+        last_position: 1,
+        pending: writes.length ? [] : pending,
+        stored_commits: [{ key: stored.id, sha: stored.sha, freshness: stored.freshness }],
+      },
+    ];
+  });
+  const region = await screen.findByRole("region", { name: title });
   expect(screen.getAllByRole("region")).toHaveLength(1);
-  expect(screen.queryByRole("button")).toBeNull();
-  expect(region).toHaveTextContent(
-    /risk-ok · pending.*this ticket.*Needs Editor access.*owner-ok · pending.*verified commit/,
-  );
+  expect(region).toHaveTextContent(stored.sha);
+  expect(region).toHaveTextContent("Current pull request head not verified.");
+  expect(screen.queryByRole("textbox")).toBeNull();
+  if (canSign) {
+    fireEvent.click(within(region).getByRole("button", { name: "Give risk-ok" }));
+    expect(await screen.findByText("Approval recorded.")).toBeVisible();
+    expect(writes).toEqual([{ key: "risk-ok", snapshot: initial.snapshot }]);
+    expect(screen.queryByRole("button")).toBeNull();
+  } else {
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(writes).toEqual([]);
+    if (pending.length) expect(region).toHaveTextContent("Needs Editor access");
+  }
 });
 
 // The current server's shape: each pending row is also its approvals row.
-const approval = { ...requirement, name: "Risk approval", required: true, applies: true };
+const approval = { ...requirement, name: "Risk approval", stages: [], applies: true };
 it.each([
-  ["an eligible viewer", approval, "Your sign-off is needed"],
+  ["an eligible viewer", approval, "Your approval is needed"],
   [
     "a viewer without the action",
     {
@@ -138,7 +220,7 @@ it.each([
       action: null,
       unavailable_reason: "Only the project owner or a Manager can add risk-ok",
     },
-    "Sign-offs are needed",
+    "Approvals are needed",
   ],
 ])("highlights current-server approvals for %s", async (_case, row, title) => {
   const writes: unknown[] = [];
@@ -157,11 +239,13 @@ it.each([
   if (row.unavailable_reason) {
     expect(card).toHaveTextContent(row.unavailable_reason);
     expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.getAllByRole("region")).toHaveLength(1);
+    expect(card).toHaveTextContent(/Risk approval.*Pending/);
     return;
   }
   fireEvent.click(within(card).getByRole("button", { name: "Approve Risk approval" }));
   const plain = await screen.findByRole("region", { name: "Approvals" });
-  expect(plain).toHaveTextContent("Sign-off recorded.");
+  expect(plain).toHaveTextContent("Approval recorded.");
   expect(screen.queryByRole("button")).toBeNull();
   expect(writes).toEqual([{ key: "risk-ok", snapshot: initial.snapshot }]);
 });
@@ -188,23 +272,32 @@ it("highlights a named approver outside the ask's responders and retains read-er
           },
         ];
   }, true);
-  const card = await screen.findByRole("region", { name: "Your sign-off is needed" });
+  expect(screen.getByRole("status")).toHaveTextContent("Loading approvals");
+  expect(
+    screen.queryByRole("region", {
+      name: /^(Approvals|Your approval is needed)$/,
+    }),
+  ).toBeNull();
+  const card = await screen.findByRole("region", { name: "Your approval is needed" });
   const approve = await within(card).findByRole("button", { name: "Approve Risk approval" });
   expect(card).toHaveAttribute("data-testid", "factory-ticket-decision");
   expect(approve).toBeEnabled();
   expect(screen.getAllByRole("region")).toHaveLength(1);
   expect(card).toHaveTextContent("Please review the release risk.");
   fireEvent.click(approve);
-  await within(card).findByText("Sign-off recorded.");
+  await within(card).findByText("Approval recorded.");
   expect(writes).toEqual([{ key: "risk-ok", snapshot: initial.snapshot }]);
   unavailable = true;
   await client.invalidateQueries({ queryKey: factoryKeys.ticket("project", "ticket") });
-  expect(await screen.findByRole("alert")).toHaveTextContent("Sign-offs unavailable");
-  expect(screen.getByRole("region", { name: "Sign-off · Waiting on Pat" })).toHaveTextContent(
+  expect(await screen.findByRole("alert")).toHaveTextContent("Approvals unavailable");
+  expect(screen.getByRole("region", { name: "Waiting for approval from Pat" })).toHaveTextContent(
     "Please review the release risk.",
   );
   expect(screen.getByRole("region", { name: "Approvals" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "Approve Risk approval" })).toBeNull();
+  unavailable = false;
+  fireEvent.click(screen.getByRole("button", { name: "Reload approvals" }));
+  expect(await screen.findByRole("region", { name: "Your approval is needed" })).toBeVisible();
 });
 
 it("keeps the ask's audience title when pending approvals are not signable", async () => {
@@ -216,15 +309,18 @@ it("keeps the ask's audience title when pending approvals are not signable", asy
     approvers: { roles: [], members: ["pat@example.test"] },
   };
   setup(() => [200, { ...initial, pending: [row], approvals: [row] }], true);
-  const card = await screen.findByRole("region", { name: "Sign-off · Waiting on Pat" });
+  const card = await screen.findByRole("region", { name: "Waiting for approval from Pat" });
   await within(card).findByText("Risk approval");
   expect(card).toHaveAttribute("data-testid", "factory-ticket-waiting");
-  expect(screen.queryByRole("region", { name: "Your sign-off is needed" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "Your approval is needed" })).toBeNull();
   expect(within(card).queryByRole("button", { name: "Approve Risk approval" })).toBeNull();
 });
 
 it.each([
-  ["keeps the card while a requirement remains", [{ ...requirement, key: "product-ok" }]],
+  [
+    "keeps the card while a requirement remains",
+    [{ ...requirement, id: "product-ok", name: "Product approval" }],
+  ],
   ["drops the emphasis once none remain", []],
 ])("records the snapshot, refreshes and %s", async (_case, remaining) => {
   let signed = false;
@@ -236,17 +332,38 @@ it.each([
     return [
       200,
       signed
-        ? { ...initial, snapshot: "b".repeat(64), pending: remaining, stored_commits: [stored] }
-        : { ...initial, pending: [requirement, ...remaining] },
+        ? {
+            ...initial,
+            snapshot: "b".repeat(64),
+            pending: remaining,
+            approvals: [
+              { ...requirement, recorded: true, action: null },
+              commitApproval,
+              ...remaining,
+            ],
+            stored_commits: [stored],
+          }
+        : {
+            ...initial,
+            pending: [requirement, ...remaining],
+            approvals: [requirement, ...remaining],
+          },
     ];
   });
-  fireEvent.click(await screen.findByRole("button", { name: "Give risk-ok" }));
-  await waitFor(() => expect(screen.queryByRole("button", { name: "Give risk-ok" })).toBeNull());
+  fireEvent.click(await screen.findByRole("button", { name: "Approve Risk approval" }));
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: "Approve Risk approval" })).toBeNull(),
+  );
   const region = screen.getByRole("region", {
-    name: remaining.length ? "Your sign-off is needed" : "Formal sign-offs",
+    name: remaining.length ? "Your approval is needed" : "Approvals",
   });
-  expect(region).toHaveTextContent("Sign-off recorded.");
-  expect(region).toHaveTextContent("Current pull request head not verified");
+  expect(region).toHaveTextContent("Approval recorded.");
+  expect(region).toHaveTextContent("Current head unverified");
+  expect(within(region).getByText("Technical review").parentElement).toHaveTextContent(
+    "Commit recorded",
+  );
+  expect(within(region).getByText(stored.sha)).toBeVisible();
+
   expect(screen.queryAllByRole("button")).toHaveLength(remaining.length);
   expect(requests).toEqual(["GET", "POST", "GET"]);
 });
@@ -264,18 +381,27 @@ it("refetches a 409 and requires a new human decision with the new snapshot", as
           { detail: "The ticket or its requirements changed; reload before signing off" },
         ];
       }
-      current = { ...current, snapshot: "c".repeat(64), pending: [] };
+      current = {
+        ...current,
+        snapshot: "c".repeat(64),
+        pending: [],
+        approvals: [{ ...requirement, recorded: true, action: null }],
+      };
     }
     return [200, current];
   });
-  fireEvent.click(await screen.findByRole("button", { name: "Give risk-ok" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Approve Risk approval" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("requirements changed");
-  await waitFor(() => expect(screen.getByRole("button", { name: "Give risk-ok" })).toBeEnabled());
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Approve Risk approval" })).toBeEnabled(),
+  );
   expect(submissions).toEqual([{ key: "risk-ok", snapshot: initial.snapshot }]);
   expect(requests).toEqual(["GET", "POST", "GET"]);
-  fireEvent.click(screen.getByRole("button", { name: "Give risk-ok" }));
-  expect(await screen.findByText("Sign-off recorded.")).toBeVisible();
-  await waitFor(() => expect(screen.queryByRole("button", { name: "Give risk-ok" })).toBeNull());
+  fireEvent.click(screen.getByRole("button", { name: "Approve Risk approval" }));
+  expect(await screen.findByText("Approval recorded.")).toBeVisible();
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: "Approve Risk approval" })).toBeNull(),
+  );
   expect(submissions).toEqual([
     { key: "risk-ok", snapshot: initial.snapshot },
     { key: "risk-ok", snapshot: "b".repeat(64) },
@@ -288,35 +414,14 @@ it("preserves a non-stale conflict reason without replaying the decision", async
       ? [409, { detail: "The ticket has no room for another event" }]
       : [200, initial],
   );
-  fireEvent.click(await screen.findByRole("button", { name: "Give risk-ok" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Approve Risk approval" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("no room for another event");
   await waitFor(() => expect(requests).toEqual(["GET", "POST", "GET"]));
   expect(screen.getByRole("alert")).not.toHaveTextContent("requirements changed");
 });
 
-it("hides cached action controls after a failed read and never equates a stored SHA to a live head", async () => {
-  let unavailable = false;
-  const { client } = setup(() =>
-    unavailable
-      ? [503, { detail: "Unavailable" }]
-      : [200, { ...initial, stored_commits: [stored] }],
-  );
-  expect(screen.getByRole("status")).toHaveTextContent("Loading sign-offs");
-  expect(screen.queryByRole("region")).toBeNull();
-  expect(await screen.findByRole("button", { name: "Give risk-ok" })).toBeEnabled();
-  expect(screen.getByText(/Current pull request head not verified/)).toBeVisible();
-  unavailable = true;
-  await client.invalidateQueries({ queryKey: factoryKeys.ticket("project", "ticket") });
-  expect(await screen.findByRole("alert")).toHaveTextContent("Sign-offs unavailable");
-  expect(screen.getByRole("region", { name: "Formal sign-offs" })).toBeVisible();
-  expect(screen.queryByRole("button", { name: "Give risk-ok" })).toBeNull();
-  unavailable = false;
-  fireEvent.click(screen.getByRole("button", { name: "Reload sign-offs" }));
-  expect(await screen.findByRole("region", { name: "Your sign-off is needed" })).toBeVisible();
-});
-
 it("shows each approval once and withdraws the owner's decision with the current snapshot", async () => {
-  const key = "d".repeat(32);
+  const id = "d".repeat(32);
   const writes: unknown[] = [];
   setup((method, body) => {
     if (method === "POST") writes.push(body);
@@ -327,14 +432,14 @@ it("shows each approval once and withdraws the owner's decision with the current
         ...initial,
         snapshot: String(writes.length).repeat(64),
         approvals: [
-          { ...requirement, name: "Risk approval", required: true, recorded: false, applies: true },
+          { ...requirement, name: "Risk approval", stages: [], recorded: false, applies: true },
           {
             ...requirement,
-            key,
+            id,
             name: "Legal",
             approvers: { roles: ["manager"], members: ["alex@example.com"] },
             approved_by: recorded ? "alex@example.com" : undefined,
-            required: false,
+            stages: [],
             applies: true,
             recorded,
             action: recorded ? "withdraw" : "approve",
@@ -350,8 +455,8 @@ it("shows each approval once and withdraws the owner's decision with the current
   fireEvent.click(await screen.findByRole("button", { name: "Withdraw Legal" }));
   expect(await screen.findByText("Approval withdrawn.")).toBeVisible();
   expect(writes).toEqual([
-    { key, snapshot: "0".repeat(64) },
-    { key, snapshot: "1".repeat(64), withdraw: true },
+    { key: id, snapshot: "0".repeat(64) },
+    { key: id, snapshot: "1".repeat(64), withdraw: true },
   ]);
 });
 
@@ -360,7 +465,7 @@ it("requires the full reviewed commit for a delegated technical approval", async
   const row = {
     ...approval,
     name: "Technical review",
-    key: "approved",
+    id: "approved",
     scope: "commit",
     approvers: { roles: ["editor"], members: [] },
     recorded: false,
@@ -376,7 +481,7 @@ it("requires the full reviewed commit for a delegated technical approval", async
     target: { value: sha },
   });
   fireEvent.click(button);
-  await screen.findByText("Sign-off recorded.");
+  await screen.findByText("Approval recorded.");
   expect(writes).toEqual([{ key: "approved", sha, snapshot: initial.snapshot }]);
 });
 

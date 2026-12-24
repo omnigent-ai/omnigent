@@ -4690,10 +4690,18 @@ function ComposerImpl(
     textareaRef.current = tailTextareaRef.current;
   };
 
+  // A side chat ignores a focus request while another text field has focus, so
+  // the composer that opened it lets go first.
+  const handFocusToSideChat = (childId: string) => {
+    const textarea = textareaRef.current;
+    if (textarea !== null && isComposerTargetFocused(textarea)) textarea.blur();
+    useChatStore.getState().requestSideChatFocus(childId);
+  };
+
   const openPendingSideChat = (sourceId: string) => {
     const store = useChatStore.getState();
     const pendingId = newPendingSideChatId();
-    store.requestSideChatFocus(pendingId);
+    handFocusToSideChat(pendingId);
     store.openSideChatWithDraft(pendingId, "", sourceId);
   };
 
@@ -4794,6 +4802,7 @@ function ComposerImpl(
             if (valueRef.current === submitted) {
               dirtyRef.current = true;
               replaceText("");
+              handFocusToSideChat(childSessionId);
             }
             useChatStore.getState().openSideChatWithDraft(childSessionId, question, sourceId);
           },

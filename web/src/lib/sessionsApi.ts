@@ -1659,12 +1659,28 @@ export async function launchRunner(
  */
 export async function launchManagedHost(
   sessionId: string,
-  sandbox: { provider: string | null; workspace: string | null; hostId?: string },
+  sandbox: {
+    provider: string | null;
+    workspace: string | null;
+    hostId?: string;
+    profileId?: string;
+    profileRevision?: string;
+  },
 ): Promise<Session> {
-  const body: { sandbox_provider?: string; workspace?: string; host_id?: string } = {};
+  const body: {
+    sandbox_provider?: string;
+    workspace?: string;
+    host_id?: string;
+    sandbox_profile_id?: string;
+    sandbox_profile_revision?: string;
+  } = {};
   if (sandbox.provider !== null) body.sandbox_provider = sandbox.provider;
   if (sandbox.workspace !== null) body.workspace = sandbox.workspace;
   if (sandbox.hostId !== undefined) body.host_id = sandbox.hostId;
+  if (sandbox.profileId !== undefined) body.sandbox_profile_id = sandbox.profileId;
+  if (sandbox.profileRevision !== undefined) {
+    body.sandbox_profile_revision = sandbox.profileRevision;
+  }
   const res = await authenticatedFetch(
     `/v1/sessions/${encodeURIComponent(sessionId)}/managed-host`,
     {
