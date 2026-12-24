@@ -1957,15 +1957,26 @@ describe("the Chrome rail mirror", () => {
   const hostA = { kind: "chrome", tab: "host-a" } as const;
   const opening = { kind: "chrome", opening: "request-b" } as const;
 
-  it("mirrors in the background and settles an opening in place by host id", () => {
+  it("mirrors in the background and settles an opening in place by host id", async () => {
     const { store } = makeStore({
       initial: initial([files, chrome("A", hostA), chrome("B", opening)], "F"),
     });
     store.mirrorChromeTabs([hostA, opening, { kind: "chrome", tab: "agent" }], hostA, true);
     expect(store.selectedTabId()).toBe("F");
+    // Visited while it opens, then left: Back lands on the tab it became.
+    store.select("B");
+    store.select("F");
     store.settleChromeOpening("request-b", "host-b");
     expect(store.findTab("B")?.place).toEqual({ kind: "chrome", tab: "host-b" });
     expect(store.tabs().map((tab) => tab.id)).toEqual(["F", "A", "B", "n1"]);
+    await store.go("back");
+    expect(store.selectedTab()).toMatchObject({
+      id: "B",
+      place: { kind: "chrome", tab: "host-b" },
+    });
+    await store.go("forward");
+    expect(store.selectedTabId()).toBe("F");
+    expect(JSON.stringify(store.history.serialize())).not.toContain("request-b");
     store.mirrorChromeTabs([hostA, { kind: "chrome", tab: "agent" }], hostA, true);
     expect(store.findTab("B")).toBeUndefined();
     expect(store.snapshot().canReopen).toBe(false);
@@ -2001,6 +2012,7 @@ describe("the Chrome rail mirror", () => {
     let drawing = false;
     const reopen = vi.fn((_entry, answer: (opened: boolean) => void) => {
       done = answer;
+      return `reopen-${reopen.mock.calls.length}`;
     });
     store.setChromeActions({
       canOpen: () => true,

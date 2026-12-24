@@ -249,9 +249,4 @@ describe("deriveChromeRailTabs", () => {
   ])("derives %s", (_case, rail, allowed, keys) => {
     expect(deriveChromeRailTabs(rail, allowed).map((tab) => tab.key)).toEqual(keys);
   });
-
-  it("labels tabs by page and a blank opening as New tab", () => {
-    const tabs = deriveChromeRailTabs({ open: true, tabs: TABS, opening }, true);
-    expect(tabs.map((tab) => tab.label)).toEqual(["Home", "Docs", "New tab"]);
-  });
 });

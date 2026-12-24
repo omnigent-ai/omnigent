@@ -32,6 +32,10 @@ A workspace tab that shows a Chrome running on the session's host as a live pict
 
 - Workspace rail: **+** > **Chrome browser**. The entry is absent when the server has the feature off.
 - Tabbed workspace (`workspace_sidebar_v2`), for the session's owner: **+** > **Chrome browser**, the **Chrome browser** row on a New tab page, and ⌘K **Open a new Chrome browser tab**. Each of the session's Chrome tabs is its own workspace tab, shown only in the sidebar.
+- Tabbed workspace, more routes for the owner:
+  - Desktop **New Browser Tab** opens a Chrome tab when **Default browser** is Chrome or the embedded Browser is off.
+  - With **Default browser** set to Chrome, a clicked http(s) link opens in a new Chrome tab, showing the Chrome browser first. A grid cell leaves links to the routed session.
+  - Neither route acts while Draw is open. A link then goes to the embedded Browser, or else the system browser.
 - Session grid: a grid cell's workspace has the same entries, for its sidebar design.
 - Add sign-ins: the tab's toolbar **⋯** > **Add sign-ins…** > **Sign in in a Chrome window** > **Open sign-in window**, for the owner of a host that can open the window. The tab then shows the setting-up card with the close-the-window steps; a window closed without an account shows the reason with **Try again** at the same start page.
 - Import: **Import** in the tab's toolbar, on a host that can copy sign-ins from the user's Chrome, opens **Add sign-ins** on **Import from Chrome** with **All sites** chosen.

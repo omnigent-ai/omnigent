@@ -231,8 +231,11 @@ interface ChromeTabActions {
   select: (place: ChromePlace) => void;
   url: (tabId: string) => string | undefined;
   close: (place: ChromePlace, whileShown: boolean, onRefused: () => void) => void;
-  /** Open `entry` again on the host; `done` says whether the host opened it. */
-  reopen: (entry: ClosedTab, done: (opened: boolean) => void) => void;
+  /**
+   * Ask the host to open `entry` again; returns the new tab's opening key, or null when nothing
+   * was asked. `done` says, once the host answers, whether it opened the tab.
+   */
+  reopen: (entry: ClosedTab, done: (opened: boolean) => void) => string | null;
 }
 
 /** A tab's landing on a visit; its view marks it `settled` once it showed what the visit asks. */
@@ -1099,15 +1102,22 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     return null;
   }
 
-  /** Put closed entry `index` back at its position, selected unless `background`; the caller checked it can. */
-  function reopenClosedEntry(index: number, { background = false } = {}): TabId {
+  /**
+   * Put closed entry `index` back at its position, selected unless `background`; the caller
+   * checked it can. A Chrome tab comes back as its `opening`, its entry kept until it opens.
+   */
+  function reopenClosedEntry(
+    index: number,
+    { background = false, opening }: { background?: boolean; opening?: string } = {},
+  ): TabId {
     const entry = closed[index];
     const binding = entry.tab.binding;
-    closed = closed.filter((_, position) => position !== index);
+    if (opening === undefined) closed = closed.filter((_, position) => position !== index);
     // A new view has none of the old page's history entries.
     const { entry: _staleEntry, ...reopened } = entry.tab;
     const tab: WorkspaceTab = {
       ...reopened,
+      ...(opening !== undefined ? { place: { kind: "chrome" as const, opening } } : {}),
       id: newTabId(),
       openedBy: "user",
       // Showing a page again is a new view loading the last committed URL.
@@ -1156,18 +1166,29 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     const entry = closed[index];
     if (entry.tab.place.kind !== "chrome") return reopenClosedEntry(index);
     reopeningChrome.add(entry);
-    refreshCanReopen();
-    chromeActions?.reopen(entry, (opened) => {
+    const opening =
+      chromeActions?.reopen(entry, (opened) => {
+        reopeningChrome.delete(entry);
+        const kept = closed.filter((candidate) => candidate !== entry);
+        if (!opened || kept.length === closed.length) {
+          refreshCanReopen();
+          return;
+        }
+        closed = kept;
+        commit();
+      }) ?? null;
+    if (opening === null) {
       reopeningChrome.delete(entry);
-      const kept = closed.filter((candidate) => candidate !== entry);
-      if (!opened || kept.length === closed.length) {
-        refreshCanReopen();
-        return;
-      }
-      closed = kept;
-      commit();
-    });
-    return null;
+      return null;
+    }
+    // A blank tab joins a blank one still opening, which already has its tab.
+    const joined = knownTabs().find(
+      (tab) => tab.place.kind === "chrome" && tab.place.opening === opening,
+    );
+    if (!joined) return reopenClosedEntry(index, { opening });
+    markSelected(joined.id);
+    commit();
+    return joined.id;
   }
 
   function spaceTabOpen(binding: TabBinding | undefined): boolean {

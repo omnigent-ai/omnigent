@@ -3961,10 +3961,15 @@ describe("Chrome browser tabs", () => {
     expect(socket.sentOfType("new_tab")).toEqual([]);
   });
 
-  it("closes the selected tab to the one before it, reopens each at its page, and brings back a tab the host kept", async () => {
+  it("closes the selected tab to the one before it, reopens each at its page and place, and brings back a tab the host kept", async () => {
     renderChrome();
     await chooseChrome();
     report([ONE, TWO, THREE]);
+    // A Files tab after the first, and the third pinned: [three*, one, files, two].
+    await act(async () => {
+      await store().open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+    });
+    act(() => void store().setPinned([chromeTabId("three")!], true));
     await userEvent.click(screen.getByRole("tab", { name: "Second page" }));
     expect(chromePane.props?.pickedTabId).toBe("two");
 
@@ -3974,11 +3979,13 @@ describe("Chrome browser tabs", () => {
       "true",
     );
     expect(chromePane.props?.pickedTabId).toBe("one");
-    await userEvent.click(screen.getByRole("button", { name: "Close Third page" }));
+    await act(async () => {
+      await store().close(chromeTabId("three")!);
+    });
     expect(takeChromeBrowserCloses(sessionId)).toEqual(["two", "three"]);
     report([ONE]);
 
-    // Each Reopen asks for its own tab, before the host answers either.
+    // Each Reopen asks for its own tab, before the host answers either, at its old place.
     act(() => void store().reopenClosed());
     act(() => void store().reopenClosed());
     const requests = takeChromeBrowserNewTabs(sessionId);
@@ -3989,19 +3996,29 @@ describe("Chrome browser tabs", () => {
       shownTabId: "two-again",
       opened: { [requests[0].requestId]: "three-again", [requests[1].requestId]: "two-again" },
     });
+    expect(
+      store()
+        .tabs()
+        .map((tab) => ("place" in tab ? [tab.place, tab.pinned ?? false] : null)),
+    ).toEqual([
+      [{ kind: "chrome", tab: "three-again" }, true],
+      [{ kind: "chrome", tab: "one" }, false],
+      [{ kind: "files" }, false],
+      [{ kind: "chrome", tab: "two-again" }, false],
+    ]);
     expect(screen.getByRole("tab", { name: "Second page" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
     expect(store().snapshot().canReopen).toBe(false);
 
-    await userEvent.click(screen.getByRole("button", { name: "Close Third page" }));
-    expect(takeChromeBrowserCloses(sessionId)).toEqual(["three-again"]);
+    await userEvent.click(screen.getByRole("button", { name: "Close First page" }));
+    expect(takeChromeBrowserCloses(sessionId)).toEqual(["one"]);
     report([ONE, threeAgain, twoAgain], {
       shownTabId: "two-again",
-      failed: { action: "close_tab", tabId: "three-again" },
+      failed: { action: "close_tab", tabId: "one" },
     });
-    expect(chromeTabId("three-again")).toBeDefined();
+    expect(chromeTabId("one")).toBeDefined();
     expect(store().snapshot().canReopen).toBe(false);
   });
 

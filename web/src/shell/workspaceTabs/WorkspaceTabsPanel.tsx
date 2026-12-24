@@ -72,7 +72,6 @@ import {
   deriveChromeRailTabs,
   useChromeBrowserTab,
   type ChromeRailTab,
-  type ChromeNewTabResult,
 } from "@/components/ChromeBrowserPane/useChromeBrowserTab";
 import { SideChatPane } from "@/components/chat/SideChatPane";
 import { Button } from "@/components/ui/button";
@@ -522,20 +521,15 @@ function WorkspaceTabsPanelImpl({
     return true;
   };
 
-  /** Open a Chrome tab, as classic's Open new does; false when nothing was asked of the host. */
-  const openNewChrome = (
-    fromNewTab?: TabId,
-    url?: string,
-    onResult?: (result: ChromeNewTabResult) => void,
-  ): boolean => {
-    if (!chromeAllowed || isChromeBrowserDrawing(conversationId)) return false;
+  /** Open a Chrome tab, as classic's Open new does. */
+  const openNewChrome = (fromNewTab?: TabId) => {
+    if (!chromeAllowed || isChromeBrowserDrawing(conversationId)) return;
     const current = chromeRef.current;
-    if (!current.open && url === undefined && onResult === undefined) {
-      const shown = showChrome(fromNewTab);
-      if (shown) setChromeAddressFocus(true);
-      return shown;
+    if (!current.open) {
+      if (showChrome(fromNewTab)) setChromeAddressFocus(true);
+      return;
     }
-    const joined = url === undefined && current.opening.some((tab) => tab.blank);
+    const joined = current.opening.some((tab) => tab.blank);
     if (!joined && !fromNewTab) {
       const plan = store.planOpen(
         { place: { kind: "chrome", opening: "new" } },
@@ -543,29 +537,25 @@ function WorkspaceTabsPanelImpl({
       );
       if (!plan.ok) {
         toast.error(plan.reason);
-        return false;
+        return;
       }
     }
     let opening = "";
     opening = current.openTab(
-      { url },
-      !joined || onResult
-        ? (result) => {
+      {},
+      joined
+        ? undefined
+        : (result) => {
             if (result.ok) store.settleChromeOpening(opening, result.tabId);
-            else if (result.reason !== "cancelled" && !onResult) {
+            else if (result.reason !== "cancelled") {
               toast.error("Couldn't open the Chrome browser tab.", {
                 id: `chrome-open:${conversationId}`,
               });
             }
-            onResult?.(result);
-          }
-        : undefined,
+          },
     );
     selectChromePlace({ kind: "chrome", opening }, fromNewTab);
-    return true;
   };
-  const openChromeRef = useRef(openNewChrome);
-  openChromeRef.current = openNewChrome;
   const showChromeRef = useRef(showChrome);
   showChromeRef.current = showChrome;
   const chromeSync = useRef({ conversationId: "", waiting: false });
@@ -584,10 +574,12 @@ function WorkspaceTabsPanelImpl({
         else chromeRef.current.setOpen(false);
       },
       reopen: (entry: ClosedTab, done: (opened: boolean) => void) => {
-        const asked = openChromeRef.current(
-          undefined,
-          navigableStartUrl(entry.chromeUrl ?? "") ?? undefined,
+        if (!chromeAllowedRef.current || isChromeBrowserDrawing(conversationId)) return null;
+        let opening = "";
+        opening = chromeRef.current.openTab(
+          { url: navigableStartUrl(entry.chromeUrl ?? "") ?? undefined },
           (result) => {
+            if (result.ok) store.settleChromeOpening(opening, result.tabId);
             done(result.ok);
             if (result.ok) return;
             if (result.reason === "unsupported")
@@ -595,7 +587,7 @@ function WorkspaceTabsPanelImpl({
             else if (result.reason !== "cancelled") toast.error("Couldn't reopen the Chrome tab.");
           },
         );
-        if (!asked) done(false);
+        return opening;
       },
     };
     const releaseChromeActions = store.setChromeActions(actions);
