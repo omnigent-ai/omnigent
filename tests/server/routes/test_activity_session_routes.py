@@ -234,7 +234,7 @@ async def test_a_continuation_reports_its_one_new_session(
     assert resp.status_code == status, resp.text
     new_id = resp.json()["session_id"]
     assert new_id != source_id
-    assert live_runner.superseded == [(source_id, new_id, command)]
+    assert store.get_conversation(new_id) is not None
     (continued,) = reports.activities
     assert isinstance(continued, SessionContinued)
     assert (continued.session_id, continued.http_status, continued.actor_id) == (

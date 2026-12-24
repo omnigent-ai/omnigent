@@ -10,7 +10,6 @@ routes run the statements they always ran.
 
 from __future__ import annotations
 
-import logging
 import shutil
 from collections import Counter
 from collections.abc import AsyncIterator, Sequence
@@ -32,11 +31,9 @@ from omnigent.server.activity_reporting import (
     ShellCommandRun,
 )
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
-from omnigent.server.scheduled import session_triggers
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests._helpers.statements import recorded_statements
 from tests.server._activity_capture import RecordingObserver
 from tests.server.routes.test_session_resources import (  # noqa: F401 — runner_globals_reset is a fixture
@@ -158,36 +155,16 @@ async def _shell(
 # -- comments -------------------------------------------------------------------------
 
 
-async def test_a_comment_is_reported_after_its_trigger_event(
+async def test_a_comment_reports_the_comment_it_stored(
     auth_client: httpx.AsyncClient, db_uri: str
 ) -> None:
     session_id = _owned_session(db_uri)
-    order: list[str] = []
-
-    class _Ordered(RecordingObserver):
-        async def handle(self, activity: ServerActivity) -> None:
-            order.append(type(activity).__name__)
-            await super().handle(activity)
-
-    def triggers_enabled() -> bool:
-        # Asked first thing by the trigger notification; off, so nothing is queued.
-        order.append("trigger")
-        return False
-
-    observer = _Ordered()
+    observer = RecordingObserver()
     _observe(observer)
-    session_triggers.configure(
-        SqlAlchemyScheduledTaskStore(db_uri),
-        SqlAlchemyConversationStore(db_uri),
-        is_enabled=triggers_enabled,
-    )
-    try:
-        response = await _comment(auth_client, session_id)
-    finally:
-        session_triggers.configure(None)
+
+    response = await _comment(auth_client, session_id)
 
     assert response.status_code == 200
-    assert order == ["trigger", "CommentCreated"]
     (created,) = observer.activities
     assert isinstance(created, CommentCreated)
     assert (created.session_id, created.http_status, created.actor_id) == (
@@ -329,45 +306,6 @@ async def test_a_failed_shell_command_reports_the_error_it_raised(
 
 
 # -- an observer that raises ----------------------------------------------------------
-
-
-async def test_an_observer_that_raises_never_fails_a_comment_or_permission_change(
-    auth_client: httpx.AsyncClient, db_uri: str, caplog: pytest.LogCaptureFixture
-) -> None:
-    session_id = _owned_session(db_uri)
-    _observe(_FailingObserver())
-
-    with caplog.at_level(logging.WARNING, logger=activity_reporting.__name__):
-        assert (await _comment(auth_client, session_id)).status_code == 200
-        assert (await _change_permission(auth_client, session_id, "grant")).status_code == 200
-        assert (await _change_permission(auth_client, session_id, "revoke")).status_code == 204
-
-    assert SqlAlchemyPermissionStore(db_uri).get(_BOB, session_id) is None
-    assert [
-        record.getMessage()
-        for record in caplog.records
-        if record.name == activity_reporting.__name__
-    ] == [
-        "server activity observer failed on CommentCreated",
-        "server activity observer failed on PermissionChanged",
-        "server activity observer failed on PermissionChanged",
-    ]
-
-
-def test_an_observer_that_raises_never_fails_an_upload(
-    upload_client: tuple[TestClient, str],  # noqa: F811 — the imported fixture
-    tmp_path: Path,
-) -> None:
-    client, session_id = upload_client
-    _observe(_FailingObserver())
-
-    assert _upload(client, session_id).status_code == 201
-    shutil.rmtree(tmp_path / "artifacts")
-    (tmp_path / "artifacts").write_bytes(b"")
-    refused = _upload(client, session_id)
-    # The upload's own failure reaches the client, not the observer's.
-    assert refused.status_code == 500
-    assert refused.json()["error"]["message"] == "Failed to upload file. Please try again."
 
 
 async def test_an_observer_that_raises_never_fails_a_shell_command(

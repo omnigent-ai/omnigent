@@ -267,11 +267,21 @@ class RelayStreamObserver(Protocol):
     """
 
     def saw(self, evt_type: str, event: Mapping[str, Any]) -> None:
-        """An event as the relay first reads it."""
+        """An event the relay read, before it handles the event's type.
+
+        The relay finishes some events before this point, and those aren't shown:
+        session statuses, heartbeats, native turn signals, the failure of one
+        queued input, and output from a runner the session stopped.
+        """
         ...
 
     def delivered(self, evt_type: str, event: Mapping[str, Any]) -> None:
-        """An event the relay goes on to publish."""
+        """An event the relay goes on to publish as it read it.
+
+        Not shown: events the relay publishes on their own path first (streamed
+        deltas that carry no item, a terminal-pending status, a model-routing
+        decision), and a failed response it drops.
+        """
         ...
 
     async def turn_ended(self, event: Mapping[str, Any], *, response_id: object) -> None:

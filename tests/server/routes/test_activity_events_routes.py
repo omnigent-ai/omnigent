@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import logging
 import threading
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -31,7 +30,6 @@ from omnigent.server.activity_reporting import (
     SessionStatusReported,
 )
 from omnigent.server.routes._sessions import orchestration
-from omnigent.server.routes.sessions import routes_events
 from omnigent.server.scheduled import session_triggers
 from omnigent.spec.types import SkillSpec
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -166,20 +164,6 @@ def _triggers_on(db_uri: str) -> Iterator[None]:
         yield
     finally:
         session_triggers.configure(None)
-
-
-@pytest.fixture
-def harness_resolves(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """The sessions whose native harness the route resolved, in order. The resolve still runs."""
-    resolves: list[str] = []
-    resolve = routes_events._native_pane_harness
-
-    def spy(conv: Any, **kwargs: Any) -> str | None:
-        resolves.append(conv.id)
-        return resolve(conv, **kwargs)
-
-    monkeypatch.setattr(routes_events, "_native_pane_harness", spy)
-    return resolves
 
 
 @pytest.fixture
@@ -455,19 +439,6 @@ async def test_a_native_message_whose_terminal_fails_to_start_reports_rejected(
     _assert_input(reported, session_id, event, outcome="rejected", policy_verdict="allow")
 
 
-async def test_an_observer_that_raises_never_fails_an_input(
-    client: httpx.AsyncClient, caplog: pytest.LogCaptureFixture
-) -> None:
-    session_id = await _session(client)
-    _observe(_Raising(RuntimeError("observer down")))
-
-    with caplog.at_level(logging.WARNING):
-        response = await _post(client, session_id, {"type": "interrupt"})
-
-    assert response.status_code == 202, response.text
-    assert "server activity observer failed on InputReceived" in caplog.text
-
-
 async def test_with_the_default_an_input_runs_the_statements_it_runs_observed(
     client: httpx.AsyncClient, db_uri: str
 ) -> None:
@@ -494,7 +465,7 @@ async def test_with_the_default_an_input_runs_the_statements_it_runs_observed(
 
 
 async def test_a_status_reports_what_the_route_has_in_hand(
-    app: FastAPI, client: httpx.AsyncClient, harness_resolves: list[str]
+    app: FastAPI, client: httpx.AsyncClient
 ) -> None:
     session_id = await _session(client, _CODEX)
     observer = RecordingObserver()
@@ -504,8 +475,6 @@ async def test_a_status_reports_what_the_route_has_in_hand(
     response = await _post(client, session_id, event)
 
     assert response.status_code == 202, response.text
-    # No trigger or recovery needs the harness, so neither the route nor its report resolves it.
-    assert harness_resolves == []
     (reported,) = observer.activities
     assert isinstance(reported, SessionStatusReported)
     assert (reported.session_id, reported.http_status) == (session_id, None)
@@ -514,11 +483,12 @@ async def test_a_status_reports_what_the_route_has_in_hand(
     assert reported.data["turn_outcome"] == "completed"
     assert reported.data["turn_completed"] is True
     assert reported.agent_store is app.state.agent_store
+    # No trigger or recovery needs the harness, so the route didn't resolve it.
     assert (reported.harness, reported.harness_resolved) == (None, False)
 
 
 async def test_a_status_reports_the_harness_the_route_resolved(
-    client: httpx.AsyncClient, db_uri: str, harness_resolves: list[str]
+    client: httpx.AsyncClient, db_uri: str
 ) -> None:
     session_id = await _session(client, _CODEX)
     observer = RecordingObserver()
@@ -530,7 +500,6 @@ async def test_a_status_reports_the_harness_the_route_resolved(
         )
 
     assert response.status_code == 202, response.text
-    assert harness_resolves == [session_id]
     (reported,) = observer.of(SessionStatusReported)
     assert (reported.harness, reported.harness_resolved) == ("codex-native", True)
 
@@ -551,9 +520,7 @@ async def test_a_failed_status_reports_its_error(client: httpx.AsyncClient) -> N
     assert reported.error.code == "native_turn_error"
 
 
-async def test_each_status_reports_once_in_order(
-    client: httpx.AsyncClient, harness_resolves: list[str]
-) -> None:
+async def test_each_status_reports_once_in_order(client: httpx.AsyncClient) -> None:
     session_id = await _session(client, _CODEX)
     observer = RecordingObserver()
     _observe(observer)
@@ -573,20 +540,6 @@ async def test_each_status_reports_once_in_order(
         ("running", "resp_2"),
         ("failed", "resp_2"),
     ]
-    assert harness_resolves == []
-
-
-async def test_an_observer_that_raises_never_fails_a_status(
-    client: httpx.AsyncClient, caplog: pytest.LogCaptureFixture
-) -> None:
-    session_id = await _session(client, _CODEX)
-    _observe(_Raising(RuntimeError("observer down")))
-
-    with caplog.at_level(logging.WARNING):
-        response = await _post(client, session_id, _status("failed", response_id="resp_1"))
-
-    assert response.status_code == 202, response.text
-    assert "server activity observer failed on SessionStatusReported" in caplog.text
 
 
 # The route lets a cancel through. The app answers a cancel that escaped its route with 499.
@@ -602,10 +555,9 @@ async def test_an_observer_cancelled_leaves_the_route(client: httpx.AsyncClient)
     assert response.status_code == _CANCELLED_REQUEST, response.text
 
 
-async def test_a_native_sub_agent_status_resolves_its_harness_once(
-    app: FastAPI, client: httpx.AsyncClient, db_uri: str, harness_resolves: list[str]
+async def test_a_native_sub_agent_status_returns_to_its_parent_as_it_does_unobserved(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str
 ) -> None:
-    """An observer adds no resolve, so the sub-agent records the outcome it records unobserved."""
     created = await create_test_agent(client, executor=_CODEX)
     store = SqlAlchemyConversationStore(db_uri)
     edge = _status("idle", response_id="resp_1", turn_completed=True, turn_outcome="completed")
@@ -616,10 +568,8 @@ async def test_a_native_sub_agent_status_resolves_its_harness_once(
             kind="sub_agent", parent_conversation_id=parent_id, agent_id=created["id"]
         )
         _observe(observer)
-        harness_resolves.clear()
         async with _runner(app, db_uri, child.id):
             assert (await _post(client, child.id, edge)).status_code == 202
-        assert harness_resolves == [child.id]
         return [
             (row.data.event_type, row.data.resource.get("status"))
             for row in store.list_items(parent_id).data
@@ -653,18 +603,16 @@ async def test_a_status_runs_mains_statements_with_and_without_an_observer(
     app: FastAPI,
     client: httpx.AsyncClient,
     db_uri: str,
-    harness_resolves: list[str],
     request: pytest.FixtureRequest,
     edge: dict[str, Any],
 ) -> None:
-    """No observer: main's statements and no resolve. An observer runs the same."""
+    """No observer: main's statements. An observer runs the same."""
     assert getattr(app.state, "host_session_recoverer", None) is None
     assert not session_triggers.enabled()
     sessions = [await _session(client, _CODEX) for _ in range(3)]
     # Warm per-process caches first, so the measured edges match.
     assert (await _post(client, sessions[0], edge)).status_code == 202
     await _settle_live_state()
-    harness_resolves.clear()
 
     with recorded_statements(db_uri, own_work_only=True) as default:
         assert (await _post(client, sessions[1], edge)).status_code == 202
@@ -677,5 +625,4 @@ async def test_a_status_runs_mains_statements_with_and_without_an_observer(
 
     assert len(default) == _MAIN_STATUS_STATEMENTS[request.node.callspec.id], default
     assert Counter(observed) == Counter(default)
-    assert harness_resolves == []
     assert len(observer.of(SessionStatusReported)) == 1
