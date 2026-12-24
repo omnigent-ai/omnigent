@@ -28,7 +28,12 @@ from omnigent.entities import (
     StoredFile,
 )
 from omnigent.errors import SESSION_AGENT_BUNDLE_MISSING_MESSAGE, OmnigentError
-from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
+from omnigent.server.agent_session_scope import AgentSessionScope
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -37,6 +42,7 @@ from omnigent.server.auth import (
     AuthProvider,
     UnifiedAuthProvider,
 )
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import (
     MANAGED_REPO_LABEL_KEY,
     REQUESTED_HOST_ID_LABEL_KEY,
@@ -183,7 +189,9 @@ class _ConversationStore:
         if conv is not None:
             conv.labels.update(updates)
 
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         """
         Return the conversation or None.
 
@@ -1208,7 +1216,7 @@ async def test_runnerless_side_chat_preserves_source_workspace_requirement(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("project_state", ["none", "missing", "owned", "missing-human"])
+@pytest.mark.parametrize("project_state", ["none", "missing", "owned", "scoped-missing"])
 async def test_fork_session_happy_path(
     monkeypatch: pytest.MonkeyPatch, project_state: str, db_uri: str
 ) -> None:
@@ -1242,22 +1250,18 @@ async def test_fork_session_happy_path(
             ),
         }
     )
-    from types import SimpleNamespace
-    from unittest.mock import Mock
-
-    from omnigent.server.feature_flags import resolve_feature_flags
-
-    scope_project = "e" * 32 if project_state in {"missing", "owned"} else None
-    if project_state == "missing-human":
-        conv.project_id = "e" * 32
+    scope_project = "e" * 32 if project_state != "none" else None
+    conv.project_id = scope_project
     projects = SqlAlchemyProjectStore(db_uri) if project_state == "owned" else None
     if projects is not None:
         projects.create("e" * 32, "Owned project", None)
     app = _build_app(conv_store, agent_store=agent_store, project_store=projects)
-    if scope_project:
+    if project_state == "scoped-missing":
+        conv.runner_id = token_bound_runner_id("local-token")
         app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
-        app.state.agent_session_scope = SimpleNamespace(
-            project_for_create=Mock(return_value=scope_project)
+        app.state.runner_tunnel_tokens = None
+        app.state.agent_session_scope = AgentSessionScope(
+            conv_store, permission_store=None, auth_provider=None
         )
     client = TestClient(app)
     original_resolver = create_validation.resolve_project_session_create
@@ -1273,13 +1277,18 @@ async def test_fork_session_happy_path(
     resp = client.post(
         "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
         json={"title": "My Fork"},
-        headers={RUNNER_TUNNEL_TOKEN_HEADER: "local-token"} if scope_project else {},
+        headers={
+            ORCHESTRATION_SOURCE_HEADER: conv.id,
+            RUNNER_TUNNEL_TOKEN_HEADER: "local-token",
+        }
+        if project_state == "scoped-missing"
+        else {},
     )
 
-    if project_state == "missing":
+    if project_state == "scoped-missing":
         assert resp.status_code == 404, resp.text
+        assert chokepoint_calls == 1
         assert not conv_store.fork_calls
-        app.state.agent_session_scope.project_for_create.assert_called_once()
         return
 
     assert resp.status_code == 201, f"Expected 201 Created, got {resp.status_code}: {resp.text}"
@@ -1305,8 +1314,6 @@ async def test_fork_session_happy_path(
     assert body["title"] == "My Fork"
     assert chokepoint_calls == 1
     assert body["project_id"] == (scope_project if project_state == "owned" else None)
-    if scope_project:
-        app.state.agent_session_scope.project_for_create.assert_called_once()
 
     assert len(agent_store.create_calls) == 0, "A fork must not create agent rows"
 
@@ -3238,6 +3245,56 @@ async def test_failed_cross_user_fork_removes_its_copied_bundle() -> None:
     assert resp.status_code == 500, resp.text
     assert len(written) == 1 and not written[0].startswith("30f9aa4d"), written
     assert set(artifacts.blobs) == {original}, "the unused copy must be deleted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("child_proxy", [True, False], ids=["proxy-refused", "no-proxy-copies"])
+async def test_cross_user_fork_inspects_a_child_this_server_cannot_run(
+    child_proxy: bool,
+) -> None:
+    """A child naming a harness this server does not recognize is pruned from the
+    spec the server runs, but a cross-user copy keeps the bundle's original
+    bytes, so the credential-proxy check must still cover that child."""
+    agent_id = "30f9aa4d441e344d3eb273f8cc13e4a5"
+    child: dict[str, Any] = {
+        "name": "child",
+        "executor": {"type": "omnigent", "config": {"harness": "unsupported-harness"}},
+    }
+    if child_proxy:
+        child["os_env"] = {
+            "type": "caller_process",
+            "sandbox": {
+                "type": "linux_bwrap",
+                "egress_rules": ["GET example.test/**"],
+                "credential_proxy": [
+                    {
+                        "type": "https_bearer",
+                        "target": "example.test",
+                        "source": {"env": "TEST_CREDENTIAL"},
+                    }
+                ],
+            },
+        }
+    bundle = build_agent_bundle("orion", sub_agents=[child])
+    artifacts = _ArtifactStore({f"{agent_id}/e70dc208": bundle})
+    client, conv_store = _cross_user_fork(artifact_store=artifacts)
+
+    resp = client.post(
+        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
+        json={},
+        headers={"X-Forwarded-Email": "forker@example.com"},
+    )
+
+    if child_proxy:
+        assert resp.status_code == 403, resp.text
+        assert "Select a different agent" in resp.json()["error"]["message"]
+        assert conv_store.fork_calls == []
+        assert set(artifacts.blobs) == {f"{agent_id}/e70dc208"}
+    else:
+        assert resp.status_code == 201, resp.text
+        call = conv_store.fork_calls[0]
+        assert call["agent_id"] != agent_id
+        assert artifacts.blobs[call["cloned_agent_bundle_location"]] == bundle
 
 
 @pytest.mark.asyncio
