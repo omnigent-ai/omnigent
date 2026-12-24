@@ -222,6 +222,7 @@ describe("parseWorkspaceLink / formatWorkspaceLink", () => {
     ["omnigent://web?url=file%3A%2F%2F%2Fetc%2Fpasswd", "Only http and https"],
     ["omnigent://chrome?url=javascript%3Aalert%281%29", "Only http and https"],
     ["omnigent://chrome?url=file%3A%2F%2F%2Fetc%2Fpasswd", "Only http and https"],
+    ["omnigent://chrome?url=", "isn't valid"],
     ["omnigent://teleport", "no workspace place"],
     ["omnigent://agent/a/b", "at most one ID"],
     ["omnigent://terminal/%E0%A4%A", "percent-encoding"],

@@ -27,26 +27,62 @@ type ChromeOpening =
   | { kind: "request"; key: string; requestId: string; hostId?: string }
   | { kind: "lost"; hostId?: string };
 
-const openingsBySession = new Map<string, Map<TabId, ChromeOpening>>();
-const cancelledBySession = new Map<string, Set<string>>();
-const pendingClosesBySession = new Map<string, Set<string>>();
-const workspaceClosesBySession = new Map<string, Set<string>>();
-const sentClosesBySession = new Map<string, Set<string>>();
-let queuedLinkOwners = new WeakMap<WorkspaceTabsStore, object>();
+interface SessionChromeState {
+  intents: Map<TabId, ChromeOpening>;
+  cancelledOpenings: Set<string>;
+  pendingCloses: Set<string>;
+  workspaceCloses: Set<string>;
+  sentCloses: Set<string>;
+  hostBindings: Map<TabId, { hostId?: string }>;
+  queuedLinkOwner?: object;
+}
+
+const sessions = new Map<string, SessionChromeState>();
+
+function sessionState(conversationId: string): SessionChromeState {
+  let state = sessions.get(conversationId);
+  if (!state) {
+    state = {
+      intents: new Map(),
+      cancelledOpenings: new Set(),
+      pendingCloses: new Set(),
+      workspaceCloses: new Set(),
+      sentCloses: new Set(),
+      hostBindings: new Map(),
+    };
+    sessions.set(conversationId, state);
+  }
+  return state;
+}
+
+function pruneSession(state: SessionChromeState, store: WorkspaceTabsStore) {
+  for (const [tabId, opening] of state.intents) {
+    const tab = store.findTab(tabId);
+    if (tab?.place.kind !== "chrome") {
+      if (opening.kind === "request") state.cancelledOpenings.add(opening.key);
+      state.intents.delete(tabId);
+    } else if (tab.place.tab !== undefined) {
+      state.intents.delete(tabId);
+    }
+  }
+  for (const [tabId, binding] of state.hostBindings) {
+    const tab = store.findTab(tabId);
+    if (tab?.place.kind !== "chrome") state.hostBindings.delete(tabId);
+    else if (tab.place.tab !== undefined) binding.hostId = tab.place.tab;
+  }
+}
+
+function cancelQueuedOpenings(state: SessionChromeState, cancelOpening: (key: string) => void) {
+  for (const key of state.cancelledOpenings) cancelOpening(key);
+  state.cancelledOpenings.clear();
+}
 
 function forgetOpening(conversationId: string, tabId: TabId) {
-  const openings = openingsBySession.get(conversationId);
-  openings?.delete(tabId);
-  if (openings?.size === 0) openingsBySession.delete(conversationId);
+  sessions.get(conversationId)?.intents.delete(tabId);
 }
 
 export function resetWorkspaceChromeTabsForTests() {
-  openingsBySession.clear();
-  cancelledBySession.clear();
-  pendingClosesBySession.clear();
-  workspaceClosesBySession.clear();
-  sentClosesBySession.clear();
-  queuedLinkOwners = new WeakMap();
+  sessions.clear();
 }
 
 interface ChromeWorkspaceOptions {
@@ -87,18 +123,7 @@ export function useWorkspaceChromeTabs({
   const live = useRef({ allowed, drawing, onReveal, conversationId });
   live.current = { allowed, drawing, onReveal, conversationId };
   const chromeTabs = useMemo(() => tabs.filter((tab) => tab.place.kind === "chrome"), [tabs]);
-  const hostBindings = useMemo(
-    () => ({ conversationId, tabs: new Map<TabId, string>() }),
-    [conversationId],
-  );
-  useEffect(() => {
-    if (!allowed) return;
-    for (const tab of chromeTabs) {
-      if (tab.place.kind === "chrome" && tab.place.tab !== undefined) {
-        hostBindings.tabs.set(tab.id, tab.place.tab);
-      }
-    }
-  }, [allowed, chromeTabs, hostBindings]);
+  const requestRestored = useRef<(tabId: TabId, url?: string) => void>(() => {});
   const selected = chromeTabs.find((tab) => tab.id === selectedTabId);
   const lastSelection = useRef<{ workspace: TabId | null; host: string | undefined }>({
     workspace: null,
@@ -124,33 +149,51 @@ export function useWorkspaceChromeTabs({
 
   const onTabsChange = useCallback(
     (report: ChromeBrowserTabsReport) => {
+      const existing = sessions.get(conversationId);
+      if (existing) pruneSession(existing, store);
       if (!live.current.allowed || live.current.conversationId !== conversationId) return;
-      for (const [tabId, opening] of openingsBySession.get(conversationId) ?? []) {
+      const state = existing ?? sessionState(conversationId);
+      cancelQueuedOpenings(state, cancelOpening);
+      for (const [tabId, opening] of state.intents) {
         if (opening.kind !== "request") continue;
         opening.hostId = report.requests.opened[opening.requestId] ?? opening.hostId;
-        if (opening.hostId !== undefined) hostBindings.tabs.set(tabId, opening.hostId);
+        const binding = state.hostBindings.get(tabId);
+        if (binding && opening.hostId !== undefined) binding.hostId = opening.hostId;
       }
       if (report.tabControls) {
-        const pending = pendingClosesBySession.get(conversationId);
-        for (const tabId of pending ?? []) {
+        for (const tabId of state.pendingCloses) {
           if (
             !report.tabs.some((tab) => tab.id === tabId) ||
             (report.failed?.action === "close_tab" && report.failed.tabId === tabId)
           ) {
-            pending?.delete(tabId);
-            sentClosesBySession.get(conversationId)?.delete(tabId);
+            state.pendingCloses.delete(tabId);
+            state.sentCloses.delete(tabId);
           }
         }
-        if (pending?.size === 0) {
-          pendingClosesBySession.delete(conversationId);
-          sentClosesBySession.delete(conversationId);
-        }
+      }
+      const restored = store
+        .tabs()
+        .filter(
+          (tab): tab is WorkspaceTab =>
+            "place" in tab &&
+            tab.place.kind === "chrome" &&
+            tab.place.tab === undefined &&
+            !state.intents.has(tab.id),
+        );
+      if (!report.tabControls) {
+        const attached = restored.find((tab) => tab.id === store.selectedTabId()) ?? restored[0];
+        if (attached) state.intents.set(attached.id, { kind: "attach" });
       }
       setLegacySession(report.tabControls ? null : conversationId);
       setListedSession(report.tabControls ? conversationId : null);
       applyReport(report);
+      if (report.tabControls) {
+        for (const tab of restored) {
+          if (tab.place.kind === "chrome") requestRestored.current(tab.id, tab.place.url);
+        }
+      }
     },
-    [applyReport, conversationId, hostBindings],
+    [applyReport, cancelOpening, conversationId, store],
   );
 
   useEffect(() => {
@@ -159,73 +202,67 @@ export function useWorkspaceChromeTabs({
       setLegacySession(null);
       return;
     }
-    const cancelled = cancelledBySession.get(conversationId);
-    cancelledBySession.delete(conversationId);
-    for (const key of cancelled ?? []) cancelOpening(key);
-    const pending = pendingClosesBySession.get(conversationId);
-    if (pending?.size) {
-      const sent = sentClosesBySession.get(conversationId) ?? new Set<string>();
-      sentClosesBySession.set(conversationId, sent);
-      for (const tabId of pending) {
-        if (sent.has(tabId)) continue;
-        sent.add(tabId);
-        closeChrome(tabId);
-      }
+    const state = sessions.get(conversationId);
+    if (!state) return;
+    cancelQueuedOpenings(state, cancelOpening);
+    for (const tabId of state.pendingCloses) {
+      if (state.sentCloses.has(tabId)) continue;
+      state.sentCloses.add(tabId);
+      closeChrome(tabId);
     }
   }, [allowed, cancelOpening, closeChrome, conversationId]);
 
   useEffect(() => {
-    if (!allowed || chromeTabs.length === 0 || listedSession !== conversationId) return;
-    const openings = openingsBySession.get(conversationId);
+    const state = sessions.get(conversationId);
+    if (state) pruneSession(state, store);
+    if (!allowed || !state) return;
+    cancelQueuedOpenings(state, cancelOpening);
+    if (chromeTabs.length === 0 || listedSession !== conversationId) return;
     if (
-      [...(openings?.values() ?? [])].some(
+      [...state.intents.values()].some(
         (opening) => opening.kind === "attach" && opening.provisional,
       )
     )
       return;
-    const pending = pendingClosesBySession.get(conversationId);
     const failed = store.reconcileChromeTabs(
-      chrome.tabs?.filter((tab) => !pending?.has(tab.id)),
-      [...(openings ?? [])].map(([tabId, opening]) => ({
+      chrome.tabs?.filter((tab) => !state.pendingCloses.has(tab.id)),
+      [...state.intents].map(([tabId, opening]) => ({
         tabId,
         kind: opening.kind,
         ...(opening.kind !== "attach" ? { hostId: opening.hostId } : {}),
       })),
       chrome.shownTabId,
-      workspaceClosesBySession.get(conversationId),
+      state.workspaceCloses,
     );
     for (const tabId of failed) {
-      forgetOpening(conversationId, tabId);
+      state.intents.delete(tabId);
       toast.error("Couldn't open the Chrome browser tab.");
     }
     for (const tab of store.tabs()) {
       if ("place" in tab && tab.place.kind === "chrome" && tab.place.tab !== undefined) {
-        hostBindings.tabs.set(tab.id, tab.place.tab);
-        forgetOpening(conversationId, tab.id);
+        const binding = state.hostBindings.get(tab.id);
+        if (binding) binding.hostId = tab.place.tab;
+        state.intents.delete(tab.id);
       }
-    }
-    for (const tabId of openingsBySession.get(conversationId)?.keys() ?? []) {
-      if (!store.findTab(tabId)) forgetOpening(conversationId, tabId);
     }
   }, [
     allowed,
+    cancelOpening,
     chrome.tabs,
     chrome.shownTabId,
-    chromeTabs.length,
+    chromeTabs,
     conversationId,
-    hostBindings,
     listedSession,
     store,
   ]);
 
   useEffect(() => {
-    const closing = workspaceClosesBySession.get(conversationId);
+    const closing = sessions.get(conversationId)?.workspaceCloses;
     for (const hostId of closing ?? []) {
       if (!chromeTabs.some((tab) => tab.place.kind === "chrome" && tab.place.tab === hostId)) {
         closing?.delete(hostId);
       }
     }
-    if (closing?.size === 0) workspaceClosesBySession.delete(conversationId);
   }, [chromeTabs, conversationId]);
 
   useEffect(() => {
@@ -241,7 +278,7 @@ export function useWorkspaceChromeTabs({
       setOpen(true);
       if (host !== undefined) select(host);
       else {
-        const opening = openingsBySession.get(conversationId)?.get(selected.id);
+        const opening = sessions.get(conversationId)?.intents.get(selected.id);
         if (opening?.kind === "request") selectOpening(opening.key);
       }
       return;
@@ -280,7 +317,7 @@ export function useWorkspaceChromeTabs({
           return;
         }
         if (result.ok || result.reason === "cancelled") return;
-        const openings = openingsBySession.get(conversationId);
+        const openings = sessions.get(conversationId)?.intents;
         const intent = openings?.get(tabId);
         if (result.lost && intent?.kind === "request") {
           openings?.set(tabId, { kind: "lost", hostId: intent.hostId });
@@ -292,7 +329,7 @@ export function useWorkspaceChromeTabs({
         toast.error("Couldn't open the Chrome browser tab.");
       };
       const opening = openTab({ url: startUrl, distinct }, settle);
-      const openings = openingsBySession.get(conversationId) ?? new Map<TabId, ChromeOpening>();
+      const openings = sessionState(conversationId).intents;
       const joined = [...openings].find(
         ([, existing]) => existing.kind === "request" && existing.key === opening.key,
       );
@@ -301,7 +338,6 @@ export function useWorkspaceChromeTabs({
         store.select(joined[0]);
       } else {
         openings.set(tabId, { kind: "request", ...opening });
-        openingsBySession.set(conversationId, openings);
       }
       initialized = true;
       if (earlyResult) settle(earlyResult);
@@ -313,19 +349,7 @@ export function useWorkspaceChromeTabs({
     [conversationId, openTab, store],
   );
 
-  // A pending tab without an in-memory request must ask the host again after reload.
-  useEffect(() => {
-    if (!allowed) return;
-    for (const tab of chromeTabs) {
-      if (
-        tab.place.kind === "chrome" &&
-        tab.place.tab === undefined &&
-        !openingsBySession.get(conversationId)?.has(tab.id)
-      ) {
-        requestTab(tab.id, tab.place.url, true);
-      }
-    }
-  }, [allowed, chromeTabs, conversationId, requestTab, store]);
+  requestRestored.current = (tabId, url) => requestTab(tabId, url, true);
 
   const open = (fromNewTab?: TabId, onFailure?: () => void) => {
     if (!allowed || drawing) {
@@ -338,17 +362,19 @@ export function useWorkspaceChromeTabs({
         return;
       }
       if (!live.current.allowed || live.current.conversationId !== conversationId) {
+        forgetOpening(conversationId, tabId);
         store.removeChromeTab(tabId);
         onFailure?.();
         return;
       }
       const tab = store.findTab(tabId);
       if (tab?.place.kind !== "chrome") {
+        forgetOpening(conversationId, tabId);
         onFailure?.();
         return;
       }
       if (tab.place.tab === undefined) {
-        const openings = openingsBySession.get(conversationId) ?? new Map<TabId, ChromeOpening>();
+        const openings = sessionState(conversationId).intents;
         const intent = openings.get(tabId);
         const alreadyOpen = store
           .tabs()
@@ -358,7 +384,6 @@ export function useWorkspaceChromeTabs({
           requestTab(tabId, undefined, false, true);
         } else if (!intent || intent.kind === "attach") {
           openings.set(tabId, { kind: "attach" });
-          openingsBySession.set(conversationId, openings);
           chrome.setOpen(true);
           setFocusTab(tabId);
         }
@@ -377,13 +402,11 @@ export function useWorkspaceChromeTabs({
       const launchedId =
         launchedTab?.place.kind === "chrome" && !before.has(launchedTab.id) ? launchedTab.id : null;
       if (launchedId !== null) {
-        const openings = openingsBySession.get(conversationId) ?? new Map<TabId, ChromeOpening>();
-        openings.set(launchedId, { kind: "attach", provisional: true });
-        openingsBySession.set(conversationId, openings);
+        sessionState(conversationId).intents.set(launchedId, { kind: "attach", provisional: true });
       }
       const fail = () => {
         const intent =
-          launchedId === null ? undefined : openingsBySession.get(conversationId)?.get(launchedId);
+          launchedId === null ? undefined : sessions.get(conversationId)?.intents.get(launchedId);
         if (launchedId !== null && intent?.kind === "attach" && intent.provisional) {
           forgetOpening(conversationId, launchedId);
           store.removeChromeTab(launchedId);
@@ -415,38 +438,38 @@ export function useWorkspaceChromeTabs({
 
   const release = (tab: WorkspaceTab) => {
     if (tab.place.kind !== "chrome") return undefined;
-    const bindings = hostBindings.tabs;
-    const originalPlace = tab.place;
+    const state = sessionState(conversationId);
+    const initialOpening = state.intents.get(tab.id);
+    const initialPlace = store.findTab(tab.id)?.place;
+    const binding = state.hostBindings.get(tab.id) ?? {
+      hostId:
+        tab.place.tab ?? (initialOpening?.kind === "request" ? initialOpening.hostId : undefined),
+    };
+    if (initialPlace?.kind === "chrome" && initialPlace.tab !== undefined) {
+      binding.hostId = initialPlace.tab;
+    }
+    state.hostBindings.set(tab.id, binding);
     return async () => {
       const current = store.findTab(tab.id)?.place;
-      const opening = openingsBySession.get(conversationId)?.get(tab.id);
-      const hostId =
-        (current?.kind === "chrome" ? current.tab : undefined) ??
-        bindings.get(tab.id) ??
-        originalPlace.tab;
-      bindings.delete(tab.id);
-      forgetOpening(conversationId, tab.id);
+      const opening = state.intents.get(tab.id);
+      const hostId = (current?.kind === "chrome" ? current.tab : undefined) ?? binding.hostId;
+      state.hostBindings.delete(tab.id);
+      state.intents.delete(tab.id);
       if (!live.current.allowed || live.current.conversationId !== conversationId) {
         if (hostId !== undefined) {
-          const pending = pendingClosesBySession.get(conversationId) ?? new Set<string>();
-          pending.add(hostId);
-          pendingClosesBySession.set(conversationId, pending);
+          state.pendingCloses.add(hostId);
           const saved = readSessionWorkspaceState(conversationId);
           writeSessionWorkspaceState(conversationId, {
             closingChromeBrowserTabs: [...(saved.closingChromeBrowserTabs ?? []), hostId],
           });
         } else if (opening?.kind === "request") {
-          const cancelled = cancelledBySession.get(conversationId) ?? new Set<string>();
-          cancelled.add(opening.key);
-          cancelledBySession.set(conversationId, cancelled);
+          state.cancelledOpenings.add(opening.key);
         }
         return true;
       }
       if (hostId !== undefined) {
         if (current?.kind === "chrome") {
-          const closing = workspaceClosesBySession.get(conversationId) ?? new Set<string>();
-          closing.add(hostId);
-          workspaceClosesBySession.set(conversationId, closing);
+          state.workspaceCloses.add(hostId);
         }
         closeChrome(hostId, { whileShown: tab.id === store.selectedTabId() });
       } else if (opening?.kind === "request") {
@@ -472,14 +495,15 @@ export function useWorkspaceChromeTabs({
       const tab =
         candidates.find((candidate) => candidate.id === store.selectedTabId()) ?? candidates[0];
       if (!tab) {
+        const state = sessionState(conversationId);
         const queued = {};
         if (url !== null) {
-          queuedLinkOwners.set(store, queued);
+          state.queuedLinkOwner = queued;
           queueChromeBrowserLink(conversationId, url);
         }
         openRef.current(undefined, () => {
-          if (url !== null && queuedLinkOwners.get(store) === queued) {
-            queuedLinkOwners.delete(store);
+          if (url !== null && sessions.get(conversationId)?.queuedLinkOwner === queued) {
+            delete state.queuedLinkOwner;
             takeChromeBrowserLink(conversationId);
           }
         });
@@ -487,7 +511,7 @@ export function useWorkspaceChromeTabs({
       }
       if (!store.select(tab.id)) return false;
       if (url !== null) {
-        queuedLinkOwners.set(store, {});
+        sessionState(conversationId).queuedLinkOwner = {};
         queueChromeBrowserLink(conversationId, url);
       }
       live.current.onReveal?.();
@@ -496,17 +520,17 @@ export function useWorkspaceChromeTabs({
   }, [conversationId, store, takesLinks]);
 
   const selectedIntent = selected
-    ? openingsBySession.get(conversationId)?.get(selected.id)
+    ? sessions.get(conversationId)?.intents.get(selected.id)
     : undefined;
   const attachCanShow =
     selectedIntent?.kind === "attach" &&
     !selectedIntent.provisional &&
     !chromeTabs.some((tab) => tab.id !== selected?.id);
+  // An older host shows one page for every Chrome tab, so none waits for its own.
   const waitingForTab =
     selected?.place.kind === "chrome" &&
-    (selected.place.tab === undefined
-      ? !attachCanShow
-      : legacySession !== conversationId && chrome.shownTabId !== selected.place.tab);
+    legacySession !== conversationId &&
+    (selected.place.tab === undefined ? !attachCanShow : chrome.shownTabId !== selected.place.tab);
 
   return {
     chrome,

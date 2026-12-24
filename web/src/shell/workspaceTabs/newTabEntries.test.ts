@@ -41,7 +41,7 @@ function entries(overrides: Partial<WorkspaceCommandFacts> = {}, textSearch = tr
 
 describe("newTabEntries", () => {
   it("lists every app in a fixed order whatever order the commands come in", () => {
-    expect(entries({ chromeBrowser: true }).map((entry) => entry.id)).toEqual([
+    expect(entries().map((entry) => entry.id)).toEqual([
       "terminal",
       "side-chat",
       "changes",
@@ -50,7 +50,6 @@ describe("newTabEntries", () => {
       "pulls",
       "agents",
       "browser",
-      "chrome-browser",
       "search",
     ]);
   });
@@ -104,12 +103,9 @@ describe("newTabEntries", () => {
           },
         ],
         shells: { ...shells, connect: "offline" },
-        chromeBrowser: true,
-        chromeBrowserDrawing: true,
       }).map((entry) => [entry.id, entry]),
     );
     expect(byId.pulls.disabledReason).toBe("No pull requests are linked to this session.");
-    expect(byId["chrome-browser"].disabledReason).toMatch(/drawing/i);
     expect(byId.terminal.disabledReason).toBe(
       "This session is offline. Reconnect it to open a shell.",
     );

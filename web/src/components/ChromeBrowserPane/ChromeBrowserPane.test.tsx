@@ -8,6 +8,7 @@ import { clearHostKeyless, setSessionHost } from "@/lib/sessionHost";
 import { queueChromeBrowserLink } from "@/lib/chromeBrowserLinks";
 import { settingsRouteTable } from "@/test/settingsPageRoutes";
 import { ChromeBrowserPane, type ChromeBrowserPaneProps } from "./ChromeBrowserPane";
+import { FakeChromeWebSocket as FakeWebSocket } from "./FakeChromeWebSocket.testHelper";
 import {
   queueChromeBrowserNewTab,
   queueChromeBrowserClose,
@@ -75,54 +76,6 @@ vi.mock("@/lib/host", async (importOriginal) => ({
   isDatabricksWorkspace: vi.fn(() => false),
   isHostRoutingEnabled: vi.fn(() => false),
 }));
-
-class FakeWebSocket {
-  static readonly OPEN = 1;
-  static instances: FakeWebSocket[] = [];
-  readyState = FakeWebSocket.OPEN;
-  binaryType = "blob";
-  sent: Record<string, unknown>[] = [];
-  readonly url: string;
-  private listeners = new Map<string, ((event: unknown) => void)[]>();
-
-  constructor(url: string) {
-    this.url = url;
-    FakeWebSocket.instances.push(this);
-  }
-
-  addEventListener(type: string, listener: (event: unknown) => void) {
-    this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
-  }
-
-  send(data: string) {
-    this.sent.push(JSON.parse(data));
-  }
-
-  close() {
-    this.readyState = 3;
-  }
-
-  receive(data: unknown) {
-    for (const listener of this.listeners.get("message") ?? []) listener({ data });
-  }
-
-  receiveJson(message: unknown) {
-    this.receive(JSON.stringify(message));
-  }
-
-  closed(code: number) {
-    for (const listener of this.listeners.get("close") ?? []) listener({ code });
-  }
-
-  drop(code: number) {
-    this.readyState = 3;
-    for (const listener of this.listeners.get("close") ?? []) listener({ code });
-  }
-
-  sentOfType(type: string) {
-    return this.sent.filter((message) => message.type === type);
-  }
-}
 
 function frame(seq: number, width: number, height: number): ArrayBuffer {
   const header = new TextEncoder().encode(JSON.stringify({ seq, width, height }));
@@ -901,14 +854,19 @@ describe("ChromeBrowserPane", () => {
     expect(screen.queryByRole("status")).toBeNull();
   });
 
-  it.each([false, true])(
-    "keeps offline status and Retry usable while a tab is pending: %s",
-    async (inputBlocked) => {
+  it.each([
+    { inputBlocked: false, initiallyReady: false },
+    { inputBlocked: true, initiallyReady: false },
+    { inputBlocked: false, initiallyReady: true },
+    { inputBlocked: true, initiallyReady: true },
+  ])(
+    "keeps offline status and Retry usable (blocked: $inputBlocked, ready: $initiallyReady)",
+    async ({ inputBlocked, initiallyReady }) => {
       vi.useFakeTimers();
       const view = render(
         <ChromeBrowserPane conversationId="conv_1" inputBlocked={inputBlocked} />,
       );
-      await goLive();
+      if (initiallyReady) await goLive();
       act(() => socket().drop(4503));
       expect(screen.queryByText("Opening Chrome tab…")).toBeNull();
       expect(screen.getByRole("status")).toHaveTextContent("This session isn't running right now.");

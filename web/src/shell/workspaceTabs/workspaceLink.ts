@@ -129,10 +129,10 @@ class Params {
     this.params = new URLSearchParams(query);
   }
 
-  get(name: string): string | null {
+  get(name: string, keepEmpty = false): string | null {
     this.used.add(name);
     const value = this.params.get(name);
-    return value === null || value === "" ? null : value;
+    return !keepEmpty && value === "" ? null : value;
   }
 
   path(name: string): string | undefined {
@@ -247,8 +247,12 @@ function parsePlace(kind: string, id: string | undefined, params: Params): Works
     case "space":
       return id === undefined || id === "" ? { kind } : { kind, id };
     case "chrome": {
-      const url = params.get("url");
-      return { kind, ...(id ? { tab: id } : {}), ...(url ? { url: parseWebUrl(url) } : {}) };
+      const url = params.get("url", true);
+      return {
+        kind,
+        ...(id ? { tab: id } : {}),
+        ...(url !== null ? { url: parseWebUrl(url) } : {}),
+      };
     }
     case "search": {
       noId(kind, id);

@@ -74,9 +74,6 @@ export interface SessionWorkspaceState {
 /** One of the session's Chrome tabs, as the host listed it. */
 export type SavedChromeBrowserTab = ChromeBrowserTab;
 
-// Bounds what a stored Chrome tab list may hold; addresses and titles share Browser pages' limits.
-const MAX_SAVED_CHROME_TABS = 100;
-
 /** A tab's title as saved: Chrome titles an untitled page with its address, kept only if safe. */
 function savedChromeTabTitle(title: string): string {
   const trimmed = title.trim();
@@ -98,7 +95,7 @@ function savedChromeTabTitle(title: string): string {
 function sanitizeSavedChromeBrowserTabs(value: unknown): SavedChromeBrowserTab[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const tabs: SavedChromeBrowserTab[] = [];
-  for (const raw of value.slice(0, MAX_SAVED_CHROME_TABS)) {
+  for (const raw of value.slice(-MAX_WORKSPACE_TABS)) {
     if (typeof raw !== "object" || raw === null) continue;
     const { id, title, url } = raw as Record<string, unknown>;
     if (typeof id !== "string" || id === "" || tabs.some((tab) => tab.id === id)) continue;
@@ -282,7 +279,9 @@ function sanitize(entry: unknown): SessionWorkspaceState {
     state.shownChromeBrowserTab = record.shownChromeBrowserTab;
   }
   if (Array.isArray(record.closingChromeBrowserTabs)) {
-    state.closingChromeBrowserTabs = uniqueIds(record.closingChromeBrowserTabs);
+    state.closingChromeBrowserTabs = uniqueIds(record.closingChromeBrowserTabs).slice(
+      -MAX_WORKSPACE_TABS,
+    );
   }
   if (record.selectedBrowserId === null || typeof record.selectedBrowserId === "string") {
     state.selectedBrowserId = record.selectedBrowserId;

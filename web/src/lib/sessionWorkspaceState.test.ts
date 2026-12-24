@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MAX_WORKSPACE_TABS } from "./workspaceTabLimits";
 import {
   type SessionWorkspaceState,
   readSessionWorkspaceState,
@@ -82,10 +83,32 @@ describe("sessionWorkspaceState", () => {
       shownChromeBrowserTab: "t2",
       closingChromeBrowserTabs: ["t3"],
     });
-    const closing = Array.from({ length: 205 }, (_, index) => `t${index}`);
-    writeSessionWorkspaceState("conv_chrome", { closingChromeBrowserTabs: closing });
+    const closing = Array.from({ length: MAX_WORKSPACE_TABS + 5 }, (_, index) => `t${index}`);
+    const tabs = closing.map((id) => ({ id, title: "", url: "https://example.com/" }));
+    writeSessionWorkspaceState("conv_chrome", {
+      closingChromeBrowserTabs: closing,
+      chromeBrowserTabs: tabs,
+    });
     expect(readSessionWorkspaceState("conv_chrome").closingChromeBrowserTabs).toEqual(
-      closing.slice(-200),
+      closing.slice(-MAX_WORKSPACE_TABS),
+    );
+    expect(readSessionWorkspaceState("conv_chrome").chromeBrowserTabs).toEqual(
+      tabs.slice(-MAX_WORKSPACE_TABS),
+    );
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify([
+        {
+          id: "conv_chrome",
+          state: { chromeBrowserTabs: tabs, closingChromeBrowserTabs: closing },
+        },
+      ]),
+    );
+    expect(readSessionWorkspaceState("conv_chrome").closingChromeBrowserTabs).toEqual(
+      closing.slice(-MAX_WORKSPACE_TABS),
+    );
+    expect(readSessionWorkspaceState("conv_chrome").chromeBrowserTabs).toEqual(
+      tabs.slice(-MAX_WORKSPACE_TABS),
     );
   });
 
@@ -145,7 +168,7 @@ describe("sessionWorkspaceState", () => {
     expect(saved("t8")).toEqual(["Re: meeting notes", "https://example.org/mail"]);
     expect(saved("t9")).toEqual(["", "https://example.org/safe"]);
     expect(saved("t10")).toEqual(["", "https://example.org/safe"]);
-    expect(tabs).toHaveLength(100);
+    expect(tabs).toHaveLength(130);
     const stored = localStorage.getItem(STORAGE_KEY) ?? "";
     // An unsafe address already in storage is dropped on read too.
     localStorage.setItem(

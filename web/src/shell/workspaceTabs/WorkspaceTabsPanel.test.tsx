@@ -24,13 +24,11 @@ import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCo
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import type * as CapabilitiesModule from "@/lib/capabilities";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
+import type * as ChromeBrowserPaneModule from "@/components/ChromeBrowserPane/ChromeBrowserPane";
 import type { ChromeBrowserPaneProps } from "@/components/ChromeBrowserPane/ChromeBrowserPane";
+import { FakeChromeWebSocket } from "@/components/ChromeBrowserPane/FakeChromeWebSocket.testHelper";
 import { resetChromeBrowserTabsForTests } from "@/components/ChromeBrowserPane/useChromeBrowserTab";
-import {
-  onChromeBrowserRailRequest,
-  takeChromeBrowserCloses,
-  takeChromeBrowserNewTabs,
-} from "@/lib/chromeBrowserCommands";
+import { takeChromeBrowserCloses, takeChromeBrowserNewTabs } from "@/lib/chromeBrowserCommands";
 import {
   openLinkInChromeBrowser,
   revealChromeBrowser,
@@ -122,13 +120,23 @@ import {
 import { MAX_WORKSPACE_TABS, saveWorkspaceTabsSession } from "./workspaceTabsPersistence";
 import { placeIdentity } from "./workspacePlace";
 
-const chromePane = vi.hoisted(() => ({ props: null as ChromeBrowserPaneProps | null }));
-vi.mock("@/components/ChromeBrowserPane/ChromeBrowserPane", () => ({
-  ChromeBrowserPane: (props: ChromeBrowserPaneProps) => {
-    chromePane.props = props;
-    return <div data-testid="chrome-pane-stub" data-active={String(props.active)} />;
-  },
+const chromePane = vi.hoisted(() => ({
+  props: null as ChromeBrowserPaneProps | null,
+  real: false,
 }));
+vi.mock("@/components/ChromeBrowserPane/ChromeBrowserPane", async (importOriginal) => {
+  const { ChromeBrowserPane } = await importOriginal<typeof ChromeBrowserPaneModule>();
+  return {
+    ChromeBrowserPane: (props: ChromeBrowserPaneProps) => {
+      chromePane.props = props;
+      return chromePane.real ? (
+        <ChromeBrowserPane {...props} />
+      ) : (
+        <div data-testid="chrome-pane-stub" data-active={String(props.active)} />
+      );
+    },
+  };
+});
 const cachedChromeInfo = vi.hoisted(() => ({ value: null as ServerInfo | null }));
 vi.mock("@/lib/capabilities", async (importOriginal) => {
   const actual = await importOriginal<typeof CapabilitiesModule>();
@@ -381,11 +389,13 @@ beforeEach(() => {
     sideChatAllowed: true,
   });
   chromePane.props = null;
+  chromePane.real = false;
   cachedChromeInfo.value = null;
 });
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   resetWorkspaceTabsSessionsForTests();
   resetChromeBrowserTabsForTests();
@@ -3756,7 +3766,42 @@ describe("Chrome browser tabs", () => {
   };
   const openChrome = async () => {
     await userEvent.click(await screen.findByRole("option", { name: /^Chrome browser/ }));
-    expect(await screen.findByTestId("chrome-pane-stub")).toHaveAttribute("data-active", "true");
+    if (chromePane.real) {
+      await waitFor(() => expect(FakeChromeWebSocket.instances.length).toBeGreaterThan(0));
+    } else {
+      expect(await screen.findByTestId("chrome-pane-stub")).toHaveAttribute("data-active", "true");
+    }
+  };
+  const useRealPane = () => {
+    chromePane.real = true;
+    FakeChromeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeChromeWebSocket);
+  };
+  const hostState = (
+    tabs: { id: string; title: string; url: string }[],
+    shown: string | null = tabs[0]?.id ?? null,
+    opened: Record<string, string> = {},
+  ) => ({
+    type: "state",
+    url: tabs.find((tab) => tab.id === shown)?.url ?? "",
+    title: tabs.find((tab) => tab.id === shown)?.title ?? "",
+    can_go_back: false,
+    can_go_forward: false,
+    loading: false,
+    tab_id: shown,
+    tabs,
+    opened_requests: opened,
+    failed_requests: [],
+  });
+  const connect = async (socket: FakeChromeWebSocket, state: object, modern = true) => {
+    await act(async () => {
+      socket.receiveJson(state);
+      socket.receiveJson({
+        type: "ready",
+        read_only: false,
+        ...(modern ? { tab_controls: true, tab_requests: true } : {}),
+      });
+    });
   };
 
   it.each([false, null])("hides the entry while ownership is %s", (owner) => {
@@ -3766,14 +3811,11 @@ describe("Chrome browser tabs", () => {
     expect(screen.queryByTestId("chrome-pane-stub")).toBeNull();
   });
 
-  it("doesn't fetch ownership or offer Chrome when its flag is off", () => {
-    renderPanels([{ conversationId: sessionId, showChromeBrowser: false }]);
+  it("opens and binds multiple Chrome tabs as the flag turns on, and disconnects when it turns off", async () => {
+    const view = renderPanels([{ conversationId: sessionId, showChromeBrowser: false }]);
     expect(screen.queryByRole("option", { name: /^Chrome browser/ })).toBeNull();
     expect(queryClient.getQueryState(["session", null])?.fetchStatus).toBe("idle");
-  });
-
-  it("opens and binds multiple Chrome tabs, and disconnects when the flag turns off", async () => {
-    const view = renderPanels([{ conversationId: sessionId, showChromeBrowser: true }]);
+    view.rerender([{ conversationId: sessionId, showChromeBrowser: true }]);
     await openChrome();
     expect(pages()).toHaveLength(1);
     report([{ id: "one", title: "First page", url: "https://one.example/" }]);
@@ -3832,6 +3874,34 @@ describe("Chrome browser tabs", () => {
     expect(chromePane.props?.inputBlocked).toBe(true);
   });
 
+  it("restores an attached tab on an older host without requesting a new tab", async () => {
+    useRealPane();
+    const error = vi.spyOn(toast, "error").mockReturnValue("error");
+    const view = renderPanels([{ conversationId: sessionId, showChromeBrowser: true }]);
+    await openChrome();
+    const tabs = [{ id: "one", title: "First page", url: "https://one.example/" }];
+    await connect(FakeChromeWebSocket.instances[0], hostState(tabs), false);
+    expect(chromePane.props?.inputBlocked).toBe(false);
+    const savedId = workspaceTabsSession(sessionId).store.selectedTabId();
+
+    view.rerender([]);
+    resetWorkspaceTabsSessionsForTests();
+    resetChromeBrowserTabsForTests();
+    resetWorkspaceChromeTabsForTests();
+    view.rerender([{ conversationId: sessionId, showChromeBrowser: true }]);
+    await waitFor(() => expect(FakeChromeWebSocket.instances).toHaveLength(2));
+    expect(chromePane.props?.inputBlocked).toBe(true);
+    await connect(FakeChromeWebSocket.instances[1], hostState(tabs), false);
+
+    expect(workspaceTabsSession(sessionId).store.selectedTabId()).toBe(savedId);
+    expect(chromePane.props?.inputBlocked).toBe(false);
+    expect(screen.getByRole("textbox", { name: "Address bar" })).toBeEnabled();
+    expect(FakeChromeWebSocket.instances.flatMap((socket) => socket.sentOfType("new_tab"))).toEqual(
+      [],
+    );
+    expect(error).not.toHaveBeenCalled();
+  });
+
   it("re-requests a restored blank tab without exposing the other Chrome page", async () => {
     const view = renderPanels([{ conversationId: sessionId, showChromeBrowser: true }]);
     await openChrome();
@@ -3849,9 +3919,10 @@ describe("Chrome browser tabs", () => {
     view.rerender([{ conversationId: sessionId, showChromeBrowser: true }]);
     await screen.findByTestId("chrome-pane-stub");
     await act(async () => {});
+    expect(takeChromeBrowserNewTabs(sessionId)).toEqual([]);
+    report([{ id: "one", title: "First page", url: "https://one.example/" }]);
     const [request] = takeChromeBrowserNewTabs(sessionId);
     expect(request).toBeDefined();
-    report([{ id: "one", title: "First page", url: "https://one.example/" }]);
     const store = workspaceTabsSession(sessionId).store;
     expect(store.findTab(pendingId)?.place).toEqual({ kind: "chrome" });
     await userEvent.click(screen.getByRole("tab", { name: "First page" }));
@@ -3887,6 +3958,32 @@ describe("Chrome browser tabs", () => {
       "two",
     );
     await waitFor(() => expect(chromePane.props?.inputBlocked).toBe(false));
+  });
+
+  it("re-requests a restored saved URL only after a modern host report", async () => {
+    const place = { kind: "chrome" as const, url: "https://example.com/saved" };
+    const tab = {
+      id: "saved",
+      place,
+      binding: { kind: "chrome" as const },
+      openedBy: "restore" as const,
+    };
+    saveWorkspaceTabsSession(sessionId, {
+      tabs: [tab],
+      selectedTabId: tab.id,
+      timeline: [{ tabId: tab.id, place }],
+      cursor: 0,
+      closed: [],
+    });
+    renderPanels([{ conversationId: sessionId, showChromeBrowser: true }]);
+    await screen.findByTestId("chrome-pane-stub");
+    expect(chromePane.props?.inputBlocked).toBe(true);
+    expect(takeChromeBrowserNewTabs(sessionId)).toEqual([]);
+    report([{ id: "one", title: "First page", url: "https://one.example/" }]);
+    expect(takeChromeBrowserNewTabs(sessionId)).toMatchObject([
+      { url: "https://example.com/saved" },
+    ]);
+    expect(chromePane.props?.inputBlocked).toBe(true);
   });
 
   it.each([true, false])(
@@ -4079,6 +4176,76 @@ describe("Chrome browser tabs", () => {
       await releaseDetached();
     });
     expect(takeChromeBrowserCloses(sessionId)).toEqual(["host-two"]);
+
+    const thirdOpen = await store.open(
+      { place: { kind: "chrome" } },
+      { opener: "user", disposition: "new" },
+    );
+    if (!thirdOpen.ok) throw new Error("Expected another pending Chrome tab");
+    const stale = store.findTab(thirdOpen.tabId)!;
+    act(() =>
+      store.reconcileChromeTabs(
+        [
+          { id: "host-one", url: "https://one.example/" },
+          { id: "host-three", url: "https://three.example/" },
+        ],
+        [{ tabId: stale.id, kind: "request", hostId: "host-three" }],
+        "host-one",
+      ),
+    );
+    const releaseStale = hook.result.current.release(stale)!;
+    await act(async () => void (await store.close(stale.id)));
+    await act(async () => void (await releaseStale()));
+    expect(takeChromeBrowserCloses(sessionId)).toEqual(["host-three"]);
+    hook.unmount();
+  });
+
+  it("cancels a detached pending request before its host acknowledgement", async () => {
+    const { store } = workspaceTabsSession(sessionId);
+    const hook = renderHook(() =>
+      useWorkspaceChromeTabs({
+        conversationId: sessionId,
+        store,
+        tabs: store.tabs().filter((tab): tab is WorkspaceTab => "place" in tab),
+        selectedTabId: store.selectedTabId(),
+        allowed: true,
+        takesLinks: false,
+      }),
+    );
+    act(() => hook.result.current.open());
+    await act(async () => {});
+    hook.rerender();
+    const one = { id: "one", title: "First", url: "https://one.example/" };
+    act(() =>
+      hook.result.current.onTabsChange({
+        tabs: [one],
+        shownTabId: "one",
+        tabControls: true,
+        firstOfConnection: false,
+        requests: { opened: {}, failed: [] },
+      }),
+    );
+    await waitFor(() => expect(store.selectedTab()?.place).toMatchObject({ tab: "one" }));
+    act(() => hook.result.current.open());
+    await act(async () => {});
+    hook.rerender();
+    const pending = store.selectedTab()!;
+    const release = hook.result.current.release(pending)!;
+    const [request] = takeChromeBrowserNewTabs(sessionId);
+    act(() => store.removeChromeTab(pending.id));
+    hook.rerender();
+    act(() =>
+      hook.result.current.onTabsChange({
+        tabs: [one, { id: "two", title: "", url: "about:blank" }],
+        shownTabId: "one",
+        tabControls: true,
+        firstOfConnection: false,
+        requests: { opened: { [request.requestId]: "two" }, failed: [] },
+      }),
+    );
+    expect(takeChromeBrowserCloses(sessionId)).toEqual(["two"]);
+    await act(async () => void (await release()));
+    expect(takeChromeBrowserCloses(sessionId)).toEqual([]);
     hook.unmount();
   });
 
@@ -4191,6 +4358,37 @@ describe("Chrome browser tabs", () => {
     await waitFor(() => expect(chromePane.props?.inputBlocked).toBe(false));
   });
 
+  it("shows an older host's page for every saved Chrome tab, pending ones included", async () => {
+    const bound = { kind: "chrome" as const, tab: "one", url: "https://one.example/" };
+    const pending = { kind: "chrome" as const, url: "https://two.example/" };
+    saveWorkspaceTabsSession(sessionId, {
+      tabs: [
+        { id: "bound", place: bound, binding: { kind: "chrome", tab: "one" }, openedBy: "restore" },
+        { id: "pending", place: pending, binding: { kind: "chrome" }, openedBy: "restore" },
+      ],
+      selectedTabId: "pending",
+      timeline: [
+        { tabId: "bound", place: bound },
+        { tabId: "pending", place: pending },
+      ],
+      cursor: 1,
+      closed: [],
+    });
+    renderPanels([{ conversationId: sessionId, showChromeBrowser: true }]);
+    await screen.findByTestId("chrome-pane-stub");
+    act(() =>
+      chromePane.props?.onTabsChange?.({
+        tabs: [{ id: "one", title: "First page", url: "https://one.example/" }],
+        shownTabId: "one",
+        tabControls: false,
+        firstOfConnection: true,
+        requests: { opened: {}, failed: [] },
+      }),
+    );
+    await waitFor(() => expect(chromePane.props?.inputBlocked).toBe(false));
+    expect(takeChromeBrowserNewTabs(sessionId)).toEqual([]);
+  });
+
   it("keeps the single Chrome entry when an older host cannot open tabs", async () => {
     renderPanels([{ conversationId: sessionId, showChromeBrowser: true }]);
     await openChrome();
@@ -4232,6 +4430,90 @@ describe("Chrome browser tabs", () => {
     expect(takeChromeBrowserNewTabs(sessionId)).toEqual([]);
     expect(pages()).toHaveLength(1);
   });
+
+  it.each(["access lost", "session switched", "tab removed", "tab changed", "tab bound"])(
+    "reconciles after a provisional open finishes with %s",
+    async (outcome) => {
+      const { store } = workspaceTabsSession(sessionId);
+      const hook = renderHook(
+        ({ id, allowed }: { id: string; allowed: boolean }) => {
+          const current = workspaceTabsSession(id).store;
+          return useWorkspaceChromeTabs({
+            conversationId: id,
+            store: current,
+            tabs: current.tabs().filter((tab): tab is WorkspaceTab => "place" in tab),
+            selectedTabId: current.selectedTabId(),
+            allowed,
+            takesLinks: false,
+          });
+        },
+        { initialProps: { id: sessionId, allowed: true } },
+      );
+      let pendingId = "";
+      let restoreFind: (() => void) | undefined;
+      act(() => {
+        hook.result.current.open();
+        pendingId = store.selectedTabId()!;
+        if (outcome === "access lost") hook.rerender({ id: sessionId, allowed: false });
+        if (outcome === "session switched") hook.rerender({ id: "other-session", allowed: true });
+        if (outcome === "tab removed") store.removeChromeTab(pendingId);
+        if (outcome === "tab changed") {
+          const findTab = store.findTab;
+          const pending = findTab(pendingId)!;
+          const spy = vi
+            .spyOn(store, "findTab")
+            .mockImplementation((id) =>
+              id === pendingId ? { ...pending, place: { kind: "files" } } : findTab(id),
+            );
+          restoreFind = () => spy.mockRestore();
+        }
+        if (outcome === "tab bound") {
+          store.reconcileChromeTabs(
+            [{ id: "one", url: "https://one.example/" }],
+            [{ tabId: pendingId, kind: "attach" }],
+            "one",
+          );
+        }
+      });
+      await act(async () => {});
+      restoreFind?.();
+      if (outcome === "tab changed") act(() => store.removeChromeTab(pendingId));
+      hook.rerender({ id: sessionId, allowed: true });
+      if (outcome !== "tab bound") {
+        act(() => hook.result.current.open());
+        await act(async () => {});
+        hook.rerender({ id: sessionId, allowed: true });
+      }
+      act(() =>
+        hook.result.current.onTabsChange({
+          tabs: [
+            { id: "one", title: "One", url: "https://one.example/" },
+            { id: "two", title: "Two", url: "https://two.example/" },
+          ],
+          shownTabId: "one",
+          tabControls: true,
+          firstOfConnection: false,
+          requests: { opened: {}, failed: [] },
+        }),
+      );
+      await waitFor(() =>
+        expect(
+          store.tabs().filter((tab) => "place" in tab && tab.place.kind === "chrome"),
+        ).toHaveLength(2),
+      );
+      expect(store.tabs()).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            place: expect.objectContaining({ kind: "chrome", tab: "one" }),
+          }),
+          expect.objectContaining({
+            place: expect.objectContaining({ kind: "chrome", tab: "two" }),
+          }),
+        ]),
+      );
+      hook.unmount();
+    },
+  );
 
   it("opens another host tab if Chrome appears before an open finishes", async () => {
     cachedChromeInfo.value = {
@@ -4453,19 +4735,16 @@ describe("Chrome browser tabs", () => {
   });
 
   it("sends a close while its pane is mounted and reopens the saved page in a new host tab", async () => {
+    useRealPane();
     renderPanels([{ conversationId: sessionId, showChromeBrowser: true }]);
     await openChrome();
-    report([{ id: "one", title: "First page", url: "https://one.example/" }]);
+    const firstSocket = FakeChromeWebSocket.instances[0];
+    const first = { id: "one", title: "First page", url: "https://one.example/" };
+    await connect(firstSocket, hostState([first]));
     await waitFor(() => expect(pages()[0]).toMatchObject({ place: { tab: "one" } }));
-    let paneWasMounted = false;
-    const unsubscribe = onChromeBrowserRailRequest(sessionId, () => {
-      paneWasMounted = screen.queryByTestId("chrome-pane-stub") !== null;
-    });
     await userEvent.click(screen.getByRole("button", { name: "Close First page" }));
     await waitFor(() => expect(pages()).toHaveLength(0));
-    expect(paneWasMounted).toBe(true);
-    expect(takeChromeBrowserCloses(sessionId)).toEqual(["one"]);
-    unsubscribe();
+    expect(firstSocket.sentOfType("close_tab")).toEqual([{ type: "close_tab", id: "one" }]);
 
     act(() =>
       fireEvent.keyDown(window, {
@@ -4476,12 +4755,16 @@ describe("Chrome browser tabs", () => {
         shiftKey: true,
       }),
     );
-    await waitFor(() => expect(pages()).toHaveLength(1));
-    const [request] = takeChromeBrowserNewTabs(sessionId);
+    await waitFor(() => expect(FakeChromeWebSocket.instances).toHaveLength(2));
+    const secondSocket = FakeChromeWebSocket.instances[1];
+    await connect(secondSocket, hostState([]));
+    const [request] = secondSocket.sentOfType("new_tab");
     expect(request).toMatchObject({ url: "https://one.example/" });
-    report([{ id: "two", title: "First page", url: "https://one.example/" }], {
-      [request.requestId]: "two",
-    });
+    await act(async () =>
+      secondSocket.receiveJson(
+        hostState([{ ...first, id: "two" }], "two", { [String(request.request_id)]: "two" }),
+      ),
+    );
     await waitFor(() =>
       expect(pages()[0]).toMatchObject({ place: { kind: "chrome", tab: "two" } }),
     );
@@ -4546,33 +4829,45 @@ describe("Chrome browser tabs", () => {
   });
 
   it("opens Chrome for a default-browser link and routes later links to it", async () => {
+    useRealPane();
     cachedChromeInfo.value = {
       ...FALLBACK_SERVER_INFO,
       features: { ...FALLBACK_SERVER_INFO.features, chrome_browser: true },
     };
     writeDefaultBrowser("chrome");
     renderPanels([{ conversationId: sessionId, showChromeBrowser: true }]);
-    let routed = false;
     act(() => {
-      routed = maybeOpenLinkInApp(sessionId, "https://example.com/first");
+      expect(maybeOpenLinkInApp(sessionId, "https://example.com/first")).toBe(true);
     });
-    expect(routed).toBe(true);
-    expect(takeChromeBrowserLink(sessionId)).toBe("https://example.com/first");
-    expect(await screen.findByTestId("chrome-pane-stub")).toBeInTheDocument();
-    expect(pages()).toHaveLength(1);
-    report([{ id: "one", title: "First page", url: "https://one.example/" }]);
+    await waitFor(() => expect(FakeChromeWebSocket.instances).toHaveLength(1));
+    const socket = FakeChromeWebSocket.instances[0];
+    const initial = { id: "one", title: "Initial page", url: "https://one.example/" };
+    await connect(socket, hostState([initial]));
+    const [firstRequest] = socket.sentOfType("new_tab");
+    expect(firstRequest).toMatchObject({ url: "https://example.com/first" });
+    const first = { id: "first", title: "First page", url: "https://example.com/first" };
+    await act(async () =>
+      socket.receiveJson(
+        hostState([initial, first], "first", { [String(firstRequest.request_id)]: "first" }),
+      ),
+    );
+    await waitFor(() =>
+      expect(workspaceTabsSession(sessionId).store.selectedTab()?.place).toMatchObject({
+        tab: "first",
+      }),
+    );
     act(() => {
-      routed = maybeOpenLinkInApp(sessionId, "https://example.com/next");
+      expect(maybeOpenLinkInApp(sessionId, "https://example.com/next")).toBe(true);
     });
-    expect(routed).toBe(true);
-    expect(takeChromeBrowserLink(sessionId)).toBe("https://example.com/next");
-    report(
-      [
-        { id: "one", title: "First page", url: "https://one.example/" },
-        { id: "linked", title: "Linked page", url: "https://example.com/next" },
-      ],
-      {},
-      "linked",
+    const [, nextRequest] = socket.sentOfType("new_tab");
+    expect(nextRequest).toMatchObject({ url: "https://example.com/next" });
+    const linked = { id: "linked", title: "Linked page", url: "https://example.com/next" };
+    await act(async () =>
+      socket.receiveJson(
+        hostState([initial, first, linked], "linked", {
+          [String(nextRequest.request_id)]: "linked",
+        }),
+      ),
     );
     await waitFor(() =>
       expect(workspaceTabsSession(sessionId).store.selectedTab()?.place).toMatchObject({
