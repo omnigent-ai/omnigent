@@ -16,9 +16,10 @@ from fastapi import APIRouter, Depends, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from omnigent.db.utils import now_epoch
+from omnigent.entities import Conversation
 from omnigent.factory import identities
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
-from omnigent.factory.identity_sessions import start_identity_session
+from omnigent.factory.identity_sessions import start_identity_session, unbound_sandbox_start
 from omnigent.factory.identity_store import (
     IDENTITY_INSTRUCTIONS_MAX_BYTES,
     IDENTITY_PAGE_MAX,
@@ -32,14 +33,18 @@ from omnigent.factory.module import gate
 from omnigent.factory.runtime import LIVE_IDENTITY_LABEL_KEYS, _live_for
 from omnigent.factory.ticket_card_status import _agent_state, _readable
 from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
+from omnigent.server.routes._session_create_validation import server_sandbox_providers
 from omnigent.stores.conversation_store import (
     FACTORY_STARTED_BY_LABEL_KEY,
     FACTORY_STOPPED_BY_LABEL_KEY,
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
+    STARTUP_LABEL,
     ConversationStore,
 )
+from omnigent.stores.host_store import Host, HostStore
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
     is_session_closed,
@@ -155,21 +160,59 @@ class ReviewerChoice(BaseModel):
 
 IdentityId = Annotated[str, Path(max_length=_ID_MAX_CHARS)]
 
+_ROSTER_SESSION_LABEL_KEYS = (
+    *LIVE_IDENTITY_LABEL_KEYS,
+    LATEST_ACTIVITY_ERROR_LABEL_KEY,
+    REQUESTED_HOST_ID_LABEL_KEY,
+    STARTUP_LABEL,
+)
+
+
+def _session_metadata(
+    session: Conversation, sandbox_placement: bool, host: Host | None
+) -> dict[str, Any]:
+    """Describe the session harness and environment from persisted fields."""
+    harness = session.harness_override
+    if not harness or harness == "auto":
+        harness = (session.inference_snapshot or {}).get("harness")
+    sandbox_status = None
+    is_sandbox = bool(
+        (host and host.sandbox_provider) or session.labels.get(REQUESTED_HOST_ID_LABEL_KEY)
+    )
+    if unbound_sandbox_start(session, sandbox_placement=is_sandbox or sandbox_placement):
+        is_sandbox = True
+        sandbox_status = "failed" if session.labels.get(STARTUP_LABEL) == "failed" else "starting"
+    return {
+        "host_id": session.host_id,
+        "harness": harness if harness != "auto" else None,
+        "sandbox_status": sandbox_status,
+        "is_sandbox": is_sandbox,
+    }
+
 
 def _include_active_sessions(
     access: FactoryAccess,
     caller: FactoryCaller,
     conversations: ConversationStore | None,
     rows: list[dict[str, Any]],
+    loaded_sessions: dict[str, Conversation | None],
+    sandbox_placements: dict[str, bool],
+    host_store: HostStore | None,
+    loaded_hosts: dict[str, Host],
 ) -> None:
-    """Attach readable, live project sessions with one bounded bulk read."""
-    active_ids = [row["active_session_id"] for row in rows if row["active_session_id"]]
+    """Attach readable, live sessions with bounded bulk session and host reads."""
+    active_ids = [
+        row["active_session_id"]
+        for row in rows
+        if row["active_session_id"] and row["active_session_id"] not in loaded_sessions
+    ]
     sessions = (
-        conversations.get_conversations(
-            active_ids, label_keys=(*LIVE_IDENTITY_LABEL_KEYS, LATEST_ACTIVITY_ERROR_LABEL_KEY)
-        )
+        conversations.get_conversations(active_ids, label_keys=_ROSTER_SESSION_LABEL_KEYS)
         if conversations is not None and active_ids
         else {}
+    )
+    sessions.update(
+        {key: session for key, session in loaded_sessions.items() if session is not None}
     )
     now = now_epoch()
     eligible = []
@@ -178,20 +221,32 @@ def _include_active_sessions(
         if session is None or session.parent_conversation_id is not None:
             continue
         # The API shows the Lead's id as "orchestrator", but its labels hold the stored id.
-        identity_id = LEAD_IDENTITY_UUID if row["is_lead"] else row["id"]
-        if _live_for(caller.project.id, identity_id, session, now):
+        identity_id = identity_key(row["id"])
+        if identity_id is not None and _live_for(caller.project.id, identity_id, session, now):
             eligible.append(session)
     readable = _readable(access, caller.principal_id, eligible)
+    host_ids = {
+        session.host_id for session in eligible if session.id in readable and session.host_id
+    }
+    missing_host_ids = host_ids - loaded_hosts.keys()
+    hosts = dict(loaded_hosts)
+    if host_store is not None and missing_host_ids:
+        hosts.update(host_store.get_hosts(missing_host_ids))
     for row in rows:
         session = sessions.get(row["active_session_id"])
         row["active_session"] = (
             {
                 "id": session.id,
-                "title": title_without_closed_marker(session.title),
+                "title": title_without_closed_marker(session.title, conversation_id=session.id),
                 "state": _agent_state(session, now),
                 "pending_elicitations_count": session.pending_elicitation_count or 0,
                 "blocked_on": session.blocked_on,
                 "updated_at": session.updated_at,
+                **_session_metadata(
+                    session,
+                    sandbox_placements.get(row["id"], False),
+                    hosts.get(session.host_id or ""),
+                ),
             }
             if session is not None and session.id in readable
             else None
@@ -227,6 +282,8 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         include_sessions: bool = Query(default=False),
     ) -> dict[str, Any]:
         """The project's identities, oldest first, and the one that receives routed events."""
+        sandbox_placements: dict[str, bool] = {}
+        loaded_hosts: dict[str, Host] = {}
         result = await run(
             request,
             caller,
@@ -234,27 +291,36 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
             launch_request=request,
             after=after,
             limit=limit,
+            sandbox_placements=sandbox_placements if include_sessions else None,
+            loaded_hosts=loaded_hosts if include_sessions else None,
         )
         result["lead_session_controls"] = True
         conversations = factory_for(request, caller.project.user_id).conversation_store
+        loaded_sessions: dict[str, Conversation | None] = {}
+        label_keys: tuple[str, ...] = (
+            FACTORY_STARTED_BY_LABEL_KEY,
+            FACTORY_STOPPED_BY_LABEL_KEY,
+            PROJECT_IDENTITY_LABEL_KEY,
+            CLOSED_LABEL_KEY,
+        )
+        if include_sessions:
+            label_keys = tuple(dict.fromkeys((*label_keys, *_ROSTER_SESSION_LABEL_KEYS)))
         for item in result["data"]:
             if item["is_lead"] and item["active_session_id"] and conversations is not None:
                 session = await asyncio.to_thread(
                     conversations.get_conversation,
                     item["active_session_id"],
-                    label_keys=(
-                        FACTORY_STARTED_BY_LABEL_KEY,
-                        FACTORY_STOPPED_BY_LABEL_KEY,
-                        PROJECT_IDENTITY_LABEL_KEY,
-                        CLOSED_LABEL_KEY,
-                    ),
+                    label_keys=label_keys,
                 )
+                loaded_sessions[item["active_session_id"]] = session
                 if (
                     session is not None
                     and session.project_id == caller.project.id
                     and session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == LEAD_IDENTITY_UUID
                 ):
-                    stopped = session.archived or is_session_closed(session.labels, session.title)
+                    stopped = session.archived or is_session_closed(
+                        session.labels, session.title, conversation_id=session.id
+                    )
                     if stopped:
                         item["active_session_id"] = None
                     if caller.level >= LEVEL_MANAGE:
@@ -267,8 +333,18 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
                         if actor:
                             item["session_stopped_by" if stopped else "session_started_by"] = actor
         if include_sessions:
+            if not server_sandbox_providers(request):
+                sandbox_placements.clear()
             await asyncio.to_thread(
-                _include_active_sessions, access, caller, conversations, result["data"]
+                _include_active_sessions,
+                access,
+                caller,
+                conversations,
+                result["data"],
+                loaded_sessions,
+                sandbox_placements,
+                getattr(request.app.state, "host_store", None),
+                loaded_hosts,
             )
         return result
 

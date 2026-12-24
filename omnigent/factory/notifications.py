@@ -34,6 +34,7 @@ import contextvars
 import hashlib
 import logging
 import re
+import threading
 import time
 import uuid
 from collections import OrderedDict, deque
@@ -48,7 +49,7 @@ from collections.abc import (
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from itertools import chain, groupby
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
 from opentelemetry import metrics as otel_metrics
 from sqlalchemy.exc import SQLAlchemyError
@@ -60,6 +61,7 @@ from omnigent.db.envelope import (
     EnvelopeDecodeError,
     EnvelopeWorkspaceError,
 )
+from omnigent.debug_logging import debug_event
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.asks import ASK_EVENT, needs_human
 from omnigent.factory.assignees import ASSIGNEE_LABEL, assigned_identity
@@ -166,7 +168,9 @@ def _log_push_failure(ticket_id: str, error: Exception, *, event_id: str | None 
             subject,
             type(error).__name__,
         )
-        _logger.debug("Ticket activity push failure for %s", subject, exc_info=error)
+        # A lookup error's chain can carry the hook's text, so it gets no traceback.
+        if not isinstance(error, SessionLookupUnavailableError):
+            _logger.debug("Ticket activity push failure for %s", subject, exc_info=error)
     else:
         _logger.error("Could not push ticket activity for %s", subject, exc_info=error)
 
@@ -182,6 +186,8 @@ def _record_outcome(outcome: Literal["delivered", "skipped", "failed"]) -> None:
 
 #: Most outbox pages one pass reads; the next pass continues where it stopped.
 PAGES_PER_PASS = 8
+#: Session-lookup calls a project may make per pass; events past the cap wait for a later pass.
+MAX_SESSION_LOOKUPS_PER_PROJECT_PER_PASS = 8
 #: Seconds before a pass retries events it couldn't deliver yet.
 RETRY_SECONDS = 30.0
 RETRY_MAX_SECONDS = 300.0
@@ -360,10 +366,10 @@ def _agent_authored(event: TicketEvent) -> bool:
     return event.actor.session_id is not None and event.actor.agent_id != SYSTEM_ACTOR
 
 
-def _routine_stage(settings: Mapping[str, Any], stage_id: object) -> bool:
-    """Whether a move to *stage_id* lands at or before the review stage, not on an end stage.
+def _routine_stage(settings: Mapping[str, Any], stage_id: object, previous_stage: object) -> bool:
+    """Whether a move lands through review or goes from review into the next check stage.
 
-    A move into review is routine for the router; the reviewer hand-off there is separate.
+    The check stage must have another active stage after it. End stages aren't routine.
     """
     stages = project_stages(settings)
     review = review_stage(settings, stages)
@@ -371,7 +377,15 @@ def _routine_stage(settings: Mapping[str, Any], stage_id: object) -> bool:
     if review is None or stage is None or stage.is_complete:
         return False
     order = [each.id for each in stages.stages]
-    return order.index(stage.id) <= order.index(review.id)
+    stage_index, review_index = order.index(stage.id), order.index(review.id)
+    if stage_index <= review_index:
+        return True
+    return (
+        isinstance(previous_stage, dict)
+        and previous_stage.get("id") == review.id
+        and stage_index == review_index + 1
+        and any(not each.is_complete for each in stages.stages[stage_index + 1 :])
+    )
 
 
 def _sender_names(roles: Mapping[str, ProjectIdentity]) -> dict[str, str]:
@@ -427,12 +441,65 @@ class _HopRoles:
         return self._loaded
 
 
+# A session the deployment's lookup couldn't read in this pass.
+class _Unread:
+    pass
+
+
+_UNREAD = _Unread()
+
+
+class SessionLookupUnavailableError(ConnectionError):
+    """The deployment's session lookup couldn't read a session the event needs."""
+
+
+class _SessionLookupBudgetError(Exception):
+    """A project used its session-lookup calls for this pass; its events wait for the next."""
+
+
+_NEEDS_LOOKUP_CALL = "The session lookup can't be called here; retry later"
+
+
+def _reported_session(
+    found: Mapping[str, Conversation | None], session_id: str
+) -> Conversation | _Unread | None:
+    """The session the lookup reported for *session_id*. ``None`` means it doesn't exist; a
+    missing id, or one answered under another id, is unread."""
+    if session_id not in found:
+        return _UNREAD
+    session = found[session_id]
+    if session is None or session.id == session_id:
+        return session
+    return _UNREAD
+
+
+class _SessionScope(NamedTuple):
+    """Where a lookup's answers go: the pass's cache (budgeted), or a push's own (not budgeted).
+    Only worker threads take ``lock``; the event loop rebinds caches instead."""
+
+    cache: dict[tuple[int, str], dict[str, Conversation | _Unread | None] | None]
+    lock: AbstractContextManager[object]
+    budgeted: bool
+
+
+# The lookups a push makes, kept apart from the pass's answers; None outside a push.
+_PUSH_SESSIONS: contextvars.ContextVar[
+    dict[tuple[int, str], dict[str, Conversation | _Unread | None] | None] | None
+] = contextvars.ContextVar("factory_push_sessions", default=None)
+
+# Set while a project's first planning unit of a pass runs, so it may pass the lookup cap.
+_SESSION_CAP_EXEMPT: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "factory_session_cap_exempt", default=False
+)
+
+
 class FactoryNotifications:
     """The outbox delivery worker for one server.
 
     :param runtime: The server's Factory runtime.
     :param deliver: Hands a turn to a session.
-    :param owner_scope: Binds an owner for request pushes and BoardScan.
+    :param owner_scope: Binds an owner for notification passes, request pushes and BoardScan.
+    :param default_owner_scope: Scope for pushes and BoardScan when no owner hook is supplied.
     :param owned_projects: Resolve ownership once per distinct project each tick.
     :param batch_writes_enabled: Whether compatible readers permit new digest reservations.
     :param interval_scale: Multiplies the loop's waits between passes (``POLL_SECONDS``,
@@ -442,6 +509,17 @@ class FactoryNotifications:
         on. Zero or anything else that isn't a number keeps the built-in waits.
     :param scan_interval: Seconds between board scans, read before each scan. A negative
         value turns the scan off; zero or a non-number keeps ``SCAN_SECONDS``.
+    :param counts_expired: Whether an expired digest is counted in its session's store. A
+        plane whose conversation store is read-only sets this to ``False``.
+    :param on_write: Awaited before each push of ticket writes, to start loops lazily.
+    :param resolve_sessions: Looks up sessions for a deployment whose background work can't
+        read them itself. It gets the project and session ids and returns a mapping of each
+        session it read. A closed or archived session comes back as its Conversation, with its
+        labels, so the eligibility check decides on it. ``None`` for an id means the session
+        doesn't exist (deleted or unknown), which reads as it does with no hook. An id it left
+        out or answers under another id, a call that returns ``None``, or one that raises makes
+        the event wait out its backoff. Called with no ids, it only answers whether it is in
+        use: ``None`` there means read sessions as usual.
     """
 
     def __init__(
@@ -449,7 +527,8 @@ class FactoryNotifications:
         runtime: FactoryRuntime,
         deliver: DeliverTurn,
         *,
-        owner_scope: Callable[[str | None], AbstractContextManager[object]] = (
+        owner_scope: Callable[[str | None], AbstractContextManager[object]] | None = None,
+        default_owner_scope: Callable[[str | None], AbstractContextManager[object]] = (
             owner_account_scope
         ),
         background_enabled: Callable[[], bool] = lambda: True,
@@ -462,10 +541,20 @@ class FactoryNotifications:
         github_credential: Callable[[str | None], Awaitable[tuple[str, str | None]]] | None = None,
         interval_scale: Callable[[], float] | None = None,
         scan_interval: Callable[[], float] | None = None,
+        counts_expired: bool = True,
+        on_write: Callable[[], Awaitable[None]] | None = None,
+        resolve_sessions: Callable[
+            [Project, Sequence[str]], Mapping[str, Conversation | None] | None
+        ]
+        | None = None,
     ) -> None:
         self._runtime = runtime
+        self._counts_expired = counts_expired
+        self._on_write = on_write
+        self._stop_when_closed = False
         self._deliver = deliver
-        self._owner_scope = owner_scope
+        self._project_owner_scope = owner_scope
+        self._owner_scope = owner_scope if owner_scope is not None else default_owner_scope
         self._clock = clock
         self._monotonic = monotonic
         self._owned_projects = owned_projects
@@ -482,9 +571,9 @@ class FactoryNotifications:
         self._board_deliveries = 0
         self._board_scan = BoardScan(
             runtime,
-            owner_scope,
+            self._owner_scope,
             batch_writes_enabled,
-            self._router,
+            self._scan_router,
             clock=clock,
             monotonic=monotonic,
             enabled=lambda: self._enabled(),
@@ -505,6 +594,16 @@ class FactoryNotifications:
         self._relays: dict[tuple[int, str, str], deque[tuple[str, float]]] = {}
         # Each project's roles, loaded once per delivery pass.
         self._pass_roles: dict[tuple[int, str], _HopRoles] = {}
+        # The deployment's session lookup, and what it reported this pass by workspace and
+        # project (None: read sessions as usual).
+        self._resolve_sessions = resolve_sessions
+        self._pass_sessions: dict[
+            tuple[int, str], dict[str, Conversation | _Unread | None] | None
+        ] = {}
+        # Taken by worker threads only. The event loop rebinds the pass's dicts instead.
+        self._pass_sessions_lock = threading.Lock()
+        self._pass_lookup_counts: dict[tuple[int, str], int] = {}
+        self._pass_planned_projects: set[tuple[int, str]] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -517,12 +616,35 @@ class FactoryNotifications:
         self._stops: list[Callable[[], None]] = []
         self._enabled: Callable[[], bool] = lambda: True
 
-    def start(self, *, turn_end_enabled: Callable[[], bool]) -> None:
-        """Recover pending work; *turn_end_enabled* is Factory's deployment-wide flag."""
+    def start(
+        self,
+        *,
+        turn_end_enabled: Callable[[], bool],
+        stop_when_closed: bool = False,
+        context: contextvars.Context | None = None,
+    ) -> None:
+        """Recover pending work; *turn_end_enabled* is Factory's deployment-wide flag.
+
+        With *stop_when_closed*, the loop ends at the first pass that finds the flag closed,
+        and a later start resubscribes it. *context* is the task's context; None copies the
+        caller's.
+        """
         self._enabled = turn_end_enabled
+        self._stop_when_closed = stop_when_closed
         if self._owned_projects is not None:
             # Local writes are already durable. Coalesce them into the next scheduled pass.
-            self._task = asyncio.create_task(self._poll_projects(), name="factory-notifications")
+            self._task = asyncio.create_task(
+                self._poll_projects(), name="factory-notifications", context=context
+            )
+            return
+        self._subscribe()
+        self._task = asyncio.create_task(
+            self._run(), name="factory-notifications", context=context
+        )
+
+    def _subscribe(self) -> None:
+        """Wake the loop on local ticket events and turn ends; owned-project loops need neither."""
+        if self._owned_projects is not None:
             return
         self._loop = asyncio.get_running_loop()
         self._stops = [
@@ -530,10 +652,9 @@ class FactoryNotifications:
             self._runtime.on_turn_end(
                 lambda _end: self.wake(),
                 enabled=lambda: True,
-                eligible=turn_end_enabled,
+                eligible=self._enabled,
             ),
         ]
-        self._task = asyncio.create_task(self._run(), name="factory-notifications")
 
     def wake(self) -> None:
         """Ask for a pass soon. Safe from any thread; runs no query."""
@@ -541,9 +662,44 @@ class FactoryNotifications:
         if loop is not None and not loop.is_closed():
             loop.call_soon_threadsafe(self._wake.set)
 
-    async def stop(self) -> None:
-        for stop in self._stops:
+    @property
+    def running(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    def _unsubscribe(self) -> None:
+        stops, self._stops = self._stops, []
+        for stop in stops:
             stop()
+
+    async def _retire_when_closed(self) -> bool:
+        """Project plane: end the loop once the gate is closed; True when it ended.
+
+        A push that sees the gate open during a closed read marks the loop, and the loop keeps
+        running. The mark check and the return have no await between them, so each push either
+        marks a loop that is still running or finds its task done and starts a new one.
+        """
+        if not self._stop_when_closed:
+            return False
+        restarts_before_read = self._runtime.project_loop_restarts
+        if (
+            await asyncio.to_thread(self._enabled)
+            or restarts_before_read != self._runtime.project_loop_restarts
+        ):
+            return False
+        self._unsubscribe()
+        restarts_before_read = self._runtime.project_loop_restarts
+        if (
+            await asyncio.to_thread(self._enabled)
+            or restarts_before_read != self._runtime.project_loop_restarts
+        ):
+            self._subscribe()
+            self.wake()
+            return False
+        _logger.info("Stopped the Factory outbox loop: the background gate is closed")
+        return True
+
+    async def stop(self) -> None:
+        self._unsubscribe()
         if self._task is not None:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -564,6 +720,8 @@ class FactoryNotifications:
         """
         if not await asyncio.to_thread(self._background_enabled):
             return
+        if self._on_write is not None:
+            await self._on_write()
         if self._push_admitted >= PUSH_QUEUE_MAX:
             _logger.warning(
                 "Skipped %d ticket activity pushes: the queue is full; the outbox delivers them",
@@ -589,6 +747,7 @@ class FactoryNotifications:
         Each event is re-read first, so one already settled or claimed by the outbox, or by an
         earlier event in this push, is left alone.
         """
+        cache_token = _PUSH_SESSIONS.set({})
         try:
             groups: dict[tuple[int, str], list[TicketActivityChange]] = {}
             for change in changes:
@@ -598,6 +757,7 @@ class FactoryNotifications:
         finally:
             # Invocation-scoped: a push-only instance never runs a pass that would clear it.
             self._attempted_batches.clear()
+            _PUSH_SESSIONS.reset(cache_token)
 
     async def _deliver_project_writes(
         self, workspace_id: int, project_id: str, group: Sequence[TicketActivityChange]
@@ -621,7 +781,7 @@ class FactoryNotifications:
                                 if event is None:
                                     continue
                                 if event.notification_state in _IMMEDIATE_STATES:
-                                    result = await self._event(project, event)
+                                    result = await self._event_or_backoff(project, event)
                                     if result is None:
                                         continue
                                     event, state = result
@@ -676,6 +836,8 @@ class FactoryNotifications:
                 await self._board_scan.maybe_scan(leased=False, resolve=resolve)
             except Exception:
                 _logger.exception("Could not deliver Factory ticket activity")
+            if await self._retire_when_closed():
+                return
             await asyncio.sleep(LEASE_POLL_SECONDS * self._scale)
 
     async def _run(self) -> None:
@@ -706,6 +868,8 @@ class FactoryNotifications:
                 if self._legacy_polling or not await asyncio.to_thread(self._elect_scanner):
                     interval = POLL_SECONDS
                 _logger.exception("Could not deliver Factory ticket activity")
+            if await self._retire_when_closed():
+                return
             interval *= self._scale
             now = self._monotonic()
             due_at = now + interval if timed else min(due_at, now + interval)
@@ -821,6 +985,15 @@ class FactoryNotifications:
     async def run_pass(
         self, *, leased: bool = False, resolve: ResolveProjects | None = None
     ) -> bool:
+        """Settle up to :data:`PAGES_PER_PASS` pages, then drop the pass's session cache."""
+        try:
+            return await self._run_pass_pages(leased=leased, resolve=resolve)
+        finally:
+            self._end_pass_sessions()
+
+    async def _run_pass_pages(
+        self, *, leased: bool = False, resolve: ResolveProjects | None = None
+    ) -> bool:
         """Settle up to :data:`PAGES_PER_PASS` pages of pending events.
 
         :returns: Whether events are left that a later pass may deliver.
@@ -828,6 +1001,7 @@ class FactoryNotifications:
         again = False
         exhausted: set[int] = set()
         self._pass_roles.clear()
+        self._end_pass_sessions()
         self._attempted_batches.clear()
         self._board_deliveries = 0
         for page_number in range(PAGES_PER_PASS):
@@ -874,7 +1048,26 @@ class FactoryNotifications:
             ):
                 if owned is not None and project_id not in owned:
                     continue
-                again |= await self._project_events(workspace_id, project_id, list(events))
+                try:
+                    again |= await self._project_events(workspace_id, project_id, list(events))
+                except EnvelopeWorkspaceError:
+                    raise
+                except _SessionLookupBudgetError:
+                    _logger.info("Project %s used its session lookups this pass", project_id)
+                    again = True
+                except SessionLookupUnavailableError:
+                    _logger.warning(
+                        "Session lookup unavailable for project %s",
+                        project_id,
+                        extra=debug_event(
+                            "factory_session_lookup_unavailable", project_id=project_id
+                        ),
+                    )
+                except Exception as error:
+                    # Skip this project's events for the pass; they stay pending for a later one.
+                    _logger.exception(
+                        "Skipped project %s this pass (%s)", project_id, type(error).__name__
+                    )
             self._lane_cursors[lane] = page.next_cursor
             if lane == 0:
                 self._cursor = page.next_cursor
@@ -887,7 +1080,7 @@ class FactoryNotifications:
     ) -> bool:
         try:
             async with project_background_scope(
-                self._runtime, workspace_id, project_id
+                self._runtime, workspace_id, project_id, owner_scope=self._project_owner_scope
             ) as project:
                 if project is None:
                     await self._settle_all(events, NOTIFICATION_SKIPPED)
@@ -973,9 +1166,13 @@ class FactoryNotifications:
                 digests.append(opened)
                 continue
             try:
-                result = await self._event(project, opened)
+                result = await self._event_or_backoff(project, opened)
             except EnvelopeWorkspaceError:
                 raise
+            except _SessionLookupBudgetError:
+                # Lookup calls are spent this pass; the event stays pending, uncharged.
+                result = None
+                again = True
             except EnvelopeCipherUnavailableError:
                 _logger.warning("Notification storage unavailable for event %s", event.id)
                 result = None
@@ -999,10 +1196,47 @@ class FactoryNotifications:
                 SQLAlchemyError,
                 EnvelopeDecodeError,
                 EnvelopeCipherUnavailableError,
+                SessionLookupUnavailableError,
             ):
                 _logger.warning("Could not deliver a digest page (%d events)", len(digests))
                 again = True
         return again
+
+    async def _event_or_backoff(
+        self, project: Project, event: TicketEvent
+    ) -> tuple[TicketEvent, int] | None:
+        """:meth:`_event`; a failed lookup or no progress waits out the event's backoff."""
+        if self._resolve_sessions is None:
+            return await self._event(project, event)
+        key = self._singleton_retry_key(event)
+        if self._unread_backoff_active(key):
+            return None
+        self._unit_roles(project, self._pass_roles_for(project))
+        token = self._claim_budget_exemption(project)
+        try:
+            try:
+                result = await self._event(project, event)
+            except SessionLookupUnavailableError:
+                _logger.warning("Session lookup unavailable for event %s", event.id)
+                self._defer_batch(key)
+                return None
+        finally:
+            _SESSION_CAP_EXEMPT.reset(token)
+        # A creation handoff can defer this key itself, so keep the entry it just set.
+        if not self._unread_backoff_active(key):
+            if result is None:
+                # Nothing was settled or delivered, so the next retry waits out a backoff.
+                self._defer_batch(key)
+            else:
+                self._retry_at.pop(key, None)
+        return result
+
+    def _unread_backoff_active(self, retry_key: tuple[int, str, str]) -> bool:
+        """Whether a session the lookup couldn't read still waits out its delivery backoff."""
+        return (
+            self._resolve_sessions is not None
+            and self._clock() < self._retry_at.get(retry_key, (0, 0.0))[1]
+        )
 
     async def _settle_all(
         self, events: Sequence[PendingNotification | TicketEvent], state: int
@@ -1027,12 +1261,39 @@ class FactoryNotifications:
             self._pass_roles[key] = _HopRoles(lambda: self._roles(project))
         return self._pass_roles[key]
 
+    def _active_role_sessions(self, project: Project) -> list[str]:
+        """The sessions the project's roles are active in, as the pass's roles name them."""
+        roles = self._pass_roles_for(project)().values()
+        return [role.active_session_id for role in roles if role.active_session_id]
+
     def _router(
         self, project: Project, load_roles: _HopRoles | None = None
     ) -> Conversation | None:
         roles = (load_roles or self._pass_roles_for(project))()
         chosen = effective_router(factory_settings(project.config), list(roles))
         return self._role_session(project, roles.get(chosen or ""))
+
+    def _scan_router(self, project: Project) -> Conversation | None:
+        """The router a board scan reads. A failed lookup waits out the project's backoff, as the
+        outbox's does, so a failing hook is not asked again on every scan."""
+        if self._resolve_sessions is None:
+            return self._router(project)
+        key = (current_workspace_id(), project.id, "board-scan-router")
+        if self._unread_backoff_active(key):
+            raise SessionLookupUnavailableError("The router lookup is backing off")
+        try:
+            router = self._router(project)
+        except _SessionLookupBudgetError:
+            # The scan ran after this pass spent the project's lookups: wait for the next scan.
+            raise SessionLookupUnavailableError(
+                "The router lookup is over this pass's budget"
+            ) from None
+        except SessionLookupUnavailableError:
+            self._defer_batch(key)
+            # The resolver's error may hold private hook data; the scan logs only this message.
+            raise SessionLookupUnavailableError("The router lookup failed; retry later") from None
+        self._forget_batch(key)
+        return router
 
     @staticmethod
     def _digest_window(event: TicketEvent) -> tuple[int, bool]:
@@ -1046,6 +1307,20 @@ class FactoryNotifications:
         window, immediate = self._digest_window(event)
         return immediate or self._clock() >= (event.created_at // window + 1) * window
 
+    @contextlib.contextmanager
+    def _planning_unit(self, project: Project) -> Iterator[list[bool]]:
+        """One digest planning unit: it gets its own first-unit exemption. A unit over the
+        lookup cap stays pending, with no attempt and no backoff; the yielded flag records that."""
+        skipped = [False]
+        token = self._claim_budget_exemption(project)
+        try:
+            yield skipped
+        except _SessionLookupBudgetError:
+            skipped[0] = True
+            _logger.info("Project %s used its session lookups for this digest unit", project.id)
+        finally:
+            _SESSION_CAP_EXEMPT.reset(token)
+
     async def _digest_events(
         self, project: Project, events: list[TicketEvent], load_roles: _HopRoles | None = None
     ) -> bool:
@@ -1054,61 +1329,91 @@ class FactoryNotifications:
         creation_comments: dict[str, str | None] = {}
         again = False
         for event in events:
-            if (
+            creates = (
                 event.kind == "created"
                 and event.notification_state == NOTIFICATION_DIGEST_PENDING
                 and self._clock() - event.created_at < NO_ROUTER_MAX_AGE_SECONDS
-            ):
-                remaining, first_comment = await self._coalesce_creation(
-                    project, event, load_roles
-                )
-                if remaining is None:
+            )
+            # Only an event that may look up takes the unit's exemption; grouping does not.
+            looks_up = creates or event.notification_state in (
+                NOTIFICATION_BATCH_PENDING,
+                NOTIFICATION_SINGLETON_PENDING,
+            )
+            with (
+                self._planning_unit(project) if looks_up else contextlib.nullcontext([False])
+            ) as skipped:
+                if creates:
+                    load_roles = self._unit_roles(project, load_roles)
+                    remaining, first_comment = await self._coalesce_creation(
+                        project, event, load_roles
+                    )
+                    if remaining is None:
+                        again = True
+                        continue
+                    creation_comments[event.id] = first_comment
+                if event.notification_state == NOTIFICATION_BATCH_PENDING:
+                    try:
+                        batch = notification_batch(event)
+                    except EnvelopeDecodeError:
+                        await self._settle_all([event], NOTIFICATION_SKIPPED)
+                        continue
+                    load_roles = self._unit_roles(project, load_roles)
+                    again |= await self._deliver_batch(project, batch)
+                elif event.notification_state == NOTIFICATION_SINGLETON_PENDING:
+                    load_roles = self._unit_roles(project, load_roles)
+                    again |= await self._deliver_singleton(project, event, load_roles)
+                elif self._clock() - event.created_at >= NO_ROUTER_MAX_AGE_SECONDS:
+                    await self._settle_all([event], NOTIFICATION_SKIPPED)
+                    self._forget_batch(self._singleton_retry_key(event))
+                    _logger.warning("Expired undelivered digest activity (%d events)", 1)
+                elif (
+                    not self._digest_due(event)
+                    or self._clock()
+                    < self._retry_at.get(self._singleton_retry_key(event), (0, 0.0))[1]
+                ):
+                    again = True
+                else:
+                    window, _ = self._digest_window(event)
+                    key = (event.actor.user_id, window, event.created_at // window)
+                    groups.setdefault(key, []).append(event)
+            again |= skipped[0]
+        for group in groups.values():
+            with self._planning_unit(project) as skipped:
+                if not await asyncio.to_thread(self._batch_writes_enabled):
                     again = True
                     continue
-                creation_comments[event.id] = first_comment
-            if event.notification_state == NOTIFICATION_BATCH_PENDING:
-                try:
-                    batch = notification_batch(event)
-                except EnvelopeDecodeError:
-                    await self._settle_all([event], NOTIFICATION_SKIPPED)
+                actor = TurnActor(group[0].actor.user_id)
+                if await asyncio.to_thread(turn_level, self._runtime, project, actor) is None:
+                    await self._settle_all(group, NOTIFICATION_SKIPPED)
                     continue
-                again |= await self._deliver_batch(project, batch)
-            elif event.notification_state == NOTIFICATION_SINGLETON_PENDING:
-                again |= await self._deliver_singleton(project, event, load_roles)
-            elif self._clock() - event.created_at >= NO_ROUTER_MAX_AGE_SECONDS:
-                await self._settle_all([event], NOTIFICATION_SKIPPED)
-                self._forget_batch(self._singleton_retry_key(event))
-                _logger.warning("Expired undelivered digest activity (%d events)", 1)
-            elif (
-                not self._digest_due(event)
-                or self._clock()
-                < self._retry_at.get(self._singleton_retry_key(event), (0, 0.0))[1]
-            ):
-                again = True
-            else:
-                window, _ = self._digest_window(event)
-                key = (event.actor.user_id, window, event.created_at // window)
-                groups.setdefault(key, []).append(event)
-        for group in groups.values():
-            if not await asyncio.to_thread(self._batch_writes_enabled):
-                again = True
-                continue
-            actor = TurnActor(group[0].actor.user_id)
-            if await asyncio.to_thread(turn_level, self._runtime, project, actor) is None:
-                await self._settle_all(group, NOTIFICATION_SKIPPED)
-                continue
-            router = await asyncio.to_thread(self._router, project, load_roles)
-            if router is None:
-                again = True
-                continue
-            own_events = [event for event in group if event.actor.session_id == router.id]
-            await self._settle_all(own_events, NOTIFICATION_SKIPPED)
-            group = [event for event in group if event.actor.session_id != router.id]
-            if not group:
-                continue
-            again |= await self._reserve_digest(
-                project, group, router.id, load_roles, creation_comments
-            )
+                load_roles = self._unit_roles(project, load_roles)
+                try:
+                    router = await asyncio.to_thread(self._router, project, load_roles)
+                except SessionLookupUnavailableError:
+                    # The whole group waits on the router, so each event backs off on its own key.
+                    _logger.warning(
+                        "Session lookup unavailable for the router (%d events)", len(group)
+                    )
+                    for event in group:
+                        self._defer_batch(self._singleton_retry_key(event))
+                    again = True
+                    continue
+                if router is None:
+                    # The router is stopped, archived or missing, which can last until a Start, so
+                    # each event waits out its backoff before the router is resolved again.
+                    for event in group:
+                        self._defer_batch(self._singleton_retry_key(event))
+                    again = True
+                    continue
+                own_events = [event for event in group if event.actor.session_id == router.id]
+                await self._settle_all(own_events, NOTIFICATION_SKIPPED)
+                group = [event for event in group if event.actor.session_id != router.id]
+                if not group:
+                    continue
+                again |= await self._reserve_digest(
+                    project, group, router.id, load_roles, creation_comments
+                )
+            again |= skipped[0]
         return again
 
     async def _reserve_digest(
@@ -1164,6 +1469,7 @@ class FactoryNotifications:
                 self._defer_batch(self._singleton_retry_key(event))
                 return True
             if reserved is None:
+                self._back_off_unresolved(self._singleton_retry_key(event))
                 return True
             return await self._deliver_singleton(project, reserved, load_roles)
         except EnvelopeWorkspaceError:
@@ -1179,15 +1485,19 @@ class FactoryNotifications:
                 self._defer_batch(self._singleton_retry_key(event))
             return True
         if batch is None:
+            for event in events:
+                self._back_off_unresolved(self._singleton_retry_key(event))
             return True
         return await self._deliver_batch(project, batch)
 
     @staticmethod
-    def _singleton_input_id(event: TicketEvent) -> str:
+    def _singleton_input_id(event: TicketEvent | PendingNotification) -> str:
         key = f"factory-digest-singleton-v1:{event.workspace_id}:{event.project_id}:{event.id}"
         return hashlib.sha256(key.encode()).hexdigest()[:32]
 
-    def _singleton_retry_key(self, event: TicketEvent) -> tuple[int, str, str]:
+    def _singleton_retry_key(
+        self, event: TicketEvent | PendingNotification
+    ) -> tuple[int, str, str]:
         return event.workspace_id, event.project_id, self._singleton_input_id(event)
 
     async def _deliver_batch(self, project: Project, batch: NotificationBatch) -> bool:
@@ -1307,19 +1617,29 @@ class FactoryNotifications:
         if access is None or expired or own:
             saved = True
             if expired and board_delivery is None:
+                if self._unread_backoff_active(retry_key):
+                    return True
                 # A saved automatic input keeps its normal queue lifecycle after expiry.
                 try:
                     saved = await asyncio.to_thread(
-                        self._runtime.notification_input_saved,
+                        self._input_saved,
                         project,
                         batch.session_id,
                         input_id,
                     )
+                except SessionLookupUnavailableError:
+                    self._defer_batch(retry_key)
+                    _logger.warning(
+                        "Session lookup unavailable for an expired digest (%d events)",
+                        len(batch.members),
+                    )
+                    return True
                 except (SQLAlchemyError, EnvelopeCipherUnavailableError):
                     # Unknown whether it was saved, so it isn't settled or counted yet.
                     _logger.warning(
                         "Expired digest receipt unavailable (%d events)", len(batch.members)
                     )
+                    self._back_off_unresolved(retry_key)
                     return True
                 except ValueError:
                     # Retrying can't repair a damaged receipt, so settle it without counting.
@@ -1334,10 +1654,18 @@ class FactoryNotifications:
             refused = self._latest_delivery.get(retry_key) is False
             settled = await self._settle_digest(batch, NOTIFICATION_SKIPPED, singleton)
             self._forget_batch(retry_key)
-            if settled and expired and refused and not saved and access is not None and not own:
+            if (
+                settled
+                and expired
+                and refused
+                and not saved
+                and access is not None
+                and not own
+                and self._counts_expired
+            ):
                 try:
                     session = await asyncio.to_thread(
-                        self._runtime.project_session, project, batch.session_id, label_keys=()
+                        self._project_session, project, batch.session_id, label_keys=()
                     )
                     store = self._runtime.conversation_store
                     if session is not None and store is not None:
@@ -1350,6 +1678,8 @@ class FactoryNotifications:
                             trigger=input_id,
                             since=batch.created_at,
                         )
+                except SessionLookupUnavailableError:
+                    _logger.warning("Session lookup unavailable for an expired digest count")
                 except Exception:
                     _logger.exception("Unable to count an expired digest")
             return False
@@ -1382,7 +1712,14 @@ class FactoryNotifications:
             if settled and outcome == "delivered":
                 _record_outcome("delivered")
             return False
-        session = await asyncio.to_thread(self._runtime.project_session, project, batch.session_id)
+        try:
+            session = await asyncio.to_thread(self._project_session, project, batch.session_id)
+        except SessionLookupUnavailableError:
+            self._defer_batch(retry_key)
+            _logger.warning(
+                "Session lookup unavailable for a digest (%d events)", len(batch.members)
+            )
+            return True
         if session is None and singleton is not None:
             await self._settle_digest(batch, NOTIFICATION_SKIPPED, singleton)
             self._forget_batch(retry_key)
@@ -1446,6 +1783,11 @@ class FactoryNotifications:
         while len(self._retry_at) > CANDIDATE_CURSORS_MAX:
             expired_id, _ = self._retry_at.popitem(last=False)
             self._latest_delivery.pop(expired_id, None)
+
+    def _back_off_unresolved(self, retry_key: tuple[int, str, str]) -> None:
+        """Delay a retry that made no progress after a hook read; base retries on the next pass."""
+        if self._resolve_sessions is not None:
+            self._defer_batch(retry_key)
 
     @staticmethod
     def _admission_deadline(created_at: int, budget: Mapping[str, int]) -> int:
@@ -1768,6 +2110,17 @@ class FactoryNotifications:
     ) -> tuple[list[_Delivery], dict[str, bool]]:
         """Resolve frozen recipients without consulting their current roles or routing."""
         sessions = {delivery.session.id: delivery.session for delivery in proposed or []}
+        # One lookup names every destination the resume still needs.
+        self._prefetch_sessions(
+            project,
+            [
+                item["session"]
+                for item in route["deliveries"]
+                if item["session"] not in done
+                and item["session"] not in sessions
+                and (eligible_ids is None or item["session"] in eligible_ids)
+            ],
+        )
         deliveries = []
         outcomes = {}
         for item in route["deliveries"]:
@@ -1776,7 +2129,12 @@ class FactoryNotifications:
             if eligible_ids is not None and item["session"] not in eligible_ids:
                 continue
             destination = session = sessions.get(item["session"])
-            if session is None:
+            if session is None and self._lookup_in_use(project, item["session"]):
+                destination = self._lookup_session(
+                    project, item["session"], label_keys=(CLOSED_LABEL_KEY,)
+                )
+                session = self._runtime.eligible_project_session(project, destination)
+            elif session is None:
                 store = self._runtime.conversation_store
                 destination = (
                     store.get_conversation(item["session"], label_keys=(CLOSED_LABEL_KEY,))
@@ -1800,14 +2158,19 @@ class FactoryNotifications:
     ) -> int | None:
         if event.notification_state != NOTIFICATION_HANDOFF_PENDING:
             return NOTIFICATION_SKIPPED
+        retry_key = self._singleton_retry_key(event)
+        if self._unread_backoff_active(retry_key):
+            return NOTIFICATION_HANDOFF_PENDING
 
         def recover_state(current: TicketEvent) -> int:
             handoff = current.payload.get(HANDOFF_PAYLOAD_KEY, {})
+            # Runs under the row lock: the lookup answers only from what was read before it.
             for session_id in handoff.get("pending", []):
-                if self._runtime.notification_input_saved(
+                if self._input_saved(
                     project,
                     session_id,
                     delivery_id(current, session_id),
+                    may_call=False,
                 ):
                     return NOTIFICATION_AWAITING_WORKER
             if (
@@ -1823,6 +2186,13 @@ class FactoryNotifications:
             return NOTIFICATION_SKIPPED
 
         try:
+            if self._resolve_sessions is not None:
+                # Reads the handoff's sessions before recovery takes the row lock.
+                current = event if isinstance(event, TicketEvent) else await self._current(event)
+                handoff = current.payload.get(HANDOFF_PAYLOAD_KEY, {}) if current else {}
+                await asyncio.to_thread(
+                    self._prefetch_sessions, project, handoff.get("pending", [])
+                )
             recovered_state = await asyncio.to_thread(
                 self._runtime.tickets.recover_notification_handoff,
                 event,
@@ -1833,8 +2203,13 @@ class FactoryNotifications:
                 _record_outcome("skipped")
         except EnvelopeWorkspaceError:
             raise
+        except SessionLookupUnavailableError:
+            self._defer_batch(retry_key)
+            _logger.warning("Session lookup unavailable for handoff event %s", event.id)
+            return NOTIFICATION_HANDOFF_PENDING
         except (SQLAlchemyError, ValueError, EnvelopeDecodeError, EnvelopeCipherUnavailableError):
             _logger.warning("Expired handoff receipt unavailable for event %s", event.id)
+            self._back_off_unresolved(retry_key)
             return NOTIFICATION_HANDOFF_PENDING
         return None
 
@@ -1846,6 +2221,10 @@ class FactoryNotifications:
             return event, None
         if not await asyncio.to_thread(self._batch_writes_enabled):
             return event, None
+        # Both the loop and the push path come here, so a router that can't be read waits out its
+        # backoff before any read or lookup. None keeps the event pending.
+        if self._unread_backoff_active(self._singleton_retry_key(event)):
+            return None, None
         created = await asyncio.to_thread(
             self._runtime.tickets.first_event, project.id, event.ticket_id, "created"
         )
@@ -1903,7 +2282,14 @@ class FactoryNotifications:
         )
         if set(mentioned) != {router_id}:
             return event, first_comment
-        router = await asyncio.to_thread(self._role_session, project, roles.get(router_id or ""))
+        try:
+            router = await asyncio.to_thread(
+                self._role_session, project, roles.get(router_id or "")
+            )
+        except SessionLookupUnavailableError:
+            _logger.warning("Session lookup unavailable for a creation handoff")
+            self._defer_batch(self._singleton_retry_key(event))
+            return None, first_comment
         if router is None:
             return event, first_comment
         if (
@@ -1975,11 +2361,11 @@ class FactoryNotifications:
     def _routine_agent_event(
         self, project: Project, event: TicketEvent, load_roles: _HopRoles
     ) -> bool:
-        """Whether an agent's *event* is routine, so the router isn't woken for it.
+        """Whether an agent's *event* is routine, including review's next check stage.
 
         Needs-human additions and removals, final updates, mentions of the router, assignee
-        changes and moves to a human review or an end stage still wake the router, as does
-        anything this doesn't recognize.
+        changes and other moves past review still wake the router, as does anything this
+        doesn't recognize.
         """
         if not _agent_authored(event):
             return False
@@ -1996,7 +2382,11 @@ class FactoryNotifications:
         if "labels" in changes and not event.label_routine:
             return False
         if "stage_id" in changes:
-            return _routine_stage(factory_settings(project.config), changes["stage_id"])
+            return _routine_stage(
+                factory_settings(project.config),
+                changes["stage_id"],
+                payload.get("previous_stage"),
+            )
         return True
 
     def _mentions_router(
@@ -2018,15 +2408,227 @@ class FactoryNotifications:
         """The role's session while it still works as the role in this project."""
         if role is None:
             return None
-        session = self._runtime.project_session(
+        session = self._project_session(
             project, role.active_session_id, label_keys=(PROJECT_IDENTITY_LABEL_KEY,)
         )
         if session is None or session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != role.id:
             return None
         return session
 
+    # Sessions through the deployment's lookup when it is in use, else as the runtime reads them.
+    def _project_session(
+        self,
+        project: Project,
+        session_id: str | None,
+        *,
+        label_keys: tuple[str, ...] | None = None,
+    ) -> Conversation | None:
+        """*session_id* as :meth:`FactoryRuntime.project_session` decides it, with the same
+        eligibility check applied to whatever the deployment's lookup reported.
+
+        :raises SessionLookupUnavailableError: If the lookup couldn't read the session, so
+            the event stays pending until its delivery backoff allows another attempt.
+        """
+        keys = {} if label_keys is None else {"label_keys": label_keys}  # As upstream calls it.
+        if self._resolve_sessions is None or session_id is None:
+            return self._runtime.project_session(project, session_id, **keys)
+        session = self._lookup_session(project, session_id, label_keys=label_keys or ())
+        return self._runtime.eligible_project_session(project, session)
+
+    def _lookup_session(
+        self,
+        project: Project,
+        session_id: str,
+        *,
+        label_keys: tuple[str, ...] = (),
+        may_call: bool = True,
+    ) -> Conversation | None:
+        """The session as the deployment's lookup reported it this pass, before eligibility.
+
+        :raises SessionLookupUnavailableError: If the lookup couldn't read the session.
+        """
+        self._prefetch_sessions(project, [session_id], may_call=may_call)
+        known = self._session_scope().cache.get((current_workspace_id(), project.id), {})
+        # Null: the lookup isn't in use for this project, so the runtime reads the session.
+        if known is None:
+            return self._runtime.session_conversation(
+                session_id, label_keys=tuple(sorted({CLOSED_LABEL_KEY, *label_keys}))
+            )
+        session = known.get(session_id, _UNREAD)
+        if isinstance(session, _Unread):
+            raise SessionLookupUnavailableError("The session lookup is unavailable; retry later")
+        return session
+
+    def _lookup_in_use(self, project: Project, session_id: str, *, may_call: bool = True) -> bool:
+        """Whether the deployment's lookup answers for *project* in this pass, not the runtime."""
+        if self._resolve_sessions is None:
+            return False
+        self._prefetch_sessions(project, [session_id], may_call=may_call)
+        cache = self._session_scope().cache
+        return cache.get((current_workspace_id(), project.id), {}) is not None
+
+    def _input_saved(
+        self, project: Project, session_id: str, input_id: str, *, may_call: bool = True
+    ) -> bool:
+        """:meth:`FactoryRuntime.notification_input_saved` for a session the lookup may read."""
+        if not self._lookup_in_use(project, session_id, may_call=may_call):
+            return self._runtime.notification_input_saved(project, session_id, input_id)
+        session = self._lookup_session(project, session_id, may_call=may_call)
+        return self._runtime.notification_input_saved(project, session, input_id)
+
+    def _session_scope(self) -> _SessionScope:
+        """The cache this call reads: a push's own, so it never shares the pass's answers."""
+        push = _PUSH_SESSIONS.get()
+        if push is not None:
+            return _SessionScope(push, contextlib.nullcontext(), budgeted=False)
+        return _SessionScope(self._pass_sessions, self._pass_sessions_lock, budgeted=True)
+
+    def _prefetch_sessions(
+        self, project: Project, session_ids: Sequence[str], *, may_call: bool = True
+    ) -> None:
+        """Look up the sessions this pass or push hasn't yet, in one call. The first call for a
+        project in a planning unit also names every role's active session, so a unit usually
+        takes one call. A lookup still running when its pass ends, as after a push times out,
+        keeps nothing.
+
+        :param may_call: False under a row lock: answers only from what the scope already holds.
+        :raises SessionLookupUnavailableError: If the lookup fails, answers nothing for the ids,
+            or leaves a session out. Each such session stays unread for the rest of the scope,
+            so its callers defer until their backoff is due.
+        :raises _SessionLookupBudgetError: If the project's calls for this pass are used up.
+        """
+        if self._resolve_sessions is None or not session_ids:
+            return
+        scope = self._session_scope()
+        key = (current_workspace_id(), project.id)
+        with scope.lock:
+            started = key in scope.cache
+            known = scope.cache.get(key)
+        if started:
+            if known is None:
+                return
+            wanted = [one for one in dict.fromkeys(session_ids) if one not in known]
+            if wanted and not may_call:
+                raise SessionLookupUnavailableError(_NEEDS_LOOKUP_CALL)
+            if not known and may_call:
+                # A unit's first read after its answers were dropped names the roles' sessions too.
+                wanted = list(dict.fromkeys([*wanted, *self._active_role_sessions(project)]))
+        else:
+            if not may_call:
+                raise SessionLookupUnavailableError(_NEEDS_LOOKUP_CALL)
+            self._spend_session_lookup(project, scope, counted=False)
+            # Ask before reading the roles, so a pass with the lookup off reads what upstream does.
+            try:
+                in_use = self._resolve_sessions(project, ())
+            except Exception as error:
+                self._keep_pass_sessions(scope, key, dict.fromkeys(session_ids, _UNREAD))
+                raise SessionLookupUnavailableError(
+                    "The session lookup failed; retry later"
+                ) from error
+            if in_use is None:
+                self._keep_pass_sessions(scope, key, None)
+                return
+            known = {}
+            wanted = list(dict.fromkeys([*session_ids, *self._active_role_sessions(project)]))
+        if not wanted:
+            return
+        self._spend_session_lookup(project, scope, counted=True)
+        reported: dict[str, Conversation | _Unread | None] | None = None
+        try:
+            found = self._resolve_sessions(project, wanted)
+            if found is not None:
+                # A session the lookup left out, or answered under another id, stays unread.
+                # Reading the answer is in the guard too: a hook's read error is a lookup failure.
+                reported = {one: _reported_session(found, one) for one in wanted}
+        except Exception as error:
+            self._keep_pass_sessions(scope, key, {**known, **dict.fromkeys(wanted, _UNREAD)})
+            raise SessionLookupUnavailableError(
+                "The session lookup failed; retry later"
+            ) from error
+        if reported is None:
+            self._keep_pass_sessions(scope, key, {**known, **dict.fromkeys(wanted, _UNREAD)})
+            raise SessionLookupUnavailableError("The session lookup answered no sessions")
+        self._keep_pass_sessions(scope, key, {**known, **reported})
+
+    def _keep_pass_sessions(
+        self,
+        scope: _SessionScope,
+        key: tuple[int, str],
+        sessions: dict[str, Conversation | _Unread | None] | None,
+    ) -> None:
+        """Keep a lookup's answers in the cache it read. An ended pass rebinds its cache, so a
+        late answer lands in a dict nothing reads."""
+        with scope.lock:
+            scope.cache[key] = sessions
+
+    def _end_pass_sessions(self, key: tuple[int, str] | None = None) -> None:
+        """Drop the pass's answers and lookup budget, one project's answers or all. Runs on the
+        event loop, so it rebinds: a lookup still on a worker thread writes into the old dict."""
+        if key is None:
+            self._pass_sessions = {}
+            self._pass_lookup_counts = {}
+            self._pass_planned_projects = set()
+            return
+        remaining = dict(self._pass_sessions)
+        remaining.pop(key, None)
+        self._pass_sessions = remaining
+
+    def _unit_roles(self, project: Project, load_roles: _HopRoles) -> _HopRoles:
+        """The roles one planning unit reads. With the lookup on, a unit re-reads its project's
+        roles and drops its session answers, so a reassignment or closure since then shows.
+        A push drops only its own answers, never the pass's."""
+        if self._resolve_sessions is None:
+            return load_roles
+        key = (current_workspace_id(), project.id)
+        self._pass_roles.pop(key, None)
+        push_answers = _PUSH_SESSIONS.get()
+        if push_answers is not None:
+            if push_answers.get(key) is not None:
+                push_answers[key] = {}
+            return self._pass_roles_for(project)
+        # Event loop: rebinds the pass's answers, so a lookup still on a worker thread writes
+        # into the old dict. An in-use answer of None stays for the pass.
+        answers = dict(self._pass_sessions)
+        if answers.get(key) is not None:
+            answers[key] = {}
+        self._pass_sessions = answers
+        return self._pass_roles_for(project)
+
+    def _claim_budget_exemption(self, project: Project) -> contextvars.Token[bool]:
+        """Let this planning unit pass the lookup cap if it is the project's first this pass,
+        so one unit always progresses; the cap bounds the rest."""
+        if self._resolve_sessions is None:
+            return _SESSION_CAP_EXEMPT.set(False)
+        key = (current_workspace_id(), project.id)
+        # Event loop only, so no lock.
+        first = key not in self._pass_planned_projects
+        self._pass_planned_projects.add(key)
+        return _SESSION_CAP_EXEMPT.set(first)
+
+    def _spend_session_lookup(
+        self, project: Project, scope: _SessionScope, *, counted: bool
+    ) -> None:
+        """Refuse a lookup call once the project has used this pass's calls; *counted* calls
+        use one. A push's lookups are not budgeted.
+
+        :raises _SessionLookupBudgetError: If the project's calls for this pass are used up.
+        """
+        if not scope.budgeted:
+            return
+        key = (current_workspace_id(), project.id)
+        with self._pass_sessions_lock:
+            used = self._pass_lookup_counts.get(key, 0)
+            if used >= MAX_SESSION_LOOKUPS_PER_PROJECT_PER_PASS and not _SESSION_CAP_EXEMPT.get():
+                raise _SessionLookupBudgetError(project.id)
+            if counted:
+                self._pass_lookup_counts[key] = used + 1
+
     def _person_comment(self, project: Project, ticket: Ticket, event: TicketEvent) -> _Plan:
-        roles = self._roles(project)
+        if self._resolve_sessions is None:
+            roles = self._roles(project)
+        else:
+            # The unit's listing also serves its active-session reads.
+            roles = self._pass_roles_for(project)()
         settings = factory_settings(project.config)
         router_role = roles.get(effective_router(settings, list(roles)) or "")
         router = self._role_session(project, router_role)
@@ -2080,9 +2682,10 @@ class FactoryNotifications:
             router=None,
         )
         tiers = []
+        self._prefetch_sessions(project, [session_id for session_id, _ in order])
         for session_id, why in order:
             session = router if router is not None and session_id == router.id else None
-            session = session or self._runtime.project_session(project, session_id)
+            session = session or self._project_session(project, session_id)
             if session is not None:
                 tiers.append([delivery(session, why)])
         excluded = {router_id, reviewer_id, *(session_id for session_id, _ in order)}
@@ -2127,9 +2730,11 @@ class FactoryNotifications:
         preferred = list(
             dict.fromkeys(session_id for session_id in commenters if session_id in recent)
         )
+        if not route.get("after"):
+            self._prefetch_sessions(project, [one for one in preferred if one not in excluded])
         for session_id in [] if route.get("after") else preferred:
             if session_id not in excluded:
-                session = self._runtime.project_session(project, session_id)
+                session = self._project_session(project, session_id)
                 if session is not None:
                     yield [delivery(session)]
         cursor_key = (event.workspace_id, event.project_id, event.id)
@@ -2144,9 +2749,17 @@ class FactoryNotifications:
             page = self._runtime.tickets.ticket_sessions(
                 project.id, ticket.id, after=after, newest_first=True, limit=min(50, remaining)
             )
+            self._prefetch_sessions(
+                project,
+                [
+                    link.session_id
+                    for link in page.items
+                    if link.session_id not in excluded and link.session_id not in recent
+                ],
+            )
             for link in page.items:
                 if link.session_id not in excluded and link.session_id not in recent:
-                    session = self._runtime.project_session(project, link.session_id)
+                    session = self._project_session(project, link.session_id)
                     if session is not None:
                         yield [
                             replace(
@@ -2183,12 +2796,12 @@ class FactoryNotifications:
             return NOTIFICATION_DIGEST_PENDING
         author = event.actor.session_id
         if moved_in:
-            # A single reviewer needs no role listing.
-            identity = (
-                load_roles().get(reviewer_ids[0])
-                if len(reviewer_ids) > 1
-                else self._runtime.identities.get_identity(project.id, reviewer_ids[0])
-            )
+            identity = None
+            if len(reviewer_ids) > 1 or self._resolve_sessions is not None:
+                identity = load_roles().get(reviewer_ids[0])
+            if identity is None and len(reviewer_ids) == 1:
+                # Past the listing's first page, a single reviewer is read by id, as base does.
+                identity = self._runtime.identities.get_identity(project.id, reviewer_ids[0])
             first = self._role_session(project, identity)
             if first is None:
                 # The move waits for the first reviewer; the others get it in the same pass.
@@ -2231,8 +2844,10 @@ class FactoryNotifications:
                 reviewed=reviewed,
                 mentioned=reviewer_ids[0] in mentioned_roles(text, names),
             )
-            # A worker's status in review waits for a new head or an ask to wake the Reviewer.
-            if (kind == "worker" and ask == "info") or not self._relay_allowed(event):
+            # A worker's or another reviewer's status in review waits for a new head or an
+            # ask to wake the Reviewer.
+            informational = kind in ("worker", "reviewer") and ask == "info"
+            if informational or not self._relay_allowed(event):
                 return NOTIFICATION_DIGEST_PENDING
             turn = relay_turn(ticket, author, text, author=kind, ask=ask)
             return _Plan([[_Delivery(reviewer, turn)]] if reviewer is not None else [], relay=True)

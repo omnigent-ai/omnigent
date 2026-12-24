@@ -21,6 +21,7 @@ import pytest
 
 from omnigent.runtime import get_caps
 from omnigent.runtime.caps import RuntimeCaps
+from omnigent.runtime.policies.builder import PolicyBuild
 from omnigent.server.routes.sessions import routes_hooks
 from omnigent.spec.types import FunctionPolicySpec, FunctionRef
 from tests._helpers.polling import poll_until_async
@@ -124,13 +125,13 @@ async def test_no_policy_check_runs_off_the_event_loop(
     session_id = resp.json()["id"]
 
     check_threads: list[threading.Thread] = []
-    real_check = routes_hooks.any_policies_apply
+    real_check = routes_hooks.policy_build_needed
 
-    def recording_check(**kwargs: Any) -> bool:
+    def recording_check(**kwargs: Any) -> PolicyBuild:
         check_threads.append(threading.current_thread())
         return real_check(**kwargs)
 
-    monkeypatch.setattr(routes_hooks, "any_policies_apply", recording_check)
+    monkeypatch.setattr(routes_hooks, "policy_build_needed", recording_check)
 
     resp = await auth_client.post(
         f"/v1/sessions/{session_id}/policies/evaluate",

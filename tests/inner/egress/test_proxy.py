@@ -37,6 +37,8 @@ from omnigent.inner.datamodel import (
     CredentialSourceSpec,
 )
 from omnigent.inner.egress import controller
+from omnigent.inner.egress import http2 as http2_module
+from omnigent.inner.egress import proxy as proxy_module
 from omnigent.inner.egress.ca import ensure_ca, ensure_ca_bundle
 from omnigent.inner.egress.certs import HostCertCache
 from omnigent.inner.egress.proxy import EgressProxy, RequestBodyTransform
@@ -44,6 +46,12 @@ from omnigent.inner.egress.rules import parse_rules
 from omnigent.inner.sandbox import SandboxPolicy
 from omnigent.spec.parser import _parse_credential_proxy
 from tests._helpers.egress_h2 import h2_client_exchange as _h2_client_exchange
+from tests._helpers.egress_h2 import (
+    h2_client_multi_stream_exchange,
+    https_connect_request,
+    plain_http_proxy_request,
+    resolve_to_ips,
+)
 
 
 @pytest.fixture()
@@ -1833,6 +1841,54 @@ async def test_connect_advertises_http2_only_for_safe_passthrough(
             assert caplog.text.count("HTTP/2 unavailable because h2 isn't installed") == 1
     finally:
         await proxy.stop()
+
+
+@pytest.mark.asyncio
+async def test_without_h2_an_unnegotiated_http2_preface_is_refused_before_any_upstream(
+    ca_paths: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "h2", None)
+    monkeypatch.setitem(sys.modules, "h2.connection", None)
+    cert_path, key_path, bundle_path = ca_paths
+    host = "agent.example.com"
+    accepted: list[bool] = []
+
+    async def _upstream(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        accepted.append(True)
+        writer.close()
+
+    upstream = await asyncio.start_server(_upstream, "127.0.0.1", 0)
+    upstream_port = upstream.sockets[0].getsockname()[1]
+    proxy = EgressProxy(
+        parse_rules([f"* {host}/**"]),
+        cert_path,
+        key_path,
+        upstream_ca_bundle=bundle_path,
+        block_private_destinations=False,
+    )
+    proxy_port = await proxy.start_tcp()
+    monkeypatch.setattr(asyncio.get_event_loop(), "getaddrinfo", _resolve_to_loopback())
+
+    try:
+        # The client offers no ALPN and sends the HTTP/2 preface anyway.
+        observed = await asyncio.wait_for(
+            asyncio.to_thread(
+                _mitm_client_send_inner,
+                proxy_port,
+                f"{host}:{upstream_port}",
+                host,
+                bundle_path,
+                b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+            ),
+            timeout=15,
+        )
+        assert b"403 Forbidden" in observed
+        assert b"omnigent[linux-bwrap]" in observed
+        assert accepted == []
+    finally:
+        await proxy.stop()
+        upstream.close()
+        await upstream.wait_closed()
 
 
 @pytest.mark.asyncio
@@ -3931,3 +3987,467 @@ async def test_denied_request_never_contacts_upstream_proxy(
 
     assert b"403 Forbidden" in response
     assert not contacted
+
+
+@pytest.mark.parametrize("host", ["agent.example.com", "192.0.2.10"])
+@pytest.mark.parametrize("protocol", ["http", "https", "h2"])
+async def test_host_policy_is_live_and_isolated(
+    ca_paths: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    host: str,
+    protocol: str,
+) -> None:
+    cert_path, key_path, bundle_path = ca_paths
+    port = 80 if protocol == "http" else 443
+    grants = [{(host, port)}, set()]
+    checks = [Mock(side_effect=lambda h, p, owned=owned: (h, p) in owned) for owned in grants]
+    captured: list[_CapturedRequest] = []
+    upstream = await _start_capturing_upstream(captured)
+    upstream_port = upstream.sockets[0].getsockname()[1]
+
+    async def open_local(request_host, connect_host, request_port, ssl_ctx=None):
+        assert (request_host, connect_host, request_port) == (host, host, port)
+        assert (ssl_ctx is not None) == (protocol != "http")
+        return await asyncio.open_connection("127.0.0.1", upstream_port)
+
+    monkeypatch.setattr(proxy_module, "_open_upstream", open_local)
+    proxies = [
+        EgressProxy(
+            parse_rules([f"GET {host}:{port}/allowed"]),
+            cert_path,
+            key_path,
+            block_private_destinations=False,
+            host_policy_check=checks[index],
+            credential_rewrites=[
+                CredentialRewriteRule(host=host, scheme="bearer", real_secret=f"secret-{index}")
+            ],
+        )
+        for index in range(2)
+    ]
+    # Keep IP policy coverage independent of the existing lack of IP SAN certificates.
+    for proxy in proxies:
+        monkeypatch.setattr(
+            proxy._cert_cache,
+            "get_ssl_context",
+            lambda _: HostCertCache(cert_path, key_path).get_ssl_context("agent.example.com"),
+        )
+    ports = [await proxy.start_tcp() for proxy in proxies]
+
+    async def request(index: int, method: str = "GET", path: str = "/allowed") -> bytes:
+        if protocol == "h2":
+            headers, _, _ = await asyncio.to_thread(
+                _h2_client_exchange,
+                ports[index],
+                host,
+                "agent.example.com",
+                bundle_path,
+                [
+                    (":method", method),
+                    (":scheme", "https"),
+                    (":authority", host),
+                    (":path", path),
+                ],
+            )
+            return headers[":status"].encode()
+        if protocol == "https":
+            return await asyncio.to_thread(
+                https_connect_request,
+                ports[index],
+                host,
+                "agent.example.com",
+                bundle_path,
+                f"{method} {path} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode(),
+            )
+        return await asyncio.to_thread(
+            plain_http_proxy_request,
+            ports[index],
+            f"{method} http://{host}{path} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode(),
+        )
+
+    async def denied(index: int) -> bytes:
+        if protocol == "http":
+            return await request(index)
+        return await asyncio.to_thread(
+            plain_http_proxy_request,
+            ports[index],
+            f"CONNECT {host} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode(),
+        )
+
+    try:
+        assert b"200" in await request(0)
+        assert b"403" in await denied(1)
+        assert [entry.authorization for entry in captured] == ["Bearer secret-0"]
+        grants[0].clear()
+        grants[1].add((host, port))
+        assert b"403" in await denied(0)
+        assert b"200" in await request(1)
+        assert [entry.authorization for entry in captured] == [
+            "Bearer secret-0",
+            "Bearer secret-1",
+        ]
+        for method, path in [("POST", "/allowed"), ("GET", "/forbidden")]:
+            calls_before = checks[1].call_count
+            assert b"403" in await request(1, method, path)
+            assert checks[1].call_count - calls_before == (0 if protocol == "http" else 1)
+        assert len(captured) == 2
+        for check in checks:
+            assert check.call_args_list
+            assert all(call.args == (host, port) for call in check.call_args_list)
+    finally:
+        for proxy in proxies:
+            await proxy.stop()
+        upstream.close()
+        await upstream.wait_closed()
+
+
+@pytest.mark.parametrize("protocol", ["http", "connect", "https", "h2"])
+@pytest.mark.parametrize("failure", [False, RuntimeError("private policy detail"), 1])
+async def test_host_policy_failure_denies_before_upstream(
+    ca_paths: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    protocol: str,
+    failure: object,
+) -> None:
+    cert_path, key_path, bundle_path = ca_paths
+    host, port = "agent.example.com", 8443
+    decisions = ([True] if protocol in {"https", "h2"} else []) + [failure]
+    check = Mock(side_effect=decisions)
+    proxy = EgressProxy(
+        parse_rules([f"GET {host}:{port}/allowed"]),
+        cert_path,
+        key_path,
+        block_private_destinations=False,
+        host_policy_check=check,
+    )
+    opener = AsyncMock(side_effect=AssertionError("must not dial"))
+    monkeypatch.setattr(proxy_module, "_open_upstream", opener)
+    proxy_port = await proxy.start_tcp()
+    try:
+        if protocol == "h2":
+            headers, body, _ = await asyncio.to_thread(
+                _h2_client_exchange,
+                proxy_port,
+                f"{host}:{port}",
+                host,
+                bundle_path,
+                [
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":authority", f"{host}:{port}"),
+                    (":path", "/allowed"),
+                ],
+            )
+            response = headers[":status"].encode() + body
+        elif protocol == "https":
+            response = await asyncio.to_thread(
+                https_connect_request,
+                proxy_port,
+                f"{host}:{port}",
+                host,
+                bundle_path,
+                f"GET /allowed HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode(),
+            )
+        else:
+            target = f"{host}:{port}" if protocol == "connect" else f"http://{host}:{port}/allowed"
+            method = "CONNECT" if protocol == "connect" else "GET"
+            response = await asyncio.to_thread(
+                plain_http_proxy_request,
+                proxy_port,
+                f"{method} {target} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode(),
+            )
+        assert b"403" in response
+        assert b"private policy detail" not in response
+        opener.assert_not_awaited()
+        assert check.call_count == len(decisions)
+        assert all(call.args == (host, port) for call in check.call_args_list)
+    finally:
+        await proxy.stop()
+
+
+@pytest.mark.parametrize("host", ["agent.example.com", "192.0.2.10"])
+@pytest.mark.parametrize("fail_after_first", [False, True])
+async def test_host_policy_rechecks_later_h2_streams(
+    ca_paths: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    host: str,
+    fail_after_first: bool,
+) -> None:
+    cert_path, key_path, bundle_path = ca_paths
+    grants = {(host, 443)}
+    received_paths: list[str] = []
+    calls: list[tuple[str, int]] = []
+
+    def allows(request_host: str, request_port: int) -> bool:
+        calls.append((request_host, request_port))
+        if fail_after_first and not grants:
+            raise RuntimeError("policy unavailable")
+        return (request_host, request_port) in grants
+
+    async def upstream_handler(reader, writer):
+        connection = h2.connection.H2Connection(
+            config=h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+        )
+        connection.initiate_connection()
+        writer.write(connection.data_to_send())
+        await writer.drain()
+        try:
+            while data := await reader.read(65536):
+                for event in connection.receive_data(data):
+                    if isinstance(event, h2.events.RequestReceived):
+                        received_paths.append(dict(event.headers)[":path"])
+                        grants.clear()
+                        connection.send_headers(event.stream_id, [(":status", "200")])
+                        connection.send_data(event.stream_id, b"admitted", end_stream=True)
+                writer.write(connection.data_to_send())
+                await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    context = HostCertCache(cert_path, key_path).get_ssl_context("agent.example.com")
+    context.set_alpn_protocols(["h2"])
+    upstream = await asyncio.start_server(upstream_handler, "127.0.0.1", 0, ssl=context)
+    upstream_port = upstream.sockets[0].getsockname()[1]
+    proxy = EgressProxy(
+        parse_rules([f"GET {host}:443/allowed"]),
+        cert_path,
+        key_path,
+        upstream_ca_bundle=bundle_path,
+        block_private_destinations=False,
+        host_policy_check=allows,
+    )
+    monkeypatch.setattr(proxy._cert_cache, "get_ssl_context", lambda _: context)
+
+    async def open_local(request_host, connect_host, port, ssl_ctx):
+        assert (request_host, connect_host, port) == (host, host, 443)
+        return await asyncio.open_connection(
+            "127.0.0.1", upstream_port, ssl=ssl_ctx, server_hostname="agent.example.com"
+        )
+
+    monkeypatch.setattr(proxy_module, "_open_upstream", open_local)
+    proxy_port = await proxy.start_tcp()
+    headers = [
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", host),
+        (":path", "/allowed"),
+    ]
+    try:
+        responses = await asyncio.to_thread(
+            h2_client_multi_stream_exchange,
+            proxy_port,
+            host,
+            "agent.example.com",
+            bundle_path,
+            [(headers, b"")] * 3,
+            sequential=True,
+        )
+        assert [response[0][":status"] for response in responses] == ["200", "403", "403"]
+        assert responses[0][1] == b"admitted"
+        assert received_paths == ["/allowed"]
+        assert calls == [(host, 443)] * 4
+    finally:
+        await proxy.stop()
+        upstream.close()
+        await upstream.wait_closed()
+
+
+@pytest.mark.parametrize(
+    "guard", ["host", "port", "method", "path", "private", "credential", "auth"]
+)
+async def test_host_policy_cannot_override_existing_guards(
+    ca_paths: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    guard: str,
+) -> None:
+    cert_path, key_path, _ = ca_paths
+    host = "agent.example.com"
+    check = Mock(return_value=True)
+    proxy = EgressProxy(
+        parse_rules([f"GET {host}:80/allowed"]),
+        cert_path,
+        key_path,
+        block_private_destinations=guard == "private",
+        auth_token="proxy-token" if guard == "auth" else None,
+        credential_rewrites=[
+            CredentialRewriteRule(
+                host="other.example.com",
+                scheme="bearer",
+                real_secret="other-secret",
+                synthetic=f"{SYNTHETIC_CREDENTIAL_PREFIX}other",
+            )
+        ],
+        host_policy_check=check,
+    )
+    opener = AsyncMock(side_effect=AssertionError("must not dial"))
+    monkeypatch.setattr(proxy_module, "_open_upstream", opener)
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve_to_ips(["127.0.0.1"]))
+    request_host = "other.example.com" if guard == "host" else host
+    port = 8080 if guard == "port" else 80
+    method = "POST" if guard == "method" else "GET"
+    path = "/forbidden" if guard == "path" else "/allowed"
+    auth = (
+        f"Authorization: Bearer {SYNTHETIC_CREDENTIAL_PREFIX}other\r\n"
+        if guard == "credential"
+        else ""
+    )
+    proxy_port = await proxy.start_tcp()
+    try:
+        response = await asyncio.to_thread(
+            plain_http_proxy_request,
+            proxy_port,
+            (
+                f"{method} http://{request_host}:{port}{path} HTTP/1.1\r\n"
+                f"Host: {request_host}\r\n{auth}\r\n"
+            ).encode(),
+        )
+        assert (b"407" if guard == "auth" else b"403") in response
+        opener.assert_not_awaited()
+        assert check.call_count == (1 if guard in {"private", "credential"} else 0)
+    finally:
+        await proxy.stop()
+
+
+@pytest.mark.parametrize("installed", [False, True])
+@pytest.mark.parametrize("protocol", ["http", "https", "h2"])
+async def test_host_policy_preserves_destination_pinning_and_absent_path(
+    ca_paths: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    installed: bool,
+    protocol: str,
+) -> None:
+    cert_path, key_path, bundle_path = ca_paths
+    host = "agent.example.com"
+    port = 80 if protocol == "http" else 443
+    check = Mock(return_value=True)
+    proxy_dispatch = Mock(wraps=proxy_module.host_policy_allows)
+    h2_dispatch = Mock(wraps=http2_module.host_policy_allows)
+    monkeypatch.setattr(proxy_module, "host_policy_allows", proxy_dispatch)
+    monkeypatch.setattr(http2_module, "host_policy_allows", h2_dispatch)
+    proxy = EgressProxy(
+        parse_rules([f"GET {host}:{port}/allowed"]),
+        cert_path,
+        key_path,
+        upstream_ca_bundle=bundle_path,
+        host_policy_check=check if installed else None,
+    )
+    captured: list[_CapturedRequest] = []
+    upstream_context = (
+        HostCertCache(cert_path, key_path).get_ssl_context(host) if protocol != "http" else None
+    )
+    upstream = await _start_capturing_upstream(captured, upstream_context)
+    upstream_port = upstream.sockets[0].getsockname()[1]
+    resolver = AsyncMock(side_effect=resolve_to_ips(["93.184.216.34"]))
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolver)
+
+    async def open_local(request_host, connect_host, request_port, ssl_ctx=None):
+        assert (request_host, connect_host, request_port) == (host, "93.184.216.34", port)
+        assert (ssl_ctx is not None) == (protocol != "http")
+        return await asyncio.open_connection(
+            "127.0.0.1", upstream_port, ssl=ssl_ctx, server_hostname=host if ssl_ctx else None
+        )
+
+    opener = AsyncMock(side_effect=open_local)
+    monkeypatch.setattr(proxy_module, "_open_upstream", opener)
+    proxy_port = await proxy.start_tcp()
+    try:
+        if protocol == "h2":
+            headers = [
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", host),
+                (":path", "/allowed"),
+            ]
+            # A TLS HTTP/1 upstream exercises separate pinned dials for H2 fallback streams.
+            responses = await asyncio.to_thread(
+                h2_client_multi_stream_exchange,
+                proxy_port,
+                host,
+                host,
+                bundle_path,
+                [(headers, b"")] * 2,
+                sequential=True,
+            )
+            assert [response[0][":status"] for response in responses] == ["200", "200"]
+        elif protocol == "https":
+            response = await asyncio.to_thread(
+                https_connect_request,
+                proxy_port,
+                host,
+                host,
+                bundle_path,
+                f"GET /allowed HTTP/1.1\r\nHost: {host}\r\n\r\n".encode(),
+            )
+            assert b"200 OK" in response
+        else:
+            response = await asyncio.to_thread(
+                plain_http_proxy_request,
+                proxy_port,
+                f"GET http://{host}/allowed HTTP/1.1\r\nHost: {host}\r\n\r\n".encode(),
+            )
+            assert b"200 OK" in response
+        requests = 2 if protocol == "h2" else 1
+        assert len(captured) == opener.await_count == requests
+        # CONNECT validates once; each actual upstream dial validates and pins again.
+        assert resolver.await_count == requests + (protocol != "http")
+        assert proxy_dispatch.call_count == int(installed) * (2 if protocol == "https" else 1)
+        assert h2_dispatch.call_count == int(installed) * (2 if protocol == "h2" else 0)
+        assert check.call_count == proxy_dispatch.call_count + h2_dispatch.call_count
+        assert all(call.args == (host, port) for call in check.call_args_list)
+    finally:
+        await proxy.stop()
+        upstream.close()
+        await upstream.wait_closed()
+
+
+async def test_host_policy_revocation_allows_admitted_https_dial_to_finish(
+    ca_paths: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cert_path, key_path, bundle_path = ca_paths
+    host = "agent.example.com"
+    grants = {(host, 443)}
+    check = Mock(side_effect=lambda host, port: (host, port) in grants)
+    proxy = EgressProxy(
+        parse_rules([f"GET {host}:443/allowed"]),
+        cert_path,
+        key_path,
+        upstream_ca_bundle=bundle_path,
+        block_private_destinations=False,
+        host_policy_check=check,
+    )
+    captured: list[_CapturedRequest] = []
+    upstream_context = HostCertCache(cert_path, key_path).get_ssl_context(host)
+    upstream = await _start_capturing_upstream(captured, upstream_context)
+    upstream_port = upstream.sockets[0].getsockname()[1]
+
+    async def open_local(request_host, connect_host, port, ssl_ctx):
+        assert (request_host, connect_host, port) == (host, host, 443)
+        assert check.call_count == 2
+        # Revoke after CONNECT and request admission, before the actual upstream dial.
+        grants.clear()
+        return await asyncio.open_connection(
+            "127.0.0.1", upstream_port, ssl=ssl_ctx, server_hostname=host
+        )
+
+    opener = AsyncMock(side_effect=open_local)
+    monkeypatch.setattr(proxy_module, "_open_upstream", opener)
+    proxy_port = await proxy.start_tcp()
+    request = f"GET /allowed HTTP/1.1\r\nHost: {host}\r\n\r\n".encode()
+    try:
+        response = await asyncio.to_thread(
+            https_connect_request, proxy_port, host, host, bundle_path, request
+        )
+        assert b"200 OK" in response
+        assert not grants
+        response = await asyncio.to_thread(
+            https_connect_request, proxy_port, host, host, bundle_path, request
+        )
+        assert b"403 Forbidden" in response
+        assert check.call_count == 3
+        assert len(captured) == 1
+        opener.assert_awaited_once()
+    finally:
+        await proxy.stop()
+        upstream.close()
+        await upstream.wait_closed()

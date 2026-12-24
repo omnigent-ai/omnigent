@@ -603,15 +603,15 @@ def test_set_elicitation_observer_runs_for_request_and_resolved() -> None:
         pending_elicitations.record_publish(
             "conv_a", {"type": "response.output_text.delta", "delta": "hi"}
         )
+        pending_elicitations.record_publish("conv_a", _elicit_event("elicit_direct"))
+        pending_elicitations.resolve("conv_a", "elicit_direct")
     finally:
         pending_elicitations.set_elicitation_observer(None)
 
-    # 2 == one request + one resolved. If 3, the type filter let a
-    # text delta through and the wake notifier would fire on every
-    # streamed token. If 1, the resolved-event branch is skipping the
-    # observer (observer is request-only) and the notifier would never
-    # re-arm.
+    # Both streamed and direct resolution notify; unrelated deltas do not.
     assert seen == [
+        ("conv_a", "response.elicitation_request"),
+        ("conv_a", "response.elicitation_resolved"),
         ("conv_a", "response.elicitation_request"),
         ("conv_a", "response.elicitation_resolved"),
     ]
