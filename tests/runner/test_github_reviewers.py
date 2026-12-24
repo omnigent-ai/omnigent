@@ -136,6 +136,7 @@ def _pr_data() -> dict[str, object]:
         "milestone": None,
         "mergeStateStatus": "CLEAN",
         "autoMergeRequest": None,
+        "reviewDecision": "APPROVED",
         "additions": 120,
         "deletions": 7,
         "changedFiles": 4,

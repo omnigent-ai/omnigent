@@ -132,6 +132,23 @@ describe("pullRequestReviewStatus", () => {
       pullRequestReviewStatus([reviewer("cy", "APPROVED"), reviewer("bo", "CHANGES_REQUESTED")]),
     ).toBe("changes_requested");
   });
+
+  it("doesn't call approvals approved while GitHub's decision still requires review", () => {
+    const approval = reviewer("cy", "APPROVED");
+    expect(pullRequestReviewStatus([approval, reviewer("bo", "PENDING")], "REVIEW_REQUIRED")).toBe(
+      "review_requested",
+    );
+    expect(pullRequestReviewStatus([approval], "REVIEW_REQUIRED")).toBe("review_required");
+    expect(
+      pullRequestReviewStatus([approval, reviewer("bo", "CHANGES_REQUESTED")], "REVIEW_REQUIRED"),
+    ).toBe("changes_requested");
+    expect(pullRequestReviewStatus([reviewer("bo", "COMMENTED")], "REVIEW_REQUIRED")).toBe(
+      undefined,
+    );
+    expect(pullRequestReviewStatus([approval], "APPROVED")).toBe("approved");
+    // No review rule applies, or the host predates the decision.
+    expect(pullRequestReviewStatus([approval], null)).toBe("approved");
+  });
 });
 
 describe("reviewRequestedFrom", () => {
@@ -280,6 +297,15 @@ describe("pullRequestListRow", () => {
     expect(loading).toMatchObject({ title: undefined, state: "closed", checks: undefined });
     expect(loading.needsYou).toBe(false);
     expect(loading.checksIncomplete).toBe(false);
+  });
+
+  it("weighs the live PR's reviewers with GitHub's review decision", () => {
+    const reviewers = [reviewer("cy", "APPROVED"), reviewer("bo", "PENDING")];
+    expect(pullRequestListRow(association(), pullRequest({ reviewers }), null).review).toBe(
+      "approved",
+    );
+    const required = pullRequest({ reviewers, review_decision: "REVIEW_REQUIRED" });
+    expect(pullRequestListRow(association(), required, null).review).toBe("review_requested");
   });
 
   it("marks unreadable checks as incomplete", () => {

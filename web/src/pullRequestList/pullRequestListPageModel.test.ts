@@ -335,6 +335,10 @@ describe("pageStatus", () => {
     });
     expect(status(entry({ review: "changes_requested" })).label).toBe("Changes Requested");
     expect(status(entry({ review: "approved" })).label).toBe("Approved");
+    expect(status(entry({ review: "review_required" }))).toMatchObject({
+      label: "Review Required",
+      tone: "warning",
+    });
     expect(status(entry()).label).toBe("Open");
   });
 
@@ -392,6 +396,7 @@ describe("pageStatus", () => {
       ["approved", "approved", "approved"],
       ["changes_requested", "changes_requested", "changes-requested"],
       ["review_requested", "review_required", "review-requested"],
+      ["review_required", "review_required", "review-requested"],
     ] as const) {
       expect(status(entry({ review })).meaning).toBe(meaning);
       expect(status(entry({ mergeReadinessView: readiness(readinessStatus) })).meaning).toBe(
