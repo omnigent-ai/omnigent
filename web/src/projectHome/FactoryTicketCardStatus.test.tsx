@@ -260,6 +260,36 @@ describe("label fitting", () => {
 });
 
 describe("ticket card metadata", () => {
+  it.each([
+    { priority: undefined, name: "Legacy", bars: 0 },
+    { priority: 0, name: "None", bars: 0 },
+    { priority: 1, name: "Urgent", bars: 0 },
+    { priority: 2, name: "High", bars: 3 },
+    { priority: 3, name: "Medium", bars: 2 },
+    { priority: 4, name: "Low", bars: 1 },
+  ] as const)(
+    "renders list priority $name in the icon and link description",
+    ({ priority, name, bars }) => {
+      renderCard({ ...cardWith(null), priority }, { enabled: false });
+      const link = screen.getByRole("link", { name: "Inbox filter by project" });
+      if (priority === undefined || priority === 0) {
+        expect(screen.queryByRole("img")).toBeNull();
+        expect(link).not.toHaveAccessibleDescription(/Priority/);
+      } else {
+        const icon = screen.getByRole("img", { name });
+        expect(icon).toBeVisible();
+        expect(link).toHaveAccessibleDescription(new RegExp(`Priority: ${name}`));
+        if (priority === 1) {
+          expect(icon).toHaveClass("text-warning!");
+          expect(icon.querySelector('rect[fill="currentColor"]')).not.toBeNull();
+        } else {
+          expect(icon.querySelectorAll("rect")).toHaveLength(3);
+          expect(icon.querySelectorAll('rect[fill="currentColor"]')).toHaveLength(bars);
+        }
+      }
+    },
+  );
+
   it.each(["Meta", "Control", "middle"])(
     "keeps the native stretched link and href for %s-click",
     (modifier) => {
