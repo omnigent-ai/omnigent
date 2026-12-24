@@ -1,3 +1,4 @@
+// Guards comment selection offsets and cited lines across file edits and line endings.
 import { describe, expect, it } from "vitest";
 
 import {
@@ -62,6 +63,17 @@ describe("resolveCommentSelection", () => {
 });
 
 describe("commentSelectionLines", () => {
+  it.each([
+    ["a trailing newline", "alpha\nbeta\n", 6, 11, { line: 2 }],
+    ["no trailing newline", "alpha\nbeta", 6, 10, { line: 2 }],
+    ["CRLF line endings", "alpha\r\nbeta\r\n", 7, 13, { line: 2 }],
+    ["CRLF without a trailing newline", "alpha\r\nbeta", 7, 11, { line: 2 }],
+    ["consecutive newlines", "alpha\n\nbeta\n", 7, 12, { line: 3 }],
+    ["an empty string", "", 0, 0, { line: 1 }],
+  ] as const)("cites lines with %s", (_label, text, start_index, end_index, expected) => {
+    expect(commentSelectionLines(request({ text, start_index, end_index }))).toEqual(expected);
+  });
+
   it("cites the selected line", () => {
     expect(commentSelectionLines(request())).toEqual({ line: 2 });
   });
