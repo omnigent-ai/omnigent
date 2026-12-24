@@ -695,6 +695,14 @@ describe("ErrorBanner", () => {
   it.each([
     { code: "context_length_exceeded", message: "The conversation is too long." },
     { code: "content_policy_refusal", message: "The model's safeguards blocked this message." },
+    {
+      code: "provider_auth_failed",
+      message: "Your apiKeyHelper script is failing. Run /status to see the script's error output.",
+    },
+    {
+      code: "provider_invalid_request",
+      message: "default_model: Extra inputs are not permitted",
+    },
   ])("does not invent retry for the $code variant", ({ code, message }) => {
     render(<ErrorBanner message={message} source="llm" code={code} onRetry={vi.fn()} />);
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();

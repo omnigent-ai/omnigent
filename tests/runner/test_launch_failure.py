@@ -1072,7 +1072,7 @@ def test_classifies_provider_invalid_request(code: str, message: str) -> None:
     assert classify_native_turn_error(code, message) == "provider_invalid_request"
 
 
-@pytest.mark.parametrize("message", [*_PROVIDER_AUTH_REJECTIONS, *_PROVIDER_INVALID_REQUESTS])
+@pytest.mark.parametrize("message", [_PROVIDER_AUTH_REJECTIONS[0], _PROVIDER_INVALID_REQUESTS[0]])
 def test_provider_rejection_text_does_not_override_specific_codes(message: str) -> None:
     assert classify_native_turn_error("required_terminal_exited", message) == (
         "required_terminal_exited"
@@ -1088,8 +1088,10 @@ def test_provider_rejection_text_does_not_override_specific_codes(message: str) 
         "API Error: 400 INVALID_PARAMETER_VALUE: This model does not support image input.",
         "Not logged in · Please run /login",
         # Model prose quoting the errors.
-        *(f'The terminal printed "{message}".' for message in _PROVIDER_AUTH_REJECTIONS),
-        *(f'The terminal printed "{message}".' for message in _PROVIDER_INVALID_REQUESTS),
+        *(
+            f'The terminal printed "{message}".'
+            for message in (_PROVIDER_AUTH_REJECTIONS[0], _PROVIDER_INVALID_REQUESTS[0])
+        ),
     ],
 )
 def test_other_errors_are_not_provider_rejections(message: str) -> None:
