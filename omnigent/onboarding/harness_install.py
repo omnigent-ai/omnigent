@@ -47,6 +47,7 @@ import tempfile
 import threading
 import time
 from collections import deque
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlparse
@@ -932,7 +933,12 @@ READINESS_CLI_PROBE_TIMEOUT_S = 10.0
 # Cache successful probes to limit subprocess churn during readiness checks.
 # Launchers can delegate to an updated executable without changing themselves.
 _VERSION_PROBE_CACHE: dict[tuple[str, int, int], tuple[str, float]] = {}
-_LOGIN_PROBE_CACHE: dict[tuple[str, str], float] = {}
+_LOGIN_PROBE_CACHE: dict[tuple[str, ...], float] = {}
+# Negative verdicts of probes run with ``env_unset``. Those probes ask whether a
+# login exists apart from a credential the caller already holds (an ambient API
+# key), so a caller that has one asks on every launch; caching the "no" spares
+# a CLI exec each time at the cost of seeing a new login up to a TTL late.
+_LOGIN_PROBE_NEGATIVE_CACHE: dict[tuple[str, ...], float] = {}
 _PROBE_CACHE_LOCK = threading.Lock()
 # ponytail: a 60s TTL bounds staleness without tracking launcher dependencies.
 _VERSION_PROBE_CACHE_TTL_S = 60.0
@@ -969,6 +975,7 @@ def invalidate_harness_probe_caches() -> None:
     with _PROBE_CACHE_LOCK:
         _VERSION_PROBE_CACHE.clear()
         _LOGIN_PROBE_CACHE.clear()
+        _LOGIN_PROBE_NEGATIVE_CACHE.clear()
 
 
 def _binary_signature(binary: str) -> tuple[str, int, int] | None:
@@ -1491,7 +1498,12 @@ def install_harness_cli(key: str) -> bool:
     return try_install_harness_cli(key).installed
 
 
-def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S) -> bool:
+def harness_cli_logged_in(
+    key: str,
+    timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S,
+    *,
+    env_unset: Collection[str] = (),
+) -> bool:
     """Return whether the harness CLI itself reports a usable login.
 
     Asks the CLI's own status command (``claude auth status`` /
@@ -1512,12 +1524,17 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
     Positive verdicts are cached for :data:`_LOGIN_PROBE_CACHE_TTL_S`
     seconds per ``(key, binary)`` so readiness refreshes don't exec the
     vendor CLI on every pass; negative verdicts are never cached, and
-    :func:`harness_logout` invalidates the key's entries.
+    :func:`harness_logout` invalidates the key's entries. A probe with
+    *env_unset* has its own cache entries and also caches negative verdicts
+    (see :data:`_LOGIN_PROBE_NEGATIVE_CACHE`).
 
     :param key: A harness family, e.g. ``"anthropic"`` (Claude),
         ``"openai"`` (Codex), or ``"gemini"`` (Antigravity, via ``agy models``).
     :param timeout: Seconds to wait for the status subprocess, e.g. ``10.0`` on
         the readiness path where a hung CLI must not stall the refresh.
+    :param env_unset: Environment variables to remove from the probe's
+        environment, e.g. ``("GEMINI_API_KEY",)`` so an ambient API key the
+        CLI would accept doesn't read as a login.
     :returns: ``True`` when the CLI reports a usable login; ``False`` when the
         key has no status command, the CLI binary is missing, the status
         process failed to spawn, or the CLI reports no login.
@@ -1538,10 +1555,19 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
     # are sticky, and the readiness loop re-probing a logged-in CLI every
     # refresh is the ambient storm. Negatives always re-probe so a login
     # made a moment ago is seen immediately.
-    cache_key = (key, binary)
+    unset = tuple(sorted(set(env_unset)))
+    cache_key = (key, binary, *unset)
     with _PROBE_CACHE_LOCK:
-        if time.monotonic() < _LOGIN_PROBE_CACHE.get(cache_key, 0.0):
+        now = time.monotonic()
+        if now < _LOGIN_PROBE_CACHE.get(cache_key, 0.0):
             return True
+        if unset and now < _LOGIN_PROBE_NEGATIVE_CACHE.get(cache_key, 0.0):
+            return False
+    env_kwargs: dict[str, Any] = {}
+    if unset:
+        env_kwargs["env"] = {
+            name: value for name, value in os.environ.items() if name not in unset
+        }
     try:
         result = run_isolated(
             [binary, *spec.status_args],
@@ -1551,6 +1577,7 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
             capture_output=True,
             text=True,
             cwd=probe_cwd,
+            **env_kwargs,
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -1569,11 +1596,12 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
             payload = None
         if isinstance(payload, dict) and status_key in payload:
             logged_in = bool(payload[status_key])
-    if logged_in:
+    if logged_in or unset:
+        cache = _LOGIN_PROBE_CACHE if logged_in else _LOGIN_PROBE_NEGATIVE_CACHE
         with _PROBE_CACHE_LOCK:
-            if len(_LOGIN_PROBE_CACHE) >= _PROBE_CACHE_MAX_ENTRIES:
-                _LOGIN_PROBE_CACHE.clear()
-            _LOGIN_PROBE_CACHE[cache_key] = time.monotonic() + _LOGIN_PROBE_CACHE_TTL_S
+            if len(cache) >= _PROBE_CACHE_MAX_ENTRIES:
+                cache.clear()
+            cache[cache_key] = time.monotonic() + _LOGIN_PROBE_CACHE_TTL_S
     return logged_in
 
 
@@ -1653,6 +1681,7 @@ def harness_login(key: str) -> bool:
                 cwd_dir.cleanup()
     except (OSError, subprocess.TimeoutExpired):
         return False
+    _drop_login_probe_cache(key, _LOGIN_PROBE_NEGATIVE_CACHE)
     return _logged_in()
 
 
@@ -1682,7 +1711,16 @@ def harness_logout(key: str) -> bool:
         return False
     # Drop cached logged-in verdicts so the confirmation below re-probes —
     # a cached positive would report this successful logout as failed.
-    with _PROBE_CACHE_LOCK:
-        for cache_key in [k for k in _LOGIN_PROBE_CACHE if k[0] == key]:
-            del _LOGIN_PROBE_CACHE[cache_key]
+    _drop_login_probe_cache(key, _LOGIN_PROBE_CACHE)
     return not harness_cli_logged_in(key)
+
+
+def _drop_login_probe_cache(key: str, cache: dict[tuple[str, ...], float]) -> None:
+    """Remove *key*'s entries from one of the login-probe verdict caches.
+
+    :param key: A harness family, e.g. ``"gemini"``.
+    :param cache: :data:`_LOGIN_PROBE_CACHE` or :data:`_LOGIN_PROBE_NEGATIVE_CACHE`.
+    """
+    with _PROBE_CACHE_LOCK:
+        for cache_key in [k for k in cache if k[0] == key]:
+            del cache[cache_key]

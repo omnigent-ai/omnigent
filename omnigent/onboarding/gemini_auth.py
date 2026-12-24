@@ -61,6 +61,7 @@ import subprocess
 from pathlib import Path
 
 from omnigent.onboarding import harness_install
+from omnigent.onboarding.gemini_gateway import GEMINI_BASE_URL_ENV
 from omnigent.onboarding.provider_config import GEMINI_FAMILY
 
 _GEMINI_DIR: Path = Path(os.path.expanduser("~")) / ".gemini"
@@ -78,6 +79,13 @@ GEMINI_OAUTH_CRED_PATHS: tuple[Path, ...] = (DEFAULT_GEMINI_OAUTH_CREDS, LINUX_G
 # both places.
 _OAUTH_CRED_FIELDS: tuple[str, ...] = ("access_token", "refresh_token")
 _GEMINI_API_KEY_ENV = "GEMINI_API_KEY"
+# API-key credentials removed from the OAuth login probe's environment: with
+# one set, ``agy models`` can succeed on the key alone.
+_API_KEY_LOGIN_ENV: tuple[str, ...] = (
+    _GEMINI_API_KEY_ENV,
+    "OMNIGENT_GEMINI_API_KEY",
+    GEMINI_BASE_URL_ENV,
+)
 
 
 def _file_carries_token(path: Path) -> bool:
@@ -178,7 +186,9 @@ def gemini_oauth_login_detected() -> bool:
         return True
     try:
         return harness_install.harness_cli_logged_in(
-            GEMINI_FAMILY, timeout=harness_install.READINESS_CLI_PROBE_TIMEOUT_S
+            GEMINI_FAMILY,
+            timeout=harness_install.READINESS_CLI_PROBE_TIMEOUT_S,
+            env_unset=_API_KEY_LOGIN_ENV,
         )
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
