@@ -213,7 +213,15 @@ import secrets
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
@@ -227,6 +235,8 @@ from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
 from omnigent.db.utils import builtin_agent_id, now_epoch
 from omnigent.debug_logging import debug_event
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.inner.async_utils import track_background_task
 from omnigent.onboarding.sandboxes.base import (
     OwnerCredentialMissingError,
     SandboxCapabilityError,
@@ -4462,31 +4472,21 @@ async def _within_registration_deadline(
         ) from exc
 
 
-# Sandbox releases that a launch past its deadline does not wait for.
-# custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
-_late_sandbox_releases: set[asyncio.Future[object]] = set()
-
-
-def _release_in_background(release: Awaitable[object]) -> None:
+def _release_in_background(release: Coroutine[object, object, object]) -> None:
     """Run *release* without holding up the failed launch that started it."""
-    task = asyncio.ensure_future(release)
-    _late_sandbox_releases.add(task)
-    task.add_done_callback(_late_sandbox_releases.discard)
-    task.add_done_callback(_log_background_release_failure)
-
-
-def _log_background_release_failure(task: asyncio.Future[object]) -> None:
-    """Log a background sandbox release that raised, since nothing awaits it."""
-    if not task.cancelled() and (exc := task.exception()) is not None:
-        _logger.error("Background sandbox release failed", exc_info=exc)
+    track_background_task(
+        asyncio.create_task(release),
+        logger=_logger,
+        failure_message="Background sandbox release failed",
+    )
 
 
 async def _await_launch_step[T](
     step: Awaitable[T],
     deadline: _RegistrationDeadline | None,
-    release_late: Callable[[T], Awaitable[None]],
+    release_late: Callable[[asyncio.Future[T]], Coroutine[object, object, None]],
 ) -> T:
-    """Await a provider call, passing its result to *release_late* if it outlasts *deadline*."""
+    """Await a provider call, handing it to *release_late* if it finishes after *deadline*."""
     if deadline is None:
         return await step
     pending = asyncio.ensure_future(step)
@@ -4503,12 +4503,12 @@ async def _await_launch_step[T](
 
 
 def _release_late_result[T](
-    release_late: Callable[[T], Awaitable[None]], step: asyncio.Future[T]
+    release_late: Callable[[asyncio.Future[T]], Coroutine[object, object, None]],
+    step: asyncio.Future[T],
 ) -> None:
-    """Hand a late provider call's result to *release_late* in the background."""
-    if step.cancelled() or step.exception() is not None:
-        return
-    _release_in_background(release_late(step.result()))
+    """Hand a late provider call to *release_late* in the background."""
+    if not step.cancelled():
+        _release_in_background(release_late(step))
 
 
 async def _release_unregistered_sandbox(
@@ -4531,17 +4531,29 @@ async def _release_unregistered_sandbox(
         )
 
 
+async def _release_late_provisioned_sandbox(
+    launcher: SandboxHostLauncher,
+    host_store: HostStore,
+    host_id: str,
+    provisioned: asyncio.Future[str],
+) -> None:
+    """Release the sandbox of a provision that returned after its launch failed."""
+    if provisioned.exception() is None:
+        await _release_unregistered_sandbox(launcher, host_store, host_id, provisioned.result())
+
+
 async def _release_late_started_sandbox(
     launcher: SandboxHostLauncher,
     host_store: HostStore,
     host_id: str,
     sandbox_id: str,
-    _workspace: str,
+    _started: asyncio.Future[str],
 ) -> None:
-    """Release a provider-assigned sandbox id that startup surfaced after teardown ran."""
+    """Release a sandbox whose start returned after teardown, which can precede its resources."""
     started_id = getattr(launcher, "started_sandbox_id", None)
-    if started_id is not None and started_id != sandbox_id:
-        await _release_unregistered_sandbox(launcher, host_store, host_id, started_id)
+    for late_id in dict.fromkeys((sandbox_id, started_id)):
+        if late_id is not None:
+            await _release_unregistered_sandbox(launcher, host_store, host_id, late_id)
 
 
 async def launch_managed_host(
@@ -4632,7 +4644,7 @@ async def launch_managed_host(
         sandbox_id = await _await_launch_step(
             run_launcher_call(launcher.provision, host_name),
             deadline,
-            partial(_release_unregistered_sandbox, launcher, host_store, host_id),
+            partial(_release_late_provisioned_sandbox, launcher, host_store, host_id),
         )
     except OwnerCredentialMissingError as exc:
         # The user must act (connect the provider); not a backend failure.
@@ -4915,7 +4927,7 @@ class _HostStartupTimer:
                 self._on_stage(stage, *args, **kwargs)
 
     def abandon(self) -> None:
-        """Stop reporting stages from a start that outlives its failed launch."""
+        """Stop forwarding stages, waiting for one in flight; call it off the event loop."""
         with self._reporting:
             self._abandoned = True
 
@@ -5210,7 +5222,7 @@ async def _register_and_start_host(
         if launch_state is not None:
             launch_state.handoff_host = None
         if startup_timer is not None:
-            startup_timer.abandon()
+            await to_thread_joined(startup_timer.abandon)
         # The provider allocated the sandbox before registration or startup
         # could fail, so both failures must attempt cleanup.
         if record is None:

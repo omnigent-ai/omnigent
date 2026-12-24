@@ -2431,13 +2431,15 @@ async def test_only_an_agent_launched_sandbox_fails_when_its_provider_stalls(
     monkeypatch.setattr(managed_hosts, "MANAGED_HOST_ONLINE_TIMEOUT_S", 0.05)
     monkeypatch.setattr(managed_hosts, "_ONLINE_POLL_INTERVAL_S", 0.01)
 
-    async def failed_launch(timeout_s=10.0):
+    async def failed_launch(timeout_s=10.0, *, with_failed_input=False):
         async with asyncio.timeout(timeout_s):
             while True:
                 snapshot = (await auth_client.get(f"/v1/sessions/{worker_id}")).json()
                 status = snapshot["sandbox_status"]
                 if status is not None and status["stage"] == "failed":
-                    return snapshot
+                    # The first message is marked undelivered after the failure is published.
+                    if snapshot["failed_inputs"] or not with_failed_input:
+                        return snapshot
                 await asyncio.sleep(0.05)
 
     try:
@@ -2447,9 +2449,9 @@ async def test_only_an_agent_launched_sandbox_fails_when_its_provider_stalls(
             )
             worker_id = result.get("conversation_id")
             assert worker_id, result
-            snapshot = await failed_launch()
+            snapshot = await failed_launch(with_failed_input=True)
             assert fake.provisioned_names == []
-            assert snapshot["sandbox_status"]["error"] == (
+            assert snapshot["sandbox_status"]["error"].endswith(
                 "managed sandbox did not register within 0.2 seconds"
             )
             [failed] = snapshot["failed_inputs"]

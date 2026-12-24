@@ -12,16 +12,16 @@ from collections.abc import Callable
 from typing import Any
 
 _logger = logging.getLogger(__name__)
-_background_tasks: set[asyncio.Task[None]] = set()
+_background_tasks: set[asyncio.Task[object]] = set()
 
 
 def track_background_task(
-    task: asyncio.Task[None], *, logger: logging.Logger, failure_message: str
+    task: asyncio.Task[object], *, logger: logging.Logger, failure_message: str
 ) -> None:
     """Keep detached work alive until completion and report unexpected failures."""
     _background_tasks.add(task)
 
-    def finished(completed: asyncio.Task[None]) -> None:
+    def finished(completed: asyncio.Task[object]) -> None:
         _background_tasks.discard(completed)
         if not completed.cancelled() and (error := completed.exception()) is not None:
             logger.warning(
