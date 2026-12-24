@@ -123,6 +123,17 @@ def test_existing_and_legacy_rows_default_to_zero(previous_revision_engine: sa.E
     _assert_priority_index(engine)
     _insert_legacy_ticket(engine, 2)
 
+    tickets = sa.Table(_TABLE, sa.MetaData(), autoload_with=engine)
+    with engine.connect() as connection:
+        values = dict(
+            connection.execute(sa.select(tickets).where(tickets.c.created_at == 2))
+            .mappings()
+            .one()
+        )
+    values.update(id=(3).to_bytes(16, "big"), priority=None)
+    with pytest.raises(sa.exc.IntegrityError), engine.begin() as connection:
+        connection.execute(tickets.insert().values(**values))
+
     with engine.connect() as connection:
         assert connection.execute(
             sa.text("SELECT created_at, priority FROM project_tickets ORDER BY created_at")
