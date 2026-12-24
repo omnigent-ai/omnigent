@@ -135,7 +135,7 @@ def runner_stop_receipt_host(
     *,
     ancestry: dict[str, Conversation | None] | None = None,
 ) -> str | None:
-    """Return the host attested by the owner of this exact runner generation."""
+    """Validate the owning session's generation-bound stop receipt, not process exit."""
     from omnigent.server.routes._sessions.helpers import _host_runner_owner
 
     if not member.runner_id:
@@ -219,7 +219,7 @@ async def cleanup_descendant_stop_confirmed(
         runner_stop_receipt_host, owner, conversation_store, ancestry=ancestry
     )
     connection = registry.get(owner.host_id) if registry is not None else None
-    if receipt_host is not None and connection is None:
+    if target.runner_id is not None and receipt_host is not None and connection is None:
         return True
     if connection is not None:
         assert registry is not None
@@ -233,6 +233,7 @@ async def cleanup_descendant_stop_confirmed(
             owner if target.runner_id is None else target,
             conversation_store,
             registry,
+            target_session_id=target.id,
             ancestry=ancestry,
         )
         == "stopped"
@@ -283,6 +284,7 @@ async def query_session_stop_status(
     conversation_store: ConversationStore,
     registry: HostRegistry | None,
     *,
+    target_session_id: str | None = None,
     record_receipt: bool = False,
     require_exit_evidence: bool = False,
     ancestry: dict[str, Conversation | None] | None = None,
@@ -299,6 +301,7 @@ async def query_session_stop_status(
 
     if not member.runner_id or registry is None:
         return None
+    session_id = member.id if target_session_id is None else target_session_id
     owner = await asyncio.to_thread(
         _host_runner_owner,
         member,
@@ -332,7 +335,7 @@ async def query_session_stop_status(
             connection,
             encode_host_frame(
                 HostSessionStopStatusFrame(
-                    request_id=request_id, session_id=member.id, runner_id=member.runner_id
+                    request_id=request_id, session_id=session_id, runner_id=member.runner_id
                 )
             ),
         )
@@ -386,7 +389,7 @@ async def query_session_stop_status(
             and current_owner is not None
             and (current_owner.id, current_owner.host_id, current_owner.runner_id)
             == (owner.id, owner.host_id, member.runner_id)
-            and result.get("session_id") == member.id
+            and result.get("session_id") == session_id
             and result.get("runner_id") == member.runner_id
         ):
             if require_exit_evidence and result.get("status") == "unknown":
@@ -403,7 +406,11 @@ async def query_session_stop_status(
                         "retryable": False,
                     },
                 )
-            if record_receipt and member.id == owner.id and result.get("status") == "stopped":
+            if (
+                record_receipt
+                and session_id == member.id == owner.id
+                and result.get("status") == "stopped"
+            ):
                 if budget is not None:
                     # The receipt reuses the generation's already-counted key.
                     budget.take(0)

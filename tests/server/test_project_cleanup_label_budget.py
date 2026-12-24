@@ -189,6 +189,7 @@ async def test_cleanup_does_not_archive_a_session_moved_before_write(
         pytest.param("oversized_nest", 4, id="oversized_nest"),
         pytest.param("unregistered_child", 4, id="unregistered_child"),
         pytest.param("runnerless_child", 4, id="runnerless_child"),
+        pytest.param("runnerless_child_owner_stopped", 4, id="runnerless_child_owner_stopped"),
         pytest.param("hostless_runner", 4, id="hostless_runner"),
     ],
 )
@@ -291,7 +292,8 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
             ) as runner_client,
         ):
             root, project = await _seed(db_uri, client, opted_in=True, level=None)
-            no_client_case = race in {"unregistered_child", "runnerless_child"}
+            runnerless_case = race.startswith("runnerless_child")
+            no_client_case = race == "unregistered_child" or runnerless_case
             set_runner_client(None if no_client_case else runner_client)
             roots.append(root)
             if race == "hostless_runner":
@@ -350,7 +352,7 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
                         },
                     )
                 else:
-                    from omnigent.host.connect import HostProcess
+                    from omnigent.host.connect import HostProcess, _RunnerHandle
                     from omnigent.host.session_stop_tracking import SessionStopTracking
                     from omnigent.process_logging import process_log_dir
                     from tests._helpers.runner_lifetime import runner_lifetime_process
@@ -377,6 +379,16 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
                     restarted_host._runners = {}
                     restarted_host._pending_runner_launches = {}
                     restarted_host._runner_stop_tasks = set()
+                    if race == "runnerless_child_owner_stopped":
+                        restarted_host._runners[root_runner] = _RunnerHandle(
+                            process, tmp_path / "runner.log", session_id=root
+                        )
+                        tracking = restarted_host._session_stops
+                        tracking.started(root, root_runner)
+                        tracking.started(child.id, root_runner)
+                        tracking.completed(root, root_runner)
+                        assert tracking.status(root, root_runner) == "stopped"
+                        assert tracking.status(child.id, root_runner) == "running"
                 connection = SimpleNamespace(
                     host_id=host_id,
                     hello=SimpleNamespace(name="local", capabilities=[CAP_SESSION_STOP_STATUS]),
@@ -401,13 +413,15 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
                     if frame["kind"] == "host.runner_status":
                         conn.pending_runner_status[frame["request_id"]].set_result(
                             {
-                                "status": "dead"
+                                "status": "alive"
+                                if race == "runnerless_child_owner_stopped"
+                                else "dead"
                                 if evidence and race == "unregistered_child"
                                 else "unknown"
                             }
                         )
                     elif frame["kind"] == "host.session_stop_status":
-                        if race == "runnerless_child":
+                        if runnerless_case:
                             replies.append(
                                 asyncio.create_task(answer_restarted_status(conn, frame))
                             )
@@ -434,6 +448,36 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
                 assert refused.json()["error"]["retryable"] is True
                 assert _COMPLETION_CERTIFICATE_LABEL not in store.get_conversation(root).labels
                 assert store.get_conversation(root).project_id == project
+                if race == "runnerless_child_owner_stopped":
+                    from omnigent.server.project_cleanup_walks import (
+                        CleanupAncestry,
+                        cleanup_walk_scope,
+                    )
+                    from omnigent.server.project_session_cleanup import (
+                        cleanup_descendant_stop_confirmed,
+                        query_session_stop_status,
+                    )
+
+                    assert process.poll() is None
+                    with cleanup_walk_scope():
+                        assert (
+                            await query_session_stop_status(
+                                store.get_conversation(root),
+                                store,
+                                app.state.host_registry,
+                                record_receipt=True,
+                            )
+                            == "stopped"
+                        )
+                        target = store.get_conversation(child.id)
+                        assert not await cleanup_descendant_stop_confirmed(
+                            target, store, None, CleanupAncestry(store, {child.id: target})
+                        )
+                    assert store.get_conversation(root).labels[_STOP_RECEIPT_LABEL] == (
+                        _stop_receipt_value(root, host_id, root_runner)
+                    )
+                    assert process.poll() is None
+                    return
                 if race == "runnerless_child":
                     process.kill()
                     await asyncio.to_thread(process.wait, timeout=5)
@@ -447,7 +491,7 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
                     frame["kind"] == "host.runner_status" and frame["runner_id"] == child_runner
                     if race == "unregistered_child"
                     else frame["kind"] == "host.session_stop_status"
-                    and (frame["session_id"], frame["runner_id"]) == (root, root_runner)
+                    and (frame["session_id"], frame["runner_id"]) == (child.id, root_runner)
                     for frame in probes
                 )
                 assert store.get_conversation(root).archived
