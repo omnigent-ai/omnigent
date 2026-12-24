@@ -3104,6 +3104,13 @@ def register_core_routes(
         inherited_runner_id: str | None = None
         parent_conv = None
         factory = getattr(request.app.state, "factory", None)
+        # Gates may read a rollout flag that blocks, so they run off the event loop.
+        reject_unsafe_mcp_servers, count_unsafe_mcp_servers = await asyncio.to_thread(
+            bundle_mcp_server_guard_flags
+        )
+        # Routing reads and host rows are shared across authorization and the checks below.
+        routing_ancestry: dict[str, Conversation | None] = {}
+        known_hosts: dict[str, Any] = {}
         if parsed_metadata.parent_session_id is not None:
             from omnigent.factory.runtime import capture_parent_project
 
@@ -3118,6 +3125,8 @@ def register_core_routes(
                     conversation_store=conversation_store,
                     runner_router=runner_router,
                     reuse_authorized_parent=factory is not None and factory.may_be_enabled(),
+                    # Only the reject path rereads these rows, so only it shares them.
+                    ancestry=routing_ancestry if reject_unsafe_mcp_servers else None,
                 )
 
         sandbox_profile = await prepare_profile(
@@ -3146,13 +3155,6 @@ def register_core_routes(
                 }
             }
         )
-        # Gates may read a rollout flag that blocks, so they run off the event loop.
-        reject_unsafe_mcp_servers, count_unsafe_mcp_servers = await asyncio.to_thread(
-            bundle_mcp_server_guard_flags
-        )
-        # Routing reads and host rows are shared with the runtime and workspace checks below.
-        routing_ancestry: dict[str, Conversation | None] = {}
-        known_hosts: dict[str, Any] = {}
         # A machine the caller connected runs its stdio and loopback servers, so they are counted
         # only. A server-managed sandbox is not such a machine. A child that inherits its parent's
         # runner is judged by the parent's routed host, not the request's host_id.

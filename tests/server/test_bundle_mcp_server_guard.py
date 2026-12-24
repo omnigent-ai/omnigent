@@ -21,6 +21,7 @@ switches, both off when unset. A host may install its own with
 
 from __future__ import annotations
 
+import asyncio
 import io
 import socket
 import tarfile
@@ -38,11 +39,12 @@ from fastapi.testclient import TestClient
 
 from omnigent.db.utils import clear_engine_cache
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.runner.routing import routing_host_id
+from omnigent.runner.routing import ROUTING_LABEL_KEYS, routing_host_id
 from omnigent.server import bundles
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.bundles import caller_owns_connected_host, validate_agent_bundle
 from omnigent.server.routes import _host_launch
+from omnigent.server.routes._sessions.helpers import _authorize_bundled_parent_and_inherit_runner
 from omnigent.server.routes.sessions import routes_agent
 from omnigent.server.routes.sessions.routes_agent import (
     _AGENT_EXEMPTION_SESSION_BUDGET,
@@ -883,6 +885,62 @@ def test_inherited_placement_routes_its_parent_once_across_guard_and_runtime_che
     assert reads.count(session_id) == 1
 
 
+class _OfflineRouter:
+    """A router whose inherited runner is offline, so the owner comes from the launch session."""
+
+    def runner_owner(self, runner_id: str) -> None:
+        return None
+
+
+def test_offline_inherited_placement_reads_the_launch_session_once(session_on_host) -> None:
+    stores, launch_id = session_on_host(_OWN_MACHINE)
+    stores.conversations.set_runner_id(launch_id, "runner_offline")
+    agent_id = stores.conversations.get_conversation(launch_id).agent_id
+    sub_agent = stores.conversations.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=launch_id,
+        agent_id=agent_id,
+        runner_id="runner_offline",
+        sub_agent_name="helper",
+    )
+    reads: list[str] = []
+    real_get = stores.conversations.get_conversation
+
+    def recording_get(conversation_id, *args, **kwargs):
+        reads.append(conversation_id)
+        return real_get(conversation_id, *args, **kwargs)
+
+    ancestry: dict = {}
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(stores.conversations, "get_conversation", recording_get)
+        parent_conv, inherited_runner_id = asyncio.run(
+            _authorize_bundled_parent_and_inherit_runner(
+                sub_agent.id,
+                user_id=_OWNER,
+                permission_store=stores.permissions,
+                conversation_store=stores.conversations,
+                runner_router=cast(Any, _OfflineRouter()),
+                ancestry=ancestry,
+            )
+        )
+        assert inherited_runner_id == "runner_offline"
+        assert (
+            _bundled_create_runs_on_callers_machine(
+                _OWNER,
+                None,
+                parent_conv,
+                True,
+                stores.conversations,
+                _HOSTS,
+                ancestry=ancestry,
+                known_hosts={},
+            )
+            is True
+        )
+
+    assert reads.count(launch_id) == 1
+
+
 def test_no_authenticated_user_owns_no_host_on_a_multi_tenant_server() -> None:
     assert caller_owns_connected_host(None, _OWN_MACHINE, _HOSTS) is False
 
@@ -993,6 +1051,37 @@ def test_exemption_walk_declines_a_row_past_the_session_budget(
     assert _walk(stores, session_id) is False
 
     assert len(calls) == _AGENT_EXEMPTION_SESSION_BUDGET // _AGENT_SESSION_PAGE_SIZE
+
+
+def test_exemption_walk_loads_only_the_routing_labels(session_on_host, monkeypatch) -> None:
+    # Labels outside the routing projection are neither loaded for the page nor for ancestors.
+    stores, session_id = session_on_host(_OWN_MACHINE)
+    agent_id = stores.conversations.get_conversation(session_id).agent_id
+    stores.conversations.set_labels(session_id, {"integrity": "0"})
+    stores.conversations.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=session_id,
+        agent_id=agent_id,
+        sub_agent_name="helper",
+    )
+    page_label_keys: list[set[str]] = []
+    real_list = stores.conversations.list_conversations
+
+    def recording_list(*args, **kwargs):
+        page = real_list(*args, **kwargs)
+        page_label_keys.extend(set(conv.labels) for conv in page.data)
+        return page
+
+    monkeypatch.setattr(stores.conversations, "list_conversations", recording_list)
+    reads = _spy_store_reads(stores, monkeypatch, ("get_conversation",))
+
+    assert _walk(stores, session_id) is True
+
+    assert len(page_label_keys) == 2
+    assert all(keys <= set(ROUTING_LABEL_KEYS) for keys in page_label_keys)
+    projected_ancestor_reads = [call for call in reads if "label_keys" in call]
+    assert projected_ancestor_reads
+    assert all(call["label_keys"] == ROUTING_LABEL_KEYS for call in projected_ancestor_reads)
 
 
 def test_exemption_is_only_evaluated_when_a_server_needs_it() -> None:

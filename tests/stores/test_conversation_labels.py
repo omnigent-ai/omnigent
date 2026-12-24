@@ -347,6 +347,24 @@ def test_list_conversations_populates_labels(
     assert by_id[c.id].labels == {"confidentiality": "1"}
 
 
+def test_list_conversations_loads_only_the_requested_label_keys(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A label-key projection loads just those labels; the default still loads every label."""
+    conv = conversation_store.create_conversation()
+    conversation_store.set_labels(conv.id, {"integrity": "0", "confidentiality": "1"})
+
+    projected = conversation_store.list_conversations(limit=10, label_keys=("integrity",))
+    everything = conversation_store.list_conversations(limit=10)
+    none_loaded = conversation_store.list_conversations(limit=10, label_keys=())
+
+    assert {row.id: row.labels for row in projected.data} == {conv.id: {"integrity": "0"}}
+    assert {row.id: row.labels for row in everything.data} == {
+        conv.id: {"integrity": "0", "confidentiality": "1"}
+    }
+    assert {row.id: row.labels for row in none_loaded.data} == {conv.id: {}}
+
+
 def test_update_conversation_returns_labels(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:

@@ -108,14 +108,18 @@ def routing_host_id(
     return owner.host_id if owner is not None else None
 
 
-def _read_conversation(
+def read_conversation_once(
     conversation_store: ConversationStore,
     conversation_id: str,
     label_keys: tuple[str, ...] | None,
     *,
     ancestry: dict[str, Conversation | None] | None = None,
 ) -> Conversation | None:
-    """Read a conversation, passing a label projection only when one is requested."""
+    """Read a conversation, reusing *ancestry* when it already holds the row.
+
+    :param label_keys: Labels to load; ``None`` loads all.
+    :param ancestry: Request-scoped rows; a read is recorded here when given.
+    """
     if ancestry is not None and conversation_id in ancestry:
         return ancestry[conversation_id]
     if label_keys is None:
@@ -169,7 +173,7 @@ def routing_host_session(
             break
         reads += 1
         visited.add(ancestor_id)
-        ancestor = _read_conversation(
+        ancestor = read_conversation_once(
             conversation_store, ancestor_id, label_keys, ancestry=ancestry
         )
         if ancestor is None:
@@ -188,7 +192,7 @@ def routing_host_session(
     if root_id is not None and root_id not in visited:
         if reads >= max_ancestor_reads:
             return None
-        root = _read_conversation(conversation_store, root_id, label_keys, ancestry=ancestry)
+        root = read_conversation_once(conversation_store, root_id, label_keys, ancestry=ancestry)
         if root is not None:
             return root if root.host_id is not None else None
     return None
@@ -336,7 +340,7 @@ class RunnerRouter:
                 f"conversation id mismatch: expected {conversation_id!r}, got {conv.id!r}"
             )
         if conv is None:
-            conv = _read_conversation(self._conversation_store, conversation_id, label_keys)
+            conv = read_conversation_once(self._conversation_store, conversation_id, label_keys)
         if conv is None:
             raise OmnigentError("conversation not found", code=ErrorCode.NOT_FOUND)
         if conv.runner_id:

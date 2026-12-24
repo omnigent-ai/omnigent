@@ -51,7 +51,7 @@ from omnigent.runner.identity import (
     OMNIGENT_INTERNAL_WS_ORIGIN,
     RUNNER_TUNNEL_TOKEN_HEADER,
 )
-from omnigent.runner.routing import RunnerRouter, routing_host_id
+from omnigent.runner.routing import ROUTING_LABEL_KEYS, RunnerRouter, routing_host_id
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.ask_only_mcp import PI_ASK_MCP_PATH_SUFFIX
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
@@ -264,12 +264,15 @@ def _own_host_exempts_agent_update(
             include_archived=True,
             order="asc",
             sort_by="id",
+            label_keys=ROUTING_LABEL_KEYS,
         )
         examined += len(page.data)
         for conv in page.data:
             # Resolved as the route resolves it, so a sub-agent that inherits its parent's runner
             # is judged by the parent's host.
-            session_host = routing_host_id(conv, conversation_store, ancestry=ancestry)
+            session_host = routing_host_id(
+                conv, conversation_store, label_keys=ROUTING_LABEL_KEYS, ancestry=ancestry
+            )
             if session_host not in owned:
                 owned[session_host] = caller_owns_connected_host(user_id, session_host, host_store)
             if not owned[session_host]:
@@ -755,7 +758,11 @@ def register_agent_routes(
         caller_owns_host: Callable[[], bool] | bool = False
         if reject_unsafe_mcp_servers:
             routed_host_id = await asyncio.to_thread(
-                routing_host_id, conv, conversation_store, ancestry=routing_ancestry
+                routing_host_id,
+                conv,
+                conversation_store,
+                label_keys=ROUTING_LABEL_KEYS,
+                ancestry=routing_ancestry,
             )
             # A session on a machine the caller connected runs its stdio and loopback servers
             # there, so they are counted only. The placement walk runs only if a server needs it.
