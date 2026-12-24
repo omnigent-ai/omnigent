@@ -143,6 +143,7 @@ export function ProjectSettingsDialog({
   // alongside the worktree default, but kept independent so it survives toggling.
   const [baseBranch, setBaseBranch] = useState("");
   const [agentId, setAgentId] = useState<string | null>(null);
+  const [permissionHarness, setPermissionHarness] = useState<string | null>(null);
   const [permissionMode, setPermissionMode] = useState(NONE);
   // Default model for new sessions, only meaningful when the default agent is
   // a native harness with a model choice; NONE stores no default (unset key).
@@ -236,6 +237,7 @@ export function ProjectSettingsDialog({
     setUseWorktree(c.use_worktree ?? readAlwaysUseWorktree());
     setBaseBranch(c.base_branch ?? "");
     setAgentId(c.agent_id ?? null);
+    setPermissionHarness(c.harness ?? null);
     setPermissionMode(c.permission_mode ?? NONE);
     setModel(c.model ?? NONE);
     // The server stores config untyped, so ignore a malformed effort.
@@ -353,6 +355,12 @@ export function ProjectSettingsDialog({
       else delete config.repository;
     }
 
+    if (permissionHarness !== (seeded.harness ?? null)) {
+      // Roles with their own agent inherit the project harness too, so save a new one
+      // only for an explicit mode that needs it; otherwise roles follow their agents.
+      if (permissionHarness && permissionMode !== NONE) config.harness = permissionHarness;
+      else delete config.harness;
+    }
     if (modeEdited) {
       if (permissionMode === NONE) delete config.permission_mode;
       else config.permission_mode = permissionMode;
@@ -417,7 +425,10 @@ export function ProjectSettingsDialog({
   const selectedAgent = agentList.find((a) => a.id === agentId) ?? null;
   const supportsProjectModes =
     factoryEnabled && info !== "loading" && info.factory_project_permission_modes === true;
-  const modeEdited = supportsProjectModes && permissionMode !== (stored?.permission_mode ?? NONE);
+  // Without a picker the mode changes only by a harness reset, which a round trip keeps.
+  const modeEdited =
+    permissionMode !== (stored?.permission_mode ?? NONE) &&
+    (supportsProjectModes || permissionMode === NONE);
   // Like the composer, fall back to the stored agent when the last start's agent
   // no longer exists, while the field still holds it.
   const launchAgentGone =
@@ -798,7 +809,8 @@ export function ProjectSettingsDialog({
             setPermissionMode={setPermissionMode}
             agents={agents ?? []}
             choices={choices}
-            permissionHarness={stored?.harness}
+            permissionHarness={permissionHarness}
+            onHarnessChange={(next) => setPermissionHarness(permissionHarness ? next : null)}
             supportsProjectModes={supportsProjectModes}
             roleModes={roleModes}
             host={warningHost}
