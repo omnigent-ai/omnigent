@@ -469,10 +469,7 @@ export function useProactiveInbox(
               continue;
             }
             if (segmentClosed === 0 && walkStartedFresh) {
-              // A catch-up that started in this click found nothing new: the
-              // pass is complete, under the same contract as the main walk —
-              // an item reopened behind the cursor waits for the next click's
-              // fresh pass.
+              // An empty catch-up started this click completes the pass.
               scope.markAllPasses.delete(dismissCursorKey);
               continuationChanged();
               return "done";

@@ -413,34 +413,44 @@ it("leaves an item reopened behind the cursor for the next click's fresh pass", 
 });
 
 it("marks the All tab's legacy batch read across batches until the walk reaches its end", async () => {
-  // WHY: the legacy All-tab run has no saved cursor, but it must still keep
-  // requesting batches while the reply's next_cursor is non-null — with the
-  // server's 100-row batch limit and 101 unread rows, one click needs two
-  // batches.
+  // WHY: the legacy All-tab run has no saved cursor, but it must keep
+  // requesting batches while the reply's next_cursor is non-null — a capped
+  // click stops partway, and the next click's fresh pass finishes the walk.
   markAllAvailable = true;
   dismissAllAvailable = false;
   useRealAdapter();
   const records: Suggestion[] = [];
-  for (let index = 1; index <= 101; index += 1) {
+  for (let index = 1; index <= 121; index += 1) {
     records.push({ ...item, id: `sug_${index}`, createdAt: 200 - index });
   }
   const fake = fakeSuggestionServer(records, identityModule.authenticatedFetch, {
     pageSize: 200,
-    markReadLimit: 100,
+    markReadLimit: 6,
   });
   const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
-  await waitFor(() => expect(result.current.items).toHaveLength(101));
+  await waitFor(() => expect(result.current.items).toHaveLength(121));
 
-  let outcome: Promise<string> = Promise.resolve("");
-  act(() => {
-    outcome = result.current.markAllRead(null, false);
-  });
-  await expect(outcome).resolves.toBe("done");
+  const run = () => {
+    let outcome: Promise<string> = Promise.resolve("");
+    act(() => {
+      outcome = result.current.markAllRead(null, false);
+    });
+    return outcome;
+  };
+  const unread = () => [...fake.state.values()].filter((record) => record.status === "unread");
+
+  // Click 1 spends the whole 20-batch budget, six rows per batch, and stops
+  // one row short of the walk's end. Every batch is plain mark-read.
+  await expect(run()).resolves.toBe("partial");
   const batches = fake.requests.filter((request) => request.url.endsWith("/mark-read"));
-  expect(batches).toHaveLength(2);
+  expect(batches).toHaveLength(20);
   expect(batches.every((request) => request.body?.dismiss === undefined)).toBe(true);
-  const unreadLeft = [...fake.state.values()].filter((record) => record.status === "unread");
-  expect(unreadLeft).toHaveLength(0);
+  expect(unread()).toHaveLength(1);
+
+  // Click 2 starts a fresh pass; its unread-only seek finds the one row left.
+  await expect(run()).resolves.toBe("done");
+  expect(fake.requests.filter((request) => request.url.endsWith("/mark-read"))).toHaveLength(21);
+  expect(unread()).toHaveLength(0);
 });
 
 it("resumes the advisor's legacy mark-read cursor across clicks until it reaches the agent's item", async () => {

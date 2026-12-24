@@ -1839,6 +1839,44 @@ describe("InboxPage mark all as read", () => {
     return toasts;
   }
 
+  it("keeps Mark all as read up for unloaded unread suggestions in dismiss mode", async () => {
+    // WHY: the server's unread total covers the pages past the loaded ones at
+    // every capability level. Dismissing the loaded suggestion optimistically
+    // empties the tab, and the bulk action must stay available for the
+    // unloaded unread ones while the PATCH and refresh are pending.
+    useRealProactiveInbox();
+    const fake = renderWithSuggestions(
+      [
+        suggestionItem({ id: "sug_loaded", createdAt: 2 }),
+        suggestionItem({ id: "sug_unloaded", createdAt: 1 }),
+      ],
+      { inbox_dismiss_all: true },
+      { pageSize: 1 },
+    );
+    await screen.findAllByTestId("inbox-suggestion");
+    expect(screen.getByRole("button", { name: "Mark all as read" })).toBeInTheDocument();
+
+    // Dismiss the loaded card and hold its PATCH: the card leaves at once and
+    // nothing else is listed, yet the unloaded unread item keeps the action up.
+    fireEvent.click(
+      screen.getByRole("button", { name: /Omni Advisor · Suggested follow-up.*Ramp up the flag/ }),
+    );
+    fake.holdNextPatch();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+    expect(screen.getByRole("button", { name: "Mark all as read" })).toBeInTheDocument();
+
+    // Clicking it dismisses the unloaded item too.
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    fake.releaseHeldPatches();
+    await waitFor(() =>
+      expect(fake.state.get("sug_unloaded")).toMatchObject({
+        status: "dismissed",
+        resolution: "not_now",
+      }),
+    );
+  });
+
   it("clears every unread kind in one click and leaves approvals and sessions alone", async () => {
     // WHY: each kind keeps its own read state; one click must reach all of them.
     // An unread session isn't listed, so its sidebar dot is not the Inbox's to clear.
@@ -2258,32 +2296,6 @@ describe("InboxPage mark all as read", () => {
         // The legacy fallback marks read: the card stays listed.
         await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(6));
         expect(toasts).toEqual([this.toast]);
-      },
-    },
-    {
-      name: "a legacy batch stops at the cap and stays resumable",
-      records: Array.from({ length: 22 }, (_, index) =>
-        suggestionItem({ id: `sug_${index + 1}`, createdAt: 100 - index }),
-      ),
-      capabilities: { inbox_mark_all_read: true },
-      arm: () => {},
-      toast: "Stopped partway through your suggestions. Click Mark all as read again to continue.",
-      async verify(fake: FakeServer, toasts: string[]) {
-        for (let index = 1; index <= 20; index += 1) {
-          expect(fake.state.get(`sug_${index}`)).toMatchObject({ status: "read" });
-        }
-        for (let index = 21; index <= 22; index += 1) {
-          expect(fake.state.get(`sug_${index}`)).toMatchObject({ status: "unread" });
-        }
-        await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(22));
-        expect(toasts).toEqual([this.toast]);
-
-        // The next click finishes the walk; the legacy cards stay listed.
-        fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
-        await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(22));
-        for (let index = 21; index <= 22; index += 1) {
-          expect(fake.state.get(`sug_${index}`)).toMatchObject({ status: "read" });
-        }
       },
     },
   ];

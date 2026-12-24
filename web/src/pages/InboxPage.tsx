@@ -345,11 +345,8 @@ export function InboxPage() {
     .join(" · ");
   const emptyState = EMPTY_STATES[filter];
 
-  // "Mark all as read" covers every open suggestion on the current tab when
-  // the server can dismiss them in batches — unread and read alike, including
-  // the pages it holds past the loaded ones. Without that it marks the unread
-  // ones read the old way, and they stay listed. Approvals stay, since only
-  // an answer clears them.
+  // With batch dismiss, close every open suggestion in scope; otherwise mark
+  // unread ones read. Approvals stay until answered.
   // A run whose Resume is sending stays: a failed send hands it back.
   const interruptedToDismiss = visibleInterrupted.filter(
     (item) => resumeStatuses[interruptedRunKey(item)]?.state !== "sending",
@@ -367,7 +364,7 @@ export function InboxPage() {
     visibleAutomations.length +
     interruptedToDismiss.length +
     (proactiveInbox.canDismissAll
-      ? visibleSuggestions.length
+      ? visibleSuggestions.length + unloadedUnreadSuggestions
       : unreadSuggestions.length + unloadedUnreadSuggestions);
   // The agent whose suggestions this tab lists (null on All); the bulk run's
   // scope and its saved continuation are both keyed by it.
