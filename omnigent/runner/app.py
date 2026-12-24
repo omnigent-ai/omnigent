@@ -44,6 +44,10 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import TypeAdapter, ValidationError
 
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
+from omnigent.automation_permissions import (
+    FACTORY_ROLE_AUTOMATION_HEADER,
+    FACTORY_ROLE_AUTOMATION_KEY,
+)
 from omnigent.debug_logging import (
     debug_event,
     phase_scope,
@@ -743,6 +747,119 @@ def _version_supports_waiting_status(server_version: str) -> bool:
         return False
 
 
+# A failed relay start leaves tool_relay.json naming the previous session, and
+# ensure_comment_relay logs such a failure instead of raising, so a transferred
+# Claude session retries until its relay advertises it.
+_CLAUDE_TRANSFER_RELAY_ATTEMPTS = 3
+_CLAUDE_TRANSFER_RELAY_RETRY_BACKOFF_S = 2.0
+
+
+def _bridge_names_other_session(bridge_dir: Path, owner_session_ids: frozenset[str]) -> bool:
+    """
+    Return whether the bridge's active session is outside the expected owners.
+
+    :param bridge_dir: Bridge directory path, e.g. ``Path("/tmp/omnigent/x")``.
+    :param owner_session_ids: Sessions the bridge may name, e.g.
+        ``frozenset({"conv_new", "conv_old"})``.
+    :returns: ``True`` when ``bridge.json`` names a session outside
+        ``owner_session_ids``; ``False`` when it names one of them or none.
+    """
+    from omnigent.harnesses.claude_native.bridge import read_active_session_id
+
+    active = read_active_session_id(bridge_dir)
+    return active is not None and active not in owner_session_ids
+
+
+async def _start_claude_relay_for_inbound_transfer(
+    session_id: str,
+    *,
+    server_client: httpx.AsyncClient | None,
+    session_labels: Mapping[str, str] | None,
+    ensure_comment_relay: Callable[..., Awaitable[None]],
+) -> None:
+    """
+    Start the tool relay of a Claude session whose terminal transfers in.
+
+    A ``/clear`` or ``/fork`` rotation hands the live terminal to the new
+    session, so until a relay for it is advertised, ``tool_relay.json`` names
+    the previous session's relay and the bridge's tool calls fail.
+
+    :param session_id: Newly-bound session id, e.g. ``"conv_new"``.
+    :param server_client: Omnigent client to resolve the bridge id label;
+        ``None`` without ``session_labels`` leaves the bridge unknown, so no
+        relay starts.
+    :param session_labels: Labels supplied by the initialization envelope.
+        ``None`` selects the labels callback.
+    :param ensure_comment_relay: The runner's relay starter.
+    :returns: None.
+    """
+    from omnigent.harnesses.claude_native.bridge import (
+        BRIDGE_ID_LABEL_KEY,
+        bridge_dir_for_bridge_id,
+        read_active_session_id,
+        tool_relay_session_id,
+    )
+
+    labels = session_labels
+    if labels is None:
+        if server_client is None:
+            return
+        labels = await _session_labels_for_runner_spawn(
+            server_client=server_client,
+            session_id=session_id,
+        )
+    bridge_dir = bridge_dir_for_bridge_id(labels.get(BRIDGE_ID_LABEL_KEY) or session_id)
+    _logger.info(
+        "Starting the Claude tool relay for a session whose terminal transfers in: session=%s",
+        session_id,
+        extra={"session_id": session_id},
+    )
+    # The rotation binds this session before it moves the bridge to it, so the bridge
+    # can still name the previous session here. Only a session other than these two
+    # means a later transfer took the bridge.
+    owner_session_ids = frozenset(
+        sid for sid in (session_id, read_active_session_id(bridge_dir)) if sid is not None
+    )
+    for attempt in range(1, _CLAUDE_TRANSFER_RELAY_ATTEMPTS + 1):
+        # A later transfer can take the bridge while this start waits; stop rather than
+        # replace the newer session's advertisement.
+        if _bridge_names_other_session(bridge_dir, owner_session_ids):
+            _logger.info(
+                "Claude tool relay start for a transferred session superseded: session=%s",
+                session_id,
+                extra={"session_id": session_id},
+            )
+            return
+        try:
+            await ensure_comment_relay(
+                session_id,
+                explicit_bridge_dir=bridge_dir,
+                await_notify=False,
+                bridge_owner_session_ids=owner_session_ids,
+            )
+        except Exception:
+            # A start can still raise, e.g. when the agent spec is fetched again
+            # and the fetch fails; that attempt counts and the next one retries.
+            # Cancellation is not an Exception and still propagates.
+            _logger.warning(
+                "Claude tool relay start for a transferred session failed: session=%s attempt=%d",
+                session_id,
+                attempt,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+        if tool_relay_session_id(bridge_dir) == session_id:
+            return
+        if attempt < _CLAUDE_TRANSFER_RELAY_ATTEMPTS:
+            await asyncio.sleep(_CLAUDE_TRANSFER_RELAY_RETRY_BACKOFF_S)
+    _logger.warning(
+        "Claude tool relay for a transferred session not advertised after %d attempts: session=%s",
+        _CLAUDE_TRANSFER_RELAY_ATTEMPTS,
+        session_id,
+        extra={"session_id": session_id},
+    )
+
+
 async def _start_codex_relay_for_inbound_transfer(
     session_id: str,
     *,
@@ -987,6 +1104,7 @@ class _SessionSnapshot:
     wrapper_label: str | None = None
     harness: str | None = None
     parent_owned: bool = False
+    factory_role_automation: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2106,6 +2224,8 @@ def create_runner_app(
     app.state.sign_in_holds = _sign_in_holds
     # The web message each background turn carries, so a sign-in refusal can queue it again.
     _turn_message_bodies: dict[str, _JsonObject] = {}
+    # Whether each live turn has entered its first harness request.
+    _turn_handoff_state: dict[str, tuple[int, bool]] = {}
     _author_attribution_sessions: set[str] = set()
     _ingest_next_seq: dict[str, int] = {}
     _ingest_now_serving: dict[str, int] = {}
@@ -3207,6 +3327,15 @@ def create_runner_app(
         _search_fs_registries.move_to_end(key)
         return registry
 
+    _turn_automation_delegation: dict[str, bool] = {}
+
+    def _factory_role_automation(session_id: str) -> bool:
+        """Prefer the current dispatch over the initialization snapshot."""
+        snapshot = _session_snapshot_cache.get(session_id)
+        return _turn_automation_delegation.get(
+            session_id, snapshot is not None and snapshot.factory_role_automation
+        )
+
     async def _session_snapshot(session_id: str, *, fresh: bool = False) -> _SessionSnapshot:
         """Return the session's server snapshot, cached after the first good read.
 
@@ -3275,6 +3404,7 @@ def create_runner_app(
                 wrapper_label=wrapper_label,
                 harness=harness,
                 parent_owned=parent_owned,
+                factory_role_automation=_factory_role_automation(session_id),
             )
             if snapshot.ok and snapshot.agent_id is not None:
                 if _session_cache_generation_is_current(session_id, generation):
@@ -3508,6 +3638,7 @@ def create_runner_app(
         *,
         session_id: str,
         agent_id: str,
+        factory_role_automation: bool = False,
     ) -> _SessionInitContext:
         from omnigent.runner.session_init_protocol import validate_runner_inference_config
 
@@ -3536,6 +3667,7 @@ def create_runner_app(
             wrapper_label=wrapper_label_from_labels(snapshot.labels),
             harness=snapshot.harness_override,
             parent_owned=is_parent_owned_subagent_labels(snapshot.labels),
+            factory_role_automation=factory_role_automation,
         )
         _session_start_cache[session_id] = float(snapshot.created_at)
         _session_workspace_cache[session_id] = snapshot.workspace
@@ -3582,6 +3714,7 @@ def create_runner_app(
         agent_id: str,
     ) -> _SessionInitContext:
         envelope = parse_runner_session_init_envelope(body)
+        _turn_automation_delegation.pop(session_id, None)
         if envelope is None:
             set_remote_child_questions_available(None)
             if os.environ.get("OMNIGENT_INFERENCE_CONFIG"):
@@ -3598,6 +3731,7 @@ def create_runner_app(
             envelope,
             session_id=session_id,
             agent_id=agent_id,
+            factory_role_automation=body.get(FACTORY_ROLE_AUTOMATION_KEY) is True,
         )
         from omnigent.runner.chrome_browser_agent_routing import (
             apply_host_chrome_answer,
@@ -4250,10 +4384,12 @@ def create_runner_app(
                 Callable[[], Awaitable[AgentSpec | ResolvedSpec | None]] | None
             ) = None
             _codex_transfer_inbound = False
+            _claude_transfer_inbound = False
 
             if harness_name == "claude-native":
 
                 async def _claude_pre_launch(has_terminal: bool) -> PreLaunchResult:
+                    nonlocal _claude_transfer_inbound
                     # Mirror the inline arm exactly: a rebuild (agent switch) tears
                     # the stale terminal down, but the transfer-inbound check still
                     # runs on the resulting terminal-absent state and, if a sibling
@@ -4282,6 +4418,7 @@ def create_runner_app(
                             resource_registry=resource_registry,
                             session_labels=init_context.labels,
                         )
+                        _claude_transfer_inbound = inbound
                         _logger.info(
                             "Claude terminal transfer-inbound check: session=%s "
                             "terminal_inbound=%s",
@@ -4493,9 +4630,17 @@ def create_runner_app(
                 # that beat it use that same fallback.
                 async def _start_claude_relay_early() -> None:
                     try:
-                        await _ensure_comment_relay_started(
-                            session_id, session_labels=init_context.labels
-                        )
+                        if _claude_transfer_inbound:
+                            await _start_claude_relay_for_inbound_transfer(
+                                session_id,
+                                server_client=server_client,
+                                session_labels=init_context.labels,
+                                ensure_comment_relay=_ensure_comment_relay_started,
+                            )
+                        else:
+                            await _ensure_comment_relay_started(
+                                session_id, session_labels=init_context.labels
+                            )
                     except Exception:
                         _logger.exception(
                             "Failed to pre-start comment relay for %s",
@@ -5082,6 +5227,7 @@ def create_runner_app(
         _turn_occurrences.pop(session_id, None)
         # Clear all desync/turn state so a recreated same-id session starts clean.
         _turn_bind_epoch.pop(session_id, None)
+        _turn_handoff_state.pop(session_id, None)
         _recovery_turn_ids.pop(session_id, None)
         _recovery_blocked_sessions.discard(session_id)
         _desync_terminalized.pop(session_id, None)
@@ -5176,6 +5322,7 @@ def create_runner_app(
         _session_workspace_cache.pop(session_id, None)
         _session_genie_modes.pop(session_id, None)
         _session_snapshot_cache.pop(session_id, None)
+        _turn_automation_delegation.pop(session_id, None)
         _session_snapshot_locks.pop(session_id, None)
         _session_init_envelopes.pop(session_id, None)
         _session_reasoning_effort.pop(session_id, None)
@@ -5689,6 +5836,7 @@ def create_runner_app(
         turn_inputs = inputs if inputs is not None else [body] if body is not None else []
         _turn_occurrences[conv_id] = _shared_scheduled_run(turn_inputs)
         _turn_bind_epoch[conv_id] = next(_turn_epoch_seq)
+        _turn_handoff_state[conv_id] = (_turn_bind_epoch[conv_id], False)
         taken = _turn_pending_ids.setdefault(conv_id, _TakenInputIds())
         taken.clear()
         for turn_input in turn_inputs:
@@ -5731,6 +5879,10 @@ def create_runner_app(
         _live_response_id.pop(conv_id, None)
         _live_mcp_turns.pop(conv_id, None)
         _turn_occurrences.pop(conv_id, None)
+        if (handoff := _turn_handoff_state.get(conv_id)) is not None and handoff[
+            0
+        ] == _turn_bind_epoch.get(conv_id):
+            _turn_handoff_state.pop(conv_id, None)
         if process_manager is not None:
             process_manager.clear_in_flight(conv_id)
 
@@ -5771,6 +5923,26 @@ def create_runner_app(
         )
         if known:
             _publish_turn_status(conv_id, "idle")
+
+    def _settle_confirmed_antigravity_stop(
+        conv_id: str, response: Response, *, had_live_turn: bool, epoch: int
+    ) -> None:
+        """Reconcile an agy-confirmed idle Stop that found no runner turn.
+
+        A cancelled terminal turn (204) gets its interruption marker; a turn that
+        had already finished (200) gets none. Either way a stale ``running`` clears,
+        unless a newer turn or buffered message now owns the session.
+        """
+        if (
+            response.status_code not in (200, 204)
+            or had_live_turn
+            or _has_live_turn(conv_id)
+            or _turn_bind_epoch.get(conv_id, 0) != epoch
+        ):
+            return
+        if response.status_code == 204:
+            _append_cancellation_items(conv_id)
+        _settle_stop_without_turn(conv_id)
 
     async def _settle_codex_native_stop(conv_id: str) -> None:
         """
@@ -5995,7 +6167,7 @@ def create_runner_app(
                 )
         return True
 
-    async def _forward_harness_interrupt(conv_id: str, *, turn_epoch: int) -> None:
+    async def _forward_harness_interrupt(conv_id: str, *, turn_epoch: int) -> int | None:
         """Best-effort POST ``{"type":"interrupt"}`` to a conversation's harness.
 
         Releases the harness's parked policy/tool future so its ``run_turn``
@@ -6004,19 +6176,21 @@ def create_runner_app(
 
         :param conv_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
         :param turn_epoch: Turn generation captured before resolving its harness.
+        :returns: The harness response status, or ``None`` when forwarding failed.
         """
         if process_manager is None:
-            return
+            return None
         try:
             harness_client = await process_manager.get_client(conv_id, "any")
             if _turn_bind_epoch.get(conv_id, 0) != turn_epoch:
-                return
-            await harness_client.post(
+                return None
+            response = await harness_client.post(
                 f"/v1/sessions/{conv_id}/events",
                 json={"type": "interrupt"},
                 # Bounded under the Omnigent server's 5s stop deadline.
                 timeout=3.0,
             )
+            return response.status_code
         except NoLiveHarnessError:
             _logger.debug(
                 "Interrupt forward skipped for %s: no live harness",
@@ -6031,14 +6205,16 @@ def create_runner_app(
                 extra={"session_id": conv_id},
             )
 
-    async def _cancel_inprocess_turn(conv_id: str, *, settle_grace_s: float = 0.0) -> None:
+    async def _cancel_inprocess_turn(
+        conv_id: str, *, settle_grace_s: float = 0.0, require_stop_confirmation: bool = False
+    ) -> Response | None:
         # Distinguish "no live turn" (absent) from a stream-mode turn (present as
         # the None sentinel — driven by the AP request's consumption of
         # proxy_stream, so the runner owns no cancellable Task). Both a live Task
         # and the sentinel have a live harness turn parked on a future, so the
         # interrupt must be forwarded for either.
         if conv_id not in _active_turns:
-            return
+            return None
         target = _active_turns.get(conv_id)
         turn_epoch = _turn_bind_epoch.get(conv_id, 0)
         if isinstance(target, asyncio.Task) and target.done():
@@ -6046,11 +6222,66 @@ def create_runner_app(
             # ``conv in _active_turns`` liveness check (the buffer gate would strand
             # later messages) — sweep it, tokens included.
             _sweep_dead_turn_slot(conv_id, target)
-            return
+            return None
         with _interrupting_compaction(conv_id):
-            _interrupted_sessions.add(conv_id)
+            if not require_stop_confirmation:
+                _interrupted_sessions.add(conv_id)
             _invalidate_compaction_origin(conv_id)
-            await _forward_harness_interrupt(conv_id, turn_epoch=turn_epoch)
+            forward_status = await _forward_harness_interrupt(conv_id, turn_epoch=turn_epoch)
+            if require_stop_confirmation:
+                # Whether the stopped generation still owns the turn, and if so whether
+                # its message may already be on its way to agy's harness.
+                handoff = _turn_handoff_state.get(conv_id)
+                handed_off = (
+                    handoff[1]
+                    if (
+                        conv_id in _active_turns
+                        and _active_turns.get(conv_id) is target
+                        and not (isinstance(target, asyncio.Task) and target.done())
+                        and _turn_bind_epoch.get(conv_id, 0) == turn_epoch
+                        and handoff is not None
+                        and handoff[0] == turn_epoch
+                    )
+                    else None
+                )
+                if forward_status is None or not 200 <= forward_status < 300:
+                    if handed_off is False:
+                        # The message has not reached the harness (on a fresh session it
+                        # has no executor to stop yet): fence it so the pre-handoff guard
+                        # drops it. agy itself is still unconfirmed idle, so report 503.
+                        _interrupted_sessions.add(conv_id)
+                    return JSONResponse(
+                        status_code=503,
+                        content={
+                            "error": "antigravity_native_interrupt_failed",
+                            "detail": "agy's turn was not confirmed stopped.",
+                        },
+                    )
+                if forward_status == 200:
+                    # An accepted Antigravity input still in runner setup has not reached
+                    # the executor the harness just confirmed idle. Fence that generation
+                    # before returning success; its pre-handoff guard will drop the message.
+                    if handed_off:
+                        return JSONResponse(
+                            status_code=503,
+                            content={
+                                "error": "antigravity_native_interrupt_failed",
+                                "detail": "The accepted message may be reaching agy's harness.",
+                            },
+                        )
+                    if handed_off is False:
+                        _interrupted_sessions.add(conv_id)
+                    return Response(status_code=204)
+                if _turn_bind_epoch.get(conv_id, 0) != turn_epoch:
+                    # A newer turn owns the history; do not attach the old stop to it.
+                    return Response(status_code=204)
+                if conv_id not in _active_turns or (
+                    isinstance(target, asyncio.Task) and target.done()
+                ):
+                    # Its finalizer already ran before confirmation, including in stream mode.
+                    _append_cancellation_items(conv_id)
+                    return Response(status_code=204)
+                _interrupted_sessions.add(conv_id)
             if _turn_bind_epoch.get(conv_id, 0) == turn_epoch:
                 await _cancel_session_compaction(conv_id)
             # Floor: force-cancel the runner Task when we own one. In stream mode
@@ -6061,6 +6292,7 @@ def create_runner_app(
                 if settle_grace_s > 0:
                     await asyncio.wait({target}, timeout=settle_grace_s)
                 await _cancel_active_turn(conv_id, expected_task=target)
+        return Response(status_code=204) if require_stop_confirmation else None
 
     async def _resync_turn_state(
         conv_id: str, reason: str, *, owner_response_id: str | None = None
@@ -7001,6 +7233,12 @@ def create_runner_app(
         entry = get_subagent_work(conv_id)
         return entry.work_id if entry is not None else None
 
+    def _has_live_or_arriving_turn(conv_id: str) -> bool:
+        """Whether a turn holds the session, or a message is still being taken in for one."""
+        return _has_live_turn(conv_id) or _ingest_next_seq.get(conv_id, 0) != (
+            _ingest_now_serving.get(conv_id, 0)
+        )
+
     _native_interrupt_runner = NativeInterruptRunner(
         server_client=server_client,
         resource_registry=resource_registry,
@@ -7011,6 +7249,13 @@ def create_runner_app(
         client_safe_error_detail=_client_safe_error_detail,
         logger=_logger,
         subagent_work_id_for_session=_subagent_work_id_for_session,
+        has_live_turn=_has_live_or_arriving_turn,
+        turn_is_live=_has_live_turn,
+        cached_bridge_dir=lambda conv_id: (
+            None
+            if (binding := _session_comment_relays.get(conv_id)) is None
+            else binding.bridge_dir
+        ),
     )
 
     def _discard_comment_relay(session_id: str, relay: ClaudeNativeToolRelay) -> None:
@@ -7040,6 +7285,7 @@ def create_runner_app(
         session_labels: Mapping[str, str] | None = None,
         effective_spec_entry: _SpecEntry | None = None,
         memory_suppressed: bool | None = None,
+        bridge_owner_session_ids: frozenset[str] | None = None,
     ) -> None:
         import json as _json
 
@@ -7226,6 +7472,7 @@ def create_runner_app(
                 reattach_client_factory=mcp_reattach_client_factory,
                 compaction_admission_guard=_compaction_origin_guard(_captured_session_id),
                 turn_context=_live_mcp_turns.get(_captured_session_id),
+                factory_role_automation=_factory_role_automation(_captured_session_id),
             ).call_tool(relay_spec, name, arguments)
             try:
                 return cast(_JsonObject, _json.loads(result_str))
@@ -7322,6 +7569,18 @@ def create_runner_app(
                     exc_info=True,
                     extra={"session_id": _captured_session_id},
                 )
+
+        # Checked here, after the last await and right before the writes below, so
+        # nothing can take the bridge between the check and the publication.
+        if bridge_owner_session_ids is not None and _bridge_names_other_session(
+            bridge_dir, bridge_owner_session_ids
+        ):
+            _logger.info(
+                "Skipped the tool relay publish: the bridge serves another session: session=%s",
+                session_id,
+                extra={"session_id": session_id},
+            )
+            return
 
         try:
             if current is not None and current.bridge_dir == bridge_dir:
@@ -7731,6 +7990,7 @@ def create_runner_app(
             "type": "message",
             "role": "user",
             "model": msg_body.get("model", ""),
+            FACTORY_ROLE_AUTOMATION_KEY: msg_body.get(FACTORY_ROLE_AUTOMATION_KEY) is True,
         }
         _authorized_shell = msg_body.get("authorized_native_shell_command")
         if isinstance(_authorized_shell, str):
@@ -8066,6 +8326,8 @@ def create_runner_app(
         conv_id: str,
         dispatch: TurnDispatch | None = None,
     ) -> Response:
+        # An older server's turn cannot reuse a previous server's delegation.
+        _turn_automation_delegation[conv_id] = body.get(FACTORY_ROLE_AUTOMATION_KEY) is True
         stream_turn_epoch = _turn_bind_epoch.get(conv_id, 0)
 
         async def failed_spec_stream(error_type: str, message: str) -> AsyncIterator[bytes]:
@@ -8685,18 +8947,41 @@ def create_runner_app(
                 )
                 return lifecycle_event
 
+            if (
+                _session_harness_name(conv_id) == "antigravity-native"
+                and conv_id in _interrupted_sessions
+            ):
+                # A Stop the runner took before agy got the message keeps it from being typed.
+                if _owns_live_turn():
+                    _on_proxy_stream_end(conv_id, cancelled=True)
+                return
             acceptance_request = (
                 _subagent_work.begin_subagent_child_acceptance(conv_id)
                 if _session_harness_name(conv_id) == _CODEX_NATIVE_HARNESS
                 else None
             )
+            if (handoff := _turn_handoff_state.get(conv_id)) is not None and handoff[
+                0
+            ] == stream_turn_epoch:
+                _turn_handoff_state[conv_id] = (stream_turn_epoch, True)
             try:
+                # Omit headers when unset so clients without that keyword keep working.
+                role_headers: dict[str, Any] = (
+                    {"headers": {FACTORY_ROLE_AUTOMATION_HEADER: "true"}}
+                    if _factory_role_automation(conv_id)
+                    else {}
+                )
                 async with client.stream(
                     "POST",
                     f"/v1/sessions/{conv_id}/events",
                     json=event_body,
                     timeout=None,
+                    **role_headers,
                 ) as harness_resp:
+                    if (handoff := _turn_handoff_state.get(conv_id)) is not None and handoff[
+                        0
+                    ] == stream_turn_epoch:
+                        _turn_handoff_state.pop(conv_id, None)
                     if harness_resp.status_code != 200:
                         if not _owns_live_turn():
                             return
@@ -9096,6 +9381,9 @@ def create_runner_app(
                                                 "sys_scheduled_task_update",
                                             )
                                             else None,
+                                            factory_role_automation=_factory_role_automation(
+                                                conv_id
+                                            ),
                                             turn_context=McpTurnContext.from_input(
                                                 _response_id, turn_input_identity
                                             ),
@@ -9165,6 +9453,9 @@ def create_runner_app(
                                                 evaluation_id=_eval_id,
                                                 phase=_eval_phase,
                                                 data=_eval_data,
+                                                factory_role_automation=_factory_role_automation(
+                                                    conv_id
+                                                ),
                                                 # A dead verdict-delivery channel
                                                 # parks the harness turn forever;
                                                 # route it to the recovery entry,
@@ -9985,22 +10276,63 @@ def create_runner_app(
                     _cond.notify_all()
 
         if body_type == "interrupt":
+            _interrupt_began = time.monotonic()
             with _interrupting_compaction(conversation_id):
                 await _cancel_session_compaction(conversation_id)
                 # Stop fences even recovery initialization that has not arrived yet.
                 _recovery_blocked_sessions.add(conversation_id)
                 _cancel_claude_prompt_waiter(conversation_id)
                 _harness = _session_harness_name(conversation_id)
+                _had_live_turn = _has_live_turn(conversation_id)
+                _interrupt_epoch = _turn_bind_epoch.get(conversation_id, 0)
                 resource_registry.note_terminal_control_request(conversation_id, "interrupt")
                 _interrupt_resp = await _native_interrupt_runner.interrupt(
                     _harness, conversation_id
                 )
             if _interrupt_resp is not None:
+                if _harness == "antigravity-native":
+                    _settle_confirmed_antigravity_stop(
+                        conversation_id,
+                        _interrupt_resp,
+                        had_live_turn=_had_live_turn,
+                        epoch=_interrupt_epoch,
+                    )
                 return _interrupt_resp
-            _had_live_turn = _has_live_turn(conversation_id)
-            await _cancel_inprocess_turn(
-                conversation_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
+            if _harness == "antigravity-native" and (
+                not _had_live_turn or _turn_bind_epoch.get(conversation_id, 0) != _interrupt_epoch
+            ):
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "antigravity_native_interrupt_failed",
+                        "detail": "The original turn was not confirmed stopped.",
+                    },
+                )
+            if _harness != "antigravity-native":
+                _had_live_turn = _has_live_turn(conversation_id)
+            _cancel_response = await _cancel_inprocess_turn(
+                conversation_id,
+                settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S,
+                require_stop_confirmation=_harness == "antigravity-native",
             )
+            if _cancel_response is not None:
+                return _cancel_response
+            if _harness == "antigravity-native":
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "antigravity_native_interrupt_failed",
+                        "detail": "agy's turn was not confirmed stopped.",
+                    },
+                )
+            if _had_live_turn and _harness != "antigravity-native":
+                # Other native handlers are best-effort; Antigravity's inner adapter
+                # already returns a non-2xx when its RPC stop cannot be confirmed.
+                _still_running = await _native_interrupt_runner.confirm_native_stop(
+                    _harness, conversation_id, began=_interrupt_began
+                )
+                if _still_running is not None:
+                    return _still_running
             if not _had_live_turn:
                 _settle_stop_without_turn(conversation_id)
             else:
@@ -10212,6 +10544,8 @@ def create_runner_app(
                 resource_registry.note_terminal_control_request(conversation_id, "stop_session")
                 _cancel_claude_prompt_waiter(conversation_id)
                 _harness = _session_harness_name(conversation_id)
+                _had_live_turn = _has_live_turn(conversation_id)
+                _interrupt_epoch = _turn_bind_epoch.get(conversation_id, 0)
                 # Killing Claude's pane fails a turn still waiting to deliver into it;
                 # mark that turn interrupted first so it ends cancelled, not failed.
                 _cancels_turn = _harness == "claude-native" and isinstance(
@@ -10226,11 +10560,41 @@ def create_runner_app(
                         await _cancel_inprocess_turn(conversation_id)
                     else:
                         _interrupted_sessions.discard(conversation_id)
+                elif _harness == "antigravity-native":
+                    _settle_confirmed_antigravity_stop(
+                        conversation_id,
+                        _stop_resp,
+                        had_live_turn=_had_live_turn,
+                        epoch=_interrupt_epoch,
+                    )
                 return _stop_resp
-            _had_live_turn = _has_live_turn(conversation_id)
-            await _cancel_inprocess_turn(
-                conversation_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
+            if _harness == "antigravity-native" and (
+                not _had_live_turn or _turn_bind_epoch.get(conversation_id, 0) != _interrupt_epoch
+            ):
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "antigravity_native_interrupt_failed",
+                        "detail": "The original turn was not confirmed stopped.",
+                    },
+                )
+            if _harness != "antigravity-native":
+                _had_live_turn = _has_live_turn(conversation_id)
+            _cancel_response = await _cancel_inprocess_turn(
+                conversation_id,
+                settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S,
+                require_stop_confirmation=_harness == "antigravity-native",
             )
+            if _cancel_response is not None:
+                return _cancel_response
+            if _harness == "antigravity-native":
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "antigravity_native_interrupt_failed",
+                        "detail": "agy's turn was not confirmed stopped.",
+                    },
+                )
             if not _had_live_turn:
                 _settle_stop_without_turn(conversation_id)
             else:
@@ -10533,6 +10897,8 @@ def create_runner_app(
             if (
                 _elicit_action == "decline"
                 and not answer_by_message
+                # agy consumes the denied tool result and continues its own turn.
+                and _session_harness_name(conversation_id) != "antigravity-native"
                 and (
                     runner_owned_approval
                     or not (pi_dialog or claude_mcp_form or codex_hook_review)

@@ -32,6 +32,7 @@ import {
   type ApprovalRule,
   type FactoryWorkRules,
   type FactorySettings,
+  type FactoryStage,
 } from "@/lib/factoryApi";
 
 type DraftRule = Omit<ApprovalRule, "when"> & { when: ConditionGroup[] };
@@ -43,16 +44,16 @@ function editable(rule: ApprovalRule): DraftRule {
   };
 }
 
-function signer({ key, approvers }: Pick<ApprovalRule, "key" | "approvers">) {
+function signer({ id, approvers }: Pick<ApprovalRule, "id" | "approvers">) {
   if (approvers && !approvers.members.length && !approvers.roles.length) return "";
   if (approvers)
     return (
       describeApprovers(approvers) +
-      (key === "approved" || key === "owner-ok" ? " · exact commit" : "")
+      (id === "approved" || id === "owner-ok" ? " · exact commit" : "")
     );
-  if (key === "approved") return "Owner or reviewer · exact commit";
-  if (key === "owner-ok") return "Owner · exact commit";
-  if (key === "product-ok" || key === "risk-ok") return "Owner or Manager";
+  if (id === "approved") return "Owner or reviewer · exact commit";
+  if (id === "owner-ok") return "Owner · exact commit";
+  if (id === "product-ok" || id === "risk-ok") return "Owner or Manager";
   return "Project owner";
 }
 
@@ -62,7 +63,7 @@ const timing = {
 };
 
 function timingLabel(rule: ApprovalRule) {
-  return rule.required ? timing[rule.ask_at ?? "completion"] : "Optional";
+  return timing[rule.ask_at ?? "completion"];
 }
 
 function savedRule({ when, ...rule }: DraftRule, previous?: ApprovalRule): ApprovalRule {
@@ -70,10 +71,10 @@ function savedRule({ when, ...rule }: DraftRule, previous?: ApprovalRule): Appro
     previous?.when.some((item) => item.labels?.length) && !when.some((item) => item.labels?.length);
   return {
     ...rule,
-    enabled: true,
     name: rule.name.trim(),
-    when: when.map(({ requester, kinds, no_kind, risk, labels }, index) => ({
+    when: when.map(({ requester, kinds, no_kind, risk, labels, stages }, index) => ({
       requester,
+      stages,
       kinds,
       no_kind,
       risk,
@@ -83,6 +84,7 @@ function savedRule({ when, ...rule }: DraftRule, previous?: ApprovalRule): Appro
 }
 
 function SoftwareTemplate({
+  stages,
   work,
   template,
   apply,
@@ -90,6 +92,7 @@ function SoftwareTemplate({
   remaining,
   busy,
 }: {
+  stages: FactoryStage[];
   work: FactoryWorkRules;
   template: FactoryWorkRules;
   apply: (next: FactoryWorkRules) => void;
@@ -128,7 +131,7 @@ function SoftwareTemplate({
     kindIds(rule)
       .map((id) => conflicts.get(id))
       .find(Boolean);
-  const selected = rules.filter((rule) => !conflict(rule) && !excluded.includes(rule.key));
+  const selected = rules.filter((rule) => !conflict(rule) && !excluded.includes(rule.id));
   const needed = new Set(selected.flatMap(kindIds));
   const additions = resolved.filter((kind) => needed.has(kind.id) && !work.kinds.includes(kind));
   return (
@@ -141,20 +144,20 @@ function SoftwareTemplate({
       </div>
       <div className="divide-y rounded-lg border">
         {rules.map((rule) => (
-          <label key={rule.key} className="flex items-start gap-3 p-3">
+          <label key={rule.id} className="flex items-start gap-3 p-3">
             <Checkbox
               className="mt-0.5"
               aria-label={rule.name}
               disabled={!!conflict(rule)}
               checked={selected.includes(rule)}
-              onCheckedChange={() => toggle(rule.key)}
+              onCheckedChange={() => toggle(rule.id)}
             />
             <span className="min-w-0 space-y-1 break-words">
               <span className="block font-medium">{rule.name}</span>
               <span className="block">
                 <span className="text-muted-foreground">Conditions · </span>
                 {rule.when
-                  .map((condition) => describe(condition, { ...template, kinds: resolved }))
+                  .map((condition) => describe(condition, { ...template, kinds: resolved }, stages))
                   .join(" OR ")}
               </span>
               <span className="block">
@@ -244,7 +247,7 @@ function SavedApprovers({ rule }: { rule: ApprovalRule }) {
           </HoverCardContent>
         </HoverCard>
       )}
-      {(rule.key === "approved" || rule.key === "owner-ok") && (
+      {(rule.id === "approved" || rule.id === "owner-ok") && (
         <span className="text-muted-foreground">Exact commit</span>
       )}
     </div>
@@ -261,7 +264,7 @@ function ApproverSelector({
   change: (value: Approvers) => void;
 }) {
   const { roles, members }: Approvers = rule.approvers ?? {
-    roles: rule.key === "product-ok" || rule.key === "risk-ok" ? ["owner", "manager"] : ["owner"],
+    roles: rule.id === "product-ok" || rule.id === "risk-ok" ? ["owner", "manager"] : ["owner"],
     members: [],
   };
   if (!people.supported) return <p>{signer(rule)} · Approval delegation is unavailable.</p>;
@@ -356,7 +359,7 @@ function ApproverSelector({
           Select at least one approver.
         </p>
       )}
-      {rule.key === "approved" && (
+      {rule.id === "approved" && (
         <p className="basis-full text-muted-foreground">
           Selecting people or roles replaces reviewer agents for this rule.
         </p>
@@ -368,6 +371,7 @@ function ApproverSelector({
 export function FactoryApprovalRules({
   people,
   projectId,
+  stages,
   labelFilters,
   work,
   template,
@@ -376,6 +380,7 @@ export function FactoryApprovalRules({
   fingerprint,
 }: {
   projectId: string;
+  stages: FactoryStage[];
   labelFilters: boolean;
   work: FactoryWorkRules;
   template?: FactoryWorkRules;
@@ -385,6 +390,7 @@ export function FactoryApprovalRules({
   fingerprint?: string;
 }) {
   const client = useQueryClient();
+  const canEdit = work.format !== 2 && !!fingerprint;
   const [previewRevision, setPreview] = useState<string | null>(null);
 
   const [draft, setDraft] = useState<{
@@ -407,16 +413,16 @@ export function FactoryApprovalRules({
   });
   const remaining = Math.max(
     0,
-    (limits?.ordinary ?? 20) - rules.filter((rule) => rule.key !== limits?.confirmation_key).length,
+    (limits?.ordinary ?? 20) - rules.filter((rule) => rule.id !== limits?.confirmation_id).length,
   );
 
   function open(mode: "add" | "edit" | "delete", rule: ApprovalRule) {
-    if (!fingerprint) return;
+    if (!canEdit || !fingerprint) return;
     save.reset();
     setDraft({ mode, rule: editable(rule), revision: fingerprint });
   }
 
-  if (draft && fingerprint) {
+  if (canEdit && draft && fingerprint) {
     const { mode, rule, revision } = draft;
     const stale =
       revision !== fingerprint ||
@@ -427,20 +433,19 @@ export function FactoryApprovalRules({
       !deleting &&
       rules.some(
         (item) =>
-          item.key !== rule.key &&
-          item.name.trim().toLowerCase() === rule.name.trim().toLowerCase(),
+          item.id !== rule.id && item.name.trim().toLowerCase() === rule.name.trim().toLowerCase(),
       );
     function submit() {
       const next = savedRule(
         rule,
-        rules.find((item) => item.key === rule.key),
+        rules.find((item) => item.id === rule.id),
       );
       const approvals =
         mode === "add"
           ? [...rules, next]
           : mode === "delete"
-            ? rules.filter((item) => item.key !== rule.key)
-            : rules.map((item) => (item.key === rule.key ? next : item));
+            ? rules.filter((item) => item.id !== rule.id)
+            : rules.map((item) => (item.id === rule.id ? next : item));
       save.mutate({ next: { ...work, approvals }, revision });
     }
     return (
@@ -455,6 +460,7 @@ export function FactoryApprovalRules({
         ) : (
           <ApprovalForm
             projectId={projectId}
+            stages={stages}
             labelFilters={labelFilters}
             people={people}
             rule={rule}
@@ -490,14 +496,14 @@ export function FactoryApprovalRules({
             }
             onClick={submit}
           >
-            {deleting ? "Delete approval" : rule.enabled ? "Save" : "Save and activate"}
+            {deleting ? "Delete approval" : "Save"}
           </Button>
         </div>
       </fieldset>
     );
   }
 
-  if (previewRevision && template && fingerprint && rules.length === 0) {
+  if (canEdit && previewRevision && template && fingerprint && rules.length === 0) {
     const cancel = () => setPreview(null);
     if (previewRevision !== fingerprint) {
       return (
@@ -512,6 +518,7 @@ export function FactoryApprovalRules({
     return (
       <>
         <SoftwareTemplate
+          stages={stages}
           work={work}
           template={template}
           remaining={remaining}
@@ -526,12 +533,15 @@ export function FactoryApprovalRules({
 
   return (
     <>
+      {work.format === 2 && (
+        <p>This server runs an older version. Update it to edit approvals here.</p>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="min-w-48 flex-1 text-muted-foreground">
           Choose which tickets need review and when agents should ask. Pending approvals never block
           Done.
         </p>
-        {template && fingerprint && rules.length === 0 && (
+        {canEdit && template && fingerprint && rules.length === 0 && (
           <Button
             variant="outline"
             size="sm"
@@ -544,19 +554,17 @@ export function FactoryApprovalRules({
             Preview software development template
           </Button>
         )}
-        {fingerprint && (
+        {canEdit && (
           <Button
             size="sm"
             disabled={remaining <= 0 || save.isPending}
             onClick={() =>
               open("add", {
-                key: "",
+                id: "",
                 ...(people.supported
                   ? { approvers: { roles: ["owner" as const], members: [] } }
                   : {}),
                 name: "",
-                enabled: true,
-                required: true,
                 ask_at: "completion",
                 when: [allTickets],
               })
@@ -568,10 +576,10 @@ export function FactoryApprovalRules({
       </div>
       {rules.length === 0 && <p>No approvals configured.</p>}
       {rules.map((rule) => (
-        <div key={rule.key} className="rounded-xl border px-4 py-3">
+        <div key={rule.id} className="rounded-xl border px-4 py-3">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
             <h4 className="min-w-0 break-words text-base font-semibold">{rule.name}</h4>
-            {fingerprint && (
+            {canEdit && (
               <div className="flex gap-1">
                 <Button
                   size="sm"
@@ -596,12 +604,12 @@ export function FactoryApprovalRules({
           <dl className="mt-3 grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-5 gap-y-3">
             <dt className="font-medium">Conditions</dt>
             <dd>
-              <SavedConditions rule={rule} work={work} />
+              <SavedConditions rule={rule} work={work} stages={stages} />
             </dd>
             <dt className="font-medium">Rule</dt>
             <dd>
-              {!rule.enabled && "Paused · "}
-              {timingLabel(rule)}
+              {work.format === 2 && rule.enabled === false && "Paused · "}
+              {work.format === 2 && rule.required === false ? "Optional" : timingLabel(rule)}
             </dd>
             <dt className="font-medium">Approvers</dt>
             <dd>
@@ -610,15 +618,14 @@ export function FactoryApprovalRules({
           </dl>
         </div>
       ))}
-      {fingerprint && !remaining && (
-        <p className="text-muted-foreground">Approval limit reached.</p>
-      )}
+      {canEdit && !remaining && <p className="text-muted-foreground">Approval limit reached.</p>}
     </>
   );
 }
 
 function ApprovalForm({
   projectId,
+  stages,
   labelFilters,
   people,
   rule,
@@ -627,6 +634,7 @@ function ApprovalForm({
 }: {
   rule: DraftRule;
   projectId: string;
+  stages: FactoryStage[];
   labelFilters: boolean;
   work: FactoryWorkRules;
   people: People;
@@ -634,9 +642,6 @@ function ApprovalForm({
 }) {
   return (
     <>
-      {!rule.enabled && (
-        <p className="text-muted-foreground">This approval is paused. Saving will activate it.</p>
-      )}
       <Input
         autoFocus
         aria-label="Approval name"
@@ -652,6 +657,7 @@ function ApprovalForm({
           groups={rule.when}
           labelFilters={labelFilters}
           projectId={projectId}
+          stages={stages}
           work={work}
           change={(when) => update({ when })}
         />
@@ -660,12 +666,10 @@ function ApprovalForm({
         <h4 className="font-medium">Rule</h4>
         <FactoryRuleMenu
           label="Rule"
-          value={rule.required ? (rule.ask_at ?? "completion") : ""}
-          fallback="Optional"
+          value={rule.ask_at ?? "completion"}
           options={timing}
           onChange={(value) =>
             update({
-              required: true,
               ask_at: value === "start" ? "start" : "completion",
             })
           }

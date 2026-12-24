@@ -860,3 +860,40 @@ def test_array_items_enum_and_bounds_are_enforced() -> None:
     assert _validate({"field": ["prod", "smuggled"]}, prop) is None
     assert _validate({"field": ["dev", "prod", "dev"]}, prop) is None
     assert _validate({"field": ["prod"]}, prop) == {"field": ["prod"]}
+
+
+@pytest.mark.parametrize("runner_owned", [False, True], ids=["native-permission", "relay-policy"])
+async def test_antigravity_decline_does_not_interrupt(
+    runner_owned: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both native permission and relay policy declines leave agy's turn running."""
+    from unittest.mock import AsyncMock
+
+    from tests.runner.conftest import _build_app_for_spec, _runner_client
+    from tests.runner.native_helpers import _harness_spec
+
+    monkeypatch.setattr(
+        "omnigent.runner.app._launch_native_terminal", AsyncMock(return_value=True)
+    )
+    app, manager = await _build_app_for_spec(_harness_spec("antigravity-native"))
+    elicitation_id = ELICIT_ID if runner_owned else "elicit_agy_" + "a" * 32
+    parked = pending_approvals.register(elicitation_id) if runner_owned else None
+    try:
+        async with _runner_client(app) as client:
+            created = await client.post(
+                "/v1/sessions", json={"session_id": SESSION, "agent_id": "agent"}
+            )
+            assert created.status_code == 201, created.text
+            response = await client.post(
+                f"/v1/sessions/{SESSION}/events",
+                json={
+                    "type": "approval",
+                    "data": {"elicitation_id": elicitation_id, "action": "decline"},
+                },
+            )
+            assert response.status_code in (200, 204), response.text
+        if parked is not None:
+            assert parked.done() and not parked.result().approved
+        assert [event["type"] for event in manager._client.patched_events] == ["approval"]
+    finally:
+        pending_approvals.cleanup(elicitation_id)

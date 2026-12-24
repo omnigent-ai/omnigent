@@ -514,7 +514,7 @@ describe("authenticatedFetch rate-limited writes", () => {
     answers(refused, ok);
     const { approveTicketSignOff } = await import("./factoryApi");
 
-    const outcome = approveTicketSignOff("p1", "k1", { key: "risk-ok", snapshot: "s" }).catch(
+    const outcome = approveTicketSignOff("p1", "k1", { id: "risk-ok", snapshot: "s" }).catch(
       (error: unknown) => error,
     );
     await vi.runAllTimersAsync();
