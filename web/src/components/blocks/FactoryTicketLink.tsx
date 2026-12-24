@@ -21,6 +21,7 @@ import {
 import { factoryTicketPath } from "@/lib/factoryTicketReferences";
 import { Link, useLocation, useNavigate } from "@/lib/routing";
 import { ApiError } from "@/lib/sessionsApi";
+import { ticketAssignee } from "@/projectHome/factoryTicketLabels";
 import { readFactorySettings, useFactoryFeature } from "@/projectHome/useFactoryProject";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 
@@ -28,6 +29,7 @@ const SUMMARY_QUERY_OPTIONS = {
   staleTime: Infinity,
   gcTime: Infinity,
   retry: false,
+  networkMode: "always",
   refetchOnMount: false,
   refetchOnWindowFocus: false,
   refetchOnReconnect: false,
@@ -106,7 +108,7 @@ async function loadSummary(
       stage:
         settings.stages.stages.find((stage) => stage.id === ticket.stage_id)?.name ??
         "Unknown stage",
-      assignee: ticket.labels.find((label) => label.key === "assignee")?.value || "Unassigned",
+      assignee: ticketAssignee(ticket.labels)?.value ?? "Unassigned",
     };
   } catch {
     return { kind: "error" };
@@ -147,28 +149,25 @@ export function FactoryTicketLink({ reference }: { reference: string }) {
     if (event.button === 2) return;
     const primary =
       event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
+    if (pendingIntent.current !== null) {
+      event.preventDefault();
+      if (primary) latestActivation = pendingIntent.current;
+      return;
+    }
+    const intent = Symbol();
+    latestActivation = intent;
     if (missing) {
-      if (primary) latestActivation = Symbol();
       event.preventDefault();
       return;
     }
-    if (summary.data !== undefined) {
-      if (primary) latestActivation = Symbol();
-      return;
-    }
+    if (summary.data !== undefined) return;
     event.preventDefault();
-    if (primary && pendingIntent.current !== null) {
-      latestActivation = pendingIntent.current;
-      return;
-    }
     setRequested(true);
     // A new-tab activation can warm the summary without owning a later navigation.
     if (!primary) {
       void lookup();
       return;
     }
-    const intent = Symbol();
-    latestActivation = intent;
     pendingIntent.current = intent;
     const activatedAt = location;
     void lookup().then((result) => {

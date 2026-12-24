@@ -1,5 +1,5 @@
 // Guards Factory-only links, lazy summaries, and resolution before primary or modified navigation.
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -34,6 +34,21 @@ function holdNumber(reference: string) {
   return release;
 }
 
+// jsdom cannot open another tab; retain the component's cancellation result.
+function ctrlClick(link: HTMLElement) {
+  let prevented: boolean | undefined;
+  document.addEventListener(
+    "click",
+    (event) => {
+      prevented = event.defaultPrevented;
+      event.preventDefault();
+    },
+    { once: true },
+  );
+  fireEvent.click(link, { ctrlKey: true });
+  return prevented;
+}
+
 function Location() {
   const navigate = useNavigate();
   return (
@@ -58,6 +73,7 @@ beforeEach(() => {
     const path = new URL(input instanceof Request ? input.url : String(input), "http://localhost")
       .pathname;
     requests.push(path);
+    if (!onlineManager.isOnline()) throw new TypeError("Failed to fetch");
     if (path.startsWith(`${PROJECT}/tickets/numbers/`)) {
       await numberGates.get(path.split("/").at(-1)!);
       return numberStatus === 200
@@ -86,6 +102,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   client.clear();
+  onlineManager.setOnline(true);
   conversationRegistry.clear();
   useChatStore.setState(initialStoreState);
   vi.unstubAllGlobals();
@@ -390,20 +407,7 @@ it.each([
             new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true }),
           ),
         ).toBe(true);
-      else {
-        let prevented: boolean | undefined;
-        // Inspect cancellation before suppressing jsdom's native navigation of modified links.
-        document.addEventListener(
-          "click",
-          (event) => {
-            prevented = event.defaultPrevented;
-            event.preventDefault();
-          },
-          { once: true },
-        );
-        fireEvent.click(link, { ctrlKey: true });
-        expect(prevented).toBe(false);
-      }
+      else expect(ctrlClick(link)).toBe(false);
     }
     if (activation.endsWith("then-primary")) {
       fireEvent.click(screen.getByRole("button", { name: "Back" }));
@@ -461,90 +465,127 @@ it("consumes repeated clicks as one pending navigation and one history entry", a
 });
 
 it.each([
-  { first: "T-5", separatePanes: false, last: "T-6" },
-  { first: "T-6", separatePanes: false, last: "T-6" },
-  { first: "T-5", separatePanes: true, last: "T-6" },
-  { first: "T-6", separatePanes: false, last: "T-5" },
-  { first: "T-5", separatePanes: false, last: "missing" },
+  { first: "T-5", separatePanes: false, last: "T-6", modifier: null, t6State: "unresolved" },
+  { first: "T-6", separatePanes: false, last: "T-6", modifier: null, t6State: "unresolved" },
+  { first: "T-5", separatePanes: true, last: "T-6", modifier: null, t6State: "unresolved" },
+  { first: "T-6", separatePanes: false, last: "T-5", modifier: null, t6State: "unresolved" },
+  { first: "T-5", separatePanes: false, last: "missing", modifier: null, t6State: "missing" },
+  { first: "T-5", separatePanes: false, last: "T-6", modifier: "ctrl", t6State: "unresolved" },
+  { first: "T-5", separatePanes: false, last: "T-6", modifier: "middle", t6State: "unresolved" },
+  { first: "T-5", separatePanes: false, last: "T-6", modifier: "ctrl", t6State: "loaded" },
+  { first: "T-5", separatePanes: false, last: "missing", modifier: "ctrl", t6State: "missing" },
 ])(
-  "honors the latest link activation $last when $first resolves first (separate panes: $separatePanes)",
-  async ({ first, separatePanes, last }) => {
+  "honors the latest link activation $last when $first resolves first (separate panes: $separatePanes, modifier: $modifier, T-6: $t6State)",
+  async ({ first, separatePanes, last, modifier, t6State }) => {
     const releases = { "T-5": holdNumber("T-5"), "T-6": holdNumber("T-6") };
     renderChat({ separatePanes });
-    if (last === "missing") {
-      numberStatus = 404;
+    if (t6State !== "unresolved") {
+      numberStatus = t6State === "missing" ? 404 : 200;
       act(() => screen.getByRole("link", { name: "T-6" }).focus());
       await act(async () => {
         releases["T-6"]();
       });
-      await screen.findByRole("tooltip", { name: "No ticket T-6 in this project" });
+      await screen.findByRole("tooltip", {
+        name:
+          t6State === "missing"
+            ? "No ticket T-6 in this project"
+            : "Fix the export · In review · Designer",
+      });
       numberStatus = 200;
     }
     fireEvent.click(screen.getByRole("link", { name: "T-5" }));
-    fireEvent.click(screen.getByRole("link", { name: "T-6" }));
+    const other = screen.getByRole("link", { name: "T-6" });
+    if (modifier === "ctrl") expect(ctrlClick(other)).toBe(t6State !== "loaded");
+    else if (modifier === "middle")
+      expect(
+        fireEvent(
+          other,
+          new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true }),
+        ),
+      ).toBe(false);
+    else fireEvent.click(other);
     if (last === "T-5")
       expect(fireEvent.click(screen.getByRole("link", { name: "T-5" }))).toBe(false);
     const second = first === "T-5" ? "T-6" : "T-5";
+    const staysInChat = modifier !== null || t6State === "missing";
     await act(async () => {
       releases[first as keyof typeof releases]();
     });
     expect(screen.getByTestId("location")).toHaveTextContent(
-      last === "missing" || first !== last ? "/c/chat-a" : `/projects/project-a/${last}`,
+      staysInChat || first !== last ? "/c/chat-a" : `/projects/project-a/${last}`,
     );
-    if (last !== "missing")
+    if (t6State === "unresolved")
       await act(async () => {
         releases[second]();
       });
     expect(screen.getByTestId("location")).toHaveTextContent(
-      last === "missing" ? "/c/chat-a" : `/projects/project-a/${last}`,
+      staysInChat ? "/c/chat-a" : `/projects/project-a/${last}`,
     );
     if (last === "T-5") {
       fireEvent.click(screen.getByRole("button", { name: "Back" }));
       expect(screen.getByTestId("location")).toHaveTextContent("/c/chat-a");
     }
+    await act(async () => {});
     expect(requests).toEqual(
-      last === "missing"
+      t6State === "missing"
         ? [
             `${PROJECT}/tickets/numbers/T-6`,
             `${PROJECT}/tickets/numbers/T-5`,
             `${PROJECT}/tickets/ticket-a`,
             `${PROJECT}/factory`,
           ]
-        : [
-            `${PROJECT}/tickets/numbers/T-5`,
-            `${PROJECT}/tickets/numbers/T-6`,
-            `${PROJECT}/tickets/${first === "T-5" ? "ticket-a" : "ticket-b"}`,
-            `${PROJECT}/factory`,
-            `${PROJECT}/tickets/${second === "T-5" ? "ticket-a" : "ticket-b"}`,
-            ...(separatePanes ? [`${PROJECT}/factory`] : []),
-          ],
+        : t6State === "loaded"
+          ? [
+              `${PROJECT}/tickets/numbers/T-6`,
+              `${PROJECT}/tickets/ticket-b`,
+              `${PROJECT}/factory`,
+              `${PROJECT}/tickets/numbers/T-5`,
+              `${PROJECT}/tickets/ticket-a`,
+            ]
+          : [
+              `${PROJECT}/tickets/numbers/T-5`,
+              `${PROJECT}/tickets/numbers/T-6`,
+              `${PROJECT}/tickets/${first === "T-5" ? "ticket-a" : "ticket-b"}`,
+              `${PROJECT}/factory`,
+              `${PROJECT}/tickets/${second === "T-5" ? "ticket-a" : "ticket-b"}`,
+              ...(separatePanes ? [`${PROJECT}/factory`] : []),
+            ],
     );
   },
 );
 
-it("keeps navigation available after a failure and retries on the next tooltip open", async () => {
-  numberStatus = 500;
-  renderChat();
-  const link = screen.getByRole("link", { name: "T-5" });
-  act(() => link.focus());
-  await screen.findByRole("tooltip", { name: "Could not load ticket summary" });
-  expect(link).not.toHaveAttribute("aria-disabled");
-  fireEvent.click(link);
-  await waitFor(() =>
-    expect(screen.getByTestId("location")).toHaveTextContent("/projects/project-a/T-5"),
-  );
-  await act(async () => {});
-  expect(requests).toEqual([`${PROJECT}/tickets/numbers/T-5`]);
-  act(() => link.blur());
-  await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
-  numberStatus = 200;
-  act(() => link.focus());
-  await screen.findByRole("tooltip", { name: "Ship the page · In review · Designer" });
-  await act(async () => {});
-  expect(requests).toEqual([
-    `${PROJECT}/tickets/numbers/T-5`,
-    `${PROJECT}/tickets/numbers/T-5`,
-    `${PROJECT}/tickets/ticket-a`,
-    `${PROJECT}/factory`,
-  ]);
-});
+it.each(["server", "offline"])(
+  "keeps navigation available after %s errors and retries on the next tooltip open",
+  async (fault) => {
+    // The unmounted summaries client cannot resume paused offline lookups.
+    if (fault === "offline") onlineManager.setOnline(false);
+    else numberStatus = 500;
+    renderChat();
+    const link = screen.getByRole("link", { name: "T-5" });
+    act(() => link.focus());
+    await screen.findByRole("tooltip", { name: "Could not load ticket summary" });
+    expect(link).not.toHaveAttribute("aria-disabled");
+    fireEvent.click(link);
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent("/projects/project-a/T-5"),
+    );
+    await act(async () => {});
+    expect(requests).toEqual([`${PROJECT}/tickets/numbers/T-5`]);
+    act(() => link.blur());
+    await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+    numberStatus = 200;
+    await act(async () => {
+      onlineManager.setOnline(true);
+    });
+    expect(requests).toEqual([`${PROJECT}/tickets/numbers/T-5`]);
+    act(() => link.focus());
+    await screen.findByRole("tooltip", { name: "Ship the page · In review · Designer" });
+    await act(async () => {});
+    expect(requests).toEqual([
+      `${PROJECT}/tickets/numbers/T-5`,
+      `${PROJECT}/tickets/numbers/T-5`,
+      `${PROJECT}/tickets/ticket-a`,
+      `${PROJECT}/factory`,
+    ]);
+  },
+);
