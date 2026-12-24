@@ -3797,7 +3797,7 @@ describe("Chrome browser tabs", () => {
     await waitFor(() => expect(isChromeBrowserDrawing(sessionId)).toBe(true));
   };
 
-  // The server offers the Chrome browser, as its info says.
+  // Server info is read once and cached, so it's faked before any test renders.
   beforeAll(async () => {
     vi.stubGlobal(
       "fetch",
@@ -3872,6 +3872,21 @@ describe("Chrome browser tabs", () => {
       { kind: "chrome", tab: "two" },
     ]);
     await waitFor(() => expect(store().snapshot().canReopen).toBe(true));
+  });
+
+  it("opens a New tab in place of a hidden Chrome tab when the other tabs can't show here", async () => {
+    const one = savedChromeTab("one");
+    const future = { id: "future", place: { kind: "from-a-newer-build" }, openedBy: "user" };
+    saveWorkspaceTabsSession(sessionId, {
+      tabs: [one, { id: future.id, unknown: future }],
+      selectedTabId: one.id,
+      timeline: [{ tabId: one.id, place: one.place }],
+      cursor: 0,
+      closed: [],
+    });
+    renderChrome({ showChromeBrowser: false });
+    await waitFor(() => expect(store().selectedTab()?.place).toEqual({ kind: "new" }));
+    expect(store().findTab(one.id)).toBeDefined();
   });
 
   it("gives each host tab its own tab, settling a new one by the host's answer to its request", async () => {
@@ -4384,6 +4399,24 @@ describe("Chrome browser tabs", () => {
       handled = openLinkInChromeBrowser(sessionId, "https://example.com/linked");
     });
     expect(handled).toBe(false);
+  });
+
+  it("leaves a link to another browser while the strip has no room for Chrome and the link's tab", async () => {
+    const [first, ...rest] = filesFilling(1);
+    saveWorkspaceTabsSession(sessionId, {
+      tabs: [first, ...rest],
+      selectedTabId: first.id,
+      timeline: [{ tabId: first.id, place: first.place }],
+      cursor: 0,
+      closed: [],
+    });
+    renderChrome();
+    let handled = true;
+    act(() => {
+      handled = openLinkInChromeBrowser(sessionId, "https://example.com/linked");
+    });
+    expect(handled).toBe(false);
+    expect(chromePlaces()).toEqual([]);
   });
 
   it("opens a link in a new Chrome tab, showing the Chrome browser first when it isn't open", async () => {

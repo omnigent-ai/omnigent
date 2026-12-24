@@ -5,6 +5,7 @@ import { TerminalTabStatus } from "./TerminalTabStatus";
 import { type TerminalTabConnection, terminalTabSpins } from "./terminalTabConnection";
 import { useTerminalTabConnections } from "./useTerminalTabConnection";
 import { isPinnedTab } from "./pinnedTabs";
+import { MAX_WORKSPACE_TABS } from "./workspaceTabsPersistence";
 import { reorderStripEntries, type StripReorderEntry, withUnshownInPlace } from "./stripReorder";
 import { pinnedTabsMaxWidth, TAB_GAP } from "./tabStripWidth";
 import { useTabStripWidth } from "./useTabStripWidth";
@@ -625,12 +626,10 @@ function WorkspaceTabsPanelImpl({
     if (!chromeAllowed || pending || contained) return;
     return registerChromeBrowserLinkHandler(conversationId, (url) => {
       if (isChromeBrowserDrawing(conversationId)) return false;
-      // A link opens a Chrome tab of its own, which a full strip has no room for.
-      const room = store.planOpen(
-        { place: { kind: "chrome", opening: "new" } },
-        { opener: "user", disposition: "new" },
-      );
-      if (url !== null && !room.ok) return false;
+      // A link opens a Chrome tab of its own, and a closed Chrome browser takes a tab to show
+      // first: a strip without room for them leaves the link to another browser.
+      const needed = chromeRef.current.open ? 1 : 2;
+      if (url !== null && store.tabs().length + needed > MAX_WORKSPACE_TABS) return false;
       if (!showChromeRef.current()) return false;
       if (url !== null) queueChromeBrowserLink(conversationId, url);
       return true;
@@ -1248,7 +1247,17 @@ function WorkspaceTabsPanelImpl({
   };
   // Moving the sidebar's last tab out as a pane leaves a New tab behind, so the sidebar is never
   // blank: the tab stays a pane, and the sidebar shows where to open the next thing.
-  const sidebarEmptied = !pending && !chromeWaiting && tabs.length > 0 && sidebarTabs.length === 0;
+  // A Chrome tab hidden while Chrome is unavailable stays saved; the sidebar shows another.
+  const hiddenChromeFallback =
+    !pending && !chromeWaiting && selectedTab !== undefined && isHiddenChrome(selectedTab)
+      ? (sidebarTabs.find((tab) => !isUnknownTab(tab))?.id ?? null)
+      : undefined;
+  // With only tabs this build can't show left beside a hidden one, a New tab takes its place.
+  const sidebarEmptied =
+    !pending &&
+    !chromeWaiting &&
+    tabs.length > 0 &&
+    (sidebarTabs.length === 0 || hiddenChromeFallback === null);
   const fillingEmptySidebar = useRef(false);
   useEffect(() => {
     if (!sidebarEmptied) {
@@ -1263,14 +1272,9 @@ function WorkspaceTabsPanelImpl({
       { opener: "restore", disposition: "new", position: "end" },
     );
   }, [store, sidebarEmptied]);
-  // A Chrome tab hidden while Chrome is unavailable stays saved; the sidebar shows another.
-  const hiddenChromeFallback =
-    !pending && !chromeWaiting && selectedTab !== undefined && isHiddenChrome(selectedTab)
-      ? sidebarTabs.find((tab) => !isUnknownTab(tab))?.id
-      : undefined;
   useEffect(() => {
     // In place of the hidden tab's step, so Forward still goes where it went.
-    if (hiddenChromeFallback !== undefined) store.selectInPlace(hiddenChromeFallback);
+    if (typeof hiddenChromeFallback === "string") store.selectInPlace(hiddenChromeFallback);
   }, [store, hiddenChromeFallback]);
 
   const newTab = () => {

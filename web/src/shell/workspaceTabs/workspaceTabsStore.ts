@@ -1194,8 +1194,11 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       reopeningChrome.delete(entry);
       return null;
     }
-    if (reopeningChrome.has(entry)) reopeningChrome.set(entry, opening);
-    return reopenClosedEntry(index, { opening });
+    // Answered already, as the host's answer may come before this returns: nothing to open.
+    const current = closed.indexOf(entry);
+    if (!reopeningChrome.has(entry) || current === -1) return null;
+    reopeningChrome.set(entry, opening);
+    return reopenClosedEntry(current, { opening });
   }
 
   function spaceTabOpen(binding: TabBinding | undefined): boolean {
