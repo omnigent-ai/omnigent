@@ -90,6 +90,8 @@ describe("TerminalLocalEcho", () => {
     await write("\x1b[?1049h\x1b[?25l\x1b[3;1H> \x1b[7m \x1b[27m\x1b[3;3H");
     type("h");
     clock.now += 200;
+    // Claude Code restates its terminal modes before each echo.
+    await write("\x1b(B\x0f\x1b[?2004h\x1b[<u\x1b[>5u\x1b[>4;2m");
     await write("\x1b[H\r\x1b[2C\x1b[2Bh\x1b[7m \x1b[27m\x1b[5;1H\x1b[3;4H");
 
     type("i");
@@ -161,6 +163,7 @@ describe("TerminalLocalEcho", () => {
     ["shows another character under the cursor", "z\b"],
     ["shows another character under a later prediction", "\x1b[3Gz\x1b[2G"],
     ["echoes the keys with the cursor further on", "bc!"],
+    ["rewrites the line before the keys", "\r>"],
     ["moves the cursor elsewhere", "\x1b[3;1H"],
     ["resizes", null],
   ])("drops every prediction when the screen %s", async (_case, output) => {
@@ -179,6 +182,7 @@ describe("TerminalLocalEcho", () => {
   it.each([
     ["output moves the cursor from an unechoed key to a prompt", "", "accepted\r\nPassword: ", ""],
     ["output moves the cursor on after an echo", "", "a", "\r\nPassword: "],
+    ["output rewrites the prompt in place after an echo", "", "a", "\rAPI key: "],
     ["the echo is concealed", "\x1b[8m", "a", ""],
     ["concealment starts after an echo", "", "a", "\x1b[8m"],
   ])("never draws a key once %s", async (_case, style, reply, later) => {

@@ -29,7 +29,7 @@ interface TerminalThemeCore {
 /**
  * Draws typed characters over a terminal's cells, outside its buffer, until a slow connection
  * echoes them. Prediction starts after an echo that took {@link LOCAL_ECHO_LATENCY_MS} or longer
- * and stops on other input or output that does not continue the echoed line.
+ * and stops on other input, or on output that moves the cursor or changes the text before it.
  */
 export class TerminalLocalEcho {
   private readonly term: Terminal;
@@ -42,8 +42,8 @@ export class TerminalLocalEcho {
   private holding = false;
   private latency = 0;
   private expiry: number | undefined;
-  /** Where the cursor was when the last prediction was echoed. */
-  private echoedTo: { x: number; row: number } | null = null;
+  /** Where typed keys start or were last echoed to, with the text before that column. */
+  private line: { x: number; row: number; text: string } | null = null;
 
   constructor(term: Terminal, now: () => number = () => performance.now()) {
     this.term = term;
@@ -76,6 +76,7 @@ export class TerminalLocalEcho {
     }
     const position = this.nextPosition();
     if (position === null) return;
+    if (this.pending.length === 0) this.line = this.lineAt(position);
     this.pending.push({
       ...position,
       char: data,
@@ -106,17 +107,38 @@ export class TerminalLocalEcho {
     return this.term.buffer.active.getLine(row)?.getCell(x)?.getChars() || " ";
   }
 
+  private lineAt(position: { x: number; row: number }): { x: number; row: number; text: string } {
+    const text = this.term.buffer.active
+      .getLine(position.row)
+      ?.translateToString(false, 0, position.x);
+    return { ...position, text: text ?? "" };
+  }
+
+  /** Whether *position* and the text before it are unchanged since {@link line} was taken. */
+  private isLine(position: { x: number; row: number }): boolean {
+    const { line } = this;
+    if (line?.x !== position.x || line.row !== position.row) return false;
+    return this.lineAt(position).text === line.text;
+  }
+
   private reconcile(): void {
     const buffer = this.term.buffer.active;
     const cursor = { x: buffer.cursorX, row: buffer.baseY + buffer.cursorY };
     const head = this.pending.at(0);
     if (!head) {
-      // Output that moves the cursor on may have started a prompt that does not echo.
-      if (cursor.x !== this.echoedTo?.x || cursor.row !== this.echoedTo.row) this.confident = false;
+      // Output that moves the cursor or rewrites the prompt may start one that does not echo.
+      if (this.confident && !this.isLine(cursor)) this.confident = false;
       return;
     }
     const echoed = cursor.x - head.x;
-    if (cursor.row !== head.row || echoed < 0 || echoed > this.pending.length) return this.reset();
+    if (
+      cursor.row !== head.row ||
+      echoed < 0 ||
+      echoed > this.pending.length ||
+      !this.isLine(head)
+    ) {
+      return this.reset();
+    }
     const settled = this.pending.every((prediction, index) => {
       const cell = buffer.getLine(prediction.row)?.getCell(prediction.x);
       const text = cell?.getChars() || " ";
@@ -129,9 +151,9 @@ export class TerminalLocalEcho {
         this.sample(this.now() - prediction.sentAt);
       }
     }
+    this.line = this.lineAt(cursor);
     if (this.pending.length === 0) {
       this.holding = false;
-      this.echoedTo = cursor;
       window.clearTimeout(this.expiry);
     } else {
       this.armExpiry();
@@ -158,7 +180,7 @@ export class TerminalLocalEcho {
     this.pending = [];
     this.confident = false;
     this.holding = false;
-    this.echoedTo = null;
+    this.line = null;
     this.render();
   }
 
