@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import {
   EVERY_SESSION_FAMILY_COLLAPSED,
+  continuesSessionFamily,
   heldFolderRows,
   isIndentedSibling,
   isSessionPinned,
@@ -13,6 +14,22 @@ const member = (id: string, created_at: number, representative_id = "a") =>
   ({ id, created_at, family: { id: "family", representative_id, pinned: false } }) as Conversation;
 
 describe("session families", () => {
+  it("recognizes consecutive family members without joining standalone rows", () => {
+    const parent = member("parent", 1);
+    const nested = member("nested", 2);
+    expect(continuesSessionFamily(nested, parent)).toBe(true);
+    expect(continuesSessionFamily(parent, nested)).toBe(true);
+    expect(
+      continuesSessionFamily({ ...nested, family: { ...nested.family!, id: "other" } }, parent),
+    ).toBe(false);
+    for (const family of [null, undefined]) {
+      const standalone = { id: "standalone", family } as Conversation;
+      expect(continuesSessionFamily(standalone, parent)).toBe(false);
+      expect(continuesSessionFamily(parent, standalone)).toBe(false);
+      expect(continuesSessionFamily(standalone, standalone)).toBe(false);
+    }
+  });
+
   it("keeps family position, promotes the canonical representative and never nests twice", () => {
     const [a, b, c] = [member("a", 1), member("b", 2), member("c", 3)];
     const standalone = { id: "x", created_at: 4 } as Conversation;

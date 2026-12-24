@@ -14,6 +14,10 @@ from sqlalchemy.exc import OperationalError
 
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests.server.helpers import build_agent_bundle, create_test_agent, register_test_runner
+from tests.server.routes import test_session_create_project_consistency as project_creation
+
+project_create_app = project_creation.project_create_app
+project_create_client = project_creation.project_create_client
 
 pytestmark = pytest.mark.asyncio
 
@@ -190,3 +194,140 @@ async def test_child_create_does_not_record_an_id_only_notify(
     assert [(post["session_id"], "session_init" in post) for post in posts] == [(child_id, False)]
     assert auth_app.state.runner_session_initializer.is_initialized(child, runner) is False
     await runner.aclose()
+
+
+@pytest.mark.parametrize(
+    "launch",
+    [
+        pytest.param("create", id="create"),  # Recorded creates must complete notice handling.
+        pytest.param("bind", id="bind"),  # Direct binds must complete notice handling.
+        pytest.param("bundled", id="bundled"),  # Bundled creates must complete notice handling.
+    ],
+)
+async def test_launch_records_exhausted_instruction_reads_after_runner_acceptance(
+    project_create_app: FastAPI,
+    project_create_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+    launch: str,
+) -> None:
+    # Every launch path persists its notice only after the runner accepts initialization.
+    from omnigent.factory.instructions import FactoryInstructionsProvider
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.server import session_instructions
+    from tests.factory.test_instructions import _project
+
+    sessions = SqlAlchemyConversationStore(db_uri)
+    factory = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _owner: True,
+        access_provider=SqlProjectShareProvider(db_uri),
+        conversation_store=sessions,
+    )
+    project_id = _project(db_uri, owner_id=OWNER)
+    agent = await create_test_agent(project_create_client, user=OWNER)
+    metadata = {
+        "agent_id": agent["id"],
+        "project_id": project_id,
+    }
+    created = await project_create_client.post("/v1/sessions", json=metadata, headers=_HEADERS)
+    assert created.status_code == 201, created.text
+    parent_id = created.json()["id"]
+    register_test_runner(project_create_app, RUNNER, owner=OWNER)
+    entered, release = asyncio.Event(), asyncio.Event()
+    release.set()
+    accepted: list[str] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            body = json.loads(request.content)
+            assert "session_instructions" not in body["session_init"]
+            entered.set()
+            await release.wait()
+            accepted.append(body["session_id"])
+            return httpx.Response(201, json={})
+        if request.url.path.endswith("/stream"):
+            return httpx.Response(
+                200,
+                content=b'data: {"type": "session.heartbeat"}\n\ndata: [DONE]\n\n',
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(200, json={})
+
+    runner = httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="http://runner")
+    project_create_app.state.runner_router._clients[RUNNER] = runner
+    if launch != "bind":
+        assert sessions.set_runner_id(parent_id, RUNNER)
+
+    attempts = 0
+    identities = factory.settings._identities
+    identity_exists = identities.identity_exists
+
+    def unavailable_identity(project_id: str, identity_id: str) -> bool:
+        nonlocal attempts
+        attempts += 1
+        # Fail the launch read after the project refresh established its owner.
+        if attempts % 2 == 0:
+            raise ConnectionError("The identity store is temporarily unavailable")
+        return identity_exists(project_id, identity_id)
+
+    monkeypatch.setattr(identities, "identity_exists", unavailable_identity)
+    monkeypatch.setattr(session_instructions, "_providers", [FactoryInstructionsProvider(factory)])
+    elapsed = 0.0
+
+    def pause(seconds: float, _cancelled: Any) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    monkeypatch.setattr(session_instructions, "_clock", lambda: elapsed)
+    monkeypatch.setattr(session_instructions, "_pause", pause)
+    entered.clear()
+    release.clear()
+    if launch == "bind":
+        request = project_create_client.patch(
+            f"/v1/sessions/{parent_id}", json={"runner_id": RUNNER}, headers=_HEADERS
+        )
+    elif launch == "create":
+        request = project_create_client.post(
+            "/v1/sessions", json={**metadata, "parent_session_id": parent_id}, headers=_HEADERS
+        )
+    else:
+        request = project_create_client.post(
+            "/v1/sessions",
+            data={
+                "metadata": json.dumps({"project_id": project_id, "parent_session_id": parent_id})
+            },
+            files={
+                "bundle": ("agent.tar.gz", build_agent_bundle(name="child"), "application/gzip")
+            },
+            headers=_HEADERS,
+        )
+    pending = asyncio.create_task(request)
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        assert accepted == [] and attempts > 1 and 4 <= elapsed < 5
+        release.set()
+        response = await asyncio.wait_for(pending, 10)
+        assert response.status_code == (200 if launch == "bind" else 201), response.text
+        body = response.json()
+        session_id = body.get("id") or body.get("session_id") or parent_id
+        initializer = project_create_app.state.runner_session_initializer
+        await asyncio.gather(
+            *tuple(
+                getattr(initializer, "_notice_writes", getattr(initializer, "_notice_tasks", ()))
+            )
+        )
+        assert accepted == [session_id]
+        notices = [
+            item
+            for item in sessions.list_items(session_id).data
+            if item.type == "error" and item.data.code == "project_instructions_unavailable"
+        ]
+        assert len(notices) == 1
+    finally:
+        release.set()
+        await pending
+        await project_create_app.state.runner_session_initializer.shutdown()
+        await runner.aclose()
+        factory.close()

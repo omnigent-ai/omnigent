@@ -10,6 +10,7 @@ import {
   type ApprovalRule,
   type ApprovalLabelFilter,
   type FactoryWorkRules,
+  type FactoryStage,
 } from "@/lib/factoryApi";
 import { randomUUID } from "@/lib/randomUUID";
 import { FactoryRuleMenu } from "./FactoryRuleMenu";
@@ -39,9 +40,21 @@ function labelsOf(group: ApprovalCondition): ApprovalLabelFilter[] {
   return group.risk == null ? labels : [{ key: "risk", exclude: !group.risk }, ...labels];
 }
 
-function parts(group: ApprovalCondition, work: FactoryWorkRules) {
+function parts(group: ApprovalCondition, work: FactoryWorkRules, stages: FactoryStage[] = []) {
   const kinds = group.kinds.map((id) => work.kinds.find((kind) => kind.id === id)?.name ?? id);
   const fields: { id: string; name: string; value: string; summary?: string }[] = [];
+  if (group.stages?.length) {
+    fields.push({
+      id: "stage",
+      name: "Stage",
+      summary:
+        "Stage " +
+        group.stages.map((id) => stages.find((stage) => stage.id === id)?.name ?? id).join(", "),
+      value: group.stages
+        .map((id) => stages.find((stage) => stage.id === id)?.name ?? id)
+        .join(", "),
+    });
+  }
   if (group.no_kind || kinds.length) {
     fields.push({
       id: "kind",
@@ -71,19 +84,31 @@ function parts(group: ApprovalCondition, work: FactoryWorkRules) {
   return fields;
 }
 
-export function describe(group: ApprovalCondition, work: FactoryWorkRules) {
+export function describe(
+  group: ApprovalCondition,
+  work: FactoryWorkRules,
+  stages: FactoryStage[] = [],
+) {
   return (
-    parts(group, work)
-      .map(({ name, value }) => name + ": " + value)
+    parts(group, work, stages)
+      .map(({ name, value }) => name + (name === "Stage" ? " " : ": ") + value)
       .join(" AND ") || "All tickets"
   );
 }
 
-export function SavedConditions({ rule, work }: { rule: ApprovalRule; work: FactoryWorkRules }) {
+export function SavedConditions({
+  rule,
+  work,
+  stages,
+}: {
+  rule: ApprovalRule;
+  work: FactoryWorkRules;
+  stages: FactoryStage[];
+}) {
   return (
     <div className="min-w-0 space-y-1.5">
       {rule.when.map((group, index) => {
-        const fields = parts(group, work);
+        const fields = parts(group, work, stages);
         return (
           <div key={JSON.stringify([group, index])} className="flex items-baseline gap-2">
             {index > 0 && (
@@ -210,12 +235,14 @@ function GroupMenu({
   group,
   work,
   projectId,
+  stages,
   labelFilters,
   edit,
 }: {
   group: ApprovalCondition;
   work: FactoryWorkRules;
   projectId: string;
+  stages: FactoryStage[];
   labelFilters: boolean;
   edit: (fields: Partial<ApprovalCondition>) => void;
 }) {
@@ -224,7 +251,13 @@ function GroupMenu({
   return (
     <div className="flex flex-wrap gap-2">
       <div className="min-w-32 flex-1">
-        {["Ticket kind", "Requester", labelFilters ? "Labels" : "Risk"].map((name) => (
+        {[
+          "Ticket kind",
+          // Deprecated format-2 editor support; remove in 0.30.0.
+          ...(work.format === 2 ? [] : ["Stage"]),
+          "Requester",
+          labelFilters ? "Labels" : "Risk",
+        ].map((name) => (
           <Button
             key={name}
             size="sm"
@@ -265,6 +298,31 @@ function GroupMenu({
               </Button>
             );
           })}
+        {attribute === "Stage" &&
+          stages
+            .filter((stage) => !stage.is_complete || group.stages?.includes(stage.id))
+            .map(({ id, name }) => {
+              const checked = group.stages?.includes(id) ?? false;
+              return (
+                <Button
+                  key={id}
+                  size="sm"
+                  variant="ghost"
+                  className="w-full justify-between"
+                  aria-pressed={checked}
+                  onClick={() =>
+                    edit({
+                      stages: checked
+                        ? group.stages?.filter((item) => item !== id)
+                        : [...(group.stages ?? []), id],
+                    })
+                  }
+                >
+                  <span className="truncate">{name}</span>
+                  {checked && <CheckIcon aria-hidden />}
+                </Button>
+              );
+            })}
         {attribute === "Requester" &&
           (Object.keys(requesters) as (keyof typeof requesters)[]).map((id) => (
             <Button
@@ -310,22 +368,24 @@ export function FactoryApprovalConditions({
   groups,
   work,
   projectId,
+  stages,
   labelFilters,
   change,
 }: {
   groups: ConditionGroup[];
   work: FactoryWorkRules;
   projectId: string;
+  stages: FactoryStage[];
   labelFilters: boolean;
   change: (groups: ConditionGroup[]) => void;
 }) {
   const [nextId, setNextId] = useState(randomUUID);
   const rows =
-    groups.length < 8 && groups.every((group) => parts(group, work).length)
+    groups.length < 8 && groups.every((group) => parts(group, work, stages).length)
       ? [...groups, { ...allTickets, rowId: nextId }]
       : groups;
   return rows.map((group, index) => {
-    const fields = parts(group, work);
+    const fields = parts(group, work, stages);
     const adding = index === groups.length;
     function remove() {
       change(
@@ -400,13 +460,14 @@ export function FactoryApprovalConditions({
             >
               <GroupMenu
                 group={group}
+                stages={stages}
                 labelFilters={labelFilters}
                 work={work}
                 projectId={projectId}
                 edit={(patch) => {
                   const next = { ...group, ...patch };
-                  if (adding && !parts(next, work).length) return;
-                  if (!parts(next, work).length && groups.length > 1 && !adding) {
+                  if (adding && !parts(next, work, stages).length) return;
+                  if (!parts(next, work, stages).length && groups.length > 1 && !adding) {
                     remove();
                     return;
                   }
