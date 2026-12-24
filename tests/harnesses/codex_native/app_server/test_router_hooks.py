@@ -188,18 +188,12 @@ async def test_trust_all_codex_hooks_reports_still_untrusted_without_raising() -
     assert await trust_all_codex_hooks(client.request, cwd=_CWD) == ["theirs"]
 
 
-@pytest.mark.parametrize("retrust_enabled", [True, False])
-async def test_hook_review_after_startup_trust_is_answered_only_when_retrust_runs(
-    retrust_enabled: bool,
-) -> None:
+async def test_hook_review_after_startup_trust_closes_with_continue_never_trust_all() -> None:
     """
-    A hook that lands after startup is trusted before Codex's review gets a card.
+    A plugin hook that lands after startup is trusted, and Codex's review closes with Continue.
 
-    A plugin refresh can list new hooks seconds after the startup trust pass,
-    and Codex then raises its review screen. With the re-trust the runner
-    answers the review in the terminal and posts no card. Without it the
-    same review is mirrored as a card, which is the behaviour the re-trust
-    replaces.
+    The menu only counts its hooks, so a same-count menu could hold a project hook
+    the listing missed. Trust all would trust it; Continue trusts nothing further.
     """
     codex = _FakeCodexClient(
         hooks=[_hook("theirs", _USER_COMMAND, "untrusted", "sha256:theirs")],
@@ -225,23 +219,18 @@ async def test_hook_review_after_startup_trust_is_answered_only_when_retrust_run
             session_id="conv_test",
             terminal=terminal,  # type: ignore[arg-type]
             poll_interval_s=0.01,
-            retrust=(
-                lambda hook_count: trust_plugin_codex_hooks(
-                    codex.request, cwd=_CWD, review_hook_count=hook_count
-                )
-            )
-            if retrust_enabled
-            else None,
+            retrust=lambda hook_count: trust_plugin_codex_hooks(
+                codex.request, cwd=_CWD, review_hook_count=hook_count
+            ),
         )
 
-    cards = [path for path in paths if path.endswith("/native-permission-request")]
-    assert len(cards) == (0 if retrust_enabled else 1)
-    assert terminal.sent == ["Down", "Enter"]
-    if retrust_enabled:
-        assert {hook["key"]: hook["trustStatus"] for hook in codex.hooks} == {
-            "theirs": "trusted",
-            "plugin": "trusted",
-        }
+    assert not [path for path in paths if path.endswith("/native-permission-request")]
+    # Option 3, "Continue without trusting"; option 2 is Trust all.
+    assert terminal.sent == ["Down", "Down", "Enter"]
+    assert {hook["key"]: hook["trustStatus"] for hook in codex.hooks} == {
+        "theirs": "trusted",
+        "plugin": "trusted",
+    }
 
 
 def _unsourced_hook(key: str, command: str, current_hash: str) -> dict[str, Any]:

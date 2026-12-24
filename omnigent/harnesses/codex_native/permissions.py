@@ -113,11 +113,12 @@ def hook_review_card(
         return HookReviewCard(
             message=(
                 f"Codex needs a decision about {count}. Omnigent already trusted the plugin "
-                "hooks in this review, so either choice only closes Codex's review in the "
-                "terminal. Review the hook definitions in the terminal before deciding."
+                "hooks it found. Approve trusts every hook in this review; reject leaves any "
+                "others untrusted. Review the hook definitions in the terminal before deciding."
             ),
             content_preview=(
-                "Trust all and continue, or continue. The listed hooks are already trusted."
+                "Trust all and continue, or continue. Plugin hooks Omnigent found are already "
+                "trusted."
             ),
         )
     if trust is HookTrustStatus.INDETERMINATE:
@@ -413,9 +414,10 @@ async def supervise_codex_hook_review_mirror(
 
     Before a card is posted, *retrust* re-runs trust for plugin-supplied hooks,
     given the number of hooks the review counts. When the listing accounts for
-    them all and nothing is left untrusted, the review is answered in the terminal with
-    no card; otherwise the card covers only the hooks still untrusted, such as a
-    project hook that appeared mid-session. Codex keeps no record of a decline,
+    them all and nothing is left untrusted, the review is closed in the terminal
+    with Continue, which trusts nothing further, and gets no card; otherwise the
+    card covers only the hooks still untrusted, such as a project hook that
+    appeared mid-session. Codex keeps no record of a decline,
     so once a card ends without an accepted verdict, re-trust stops for this
     session rather than override that answer. The screen is polled during the
     startup window. After it, the supervisor waits for the pane's quiet edges,
@@ -473,11 +475,11 @@ async def supervise_codex_hook_review_mirror(
             elif retrust is not None:
                 still_untrusted = await _retrust_for_review(retrust, session_id, prompt.hook_count)
                 if isinstance(still_untrusted, list) and not still_untrusted:
-                    # Nothing is left to trust, so answer in the terminal. Whatever
-                    # the key press did, the next pass re-reads the screen and decides;
-                    # a review still showing then gets its card without another re-trust.
+                    # Nothing is left to trust, so close the review with Continue: Trust all
+                    # would trust whatever the menu holds, which the listing can't identify.
+                    # A review still showing on the next pass gets its card, without re-trust.
                     answered_without_card = prompt
-                    await _select_hook_review_action(terminal, prompt, "accept", session_id)
+                    await _select_hook_review_action(terminal, prompt, "decline", session_id)
                     await asyncio.sleep(poll_interval_s)
                     continue
                 if still_untrusted is _RetrustGap.FAILED:

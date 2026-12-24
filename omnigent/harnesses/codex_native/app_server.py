@@ -4226,7 +4226,7 @@ async def trust_plugin_codex_hooks(
     all_hooks = _listed_cwd_hooks(await request("hooks/list", {"cwds": [cwd]}), cwd) or []
     untrusted = [h for h in all_hooks if h.get("trustStatus") not in _TRUSTED_HOOK_STATUSES]
     if not untrusted or review_hook_count is None or review_hook_count > len(untrusted):
-        # Trust all would also trust the hooks this listing doesn't show.
+        # Closing the review would leave hooks this listing doesn't show unasked.
         return None
     if any(not h.get("key") for h in untrusted):
         # A keyless hook can't be found again in the re-list.
@@ -4239,7 +4239,7 @@ async def trust_plugin_codex_hooks(
     if not relisted:
         raise RuntimeError(f"hooks/list lists no hooks for {cwd} after the plugin trust write")
     if not {str(h.get("key")) for h in untrusted} <= {str(h.get("key")) for h in relisted}:
-        # A hook the review counts dropped out of the re-list, so Trust all could trust it.
+        # A hook the review counts dropped out of the re-list, so its trust is unknown.
         raise RuntimeError(f"hooks/list dropped a reviewed hook for {cwd} after the trust write")
     _logger.info(
         "codex plugin hook trust: trusted %d hook(s) for cwd %s", len(plugin_untrusted), cwd
