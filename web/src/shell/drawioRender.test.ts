@@ -187,8 +187,8 @@ describe("renderDrawioPages on a hostile file", () => {
       ),
     );
 
-    const [, , width] = (/viewBox="([^"]+)"/.exec(page.svg)?.[1] ?? "").split(" ").map(Number);
-    expect(width).toBeLessThan(100);
+    const svg = new DOMParser().parseFromString(page.svg, "image/svg+xml").documentElement;
+    expect(Number(svg.getAttribute("width"))).toBeLessThan(100);
   });
 
   it("rejects a file with too many cells across its pages", async () => {
