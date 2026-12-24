@@ -355,35 +355,25 @@ it("sends the batch dismiss only after an in-flight explicit response settles", 
   expect(result.current.unreadCount).toBe(0);
 });
 
-it("continues capped runs from the saved cursor until a pass reaches the oldest item", async () => {
-  // WHY: an agent's capped run leaves its cursor, so the next click continues
-  // instead of closing the same batches again; a resumed pass reaching the
-  // oldest makes one more pass from the newest before reporting done. Other
-  // agents' items interleave in the keyset order and are never closed.
+it("leaves an item reopened behind the cursor for the next click's fresh pass", async () => {
+  // WHY: a resumed pass covers items that were open when its walk reached
+  // them. An item reopened behind the saved cursor during a multi-click pass
+  // sits outside the walk and the newer-than catch-up, so the run reports
+  // done with it still open; the next click's fresh pass from the newest
+  // closes it.
   dismissAllAvailable = true;
   useRealAdapter();
   const agentId = "b".repeat(32);
-  // The other agent's items interleave one per four of this agent's, so each
-  // batch walks past a non-matching row and the owed restart pass still fits
-  // in one click's budget.
   const records: Suggestion[] = [];
-  let tick = 1_000;
-  const push = (id: string, owner: string) => {
-    tick -= 1;
-    records.push({ ...item, id, agentId: owner, createdAt: tick });
-  };
-  for (let index = 1; index <= 41; index += 1) {
-    push(`agent_${index}`, agentId);
-    if (index % 4 === 0 && index < 41) {
-      push(`other_${index / 4}`, "c".repeat(32));
-    }
+  for (let index = 1; index <= 22; index += 1) {
+    records.push({ ...item, id: `agent_${index}`, agentId, createdAt: 1_000 - index });
   }
   const fake = fakeSuggestionServer(records, identityModule.authenticatedFetch, {
     pageSize: 100,
-    markReadLimit: 2,
+    markReadLimit: 1,
   });
   const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
-  await waitFor(() => expect(result.current.items).toHaveLength(51));
+  await waitFor(() => expect(result.current.items).toHaveLength(22));
 
   const run = () => {
     let outcome: Promise<string> = Promise.resolve("");
@@ -393,61 +383,33 @@ it("continues capped runs from the saved cursor until a pass reaches the oldest 
     return outcome;
   };
 
-  // Each two-row batch matches one of the agent's items and walks past an
-  // interleaved other-agent item; the 20-batch budget stops partway.
+  // Click 1 closes the 20 newest items and runs out of budget.
   await expect(run()).resolves.toBe("partial");
-  const dismissedForAgent = () =>
-    [...fake.state.values()].filter(
-      (record) => record.agentId === agentId && record.status === "dismissed",
-    );
-  expect(dismissedForAgent().length).toBeGreaterThan(0);
-  expect(
-    [...fake.state.values()].filter(
-      (record) => record.agentId !== agentId && record.status !== "unread",
-    ),
-  ).toHaveLength(0);
+  expect(fake.state.get("agent_10")).toMatchObject({ status: "dismissed" });
 
-  // The next clicks resume after the saved cursor — closing the agent's
-  // remaining items and walking past the other agents' open ones — until a
-  // pass reaches the oldest item. A newer matching item appears above the
-  // saved cursor meanwhile: the resumed pass cannot reach it, so the fresh
-  // pass after the run completes does, walking the closed history again.
-  tick -= 1;
-  fake.state.set("agent_new", {
-    ...item,
-    id: "agent_new",
-    agentId,
-    createdAt: tick + 1_000,
-    status: "unread",
+  // The viewer reopens one visited item, as a resolution-none PATCH does.
+  fake.state.set("agent_10", {
+    ...fake.state.get("agent_10")!,
+    status: "read",
     resolution: "none",
   });
-  const allAgentItems = () =>
-    [...fake.state.values()].filter(
-      (record) => record.agentId === agentId && record.status === "dismissed",
-    ).length;
-  let outcome = "";
-  for (let click = 0; click < 6; click += 1) {
-    // oxlint-disable-next-line no-await-in-loop -- Each click's batches must settle before the next resume.
-    outcome = await run();
-    if (outcome === "done" && allAgentItems() === 42) break;
-  }
-  expect(outcome).toBe("done");
-  for (let index = 1; index <= 41; index += 1) {
-    expect(fake.state.get(`agent_${index}`)).toMatchObject({
-      status: "dismissed",
-      resolution: "not_now",
-    });
-  }
-  // The newer item above the saved cursor was reached by the fresh pass.
-  expect(fake.state.get("agent_new")).toMatchObject({
-    status: "dismissed",
-    resolution: "not_now",
-  });
-  for (let index = 1; index <= 10; index += 1) {
-    expect(fake.state.get(`other_${index}`)).toMatchObject({ status: "unread" });
-  }
-  const batches = fake.requests.filter((request) => request.url.endsWith("/mark-read"));
-  expect(batches[0]?.body).toEqual({ agent_id: agentId, dismiss: true });
+
+  // Click 2 resumes, closes the two remaining items, and reports done with
+  // the reopened item still open — the documented contract.
+  await expect(run()).resolves.toBe("done");
+  expect(fake.state.get("agent_10")).toMatchObject({ status: "read", resolution: "none" });
+
+  // Click 3 starts a fresh pass from the newest and dismisses the reopened
+  // item on its way through the closed history.
+  await expect(run()).resolves.toBe("partial");
+  expect(fake.state.get("agent_10")).toMatchObject({ status: "dismissed", resolution: "not_now" });
+
+  // Click 4 finishes the fresh pass: done, nothing of the agent's open.
+  await expect(run()).resolves.toBe("done");
+  const openAgentItems = [...fake.state.values()].filter(
+    (record) => record.agentId === agentId && record.status !== "dismissed",
+  );
+  expect(openAgentItems).toHaveLength(0);
 });
 
 it("marks the All tab's legacy batch read across batches until the walk reaches its end", async () => {

@@ -24,7 +24,7 @@ export function fakeSuggestionServer(
   );
   const patches: { id: string; body: Record<string, unknown> }[] = [];
   const requests: FakeSuggestionRequest[] = [];
-  const failures = { list: 0, patch: 0, markRead: 0 };
+  const failures = { list: 0, patch: 0, markReadFailAfter: null as number | null };
   /** Simulate an older replica rejecting the `dismiss` field with a 422. */
   const dismissRejected = { value: false };
   let holdingList = false;
@@ -228,18 +228,18 @@ export function fakeSuggestionServer(
           422,
         );
       }
-      if (failures.markRead > 0) {
-        failures.markRead -= 1;
-        throw new Error("mark-read failed");
+      if (failures.markReadFailAfter !== null) {
+        // Let the first N batches succeed, then fail one, so a run must
+        // reconcile the batches that already applied.
+        if (failures.markReadFailAfter === 0) {
+          failures.markReadFailAfter = null;
+          throw new Error("mark-read failed");
+        }
+        failures.markReadFailAfter -= 1;
       }
       if (holdingMarkRead) {
-        return new Promise((resolve, reject) => {
+        return new Promise((resolve) => {
           heldMarkReads.push(() => {
-            if (failures.markRead > 0) {
-              failures.markRead -= 1;
-              reject(new Error("mark-read failed"));
-              return;
-            }
             resolve(markReadBatch(body));
           });
         });
@@ -285,7 +285,12 @@ export function fakeSuggestionServer(
       holdingList = true;
       listHoldsLeft = 1;
     },
-    /** Make the next dismiss batch answer 422 like an older replica. */
+    /** Let the first `count` mark-read batches succeed, then fail one. */
+    failMarkReadAfter(count: number) {
+      failures.markReadFailAfter = count;
+    },
+    /** Make every dismiss batch answer 422 like an older replica, until
+        this page session stops sending them. */
     rejectDismissBatch() {
       dismissRejected.value = true;
     },

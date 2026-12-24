@@ -326,14 +326,10 @@ export function useProactiveInbox(
 
   /**
    * Mark all open suggestions read — or, with *dismiss*, close them with the
-   * ``not_now`` resolution — one bounded server batch at a time, for
-   * *agentId*'s items only when set. It waits behind any update in flight,
-   * like they wait for each other, and the server's write re-checks each
-   * item's status, so a response recorded meanwhile keeps its resolution.
-   * Resolves to `"done"`, `"partial"` when it stopped after
-   * {@link MARK_ALL_READ_BATCHES} batches, or `"failed"`; the caller reports
-   * it. A run that stops early leaves its cursor for the next run of the same
-   * scope (this agent, or every agent), which resumes from there.
+   * ``not_now`` resolution — for *agentId*'s items only when set. Serializes
+   * bounded batches and retains continuation per scope. Resolves to
+   * `"done"`, `"partial"` when it stopped after {@link MARK_ALL_READ_BATCHES}
+   * batches, or `"failed"`; the caller reports it.
    */
   const markAllRead = useCallback(
     (agentId: string | null, dismiss: boolean): Promise<MarkAllReadOutcome> => {
@@ -453,8 +449,10 @@ export function useProactiveInbox(
             }
             if (phase === "main") {
               if (walkStartedFresh) {
-                // A fresh main walk reached the oldest; items posted during
-                // it are picked up by the next click's pass.
+                // A fresh main walk reached the oldest. The run covers items
+                // that were open when the walk reached them: an item reopened
+                // behind the cursor during a multi-click pass is left for the
+                // next click, which starts a fresh pass from the newest.
                 scope.markAllPasses.delete(dismissCursorKey);
                 continuationChanged();
                 return "done";
@@ -472,7 +470,9 @@ export function useProactiveInbox(
             }
             if (segmentClosed === 0 && walkStartedFresh) {
               // A catch-up that started in this click found nothing new: the
-              // pass is complete.
+              // pass is complete, under the same contract as the main walk —
+              // an item reopened behind the cursor waits for the next click's
+              // fresh pass.
               scope.markAllPasses.delete(dismissCursorKey);
               continuationChanged();
               return "done";

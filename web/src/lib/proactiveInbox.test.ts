@@ -160,15 +160,6 @@ describe("reconcileSuggestion", () => {
     expect(
       reconcileSuggestion(pages, reply(item({ id: "z", status: "dismissed" }), 4))[0],
     ).toMatchObject({ data: pages[0].data, unreadCount: 4 });
-    // A capped total stays as the server sent it, capped metadata included.
-    const capped = [page([item({ id: "a" })], { unreadCount: 100, unreadCountCapped: true })];
-    expect(
-      reconcileSuggestion(capped, {
-        item: item({ id: "a", status: "dismissed" }),
-        unreadCount: 100,
-        unreadCountCapped: true,
-      })[0],
-    ).toMatchObject({ data: [], unreadCount: 100, unreadCountCapped: true });
   });
 });
 

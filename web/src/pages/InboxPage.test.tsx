@@ -2096,90 +2096,64 @@ describe("InboxPage mark all as read", () => {
   });
 
   // A capped run reports the stop once per click and keeps its continuation
-  // resumable — with cards still listed, and with an empty refetched list
-  // and no next page.
-  const partialCases = [
-    {
-      name: "with cards still listed",
-      records: Array.from({ length: 22 }, (_, index) =>
-        suggestionItem({ id: `sug_${index + 1}`, createdAt: 100 - index }),
-      ),
-      markReadLimit: 1,
-      async run(fake: FakeServer, toasts: string[]) {
-        fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
-        await waitFor(() => expect(toasts).toHaveLength(1), { timeout: 4000 });
-        expect(fake.state.get("sug_21")).toMatchObject({ status: "unread" });
-        expect(fake.state.get("sug_22")).toMatchObject({ status: "unread" });
-        await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(2));
+  // resumable — while open cards are still listed, and later with an empty
+  // refetched list and no next page.
+  it("reports a partial dismiss in one toast and keeps the walk resumable", async () => {
+    const toasts = toastRecorder();
+    useRealProactiveInbox();
+    // Only the newest few items are open; everything behind them is closed
+    // history, except two open items the first click's budget cannot reach.
+    const history = Array.from({ length: 2_001 }, (_, index) =>
+      suggestionItem({
+        id: `sug_hist_${index + 1}`,
+        createdAt: 10_000 - index,
+        status: "dismissed" as const,
+      }),
+    );
+    const midA = suggestionItem({ id: "sug_mid_a", createdAt: 10_000 - 1_499 });
+    const midB = suggestionItem({ id: "sug_mid_b", createdAt: 10_000 - 1_500 });
+    const records = [
+      suggestionItem({ id: "sug_open_a", createdAt: 10_003 }),
+      suggestionItem({ id: "sug_open_b", createdAt: 10_002 }),
+      suggestionItem({ id: "sug_open_c", createdAt: 10_001 }),
+      ...history.slice(0, 1_499),
+      midA,
+      midB,
+      ...history.slice(1_501),
+    ];
+    const fake = renderWithSuggestions(records, { inbox_dismiss_all: true }, { markReadLimit: 50 });
+    await screen.findAllByTestId("inbox-suggestion");
 
-        // The next click resumes the walk and completes it, closed history included.
-        fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
-        await waitFor(() =>
-          expect(fake.state.get("sug_21")).toMatchObject({ status: "dismissed" }),
-        );
-        expect(fake.state.get("sug_22")).toMatchObject({ status: "dismissed" });
-        await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
-        await waitFor(() =>
-          expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull(),
-        );
-      },
-    },
-    {
-      name: "with an empty refetched list and no next page",
-      // Only the newest few items are open; everything behind them is closed
-      // history, so the first click empties the list and runs out of budget
-      // far above the walk's end.
-      records: [
-        suggestionItem({ id: "sug_open_a", createdAt: 10_003 }),
-        suggestionItem({ id: "sug_open_b", createdAt: 10_002 }),
-        suggestionItem({ id: "sug_open_c", createdAt: 10_001 }),
-        ...Array.from({ length: 2_001 }, (_, index) =>
-          suggestionItem({
-            id: `sug_hist_${index + 1}`,
-            createdAt: 10_000 - index,
-            status: "dismissed" as const,
-          }),
-        ),
-      ],
-      markReadLimit: 50,
-      async run(fake: FakeServer, toasts: string[]) {
-        fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
-        await waitFor(() => expect(toasts).toHaveLength(1), { timeout: 4000 });
-        for (const id of ["sug_open_a", "sug_open_b", "sug_open_c"]) {
-          expect(fake.state.get(id)).toMatchObject({ status: "dismissed", resolution: "not_now" });
-        }
-        // Nothing is listed and no page remains, but the saved continuation
-        // keeps the button up and the next click resumes the walk.
-        await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
-        expect(screen.getByRole("button", { name: "Mark all as read" })).toBeInTheDocument();
-        fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
-        await waitFor(() => expect(toasts).toHaveLength(2), { timeout: 4000 });
-        expect(screen.getByRole("button", { name: "Mark all as read" })).toBeInTheDocument();
+    // Click 1 closes the listed items and runs out of budget above the two
+    // open items behind the history: one toast, cards still listed, and the
+    // button up.
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    await waitFor(() => expect(toasts).toHaveLength(1), { timeout: 4000 });
+    for (const id of ["sug_open_a", "sug_open_b", "sug_open_c"]) {
+      expect(fake.state.get(id)).toMatchObject({ status: "dismissed", resolution: "not_now" });
+    }
+    expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(2);
+    expect(screen.getByRole("button", { name: "Mark all as read" })).toBeInTheDocument();
 
-        // The last click reaches the walk's end, reports done, and clears
-        // the continuation, so the button goes away.
-        fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
-        await waitFor(
-          () => expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull(),
-          { timeout: 4000 },
-        );
-      },
-    },
-  ];
-  it.each(partialCases)(
-    "$name, a partial dismiss reports one toast and stays resumable",
-    async (scenario) => {
-      const toasts = toastRecorder();
-      useRealProactiveInbox();
-      const fake = renderWithSuggestions(
-        scenario.records,
-        { inbox_dismiss_all: true },
-        { markReadLimit: scenario.markReadLimit },
-      );
-      await screen.findAllByTestId("inbox-suggestion");
-      await scenario.run(fake, toasts as string[]);
-    },
-  );
+    // Click 2 resumes and closes the two items the budget could not reach:
+    // the refetched list is empty with no next page, but the saved
+    // continuation keeps the button up and the next click resumes the walk.
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    await waitFor(() => expect(toasts).toHaveLength(2), { timeout: 4000 });
+    expect(fake.state.get("sug_mid_a")).toMatchObject({ status: "dismissed" });
+    expect(fake.state.get("sug_mid_b")).toMatchObject({ status: "dismissed" });
+    await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+    expect(screen.getByRole("button", { name: "Mark all as read" })).toBeInTheDocument();
+
+    // The last click reaches the walk's end, reports done, and clears the
+    // continuation, so the button goes away.
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    await waitFor(
+      () => expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull(),
+      { timeout: 4000 },
+    );
+    expect(toasts).toHaveLength(2);
+  });
 
   it("keeps the resume action when a partial Advisor dismissal leaves only unloaded work", async () => {
     // WHY: a capped Advisor walk can stop where the tab lists nothing — the
@@ -2244,24 +2218,86 @@ describe("InboxPage mark all as read", () => {
     );
   });
 
-  it("reports a failed dismiss batch in one toast", async () => {
+  // A failed batch keeps the batches that already applied and reports the
+  // failure once; a capped legacy run reports the stop once and stays
+  // resumable.
+  const failureCases = [
+    {
+      name: "a dismiss batch fails after an earlier batch closed items",
+      records: Array.from({ length: 6 }, (_, index) =>
+        suggestionItem({ id: `sug_${index + 1}`, createdAt: 100 - index }),
+      ),
+      capabilities: { inbox_dismiss_all: true },
+      arm: (fake: FakeServer) => fake.failMarkReadAfter(1),
+      toast: "Couldn’t dismiss every suggestion. Try again.",
+      async verify(fake: FakeServer, toasts: string[]) {
+        expect(fake.state.get("sug_1")).toMatchObject({
+          status: "dismissed",
+          resolution: "not_now",
+        });
+        for (let index = 2; index <= 6; index += 1) {
+          expect(fake.state.get(`sug_${index}`)).toMatchObject({ status: "unread" });
+        }
+        await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(5));
+        expect(toasts).toEqual([this.toast]);
+      },
+    },
+    {
+      name: "a legacy mark-read batch fails after an earlier batch marked items",
+      records: Array.from({ length: 6 }, (_, index) =>
+        suggestionItem({ id: `sug_${index + 1}`, createdAt: 100 - index }),
+      ),
+      capabilities: { inbox_mark_all_read: true },
+      arm: (fake: FakeServer) => fake.failMarkReadAfter(1),
+      toast: "Couldn’t mark every suggestion as read. Try again.",
+      async verify(fake: FakeServer, toasts: string[]) {
+        expect(fake.state.get("sug_1")).toMatchObject({ status: "read" });
+        for (let index = 2; index <= 6; index += 1) {
+          expect(fake.state.get(`sug_${index}`)).toMatchObject({ status: "unread" });
+        }
+        // The legacy fallback marks read: the card stays listed.
+        await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(6));
+        expect(toasts).toEqual([this.toast]);
+      },
+    },
+    {
+      name: "a legacy batch stops at the cap and stays resumable",
+      records: Array.from({ length: 22 }, (_, index) =>
+        suggestionItem({ id: `sug_${index + 1}`, createdAt: 100 - index }),
+      ),
+      capabilities: { inbox_mark_all_read: true },
+      arm: () => {},
+      toast: "Stopped partway through your suggestions. Click Mark all as read again to continue.",
+      async verify(fake: FakeServer, toasts: string[]) {
+        for (let index = 1; index <= 20; index += 1) {
+          expect(fake.state.get(`sug_${index}`)).toMatchObject({ status: "read" });
+        }
+        for (let index = 21; index <= 22; index += 1) {
+          expect(fake.state.get(`sug_${index}`)).toMatchObject({ status: "unread" });
+        }
+        await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(22));
+        expect(toasts).toEqual([this.toast]);
+
+        // The next click finishes the walk; the legacy cards stay listed.
+        fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+        await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(22));
+        for (let index = 21; index <= 22; index += 1) {
+          expect(fake.state.get(`sug_${index}`)).toMatchObject({ status: "read" });
+        }
+      },
+    },
+  ];
+  it.each(failureCases)("$name", async (scenario) => {
     const toasts = toastRecorder();
     useRealProactiveInbox();
-    const fake = renderWithSuggestions(
-      [suggestionItem({ id: "sug_a" }), suggestionItem({ id: "sug_b" })],
-      { inbox_dismiss_all: true },
-    );
-    fake.failures.markRead = 1;
-    await screen.findAllByTestId("inbox-suggestion");
-
-    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
-
-    await waitFor(() => expect(toasts).toEqual(["Couldn’t dismiss every suggestion. Try again."]), {
-      timeout: 4000,
+    const fake = renderWithSuggestions(scenario.records, scenario.capabilities, {
+      markReadLimit: 1,
     });
-    // The failed batch closes nothing; the cards come back for another try.
-    expect(fake.patches).toEqual([]);
-    await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(2));
+    await screen.findAllByTestId("inbox-suggestion");
+    scenario.arm(fake);
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    await waitFor(() => expect(toasts).toEqual([scenario.toast]), { timeout: 4000 });
+    await scenario.verify(fake, toasts as string[]);
   });
 
   it("reports failed suggestions in one toast on an older server", async () => {
