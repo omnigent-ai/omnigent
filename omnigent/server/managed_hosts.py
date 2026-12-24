@@ -4472,6 +4472,13 @@ def _release_in_background(release: Awaitable[object]) -> None:
     task = asyncio.ensure_future(release)
     _late_sandbox_releases.add(task)
     task.add_done_callback(_late_sandbox_releases.discard)
+    task.add_done_callback(_log_background_release_failure)
+
+
+def _log_background_release_failure(task: asyncio.Future[object]) -> None:
+    """Log a background sandbox release that raised, since nothing awaits it."""
+    if not task.cancelled() and (exc := task.exception()) is not None:
+        _logger.error("Background sandbox release failed", exc_info=exc)
 
 
 async def _await_launch_step[T](

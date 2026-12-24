@@ -3742,9 +3742,7 @@ async def test_launch_registration_deadline_fails_a_stalled_host_start(
         assert exc.value.status_code == 502
         assert exc.value.detail == "managed sandbox did not register within 0.2 seconds"
         assert host_store.list_hosts(_OWNER) == []
-        [(_, tombstone)] = host_store.list_current_managed_sandbox_hosts_page(
-            after=None, limit=10
-        )
+        [(_, tombstone)] = host_store.list_current_managed_sandbox_hosts_page(after=None, limit=10)
         assert tombstone.sandbox_id == "sb-fake-1"
         stages_at_failure = list(stages)
     finally:
@@ -3754,6 +3752,43 @@ async def test_launch_registration_deadline_fails_a_stalled_host_start(
     assert host_store.resolve_launch_token(started.host_id, started.token) is None
     assert "starting" not in stages
     assert stages == stages_at_failure
+
+
+async def test_launch_registration_deadline_logs_a_failed_background_release(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A teardown released in the background after the deadline logs its failure."""
+    gate = threading.Event()
+    fake = FakeSandboxLauncher()
+    original_prepare = fake.prepare_workspace
+
+    def stalled_prepare(*args: Any, **kwargs: Any) -> Any:
+        assert gate.wait(timeout=30)
+        return original_prepare(*args, **kwargs)
+
+    def fail_mark(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("store unavailable")
+
+    monkeypatch.setattr(fake, "prepare_workspace", stalled_prepare)
+    host_store = HostStore(db_uri)
+    monkeypatch.setattr(host_store, "mark_sandbox_terminated", fail_mark)
+
+    try:
+        with caplog.at_level(logging.ERROR, logger="omnigent.server.managed_hosts"):
+            with pytest.raises(HTTPException):
+                await launch_managed_host(
+                    config=_injected_config(fake),
+                    owner=_OWNER,
+                    host_store=host_store,
+                    registration_timeout_s=0.2,
+                )
+            async with asyncio.timeout(5):
+                while "Background sandbox release failed" not in caplog.text:
+                    await asyncio.sleep(0.01)
+    finally:
+        gate.set()
+    assert "store unavailable" in caplog.text
+    assert "sb-fake-1" in fake.terminated
 
 
 async def test_launch_with_repo_clones_into_workspace(db_uri: str) -> None:
