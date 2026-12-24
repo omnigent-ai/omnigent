@@ -95,7 +95,7 @@ import {
   workspaceTabsSession,
 } from "./workspaceTabsSessions";
 import { MAX_WORKSPACE_TABS, saveWorkspaceTabsSession } from "./workspaceTabsPersistence";
-import { placeIdentity } from "./workspacePlace";
+import { placeIdentity, type WorkspacePlace } from "./workspacePlace";
 import { resolveServerInfo } from "@/lib/capabilities";
 import { isChromeBrowserDrawing } from "@/components/ChromeBrowserPane/chromeBrowserDrawing";
 import type { ChromeBrowserTab } from "@/components/ChromeBrowserPane/chromeBrowserProtocol";
@@ -4045,6 +4045,49 @@ describe("the Chrome browser tab", () => {
     pressCloseTab();
     expect(sent("close_tab")).toEqual([{ type: "close_tab", id: "one" }]);
     await waitFor(() => expect(screen.getByRole("tab", { name: "Second page" })).toHaveFocus());
+  });
+
+  it("shows another tab in place of a hidden Chrome tab that Back lands on, keeping Forward", async () => {
+    const view = renderChrome();
+    const openNew = (place: WorkspacePlace) =>
+      act(async () => {
+        await store().open({ place }, { opener: "user", disposition: "new" });
+      });
+    await openNew({ kind: "files" });
+    act(() => void openWorkspaceNewTab(sessionId));
+    await startChrome([ONE]);
+    await openNew({ kind: "tasks" });
+    view.rerender([{ conversationId: sessionId, showChromeBrowser: false }]);
+
+    await act(async () => void (await store().go("back")));
+    await waitFor(() => expect(store().selectedTab()?.place.kind).not.toBe("chrome"));
+    expect(screen.queryByRole("tab", { name: "First page" })).toBeNull();
+    await act(async () => void (await store().go("forward")));
+    expect(store().selectedTab()?.place).toEqual({ kind: "tasks" });
+  });
+
+  it("offers Move and Close other tabs by the Chrome tab, not by its host tabs", async () => {
+    renderChrome();
+    await startChrome([ONE, TWO]);
+    const availableNow = (label: string) =>
+      isCommandAvailable(
+        registeredPaletteCommands().find((command) => command.label === label)?.availability,
+      );
+    const labels = [
+      "Move workspace tab left",
+      "Move workspace tab right",
+      "Close other workspace tabs",
+    ];
+    expect(labels.map(availableNow)).toEqual([false, false, false]);
+
+    await act(async () => {
+      await store().open(
+        { place: { kind: "files" } },
+        { opener: "user", disposition: "background", position: "end" },
+      );
+    });
+    await userEvent.click(screen.getByRole("tab", { name: "Second page" }));
+    expect(labels.map(availableNow)).toEqual([false, true, true]);
   });
 
   it("holds the Chrome tab on screen while Draw is open", async () => {

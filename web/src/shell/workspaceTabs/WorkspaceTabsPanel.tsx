@@ -1258,6 +1258,8 @@ function WorkspaceTabsPanelImpl({
     canClose: (tab) =>
       (tab.binding?.kind !== "terminal" || canCloseShells) &&
       (tab.binding?.kind !== "chrome" || !chromeDrawing),
+    // The Chrome browser's entries are one tab, which Move and Close other tabs act on.
+    tabOfEntry: (entryId) => chromeEntryOf(entryId)?.recordId ?? entryId,
     // Reopened while it can't show, it would come back hidden.
     canShowClosed: (binding) => binding.kind !== "chrome" || chromeAllowed,
     closeStepsFor,
@@ -1543,19 +1545,24 @@ function WorkspaceTabsPanelImpl({
 
   // A tab that became a pane leaves the strip, so the strip shows another tab.
   // So does the Chrome browser's tab once access is lost.
+  const selectedChromeHidden = chromeHidden && selectedTabId === chromeRecord?.id;
   const selectedInPane =
     selectedTabId !== null &&
     (isShellInMainSplit(selectedTabId) ||
       (appPaneHosts.has(selectedTabId) && splitKeys.includes(appPaneKey(selectedTabId))) ||
-      (chromeHidden && selectedTabId === chromeRecord?.id));
+      selectedChromeHidden);
   const firstStripEntry = stripEntryIds[0];
   const nextStripTabId =
     firstStripEntry === undefined
       ? null
       : (chromeEntryOf(firstStripEntry)?.recordId ?? firstStripEntry);
   useEffect(() => {
-    if (selectedInPane && nextStripTabId !== null) store.select(nextStripTabId);
-  }, [selectedInPane, nextStripTabId, store]);
+    if (!selectedInPane || nextStripTabId === null) return;
+    // The hidden Chrome tab gives its visit to the one shown instead, so Forward keeps its steps.
+    if (selectedChromeHidden && selectedTabId !== null) {
+      store.selectAmong(nextStripTabId, [selectedTabId, nextStripTabId]);
+    } else store.select(nextStripTabId);
+  }, [selectedInPane, selectedChromeHidden, selectedTabId, nextStripTabId, store]);
   // Each pane's row names its tab as the strip would. A pane for a tab this window doesn't have,
   // such as one another window opened, says so; its Close removes it.
   useEffect(() => {

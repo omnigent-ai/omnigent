@@ -1460,8 +1460,8 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       place,
       openedBy: "user",
       ...(binding ? { binding } : {}),
-      // A pinned New tab stays pinned as whatever it turns into.
-      ...(isPinnedTab(tab) ? { pinned: true as const } : {}),
+      // A pinned New tab stays pinned as whatever it turns into, but the Chrome browser can't be.
+      ...(isPinnedTab(tab) && place.kind !== "chrome" ? { pinned: true as const } : {}),
       ...(place.kind === "files" && place.path === undefined ? { role: "files" as const } : {}),
     };
     tabs = tabs.map((candidate) => (candidate.id === tabId ? next : candidate));

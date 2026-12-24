@@ -65,6 +65,8 @@ export interface WorkspaceSidebarTabActionsOptions {
   entryIds: readonly TabId[];
   /** The entry the strip shows selected. */
   selectedEntryId: TabId | null;
+  /** The tab strip entry `entryId` shows, where one tab shows as several; itself otherwise. */
+  tabOfEntry?: (entryId: TabId) => TabId;
   /** The selected tab's name, so Close names what it closes. */
   selectedLabel?: string;
   /** Why a tab can't close; absent when it can. */
@@ -149,6 +151,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     sidebarOpen,
     entryIds,
     selectedEntryId,
+    tabOfEntry = (entryId) => entryId,
     selectedLabel,
     closeRefusalFor,
     canClose = () => true,
@@ -290,8 +293,11 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     void store.closeMany(targetIds, releaseFor ?? (() => undefined));
   };
 
-  // Moves and Close Others go by the strip's entries, a split being one.
-  const selectedIndex = selectedEntryId === null ? -1 : entryIds.indexOf(selectedEntryId);
+  // Moves and Close Others go by the strip's tabs, a split being one, as do a tab's entries.
+  const entryTabIds = [...new Set(entryIds.map(tabOfEntry))];
+  const tabIndexOf = (entryId: TabId) =>
+    entryIds.includes(entryId) ? entryTabIds.indexOf(tabOfEntry(entryId)) : -1;
+  const selectedIndex = selectedEntryId === null ? -1 : tabIndexOf(selectedEntryId);
   const selectedTab = selectedTabId === null ? undefined : store.findTab(selectedTabId);
   const facts: WorkspaceTabListFacts = {
     canReopen,
@@ -299,7 +305,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     selectedPinned: selectedTab !== undefined && isPinnedTab(selectedTab),
     selectedPinRefusal: selectedTabId === null ? undefined : pinning?.refusalFor?.(selectedTabId),
     selectedIndex,
-    tabCount: entryIds.length,
+    tabCount: entryTabIds.length,
     sidebarOpen,
     selectedCloseRefusal: selectedTabId === null ? undefined : closeRefusalFor?.(selectedTabId),
     selectedIsOnlyEmptyNewTab: selectedTabId !== null && isOnlyEmptyNewTab(tabs, selectedTabId),
@@ -422,8 +428,8 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     const rowTab = store.findTab(tabId);
     const rowCommands = workspaceTabActionCommands({
       ...facts,
-      // Its place among the strip's entries, which Move Left and Right go by, a split being one.
-      selectedIndex: entryIds.indexOf(entryId),
+      // Its place among the strip's tabs, which Move Left and Right go by, a split being one.
+      selectedIndex: tabIndexOf(entryId),
       selectedLabel: label,
       selectedPinned: rowTab !== undefined && isPinnedTab(rowTab),
       selectedPinRefusal: pinning?.refusalFor?.(tabId),

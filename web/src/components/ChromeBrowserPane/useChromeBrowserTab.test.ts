@@ -186,3 +186,15 @@ describe("useChromeBrowserTab picks", () => {
     expect(result.current.selectedTabId).toBe("b0");
   });
 });
+
+describe("useChromeBrowserTab closing its last tab", () => {
+  it("stays open when shown again before the host replaces the last tab", () => {
+    const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
+    report(result.current, [TABS[0]], "t1");
+    act(() => result.current.close("t1", { whileShown: true }));
+    // A link shows the Chrome browser again before the host answers.
+    act(() => result.current.setOpen(true));
+    report(result.current, [blank("b1")], "b1");
+    expect(result.current.open).toBe(true);
+  });
+});

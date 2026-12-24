@@ -2039,6 +2039,19 @@ describe("the Chrome browser tab", () => {
     ).toHaveLength(1);
   });
 
+  it("fills a pinned New tab unpinned, as it can't be pinned", () => {
+    const pinnedNew: WorkspaceTab = {
+      id: "N",
+      place: { kind: "new" },
+      openedBy: "user",
+      pinned: true,
+    };
+    const { store } = makeStore({ initial: initial([pinnedNew, files], "N") });
+    const filled = store.fillNewTab("N", { kind: "chrome" })!;
+    expect(store.findTab(filled)).toMatchObject({ place: { kind: "chrome" } });
+    expect(store.findTab(filled)?.pinned).toBeUndefined();
+  });
+
   it("discards its tab as a close lands, with nothing to reopen", () => {
     const { store } = makeStore({ initial: initial([files, chrome], "B") });
     store.discard("B");

@@ -229,7 +229,13 @@ export function useChromeBrowserTab(conversationId: string) {
   }, []);
 
   const setOpen = useCallback(
-    (open: boolean) => update((previous) => ({ ...previous, open })),
+    (open: boolean) =>
+      update((previous) => ({
+        ...previous,
+        open,
+        // Opening it again keeps the Chrome browser open, whatever closing its last tab would do.
+        ...(open ? { closingLast: null } : {}),
+      })),
     [update],
   );
   const select = useCallback(
