@@ -277,12 +277,14 @@ const documentActivity = (): ActivitySource => {
 };
 
 /**
- * The pending-CI reads for the pull request's head after a read: none for a new head, or once
- * CI isn't pending for the current head; one more when this read observed CI still pending
- * for it; unchanged when it didn't observe CI (held back, failed or not asked).
+ * The pending-CI reads for the pull request's head after a read: none for a new head, once CI
+ * isn't pending for the current head, or when this read is the first to find it pending (as
+ * after a rerun on the same head); one more when this read observed CI still pending for it;
+ * unchanged when it didn't observe CI (held back, failed or not asked).
  */
 function pendingAfter(
   previous: { head?: string; reads: number },
+  before: PullRequestMetadata | undefined,
   after: PullRequestMetadata | undefined,
   observedCi: boolean,
 ): { head?: string; reads: number } {
@@ -290,6 +292,8 @@ function pendingAfter(
   // A head this tab hasn't seen read pending for yet counts from this read; a new one restarts.
   if (previous.head !== undefined && previous.head !== head) return { head, reads: 0 };
   if (after?.ci?.rollup !== "pending" || after.ci.headSha !== head) return { head, reads: 0 };
+  const wasPending = before?.ci?.rollup === "pending" && before.ci.headSha === head;
+  if (!wasPending) return { head, reads: 0 };
   return { head, reads: observedCi ? previous.reads + 1 : previous.reads };
 }
 
@@ -898,8 +902,8 @@ export class PullRequestMetadataScheduler {
       // What was asked, after any change in what the key needs while its slot was reserved.
       state.reviewsAsked =
         mode === "cold_fill" && call.fields.includes(PullRequestListField.REVIEWERS);
-      // Not again before then, unless the answer records the row.
-      if (mode === "cold_fill") state.reviewsRetryAt = now + COLD_RETRY_MS;
+      // Reviews asked for aren't asked again before then, unless the answer records them.
+      if (state.reviewsAsked) state.reviewsRetryAt = now + COLD_RETRY_MS;
     }
     this.inFlight.add(key);
     let answer: unknown = null;
@@ -988,7 +992,7 @@ export class PullRequestMetadataScheduler {
           state.reviewsDue = true;
         const observedCi =
           outcome === "recorded" && sent.get(state.target.url)?.readCi === true && !recorded.ciOwed;
-        state.pending = pendingAfter(state.pending, after, observedCi);
+        state.pending = pendingAfter(state.pending, before, after, observedCi);
       }
       outcomes.push(outcome);
       // Owed reviews are settled only by an answer that read them.

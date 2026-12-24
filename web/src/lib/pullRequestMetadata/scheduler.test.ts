@@ -689,10 +689,13 @@ describe("review states", () => {
     const sentWithout = transport.calls.find(({ call }) => !call.revalidate)!.call;
     expect(sentWithout.fields).not.toContain(PullRequestListField.REVIEWERS);
 
-    // Shown with reviews again, they're still owed and read at once.
+    // Shown with reviews again, they're still owed and read at once: the call that didn't ask
+    // for them sets no wait for them.
     shownTab.scheduler.want(TARGET, WITH_REVIEWS);
     release();
-    await advance(60_000 + 2 * DUE_STEP_MS);
+    const before = coldFills(transport);
+    await advance(2 * DUE_STEP_MS);
+    expect(coldFills(transport)).toBe(before + 1);
     const lastColdFill = transport.calls.filter(({ call }) => !call.revalidate).at(-1)!.call;
     expect(lastColdFill.fields).toContain(PullRequestListField.REVIEWERS);
   });
@@ -1657,6 +1660,30 @@ describe("pending CI's backoff", () => {
     );
     // 3, then 6 later; the push resets it, so the next is 3 later, not 12.
     expect(minutes.slice(0, 3)).toEqual([3, 9, 12]);
+  });
+
+  it("starts at 3 minutes when settled CI goes pending again on the same head", async () => {
+    const start = Date.now();
+    const minutes: number[] = [];
+    const transport = new FakeTransport();
+    transport.answer = (call) => {
+      if (!call.revalidate) return transport.coldFill(call, Date.now(), { ci: "passing" });
+      minutes.push(Math.round((Date.now() - start) / 60_000));
+      // A rerun: CI asked about from now on is pending, on the head it had.
+      return revalidation(
+        call,
+        Date.now(),
+        () => ({ unchanged: true }),
+        call.validators[URL]?.readCi ? () => stillPending() : undefined,
+      );
+    };
+    const { scheduler } = await tab({ transport });
+    scheduler.want(TARGET, VISIBLE);
+    await settle();
+    await advance(40 * 60_000, 1000);
+
+    // The 15-minute confirmation finds the rerun pending: then 3, 6 and 12 minutes on, not 6.
+    expect(minutes.slice(0, 4)).toEqual([15, 18, 24, 36]);
   });
 
   it("doesn't count a pending rollup that names the head the pull moved from", async () => {
