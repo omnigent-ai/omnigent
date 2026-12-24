@@ -65,7 +65,7 @@ from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePath, PureWindowsPath
 from threading import Thread as _McpRequestThread
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, NamedTuple, TypeVar, cast
 from urllib import request
 
 from filelock import FileLock
@@ -286,6 +286,8 @@ _STATE_FILE = "state.json"
 _HOOKS_FILE = "hooks.jsonl"
 OBSERVER_HOOK_STDERR_FILE = "observer_hook.stderr"
 _RECENT_LOCAL_COMMAND_LINE_LIMIT = 200
+# Bytes before a JSONL read's end offset kept to detect a rewrite on resume.
+_JSONL_RESUME_CHECK_BYTES = 256
 _RECENT_LOCAL_COMMAND_WINDOW_S = 10.0
 _FORKED_FROM_LINE_LIMIT = 200
 _TOOL_RELAY_FILE = "tool_relay.json"
@@ -1345,6 +1347,11 @@ class _JsonlReadResult:
     os_error: OSError | None = None
     # The byte limit ended the read before a record that would have passed it.
     byte_limit_reached: bool = False
+    # The file was shorter than the requested offset or failed its resume check,
+    # so the read began at byte 0.
+    restarted: bool = False
+    # With a resume check, the bytes before ``byte_offset`` for the next read's check.
+    tail: bytes = b""
 
 
 @dataclass(frozen=True)
@@ -4975,6 +4982,8 @@ class TranscriptCostTally:
         costs were priced under; a change re-prices the transcript from its start.
     :param byte_offset: Byte offset after the last complete record priced.
     :param line_cursor: Count of complete records read before ``byte_offset``.
+    :param tail: Bytes before ``byte_offset`` when it was priced; a file without
+        them there was rewritten and is re-priced from its start.
     :param cost_by_response: USD cost per deduplicated response key.
     :param message_keys_by_request: Message key linked to each ``requestId``.
     :param unpriced_models: Models skipped for lack of pricing; once one of them
@@ -4985,6 +4994,7 @@ class TranscriptCostTally:
     provider_config_fingerprint: bytes = b""
     byte_offset: int = 0
     line_cursor: int = 0
+    tail: bytes = b""
     cost_by_response: dict[tuple[str, str | int], float] = field(default_factory=dict)
     message_keys_by_request: dict[str, tuple[str, str | int]] = field(default_factory=dict)
     unpriced_models: set[str] = field(default_factory=set)
@@ -5053,8 +5063,9 @@ def tally_transcript_cost(
 
     Prices records as :func:`compute_transcript_cumulative_cost` describes. The
     transcript is re-priced from its start when there is no *tally*, the file is
-    now shorter than the tallied offset, the sidechain mode or provider
-    configuration changed, or a previously unpriced model can now be priced.
+    now shorter than the tallied offset or was rewritten, the sidechain mode or
+    provider configuration changed, or a previously unpriced model can now be
+    priced.
 
     :param transcript_path: Path to a Claude transcript JSONL.
     :param include_sidechains: Whether sidechain records count toward the cost.
@@ -5088,9 +5099,10 @@ def tally_transcript_cost(
         transcript_path,
         byte_offset=tally.byte_offset,
         start_line=tally.line_cursor,
+        resume_check=tally.tail,
     )
-    if read_result.os_error is not None or read_result.byte_offset < tally.byte_offset:
-        # Gone, or shorter than what was priced: the earlier costs no longer apply.
+    if read_result.os_error is not None or read_result.restarted:
+        # Gone, shorter than what was priced, or rewritten: the earlier costs no longer apply.
         tally = TranscriptCostTally(
             include_sidechains=include_sidechains,
             provider_config_fingerprint=provider_config_fingerprint,
@@ -5143,6 +5155,7 @@ def tally_transcript_cost(
         tally.cost_by_response[key] = compute_llm_cost(usage, pricing)
     tally.byte_offset = read_result.byte_offset
     tally.line_cursor = read_result.line_cursor
+    tally.tail = read_result.tail
     return tally
 
 
@@ -5657,6 +5670,7 @@ def _read_complete_jsonl_records(
     start_line: int,
     emit_after_line: int | None = None,
     byte_limit: int | None = None,
+    resume_check: bytes | None = None,
 ) -> _JsonlReadResult:
     """
     Read complete newline-terminated records from a JSONL file.
@@ -5676,6 +5690,11 @@ def _read_complete_jsonl_records(
     :param byte_limit: When provided, the read stops before a record
         that would take it more than this many bytes past where it
         began, e.g. ``1048576``.
+    :param resume_check: When provided, the bytes expected just before
+        ``byte_offset``: the previous result's ``tail``, or ``b""`` at
+        offset 0. A file without them there was rewritten and is read from
+        its start. The returned ``tail`` is cut from the bytes this read
+        parsed, so a rewrite of them at any later time fails the next check.
     :returns: Complete records plus updated line and byte cursors.
     """
     if byte_offset < 0:
@@ -5685,18 +5704,25 @@ def _read_complete_jsonl_records(
     records: list[_JsonlRecord] = []
     dropped_trailing_record = False
     byte_limit_reached = False
+    restarted = False
+    tail = b""
     cursor = start_line
     position = byte_offset
     try:
         with path.open("rb") as handle:
             handle.seek(0, os.SEEK_END)
             file_size = handle.tell()
-            if byte_offset > file_size:
+            if byte_offset > file_size or (
+                resume_check
+                and _bytes_before(handle, byte_offset, len(resume_check)) != resume_check
+            ):
+                restarted = True
                 handle.seek(0)
                 cursor = 0
                 position = 0
             else:
                 handle.seek(byte_offset)
+                tail = resume_check or b""
             limit_end = None if byte_limit is None else position + byte_limit
             while True:
                 record_start = position
@@ -5716,6 +5742,8 @@ def _read_complete_jsonl_records(
                     break
                 position = handle.tell()
                 cursor += 1
+                if resume_check is not None:
+                    tail = (tail + raw[-_JSONL_RESUME_CHECK_BYTES:])[-_JSONL_RESUME_CHECK_BYTES:]
                 if emit_after_line is not None and cursor <= emit_after_line:
                     continue
                 try:
@@ -5743,7 +5771,16 @@ def _read_complete_jsonl_records(
         records=records,
         dropped_trailing_record=dropped_trailing_record,
         byte_limit_reached=byte_limit_reached,
+        restarted=restarted,
+        tail=tail,
     )
+
+
+def _bytes_before(handle: BinaryIO, byte_offset: int, count: int) -> bytes:
+    """Read up to *count* bytes ending at *byte_offset*, fewer near the file's start."""
+    start = max(0, byte_offset - count)
+    handle.seek(start)
+    return handle.read(byte_offset - start)
 
 
 def write_tmux_target(

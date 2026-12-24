@@ -40,6 +40,7 @@ from omnigent.harnesses.claude_native.bridge import (
     TranscriptCostTally,
     TranscriptReadResult,
     _display_text,
+    _JsonlReadResult,
     _read_complete_jsonl_records,
     _transcript_items_from_entry,
     _transcript_timestamp,
@@ -1183,14 +1184,11 @@ class _TranscriptCostCacheEntry:
         that size, or ``None`` when nothing could be priced.
     :param tally: Per-response costs priced so far, continued when the
         transcript grows.
-    :param cursor_fingerprint: :func:`_jsonl_cursor_fingerprint` at the
-        tally's byte offset, or ``None`` when it could not be read.
     """
 
     size: int
     cost_usd: float | None
     tally: TranscriptCostTally | None = None
-    cursor_fingerprint: str | None = None
 
 
 @dataclass
@@ -3161,7 +3159,8 @@ def _tool_use_ids_in_transcript(
     *,
     include_sidechains: bool,
     byte_offset: int = 0,
-) -> tuple[set[str], int] | None:
+    resume_check: bytes | None = None,
+) -> tuple[set[str], _JsonlReadResult] | None:
     """Return assistant spawn tool-use ids from a Claude transcript's complete records.
 
     A partial trailing record is left unread because Claude may still be writing
@@ -3172,14 +3171,14 @@ def _tool_use_ids_in_transcript(
         belong to this transcript owner.
     :param byte_offset: Offset of the first record to read, e.g. ``4096``.
         A file now shorter than this is read from its start.
-    :returns: Tool-use ids in the records read and the offset after the last
-        complete one, or ``None`` when the file could not be read so the
-        caller retries on the next poll. An offset below *byte_offset* means
-        the file was read from its start.
+    :param resume_check: Forwarded to :func:`_read_complete_jsonl_records`.
+    :returns: Tool-use ids in the records read and the read's result, whose
+        ``restarted`` says the file was read from its start, or ``None`` when
+        the file could not be read so the caller retries on the next poll.
     """
     try:
         read_result = _read_complete_jsonl_records(
-            transcript_path, byte_offset=byte_offset, start_line=0
+            transcript_path, byte_offset=byte_offset, start_line=0, resume_check=resume_check
         )
     except OSError:
         return None
@@ -3214,7 +3213,7 @@ def _tool_use_ids_in_transcript(
             tool_use_id = block.get("id")
             if isinstance(tool_use_id, str) and tool_use_id:
                 tool_use_ids.add(tool_use_id)
-    return tool_use_ids, read_result.byte_offset
+    return tool_use_ids, read_result
 
 
 @dataclass(frozen=True)
@@ -3222,7 +3221,7 @@ class _TranscriptSpawnIdCacheEntry:
     """Spawn tool-use IDs cached for a transcript's size, mtime and sidechain mode.
 
     ``byte_offset`` follows the last complete record scanned, where a grown
-    transcript's next scan resumes while ``cursor_fingerprint`` still matches.
+    transcript's next scan resumes while ``tail`` still precedes it.
     """
 
     size: int
@@ -3230,7 +3229,7 @@ class _TranscriptSpawnIdCacheEntry:
     include_sidechains: bool
     tool_use_ids: frozenset[str]
     byte_offset: int = 0
-    cursor_fingerprint: str | None = None
+    tail: bytes = b""
 
 
 # Spawn-id memo keyed by transcript path: an unregistered meta re-runs
@@ -3279,22 +3278,22 @@ def _spawn_tool_use_ids_cached(
         if cached is not None
         and cached.size < stat.st_size
         and cached.include_sidechains == include_sidechains
-        and cached.cursor_fingerprint is not None
-        and _resume_fingerprint(transcript_path, cached.byte_offset) == cached.cursor_fingerprint
         else None
     )
-    start_offset = resumed.byte_offset if resumed is not None else 0
     # Stat before read: a write landing in between is filed under the older
     # stat, so the next poll sees a changed file and scans it.
     scanned = _tool_use_ids_in_transcript(
-        transcript_path, include_sidechains=include_sidechains, byte_offset=start_offset
+        transcript_path,
+        include_sidechains=include_sidechains,
+        byte_offset=resumed.byte_offset if resumed is not None else 0,
+        resume_check=resumed.tail if resumed is not None else b"",
     )
     if scanned is None:
         # A failed read is not an empty transcript; leave it uncached so the
         # next poll retries instead of trusting an empty result.
         return frozenset()
-    scanned_ids, byte_offset = scanned
-    if resumed is not None and byte_offset >= start_offset:
+    scanned_ids, read_result = scanned
+    if resumed is not None and not read_result.restarted:
         tool_use_ids = resumed.tool_use_ids | scanned_ids
     else:
         tool_use_ids = frozenset(scanned_ids)
@@ -3304,8 +3303,8 @@ def _spawn_tool_use_ids_cached(
             mtime_ns=stat.st_mtime_ns,
             include_sidechains=include_sidechains,
             tool_use_ids=tool_use_ids,
-            byte_offset=byte_offset,
-            cursor_fingerprint=_resume_fingerprint(transcript_path, byte_offset),
+            byte_offset=read_result.byte_offset,
+            tail=read_result.tail,
         )
         while len(_SPAWN_TOOL_USE_ID_CACHE) > _SPAWN_TOOL_USE_ID_CACHE_MAX_ENTRIES:
             _SPAWN_TOOL_USE_ID_CACHE.pop(next(iter(_SPAWN_TOOL_USE_ID_CACHE)))
@@ -3951,26 +3950,13 @@ def _transcript_cost_size_cached(
     cached = cache.get(transcript_path)
     if cached is not None and cached.size == size:
         return cached.cost_usd
-    resumed_tally = None
-    if (
-        cached is not None
-        and cached.tally is not None
-        and size > cached.size
-        and cached.cursor_fingerprint is not None
-        and _resume_fingerprint(transcript_path, cached.tally.byte_offset)
-        == cached.cursor_fingerprint
-    ):
-        resumed_tally = cached.tally
     tally = tally_transcript_cost(
-        transcript_path, include_sidechains=include_sidechains, tally=resumed_tally
+        transcript_path,
+        include_sidechains=include_sidechains,
+        tally=cached.tally if cached is not None and size > cached.size else None,
     )
     cost = tally.cost_usd
-    cache[transcript_path] = _TranscriptCostCacheEntry(
-        size=size,
-        cost_usd=cost,
-        tally=tally,
-        cursor_fingerprint=_resume_fingerprint(transcript_path, tally.byte_offset),
-    )
+    cache[transcript_path] = _TranscriptCostCacheEntry(size=size, cost_usd=cost, tally=tally)
     return cost
 
 
@@ -10199,14 +10185,6 @@ def _jsonl_cursor_fingerprint(
         return None
     payload = byte_offset.to_bytes(8, "big", signed=False) + sample
     return hashlib.sha256(payload).hexdigest()
-
-
-def _resume_fingerprint(path: Path, byte_offset: int) -> str | None:
-    """:func:`_jsonl_cursor_fingerprint`, or ``None`` when *path* cannot be read."""
-    try:
-        return _jsonl_cursor_fingerprint(path, byte_offset)
-    except OSError:
-        return None
 
 
 def _write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:

@@ -17,7 +17,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 import omnigent.harnesses.claude_native.forwarder as forwarder
 from omnigent.harnesses.claude_native import bridge
-from tests._helpers.file_access import count_bytes_read
+from tests._helpers.file_access import count_bytes_read, run_at_end_of_file
 from tests.harnesses.claude_native.forwarder._support import _ForwarderClock
 from tests.harnesses.claude_native.test_claude_native_bridge import (
     _assistant_entry,
@@ -418,12 +418,13 @@ def test_transcript_cost_reprices_only_appended_records(
     )
 
 
-@pytest.mark.parametrize("rewrite", ["shrunk", "rewritten_larger"])
+@pytest.mark.parametrize("rewrite", ["shrunk", "rewritten_larger", "rewritten_as_read_ends"])
 def test_transcript_cost_reprices_a_rewritten_transcript_from_its_start(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rewrite: str
 ) -> None:
     """A transcript rewritten in place, as compaction does, is priced from its new contents
-    rather than from the tally of the records it replaced."""
+    rather than from the tally of the records it replaced, even when the rewrite lands
+    while the poll that priced the old records still has the file open."""
     from omnigent.llms.context_window import ModelPricing
 
     pricing = ModelPricing(input_per_token=10.0, output_per_token=20.0)
@@ -447,18 +448,21 @@ def test_transcript_cost_reprices_a_rewritten_transcript_from_its_start(
         )
 
     write_records("old", 3, 1)
+    priced_size = path.stat().st_size
+    new_count = 1 if rewrite == "shrunk" else 4
+    if rewrite == "rewritten_as_read_ends":
+        run_at_end_of_file(monkeypatch, path, lambda: write_records("new", new_count, 2))
     cache: dict[Path, forwarder._TranscriptCostCacheEntry] = {}
     assert forwarder._transcript_cost_size_cached(
         path, include_sidechains=False, cache=cache
     ) == pytest.approx(90.0)
-    priced_size = path.stat().st_size
 
-    write_records("new", 1 if rewrite == "shrunk" else 4, 2)
-    assert (path.stat().st_size > priced_size) == (rewrite == "rewritten_larger")
-    expected = 60.0 * (1 if rewrite == "shrunk" else 4)
+    if rewrite != "rewritten_as_read_ends":
+        write_records("new", new_count, 2)
+    assert (path.stat().st_size > priced_size) == (rewrite != "shrunk")
     assert forwarder._transcript_cost_size_cached(
         path, include_sidechains=False, cache=cache
-    ) == pytest.approx(expected)
+    ) == pytest.approx(60.0 * new_count)
 
 
 def test_session_cost_estimate_takes_max_of_status_and_transcript_sum(

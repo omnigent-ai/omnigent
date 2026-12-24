@@ -20,7 +20,11 @@ import omnigent.util.http_retry as http_retry
 from omnigent.harnesses.claude_native.bridge import (
     record_hook_event,
 )
-from tests._helpers.file_access import count_bytes_read, record_file_access
+from tests._helpers.file_access import (
+    count_bytes_read,
+    record_file_access,
+    run_at_end_of_file,
+)
 from tests.harnesses.claude_native.forwarder._support import (
     _get_recorded_request,
     _seed_subagent_on_disk,
@@ -41,7 +45,7 @@ def _count_transcript_scans(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
     scans: list[Path] = []
     real_scan = forwarder._tool_use_ids_in_transcript
 
-    def counting_scan(path: Path, **kwargs: Any) -> tuple[set[str], int] | None:
+    def counting_scan(path: Path, **kwargs: Any) -> tuple[set[str], Any] | None:
         scans.append(path)
         return real_scan(path, **kwargs)
 
@@ -1331,6 +1335,35 @@ def test_spawn_id_memo_rescans_only_changed_files_and_stays_bounded(
     paths[2].unlink()
     assert forwarder._spawn_tool_use_ids_cached(paths[2], include_sidechains=False) == frozenset()
     assert set(forwarder._SPAWN_TOOL_USE_ID_CACHE) == {paths[0]}
+
+
+def test_spawn_id_memo_rescans_a_transcript_rewritten_as_its_scan_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rewrite landing while a scan still has the transcript open is caught by the next
+    scan, which drops the ids the rewritten transcript no longer holds."""
+    path = tmp_path / "transcript.jsonl"
+
+    def write_spawns(*tool_use_ids: str) -> None:
+        path.write_text(
+            "".join(
+                json.dumps(_spawn_record(tool_use_id, "spawn", sidechain=False)) + "\n"
+                for tool_use_id in tool_use_ids
+            ),
+            encoding="utf-8",
+        )
+
+    write_spawns("toolu_a1", "toolu_a2")
+    run_at_end_of_file(monkeypatch, path, lambda: write_spawns("toolu_b1", "toolu_b2", "toolu_b3"))
+    assert forwarder._spawn_tool_use_ids_cached(path, include_sidechains=False) == {
+        "toolu_a1",
+        "toolu_a2",
+    }
+    assert forwarder._spawn_tool_use_ids_cached(path, include_sidechains=False) == {
+        "toolu_b1",
+        "toolu_b2",
+        "toolu_b3",
+    }
 
 
 def test_transient_read_failure_is_not_memoized_as_an_empty_scan(

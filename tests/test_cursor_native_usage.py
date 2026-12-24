@@ -16,6 +16,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -338,23 +339,29 @@ class TestForwardLoop:
         usage.record_usage_payload(tmp_path, _TURN1)
         log_size = (tmp_path / usage.USAGE_FILE).stat().st_size
         bytes_read = count_bytes_read(monkeypatch, tmp_path)
-        loop = asyncio.get_running_loop()
-        idle_until = loop.time() + 0.2
-        # Keep polling after the first POST; with no new turns there must be no
-        # 2nd usage POST and no re-read of the unchanged log.
-        client = await _run_loop_until(
-            monkeypatch,
-            tmp_path,
-            lambda c: (
-                _usage_posts(c)
-                and usage._read_usage_state(tmp_path).seen == {"g1"}
-                and loop.time() >= idle_until
-            ),
-        )
+        polls: list[object] = []
+        read_usage_lines = usage._read_usage_lines
+
+        def counting_read(*args: Any) -> Any:
+            polls.append(args)
+            return read_usage_lines(*args)
+
+        monkeypatch.setattr(usage, "_read_usage_lines", counting_read)
+        polls_at_first_post: list[int] = []
+
+        def idle_polls_ran(client: _CtxRecordingClient) -> bool:
+            if not (_usage_posts(client) and usage._read_usage_state(tmp_path).seen == {"g1"}):
+                return False
+            if not polls_at_first_post:
+                polls_at_first_post.append(len(polls))
+            return len(polls) - polls_at_first_post[0] >= 20
+
+        # With no new turns, the polls after the first POST must neither post nor re-read the log.
+        client = await _run_loop_until(monkeypatch, tmp_path, idle_polls_ran)
         assert len(_usage_posts(client)) == 1
         reread = bytes_read.get(usage.USAGE_FILE, 0)
         assert reread < 3 * log_size, (
-            f"0.2 s of idle polls read {reread} bytes of an unchanged {log_size}-byte usage log"
+            f"20 idle polls read {reread} bytes of an unchanged {log_size}-byte usage log"
         )
 
     async def test_new_turn_triggers_followup_post(
