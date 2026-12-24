@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
 
@@ -135,6 +136,178 @@ from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import BoundedSessionOwner
 from omnigent.stores.permission_store import PermissionStore
+
+# Runner tools that read the server as the session owner for any caller-named target. Add new
+# tools of that kind here so non-owner callers are scoped.
+OWNER_CREDENTIALED_TOOL_NAMES = frozenset(
+    {
+        "sys_session_list",
+        "sys_session_get_history",
+        "sys_session_get_info",
+        "sys_session_share",
+        "sys_agent_get",
+        "sys_agent_list",
+        "sys_project_list",
+    }
+)
+_SESSION_LIST_TOOL = "sys_session_list"
+# The argument each session tool names its target with; get_info defaults to the calling session.
+_TARGET_SESSION_ARGUMENTS = {
+    "sys_session_get_info": "session_id",
+    "sys_session_get_history": "conversation_id",
+}
+# Bounds the access checks one filtered listing makes; the runner returns at most 100 session rows
+# a page, plus the caller's named sub-agents.
+_LIST_FILTER_MAX_SESSIONS = 200
+# Opt-in switch for scoping those tools; unset or any other value keeps the earlier behavior.
+MCP_PROXY_OWNER_TOOLS_OWNER_ONLY_ENV = "OMNIGENT_MCP_PROXY_OWNER_TOOLS_OWNER_ONLY"
+
+
+def mcp_proxy_owner_tools_owner_only() -> bool:
+    """Whether non-owner calls of :data:`OWNER_CREDENTIALED_TOOL_NAMES` are scoped (default off)."""
+    return os.environ.get(MCP_PROXY_OWNER_TOOLS_OWNER_ONLY_ENV, "").strip() == "1"
+
+
+def _initiator_has_access(
+    initiator: str,
+    conversation_id: str,
+    level: int,
+    permission_store: PermissionStore,
+    conversation_store: ConversationStore,
+    *,
+    conversation: Conversation | None = None,
+    ancestry: dict[str, Conversation | None] | None = None,
+) -> bool:
+    """:func:`check_session_access`, where a principal the permission store can't resolve has no access.
+
+    A turn's recorded actor may have left the workspace since, and a permission store may raise
+    ``INVALID_INPUT`` for a principal it doesn't know.
+    """
+    try:
+        return check_session_access(
+            initiator,
+            conversation_id,
+            level,
+            permission_store,
+            conversation_store,
+            conversation=conversation,
+            ancestry=ancestry,
+        )
+    except OmnigentError as error:
+        if error.code != ErrorCode.INVALID_INPUT:
+            raise
+        return False
+
+
+def _is_owner_initiator(
+    initiator: str,
+    session_id: str,
+    permission_store: PermissionStore,
+    conversation_store: ConversationStore,
+    conv: Conversation | None,
+) -> bool:
+    """Whether the turn's initiator owns *session_id*."""
+    return _initiator_has_access(
+        initiator, session_id, LEVEL_OWNER, permission_store, conversation_store, conversation=conv
+    )
+
+
+def _owner_tool_refusal(
+    tool_name: str,
+    arguments: dict[str, Any],
+    session_id: str,
+    initiator: str,
+    permission_store: PermissionStore,
+    conversation_store: ConversationStore,
+) -> str | None:
+    """Return why a non-owner's owner-credentialed call is refused, or ``None`` when it may run."""
+    if tool_name == _SESSION_LIST_TOOL:
+        return None
+    argument = _TARGET_SESSION_ARGUMENTS.get(tool_name)
+    if argument is None:
+        return "its initiator is not an owner of the session"
+    target = arguments.get(argument, session_id if tool_name == "sys_session_get_info" else None)
+    if not isinstance(target, str) or not _initiator_has_access(
+        initiator, target, LEVEL_READ, permission_store, conversation_store
+    ):
+        return "its initiator cannot read the session it names"
+    return None
+
+
+def _readable_sessions_only(
+    rpc_id: int | str | None,
+    response: Response,
+    initiator: str,
+    permission_store: PermissionStore,
+    conversation_store: ConversationStore,
+) -> Response:
+    """Keep only the sessions *initiator* can read in a ``sys_session_list`` result.
+
+    A result of any other shape, or one naming more than :data:`_LIST_FILTER_MAX_SESSIONS`
+    sessions, is refused, so an unexpected result fails closed. A continuation cursor that
+    names a removed session is dropped.
+    """
+    try:
+        data = json.loads(bytes(response.body))
+    except ValueError:
+        return _mcp_error_response(rpc_id, -32000, "sys_session_list result is unreadable")
+    if "error" in data:
+        return response
+    try:
+        content = data["result"]["content"]
+        if len(content) != 1 or content[0].get("type") != "text":
+            raise ValueError("unexpected content")
+        listing = json.loads(content[0]["text"])
+        if not isinstance(listing, dict):
+            raise ValueError("unexpected listing")
+        # Global rows name their session by session_id; sub-agent rows by conversation_id.
+        sections = {"sessions": "session_id", "sub_agents": "conversation_id"}
+        named = {
+            row.get(key)
+            for section, key in sections.items()
+            for row in listing.get(section) or []
+            if isinstance(row, dict)
+        }
+        if len(named) > _LIST_FILTER_MAX_SESSIONS:
+            return _mcp_error_response(
+                rpc_id,
+                -32000,
+                "sys_session_list result names too many sessions; pass a smaller limit",
+            )
+        ancestry: dict[str, Conversation | None] = {}
+        readable = {
+            conversation_id
+            for conversation_id in named
+            if isinstance(conversation_id, str)
+            and _initiator_has_access(
+                initiator,
+                conversation_id,
+                LEVEL_READ,
+                permission_store,
+                conversation_store,
+                ancestry=ancestry,
+            )
+        }
+        for section, key in sections.items():
+            if section not in listing:
+                continue
+            rows = listing[section]
+            kept = [row for row in rows if isinstance(row, dict) and row.get(key) in readable]
+            page = listing.get("page")
+            if (
+                section == "sessions"
+                and rows
+                and kept[-1:] != rows[-1:]
+                and isinstance(page, dict)
+            ):
+                # The cursor continues after the last row, so it would carry that session's id.
+                page.pop("next_cursor", None)
+            listing[section] = kept
+        content[0]["text"] = json.dumps(listing)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return _mcp_error_response(rpc_id, -32000, "sys_session_list result is unreadable")
+    return _mcp_ok_response(rpc_id, data["result"])
+
 
 # User-Agent products of Omnigent clients that read bundles as written (see agent/contents).
 _SELF_NAMED_CLIENTS = ("omnigent-cli/", "omnigent-runner/", "omnigent-harness/")
@@ -922,7 +1095,45 @@ def register_agent_routes(
 
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             actor = mcp_policy_actor(request, conv, user_id) if conv else _build_actor(user_id)
-            return await _handle_mcp_tools_call(
+            # The initiator is the turn's user for a runner's call, else the caller. A missing
+            # initiator means no authenticated user (auth off), so there is no non-owner to scope.
+            initiator = (actor or {}).get("run_as")
+            scoped = (
+                isinstance(tool_name, str)
+                and tool_name in OWNER_CREDENTIALED_TOOL_NAMES
+                and mcp_proxy_owner_tools_owner_only()
+                and permission_store is not None
+                and initiator is not None
+                and not await asyncio.to_thread(
+                    _is_owner_initiator,
+                    initiator,
+                    session_id,
+                    permission_store,
+                    conversation_store,
+                    conv,
+                )
+            )
+            if scoped and isinstance(tool_name, str) and initiator is not None:
+                arguments = params.get("arguments")
+                refusal = await asyncio.to_thread(
+                    _owner_tool_refusal,
+                    tool_name,
+                    arguments if isinstance(arguments, dict) else {},
+                    session_id,
+                    initiator,
+                    permission_store,
+                    conversation_store,
+                )
+                if refusal is not None:
+                    _logger.info("Refusing %s on session %s: %s", tool_name, session_id, refusal)
+                    return _mcp_error_response(
+                        rpc_id,
+                        -32000,
+                        f"{tool_name} reads the session owner's sessions, agents and projects, "
+                        "so only an owner of this session, or a reader of the session it names, "
+                        "can run it.",
+                    )
+            response = await _handle_mcp_tools_call(
                 rpc_id,
                 session_id,
                 params,
@@ -936,6 +1147,16 @@ def register_agent_routes(
                 authorized_caller=user_id,
                 required_policies=pi_ask_path_required_policies(params["name"]) if pi_ask else (),
             )
+            if scoped and tool_name == _SESSION_LIST_TOOL and initiator is not None:
+                return await asyncio.to_thread(
+                    _readable_sessions_only,
+                    rpc_id,
+                    response,
+                    initiator,
+                    permission_store,
+                    conversation_store,
+                )
+            return response
 
         return _mcp_error_response(rpc_id, -32601, f"Method not found: {method!r}")
 
