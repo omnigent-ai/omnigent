@@ -1,0 +1,134 @@
+"""Project-keyed connection rules, independent of watcher provisioning."""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import asdict, dataclass, field, fields
+from typing import Any, Literal
+
+from omnigent.factory.beta.store import (
+    BetaUnreadableDocumentError,
+    Page,
+    SqlAlchemyBetaFactoryStore,
+)
+
+_logger = logging.getLogger(__name__)
+
+
+class ConnectionRuleUnreadableError(BetaUnreadableDocumentError):
+    """A present rule cannot be safely read or replaced by this reader."""
+
+
+def _fields_with_extensions(model: type[Any], payload: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise ValueError("Connection rule fields must be objects")
+    known = {definition.name for definition in fields(model)} - {"extra"}
+    values = {key: value for key, value in payload.items() if key in known}
+    values["extra"] = {
+        key: value for key, value in payload.items() if key not in known and key != "extra"
+    }
+    return values
+
+
+@dataclass(frozen=True)
+class ConnectionAccountRef:
+    connection_ref: str
+    principal_user_id: str
+    extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class ConnectionDestination:
+    kind: Literal["lead", "factory_ticket"]
+    stage_id: str | None = None
+    extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class ConnectionRule:
+    id: str
+    project_id: str
+    provider: Literal["jira", "linear", "github", "pagerduty"]
+    provider_instance: str
+    source_scope: dict[str, Any]
+    scope_key: str
+    account_ref: ConnectionAccountRef
+    events: list[str]
+    filters: dict[str, Any]
+    destination: ConnectionDestination
+    destination_project_id: str
+    desired_state: Literal["active", "paused"]
+    revision: int
+    watcher_generation: int
+    created_by: str
+    created_at: int
+    request_key: str
+    manager_task_id: str | None = None
+    retiring_manager_task_id: str | None = None
+    manager_operation: dict[str, Any] | None = None
+    extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any]) -> ConnectionRule:
+        if type(payload.get("v")) is not int or payload["v"] != 1:
+            raise ValueError("Unsupported connection rule version")
+        values = _fields_with_extensions(cls, payload)
+        values["extra"].pop("v", None)
+        values["account_ref"] = ConnectionAccountRef(
+            **_fields_with_extensions(ConnectionAccountRef, values["account_ref"])
+        )
+        values["destination"] = ConnectionDestination(
+            **_fields_with_extensions(ConnectionDestination, values["destination"])
+        )
+        return cls(**values)
+
+
+class ConnectionRuleStore:
+    """Store rule revisions without changing watcher generations or task state."""
+
+    def __init__(self, store: SqlAlchemyBetaFactoryStore) -> None:
+        self._store = store
+
+    def get(self, project_id: str, rule_id: str) -> ConnectionRule | None:
+        try:
+            doc = self._store.get_doc(
+                project_id, "connection_rule", rule_id, require_readable=True
+            )
+            return ConnectionRule.from_payload(doc.payload) if doc is not None else None
+        except (BetaUnreadableDocumentError, KeyError, TypeError, ValueError) as error:
+            raise ConnectionRuleUnreadableError(
+                "The connection rule cannot be read safely"
+            ) from error
+
+    def put(self, rule: ConnectionRule, *, expected_revision: int | None) -> bool:
+        """Insert with no expected revision, or replace exactly the revision read."""
+        payload = asdict(rule)
+        extra = payload.pop("extra")
+        extra.pop("extra", None)
+        for name in ("account_ref", "destination"):
+            nested = payload[name]
+            extensions = nested.pop("extra")
+            extensions.pop("extra", None)
+            payload[name] = {**extensions, **nested}
+        return self._store.put_connection_rule(
+            rule.project_id,
+            rule.id,
+            {**extra, **payload, "v": 1},
+            expected_revision=expected_revision,
+            expected_version=1,
+        )
+
+    def list_by_project(
+        self, project_id: str, *, after: str | None = None, limit: int = 50
+    ) -> Page[ConnectionRule]:
+        page = self._store.list_docs(project_id, "connection_rule", after=after, limit=limit)
+        rules = []
+        skipped = 0
+        for doc in page.items:
+            try:
+                rules.append(ConnectionRule.from_payload(doc.payload))
+            except (KeyError, TypeError, ValueError):
+                skipped += 1
+        if skipped:
+            _logger.warning("Skipped %d unreadable connection rules on a page", skipped)
+        return Page(rules, page.next_cursor)

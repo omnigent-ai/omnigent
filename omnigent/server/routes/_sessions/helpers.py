@@ -109,12 +109,13 @@ from omnigent.native.permission_modes import (
     without_codex_permission_args,
 )
 from omnigent.native.session_todos import validate_session_todos
+from omnigent.planes.session_harness import resolve_session_harness
 from omnigent.policies.types import EvaluationContext
 from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runner.launch_failure import classify_native_turn_error, diagnose_model_unavailable
-from omnigent.runner.routing import ROUTING_LABEL_KEYS, RunnerRouter
+from omnigent.runner.routing import ROUTING_LABEL_KEYS, RoutedRunner, RunnerRouter
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runner.subagent_routing import ROUTING_DECISION_LABEL_KEY
 from omnigent.runner.transports.ws_tunnel.registry import RunnerSession, TunnelRegistry
@@ -168,6 +169,7 @@ from omnigent.server.auth import (
     env_var_is_truthy,
 )
 from omnigent.server.background_session_titles import saved_workflow_run_title
+from omnigent.server.child_questions import child_questions_turn_flag
 from omnigent.server.creation_logging import record_runner_connect_wait
 from omnigent.server.host_registry import (
     HostConnection,
@@ -348,6 +350,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     set_server_runner_router,
     user_session_stream,
 )
+from omnigent.server.runner_session_init import complete_session_init
 from omnigent.server.scheduled import session_triggers
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
@@ -398,8 +401,9 @@ from omnigent.server.schemas import (
     ToolOutputDeltaEvent,
 )
 from omnigent.server.session_instructions import (
+    SessionInstructionsRead,
     current_session_skills,
-    session_init_payload_with_window,
+    read_session_init_payload,
 )
 from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.session_provenance import with_execution_source
@@ -1406,6 +1410,10 @@ def _consume_pre_resolved_harness_elicitation(
         # published — the safe cost is one re-ask, never a stale
         # approval gating a new question.
         return None
+    # Parent verdicts remain provisional until runner delivery commits the claim.
+    if tombstone.question_claim is not None:
+        _harness_pre_resolved_elicitations[elicitation_id] = tombstone
+        return None
     # A Claude hook mints a unique ID for each prompt. Keep its original
     # verdict through multiple lost replies without extending its lifetime.
     if _PER_PROMPT_ELICITATION_ID_RE.fullmatch(elicitation_id):
@@ -2225,6 +2233,7 @@ def _ancestor_session_ids(
     session_id: str,
     *,
     roots: dict[str, str] | None = None,
+    conversations: dict[str, Conversation] | None = None,
 ) -> list[str]:
     """
     Return ancestor session ids for a session, nearest parent first.
@@ -2234,12 +2243,15 @@ def _ancestor_session_ids(
         ``"conv_child123"``.
     :param roots: When given, receives the ``root_conversation_id`` of
         each session the walk reads, keyed by the id it was read under.
+    :param conversations: Receives loaded rows for reuse by the publication's caller.
     :returns: Ancestor ids in parent-to-root order. Empty when the
         session is top-level or missing.
     """
     ancestors: list[str] = []
     seen = {session_id}
     current = conv_store.get_conversation(session_id)
+    if conversations is not None and current is not None:
+        conversations[current.id] = current
     if roots is not None and current is not None:
         roots[session_id] = current.root_conversation_id
     while current is not None and current.parent_conversation_id is not None:
@@ -2249,6 +2261,8 @@ def _ancestor_session_ids(
         ancestors.append(parent_id)
         seen.add(parent_id)
         current = conv_store.get_conversation(parent_id)
+        if conversations is not None and current is not None:
+            conversations[current.id] = current
         if roots is not None and current is not None:
             roots[parent_id] = current.root_conversation_id
     return ancestors
@@ -2263,7 +2277,9 @@ def _publish_elicitation_request_to_ancestors(
     conv_store: ConversationStore,
     session_id: str,
     event: dict[str, Any],
-) -> None:
+    *,
+    conversations: dict[str, Conversation] | None = None,
+) -> list[str]:
     """
     Mirror a child elicitation request into each ancestor stream.
 
@@ -2272,14 +2288,18 @@ def _publish_elicitation_request_to_ancestors(
         e.g. ``"conv_child123"``.
     :param event: Event whose ``elicitation_id`` selects the child's current
         entry; mirrored as-is only when it has no id.
+    :param conversations: Receives the rows loaded while finding ancestors.
+    :returns: Ancestors that received the card, reused for assignment updates.
     """
     roots: dict[str, str] = {}
-    ancestor_ids = _ancestor_session_ids(conv_store, session_id, roots=roots)
+    ancestor_ids = _ancestor_session_ids(
+        conv_store, session_id, roots=roots, conversations=conversations
+    )
     # A recorded root lets snapshots of other trees skip a pending session unread.
     if session_id in roots:
         pending_elicitations.record_root(session_id, roots[session_id])
     if not ancestor_ids:
-        return
+        return []
     elicitation_id = event.get("elicitation_id")
     with _ancestor_elicitation_mirror_lock:
         if isinstance(elicitation_id, str) and elicitation_id:
@@ -2287,13 +2307,14 @@ def _publish_elicitation_request_to_ancestors(
             # resolution may have landed while this mirror waited for a thread.
             current = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
             if current is None:
-                return
+                return []
             event = current[1]
         mirrored = _targeted_elicitation_event(event, target_session_id=session_id)
         for ancestor_id in ancestor_ids:
             session_stream.publish(ancestor_id, mirrored)
             if ancestor_id in roots:
                 pending_elicitations.record_root(ancestor_id, roots[ancestor_id])
+    return ancestor_ids
 
 
 def _publish_elicitation_resolved_to_ancestors(
@@ -2302,6 +2323,8 @@ def _publish_elicitation_resolved_to_ancestors(
     elicitation_id: str,
     action: str | None = None,
     reason: str | None = None,
+    *,
+    ancestor_ids: tuple[str, ...] | None = None,
 ) -> None:
     """
     Mirror an elicitation-resolved event into each ancestor stream.
@@ -2316,11 +2339,13 @@ def _publish_elicitation_resolved_to_ancestors(
     :param reason: Optional no-verdict reason carried through to the
         mirrors; see :func:`_publish_elicitation_resolved`.
     """
-    ancestor_ids = _ancestor_session_ids(conv_store, session_id)
+    ancestors = (
+        _ancestor_session_ids(conv_store, session_id) if ancestor_ids is None else ancestor_ids
+    )
     with _ancestor_elicitation_mirror_lock:
         if pending_elicitations.lookup(elicitation_id, conversation_id=session_id) is not None:
             return  # The child re-asked under this id; its request mirror owns the card.
-        for ancestor_id in ancestor_ids:
+        for ancestor_id in ancestors:
             _publish_elicitation_resolved(
                 ancestor_id, elicitation_id, action=action, reason=reason
             )
@@ -2658,94 +2683,7 @@ def _resolve_harness(*args: Any, **kwargs: Any) -> str | None:
     return _facade._resolve_harness(*args, **kwargs)
 
 
-def _resolve_harness_impl(
-    conv: Conversation | None,
-    *,
-    agent_store: AgentStore | None = None,
-    agent_cache: AgentCache | None = None,
-    agents_by_id: Mapping[str, Agent] | None = None,
-    agent: Agent | None = None,
-) -> str | None:
-    """
-    Resolve the canonical harness for a conversation's bound agent.
-
-    Mirrors :func:`_resolve_llm_model`: loads the parsed spec via the agent
-    cache and returns the executor's harness
-    (``executor.config["harness"]``, else ``executor.type``), canonicalized.
-    Surfacing this on :class:`SessionResponse` lets the REPL render the
-    active credential for the correct provider *family* — anthropic for
-    claude-sdk, openai for codex / openai-agents — instead of guessing the
-    family from the model string (which is wrong when the agent declares no
-    model, e.g. a generic-provider launcher).
-
-    :param conv: The conversation entity, or ``None``.
-    :param agent_store: Optional store for resolving the bound agent.
-    :param agent_cache: Optional cache for loading the bound agent spec.
-    :param agents_by_id: Optional preloaded agents, avoiding per-session store reads.
-    :param agent: The bound agent row when the caller already holds it, so
-        the store is not read again. Ignored unless it is ``conv``'s agent.
-    :returns: The canonical harness (e.g. ``"openai-agents"`` or
-        ``"claude-sdk"``), or ``None`` when unavailable.
-    """
-    if conv is None:
-        return None
-    # A persisted per-session override (validated + canonicalized at
-    # create) wins over the spec's declared harness, so the snapshot
-    # reports what the runner actually spawns.
-    if conv.harness_override:
-        return conv.harness_override
-    if conv.agent_id is None:
-        return None
-    try:
-        from omnigent.harness_aliases import canonicalize_harness
-        from omnigent.runtime import get_agent_cache
-
-        if agents_by_id is not None:
-            agent = agents_by_id.get(conv.agent_id)
-        elif agent is None or agent.id != conv.agent_id:
-            if agent_store is None:
-                from omnigent.runtime._globals import _agent_store
-
-                agent_store = _agent_store
-            if agent_store is None:
-                return None
-            agent = agent_store.get(conv.agent_id)
-        if agent is None:
-            return None
-        if agent_cache is None:
-            agent_cache = get_agent_cache()
-        spec = agent_cache.load_spec(
-            agent.id, agent.bundle_location, expand_env=agent.operator_authored
-        )
-        executor = spec.executor
-        # For a bundled-agent head sub-agent, report the HEAD's own harness,
-        # not the bundle brain's — `harness` is this session's provider family
-        # (a gpt head runs codex, not the claude-sdk brain). Falls back to the
-        # brain harness when the head declares none or can't be matched.
-        if conv.sub_agent_name:
-            from omnigent.runtime.workflow import _find_spec_by_name
-
-            sub = _find_spec_by_name(spec, conv.sub_agent_name)
-            if sub is not None:
-                executor = sub.executor
-        harness = (
-            executor.config.get("harness") or spec.executor.config.get("harness") or executor.type
-        )
-        return canonicalize_harness(harness) or harness
-    # UUID bind failures are wrapped by SQLAlchemy; do not hide broader DB errors.
-    except (
-        KeyError,
-        AttributeError,
-        ValueError,
-        ImportError,
-        OSError,
-        RuntimeError,
-        StatementError,
-        # A corrupt/unparseable cached bundle (e.g. a spec-load race) must
-        # degrade the same as a missing agent, not crash the caller.
-        OmnigentError,
-    ):
-        return None
+_resolve_harness_impl = resolve_session_harness
 
 
 def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
@@ -4245,6 +4183,8 @@ def _publish_elicitation_resolved(
     elicitation_id: str,
     action: str | None = None,
     reason: str | None = None,
+    *,
+    pending_condition: Callable[[dict[str, Any] | None], bool] | None = None,
 ) -> None:
     """
     Universal "approval done" signal — single publish drives both
@@ -4275,7 +4215,10 @@ def _publish_elicitation_resolved(
         payload["action"] = action
     elif reason in _VALID_ELICITATION_RESOLVED_REASONS:
         payload["reason"] = reason
-    session_stream.publish(session_id, payload)
+    if pending_condition is None:
+        session_stream.publish(session_id, payload)
+    else:
+        session_stream.publish(session_id, payload, pending_condition=pending_condition)
 
 
 # switch for attributing deferred runner wakes to
@@ -4295,7 +4238,9 @@ async def _forward_approval_to_runner(
     runner_router: RunnerRouter | None,
     *,
     resolved_by: str | None = None,
-) -> None:
+    conversation: Conversation | None = None,
+    agents_by_id: Mapping[str, Agent] | None = None,
+) -> bool:
     """
     Forward an approval verdict to the session's bound runner.
 
@@ -4317,15 +4262,25 @@ async def _forward_approval_to_runner(
         ``None`` in in-process setups (forward skipped).
     :param resolved_by: Authenticated user who resolved it, sent beside ``data``
         (which the client supplies) rather than inside it.
+    :returns: Whether a runner confirmed receipt with a successful HTTP response.
     """
+    conversation_arguments: dict[str, Any] = (
+        {"conversation": conversation} if conversation is not None else {}
+    )
+    if agents_by_id is not None:
+        conversation_arguments["agents_by_id"] = agents_by_id
     if data.get("action") in ("decline", "cancel"):
-        runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
+        runner_client = await _get_runner_client(
+            session_id, runner_router, for_control=True, **conversation_arguments
+        )
     else:
-        runner_client = await _get_runner_client(session_id, runner_router)
+        runner_client = await _get_runner_client(
+            session_id, runner_router, **conversation_arguments
+        )
     if runner_client is None:
-        return
+        return False
     try:
-        await runner_client.post(
+        response = await runner_client.post(
             f"/v1/sessions/{session_id}/events",
             json={
                 "type": _APPROVAL_TYPE,
@@ -4338,12 +4293,14 @@ async def _forward_approval_to_runner(
             },
             timeout=10.0,
         )
+        return 200 <= response.status_code < 300
     except (httpx.HTTPError, ConnectionError):
         _logger.exception(
             "Approval forward failed for %r",
             session_id,
             extra={"session_id": session_id},
         )
+        return False
 
 
 # ``conversation_items.response_id`` is ``String(64)``; a longer id fails the insert.
@@ -7104,6 +7061,7 @@ async def _get_runner_client_impl(
     label_keys: tuple[str, ...] | None = None,
     raise_wrong_replica: bool = False,
     ancestry: dict[str, Conversation | None] | None = None,
+    agents_by_id: Mapping[str, Agent] | None = None,
 ) -> httpx.AsyncClient | None:
     """
     Get an HTTP client for the runner bound to a session.
@@ -7127,11 +7085,13 @@ async def _get_runner_client_impl(
 
     if runner_router is not None:
         try:
-            resolve = (
+            resolve: Callable[..., RoutedRunner] = (
                 runner_router.client_for_session_control
                 if for_control
                 else runner_router.client_for_session_resources
             )
+            if not for_control and agents_by_id is not None:
+                resolve = partial(resolve, agents_by_id=agents_by_id)
             if for_control:
                 if ancestry is not None:
                     resolve = partial(resolve, ancestry=ancestry)
@@ -8929,7 +8889,7 @@ async def _get_runner_client_for_resource_access_impl(
 
     runner_router = get_runner_router()
     if runner_router is not None:
-        resolve = (
+        resolve: Callable[..., RoutedRunner] = (
             runner_router.client_for_session_control
             if for_control
             else runner_router.client_for_session_resources
@@ -10332,6 +10292,7 @@ async def _dispatch_skill_slash_command_to_runner(
         "browser_renderer_available": session_stream.has_subscribers(session_id),
         **browser_agent_tools_turn_flag(conv.labels),
         **host_chrome_turn_flag(),
+        **child_questions_turn_flag(),
         # The forwarded message carries ``meta_content`` — i.e. the
         # META item (persisted_items[1]), not the user-visible item.
         # Hand the runner that id so a cold-cache reload drops the
@@ -11253,6 +11214,11 @@ def _build_policy_engine_from_spec_impl(
     session_id: str,
     conversation_store: ConversationStore,
     conversation: Conversation | None = None,
+    *,
+    automation_factory: Any = None,
+    automation_owner: str | None = None,
+    automation_task: Any = None,
+    automation_delete_review: bool = False,
 ) -> PolicyEngine:
     """Build an engine for *spec*, reusing a conversation row when held.
 
@@ -11279,6 +11245,10 @@ def _build_policy_engine_from_spec_impl(
         policy_store=get_policy_store(),
         server_llm=caps.llm,
         host_connection=host_connection,
+        automation_factory=automation_factory,
+        automation_owner=automation_owner,
+        automation_task=automation_task,
+        automation_delete_review=automation_delete_review,
     )
 
 
@@ -13326,6 +13296,7 @@ async def _notify_runner_of_bundled_child(
         "sub_agent_name": None,
     }
     enveloped = False
+    instructions_read = SessionInstructionsRead()
     if conversation is not None or conversation_store is not None:
         try:
             if conversation is None and conversation_store is not None:
@@ -13335,17 +13306,16 @@ async def _notify_runner_of_bundled_child(
             if conversation is not None:
                 # The route forwards any initial input itself right after
                 # this notify, so a recovery turn would run it twice.
-                body = await with_execution_source(
-                    await session_init_payload_with_window(
-                        build_runner_session_init_payload(
-                            conversation,
-                            server_version=VERSION,
-                            suppress_recovery_turn=True,
-                        ),
+                body, instructions_read = await read_session_init_payload(
+                    build_runner_session_init_payload(
                         conversation,
+                        server_version=VERSION,
+                        suppress_recovery_turn=True,
                     ),
                     conversation,
-                    conversations=conversation_store,
+                )
+                body = await with_execution_source(
+                    body, conversation, conversations=conversation_store
                 )
                 enveloped = True
         except Exception:  # noqa: BLE001 — must not fail the create, as on the JSON path.
@@ -13360,7 +13330,9 @@ async def _notify_runner_of_bundled_child(
         send = runner_client.post("/v1/sessions", json=body, timeout=10.0)
         # An id-only fallback isn't a full setup, so it isn't recorded.
         if initializer is not None and conversation is not None and enveloped:
-            send = initializer.record(conversation, runner_client, send)
+            send = initializer.record(conversation, runner_client, send, read=instructions_read)
+        else:
+            send = complete_session_init(session_id, send, instructions_read, initializer)
         # A tunnel-backed runner client ignores httpx timeouts, so the deadline is
         # enforced here, as on the JSON path. A slow init goes on in the runner.
         await asyncio.wait_for(send, 10.0)

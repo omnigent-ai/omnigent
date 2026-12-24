@@ -991,6 +991,7 @@ function renderItem(
           arguments={item.execution.arguments}
           output={item.output}
           state={item.state}
+          explicitlyCancelled={item.explicitlyCancelled}
           startedAt={item.startedAt}
           duration={item.duration}
         />

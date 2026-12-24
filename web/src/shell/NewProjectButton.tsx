@@ -267,18 +267,6 @@ export const NewProjectButton = memo(function NewProjectButton({
   const permissionModes = supportsProjectModes ? identityPermissionModes(harness, roleModes) : [];
   const savedPermissionMode = permissionModes.find(({ value }) => value === permissionMode)?.value;
   const roleModesLoading = choosingFactoryAgent && agentId !== null && roleModes === undefined;
-  const permissionModeUnavailable =
-    choosingFactoryAgent &&
-    agentId !== null &&
-    supportsProjectModes &&
-    !roleModesLoading &&
-    permissionMode !== NO_RUN_ON_TARGET &&
-    savedPermissionMode === undefined;
-  const permissionModeIssue = !permissionModeUnavailable
-    ? null
-    : permissionModes.length === 0
-      ? "This agent doesn't use a permission mode. Clear the previous choice to continue."
-      : "Choose a permission mode for this agent. The previous choice is not available for its harness.";
   const projectLeadIssue =
     choosingFactoryAgent && agentId
       ? homeProjectLeadIssue({
@@ -472,7 +460,6 @@ export const NewProjectButton = memo(function NewProjectButton({
       return;
     }
     if (roleModesLoading) return;
-    if (permissionModeIssue) return;
     if (projectLeadIssue) {
       setSubmitError(projectLeadIssue);
       return;
@@ -1190,11 +1177,6 @@ export const NewProjectButton = memo(function NewProjectButton({
               Loading agent permissions…
             </p>
           )}
-          {permissionModeIssue && (
-            <p role="alert" className="text-ui text-destructive">
-              {permissionModeIssue}
-            </p>
-          )}
           {runtimeIssue && (
             <p className="text-ui text-destructive" role="alert">
               {runtimeIssue.message}
@@ -1223,7 +1205,7 @@ export const NewProjectButton = memo(function NewProjectButton({
               (factoryProject === null && name.trim() === "") ||
               isPending ||
               repositorySubmitting ||
-              (factoryProject === null && (roleModesLoading || permissionModeUnavailable)) ||
+              (factoryProject === null && roleModesLoading) ||
               (factoryProject !== null && !factoryAvailable)
             }
             onClick={() => void submit()}

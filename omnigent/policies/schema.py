@@ -56,6 +56,8 @@ class ActorContext(TypedDict, total=False):
 
     run_as: str
     client_id: str
+    # The server-recorded maximum authority of this input.
+    level_cap: str
 
 
 class UsageContext(TypedDict, total=False):

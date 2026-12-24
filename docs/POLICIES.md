@@ -622,7 +622,7 @@ Denies five groups of system tools, for a session whose prompt includes text its
 
 #### `block_working_dir_changes`
 
-Blocks shell commands that change the working directory (`cd`, `pushd`, `git -C`) or manage git worktrees. Parses chained and wrapped commands to prevent trivial bypasses.
+Blocks shell commands that change the working directory (`cd`, `pushd`, `git -C`, `git --work-tree`) or manage git worktrees. Parses chained and wrapped commands to prevent trivial bypasses.
 
 Shell comments, here-documents (including here-strings), line continuations, and
 command substitutions take the configured `action` because the parser cannot
@@ -633,7 +633,7 @@ arguments.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `block_cd` | boolean | `true` | Block cd/chdir/pushd/popd and git -C |
+| `block_cd` | boolean | `true` | Block cd/chdir/pushd/popd, git -C and git --work-tree |
 | `block_worktree` | boolean | `true` | Block git worktree add/move/remove |
 | `allowed_dirs` | string[] | `[]` | Directories cd may move into (including subdirectories) |
 | `action` | string | `"deny"` | Verdict for gated commands (`deny` or `ask`) |
