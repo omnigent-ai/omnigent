@@ -27,6 +27,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from omnigent import cli_auth
 from omnigent.harnesses.cursor_native import forwarder as fwd
 from omnigent.harnesses.cursor_native import status
 
@@ -182,11 +183,13 @@ async def test_stop_hook_outcome_reaches_session(
         posted.append(json.loads(request.content))
         return httpx.Response(200)
 
-    client_type = httpx.AsyncClient
+    open_client = cli_auth.open_server_client
     monkeypatch.setattr(
-        fwd.httpx,
-        "AsyncClient",
-        lambda **kwargs: client_type(transport=httpx.MockTransport(handle), **kwargs),
+        cli_auth,
+        "open_server_client",
+        lambda *args, **kwargs: open_client(
+            *args, transport=httpx.MockTransport(handle), **kwargs
+        ),
     )
     await _drive_idle_loop(
         monkeypatch, tmp_path, None, until=lambda: status.read_posted_count(tmp_path) == 1
@@ -270,13 +273,15 @@ async def test_stop_outcome_snapshot_survives_append_and_retry(
         outcomes.append(json.loads(request.content)["data"]["turn_outcome"])
         return httpx.Response(503 if failure == "post" and len(outcomes) == 1 else 200)
 
-    client_type = httpx.AsyncClient
+    open_client = cli_auth.open_server_client
     monkeypatch.setattr(status, "count_turn_ends", count_then_append)
     monkeypatch.setattr(Path, "read_text", read_once_unavailable)
     monkeypatch.setattr(
-        fwd.httpx,
-        "AsyncClient",
-        lambda **kwargs: client_type(transport=httpx.MockTransport(handle), **kwargs),
+        cli_auth,
+        "open_server_client",
+        lambda *args, **kwargs: open_client(
+            *args, transport=httpx.MockTransport(handle), **kwargs
+        ),
     )
     await _drive_idle_loop(
         monkeypatch, tmp_path, None, until=lambda: status.read_posted_count(tmp_path) == 2

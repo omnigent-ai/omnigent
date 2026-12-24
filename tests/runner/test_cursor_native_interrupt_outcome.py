@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 
+from omnigent import cli_auth
 from omnigent.entities import ConversationItem, MessageData, PagedList
 from omnigent.harnesses.cursor_native import bridge
 from omnigent.harnesses.cursor_native import forwarder as fwd
@@ -105,11 +106,12 @@ async def test_damaged_stop_marker_recovers_parent_delivery(
                     )
                 return httpx.Response(204)
 
-            client_type = httpx.AsyncClient
+            open_client = cli_auth.open_server_client
             monkeypatch.setattr(
-                fwd.httpx,
-                "AsyncClient",
-                lambda **kwargs: client_type(
+                cli_auth,
+                "open_server_client",
+                lambda *args, **kwargs: open_client(
+                    *args,
                     transport=httpx.MockTransport(forward),
                     **kwargs,
                 ),

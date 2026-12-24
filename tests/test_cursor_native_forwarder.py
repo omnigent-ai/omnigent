@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
+from omnigent import cli_auth
 from omnigent.harnesses.cursor_native import forwarder as fwd
 from omnigent.harnesses.cursor_native.forwarder import _persist_native_compaction_item
 
@@ -660,12 +661,12 @@ async def _drive_forwarder(
     monkeypatch.setattr(fwd, "_post_conversation_item", poster)
     # Answer the loop's other requests (e.g. the external_session_id PATCH)
     # in-process: resolving the fake host can stall past the tick budget.
-    real_client = httpx.AsyncClient
+    real_open = cli_auth.open_server_client
     monkeypatch.setattr(
-        fwd.httpx,
-        "AsyncClient",
-        lambda **kwargs: real_client(
-            transport=httpx.MockTransport(lambda request: httpx.Response(204)), **kwargs
+        cli_auth,
+        "open_server_client",
+        lambda *args, **kwargs: real_open(
+            *args, transport=httpx.MockTransport(lambda request: httpx.Response(204)), **kwargs
         ),
     )
     task = asyncio.create_task(

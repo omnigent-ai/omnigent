@@ -937,10 +937,10 @@ async def forward_cursor_store_to_session(
     fd_exhaustion_last_warn = 0.0
     pending_turn_end: int | None = None
     outcome_parse_failures = 0
+    from omnigent.cli_auth import open_server_client
+
     timeout = httpx.Timeout(_POST_TIMEOUT_S)
-    async with httpx.AsyncClient(
-        base_url=base_url, headers=headers, auth=auth, timeout=timeout
-    ) as client:
+    async with open_server_client(base_url, headers=headers, auth=auth, timeout=timeout) as client:
         while True:
             try:
                 # Snapshot completion before reading its transcript. A turn
