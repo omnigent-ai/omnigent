@@ -11,6 +11,7 @@ import type { DefaultWorkspaceTab } from "@/lib/workspaceTabPreferences";
 import { type CommandAvailability, isCommandAvailable } from "@/store/paletteCommands";
 
 import {
+  FULL_STRIP_REOPEN_REASON,
   FULL_STRIP_SWITCH_APP_REASON,
   PINNED_SWITCH_APP_REASON,
   UNSUPPORTED_SWITCH_APP_REASON,
@@ -297,6 +298,10 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
   const selectedTab = selectedTabId === null ? undefined : store.findTab(selectedTabId);
   const facts: WorkspaceTabListFacts = {
     canReopen,
+    // A full strip has no room for a closed tab, which may well be there.
+    ...(snapshot.tabs.length >= MAX_WORKSPACE_TABS
+      ? { reopenRefusal: FULL_STRIP_REOPEN_REASON }
+      : {}),
     pinnedCount: tabs.filter(isPinnedTab).length,
     selectedPinned: selectedTab !== undefined && isPinnedTab(selectedTab),
     selectedPinRefusal: selectedTabId === null ? undefined : pinning?.refusalFor?.(selectedTabId),

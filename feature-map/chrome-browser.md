@@ -45,7 +45,7 @@ A workspace tab that shows a Chrome running on the session's host as a live pict
 - Annotate: the pointer-and-click icon before Draw in the tab's toolbar, enabled while the live page is on screen.
 - Draw: the pencil at the end of the tab's toolbar, enabled while the live page is on screen.
 - Reopen: the Chrome tabs stay in the rail's tab strip until closed, including after a reload. The same holds in the tabbed workspace.
-- Commands: in the classic rail, desktop Reopen Closed Tab (⇧⌘T) reopens a closed Chrome tab at its page. In the tabbed workspace it reopens only the Chrome browser that **Close other tabs** / **Close all tabs** hid. In both, Next Tab / Previous Tab step through the Chrome tabs with the other tabs.
+- Commands: in the classic rail, desktop Reopen Closed Tab (⇧⌘T) reopens a closed Chrome tab at its page. In the tabbed workspace it reopens only the Chrome browser that **Close other tabs** or the Pages heading's **Close all** (⌘K **Close all page tabs**) hid. In both, Next Tab / Previous Tab step through the Chrome tabs with the other tabs.
 - Panel picker: when the rail is too narrow for its tab strip, the panel picker lists the Chrome tabs among the open tabs.
 - Close: a Chrome tab's close button; desktop Close (⌘W / Ctrl+W) while the rail has focus and the Chrome browser is on screen; or a tab's right-click **Close other tabs** / **Close all tabs**. Closing the last Chrome tab closes the Chrome browser.
 
@@ -75,7 +75,7 @@ Preconditions: a server started with `OMNIGENT_FEATURES=chrome_browser`, and a h
 
 - The picture is a canvas, so page text is not in the DOM; assert on what the runner received or on the page itself, not on the pane's text.
 - The desktop app's Browser tab is a different surface. The agent's `browser_*` tools drive this Chrome only when the host owns it; with a Chrome the operator brings, they still drive the desktop app's Browser tab.
-- In the tabbed workspace the Chrome browser is one saved tab; its strip entries come from the same controller as the classic rail's. **Close other tabs** / **Close all tabs** from another tab hide it as one tab, which Reopen Closed Tab shows again; a single Chrome tab closed from its × isn't reopened, it can't be pinned, moves as one, and can't open as an app pane.
+- In the tabbed workspace the Chrome browser is one saved tab; its strip entries come from the same controller as the classic rail's. **Close other tabs** from another tab, and the Pages heading's **Close all** (⌘K **Close all page tabs**), hide it as one tab, which Reopen Closed Tab shows again; a single Chrome tab closed from its × isn't reopened, it can't be pinned, moves as one, and can't open as an app pane.
 - A Chrome on the host's own display is driven by the pane and by anyone at that machine at once.
 - The Mac's Chrome is never reached over the server: a pane only shows it in the desktop app on the Mac it runs on. Another device gets the card, never frames.
 - The Mac's Chrome grants Chrome's `loopback-network` permission browser-wide, so the user's own pages in it may reach the Mac's loopback too, not only the agent's.

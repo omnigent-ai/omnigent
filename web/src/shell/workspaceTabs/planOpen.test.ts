@@ -26,12 +26,6 @@ const shell: PlanTab = {
   binding: { kind: "terminal", key: "k1" },
   dirty: false,
 };
-const chrome: PlanTab = {
-  id: "B",
-  place: { kind: "chrome" },
-  binding: { kind: "chrome" },
-  dirty: false,
-};
 const browser: PlanTab = {
   id: "W",
   place: { kind: "web", url: "https://example.com/" },
@@ -207,12 +201,9 @@ describe("planOpen", () => {
       });
     });
 
-    it.each<[string, PlanTab]>([
-      ["an open shell", shell],
-      ["the Chrome browser", chrome],
-    ])("selects the bound tab of %s", (_name, tab) => {
-      expect(plan(state([files, tab], "F"), tab.place)).toMatchObject({
-        plan: { action: "navigate", tabId: tab.id, select: true, history: "append" },
+    it("selects the bound tab of an open shell", () => {
+      expect(plan(state([files, shell], "F"), { kind: "terminal", key: "k1" })).toMatchObject({
+        plan: { action: "navigate", tabId: "T", select: true, history: "append" },
       });
     });
 

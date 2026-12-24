@@ -2088,14 +2088,12 @@ describe("the Chrome browser tab", () => {
   it("publishes whether Reopen can bring a tab back as a host's check comes and goes", async () => {
     const { store } = makeStore({ initial: initial([files, chrome], "B") });
     await store.close("B");
-    const heard = vi.fn();
-    store.subscribe(heard);
+    // What each subscriber hears, read as it's told.
+    const heard: boolean[] = [];
+    store.subscribe(() => heard.push(store.snapshot().canReopen));
     const stop = store.setShowsClosed(noChrome);
-    expect(store.snapshot().canReopen).toBe(false);
-    expect(heard).toHaveBeenCalledTimes(1);
     stop();
-    expect(store.snapshot().canReopen).toBe(true);
-    expect(heard).toHaveBeenCalledTimes(2);
+    expect(heard).toEqual([false, true]);
   });
 
   it("discards its tab as a close lands, with nothing to reopen", () => {

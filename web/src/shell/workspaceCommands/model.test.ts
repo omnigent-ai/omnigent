@@ -12,6 +12,7 @@ import {
   PINNED_EDGE_REASON,
   tabActionCommandFor,
   type WorkspaceTabAction,
+  FULL_STRIP_REOPEN_REASON,
   NO_CLOSED_TAB_REASON,
   NO_OTHER_TABS_REASON,
   PINNED_SWITCH_APP_REASON,
@@ -42,6 +43,7 @@ import {
   workspaceShowCommands,
   NO_TABS_REASON,
   SEARCH_TABS_LABEL,
+  type WorkspaceTabListFacts,
 } from "./model";
 import { LAST_NEW_TAB_REASON } from "../workspaceTabs/workspaceTabsStore";
 
@@ -382,6 +384,20 @@ describe("workspaceTabActionCommands", () => {
     ]) {
       expect(byAction[action]).toEqual(unavailableBecause(SIDEBAR_CLOSED_REASON));
     }
+  });
+
+  it("says a full sidebar is why Reopen can't bring a tab back", () => {
+    const reopen = (overrides: Partial<WorkspaceTabListFacts>) =>
+      workspaceTabActionCommands({
+        canReopen: false,
+        selectedIndex: 0,
+        tabCount: 1,
+        ...overrides,
+      }).find((command) => command.action === "reopen")?.availability;
+    expect(reopen({})).toEqual(unavailableBecause(NO_CLOSED_TAB_REASON));
+    expect(reopen({ reopenRefusal: FULL_STRIP_REOPEN_REASON })).toEqual(
+      unavailableBecause(FULL_STRIP_REOPEN_REASON),
+    );
   });
 
   it("explains each unavailable action while the sidebar is open", () => {
