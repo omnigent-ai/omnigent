@@ -33,6 +33,7 @@ from omnigent.server.activity_reporting import (
     SessionForked,
 )
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
+from omnigent.server.managed_hosts import parse_sandbox_config
 from omnigent.server.routes.sessions import routes_core
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.session_journal_store import SessionJournalStore
@@ -65,6 +66,12 @@ _CLAUDE_SDK = {"type": "omnigent", "config": {"harness": "claude-sdk"}}
 
 # The app answers a cancel that escaped its route with 499.
 _CANCELLED_REQUEST = 499
+
+# The server config's sandbox section, with one provider.
+_SANDBOXES = {
+    "server_url": "https://managed-test.example.com",
+    "providers": [{"provider": "daytona"}],
+}
 
 
 def _observe(observer: RecordingObserver) -> RecordingObserver:
@@ -434,12 +441,8 @@ async def test_a_role_start_whose_sandbox_launch_fails_reports_nothing(
     client_for: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # A role's session is undone when its sandbox launch can't be scheduled.
-    from omnigent.server.managed_hosts import parse_sandbox_config
-
     client = client_for("factory")
-    client._transport.app.state.sandbox_config = parse_sandbox_config(
-        {"server_url": "https://managed-test.example.com", "providers": [{"provider": "daytona"}]}
-    )
+    client._transport.app.state.sandbox_config = parse_sandbox_config(_SANDBOXES)
     launched: list[str] = []
 
     def unavailable(session_id: str, *_: Any, **__: Any) -> None:
@@ -463,6 +466,39 @@ async def test_a_role_start_whose_sandbox_launch_fails_reports_nothing(
 
     assert started.status_code == 500, started.text
     assert len(launched) == 1
+    assert observer.of(SessionCreated) == []
+
+
+@pytest.mark.parametrize("managed", [True, False], ids=["launch", "grant"])
+async def test_a_create_cancelled_once_its_session_stands_keeps_it_and_reports_nothing(
+    client_for: Any, monkeypatch: pytest.MonkeyPatch, managed: bool
+) -> None:
+    # A cancel isn't a failure, so a create cancelled at its sandbox launch or its
+    # public grant reports nothing. The session it created stands.
+    client = client_for("factory")
+    reached: list[str] = []
+
+    def cancelled(session_id: str, *_: Any, **__: Any) -> None:
+        reached.append(session_id)
+        raise asyncio.CancelledError
+
+    async def cancelled_grant(_state: Any, _permissions: Any, session_id: str, **_: Any) -> None:
+        cancelled(session_id)
+
+    if managed:
+        client._transport.app.state.sandbox_config = parse_sandbox_config(_SANDBOXES)
+        monkeypatch.setattr(routes_core, "_start_managed_launch_task", cancelled)
+    else:
+        monkeypatch.setattr(routes_core, "_grant_default_public", cancelled_grant)
+    observer = _observe(RecordingObserver())
+
+    body = {"agent_id": PROJECT_AGENT_ID, **({"host_type": "managed"} if managed else {})}
+    resp = await client.post("/v1/sessions", json=body, headers=HEADERS)
+
+    assert resp.status_code == _CANCELLED_REQUEST, resp.text
+    [session_id] = reached
+    kept = await client.get(f"/v1/sessions/{session_id}", headers=HEADERS)
+    assert kept.status_code == 200, kept.text
     assert observer.of(SessionCreated) == []
 
 
