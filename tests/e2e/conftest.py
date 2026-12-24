@@ -42,6 +42,9 @@ from typing import IO, Any, cast
 import httpx
 import pytest
 import yaml
+from xdist.remote import Producer
+from xdist.scheduler import LoadScopeScheduling
+from xdist.workermanage import WorkerController
 
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from tests._helpers.compat import (
@@ -70,6 +73,25 @@ from tests.e2e.helpers import (
     lookup_databricks_host,
     model_base_url,
 )
+
+_LONG_WAIT_SCOPES = ("tests/e2e/test_scheduled_run_skips_session_awaiting_answer_e2e.py",)
+
+
+class _LongWaitFirstScheduling(LoadScopeScheduling):
+    def _assign_work_unit(self, node: WorkerController) -> None:
+        for scope in _LONG_WAIT_SCOPES:
+            if scope in self.workqueue:
+                self.workqueue.move_to_end(scope, last=False)
+        super()._assign_work_unit(node)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_xdist_make_scheduler(
+    config: pytest.Config, log: Producer
+) -> LoadScopeScheduling | None:
+    if config.getvalue("dist") == "loadscope":
+        return _LongWaitFirstScheduling(config, log)
+    return None
 
 
 @pytest.fixture(autouse=True)
