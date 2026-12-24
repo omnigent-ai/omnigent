@@ -5,17 +5,28 @@ import type { AnyBlock, ElicitationBlock, ToolGroup } from "@/lib/blocks";
 import { orderedTranscriptItemIds } from "@/lib/blocks";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import { buildBubbles } from "@/lib/renderItems";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   bindConversationForTest,
   handleSessionEvent,
   pumpStreamEvents,
   releaseConversation,
+  startStreamPump,
   useChatStore,
   type FrameScheduler,
 } from "./chatStore";
 
-import { pushableStream, sse, tick, userMessage } from "./chatStore.testHarness";
+import {
+  defaultFetchHandler,
+  fetchMock,
+  mockResponse,
+  pushableStream,
+  seedSession,
+  sse,
+  tick,
+  userMessage,
+  type StreamSink,
+} from "./chatStore.testHarness";
 
 vi.mock("@/lib/identity", async (importOriginal) => {
   const actual = await importOriginal<typeof IdentityModule>();
@@ -924,5 +935,159 @@ describe("chatStore — pumpStreamEvents end reasons", () => {
     controller.abort();
     sink.push(sse("response.output_text.delta", { delta: `${"z".repeat(34)} ` }));
     expect(await done).toBe("aborted");
+  });
+});
+
+describe("chatStore — stream resume", () => {
+  const setState = useChatStore.setState as unknown as Parameters<typeof startStreamPump>[2];
+  const getState = useChatStore.getState as unknown as Parameters<typeof startStreamPump>[3];
+  const id = "conv_resume";
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function drainAsync(turns = 25): Promise<void> {
+    /* oxlint-disable no-await-in-loop */
+    for (let i = 0; i < turns; i += 1) {
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    /* oxlint-enable no-await-in-loop */
+  }
+
+  async function openLoop(): Promise<{
+    sinks: StreamSink[];
+    streamUrls: string[];
+    snapshotReads: string[];
+    controller: AbortController;
+    loop: Promise<void>;
+  }> {
+    seedSession(id, []);
+    const sinks: StreamSink[] = [];
+    const streamUrls: string[] = [];
+    const snapshotReads: string[] = [];
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (/\/v1\/sessions\/[^/]+\/stream(\?|$)/.test(url)) {
+        const sink = pushableStream();
+        init?.signal?.addEventListener("abort", () => sink.error());
+        sinks.push(sink);
+        streamUrls.push(url);
+        return mockResponse(null, { bodyStream: sink.stream });
+      }
+      if (url.includes(`/v1/sessions/${id}`)) snapshotReads.push(url);
+      return defaultFetchHandler(input, init);
+    });
+    const controller = new AbortController();
+    useChatStore.setState({ conversationId: id, abortController: controller, blocks: [] });
+    const loop = startStreamPump(id, controller, setState, getState);
+    await drainAsync();
+    return { sinks, streamUrls, snapshotReads, controller, loop };
+  }
+
+  async function abortLoop(
+    sinks: StreamSink[],
+    controller: AbortController,
+    loop: Promise<void>,
+  ): Promise<void> {
+    controller.abort();
+    sinks.at(-1)!.error();
+    await drainAsync(2);
+    await loop;
+  }
+
+  function ready(sessionSeq: number, resumed: boolean): string {
+    return sse("session.stream_ready", { epoch: "epoch_1", session_seq: sessionSeq, resumed });
+  }
+
+  function streamTurn(sink: StreamSink, firstSeq: number): void {
+    sink.push(
+      sse("response.created", {
+        id: "resp_T",
+        status: "in_progress",
+        output: [],
+        session_seq: firstSeq,
+      }),
+    );
+    sink.push(
+      sse("response.output_text.delta", {
+        delta: `${"a".repeat(40)} `,
+        session_seq: firstSeq + 1,
+      }),
+    );
+  }
+
+  function inFlightText(): string {
+    return useChatStore
+      .getState()
+      .blocks.filter((block) => block.ctx.responseId === "resp_T" && !block.ctx.itemId)
+      .map((block) => (block.type === "text_chunk" ? block.text : ""))
+      .join("");
+  }
+
+  it("resumes a dropped stream from its last sequence without refetching the snapshot", async () => {
+    const { sinks, streamUrls, snapshotReads, controller, loop } = await openLoop();
+    sinks[0]!.push(sse("session.heartbeat", {}));
+    sinks[0]!.push(ready(5, false));
+    streamTurn(sinks[0]!, 6);
+    await drainAsync();
+    const streamed = inFlightText();
+    expect(streamed).not.toBe("");
+
+    snapshotReads.length = 0;
+    sinks[0]!.error();
+    await drainAsync();
+    expect(streamUrls[1]).toContain("epoch=epoch_1&after_seq=7");
+    sinks[1]!.push(sse("session.heartbeat", {}));
+    sinks[1]!.push(ready(7, true));
+    sinks[1]!.push(
+      sse("response.output_text.delta", { delta: `${"b".repeat(40)} `, session_seq: 8 }),
+    );
+    await vi.advanceTimersByTimeAsync(25_000);
+
+    expect(inFlightText()).toBe(`${streamed}${"b".repeat(40)} `);
+    expect(snapshotReads).toEqual([]);
+    await abortLoop(sinks, controller, loop);
+  });
+
+  it.each([
+    { server: "without stream_ready", supportsResume: false },
+    { server: "that cannot resume", supportsResume: true },
+  ])("reconciles a reconnect to a server $server", async ({ supportsResume }) => {
+    const { sinks, snapshotReads, controller, loop } = await openLoop();
+    sinks[0]!.push(sse("session.heartbeat", {}));
+    if (supportsResume) sinks[0]!.push(ready(5, false));
+    streamTurn(sinks[0]!, 6);
+    await drainAsync();
+    expect(inFlightText()).not.toBe("");
+
+    snapshotReads.length = 0;
+    sinks[0]!.error();
+    await drainAsync();
+    sinks[1]!.push(sse("session.heartbeat", {}));
+    sinks[1]!.push(supportsResume ? ready(9, false) : sse("session.heartbeat", {}));
+    await drainAsync();
+
+    expect(inFlightText()).toBe("");
+    expect(snapshotReads.some((url) => url.includes("/items"))).toBe(true);
+    await abortLoop(sinks, controller, loop);
+  });
+
+  it("resumes when a heartbeat reports events this stream never delivered", async () => {
+    const { sinks, streamUrls, controller, loop } = await openLoop();
+    sinks[0]!.push(sse("session.heartbeat", {}));
+    sinks[0]!.push(ready(5, false));
+    sinks[0]!.push(sse("session.heartbeat", { session_seq: 5 }));
+    await drainAsync();
+    expect(sinks).toHaveLength(1);
+
+    sinks[0]!.push(sse("session.heartbeat", { session_seq: 6 }));
+    await drainAsync();
+    expect(sinks).toHaveLength(2);
+    expect(streamUrls[1]).toContain("epoch=epoch_1&after_seq=5");
+    await abortLoop(sinks, controller, loop);
   });
 });

@@ -993,6 +993,12 @@ export interface SessionPresenceEvent {
   viewers: SessionViewer[];
 }
 
+export interface SessionStreamReady {
+  epoch: string;
+  sessionSeq: number;
+  resumed: boolean;
+}
+
 /**
  * `session.superseded` — this conversation was superseded and the client
  * should follow to `targetConversationId`.

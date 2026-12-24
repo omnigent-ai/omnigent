@@ -54,6 +54,7 @@ import type {
   SessionViewer,
   SessionTerminalActivityEvent,
   SessionStatusEvent,
+  SessionStreamReady,
   SessionModelEvent,
   SessionTitleEvent,
   SessionCollaborationModeEvent,
@@ -207,6 +208,7 @@ export function withStallGuard(
 export async function* parseSseStream(
   byteStream: ReadableStream<Uint8Array>,
   result?: SseStreamResult,
+  onFrame?: (eventType: string, data: Record<string, unknown>) => void,
 ): AsyncIterable<StreamEvent> {
   const decoder = new TextDecoder("utf-8");
   let lineFragments: string[] = [];
@@ -259,6 +261,7 @@ export async function* parseSseStream(
               currentEvent = null;
               continue;
             }
+            onFrame?.(currentEvent, data);
             const event = parseEvent(currentEvent, data);
             if (event !== null) yield event;
             currentEvent = null;
@@ -359,6 +362,12 @@ function parseUsageByModel(raw: unknown): Record<string, ModelUsage> | undefined
  * `response.completed`. Normalize by extracting and lowercasing the
  * enum value.
  */
+export function parseStreamReady(data: Record<string, unknown>): SessionStreamReady | null {
+  const { epoch, session_seq: sessionSeq, resumed } = data;
+  if (typeof epoch !== "string" || typeof sessionSeq !== "number") return null;
+  return { epoch, sessionSeq, resumed: resumed === true };
+}
+
 function normalizeEventType(eventType: string): string {
   if (eventType.includes(".TaskStatus.")) {
     const parts = eventType.split(".");
