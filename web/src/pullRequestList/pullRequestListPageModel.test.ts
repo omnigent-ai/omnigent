@@ -335,10 +335,6 @@ describe("pageStatus", () => {
     });
     expect(status(entry({ review: "changes_requested" })).label).toBe("Changes Requested");
     expect(status(entry({ review: "approved" })).label).toBe("Approved");
-    expect(status(entry({ review: "review_required" }))).toMatchObject({
-      label: "Review Required",
-      tone: "warning",
-    });
     expect(status(entry()).label).toBe("Open");
   });
 
@@ -403,6 +399,10 @@ describe("pageStatus", () => {
         meaning,
       );
     }
+    expect(status(entry({ review: "review_required" }))).toMatchObject({
+      label: "Review Required",
+      tone: "warning",
+    });
   });
 
   it("names every page state's meaning, so each draws its own icon", () => {

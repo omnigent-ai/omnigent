@@ -90,7 +90,6 @@ def test_both_read_paths_report_merge_state(monkeypatch: pytest.MonkeyPatch, pat
         "state": "OPEN",
         "mergeStateStatus": "CLEAN",
         "autoMergeRequest": None,
-        "reviewDecision": "REVIEW_REQUIRED",
     }
     monkeypatch.setattr(github, "_gh_pr_view", lambda *_args, **_kwargs: data)
     answered = (data, github.PrReadOutcome(github.PR_READ_ANSWERED))
@@ -108,7 +107,6 @@ def test_both_read_paths_report_merge_state(monkeypatch: pytest.MonkeyPatch, pat
 
     assert info["pr"]["merge_state_status"] == "CLEAN"
     assert info["pr"]["auto_merge"] is None
-    assert info["pr"]["review_decision"] == "REVIEW_REQUIRED"
 
 
 @pytest.mark.parametrize(

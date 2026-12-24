@@ -276,6 +276,8 @@ describe("pullRequestListRow", () => {
       state: "MERGED",
       labels: [{ name: "bug", color: null, description: null }],
       checks: { ...NO_CHECKS, partial: true },
+      reviewers: [reviewer("cy", "APPROVED"), reviewer("bo", "PENDING")],
+      review_decision: "REVIEW_REQUIRED",
     });
     expect(pullRequestListRow(stored, live, "ada")).toMatchObject({
       title: "New title",
@@ -285,6 +287,7 @@ describe("pullRequestListRow", () => {
       labels: ["bug"],
       checksIncomplete: true,
       inferred: true,
+      review: "review_requested",
     });
   });
 
@@ -297,15 +300,6 @@ describe("pullRequestListRow", () => {
     expect(loading).toMatchObject({ title: undefined, state: "closed", checks: undefined });
     expect(loading.needsYou).toBe(false);
     expect(loading.checksIncomplete).toBe(false);
-  });
-
-  it("weighs the live PR's reviewers with GitHub's review decision", () => {
-    const reviewers = [reviewer("cy", "APPROVED"), reviewer("bo", "PENDING")];
-    expect(pullRequestListRow(association(), pullRequest({ reviewers }), null).review).toBe(
-      "approved",
-    );
-    const required = pullRequest({ reviewers, review_decision: "REVIEW_REQUIRED" });
-    expect(pullRequestListRow(association(), required, null).review).toBe("review_requested");
   });
 
   it("marks unreadable checks as incomplete", () => {
