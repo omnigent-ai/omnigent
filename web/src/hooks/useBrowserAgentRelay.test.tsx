@@ -27,8 +27,13 @@ import { readArcaHostId, writeArcaHostId } from "@/lib/arcaHost";
 
 import { emitBrowserActionRequest, onBrowserActionSettled } from "@/lib/browserActionBus";
 import type { BrowserActionRequestEvent } from "@/lib/events";
-import { useBrowserAgentRelay } from "./useBrowserAgentRelay";
-import { onEmbeddedFallback, onMacChromeAction } from "@/lib/macChrome";
+import { MAC_CHROME_CONSENT_PENDING_ERROR, useBrowserAgentRelay } from "./useBrowserAgentRelay";
+import {
+  MAC_CHROME_REVOKED_ERROR,
+  noteMacChromeRevoked,
+  onEmbeddedFallback,
+  onMacChromeAction,
+} from "@/lib/macChrome";
 import { AGENT_ACTION_EXPIRED_ERROR } from "@/components/BrowserPane/agentTools/deadline";
 import { writeBrowserAgentToolsEnabled } from "@/components/BrowserPane/agentTools/preferences";
 import { fetchSessionHostId } from "@/lib/fetchSessionHostId";
@@ -1384,6 +1389,51 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
     expect(bridge.browserOpenOrNavigate).toHaveBeenCalled();
     expect(claimBodies()).toHaveLength(1);
     expect(postedResult().claim_token).toBe("tok_1");
+  });
+
+  it("refuses a session the user stopped using the Mac's Chrome at once, without asking", async () => {
+    const { bridge, macChrome } = installMacChrome(null);
+    noteMacChromeRevoked(CONV, true);
+    try {
+      authenticatedFetch
+        .mockResolvedValueOnce(WON)
+        .mockResolvedValue(jsonResponse({ resolved: true }));
+      await runAction(macEvent("navigate", { url: "https://example.com" }, DEVICE));
+    } finally {
+      noteMacChromeRevoked(CONV, false);
+    }
+    expect(macChrome.consent).not.toHaveBeenCalledWith(CONV, "ask");
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    expect(bridge.browserOpenOrNavigate).not.toHaveBeenCalled();
+    expect(postedResult()).toEqual({
+      result: { ok: false, error: MAC_CHROME_REVOKED_ERROR },
+      claim_token: "tok_1",
+    });
+  });
+
+  it("says the consent dialog is still open, rather than letting the action time out", async () => {
+    const { bridge, macChrome } = installMacChrome(null);
+    const realNow = Date.now;
+    macChrome.consent.mockImplementation((_session: string, op: string) => {
+      // The dialog is up and nobody answers; by the ask, the agent's time is nearly out.
+      if (op === "get") {
+        const late = realNow() + 27_000;
+        Date.now = () => late;
+        return Promise.resolve(null);
+      }
+      return new Promise(() => {});
+    });
+    try {
+      authenticatedFetch
+        .mockResolvedValueOnce(WON)
+        .mockResolvedValue(jsonResponse({ resolved: true }));
+      await runAction(macEvent("navigate", { url: "https://example.com" }, DEVICE, "baction_open"));
+    } finally {
+      Date.now = realNow;
+    }
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    expect(bridge.browserOpenOrNavigate).not.toHaveBeenCalled();
+    expect(postedResult().result).toEqual({ ok: false, error: MAC_CHROME_CONSENT_PENDING_ERROR });
   });
 
   it("falls back to an embedded claim when the server refuses the Mac Chrome claim", async () => {

@@ -147,6 +147,28 @@ export function onEmbeddedFallback(listener: EmbeddedFallbackListener): () => vo
   };
 }
 
+// Sessions whose agent the user stopped using this Mac's Chrome, in this window.
+const revokedSessions = new Set<string>();
+
+/** What the agent hears for an action of a session the user stopped using this Mac's Chrome. */
+export const MAC_CHROME_REVOKED_ERROR =
+  "this session's agent no longer has access to your Mac's Chrome; it can be allowed again from the Chrome browser tab's ⋯ menu";
+
+/**
+ * Record that the user stopped (true) or let again (false) the session's agent use this Mac's
+ * Chrome. A stopped session's actions are refused at once, without asking, until it's let again;
+ * after a reload, its next action asks again.
+ */
+export function noteMacChromeRevoked(sessionId: string, revoked: boolean): void {
+  if (revoked) revokedSessions.add(sessionId);
+  else revokedSessions.delete(sessionId);
+}
+
+/** Whether the user stopped the session's agent using this Mac's Chrome, in this window. */
+export function macChromeRevoked(sessionId: string): boolean {
+  return revokedSessions.has(sessionId);
+}
+
 function bindingPath(sessionId: string): string {
   return `/v1/sessions/${encodeURIComponent(sessionId)}/resources/chrome_browser/desktop`;
 }
@@ -230,8 +252,19 @@ export interface MacChromeViewerBridge extends MacChromeBridge {
   signIn: (startUrl?: string, options?: MacChromeUser) => Promise<MacChromeRouteReply>;
   cancelSignIn: (options?: MacChromeUser) => Promise<MacChromeRouteReply>;
   previewCopySignIns: (domains: string[], options?: MacChromeUser) => Promise<MacChromeRouteReply>;
-  copySignIns: (domains: string[], options?: MacChromeUser) => Promise<MacChromeRouteReply>;
+  /** Whether `copySignIns` takes `all`; absent from shells that predate it. */
+  copyAllSites?: boolean;
+  /** `all`: every site in the user's Chrome; `domains` is then ignored. */
+  copySignIns: (
+    domains: string[],
+    options?: MacChromeUser & { all?: boolean },
+  ) => Promise<MacChromeRouteReply>;
   resetBrowser: (options?: MacChromeUser) => Promise<MacChromeRouteReply>;
+  /**
+   * Open a host Chrome's Okta Verify link on this Mac: main takes that scheme alone, at most
+   * every few seconds. Absent from shells that predate it.
+   */
+  openOktaVerify?: (url: string) => Promise<{ status: string }>;
 }
 
 /** The bridge with its Chrome browser tab part, or null where the shell has none. */

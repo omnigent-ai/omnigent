@@ -8,11 +8,15 @@ from pathlib import Path
 
 from omnigent.inner.sandbox import SandboxPolicy
 
-CAPTURED_DOCTOR = json.loads(
-    (Path(__file__).with_name("fixtures") / "claude-doctor-2.1.323.json").read_text(
-        encoding="utf-8"
+CAPTURED_DOCTORS = {
+    version: json.loads(
+        (Path(__file__).with_name("fixtures") / f"claude-doctor-{version}.json").read_text(
+            encoding="utf-8"
+        )
     )
-)
+    for version in ("2.1.323", "2.1.345")
+}
+CAPTURED_DOCTOR = CAPTURED_DOCTORS["2.1.323"]
 DOCTOR_HELP = CAPTURED_DOCTOR["runs"]["help"]["stdout"]
 DOCTOR_HEADER = (
     "Claude Code doctor\n\nRunning: inert fixture\nCommit: fixture-build\nPath: /fixture/claude\n"

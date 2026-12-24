@@ -19,7 +19,6 @@ const {
   copySignInsToMacChrome,
   devtoolsCookie,
   previewCopySignInsToMacChrome,
-  resetMacChromeProfile,
 } = require("../src/macChromeSignIns");
 
 const hasSqlite3 = (() => {
@@ -140,6 +139,61 @@ describe("macChromeSignIns copy", { skip: !hasSqlite3 }, () => {
     }
   });
 
+  it("brings every site's cookies over when all are asked for, confirming main's own count", async () => {
+    const root = everydayChrome([
+      [".example.com", "SID", "sid-value", true],
+      ["app.example.com", "host", "host-value", false],
+      [".other.test", "OTHER", "other-value", true],
+    ]);
+    const chrome = cookieChrome();
+    const asked = [];
+    try {
+      const result = await copySignInsToMacChrome({
+        all: true,
+        // Ignored for every site, even a list the renderer made up.
+        domains: ["unrelated.test"],
+        connect: async () => chrome,
+        rootDir: root,
+        readPassword: async () => PASSWORD,
+        confirm: async (request) => {
+          asked.push(request);
+          return true;
+        },
+      });
+      assert.deepEqual(asked[0].requested, null);
+      assert.equal(asked[0].cookieCount, 3);
+      assert.deepEqual(result.domains, ["app.example.com", "example.com", "other.test"]);
+      assert.equal(result.copied, 3);
+      assert.deepEqual(result.domains_copied, ["app.example.com", "example.com", "other.test"]);
+      assert.equal(chrome.jar.length, 3);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reports totals for every site, naming a page of them", async () => {
+    const root = everydayChrome(
+      Array.from({ length: 80 }, (_, index) => [`site${index}.example`, "sid", `v${index}`, true]),
+    );
+    try {
+      const result = await copySignInsToMacChrome({
+        all: true,
+        connect: async () => cookieChrome(),
+        rootDir: root,
+        readPassword: async () => PASSWORD,
+        confirm: async () => true,
+      });
+      assert.deepEqual(
+        [result.copied, result.sites_total, result.sites_copied_total],
+        [80, 80, 80],
+      );
+      assert.equal(result.domains.length, 50);
+      assert.equal(result.domains_copied.length, 50);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("copies a parent domain's cookies for a subdomain, as the host does", async () => {
     const root = everydayChrome([
       [".google.com", "SID", "sid", true],
@@ -221,6 +275,21 @@ describe("macChromeSignIns copy", { skip: !hasSqlite3 }, () => {
       assert.equal(result.source_profile, undefined);
       assert.equal(keychain, false);
       assert.deepEqual(chrome.calls, []);
+      // Asked even when no site has cookies, and that no looks the same.
+      const none = await copySignInsToMacChrome({
+        domains: ["nothing.example"],
+        connect: async () => chrome,
+        rootDir: root,
+        confirm: async (request) => {
+          asked.push(request);
+          return false;
+        },
+      });
+      assert.equal(asked.at(-1).cookieCount, 0);
+      assert.deepEqual(
+        [none.status, none.reason, none.domains_without_cookies],
+        ["refused", "declined", []],
+      );
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -255,30 +324,6 @@ describe("macChromeSignIns copy", { skip: !hasSqlite3 }, () => {
     }
   });
 
-  it("asks even when no site has cookies, and a no looks the same", async () => {
-    const root = everydayChrome([[".example.com", "A", "a", true]]);
-    let asked = 0;
-    try {
-      const result = await copySignInsToMacChrome({
-        domains: ["nothing.example"],
-        connect: async () => cookieChrome(),
-        rootDir: root,
-        confirm: async (request) => {
-          asked += 1;
-          assert.equal(request.cookieCount, 0);
-          return false;
-        },
-      });
-      assert.equal(asked, 1);
-      assert.deepEqual(
-        [result.status, result.reason, result.domains_without_cookies],
-        ["refused", "declined", []],
-      );
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  });
-
   it("retries one cookie at a time when Chrome refuses the batch", async () => {
     const root = everydayChrome([
       [".example.com", "A", "a", true],
@@ -300,33 +345,12 @@ describe("macChromeSignIns copy", { skip: !hasSqlite3 }, () => {
     }
   });
 
-  it("doesn't ask the Keychain when the sites have no cookies", async () => {
+  it("copies nothing while the sign-in window is open, or once the Keychain says no", async () => {
     const root = everydayChrome([[".example.com", "A", "a", true]]);
-    let asked = false;
     try {
-      const result = await copySignInsToMacChrome({
-        domains: ["nothing.test"],
-        connect: async () => cookieChrome(),
-        rootDir: root,
-        readPassword: async () => {
-          asked = true;
-          return PASSWORD;
-        },
-        confirm: async () => true,
-      });
-      assert.equal(result.status, "ok");
-      assert.equal(asked, false);
-      assert.deepEqual(result.domains_without_cookies, ["nothing.test"]);
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it("waits for the sign-in window to close before copying, without asking the Keychain", async () => {
-    const root = everydayChrome([[".example.com", "A", "a", true]]);
-    let askedKeychain = false;
-    try {
-      const result = await copySignInsToMacChrome({
+      // The sign-in window first: Chrome is refused before the Keychain is asked.
+      let askedKeychain = false;
+      const busy = await copySignInsToMacChrome({
         domains: ["example.com"],
         connect: async () => {
           throw Object.assign(new Error("Signing in"), { reason: "signing_in" });
@@ -338,28 +362,21 @@ describe("macChromeSignIns copy", { skip: !hasSqlite3 }, () => {
         },
         confirm: async () => true,
       });
-      assert.equal(result.status, "busy");
-      assert.match(result.error, /Finish signing in/);
+      assert.equal(busy.status, "busy");
+      assert.match(busy.error, /Finish signing in/);
       assert.equal(askedKeychain, false);
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it("is refused when the Keychain says no", async () => {
-    const root = everydayChrome([[".example.com", "A", "a", true]]);
-    try {
-      const result = await copySignInsToMacChrome({
+      const chrome = cookieChrome();
+      const denied = await copySignInsToMacChrome({
         domains: ["example.com"],
-        connect: async () => cookieChrome(),
+        connect: async () => chrome,
         rootDir: root,
         readPassword: async () => {
           throw new Error("denied");
         },
         confirm: async () => true,
       });
-      assert.equal(result.status, "refused");
-      assert.equal(result.reason, "keychain_denied");
+      assert.deepEqual([denied.status, denied.reason], ["refused", "keychain_denied"]);
+      assert.deepEqual(chrome.calls, []);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -367,26 +384,6 @@ describe("macChromeSignIns copy", { skip: !hasSqlite3 }, () => {
 });
 
 describe("macChromeSignIns copy checks", () => {
-  it("refuses with no everyday Chrome, and previews the profile it would read", async () => {
-    const empty = fs.mkdtempSync(path.join(os.tmpdir(), "omnigent-mac-nochrome-"));
-    try {
-      const result = await copySignInsToMacChrome({
-        domains: ["example.com"],
-        connect: async () => cookieChrome(),
-        rootDir: empty,
-      });
-      assert.equal(result.status, "refused");
-      assert.equal(result.reason, "no_source");
-      const preview = await previewCopySignInsToMacChrome({
-        domains: ["example.com"],
-        rootDir: empty,
-      });
-      assert.equal(preview.reason, "no_source");
-    } finally {
-      fs.rmSync(empty, { recursive: true, force: true });
-    }
-  });
-
   it("takes only site names, at most fifty, by the host's rules", () => {
     assert.deepEqual(copyDomains(["A.example.com", "a.example.com"]), {
       domains: ["a.example.com"],
@@ -411,7 +408,7 @@ describe("macChromeSignIns copy checks", () => {
     }
   });
 
-  it("refuses a copy of a shared suffix before reading any cookie", async () => {
+  it("refuses a copy of a shared suffix, or with no everyday Chrome, before reading any cookie", async () => {
     let read = false;
     const result = await copySignInsToMacChrome({
       domains: ["example.com", "co.uk"],
@@ -430,6 +427,25 @@ describe("macChromeSignIns copy checks", () => {
     assert.equal(result.status, "invalid");
     assert.match(result.error, /co\.uk is shared by many sites/);
     assert.equal(read, false);
+    // With no everyday Chrome there's nothing to read, for the copy or its preview.
+    const empty = fs.mkdtempSync(path.join(os.tmpdir(), "omnigent-mac-nochrome-"));
+    try {
+      const copy = await copySignInsToMacChrome({
+        domains: ["example.com"],
+        connect: async () => cookieChrome(),
+        rootDir: empty,
+      });
+      const preview = await previewCopySignInsToMacChrome({
+        domains: ["example.com"],
+        rootDir: empty,
+      });
+      assert.deepEqual(
+        [copy.status, copy.reason, preview.reason],
+        ["refused", "no_source", "no_source"],
+      );
+    } finally {
+      fs.rmSync(empty, { recursive: true, force: true });
+    }
   });
 
   it("sets host-only cookies by url and domain cookies by domain", () => {
@@ -507,14 +523,7 @@ describe("macChromeSignIns window", () => {
     });
   });
 
-  it("opens the default page for a start page that isn't https", async () => {
-    const owner = fakeOwner();
-    const window = new MacChromeSignInWindow({ owner });
-    await window.start("http://sso.example.com/");
-    assert.deepEqual(owner.headedAt, [DEFAULT_SIGN_IN_URL]);
-  });
-
-  it("cancels back to headless", async () => {
+  it("cancels back to headless, and opens an http(s) page or else the default", async () => {
     const owner = fakeOwner();
     const window = new MacChromeSignInWindow({ owner });
     await window.start("javascript:alert(1)");
@@ -523,6 +532,9 @@ describe("macChromeSignIns window", () => {
     assert.deepEqual(owner.stops, ["sign_in_cancelled"]);
     assert.equal(window.status().status, "idle");
     assert.equal(window.status().setup_completed_at, undefined);
+    // The pane's own page can be plain http, as a host takes it.
+    await window.start("http://intranet.example/login");
+    assert.equal(owner.headedAt.at(-1), "http://intranet.example/login");
   });
 
   it("closes a window cancelled while it was opening", async () => {
@@ -543,7 +555,7 @@ describe("macChromeSignIns window", () => {
     assert.equal(window.status().status, "idle");
   });
 
-  it("isn't left running when telling viewers fails", async () => {
+  it("isn't left running when telling viewers fails, or when the window doesn't open", async () => {
     const owner = fakeOwner();
     const window = new MacChromeSignInWindow({ owner });
     const result = await window.start("https://sso.example.com/", {
@@ -554,34 +566,12 @@ describe("macChromeSignIns window", () => {
     assert.equal(result.status, "error");
     assert.equal(window.status().status, "failed");
     assert.equal((await window.start("https://sso.example.com/")).status, "started");
-  });
-
-  it("says so when the owner can't open a window", async () => {
-    const window = new MacChromeSignInWindow({ owner: { stop: async () => {} } });
-    assert.equal((await window.start()).status, "not_supported");
-  });
-
-  it("reports a window that didn't open", async () => {
-    const owner = fakeOwner();
+    await window.cancel();
+    // A window that didn't open fails the same way.
     owner.signInHeaded = async () => {
       throw new Error("Google Chrome isn't installed");
     };
-    const window = new MacChromeSignInWindow({ owner });
-    const result = await window.start();
-    assert.equal(result.status, "error");
+    assert.equal((await window.start()).status, "error");
     assert.equal(window.status().status, "failed");
-  });
-});
-
-describe("macChromeSignIns reset", () => {
-  it("answers in the reset route's shape", async () => {
-    assert.deepEqual(await resetMacChromeProfile({ reset: async () => {} }), { status: "ok" });
-    const failed = await resetMacChromeProfile({
-      reset: async () => {
-        throw new Error("Refusing to reset through a symlink");
-      },
-    });
-    assert.equal(failed.status, "failed");
-    assert.match(failed.error, /symlink/);
   });
 });

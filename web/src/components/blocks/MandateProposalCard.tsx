@@ -1,9 +1,23 @@
 // A mandate proposal a Factory role pointed to in its reply, as a card the owner or a Manager
-// can review, edit and accept or dismiss in place. Everyone else reads it. The card loads
+// can review, edit and accept or reject in place. Everyone else reads it. The card loads
 // the proposal from the session's own project by id; it never trusts text in the reply.
 
-import { type ReactNode, useEffect, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  createContext,
+  type ReactNode,
+  useContext,
+  useEffect,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import {
+  type MutationState,
+  queryOptions,
+  useMutation,
+  useMutationState,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { CheckIcon, ChevronRightIcon, CopyIcon, ScrollTextIcon } from "lucide-react";
 import { FenceCardContext } from "@/components/ai-elements/message";
 import { Button } from "@/components/ui/button";
@@ -23,6 +37,7 @@ import {
   type MandateProposalStatus,
 } from "@/lib/factoryApi";
 import { copyText } from "@/lib/clipboard";
+import { FactoryReplyItemContext } from "@/lib/factoryQuestionAnswer";
 import { partitionProposals } from "@/lib/mandateProposals";
 import { countHiddenCharacters } from "@/lib/hiddenCharacters";
 import { isRetryableRequestError } from "@/lib/queryRetry";
@@ -49,17 +64,80 @@ const STATUS_LABEL: Record<CardState, string> = {
   replaced: "Replaced by a newer proposal",
   accepted: "Accepted",
   edited: "Accepted with edits",
-  dismissed: "Dismissed",
+  dismissed: "Rejected",
   gone: "No longer waiting",
 };
+
+/** What a card asks of its proposal: accept it, as proposed or with an edit, or dismiss it. */
+interface ResolveAction {
+  accept: boolean;
+  edited?: string;
+}
+
+/** What a proposal's card leaves for one that mounts in its place. */
+export interface ProposalCardMemory {
+  /** The open edit's draft, or one closed unsaved, for a later card to offer; unset otherwise. */
+  draft?: string;
+  /** The reply whose card has the proposal's one open edit; only it, or the pin, takes *draft*. */
+  place?: string | null;
+  /** The text it last showed waiting, for when it leaves the list with no outcome on record. */
+  seenText?: string;
+}
+
+/**
+ * A chat's proposal cards, by proposal id. A card moving between a reply and the chat's pinned
+ * cards mounts anew and picks up what it had here; without a chat, each card keeps its own.
+ * A proposal's cards hear when its open edit moves to another copy.
+ */
+export class ProposalCardMemories {
+  private readonly entries = new Map<string, ProposalCardMemory>();
+  private readonly listeners = new Set<() => void>();
+
+  get(proposalId: string): ProposalCardMemory | undefined {
+    return this.entries.get(proposalId);
+  }
+
+  set(proposalId: string, entry: ProposalCardMemory): void {
+    const moved = this.entries.get(proposalId)?.place !== entry.place;
+    this.entries.set(proposalId, entry);
+    if (moved) for (const listener of this.listeners) listener();
+  }
+
+  readonly subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => void this.listeners.delete(listener);
+  };
+}
+
+export const ProposalCardMemoryContext = createContext<ProposalCardMemories | null>(null);
+
+const hearNothing = () => () => {};
+
+/** *projectId*'s waiting proposals, as every chat card and pin reads them; `null` reads none. */
+export function mandateProposalsQuery(projectId: string | null) {
+  return queryOptions({
+    // The ⋯ menu's count reads the same list, so the card and the count agree.
+    queryKey: factoryKeys.mandateProposals(projectId ?? ""),
+    queryFn: () => listMandateProposals(projectId!),
+    enabled: projectId !== null,
+    staleTime: 30_000,
+    // Away from the project page nothing else re-reads it, so coming back to the chat does:
+    // another viewer's outcome or a newer proposal shows without a reload.
+    refetchOnWindowFocus: true,
+    retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
+  });
+}
 
 export function MandateProposalCard({
   proposalId,
   fallback,
+  pinnedFrom,
 }: {
   proposalId: string;
   /** The block as code, shown when the proposal can't be found in the session's project. */
   fallback: ReactNode;
+  /** For the chat's pinned card: the reply it was pinned from. */
+  pinnedFrom?: string;
 }) {
   const {
     projectId,
@@ -70,17 +148,7 @@ export function MandateProposalCard({
   } = useFenceCardProject();
   const known = settings.data?.enabled === true && settings.data.beta_available === true;
   const tracked = known && projectId !== null ? projectId : null;
-  const proposals = useQuery({
-    // The ⋯ menu's count reads the same list, so the card and the count agree.
-    queryKey: factoryKeys.mandateProposals(tracked ?? ""),
-    queryFn: () => listMandateProposals(tracked!),
-    enabled: tracked !== null,
-    staleTime: 30_000,
-    // Away from the project page nothing else re-reads it, so coming back to the chat does:
-    // another viewer's outcome or a newer proposal shows without a reload.
-    refetchOnWindowFocus: true,
-    retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
-  });
+  const proposals = useQuery(mandateProposalsQuery(tracked));
   const listed = proposals.data?.items.find((item) => item.id === proposalId);
   // An older server still lists one its session replaced; the list sets it apart.
   const listedReplaced = proposals.data?.replaced?.find((item) => item.id === proposalId);
@@ -104,12 +172,20 @@ export function MandateProposalCard({
       void client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(tracked) });
   }, [client, pendingButUnlisted, tracked]);
 
+  const memory = useContext(ProposalCardMemoryContext);
+  const replyItemId = useContext(FactoryReplyItemContext);
+  const place = pinnedFrom ?? replyItemId;
+  const remember = (update: ProposalCardMemory) =>
+    memory?.set(proposalId, { ...memory.get(proposalId), ...update });
   // A proposal shown waiting that then leaves with no outcome on record, such as one
   // another server resolved mid-rollout, says so rather than turning back into code.
-  const [seenText, setSeenText] = useState<string | null>(null);
+  const [seenText, setSeenText] = useState(() => memory?.get(proposalId)?.seenText ?? null);
   const shown =
     listed ?? listedReplaced ?? (status.data?.state === "pending" ? status.data : undefined);
   if (shown !== undefined && seenText !== shown.text) setSeenText(shown.text);
+  useEffect(() => {
+    if (seenText !== null) memory?.set(proposalId, { ...memory.get(proposalId), seenText });
+  }, [memory, proposalId, seenText]);
   const missing = status.error instanceof ApiError && status.error.status === 404;
 
   let cardState: CardState | null = null;
@@ -138,13 +214,44 @@ export function MandateProposalCard({
   const canAccept = known && teamAccess(owner, settings.data?.permission_level ?? 0).canManage;
   const open = cardState === "pending";
   const current = settings.data?.mandate ?? null;
-  const [editingOpen, setEditing] = useState(false);
+  // The pinned card is the chat's one live copy, so it takes up an edit from any reply's copy.
+  const remembered = memory?.get(proposalId);
+  const kept =
+    pinnedFrom !== undefined || remembered?.place === place ? remembered?.draft : undefined;
+  const [editingOpen, setEditingOpen] = useState(kept !== undefined);
   // Only a waiting proposal takes an edit: one replaced or resolved mid-edit closes it.
   const editing = editingOpen && cardState === "pending";
-  const [draft, setDraft] = useState("");
+  const [draft, setDraftText] = useState(kept ?? "");
   // An edit closed that way keeps its draft to copy, so nothing typed is lost.
   const [lostDraft, setLostDraft] = useState<{ text: string; replaced: boolean } | null>(null);
   const draftCopy = useCopyFeedback();
+  // Each change is kept for a card that mounts in this one's place.
+  const setDraft = (next: string) => {
+    remember({ draft: next, place });
+    setDraftText(next);
+  };
+  // A proposal has one open edit: Edit on another copy takes it there, text and all, so this
+  // copy's editor closes with nothing lost.
+  const editPlace = useSyncExternalStore(
+    memory?.subscribe ?? hearNothing,
+    () => memory?.get(proposalId)?.place,
+  );
+  if (memory !== null && pinnedFrom === undefined && editingOpen && editPlace !== place)
+    setEditingOpen(false);
+  const openEdit = () => {
+    setDraft(memory?.get(proposalId)?.draft ?? text ?? "");
+    setEditingOpen(true);
+  };
+  // The pin takes over the edit, so only its reply's copy offers it once the pin goes.
+  useEffect(() => {
+    const entry = memory?.get(proposalId);
+    if (pinnedFrom !== undefined && editingOpen && entry?.draft !== undefined)
+      memory?.set(proposalId, { ...entry, place });
+  }, [memory, proposalId, editingOpen, place, pinnedFrom]);
+  const closeEdit = () => {
+    remember({ draft: undefined });
+    setEditingOpen(false);
+  };
 
   const settle = async (next: MandateProposalState, proposed: string) => {
     if (tracked === null) return;
@@ -169,8 +276,17 @@ export function MandateProposalCard({
     if (next !== "dismissed")
       void client.invalidateQueries({ queryKey: factoryKeys.settings(tracked) });
   };
+  // Keyed to the proposal, so a card mounted in place of the one that sent it stays busy, shows
+  // its error and knows its own save.
+  const resolveKey = ["factory", tracked ?? "", "mandate-proposal-resolve", proposalId];
+  const lastResolve = useMutationState({
+    filters: { mutationKey: resolveKey, exact: true },
+    select: (mutation) => mutation.state as MutationState<unknown, Error, ResolveAction>,
+  }).at(-1);
+  const resolving = lastResolve?.status === "pending";
   const resolve = useMutation({
-    mutationFn: async (action: { accept: boolean; edited?: string }) => {
+    mutationKey: resolveKey,
+    mutationFn: async (action: ResolveAction) => {
       if (!action.accept) {
         await dismissMandateProposal(tracked!, proposalId);
         return "dismissed" as const;
@@ -182,8 +298,11 @@ export function MandateProposalCard({
       const result = await acceptEditedMandateProposal(tracked!, proposalId, action.edited);
       return result.edited ? ("edited" as const) : ("accepted" as const);
     },
-    onSuccess: async (outcome) => {
-      setEditing(false);
+    onSuccess: async (outcome, action) => {
+      setEditingOpen(false);
+      // Only the draft this save sent is forgotten; another copy's open edit keeps its own.
+      if (action.edited !== undefined && memory?.get(proposalId)?.draft === action.edited)
+        remember({ draft: undefined });
       await settle(outcome, text ?? "");
     },
     // Someone may have resolved it elsewhere meanwhile; the list and its state say how.
@@ -197,11 +316,15 @@ export function MandateProposalCard({
     },
   });
 
-  // Not while this card's own accept is in flight: a list read landing then already lacks the
-  // proposal, which the server removes once the edit saves.
-  if (editingOpen && !resolve.isPending && cardState !== null && cardState !== "pending") {
-    setEditing(false);
-    setLostDraft({ text: draft, replaced: cardState === "replaced" });
+  // Not while its accept is in flight: a list read landing then already lacks the proposal,
+  // which the server removes once the edit saves. A draft this page's save sent just closes;
+  // any other stays remembered, so a card mounted in this one's place offers it too.
+  if (editingOpen && !resolving && cardState !== null && cardState !== "pending") {
+    if (lastResolve?.status === "success" && lastResolve.variables?.edited === draft) closeEdit();
+    else {
+      setEditingOpen(false);
+      setLostDraft({ text: draft, replaced: cardState === "replaced" });
+    }
   }
 
   // Nothing to show here: another session, another project, Factory off or an unknown id.
@@ -267,7 +390,7 @@ export function MandateProposalCard({
           value={draft}
           onChange={(event) => setDraft(event.target.value)}
           aria-invalid={tooLarge || undefined}
-          readOnly={resolve.isPending}
+          readOnly={resolving}
           className="min-h-48 max-h-[55dvh] font-mono text-sm"
         />
       ) : text === null ? null : settled ? (
@@ -328,11 +451,11 @@ export function MandateProposalCard({
       {editing && tooLarge && (
         <p className="text-sm text-destructive">Too long for a mandate. Shorten it to save.</p>
       )}
-      {resolve.isError && (
+      {lastResolve?.status === "error" && (
         <p role="alert" className="text-sm text-destructive">
-          {factoryFilesUnsupported(resolve.error)
+          {factoryFilesUnsupported(lastResolve.error)
             ? "This server can’t save an edited proposal yet. Accept it as written, or change the mandate in Edit mandate."
-            : writeErrorMessage(resolve.error)}
+            : writeErrorMessage(lastResolve.error)}
         </p>
       )}
       {open && canAccept && (
@@ -343,15 +466,15 @@ export function MandateProposalCard({
                 type="button"
                 size="sm"
                 variant="ghost"
-                disabled={resolve.isPending}
-                onClick={() => setEditing(false)}
+                disabled={resolving}
+                onClick={closeEdit}
               >
                 Cancel
               </Button>
               <Button
                 type="button"
                 size="sm"
-                loading={resolve.isPending}
+                loading={resolving}
                 disabled={tooLarge}
                 onClick={() => resolve.mutate({ accept: true, edited: draft })}
               >
@@ -364,27 +487,24 @@ export function MandateProposalCard({
                 type="button"
                 size="sm"
                 variant="ghost"
-                disabled={resolve.isPending}
+                disabled={resolving}
                 onClick={() => resolve.mutate({ accept: false })}
               >
-                Dismiss
+                Reject
               </Button>
               <Button
                 type="button"
                 size="sm"
                 variant="outline"
-                disabled={resolve.isPending}
-                onClick={() => {
-                  setDraft(text ?? "");
-                  setEditing(true);
-                }}
+                disabled={resolving}
+                onClick={openEdit}
               >
                 Edit
               </Button>
               <Button
                 type="button"
                 size="sm"
-                loading={resolve.isPending}
+                loading={resolving}
                 onClick={() => resolve.mutate({ accept: true })}
               >
                 Accept
