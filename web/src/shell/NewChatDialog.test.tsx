@@ -16369,6 +16369,22 @@ describe("starter card project mode", () => {
       expect(name()).toHaveTextContent(/^Support desk$/);
     });
 
+    it.each(["Enter", "blur"] as const)(
+      "keeps skipping a taken name when the projects load with the name editor open, closed by %s",
+      async (close) => {
+        listProjects(undefined);
+        const { rerenderWith } = renderLanding(FACTORY_IDEAS_INFO);
+        fireEvent.click(await screen.findByRole("button", { name: CUSTOM }));
+        fireEvent.click(name());
+        listProjects([{ id: "proj_a", name: "My project" }]);
+        rerenderWith(FACTORY_IDEAS_INFO);
+        const editor = screen.getByTestId("home-project-name-input");
+        if (close === "Enter") fireEvent.keyDown(editor, { key: "Enter" });
+        else fireEvent.blur(editor);
+        expect(name()).toHaveTextContent(/^My project 2$/);
+      },
+    );
+
     it("keeps the name a project was saved with while its setup waits for a retry", async () => {
       const saved = { id: "proj_1", name: "My project" };
       factoryProject.create.mockRejectedValueOnce(
