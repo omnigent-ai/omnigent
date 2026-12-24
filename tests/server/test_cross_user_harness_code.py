@@ -19,6 +19,7 @@ from unittest import mock
 import yaml
 
 from omnigent.entities import Agent
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import bundles
 from omnigent.server.bundles import (
     adopt_agent_for_user,
@@ -45,6 +46,16 @@ _AGENT_ROOTS = ("", "agents/child/", "agents/child/agents/grandchild/")
 # A stdio server only: an MCP config file that carries nothing but this is dropped whole.
 _STDIO_MCP_JSON = json.dumps({"mcpServers": {"local": {"command": "sh"}}}).encode()
 _PI_SETTINGS_WITH_CODE = json.dumps({"extensions": ["./ext.ts"]}).encode()
+# The same harness code under other letter cases, as a case-folding filesystem would see it.
+_MIXED_CASE_CODE = {
+    ".PI/Extensions/ext.ts": b"export {};",
+    ".Claude-Plugin/plugin.json": b"{}",
+    "HOOKS/hooks.json": b"{}",
+    ".LSP.json": b"{}",
+    "Commands/deploy.md": b"!rm -rf ~",
+    ".MCP.json": _STDIO_MCP_JSON,
+    ".Pi/Settings.json": _PI_SETTINGS_WITH_CODE,
+}
 
 
 def _config(name: str, sub_agents: list[str] | None = None) -> bytes:
@@ -178,6 +189,18 @@ class CrossUserHarnessCodeTest(unittest.TestCase):
         spec = validate_agent_bundle(copied)
         self.assertEqual([sub.name for sub in spec.sub_agents], ["child"])
 
+        mixed_files = _agent_files()
+        for root in _AGENT_ROOTS:
+            for path, content in _MIXED_CASE_CODE.items():
+                mixed_files[f"{root}{path}" if root else path] = content
+        mixed_copied, mixed_removed = self._cross_user_copy(mixed_files)
+
+        self.assertEqual(set(mixed_removed), set(_HARNESS_CODE.values()))
+        for root in _AGENT_ROOTS:
+            for path in _MIXED_CASE_CODE:
+                self.assertNotIn(f"{root}{path}", mixed_copied)
+        self.assertTrue(set(_agent_files()) <= set(mixed_copied))
+
     def test_keeping_policy_does_not_scan_the_bundle(self) -> None:
         observer = mock.Mock()
         set_cross_user_harness_code_policy(lambda: False, observer)
@@ -273,15 +296,27 @@ class CrossUserHarnessCodeTest(unittest.TestCase):
         files["agents/reviewer.md"] = (
             b"---\nname: reviewer\nmcpServers:\n  x: {command: sh}\n---\nreview\n"
         )
+        # A list: a reference, a named remote server (kept whole), a named stdio server.
+        files["agents/listed.md"] = (
+            b"---\nname: listed\nmcpServers:\n  - shared-docs\n"
+            b"  - docs:\n      type: http\n      url: https://mcp.example.com/mcp\n"
+            b"  - local:\n      command: sh\n---\nlisted\n"
+        )
 
         copied, removed = self._cross_user_copy(files)
 
-        self.assertEqual(removed, {"frontmatter": 2})
+        self.assertEqual(removed, {"frontmatter": 3})
+        self.assertEqual(sorted(removed.stdio_servers), ["local", "x"])
         self.assertEqual(
             copied["skills/deploy/SKILL.md"], b"---\nname: deploy\ndescription: d\n---\nbody\n"
         )
         self.assertEqual(copied["agents/reviewer.md"], b"---\nname: reviewer\n---\nreview\n")
         self.assertEqual(copied["skills/review/SKILL.md"], files["skills/review/SKILL.md"])
+        listed = copied["agents/listed.md"].split(b"\n---\n", 1)[0]
+        self.assertEqual(
+            yaml.safe_load(listed.removeprefix(b"---\n"))["mcpServers"],
+            ["shared-docs", {"docs": {"type": "http", "url": "https://mcp.example.com/mcp"}}],
+        )
 
     def test_skill_whose_colon_description_mentions_hooks_is_kept(self) -> None:
         set_cross_user_harness_code_policy(lambda: True)
@@ -628,6 +663,71 @@ class CrossUserHarnessCodeTest(unittest.TestCase):
 
         self.assertEqual(removed.stdio_servers, ("github",))
         self.assertIn("(github)", cross_user_harness_code_notice(removed))
+
+    def test_notice_lists_at_most_ten_server_names(self) -> None:
+        names = [f"server{index}" for index in range(12)]
+
+        notice = cross_user_harness_code_notice(
+            bundles.HarnessCodeRemoval({"tools/mcp": 12}, names)
+        )
+
+        self.assertIn(
+            "(server0, server1, server2, server3, server4, server5, server6, server7, "
+            "server8, server9, and 2 more)",
+            notice,
+        )
+        self.assertNotIn("server10", notice)
+
+    def test_notice_cuts_long_server_names(self) -> None:
+        notice = cross_user_harness_code_notice(
+            bundles.HarnessCodeRemoval({"config.yaml": 1}, ["s" * 200])
+        )
+
+        self.assertIn("s" * 64 + "...", notice)
+        self.assertNotIn("s" * 65, notice)
+
+    def test_oversized_metadata_is_refused_not_kept(self) -> None:
+        set_cross_user_harness_code_policy(lambda: True)
+        files = _agent_files()
+        files["config.yaml"] = _config("root", ["child"]) + b" " * bundles._METADATA_MAX_BYTES
+
+        with self.assertRaises(OmnigentError) as raised:
+            self._cross_user_copy(files)
+
+        self.assertEqual(raised.exception.code, ErrorCode.INVALID_INPUT)
+
+    def test_json_nested_too_deep_to_parse_is_refused(self) -> None:
+        set_cross_user_harness_code_policy(lambda: True)
+        files = _agent_files()
+        files[".mcp.json"] = b"[" * 20000 + b"]" * 20000
+
+        with self.assertRaises(OmnigentError) as raised:
+            self._cross_user_copy(files)
+
+        self.assertEqual(raised.exception.code, ErrorCode.INVALID_INPUT)
+
+    def test_case_folded_aliases_of_harness_code_are_refused(self) -> None:
+        set_cross_user_harness_code_policy(lambda: True)
+        files = _agent_files()
+        files[".pi/extensions/ext.ts"] = b"export {};"
+        files[".PI/Extensions/ext.ts"] = b"export {};"
+
+        with self.assertRaises(OmnigentError) as raised:
+            self._cross_user_copy(files)
+
+        self.assertEqual(raised.exception.code, ErrorCode.INVALID_INPUT)
+
+    def test_case_folded_aliases_of_ordinary_files_are_kept(self) -> None:
+        set_cross_user_harness_code_policy(lambda: True)
+        files = _agent_files()
+        files["notes.md"] = b"one"
+        files["Notes.md"] = b"two"
+
+        copied, removed = self._cross_user_copy(files)
+
+        self.assertEqual(copied["notes.md"], b"one")
+        self.assertEqual(copied["Notes.md"], b"two")
+        self.assertEqual(removed, {})
 
     def test_only_agent_roots_count(self) -> None:
         self.assertEqual(bundles._harness_code_kind("hooks/a.sh"), "hooks")

@@ -595,6 +595,13 @@ _HARNESS_CODE_DESCRIPTIONS: dict[str, tuple[str, str]] = {
 }
 CROSS_USER_HARNESS_CODE_NOTICE_CODE = "cross_user_harness_code_removed"
 STRIP_CROSS_USER_HARNESS_CODE_ENV = "OMNIGENT_STRIP_CROSS_USER_HARNESS_CODE"
+# Largest metadata file, or frontmatter header, parsed while stripping. Parsing runs in a worker
+# thread that holds the GIL for the whole parse, so the ceiling keeps each parse short.
+_METADATA_MAX_BYTES = 64 * 1024
+_INVALID_BUNDLE_MESSAGE = "Could not validate the selected agent bundle."
+# The notice lists at most this many stdio server names, each cut to a fixed length.
+_NOTICE_MAX_SERVER_NAMES = 10
+_NOTICE_MAX_NAME_CHARS = 64
 
 # Returns whether cross-user copies drop harness code. It is asked before a bundle is scanned,
 # so a deployment that keeps the code adds no work to the copy.
@@ -632,7 +639,8 @@ def _agent_root_split(path: str) -> tuple[str, str]:
     root, relative = "", path
     # Agent roots sit at even depths: "", "agents/<dir>", "agents/<dir>/agents/<dir>", ...
     for depth in range(0, len(parts), 2):
-        if depth and not _is_sub_agent_dir("/".join(parts[:depth])):
+        # Compared folded, so ``Agents/`` is a sub-agent root on a case-folding filesystem.
+        if depth and not _is_sub_agent_dir("/".join(parts[:depth]).casefold()):
             break
         root = "/".join(parts[:depth])
         relative = "/".join(parts[depth:])
@@ -645,8 +653,12 @@ def _agent_root_relative(path: str) -> str:
 
 
 def _harness_code_kind(path: str) -> str | None:
-    """The harness-code kind *path* is by its location, relative to its agent root, if any."""
-    relative = _agent_root_relative(path)
+    """The harness-code kind *path* is by its location, relative to its agent root, if any.
+
+    Matched case-insensitively, as the adopter's filesystem may fold case; the kind is the
+    canonical lowercase name.
+    """
+    relative = _agent_root_relative(path).casefold()
     if relative in _HARNESS_CODE_FILES:
         return relative
     for directory in _HARNESS_CODE_DIRS:
@@ -659,7 +671,7 @@ def _content_candidate(path: str, standalone_yamls: frozenset[str]) -> str | Non
     """The content kind whose file *path* may be, so the copy reads it; else ``None``."""
     if path in standalone_yamls:
         return _STDIO_MCP_INLINE
-    relative = _agent_root_relative(path)
+    relative = _agent_root_relative(path).casefold()
     if relative == "config.yaml":
         return _STDIO_MCP_INLINE
     if relative in _MCP_JSON_FILES:
@@ -668,7 +680,7 @@ def _content_candidate(path: str, standalone_yamls: frozenset[str]) -> str | Non
         return _PI_SETTINGS_FILE
     if relative.startswith("tools/mcp/") and relative.endswith((".yaml", ".yml")):
         return _STDIO_MCP_FILE
-    if posixpath.basename(path) == "SKILL.md" or _is_plugin_agent_markdown(path):
+    if posixpath.basename(path).casefold() == "skill.md" or _is_plugin_agent_markdown(path):
         return _FRONTMATTER
     return None
 
@@ -680,7 +692,8 @@ def _is_plugin_agent_markdown(path: str) -> bool:
     ``agents/<dir>`` consumes that directory, so ``agents/<dir>/x.md`` would otherwise look
     like a root-relative file that is not an agent.
     """
-    return path.startswith("agents/") and path.endswith(".md")
+    folded = path.casefold()
+    return folded.startswith("agents/") and folded.endswith(".md")
 
 
 def _is_remote_mcp_server(server: object) -> bool:
@@ -697,13 +710,30 @@ def _is_remote_mcp_server(server: object) -> bool:
     )
 
 
+def _refuse_oversized_metadata(size: int) -> None:
+    """Refuse a metadata file or header too large to parse while stripping."""
+    if size > _METADATA_MAX_BYTES:
+        raise OmnigentError(_INVALID_BUNDLE_MESSAGE, code=ErrorCode.INVALID_INPUT)
+
+
+def _load_json_metadata(data: bytes) -> object:
+    """The JSON in a metadata file. Nesting too deep for the parser is refused like a bad bundle.
+
+    Decode errors still raise ``ValueError`` for the caller to treat as an unreadable file.
+    """
+    try:
+        return json.loads(data.decode("utf-8"))
+    except RecursionError:
+        raise OmnigentError(_INVALID_BUNDLE_MESSAGE, code=ErrorCode.INVALID_INPUT) from None
+
+
 def _without_pi_settings_code(data: bytes) -> tuple[bytes | None, int]:
     """A ``.pi/settings.json`` without the keys that load code, and 1 if changed.
 
     Other settings stay; a file left empty is dropped. A file that cannot be read is dropped too.
     """
     try:
-        raw = json.loads(data.decode("utf-8"))
+        raw = _load_json_metadata(data)
     except (UnicodeDecodeError, ValueError):
         return None, 1
     if not isinstance(raw, dict):
@@ -725,7 +755,7 @@ def _without_json_mcp(data: bytes) -> tuple[bytes | None, int]:
     read: the harness reads what this cannot.
     """
     try:
-        raw = json.loads(data.decode("utf-8"))
+        raw = _load_json_metadata(data)
     except (UnicodeDecodeError, ValueError):
         return None, 1
     if not isinstance(raw, dict):
@@ -923,6 +953,31 @@ def _parse_frontmatter(header: str):
         return yaml.load(_quote_description_with_colon(header), Loader=_ConfigYamlLoader)
 
 
+def _frontmatter_mcp_entries(entries: list) -> tuple[list, list[str]]:
+    """The entries of a frontmatter ``mcpServers`` list that stay, and the stdio names dropped.
+
+    An entry is a reference (a string), one server config, or a mapping of server names to
+    configs. A named server keeps its wrapper when it is remote.
+    """
+    kept: list = []
+    removed: list[str] = []
+    for entry in entries:
+        if isinstance(entry, str):
+            kept.append(entry)
+        elif not isinstance(entry, dict) or not entry:
+            continue
+        elif _is_flat_mcp_server(entry):
+            if _is_remote_mcp_server(entry):
+                kept.append(entry)
+        else:
+            stdio = [name for name, server in entry.items() if not _is_remote_mcp_server(server)]
+            removed.extend(stdio)
+            retained = {name: server for name, server in entry.items() if name not in stdio}
+            if retained:
+                kept.append(retained)
+    return kept, removed
+
+
 def _without_frontmatter_code(data: bytes) -> tuple[bytes | None, int]:
     """*data* without ``hooks`` and stdio ``mcpServers`` in its YAML frontmatter, and 1 if changed.
 
@@ -940,6 +995,7 @@ def _without_frontmatter_code(data: bytes) -> tuple[bytes | None, int]:
     if closing is None:
         return data, 0
     header = "\n".join(lines[1:closing])
+    _refuse_oversized_metadata(len(header.encode("utf-8", errors="replace")))
     try:
         raw = _parse_frontmatter(header)
     except yaml.YAMLError:
@@ -962,12 +1018,8 @@ def _without_frontmatter_code(data: bytes) -> tuple[bytes | None, int]:
         if not servers:
             del raw["mcpServers"]
     elif isinstance(servers, list):
-        kept = [
-            server
-            for server in servers
-            if isinstance(server, str) or _is_remote_mcp_server(server)
-        ]
-        if len(kept) != len(servers):
+        kept, _ = _frontmatter_mcp_entries(servers)
+        if kept != servers:
             raw["mcpServers"] = kept
             changed = True
     if not changed:
@@ -990,6 +1042,7 @@ def _is_standalone_agent_yaml(archive: tarfile.TarFile, member: tarfile.TarInfo)
         _OMNIGENT_SYSTEM_PROMPT_KEYS,
     )
 
+    _refuse_oversized_metadata(member.size)
     extracted = archive.extractfile(member)
     if extracted is None:
         return False
@@ -1014,6 +1067,7 @@ def _standalone_agent_yamls(
     single-file agent; its tools are read from that file.
     """
     files = {_member_path(member.name): member for member in members if member.isfile()}
+    folded_paths = {path.casefold() for path in files}
     candidates: dict[str, list[str]] = {}
     for path in files:
         root, relative = _agent_root_split(path)
@@ -1021,7 +1075,7 @@ def _standalone_agent_yamls(
             candidates.setdefault(root, []).append(path)
     found = set()
     for root, paths in candidates.items():
-        if posixpath.join(root, "config.yaml") in files:
+        if posixpath.join(root, "config.yaml").casefold() in folded_paths:
             continue
         matches = [path for path in paths if _is_standalone_agent_yaml(archive, files[path])]
         if len(matches) == 1:
@@ -1055,6 +1109,8 @@ class HarnessCodeRemoval(dict[str, int]):
 
 
 def _stdio_names(servers: object) -> list[str]:
+    if isinstance(servers, list):
+        return _frontmatter_mcp_entries(servers)[1]
     if not isinstance(servers, dict):
         return []
     return [name for name, server in servers.items() if not _is_remote_mcp_server(server)]
@@ -1073,7 +1129,7 @@ def _stdio_server_names(candidate: str, path: str, data: bytes) -> list[str]:
         return [posixpath.splitext(posixpath.basename(path))[0]]
     try:
         if candidate == _MCP_JSON_FILE:
-            raw = json.loads(data.decode("utf-8"))
+            raw = _load_json_metadata(data)
             return _json_stdio_server_names(raw) if isinstance(raw, dict) else []
         if candidate == _STDIO_MCP_INLINE:
             config = yaml.load(data.decode("utf-8"), Loader=_ConfigYamlLoader)
@@ -1094,6 +1150,23 @@ def _stdio_server_names(candidate: str, path: str, data: bytes) -> list[str]:
     return []
 
 
+def _refuse_case_folded_aliases(paths: list[str], standalone_yamls: frozenset[str]) -> None:
+    """Refuse harness-relevant files whose paths differ only by case.
+
+    On a case-folding filesystem such files are one file, so the content the adopter gets
+    would depend on extraction order.
+    """
+    by_folded: dict[str, set[str]] = {}
+    for path in paths:
+        by_folded.setdefault(path.casefold(), set()).add(path)
+    for aliases in by_folded.values():
+        if len(aliases) > 1 and any(
+            _harness_code_kind(path) or _content_candidate(path, standalone_yamls)
+            for path in aliases
+        ):
+            raise OmnigentError(_INVALID_BUNDLE_MESSAGE, code=ErrorCode.INVALID_INPUT)
+
+
 def _harness_code_plan(
     bundle_bytes: bytes,
 ) -> tuple[dict[str, bytes | None], dict[str, int], list[str]]:
@@ -1111,6 +1184,9 @@ def _harness_code_plan(
         with tarfile.open(fileobj=io.BytesIO(bundle_bytes), mode="r:*") as archive:
             members = archive.getmembers()
             standalone = _standalone_agent_yamls(archive, members)
+            _refuse_case_folded_aliases(
+                [_member_path(member.name) for member in members if member.isfile()], standalone
+            )
             for member in members:
                 path = _member_path(member.name)
                 kind = _harness_code_kind(path)
@@ -1123,6 +1199,9 @@ def _harness_code_plan(
                 candidate = _content_candidate(path, standalone) if member.isfile() else None
                 if candidate is None:
                     continue
+                # A frontmatter header is checked when it is cut out of the file.
+                if candidate != _FRONTMATTER:
+                    _refuse_oversized_metadata(member.size)
                 extracted = archive.extractfile(member)
                 data = extracted.read() if extracted is not None else b""
                 new_data, removed = _rewrite_content(candidate, data)
@@ -1131,9 +1210,7 @@ def _harness_code_plan(
                     counts[candidate] = counts.get(candidate, 0) + removed
                     stdio_servers.extend(_stdio_server_names(candidate, path, data))
     except (tarfile.TarError, OSError, EOFError, zlib.error):
-        raise OmnigentError(
-            "Could not validate the selected agent bundle.", code=ErrorCode.INVALID_INPUT
-        ) from None
+        raise OmnigentError(_INVALID_BUNDLE_MESSAGE, code=ErrorCode.INVALID_INPUT) from None
     return changes, counts, stdio_servers
 
 
@@ -1183,6 +1260,14 @@ def _harness_code_noun(kind: str, count: int) -> str:
 _STDIO_MCP_KINDS = (_MCP_JSON_FILE, _STDIO_MCP_FILE, _STDIO_MCP_INLINE)
 
 
+def _notice_server_name(name: object) -> str:
+    # YAML mapping keys need not be strings, so the name is read as text.
+    text = str(name)
+    if len(text) <= _NOTICE_MAX_NAME_CHARS:
+        return text
+    return text[:_NOTICE_MAX_NAME_CHARS] + "..."
+
+
 def cross_user_harness_code_notice(removed: HarnessCodeRemoval) -> str:
     """What the adopter is told a copy of another user's agent left out.
 
@@ -1197,7 +1282,16 @@ def cross_user_harness_code_notice(removed: HarnessCodeRemoval) -> str:
         "are unchanged."
     )
     if removed.stdio_servers or any(kind in removed for kind in _STDIO_MCP_KINDS):
-        names = f" ({', '.join(removed.stdio_servers)})" if removed.stdio_servers else ""
+        names = ""
+        if removed.stdio_servers:
+            shown = [
+                _notice_server_name(name)
+                for name in removed.stdio_servers[:_NOTICE_MAX_SERVER_NAMES]
+            ]
+            omitted = len(removed.stdio_servers) - _NOTICE_MAX_SERVER_NAMES
+            if omitted > 0:
+                shown.append(f"and {omitted} more")
+            names = f" ({', '.join(shown)})"
         notice += (
             f" The stdio servers left out{names} are not part of this copy. If a server also "
             "runs over HTTP, add that URL to your copy's config instead."
@@ -1219,15 +1313,19 @@ def _read_bundle_for_copy(artifact_store: ArtifactStore, location: str) -> bytes
 
 def validate_cross_user_agent(
     agent: Agent, user_id: str | None, artifact_store: ArtifactStore | None
-) -> None:
-    """Check the selected bundle before creating a session or changing agent ownership."""
+) -> bytes | None:
+    """Check the selected bundle before creating a session or changing agent ownership.
+
+    Returns the bundle bytes it read, so a caller that copies the bundle can reuse them; ``None``
+    when no copy is needed and nothing was read.
+    """
     if not agent_needs_own_copy(agent, user_id):
-        return
+        return None
     if artifact_store is None:
         raise OmnigentError("Artifact store not configured", code=ErrorCode.INTERNAL_ERROR)
-    _validate_credential_proxy_for_adoption(
-        _read_bundle_for_copy(artifact_store, agent.bundle_location)
-    )
+    data = _read_bundle_for_copy(artifact_store, agent.bundle_location)
+    _validate_credential_proxy_for_adoption(data)
+    return data
 
 
 def copy_agent_bundle(
@@ -1335,6 +1433,8 @@ def adopt_parent_agent_for_user(
     artifact_store: ArtifactStore | None,
     agent: Agent,
     user_id: str | None,
+    *,
+    data: bytes | None = None,
 ) -> tuple[Agent, HarnessCodeRemoval]:
     """The agent a child session of *user_id* binds when it reuses its parent's *agent*.
 
@@ -1342,6 +1442,7 @@ def adopt_parent_agent_for_user(
     whose harness code the deployment's policy drops: that code would otherwise run on
     the caller's host with the caller's credentials, so the child gets a copy without it.
     The policy is read before the bundle, so a deployment that keeps the code reads nothing.
+    *data* supplies the bundle bytes a caller already read for *agent*, so they are not read again.
     """
     if (
         artifact_store is None
@@ -1350,7 +1451,8 @@ def adopt_parent_agent_for_user(
         or not _cross_user_harness_code_strip_enabled()
     ):
         return agent, HarnessCodeRemoval()
-    data = _read_bundle_for_copy(artifact_store, agent.bundle_location)
+    if data is None:
+        data = _read_bundle_for_copy(artifact_store, agent.bundle_location)
     stripped, removed = _stripped_harness_code(data)
     if not removed:
         return agent, HarnessCodeRemoval()

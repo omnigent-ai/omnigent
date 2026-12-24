@@ -8012,7 +8012,8 @@ async def _note_cross_user_harness_code_removed(
         ),
     )
     try:
-        await asyncio.to_thread(conversation_store.append, session_id, [visible_item])
+        # Joined: a cancelled create undoes the session, so the notice must land before that undo.
+        await to_thread_joined(conversation_store.append, session_id, [visible_item])
     except Exception:
         logging.getLogger(__name__).warning(
             "Failed to persist cross-user harness-code notice for session %s",
@@ -15528,7 +15529,9 @@ async def _create_session_from_existing_agent(
             conversation_store=conversation_store,
         )
 
-    await asyncio.to_thread(validate_cross_user_agent, agent, user_id, artifact_store)
+    validated_bundle_bytes = await asyncio.to_thread(
+        validate_cross_user_agent, agent, user_id, artifact_store
+    )
 
     # Resolve once for routing, permissions and terminal setup.
     root_spec = None
@@ -16568,7 +16571,12 @@ async def _create_session_from_existing_agent(
         # A child of another user's session reuses the parent's agent unless the copy must
         # leave out harness code; the policy is read before the bundle is scanned.
         agent, removed_harness_code = await asyncio.to_thread(
-            adopt_parent_agent_for_user, agent_store, artifact_store, agent, user_id
+            adopt_parent_agent_for_user,
+            agent_store,
+            artifact_store,
+            agent,
+            user_id,
+            data=validated_bundle_bytes,
         )
 
     async def remove_created_worktree() -> None:

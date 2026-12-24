@@ -6,11 +6,13 @@ is slow.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import os
 import tarfile
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -28,6 +30,7 @@ from omnigent.server.bundles import (
     CROSS_USER_HARNESS_CODE_NOTICE_CODE,
     set_cross_user_harness_code_policy,
 )
+from omnigent.server.routes._sessions import orchestration
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -180,6 +183,12 @@ class ChildSessionOfAnotherUsersSessionTest(unittest.TestCase):
 
         self.assertEqual(self._bundle_reads_for_a_child(), without_policy)
 
+    def test_a_child_reads_the_bundle_once_while_the_policy_strips_code(self) -> None:
+        without_policy = self._bundle_reads_for_a_child()
+        set_cross_user_harness_code_policy(lambda: True)
+
+        self.assertEqual(self._bundle_reads_for_a_child(), without_policy)
+
     def test_collaborators_child_keeps_the_parents_agent_without_a_policy(self) -> None:
         self.assertEqual(self._child_agent(_COLLABORATOR).id, self.agent.id)
 
@@ -205,3 +214,40 @@ class ChildSessionOfAnotherUsersSessionTest(unittest.TestCase):
 
         self.assertIsNotNone(self.conversations.get_conversation(child["id"]))
         self.assertNotEqual(child["agent_id"], self.agent.id)
+
+    def test_a_cancelled_notice_write_finishes_before_the_undo(self) -> None:
+        # A cancelled create undoes its session; the notice write must land before that undo.
+        conversation = self.conversations.create_conversation()
+        real_append = self.conversations.append
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def slow_append(session_id, items, *args, **kwargs):
+            started.set()
+            release.wait(5)
+            try:
+                return real_append(session_id, items, *args, **kwargs)
+            finally:
+                finished.set()
+
+        removed = bundles.HarnessCodeRemoval({"hooks": 1})
+
+        async def cancel_the_notice_then_undo() -> None:
+            task = asyncio.ensure_future(
+                orchestration._note_cross_user_harness_code_removed(
+                    conversation.id, removed, self.conversations
+                )
+            )
+            await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            threading.Timer(0.2, release.set).start()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertTrue(finished.is_set())
+            await self.conversations.delete_conversation(conversation.id)
+
+        with mock.patch.object(self.conversations, "append", side_effect=slow_append):
+            asyncio.run(cancel_the_notice_then_undo())
+
+        self.assertIsNone(self.conversations.get_conversation(conversation.id))
