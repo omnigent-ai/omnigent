@@ -20,11 +20,8 @@ import omnigent.util.http_retry as http_retry
 from omnigent.harnesses.claude_native.bridge import (
     record_hook_event,
 )
-from tests._helpers.file_access import (
-    count_bytes_read,
-    record_file_access,
-    run_at_end_of_file,
-)
+from tests._helpers import file_access
+from tests._helpers.file_access import count_bytes_read, record_file_access
 from tests.harnesses.claude_native.forwarder._support import (
     _get_recorded_request,
     _seed_subagent_on_disk,
@@ -1354,7 +1351,9 @@ def test_spawn_id_memo_rescans_a_transcript_rewritten_as_its_scan_ends(
         )
 
     write_spawns("toolu_a1", "toolu_a2")
-    run_at_end_of_file(monkeypatch, path, lambda: write_spawns("toolu_b1", "toolu_b2", "toolu_b3"))
+    file_access.run_at_end_of_file(
+        monkeypatch, path, lambda: write_spawns("toolu_b1", "toolu_b2", "toolu_b3")
+    )
     assert forwarder._spawn_tool_use_ids_cached(path, include_sidechains=False) == {
         "toolu_a1",
         "toolu_a2",

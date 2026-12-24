@@ -17,7 +17,8 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 import omnigent.harnesses.claude_native.forwarder as forwarder
 from omnigent.harnesses.claude_native import bridge
-from tests._helpers.file_access import count_bytes_read, run_at_end_of_file
+from tests._helpers import file_access
+from tests._helpers.file_access import count_bytes_read
 from tests.harnesses.claude_native.forwarder._support import _ForwarderClock
 from tests.harnesses.claude_native.test_claude_native_bridge import (
     _assistant_entry,
@@ -451,7 +452,9 @@ def test_transcript_cost_reprices_a_rewritten_transcript_from_its_start(
     priced_size = path.stat().st_size
     new_count = 1 if rewrite == "shrunk" else 4
     if rewrite == "rewritten_as_read_ends":
-        run_at_end_of_file(monkeypatch, path, lambda: write_records("new", new_count, 2))
+        file_access.run_at_end_of_file(
+            monkeypatch, path, lambda: write_records("new", new_count, 2)
+        )
     cache: dict[Path, forwarder._TranscriptCostCacheEntry] = {}
     assert forwarder._transcript_cost_size_cached(
         path, include_sidechains=False, cache=cache
