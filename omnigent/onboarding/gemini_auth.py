@@ -171,16 +171,15 @@ def gemini_oauth_login_detected() -> bool:
     the question that decides which identity an agy session should use when a
     stray ambient key would otherwise preempt the subscription login.
 
-    :returns: ``True`` when a token file carries a usable credential or — on
-        macOS only, where agy 1.1.7+ stores OAuth in the Keychain — ``agy
-        models`` reports a signed-in CLI; ``False`` otherwise.
+    :returns: ``True`` when a token file carries a usable credential or the
+        CLI status probe reports a keyring login; ``False`` otherwise.
     """
     if any(_file_carries_token(path) for path in GEMINI_OAUTH_CRED_PATHS):
         return True
-    if sys.platform != "darwin":
-        return False
     try:
-        return harness_install.harness_cli_logged_in(GEMINI_FAMILY)
+        return harness_install.harness_cli_logged_in(
+            GEMINI_FAMILY, timeout=harness_install.READINESS_CLI_PROBE_TIMEOUT_S
+        )
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
