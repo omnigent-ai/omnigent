@@ -1658,10 +1658,12 @@ class _RecordingCopier:
     def __init__(self) -> None:
         self.copies: list[tuple[str, list[str] | None]] = []
 
-    async def copy(self, session_id: str, domains: list[str] | None = None) -> Any:
+    async def copy(
+        self, session_id: str, domains: list[str] | None = None, *, all_sites: bool = False
+    ) -> Any:
         from omnigent.host.chrome_sign_in_copy import SignInCopyResult
 
-        self.copies.append((session_id, domains))
+        self.copies.append((session_id, None if all_sites else domains))
         return SignInCopyResult(
             "ok",
             copied=2,
@@ -6573,6 +6575,33 @@ def test_reap_orphans_reaps_orphaned_children(tmp_path: Path) -> None:
     assert exc_info.value.errno == errno.ECHILD
     # A second sweep with no orphans left is a clean no-op.
     assert host._reap_orphans_once() == 0
+
+
+@pytest.mark.skipif(
+    not os.path.exists(f"/proc/{os.getpid()}/task/{os.getpid()}/children"),
+    reason="needs Linux per-thread children lists",
+)
+def test_reap_orphans_lists_children_without_a_machine_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each 2 s sweep reads only the host's own children, not every process's stat."""
+    import psutil
+
+    def _machine_wide_scan(*_args: object, **_kwargs: object) -> list[psutil.Process]:
+        raise AssertionError("orphan sweep scanned every process on the machine")
+
+    host = _make_host_process()
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover — child leg never returns to pytest
+        os._exit(0)
+    monkeypatch.setattr(psutil.Process, "children", _machine_wide_scan)
+
+    deadline = time.monotonic() + 5.0
+    while host._reap_orphans_once() == 0:
+        assert time.monotonic() < deadline, "orphaned child was not reaped"
+        time.sleep(0.05)
+    with pytest.raises(ChildProcessError):
+        os.waitpid(pid, 0)
 
 
 def test_reap_orphans_never_steals_tracked_runner_exit_code(tmp_path: Path) -> None:

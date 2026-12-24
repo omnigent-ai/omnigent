@@ -26,7 +26,6 @@ from omnigent.host.chrome_browser_host import ChromeBrowserHost, ChromeBrowserMo
 from omnigent.host.chrome_profile_setup import (
     FAILURE_MESSAGES,
     INVALID_START_PAGE,
-    REASON_ABANDONED,
     REASON_CANCELLED,
     REASON_CHROME_EXITED,
     REASON_FAILED,
@@ -57,6 +56,7 @@ from omnigent.runner.chrome_browser_state import (
     update_state,
 )
 from tests._helpers.polling import poll_until_async
+from tests.host.fake_chrome import RETITLED_MARKER, SWITCHED_MARKER
 from tests.host.test_chrome_browser_host import _FAKE_CHROME, _bridge, _new_host
 from tests.runner.test_chrome_browser import _FakeViewer
 
@@ -211,8 +211,9 @@ async def test_setup_signs_in_relaunches_on_the_same_port_and_reopens_session_ta
     [
         ("close_window", _NO_DONE_PAGE, REASON_WINDOW_CLOSED, None),
         ("close_window", _SETTING, REASON_WINDOW_CLOSED, None),
-        # A configured setup with a done page doesn't end on a signed-in close.
-        ("sign_in_then_close", _SETTING, REASON_WINDOW_CLOSED, None),
+        # A configured setup with a done page doesn't end on a signed-in close, but the next
+        # launch still opens the profile Chrome ended signed in on.
+        ("sign_in_then_close", _SETTING, REASON_WINDOW_CLOSED, "Default"),
         # The done page in the unmanaged first profile isn't done.
         ("done_in_first_profile", _SETTING, REASON_WINDOW_CLOSED, None),
         ("switch_without_account", _SETTING, REASON_NOT_SIGNED_IN, None),
@@ -254,8 +255,9 @@ async def test_how_the_setup_window_ends_decides_the_outcome(
     [
         # Re-setup after expiry: the sign-in stays in the managed profile.
         ("2026-01-01T00:00:00+00:00", True, "sign_in_in_place", None),
-        # Not set up before, or no account there: the first profile still doesn't count.
-        (None, True, "done_in_first_profile", REASON_WINDOW_CLOSED),
+        # An earlier setup ended on this signed-in profile without finishing: it counts.
+        (None, True, "sign_in_in_place", None),
+        # No account there: the first profile still doesn't count.
         ("2026-01-01T00:00:00+00:00", False, "done_in_first_profile", REASON_WINDOW_CLOSED),
     ],
 )
@@ -288,19 +290,99 @@ async def test_a_profile_already_set_up_finishes_on_the_done_page_in_place(
     await poll_until_async(lambda: host.pid is not None, timeout_s=15)
 
 
-async def test_an_idle_setup_window_is_abandoned_and_chrome_relaunched_as_before(
+async def test_a_cancelled_setup_keeps_its_new_profile_and_a_retry_finishes_there(
     host: ChromeBrowserHost,
 ) -> None:
-    update_state(host.state_file, lambda state: setattr(state, "profile_directory", "Profile 2"))
+    """A work sign-in moves to a new managed profile; losing it would sign the browser out."""
+    update_state(host.state_file, lambda state: setattr(state, "profile_directory", "Default"))
     outcomes: list[SetupOutcome] = []
-    setup = _setup(host, outcomes, "idle", abandon_after_s=0.5)
+    setup = _setup(host, outcomes, "switch_and_wait")
+
+    await setup.start("setup-1", "session-a")
+    await poll_until_async(lambda: (host.profile_dir / SWITCHED_MARKER).exists(), timeout_s=10)
+    await setup.cancel()
+
+    assert (await _finished(outcomes)).reason == REASON_CANCELLED
+    state = read_state(host.state_file)
+    assert state.setup.state == SETUP_IDLE
+    assert state.setup_completed_at is None
+    assert state.profile_directory == "Profile 1"
+    await poll_until_async(lambda: host.pid is not None, timeout_s=15)
+    assert "--profile-directory=Profile 1" in psutil.Process(host.pid).cmdline()
+
+    # The retry opens in that profile, where the sign-in now finishes on the done page.
+    retried: list[SetupOutcome] = []
+    await _setup(host, retried, "sign_in_in_place").start("setup-2", "session-a")
+    assert await _finished(retried) == SetupOutcome("setup-2", success=True, reason=None)
+    state = read_state(host.state_file)
+    assert (state.profile_directory, state.setup_completed_at is not None) == ("Profile 1", True)
+    await poll_until_async(lambda: host.pid is not None, timeout_s=15)
+
+
+async def test_a_setup_that_fails_on_an_error_still_keeps_the_profile_chrome_signed_in(
+    host: ChromeBrowserHost,
+) -> None:
+    update_state(host.state_file, lambda state: setattr(state, "profile_directory", "Default"))
+    outcomes: list[SetupOutcome] = []
+    # Chrome answers with an error while the setup looks for the new profile's window.
+    setup = _setup(host, outcomes, "switch_then_error", last_tab_grace_s=0.1)
 
     await setup.start("setup-1", "session-a")
 
-    assert (await _finished(outcomes)).reason == REASON_ABANDONED
+    assert (await _finished(outcomes)).reason == REASON_FAILED
     state = read_state(host.state_file)
-    assert state.setup.state == SETUP_FAILED
-    assert state.profile_directory == "Profile 2"
+    assert (state.profile_directory, state.setup_completed_at) == ("Profile 1", None)
+    await poll_until_async(lambda: host.pid is not None, timeout_s=15)
+    assert "--profile-directory=Profile 1" in psutil.Process(host.pid).cmdline()
+
+
+async def test_a_cancelled_setup_never_moves_to_another_signed_in_profile(
+    host: ChromeBrowserHost,
+) -> None:
+    """An older profile signed in elsewhere in the folder isn't what the window ended on."""
+    update_state(host.state_file, lambda state: setattr(state, "profile_directory", "Profile 2"))
+    info_cache = {"Default": {}, "Profile 1": {"gaia_id": "123"}, "Profile 2": {}}
+    (host.profile_dir / "Local State").write_text(
+        json.dumps({"profile": {"info_cache": info_cache, "last_used": "Profile 2"}}),
+        encoding="utf-8",
+    )
+    outcomes: list[SetupOutcome] = []
+    setup = _setup(host, outcomes, "idle")
+
+    await setup.start("setup-1", "session-a")
+    await poll_until_async(lambda: setup.child_pid is not None)
+    await setup.cancel()
+
+    assert (await _finished(outcomes)).reason == REASON_CANCELLED
+    assert read_state(host.state_file).profile_directory == "Profile 2"
+    await poll_until_async(lambda: host.pid is not None, timeout_s=15)
+    assert "--profile-directory=Profile 2" in psutil.Process(host.pid).cmdline()
+
+
+async def test_an_open_setup_window_waits_for_the_user_however_long_until_cancelled(
+    host: ChromeBrowserHost,
+) -> None:
+    """A sign-in, MFA and the work-profile prompt can take long with no page changing."""
+    update_state(host.state_file, lambda state: setattr(state, "profile_directory", "Profile 2"))
+    clock = _Clock()
+    outcomes: list[SetupOutcome] = []
+    # Its title keeps changing, which wakes the wait without the page changing.
+    setup = _setup(host, outcomes, "retitle", clock=clock)
+
+    await setup.start("setup-1", "session-a")
+    await poll_until_async(lambda: (host.profile_dir / RETITLED_MARKER).exists(), timeout_s=10)
+    window = psutil.Process(setup.child_pid)
+    clock.offset += 3600
+    # Long enough for several title changes to wake the wait past the old 10-minute limit.
+    await asyncio.sleep(1.0)  # custom-lint: disable=sleep-then-assert -- proves nothing ends it
+
+    assert outcomes == []
+    assert window.is_running() and window.status() != "zombie"
+    assert read_state(host.state_file).setup.state == SETUP_RUNNING
+    await setup.cancel()
+    assert (await _finished(outcomes)).reason == REASON_CANCELLED
+    # Nothing signed in: the next launch opens the profile it used before.
+    assert read_state(host.state_file).profile_directory == "Profile 2"
     await poll_until_async(lambda: host.pid is not None, timeout_s=15)
     assert "--profile-directory=Profile 2" in psutil.Process(host.pid).cmdline()
 
@@ -789,11 +871,24 @@ async def test_an_adopted_window_already_on_the_done_page_finishes_setup(
         events.append({"method": "Target.targetCreated", "params": {"targetInfo": done}})
     else:
         snapshots.append([done])
-    setup = _setup(_new_host(tmp_path), [], abandon_after_s=0.5, last_tab_grace_s=0.1)
+    setup = _setup(_new_host(tmp_path), [], last_tab_grace_s=0.1)
     cdp = _ScriptedCdp(snapshots, events)
 
     # No event follows the adoption, so only a check right after it can finish.
     assert await setup._follow(cdp, _SETTING, already_set_up=False) is None  # type: ignore[arg-type]
+
+
+async def test_a_window_gone_before_discovery_ends_setup_after_the_grace(tmp_path: Path) -> None:
+    """Chrome on macOS can outlive its last window, so the connection stays open and silent."""
+    setup = _setup(_new_host(tmp_path), [], last_tab_grace_s=0.1)
+    cdp = _ScriptedCdp([[], []], [])
+
+    reason = await asyncio.wait_for(
+        setup._follow(cdp, _SETTING, already_set_up=False),  # type: ignore[arg-type]
+        timeout=5,
+    )
+
+    assert reason == REASON_WINDOW_CLOSED
 
 
 async def test_a_stop_signal_during_setup_closes_the_setup_window(host: ChromeBrowserHost) -> None:

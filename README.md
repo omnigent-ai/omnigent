@@ -376,6 +376,11 @@ See the [native agy gateway guide](docs/native-agy-gateways.md) for compatibilit
 requirements, model and authentication behavior, troubleshooting, and smoke
 steps. These settings configure native agy; the Antigravity Python SDK retains
 its separate key/Vertex setup.
+
+When you answer agy's workspace trust prompt, Omnigent remembers that folder for
+later Antigravity sessions on this host. Run `omni agy --forget-trusted-folders`
+to forget Omnigent's record. This does not change agy's own settings or sessions
+already running.
 `omnigent opencode` requires OpenCode 2.0.x (`npm i -g @opencode/cli@2.0.32`).
 Its free models need no sign-in; run `opencode auth login` to add your own
 providers. See the [OpenCode harness guide](docs/opencode-native.md).
