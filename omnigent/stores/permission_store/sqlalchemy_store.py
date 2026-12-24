@@ -1030,7 +1030,9 @@ class SqlAlchemyPermissionStore(PermissionStore):
         user_id: str | None = None,
         after_user_ids: Mapping[str, str] | None = None,
     ) -> dict[str, list[SessionPermission]]:
-        """Return all grants for multiple sessions.  See base class for contract."""
+        """Return grants, applying ``conversation_id != root OR user_id > last``
+        for each bound in ``after_user_ids``. See base class for contract.
+        """
         if not conversation_ids:
             return {}
         with self._session("list_permissions_for_sessions") as session:

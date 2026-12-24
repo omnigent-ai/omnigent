@@ -2590,11 +2590,17 @@ class ConversationStore(ABC):
 
     @abstractmethod
     def get_session_owner_bounded(
-        self, conversation_id: str, *, cursor_viewer: str | None = None
+        self,
+        conversation_id: str,
+        *,
+        include_grants: bool = False,
+        cursor_viewer: str | None = None,
     ) -> BoundedSessionOwner:
         """Read bounded owner grants and an optional cursor decision using database collation.
 
-        An indeterminate cursor decision requires a point read beyond the prefix.
+        ``include_grants`` opts into an ordered snapshot and the optional
+        ``cursor_viewer`` decision. An indeterminate decision requires a point
+        read beyond the prefix. The default preserves the owner-only statement.
         """
         ...
 

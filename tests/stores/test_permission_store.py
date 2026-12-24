@@ -14,11 +14,17 @@ import re
 import uuid
 
 import pytest
-from sqlalchemy import event, insert, update
+from sqlalchemy import and_, event, insert, select, update
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import account_checks_scope
-from omnigent.db.db_models import SqlUser, SqlWorkflowShare, current_workspace_id, workspace_scope
+from omnigent.db.db_models import (
+    SqlSessionPermission,
+    SqlUser,
+    SqlWorkflowShare,
+    current_workspace_id,
+    workspace_scope,
+)
 from omnigent.entities import (
     ResolvedAccess,
     ScheduledTaskPermission,
@@ -1443,7 +1449,30 @@ def test_list_for_sessions_returns_grouped_grants(
         conversations = SqlAlchemyConversationStore(db_uri)
         for index in range(100):
             store.grant(f"Reader-{index:03}@example.com", conv_a, LEVEL_READ)
-        snapshot = conversations.get_session_owner_bounded(conv_a)
+        with recorded_statements(db_uri) as owner_statements:
+            conversations.get_session_owner_bounded(conv_a)
+        grants = (
+            select(SqlSessionPermission.user_id, SqlSessionPermission.level)
+            .where(SqlSessionPermission.workspace_id == current_workspace_id())
+            .where(SqlSessionPermission.conversation_id == conv_a)
+            .order_by(SqlSessionPermission.user_id)
+            .limit(101)
+            .subquery()
+        )
+        expected_owner_statement = select(
+            grants.c.user_id, grants.c.level, SqlUser.deleted_at
+        ).outerjoin(
+            SqlUser,
+            and_(
+                SqlUser.workspace_id == current_workspace_id(),
+                SqlUser.id == grants.c.user_id,
+            ),
+        )
+        owner_reads = [sql for sql in owner_statements if sql.lstrip().startswith("SELECT")]
+        assert owner_reads == [
+            str(expected_owner_statement.compile(dialect=store._engine.dialect))
+        ], owner_reads
+        snapshot = conversations.get_session_owner_bounded(conv_a, include_grants=True)
         assert not snapshot.complete and snapshot.grants is not None
         with recorded_statements(db_uri) as statements:
             remaining = store.list_for_sessions(
@@ -1467,7 +1496,9 @@ def test_list_for_sessions_returns_grouped_grants(
             "zz-reader@example.com",
             remaining[conv_a][0].user_id,
         ):
-            cursor_snapshot = conversations.get_session_owner_bounded(conv_a, cursor_viewer=viewer)
+            cursor_snapshot = conversations.get_session_owner_bounded(
+                conv_a, include_grants=True, cursor_viewer=viewer
+            )
             granted = store.get(viewer, conv_a) is not None
             with recorded_statements(db_uri) as cursor_reads:
                 if granted:

@@ -4052,7 +4052,7 @@ def register_core_routes(
             root_id = row.root_conversation_id
             if root_id not in owners:
                 owners[root_id] = conversation_store.get_session_owner_bounded(
-                    root_id, cursor_viewer=user_id
+                    root_id, include_grants=True, cursor_viewer=user_id
                 )
             owner = owners[root_id]
             return (
@@ -4075,7 +4075,7 @@ def register_core_routes(
                 for cursor_id in (after, before):
                     if cursor_id is not None and cursor_id not in owners:
                         owners[cursor_id] = conversation_store.get_session_owner_bounded(
-                            cursor_id, cursor_viewer=user_id
+                            cursor_id, include_grants=True, cursor_viewer=user_id
                         )
                 cursor_options["cursor_grants"] = owners
             page = conversation_store.list_conversations(

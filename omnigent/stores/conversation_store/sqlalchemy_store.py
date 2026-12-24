@@ -4455,21 +4455,25 @@ class SqlAlchemyConversationStore(ConversationStore):
         return owner.user_id if owner is not None else None
 
     def get_session_owner_bounded(
-        self, conversation_id: str, *, cursor_viewer: str | None = None
+        self,
+        conversation_id: str,
+        *,
+        include_grants: bool = False,
+        cursor_viewer: str | None = None,
     ) -> BoundedSessionOwner:
         from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_PUBLIC
 
         max_grants = 100
-        grants = (
-            select(
-                SqlSessionPermission.user_id,
-                SqlSessionPermission.level,
+        grants_query = select(SqlSessionPermission.user_id, SqlSessionPermission.level)
+        if include_grants:
+            grants_query = grants_query.add_columns(
                 (SqlSessionPermission.user_id == cursor_viewer).label("viewer_matches"),
                 (SqlSessionPermission.user_id >= cursor_viewer).label("viewer_reached")
                 if cursor_viewer is not None
                 else literal(False).label("viewer_reached"),
             )
-            .where(SqlSessionPermission.workspace_id == current_workspace_id())
+        grants = (
+            grants_query.where(SqlSessionPermission.workspace_id == current_workspace_id())
             .where(SqlSessionPermission.conversation_id == conversation_id)
             .order_by(SqlSessionPermission.user_id)
             .limit(max_grants + 1)
@@ -4477,23 +4481,27 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         query = (
             select(grants, SqlUser.deleted_at)
-            .outerjoin(
-                SqlUser,
-                and_(
-                    SqlUser.workspace_id == current_workspace_id(),
-                    SqlUser.id == grants.c.user_id,
-                ),
-            )
-            .order_by(grants.c.user_id)
+            if include_grants
+            else select(grants.c.user_id, grants.c.level, SqlUser.deleted_at)
+        ).outerjoin(
+            SqlUser,
+            and_(
+                SqlUser.workspace_id == current_workspace_id(),
+                SqlUser.id == grants.c.user_id,
+            ),
         )
+        if include_grants:
+            query = query.order_by(grants.c.user_id)
         with self._session("select_session_owner_bounded") as session:
             rows = session.execute(query).all()
-        snapshot = tuple(
-            SessionPermission(row.user_id, conversation_id, row.level) for row in rows
+        snapshot = (
+            tuple(SessionPermission(row.user_id, conversation_id, row.level) for row in rows)
+            if include_grants
+            else None
         )
         complete = len(rows) <= max_grants
         cursor_granted = None
-        if cursor_viewer is not None:
+        if include_grants and cursor_viewer is not None:
             if any(row.viewer_matches for row in rows):
                 cursor_granted = True
             elif complete or any(row.viewer_reached for row in rows):
@@ -4513,7 +4521,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             else None,
             complete=complete,
             grants=snapshot,
-            cursor_viewer=cursor_viewer,
+            cursor_viewer=cursor_viewer if include_grants else None,
             cursor_granted=cursor_granted,
         )
 
