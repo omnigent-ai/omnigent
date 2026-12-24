@@ -320,18 +320,22 @@ export function hostListStatsTargets(
 
 /**
  * The strongest review outcome: requested changes outrank approvals, which outrank waiting.
- * Approvals don't make a PR approved while GitHub's `reviewDecision` still requires review.
+ * Approvals make a PR approved only when GitHub's `reviewDecision` says so, or is absent.
  */
 export function pullRequestReviewStatus(
   reviewers: readonly PullRequestReviewer[] | undefined,
   reviewDecision?: string | null,
 ): PullRequestReviewStatus | undefined {
   if (!reviewers?.length) return undefined;
-  if (reviewers.some((reviewer) => reviewer.state === "CHANGES_REQUESTED")) {
+  if (
+    reviewDecision === "CHANGES_REQUESTED" ||
+    reviewers.some((reviewer) => reviewer.state === "CHANGES_REQUESTED")
+  ) {
     return "changes_requested";
   }
   const approved = reviewers.some((reviewer) => reviewer.state === "APPROVED");
-  if (approved && reviewDecision !== "REVIEW_REQUIRED") return "approved";
+  // Without a decision (no review rule, or an older host), approvals alone mean approved.
+  if (approved && (reviewDecision == null || reviewDecision === "APPROVED")) return "approved";
   if (reviewers.some((reviewer) => reviewer.state === "PENDING")) return "review_requested";
   return approved ? "review_required" : undefined;
 }

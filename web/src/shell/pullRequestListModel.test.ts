@@ -146,6 +146,10 @@ describe("pullRequestReviewStatus", () => {
       undefined,
     );
     expect(pullRequestReviewStatus([approval], "APPROVED")).toBe("approved");
+    // A re-requested reviewer shows as pending while their requested changes still block merging.
+    expect(
+      pullRequestReviewStatus([approval, reviewer("bo", "PENDING")], "CHANGES_REQUESTED"),
+    ).toBe("changes_requested");
     // No review rule applies, or the host predates the decision.
     expect(pullRequestReviewStatus([approval], null)).toBe("approved");
   });
