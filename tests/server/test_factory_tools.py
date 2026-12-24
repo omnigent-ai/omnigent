@@ -24,6 +24,7 @@ from omnigent.factory.identity_store import (
     SqlAlchemyProjectIdentityStore,
 )
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.role_agents import native_copy_id
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.tools import TOOLS, FactoryTools, _Call, _set_stages, parse_tool_arguments
 from omnigent.harnesses.claude_native.bridge import (
@@ -37,7 +38,16 @@ from omnigent.harnesses.pi_native.bridge import (
     write_extension_files,
 )
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, FACTORY_MCP_SERVICE, MCP_SELECTION_HEADER
+from omnigent.native.native_coding_agents import (
+    CLAUDE_NATIVE_AGENT_NAME,
+    CLAUDE_NATIVE_CODING_AGENT,
+    CODEX_NATIVE_AGENT_NAME,
+)
 from omnigent.planes.routes import iter_effective_routes
+from omnigent.planes.session_harness import (
+    resolve_continuation_harness,
+    resolve_session_harness,
+)
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -63,14 +73,19 @@ from tests.budgets import budget
 from tests.server.helpers import FakeSandboxLauncher, create_test_agent, session_create_request
 from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
 from tests.server.routes.test_factory_identity_sessions import (
+    AGENT_SPECS,
     ALICE,
     HEADERS,
     IDENTITY_AGENT_ID,
     NATIVE_AGENT_ID,
+    NATIVE_PARENT_AGENT_ID,
     PROJECT_AGENT_ID,
+    SDK_BYPASS_AGENT_ID,
     _agent_in,
     _message,
+    _online_host,
     _project_with_identity,
+    _project_without_agents,
     _start,
     _use_role_form,
     client_for,  # noqa: F401
@@ -1254,7 +1269,7 @@ async def test_starts_share_a_flight_while_replacement_waits_for_exclusive_use(
 
 
 @pytest.fixture
-def restart_case(client_for: Any, db_uri: str):  # noqa: F811
+def restart_case(client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch):  # noqa: F811
     """Real Factory stores/lifecycle; only runner HTTP and host frames are simulated."""
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
@@ -1272,13 +1287,36 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
         token: str | None = None,
         accounts: Any = None,
         unconfirmed_runner_status: str | None = None,
+        model: str | None = None,
+        harness: str | None = None,
+        agent_id: str | None = None,
+        automatic_copy: bool = False,
+        host_harnesses: dict[str, Any] | None = None,
     ):
         client = client_for("factory", auth_provider=auth, account_store=accounts)
         if token:
             client.headers["Authorization"] = f"Bearer {token}"
         _with_tools(client, db_uri)
         app = client._transport.app
-        project, role = await _project_with_identity(client, db_uri, factory_on=True)
+        if automatic_copy:
+            project, role = await _project_without_agents(client, db_uri)
+        else:
+            project, role = await _project_with_identity(client, db_uri, factory_on=True)
+        if model is not None or harness is not None or agent_id is not None:
+            identity = app.state.factory.identities.get_identity(project, role)
+            response = await client.patch(
+                f"/v1/projects/{project}/identities/{role}",
+                json={
+                    **({"agent_id": agent_id} if agent_id is not None else {}),
+                    "session_overrides": {
+                        **identity.session_overrides,
+                        **({"model": model} if model is not None else {}),
+                        **({"harness": harness} if harness is not None else {}),
+                    },
+                },
+                headers=HEADERS,
+            )
+            assert response.status_code == 200, response.text
         lead = _agent_in(db_uri, project)
         source_lead, _ = _session_of(lead)
         store = SqlAlchemyConversationStore(db_uri)
@@ -1287,7 +1325,18 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
         assert identities.set_active_session(
             project, LEAD_IDENTITY_UUID, source_lead, expected=None
         )
-        failed, started = await _call(client, lead, "identity_session", identity_id=role)
+        with monkeypatch.context() as launch_patches:
+            if automatic_copy:
+                host_id = _online_host(app, launch_patches)
+                if host_harnesses is not None:
+                    app.state.host_store.update_harness_readiness(host_id, host_harnesses)
+                    current_project = app.state.factory.project(project)
+                    SqlAlchemyProjectStore(db_uri).update(
+                        project,
+                        user_id=ALICE,
+                        config={**current_project.config, "host_id": host_id},
+                    )
+            failed, started = await _call(client, lead, "identity_session", identity_id=role)
         assert not failed, started
         source = started["session_id"]
         _share(db_uri, project, LEVEL_MANAGE)
@@ -1368,7 +1417,16 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
                 transport=httpx.MockTransport(handle), base_url="http://runner"
             ) as runner,
         ):
-            register_test_runner(app, _RUNNER_ID, harnesses=["claude-sdk"], owner=ALICE)
+            register_test_runner(
+                app,
+                _RUNNER_ID,
+                harnesses=[
+                    "claude-sdk",
+                    "claude-native",
+                    *([harness] if harness else []),
+                ],
+                owner=ALICE,
+            )
             app.state.runner_router._clients[_RUNNER_ID] = runner
             try:
                 yield case
@@ -1393,7 +1451,7 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
 
 @pytest.mark.parametrize("asker_level", [LEVEL_EDIT, LEVEL_MANAGE], ids=["editor", "manager"])
 async def test_restart_preserves_work_and_owner_before_archiving(
-    restart_case, db_uri: str, asker_level: int
+    restart_case, db_uri: str, asker_level: int, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Editor and Manager asks keep the Lead's owner authority through real Stop/fork."""
     from omnigent.factory.identity_sessions import _identity_lifecycle_lock
@@ -1422,6 +1480,8 @@ async def test_restart_preserves_work_and_owner_before_archiving(
             await resume.wait()
 
         case.on_stop = stop
+        caplog.set_level("INFO")
+        caplog.clear()
         replacing = asyncio.create_task(case.replace())
         await poll_until_async(
             lambda: stopped.is_set() or replacing.done(), timeout_s=5, interval_s=0.01
@@ -1475,10 +1535,402 @@ async def test_restart_preserves_work_and_owner_before_archiving(
         )
         paths = [path for path, _ in case.wire]
         assert paths.index(f"/v1/sessions/{old.id}/events") < paths.index("/v1/sessions")
+        # The restart reports its successor once; the Start that waited for it resumes it.
+        assert sorted(
+            (record.event_name, getattr(record, "session_id", None))
+            for record in caplog.records
+            if getattr(record, "event_name", "").startswith("factory_role_session_")
+        ) == [
+            ("factory_role_session_resumed", successor.id),
+            ("factory_role_session_started", successor.id),
+        ]
+        caplog.clear()
         failed, error = await case.replace()
         assert (
             failed and "current session ID" in error and case.ids() - case.before == {successor.id}
         )
+        # A refused restart never reports the caller's unvalidated session id.
+        [record] = [
+            record
+            for record in caplog.records
+            if getattr(record, "event_name", "").startswith("factory_role_session_")
+        ]
+        assert record.event_name == "factory_role_session_start_failed"
+        assert getattr(record, "session_id", None) is None
+
+
+@pytest.mark.parametrize(
+    "model_source",
+    [
+        "role",
+        "role-null",
+        "project",
+        "inherit",
+        "harness-change",
+        "automatic-copy",
+        "managed-automatic",
+        "legacy-wrapper",
+        "own-claude-codex-project",
+        "own-claude-saved-codex",
+    ],
+)
+async def test_restart_uses_current_model(
+    restart_case, model_source: str, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    managed = model_source == "managed-automatic"
+    if model_source == "legacy-wrapper":
+        monkeypatch.delitem(AGENT_SPECS, NATIVE_AGENT_ID)
+        monkeypatch.setitem(
+            AGENT_SPECS,
+            IDENTITY_AGENT_ID,
+            (CLAUDE_NATIVE_AGENT_NAME, "harness: claude-sdk\n    permission_mode: default"),
+        )
+    own_claude = model_source.startswith("own-claude")
+    if model_source == "automatic-copy" or own_claude:
+        codex_agent_id = uuid.uuid4().hex
+        monkeypatch.setitem(
+            AGENT_SPECS,
+            codex_agent_id,
+            ("example-codex-agent", "harness: codex-native\n    permission_mode: read-only"),
+        )
+    if managed:
+        monkeypatch.setitem(
+            AGENT_SPECS,
+            uuid.uuid4().hex,
+            (CODEX_NATIVE_AGENT_NAME, "harness: codex-native\n    permission_mode: read-only"),
+        )
+    async with restart_case(
+        model="example-model-b" if model_source.startswith("role") else None,
+        harness="claude-native" if model_source == "harness-change" else None,
+        agent_id=NATIVE_PARENT_AGENT_ID if own_claude else None,
+        automatic_copy=model_source == "automatic-copy" or managed,
+        host_harnesses={"claude-native": False, "codex-native": True} if managed else None,
+    ) as case:
+        if model_source.startswith("role"):
+            assert case.store.get_conversation(case.source).model_override == "example-model-b"
+        unset_source_model = model_source in {"role-null", "own-claude-codex-project"}
+        case.store.update_conversation(
+            case.source,
+            model_override=None if unset_source_model else "example-model-b",
+            _unset_model_override=unset_source_model,
+        )
+        if own_claude:
+            project = case.app.state.factory.project(case.project)
+            response = await case.client.patch(
+                f"/v1/projects/{case.project}",
+                json={
+                    "config": {
+                        **project.config,
+                        "agent_id": codex_agent_id,
+                        "model": "example-project-model",
+                        **(
+                            {"harness": "codex-native"}
+                            if model_source == "own-claude-saved-codex"
+                            else {}
+                        ),
+                    }
+                },
+                headers=HEADERS,
+            )
+            assert response.status_code == 200, response.text
+        if model_source == "legacy-wrapper":
+            source = case.store.get_conversation(case.source)
+            assert source.harness_override is None
+            assert source.labels["omnigent.wrapper"] == CLAUDE_NATIVE_CODING_AGENT.wrapper_label
+        if managed:
+            source = case.store.get_conversation(case.source)
+            assert source.agent_id == native_copy_id(
+                case.project, case.role, CODEX_NATIVE_AGENT_NAME
+            )
+            fake = _configure_managed_project(case, db_uri)
+            response = await case.client.patch(
+                f"/v1/projects/{case.project}",
+                json={"config": {"host_id": "__sandbox__", "host_type": "managed"}},
+                headers=HEADERS,
+            )
+            assert response.status_code == 200, response.text
+            hosts = case.app.state.host_store
+            hosts.bind_sandbox(
+                source.host_id, provider=fake.provider, sandbox_id="example-sandbox"
+            )
+            hosts.update_harness_readiness(
+                source.host_id, {"claude-native": False, "codex-native": True}
+            )
+            case.store.set_host_id(
+                _session_of(case.lead)[0], source.host_id, source.workspace, source.git_branch
+            )
+            identities = case.app.state.factory.identities
+            router = identities.create_identity(
+                case.project, actor_user_id=ALICE, name="Coordinator", agent_id=IDENTITY_AGENT_ID
+            )
+            SqlAlchemyFactorySettingsStore(db_uri).update(
+                case.project, actor_user_id=ALICE, changes={ROUTER_SETTING: router.id}
+            )
+            router_session_id = _session_of(case.lead)[0]
+            case.store.set_labels(router_session_id, {PROJECT_IDENTITY_LABEL_KEY: router.id})
+            assert identities.set_active_session(
+                case.project, router.id, router_session_id, expected=None
+            )
+        if model_source == "automatic-copy":
+            source = case.store.get_conversation(case.source)
+            assert source.agent_id == native_copy_id(
+                case.project, case.role, CLAUDE_NATIVE_AGENT_NAME
+            )
+            assert source.harness_override is None
+            # The newly selected project default is distinct from the retained source copy.
+            project = case.app.state.factory.project(case.project)
+            response = await case.client.patch(
+                f"/v1/projects/{case.project}",
+                json={"config": {**project.config, "agent_id": codex_agent_id}},
+                headers=HEADERS,
+            )
+            assert response.status_code == 200, response.text
+        if model_source in {"harness-change", "automatic-copy"}:
+            identities = case.app.state.factory.identities
+            identity = identities.get_identity(case.project, case.role)
+            identities.update_identity(
+                case.project,
+                case.role,
+                actor_user_id=ALICE,
+                session_overrides={
+                    **identity.session_overrides,
+                    **({"harness": "codex"} if model_source == "harness-change" else {}),
+                    "model": "example-codex-model",
+                },
+            )
+        elif (
+            model_source.startswith("role")
+            or model_source in {"legacy-wrapper", "own-claude-saved-codex"}
+            or managed
+        ):
+            identity = case.app.state.factory.identities.get_identity(case.project, case.role)
+            response = await case.client.patch(
+                f"/v1/projects/{case.project}/identities/{case.role}",
+                json={
+                    "session_overrides": {
+                        **identity.session_overrides,
+                        "model": "example-model-c",
+                        **(
+                            {"harness": "claude-native"}
+                            if model_source == "legacy-wrapper"
+                            else {}
+                        ),
+                    }
+                },
+                headers=HEADERS,
+            )
+            assert response.status_code == 200, response.text
+        elif model_source == "project":
+            response = await case.client.patch(
+                f"/v1/projects/{case.project}/factory/session-defaults",
+                json={
+                    "model": "example-model-c",
+                    "expected": {"model": None, "effort": None},
+                },
+                headers=HEADERS,
+            )
+            assert response.status_code == 200, response.text
+
+            ordinary = await case.client.post(
+                "/v1/sessions",
+                json={
+                    "agent_id": IDENTITY_AGENT_ID,
+                    "project_id": case.project,
+                    "model_override": "example-model-b",
+                },
+                headers=HEADERS,
+            )
+            assert ordinary.status_code == 201, ordinary.text
+            fork = await case.client.post(
+                f"/v1/sessions/{ordinary.json()['id']}/fork", json={}, headers=HEADERS
+            )
+            assert fork.status_code == 201, fork.text
+            assert fork.json()["model_override"] == "example-model-b"
+
+        launch_statements: list[str] = []
+        if managed:
+            replace_session = case.app.state.role_session_replace
+
+            async def record_launch_resolution(*args: Any, **kwargs: Any) -> Any:
+                resolve_launch = args[-1]
+
+                async def resolve_with_recording(source: Any) -> Any:
+                    start = len(statements)
+                    try:
+                        return await resolve_launch(source)
+                    finally:
+                        launch_statements.extend(statements[start:])
+
+                return await replace_session(*args[:-1], resolve_with_recording, **kwargs)
+
+            monkeypatch.setattr(case.app.state, "role_session_replace", record_launch_resolution)
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            failed, result = await case.replace()
+        assert not failed, result
+        successor = case.store.get_conversation(result["session_id"])
+        expected_model = (
+            None
+            if model_source == "own-claude-codex-project"
+            else "example-model-b"
+            if model_source in {"inherit", "harness-change", "automatic-copy"}
+            else "example-model-c"
+        )
+        assert successor.model_override == expected_model
+        if managed:
+            assert successor.agent_id == source.agent_id
+            assert resolve_continuation_harness(successor) == "codex-native"
+            launch_row_reads = (
+                sum("FROM project_identities" in sql for sql in launch_statements),
+                sum("FROM conversations" in sql for sql in launch_statements),
+            )
+            # The agent copy still resolves its own root session, without rereading the router.
+            assert launch_row_reads == (0, 1), launch_statements
+        if model_source == "legacy-wrapper":
+            assert successor.agent_id == source.agent_id
+            assert successor.harness_override is None
+            assert resolve_continuation_harness(successor) == "claude-native"
+        if model_source in {"harness-change", "automatic-copy"}:
+            source = case.store.get_conversation(case.source)
+            assert successor.agent_id == source.agent_id
+            assert successor.harness_override == source.harness_override
+            assert (
+                resolve_session_harness(
+                    successor,
+                    agent_store=case.app.state.factory.agent_store,
+                    agent_cache=case.app.state.factory.agent_cache,
+                )
+                == "claude-native"
+            )
+
+
+@pytest.mark.parametrize("change", ["approval", "role-model"])
+async def test_restart_rechecks_launch_after_claim(restart_case, change: str) -> None:
+    from omnigent.factory.identity_sessions import _identity_lifecycle_lock
+    from omnigent.host.frames import HostStopRunnerFrame
+
+    async with restart_case(model="example-model-b") as case:
+        agents = case.app.state.agent_store
+        source = case.store.get_conversation(case.source)
+        lifecycle = _identity_lifecycle_lock(case.project, case.role)
+        async with lifecycle.start():
+            replacing = asyncio.create_task(case.replace())
+            await poll_until_async(lifecycle._exclusive.locked, timeout_s=5, interval_s=0.01)
+            if change == "approval":
+                unsafe_bundle = agents.get(SDK_BYPASS_AGENT_ID).bundle_location
+                agents.update(source.agent_id, unsafe_bundle)
+            else:
+                identity = case.app.state.factory.identities.get_identity(case.project, case.role)
+                response = await case.client.patch(
+                    f"/v1/projects/{case.project}/identities/{case.role}",
+                    json={
+                        "session_overrides": {
+                            **identity.session_overrides,
+                            "model": "example-model-c",
+                        }
+                    },
+                    headers=HEADERS,
+                )
+                assert response.status_code == 200, response.text
+        failed, result = await replacing
+        if change == "approval":
+            assert failed and "skipping approval" in result, result
+            assert not any(isinstance(frame, HostStopRunnerFrame) for frame in case.host_frames)
+            assert case.store.get_conversation(case.source).live_status == "running"
+            assert case.ids() == case.before
+        else:
+            assert not failed, result
+            successor = case.store.get_conversation(result["session_id"])
+            assert successor.model_override == "example-model-c"
+
+
+async def test_restart_preserves_source_on_named_acp_agent_reassignment(
+    restart_case, monkeypatch: pytest.MonkeyPatch, tmp_path, db_uri: str
+) -> None:
+    import sqlalchemy as sa
+
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.models.model_catalog import validate_acp_model
+    from tests._helpers.providers import isolate_provider_resolution
+
+    config_home = isolate_provider_resolution(monkeypatch, tmp_path / "providers")
+    providers = {
+        name: {
+            "kind": "gateway",
+            "openai": {
+                "base_url": "https://gateway.example.com/v1",
+                "api_key": "example-key",
+                "models": {
+                    "default": f"example-{name}-model",
+                    "alternate": f"example-{name}-alternate",
+                },
+            },
+        }
+        for name in ("first", "second")
+    }
+    (config_home / "config.yaml").write_text(json.dumps({"providers": providers}))
+    first_agent_id = uuid.uuid4().hex
+    second_agent_id = uuid.uuid4().hex
+    for agent_id, name in ((first_agent_id, "first"), (second_agent_id, "second")):
+        monkeypatch.setitem(
+            AGENT_SPECS,
+            agent_id,
+            (
+                f"{name}-agent",
+                f"harness: acp:{name}\n  auth:\n    type: provider\n    name: {name}",
+            ),
+        )
+    async with restart_case(model="example-first-model", agent_id=first_agent_id) as case:
+        source = case.store.get_conversation(case.source)
+        assert source.harness_override is None
+        factory = case.app.state.factory
+        for agent_id, name in ((source.agent_id, "first"), (second_agent_id, "second")):
+            agent = factory.agent_store.get(agent_id)
+            spec = factory.agent_cache.load_spec(agent.id, agent.bundle_location)
+            assert spec.executor.config["harness"] == f"acp:{name}"
+            validate_acp_model(spec, f"example-{name}-model")
+            if name == "first":
+                with pytest.raises(OmnigentError, match="configured model list"):
+                    validate_acp_model(spec, "example-second-model")
+        identity = factory.identities.get_identity(case.project, case.role)
+        factory.identities.update_identity(
+            case.project,
+            case.role,
+            actor_user_id=ALICE,
+            agent_id=second_agent_id,
+            session_overrides={**identity.session_overrides, "model": "example-second-model"},
+        )
+        source_reads: list[str] = []
+        source_agent_key = uuid.UUID(source.agent_id).bytes
+        stopped = False
+
+        def record_source_read(_connection, _cursor, statement, parameters, *_args):
+            if not stopped and "FROM agents" in statement and source_agent_key in parameters:
+                source_reads.append(statement)
+
+        stop_session = case.app.state.role_session_stop
+
+        async def record_stop(*args: Any, **kwargs: Any) -> Any:
+            nonlocal stopped
+            stopped = True
+            return await stop_session(*args, **kwargs)
+
+        monkeypatch.setattr(case.app.state, "role_session_stop", record_stop)
+        engine = get_or_create_engine(db_uri)
+        sa.event.listen(engine, "before_cursor_execute", record_source_read)
+        try:
+            failed, result = await case.replace()
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", record_source_read)
+        assert not failed, result
+        successor = case.store.get_conversation(result["session_id"])
+        assert (successor.agent_id, successor.harness_override, successor.model_override) == (
+            source.agent_id,
+            source.harness_override,
+            source.model_override,
+        )
+        assert stopped
+        print(f"Reassigned role: {len(source_reads)} source-agent reads before Stop")
+        assert len(source_reads) == 1, source_reads
 
 
 def _configure_managed_project(case: Any, db_uri: str) -> FakeSandboxLauncher:
@@ -1505,7 +1957,7 @@ def _configure_managed_project(case: Any, db_uri: str) -> FakeSandboxLauncher:
     return fake
 
 
-@pytest.mark.parametrize("state", ["pending", "failed"])
+@pytest.mark.parametrize("state", ["pending", "failed", "inflight-only", "startup-only"])
 async def test_restart_before_managed_role_binds(
     restart_case, db_uri: str, monkeypatch: pytest.MonkeyPatch, state: str
 ) -> None:
@@ -1567,7 +2019,14 @@ async def test_restart_before_managed_role_binds(
                     await asyncio.wait_for(launches[1], timeout=5)
                     next_launch.clear()
             labels = case.store.get_conversation(source).labels
-            assert labels[STARTUP_LABEL] == state
+            assert labels[STARTUP_LABEL] == ("failed" if state == "failed" else "pending")
+            if state == "inflight-only":
+                case.store.delete_label(source, STARTUP_LABEL)
+            elif state == "startup-only":
+                # A different replica has the persisted startup label but no local launch.
+                monkeypatch.setattr(
+                    case.app.state, "managed_launches", managed_hosts.ManagedLaunchTracker()
+                )
             assert not launches[0].done()
             failed, result = await asyncio.wait_for(
                 _call(
@@ -1606,6 +2065,7 @@ async def test_restart_before_managed_role_binds(
             assert old.labels[STARTUP_LABEL] == "failed"
             assert old.labels[STARTUP_SETTLED_BY_LABEL] == labels[STARTUP_SETTLED_BY_LABEL]
         else:
+            # Archiving the replaced session withdraws its startup unless it failed.
             assert old.labels[STARTUP_LABEL] == STARTUP_WITHDRAWN
 
 
@@ -1928,7 +2388,9 @@ async def test_restart_reports_failure_without_partial_successor(
 
 
 @pytest.mark.parametrize("binding", ["bound", "unbound"])
-async def test_cancelled_restart_finishes_once(restart_case, db_uri: str, binding: str) -> None:
+async def test_cancelled_restart_finishes_once(
+    restart_case, db_uri: str, binding: str, caplog: pytest.LogCaptureFixture
+) -> None:
     """A cancelled caller cannot abandon replacement or make a stale retry replace it again."""
     import threading
 
@@ -1940,6 +2402,8 @@ async def test_cancelled_restart_finishes_once(restart_case, db_uri: str, bindin
 
     async with restart_case() as case:
         before = routes_core._unattended_work.copy()
+        caplog.set_level("INFO")
+        caplog.clear()
         fake = None
         if binding == "unbound":
             fake = _configure_managed_project(case, db_uri)
@@ -1984,6 +2448,12 @@ async def test_cancelled_restart_finishes_once(restart_case, db_uri: str, bindin
             case.project, case.role
         ).active_session_id
         assert case.ids() - case.before == {active} and active != case.source
+        # The restart outlives its cancelled caller and reports its replacement once.
+        assert [
+            (record.event_name, record.session_id)
+            for record in caplog.records
+            if getattr(record, "event_name", "").startswith("factory_role_session_")
+        ] == [("factory_role_session_started", active)]
         if fake is not None:
             launch = case.app.state.managed_launches.get(active)
             if launch is not None:
