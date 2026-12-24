@@ -44,6 +44,7 @@ from omnigent.harnesses.opencode_native.bridge import (
 )
 from omnigent.harnesses.opencode_native.client import OpenCodeClientError
 from omnigent.onboarding.opencode_auth import OpenCodeApiKey
+from tests._helpers.native_bridge import write_dead_owner_marker
 
 
 @pytest.fixture

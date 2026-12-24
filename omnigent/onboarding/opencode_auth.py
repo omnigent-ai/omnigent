@@ -123,7 +123,7 @@ def _v2_credential_rows(db_path: Path | None) -> list[tuple[str, str, object]]:
         # Lazy import: some Python builds lack ``_sqlite3``.
         import sqlite3
     except ImportError:
-        return {}
+        return []
     try:
         conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
     except sqlite3.Error:
