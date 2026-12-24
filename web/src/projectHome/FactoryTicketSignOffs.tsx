@@ -89,7 +89,7 @@ export function FactoryTicketSignOffs({
       <>
         {renderAsk?.()}
         <p role="status" className="text-sm text-muted-foreground">
-          Loading sign-offs…
+          Loading approvals…
         </p>
       </>
     );
@@ -105,9 +105,9 @@ export function FactoryTicketSignOffs({
     <>
       {query.isError ? (
         <div role="alert">
-          <p>Sign-offs unavailable. {writeErrorMessage(query.error)}</p>
+          <p>Approvals unavailable. {writeErrorMessage(query.error)}</p>
           <Button type="button" size="sm" variant="outline" onClick={() => void query.refetch()}>
-            Reload sign-offs
+            Reload approvals
           </Button>
         </div>
       ) : data?.approvals ? (
@@ -245,7 +245,7 @@ export function FactoryTicketSignOffs({
       )}
       {approve.isSuccess && (
         <p role="status">
-          {approve.variables?.withdraw ? "Approval withdrawn." : "Sign-off recorded."}
+          {approve.variables?.withdraw ? "Approval withdrawn." : "Approval recorded."}
         </p>
       )}
       {approve.isError && (
@@ -261,7 +261,7 @@ export function FactoryTicketSignOffs({
     if (renderAsk) return renderAsk(body, hasSignableApproval);
     return (
       <TicketAttentionCard
-        title={hasSignableApproval ? "Your sign-off is needed" : "Sign-offs are needed"}
+        title={hasSignableApproval ? "Your approval is needed" : "Approvals are needed"}
         className="text-sm"
       >
         {body}
@@ -271,11 +271,8 @@ export function FactoryTicketSignOffs({
   return (
     <>
       {renderAsk?.()}
-      <section
-        aria-label={data?.approvals ? "Approvals" : "Formal sign-offs"}
-        className="flex flex-col gap-2 rounded-md border p-3 text-sm"
-      >
-        <p className="font-medium">{data?.approvals ? "Approvals" : "Sign-offs"}</p>
+      <section aria-label="Approvals" className="flex flex-col gap-2 rounded-md border p-3 text-sm">
+        <p className="font-medium">Approvals</p>
         {body}
       </section>
     </>

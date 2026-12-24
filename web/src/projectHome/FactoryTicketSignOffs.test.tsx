@@ -138,7 +138,7 @@ it.each([
         unavailable_reason: null,
       },
     ],
-    title: "Your sign-off is needed",
+    title: "Your approval is needed",
     canSign: true,
   },
   {
@@ -173,10 +173,10 @@ it.each([
         unavailable_reason: null,
       },
     ],
-    title: "Sign-offs are needed",
+    title: "Approvals are needed",
     canSign: false,
   },
-  { name: "stored commits only", pending: [], title: "Formal sign-offs", canSign: false },
+  { name: "stored commits only", pending: [], title: "Approvals", canSign: false },
 ])("shows pending-only legacy responses with $name", async ({ pending, title, canSign }) => {
   const writes: unknown[] = [];
   setup((method, body) => {
@@ -198,7 +198,7 @@ it.each([
   expect(screen.queryByRole("textbox")).toBeNull();
   if (canSign) {
     fireEvent.click(within(region).getByRole("button", { name: "Give risk-ok" }));
-    expect(await screen.findByText("Sign-off recorded.")).toBeVisible();
+    expect(await screen.findByText("Approval recorded.")).toBeVisible();
     expect(writes).toEqual([{ key: "risk-ok", snapshot: initial.snapshot }]);
     expect(screen.queryByRole("button")).toBeNull();
   } else {
@@ -211,7 +211,7 @@ it.each([
 // The current server's shape: each pending row is also its approvals row.
 const approval = { ...requirement, name: "Risk approval", stages: [], applies: true };
 it.each([
-  ["an eligible viewer", approval, "Your sign-off is needed"],
+  ["an eligible viewer", approval, "Your approval is needed"],
   [
     "a viewer without the action",
     {
@@ -220,7 +220,7 @@ it.each([
       action: null,
       unavailable_reason: "Only the project owner or a Manager can add risk-ok",
     },
-    "Sign-offs are needed",
+    "Approvals are needed",
   ],
 ])("highlights current-server approvals for %s", async (_case, row, title) => {
   const writes: unknown[] = [];
@@ -245,7 +245,7 @@ it.each([
   }
   fireEvent.click(within(card).getByRole("button", { name: "Approve Risk approval" }));
   const plain = await screen.findByRole("region", { name: "Approvals" });
-  expect(plain).toHaveTextContent("Sign-off recorded.");
+  expect(plain).toHaveTextContent("Approval recorded.");
   expect(screen.queryByRole("button")).toBeNull();
   expect(writes).toEqual([{ key: "risk-ok", snapshot: initial.snapshot }]);
 });
@@ -272,26 +272,32 @@ it("highlights a named approver outside the ask's responders and retains read-er
           },
         ];
   }, true);
-  const card = await screen.findByRole("region", { name: "Your sign-off is needed" });
+  expect(screen.getByRole("status")).toHaveTextContent("Loading approvals");
+  expect(
+    screen.queryByRole("region", {
+      name: /^(Approvals|Your approval is needed)$/,
+    }),
+  ).toBeNull();
+  const card = await screen.findByRole("region", { name: "Your approval is needed" });
   const approve = await within(card).findByRole("button", { name: "Approve Risk approval" });
   expect(card).toHaveAttribute("data-testid", "factory-ticket-decision");
   expect(approve).toBeEnabled();
   expect(screen.getAllByRole("region")).toHaveLength(1);
   expect(card).toHaveTextContent("Please review the release risk.");
   fireEvent.click(approve);
-  await within(card).findByText("Sign-off recorded.");
+  await within(card).findByText("Approval recorded.");
   expect(writes).toEqual([{ key: "risk-ok", snapshot: initial.snapshot }]);
   unavailable = true;
   await client.invalidateQueries({ queryKey: factoryKeys.ticket("project", "ticket") });
-  expect(await screen.findByRole("alert")).toHaveTextContent("Sign-offs unavailable");
-  expect(screen.getByRole("region", { name: "Sign-off · Waiting on Pat" })).toHaveTextContent(
+  expect(await screen.findByRole("alert")).toHaveTextContent("Approvals unavailable");
+  expect(screen.getByRole("region", { name: "Waiting for approval from Pat" })).toHaveTextContent(
     "Please review the release risk.",
   );
   expect(screen.getByRole("region", { name: "Approvals" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "Approve Risk approval" })).toBeNull();
   unavailable = false;
-  fireEvent.click(screen.getByRole("button", { name: "Reload sign-offs" }));
-  expect(await screen.findByRole("region", { name: "Your sign-off is needed" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Reload approvals" }));
+  expect(await screen.findByRole("region", { name: "Your approval is needed" })).toBeVisible();
 });
 
 it("keeps the ask's audience title when pending approvals are not signable", async () => {
@@ -303,10 +309,10 @@ it("keeps the ask's audience title when pending approvals are not signable", asy
     approvers: { roles: [], members: ["pat@example.test"] },
   };
   setup(() => [200, { ...initial, pending: [row], approvals: [row] }], true);
-  const card = await screen.findByRole("region", { name: "Sign-off · Waiting on Pat" });
+  const card = await screen.findByRole("region", { name: "Waiting for approval from Pat" });
   await within(card).findByText("Risk approval");
   expect(card).toHaveAttribute("data-testid", "factory-ticket-waiting");
-  expect(screen.queryByRole("region", { name: "Your sign-off is needed" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "Your approval is needed" })).toBeNull();
   expect(within(card).queryByRole("button", { name: "Approve Risk approval" })).toBeNull();
 });
 
@@ -349,9 +355,9 @@ it.each([
     expect(screen.queryByRole("button", { name: "Approve Risk approval" })).toBeNull(),
   );
   const region = screen.getByRole("region", {
-    name: remaining.length ? "Your sign-off is needed" : "Approvals",
+    name: remaining.length ? "Your approval is needed" : "Approvals",
   });
-  expect(region).toHaveTextContent("Sign-off recorded.");
+  expect(region).toHaveTextContent("Approval recorded.");
   expect(region).toHaveTextContent("Current head unverified");
   expect(within(region).getByText("Technical review").parentElement).toHaveTextContent(
     "Commit recorded",
@@ -392,7 +398,7 @@ it("refetches a 409 and requires a new human decision with the new snapshot", as
   expect(submissions).toEqual([{ key: "risk-ok", snapshot: initial.snapshot }]);
   expect(requests).toEqual(["GET", "POST", "GET"]);
   fireEvent.click(screen.getByRole("button", { name: "Approve Risk approval" }));
-  expect(await screen.findByText("Sign-off recorded.")).toBeVisible();
+  expect(await screen.findByText("Approval recorded.")).toBeVisible();
   await waitFor(() =>
     expect(screen.queryByRole("button", { name: "Approve Risk approval" })).toBeNull(),
   );
@@ -475,7 +481,7 @@ it("requires the full reviewed commit for a delegated technical approval", async
     target: { value: sha },
   });
   fireEvent.click(button);
-  await screen.findByText("Sign-off recorded.");
+  await screen.findByText("Approval recorded.");
   expect(writes).toEqual([{ key: "approved", sha, snapshot: initial.snapshot }]);
 });
 
