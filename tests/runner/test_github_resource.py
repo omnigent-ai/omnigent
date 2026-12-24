@@ -23,7 +23,7 @@ import pytest
 
 from omnigent.errors import OmnigentError
 from omnigent.git_providers import load_facet
-from omnigent.runner import github_resource, pr_resource
+from omnigent.runner import gh_call_tally, github_resource, pr_resource
 from omnigent.runner.github_resource import (
     _summarize_checks,
     github_changed_files,
@@ -516,6 +516,8 @@ def test_github_info_no_pr_runs_commit_lookup_and_repo_probe_side_by_side(
     Each call waits at a two-party barrier, so the read finishes only when they run at
     once: run one after another, the first would time out at the barrier.
     """
+    # One SHA, so exactly two calls meet at the barrier.
+    monkeypatch.setattr(github_resource, "_head_commit_shas", lambda _root: ["tip"])
     overlap = threading.Barrier(2, timeout=5)
     calls: list[tuple[str, ...]] = []
 
@@ -596,17 +598,20 @@ def test_resolve_pr_via_commit_looks_up_every_sha_at_once_and_keeps_sha_order(
     monkeypatch.setattr(github_resource, "_commit_lookup_repo", lambda _root: "acme/repo")
     monkeypatch.setattr(github_resource, "_head_commit_shas", lambda _root: ["pushed", "head"])
     overlap = threading.Barrier(2, timeout=5)
+    head_answered = threading.Event()
     numbers = {"pushed": 1, "head": 2}
 
     def fake_gh(
         argv: Sequence[str], *, cwd: str, token: str | None = None
     ) -> tuple[int, str, str]:
         sha = argv[1].split("/commits/")[1].removesuffix("/pulls")
-        # HEAD answers first, so a first-answer-wins bug would pick its PR.
-        if sha == "pushed":
-            time.sleep(0.05)
         overlap.wait()
         row = {"number": numbers[sha], "state": "open", "base": {"repo": {"full_name": "a/b"}}}
+        # HEAD answers first, so a first-answer-wins bug would pick its PR.
+        if sha == "head":
+            head_answered.set()
+        else:
+            assert head_answered.wait(timeout=5)
         return (0, json.dumps([row]), "")
 
     monkeypatch.setattr(github_resource, "_gh", fake_gh)
@@ -646,6 +651,67 @@ def test_side_by_side_reports_a_deadline_cut_in_a_worker_and_keeps_order() -> No
     with github_resource._gh_deadline_scope(time.monotonic() + 60):
         assert github_resource._side_by_side([lambda: "a", lambda: "b"]) == ["a", "b"]
         assert github_resource._gh_timed_out.get() is False
+
+
+def test_side_by_side_raises_after_every_call_and_still_reports_the_deadline() -> None:
+    """One call raising doesn't hide a sibling's deadline cut, and the error still propagates."""
+    both_started = threading.Barrier(2, timeout=5)
+    finished: list[str] = []
+
+    def fails() -> str:
+        both_started.wait()
+        raise RuntimeError("boom")
+
+    def cut_short() -> str:
+        both_started.wait()
+        github_resource._gh_timed_out.set(True)
+        finished.append("cut")
+        return "cut"
+
+    with github_resource._gh_deadline_scope(time.monotonic() + 60):
+        with pytest.raises(RuntimeError, match="boom"):
+            github_resource._side_by_side([fails, cut_short])
+        assert github_resource._gh_timed_out.get() is True
+    assert finished == ["cut"]
+
+
+def test_github_info_no_pr_tally_names_the_same_callers_as_sequential_reads(
+    remote_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``OMNIGENT_GH_CALL_TALLY`` names calls run on worker threads after the thread's callers.
+
+    The keys are those the sequential no-PR read produced before its calls overlapped.
+    """
+    tally = gh_call_tally.GhCallTally(clock=lambda: 0.0)
+    monkeypatch.setattr(gh_call_tally, "TALLY", tally)
+    monkeypatch.setenv(gh_call_tally.TALLY_ENV, "1")
+    monkeypatch.setattr(github_resource, "_head_commit_shas", lambda _root: ["a", "b"])
+    monkeypatch.setattr(github_resource.shutil, "which", lambda _name: "/usr/bin/gh")
+    monkeypatch.setattr(github_resource, "_account_token_for", lambda _root: None)
+    run_for_real = github_resource._run
+
+    def run(
+        argv: list[str], *, cwd: str, timeout: float, env: dict[str, str] | None = None
+    ) -> tuple[int | None, str, str]:
+        if argv[0] != "gh":
+            return run_for_real(argv, cwd=cwd, timeout=timeout, env=env)
+        if argv[1:3] == ["repo", "view"]:
+            url = "https://github.com/example/app"
+            return (0, json.dumps({"nameWithOwner": "example/app", "url": url}), "")
+        if argv[1] == "api":
+            return (0, "[]", "")
+        return (1, "", "no pull requests found")
+
+    monkeypatch.setattr(github_resource, "_run", run)
+
+    info = github_resource._workspace_github_info(str(remote_repo))
+    assert info["pr"] is None
+    assert info["repo"] == {"name_with_owner": "example/app", "host": "github.com"}
+    assert tally.snapshot() == {
+        ("api rest", None, "_resolve_pr_via_commit<_pr_view_json<_workspace_github_info"): 2,
+        ("pr view", None, "_gh_pr_view_outcome<_pr_view_json<_workspace_github_info"): 1,
+        ("repo view", None, "_workspace_github_info<read"): 1,
+    }
 
 
 def test_resolve_pr_via_commit_prefers_open(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:

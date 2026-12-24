@@ -1434,19 +1434,35 @@ def _side_by_side(calls: Sequence[Callable[[], Any]]) -> list[Any]:
     """Run independent ``gh`` reads at once, each in a copy of the caller's context.
 
     The copy carries the account, deadline, call count and target host into each
-    thread. A deadline that cut a call short there is reported back here, so
-    ``_gh_timed_out`` reads as if the calls had run one after another. Results come
-    back in the order of ``calls``; one call runs inline.
+    thread, and the tally names each call after this thread's callers. A deadline
+    that cut a call short there is reported back here, so ``_gh_timed_out`` reads as
+    if the calls had run one after another. Results come back in the order of
+    ``calls``. Every call is waited for; if any raised, the first error (in the order
+    of ``calls``) is raised once all have finished. With at most one call it runs
+    inline, in this context.
+
+    As in :func:`_run_probes`: each sibling gets the full remaining deadline rather
+    than a share of it, and a ``_gh_call_count`` count is bumped from several threads
+    without a lock (a diagnostic, so a rare lost increment is accepted).
     """
     if len(calls) <= 1:
         return [call() for call in calls]
     contexts = [contextvars.copy_context() for _ in calls]
-    with ThreadPoolExecutor(max_workers=len(calls)) as pool:
-        futures = [pool.submit(ctx.run, call) for ctx, call in zip(contexts, calls, strict=True)]
-        results = [future.result() for future in futures]
-    if any(ctx.get(_gh_timed_out, False) for ctx in contexts):
-        _gh_timed_out.set(True)
-    return results
+    for ctx in contexts:
+        gh_call_tally.carry_callers(ctx)
+    try:
+        with ThreadPoolExecutor(max_workers=len(calls)) as pool:
+            futures = [
+                pool.submit(ctx.run, call) for ctx, call in zip(contexts, calls, strict=True)
+            ]
+        # Leaving the ``with`` waited for every future, so none is left unretrieved.
+        errors = [future.exception() for future in futures]
+        if first := next((error for error in errors if error is not None), None):
+            raise first
+        return [future.result() for future in futures]
+    finally:
+        if any(ctx.get(_gh_timed_out, False) for ctx in contexts):
+            _gh_timed_out.set(True)
 
 
 def _commit_pulls_lookup(
@@ -1943,7 +1959,14 @@ def _merge_fields(data: dict[str, Any]) -> dict[str, Any]:
     return fields
 
 
-def _pr_view_json(root: str, fields: str, *, token: str | None = None) -> dict[str, Any] | None:
+def _pr_view_json(
+    root: str,
+    fields: str,
+    *,
+    token: str | None = None,
+    branch_lookup: bool = True,
+    commit_lookup: bool = True,
+) -> dict[str, Any] | None:
     """Return the branch's PR as a ``gh``-JSON object for ``fields``, or ``None``.
 
     Two-step, so a decoupled remote branch name never hides the PR:
@@ -1961,17 +1984,13 @@ def _pr_view_json(root: str, fields: str, *, token: str | None = None) -> dict[s
        explicit ``-R``. This subsumes the old ``branch.<name>.merge`` head guess.
 
     :param token: Optional GH_TOKEN to run the calls as the selected account.
+    :param branch_lookup: False skips step 1, for a caller that already ran it.
+    :param commit_lookup: False skips step 2, for a caller that runs it itself.
     """
-    data = _gh_pr_view([], fields, cwd=root, token=token)
-    if data is not None:
-        return data
-    return _pr_view_via_commit(root, fields, token=token)
-
-
-def _pr_view_via_commit(
-    root: str, fields: str, *, token: str | None = None
-) -> dict[str, Any] | None:
-    """Step 2 of :func:`_pr_view_json`: the PR found by pushed-commit identity, or ``None``."""
+    if branch_lookup:
+        data = _gh_pr_view([], fields, cwd=root, token=token)
+        if data is not None or not commit_lookup:
+            return data
     resolved = _resolve_pr_via_commit(root, token=token)
     if resolved is None:
         return None
@@ -2062,11 +2081,13 @@ def _workspace_github_info(root: str) -> dict[str, Any]:
     # no-PR answer costs two round trips, not four. The probe's answer is used only
     # when no PR turns up, exactly as if it had run afterwards.
     repo_view: tuple[tuple[int | None, str, str], ReadRateLimit | None] | None = None
-    data = _gh_pr_view([], _PR_VIEW_FIELDS, cwd=root, token=token)
+    data = _pr_view_json(root, _PR_VIEW_FIELDS, token=token, commit_lookup=False)
     if data is None:
         data, repo_view = _side_by_side(
             [
-                functools.partial(_pr_view_via_commit, root, _PR_VIEW_FIELDS, token=token),
+                functools.partial(
+                    _pr_view_json, root, _PR_VIEW_FIELDS, token=token, branch_lookup=False
+                ),
                 functools.partial(_repo_view_probe, root, token),
             ]
         )
