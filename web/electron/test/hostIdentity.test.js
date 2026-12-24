@@ -362,6 +362,22 @@ describe("Omnigent identity probe", () => {
     assert.equal(await probeOmnigentServer(8000, { fetchImpl, tlsFetchImpl: refusedFetch }), true);
   });
 
+  it("is true for any plain-HTTP answer without a manifest, since an older Omnigent server answers that way", async () => {
+    const answers = [
+      { ok: true, headers: { get: () => "application/json" }, json: async () => ({ ok: true }) },
+      { ok: true, headers: { get: () => "text/html" }, json: async () => ({}) },
+      { ok: false, headers: { get: () => "text/plain" }, json: async () => ({}) },
+    ];
+    const results = await Promise.all(
+      answers.map((answer) => {
+        const fetchImpl = (url) =>
+          url.startsWith("http://127.0.0.1:") ? Promise.resolve(answer) : refusedFetch();
+        return probeOmnigentServer(8000, { fetchImpl, tlsFetchImpl: refusedFetch });
+      }),
+    );
+    assert.deepEqual(results, [true, true, true]);
+  });
+
   it("is false when every loopback family refuses the connection", async () => {
     assert.equal(
       await probeOmnigentServer(8000, { fetchImpl: refusedFetch, tlsFetchImpl: refusedFetch }),
@@ -376,7 +392,7 @@ describe("Omnigent identity probe", () => {
     );
   });
 
-  it("is false for a listener that answers with HTML, and asks over TLS after a plain-HTTP failure", async () => {
+  it("is true for a listener that answers plain HTTP with HTML, and is false for a TLS-only answer", async () => {
     const htmlAnswer = {
       ok: true,
       headers: { get: () => "text/html" },
@@ -388,7 +404,7 @@ describe("Omnigent identity probe", () => {
       tlsCalls.push(url);
       return Promise.resolve(htmlAnswer);
     };
-    assert.equal(await probeOmnigentServer(8000, { fetchImpl, tlsFetchImpl }), false);
+    assert.equal(await probeOmnigentServer(8000, { fetchImpl, tlsFetchImpl }), true);
     assert.deepEqual(tlsCalls, [], "an HTTP answer never falls back to TLS");
 
     const dropped = () => Promise.reject(new Error("socket hang up"));
@@ -526,6 +542,33 @@ describe("Omnigent identity probe over TLS and IPv6", () => {
     assert.equal(await probeOmnigentServer(server.address().port), null);
   });
 
+  it("keeps the port of a plain-HTTP server with no manifest route refused", async (t) => {
+    // Answers like an Omnigent server older than the manifest route: no JSON manifest.
+    const server = createServer((req, res) => {
+      res.writeHead(404, { "content-type": "text/plain" });
+      res.end("not found");
+    });
+    await new Promise((resolve) => {
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    t.after(() => server.close());
+    const { port } = server.address();
+    assert.equal(await probeOmnigentServer(port), true);
+    const probes = [];
+    const read = createOmnigentPortsReader({
+      cli: noLocalState({ readDedicatedServerRecords: () => [{ pid: 1, port }] }),
+      probe: (candidate) => {
+        const result = probeOmnigentServer(candidate);
+        probes.push(result);
+        return result;
+      },
+    });
+    assert.equal(read().has(port), true);
+    await Promise.all(probes);
+    await settle();
+    assert.equal(read().has(port), true);
+  });
+
   it("finds an Omnigent server bound only to IPv6 loopback", async (t) => {
     const server = createServer((req, res) => {
       res.writeHead(200, { "content-type": "application/json" });
@@ -589,6 +632,21 @@ describe("own interface addresses reader", () => {
     assert.equal(addresses.has("[fe80::1]"), true);
     assert.equal(addresses.has("127.0.0.1"), false, "loopback is handled as localhost");
     assert.equal(addresses.has("198.51.100.9"), false);
+  });
+
+  it("matches this machine's own address in IPv4-mapped hex and NAT64 forms", () => {
+    const addresses = createOwnAddressesReader({ interfaces })();
+    // The URL parser writes an IPv4-mapped literal in hex: 203.0.113.5 is cb00:7105.
+    assert.equal(addresses.has("[::ffff:cb00:7105]"), true);
+    assert.equal(addresses.has("::FFFF:CB00:7105"), true);
+    assert.equal(addresses.has("[0:0:0:0:0:ffff:cb00:7105]"), true);
+    assert.equal(addresses.has("[::ffff:cb00:7106]"), false);
+    // NAT64 (64:ff9b::/96) carries the same IPv4, in dotted and in hex form.
+    assert.equal(addresses.has("[64:ff9b::203.0.113.5]"), true);
+    assert.equal(addresses.has("[64:ff9b::cb00:7105]"), true);
+    assert.equal(addresses.has("[64:FF9B:0:0:0:0:CB00:7105]"), true);
+    assert.equal(addresses.has("[64:ff9b::cb00:7106]"), false);
+    assert.equal(addresses.has("[64:ff9b:1::cb00:7105]"), false);
   });
 
   it("reads the interfaces at most once per five seconds and keeps the last good set on failure", () => {
