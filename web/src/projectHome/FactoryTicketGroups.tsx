@@ -2,7 +2,14 @@
 // from the server, so a lane shows even when none of its tickets is on a stage's first
 // page, and every cell pages on its own.
 
-import { useState, type CSSProperties, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 import {
   keepPreviousData,
   useInfiniteQuery,
@@ -41,6 +48,7 @@ import {
   type TicketGroup,
   type TicketGroupCounts,
   type TicketGroupLane,
+  type TicketSort,
 } from "@/lib/factoryApi";
 import { finishedSummary } from "@/lib/factoryStages";
 import { isRetryableRequestError } from "@/lib/queryRetry";
@@ -55,6 +63,7 @@ import { StageBadge } from "./FactoryStageAppearance";
 import { ticketLaneLabel as laneLabel, ticketLaneQuery, ticketLanes } from "./factoryTicketLanes";
 import type { ticketFilterRestrictions } from "./factoryTicketFilters";
 import { useRefreshSettingsOnRefusal, useReportRefusal } from "./useFactoryRefusal";
+import { useReportTicketPages, type ReportTicketPages } from "./useLoadedTicketPages";
 
 /** Past this many lanes, the rest start collapsed and load their counts when opened. */
 export const OPEN_LANES = TICKET_COUNTS_MAX_LANES;
@@ -156,6 +165,8 @@ export function TicketGroupMenu({
 
 /** The stage columns split into the server's lanes for *group*. */
 export function FactoryTicketGroups({
+  sort,
+  reportTicketPages,
   actions,
   viewerId,
   projectId,
@@ -169,6 +180,8 @@ export function FactoryTicketGroups({
   renderCards,
   overlayClearance,
 }: {
+  sort?: TicketSort;
+  reportTicketPages?: ReportTicketPages;
   actions: TicketActions;
   viewerId: string | null;
   projectId: string;
@@ -332,6 +345,8 @@ export function FactoryTicketGroups({
         )}
         {lanes.map((lane, index) => (
           <GroupLane
+            sort={sort}
+            reportTicketPages={reportTicketPages}
             actions={actions}
             viewerId={viewerId}
             key={lane.value}
@@ -368,6 +383,8 @@ export function FactoryTicketGroups({
 }
 
 function GroupLane({
+  sort,
+  reportTicketPages,
   actions,
   viewerId,
   projectId,
@@ -382,6 +399,8 @@ function GroupLane({
   onRefused,
   renderCards,
 }: {
+  sort?: TicketSort;
+  reportTicketPages?: ReportTicketPages;
   actions: TicketActions;
   viewerId: string | null;
   projectId: string;
@@ -455,6 +474,8 @@ function GroupLane({
         <div className="grid gap-4 px-2 pb-2" style={columns}>
           {stages.map((stage) => (
             <GroupCell
+              sort={sort}
+              reportTicketPages={reportTicketPages}
               actions={actions}
               viewerId={viewerId}
               key={stage.id}
@@ -502,6 +523,8 @@ function FinishedCell({
 
 /** One lane's tickets in one stage, with its own cursor. */
 function GroupCell({
+  sort,
+  reportTicketPages,
   actions,
   viewerId,
   projectId,
@@ -513,6 +536,8 @@ function GroupCell({
   onRefused,
   renderCards,
 }: {
+  sort?: TicketSort;
+  reportTicketPages?: ReportTicketPages;
   actions: TicketActions;
   viewerId: string | null;
   projectId: string;
@@ -527,15 +552,26 @@ function GroupCell({
 }) {
   const empty = count !== undefined && count.count === 0 && !count.more;
   const cell = useInfiniteQuery({
-    queryKey: [...groupKey(projectId, group, viewerId, actions), "cell", value, stage.id],
+    queryKey: [
+      ...groupKey(projectId, group, viewerId, actions),
+      "cell",
+      value,
+      stage.id,
+      sort ?? null,
+    ],
     queryFn: ({ pageParam, signal }) =>
-      listCellTickets(projectId, stage.id, { group, value }, pageParam, signal, actions),
+      listCellTickets(projectId, stage.id, { group, value }, pageParam, signal, actions, sort),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
     enabled: !countsPending && !empty,
     ...GROUP_QUERY,
   });
   useReportRefusal(cell.error, onRefused, group);
+  const tickets = useMemo(
+    () => (empty ? [] : cell.data?.pages.flatMap((page) => page.data)),
+    [empty, cell.data],
+  );
+  useReportTicketPages(reportTicketPages, JSON.stringify([group, value, stage.id]), tickets);
   let content: ReactNode = renderCards(
     empty ? [] : (cell.data?.pages ?? []).flatMap((page) => page.data),
     // A page can come back short while the cell has more.

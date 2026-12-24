@@ -142,6 +142,7 @@ export interface FactorySettings {
 
 /** What the board can split its stage columns into lanes by. */
 export type TicketGroup = "owner" | "kind";
+export type TicketSort = "priority";
 
 export interface FactorySessionDefaults {
   host_type: string | null;
@@ -1206,18 +1207,19 @@ function kindFiltered<T>(page: T, kind: string | undefined): T {
   return page;
 }
 
-/** One page of a stage's tickets, newest first. */
+/** One page of a stage's tickets, newest first by default. */
 export function listTickets(
   projectId: string,
   stageId: string,
   after: string | null,
   actions: TicketActions = {},
   signal?: AbortSignal,
+  sort?: TicketSort,
 ): Promise<Page<Ticket>> {
   return ticketPage(
     projectPath(
       projectId,
-      `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions), kind: actions.kind })}`,
+      `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions), kind: actions.kind, sort })}`,
     ),
     signal,
     actions,
@@ -1243,7 +1245,7 @@ export function listProjectTickets(
 const CELL_PAGE = 10;
 
 /**
- * One page of a board cell, a stage's tickets in one lane, newest first. Its cursor
+ * One page of a board cell, newest first by default. Its cursor
  * continues only this cell, and a page can be short while more remain.
  */
 export async function listCellTickets(
@@ -1253,6 +1255,7 @@ export async function listCellTickets(
   after: string | null,
   signal?: AbortSignal,
   actions: TicketActions = {},
+  sort?: TicketSort,
 ): Promise<Page<Ticket>> {
   const owners = typeof actions.owner === "string" ? [actions.owner] : actions.owner;
   if (filter.group === "owner" && owners?.length && !owners.includes(filter.value)) {
@@ -1264,6 +1267,7 @@ export async function listCellTickets(
     [filter.group]: filter.value,
     after,
     limit: CELL_PAGE,
+    sort,
   };
   const page = await ticketPage(projectPath(projectId, `/tickets${query(params)}`), signal, {
     ...actions,

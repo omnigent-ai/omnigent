@@ -11,9 +11,12 @@ import {
   ticketGroupings,
   type FactorySettings,
   type TicketGroup,
+  type TicketSort,
 } from "@/lib/factoryApi";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { serveFactoryHttp } from "@/test/factoryHttp";
+import { TicketSortMenu } from "./FactoryTicketSortMenu";
+import { useLoadedTicketPages } from "./useLoadedTicketPages";
 
 const PROJECT = "0123456789abcdef0123456789abcdef";
 const VIEWER = "viewer@example.test";
@@ -30,6 +33,10 @@ const settings: FactorySettings = {
 
 function Board({ settings: currentSettings, kind }: { settings: FactorySettings; kind?: string }) {
   const [group, setGroup] = useState<TicketGroup | null>(null);
+  const [chosenSort, setSort] = useState<TicketSort | undefined>();
+  const loadedPages = useLoadedTicketPages("group-test");
+  const supported = loadedPages.tickets.some((ticket) => ticket.priority !== undefined);
+  const sort = supported ? chosenSort : undefined;
   const settingsQuery = useQuery({
     queryKey: factoryKeys.settings(PROJECT),
     queryFn: () => getFactorySettings(PROJECT),
@@ -40,11 +47,14 @@ function Board({ settings: currentSettings, kind }: { settings: FactorySettings;
   const supportedGroup = group && groups.includes(group) ? group : null;
   return (
     <>
+      {supported && <TicketSortMenu sort={sort} onChange={setSort} />}
       {groups.length > 0 && (
         <TicketGroupMenu groupings={groups} group={supportedGroup} onChange={setGroup} />
       )}
       {group && groups.includes(group) && (
         <FactoryTicketGroups
+          sort={sort}
+          reportTicketPages={loadedPages.report}
           key={group}
           actions={kind === undefined ? actions : { kind }}
           viewerId={VIEWER}
@@ -244,6 +254,121 @@ it.each(["counts", "cell"])(
     expect(requests.filter((url) => url.pathname.endsWith("/factory"))).toHaveLength(1);
     if (refusedAt === "cell")
       expect(requests.filter((url) => url.pathname.endsWith("/tickets"))).toHaveLength(1);
+    client.clear();
+  },
+);
+
+it.each(["owner", "kind"] as const)(
+  "pages %s stage cells with sort-bound cursors across sort changes",
+  async (group) => {
+    const requests: URLSearchParams[] = [];
+    let release!: () => void;
+    const priorityGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let defaultGate: Promise<void> | undefined;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/lanes"))
+        return Response.json({
+          group,
+          lanes: [{ value: group === "owner" ? VIEWER : "bug" }],
+          has_more: false,
+          next_cursor: null,
+        });
+      if (url.pathname.endsWith("/counts"))
+        return Response.json({
+          group,
+          lanes: [
+            {
+              value: group === "owner" ? VIEWER : "bug",
+              stages: [{ id: "open", count: 4, more: false }],
+            },
+          ],
+        });
+      if (url.pathname.endsWith("/tickets")) {
+        requests.push(new URLSearchParams(url.search));
+        const sort = url.searchParams.get("sort") ?? "default";
+        const after = url.searchParams.get("after");
+        if (after && after !== `${sort}:next`)
+          return Response.json({ detail: "Cursor sort mismatch" }, { status: 400 });
+        if (sort === "priority" && !after) await priorityGate;
+        if (sort === "default" && !after) await defaultGate;
+        return Response.json({
+          ...(group === "kind" ? { group: "kind", value: "bug" } : {}),
+          data: [
+            {
+              id: `${sort}-${after ?? "first"}`,
+              title: `${sort} ${after ? "next" : "first"}`,
+              priority: 1,
+            },
+          ],
+          next_cursor: after ? (sort === "default" ? "default:extra" : null) : `${sort}:next`,
+        });
+      }
+      throw new Error(`Unexpected request: ${url.pathname}`);
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <MemoryRouter>
+        <TooltipProvider>
+          <QueryClientProvider client={client}>
+            <Board settings={settings} />
+          </QueryClientProvider>
+        </TooltipProvider>
+      </MemoryRouter>,
+    );
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Group tickets into lanes" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(
+      await screen.findByRole("menuitemradio", { name: group === "owner" ? "Owner" : "Kind" }),
+    );
+    await screen.findByText("default first");
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    await screen.findByText("default next");
+    fireEvent.pointerDown(await screen.findByRole("button", { name: "Sort tickets" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: "Priority" }));
+    await waitFor(() => expect(requests.at(-1)?.get("sort")).toBe("priority"));
+    expect(screen.getByLabelText("Loading Open")).toBeVisible();
+    expect(screen.queryByText("default next")).toBeNull();
+    release();
+    await screen.findByText("priority first");
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    await screen.findByText("priority next");
+    let releaseDefault!: () => void;
+    defaultGate = new Promise<void>((resolve) => {
+      releaseDefault = resolve;
+    });
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Sort: Priority" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: "Default" }));
+    await waitFor(() => expect(requests).toHaveLength(5));
+    expect(screen.getByLabelText("Loading Open")).toBeVisible();
+    expect(screen.queryByText("priority next")).toBeNull();
+    releaseDefault();
+    await screen.findByText("default first");
+    expect(
+      requests.map((query) => [
+        query.get("stage_id"),
+        query.get("sort"),
+        query.get("after"),
+        query.get("limit"),
+      ]),
+    ).toEqual([
+      ["open", null, null, "10"],
+      ["open", null, "default:next", "10"],
+      ["open", "priority", null, "10"],
+      ["open", "priority", "priority:next", "10"],
+      ["open", null, null, "10"],
+    ]);
+    expect(requests.map((query) => query.get("owner"))).toEqual(Array(5).fill(VIEWER));
     client.clear();
   },
 );

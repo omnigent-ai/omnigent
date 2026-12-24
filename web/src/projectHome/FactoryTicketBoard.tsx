@@ -85,6 +85,7 @@ import {
   type StageCount,
   type Ticket,
   type TicketGroup,
+  type TicketSort,
   type TicketReadState,
   type TicketReadPages,
   type TicketSeenAcknowledgements,
@@ -156,6 +157,12 @@ import {
 } from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { useRefreshSettingsOnRefusal, useReportRefusal } from "./useFactoryRefusal";
+import { TicketSortMenu } from "./FactoryTicketSortMenu";
+import {
+  useLoadedTicketPages,
+  useReportTicketPages,
+  type ReportTicketPages,
+} from "./useLoadedTicketPages";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
 import { useFactoryUpdatesProject } from "./useTicketActivityPush";
@@ -1870,6 +1877,13 @@ export function FactoryTicketBoard({
     : {};
   const viewKey = factoryKeys.boardView(projectId, viewerId, actions);
   const viewId = JSON.stringify(viewKey);
+  const loadedPages = useLoadedTicketPages(viewId);
+  const prioritySupported = loadedPages.tickets.some((ticket) => ticket.priority !== undefined);
+  const sortScope = JSON.stringify(factoryKeys.boardView(projectId, viewerId, {}));
+  const [chosenSort, setChosenSort] = useState<{ scope: string; value?: TicketSort }>({
+    scope: sortScope,
+  });
+  const sort = prioritySupported && chosenSort.scope === sortScope ? chosenSort.value : undefined;
   const [chosenGroup, setChosenGroup] = useState<TicketGroup | null>(null);
   // A grouping the server says it no longer offers is dropped, so it doesn't come back by
   // itself; settings without the list (an older replica, say) only hide it meanwhile.
@@ -2032,6 +2046,12 @@ export function FactoryTicketBoard({
               restrictions={restrictions}
             />
           )}
+          {searchTerm === "" && prioritySupported && (
+            <TicketSortMenu
+              sort={sort}
+              onChange={(value) => setChosenSort({ scope: sortScope, value })}
+            />
+          )}
         </div>
       )}
       {betaViews}
@@ -2073,6 +2093,8 @@ export function FactoryTicketBoard({
       return (
         <div ref={fold.scope} className="flex min-h-0 min-w-0 flex-1 flex-col">
           <FactoryTicketGroups
+            sort={sort}
+            reportTicketPages={loadedPages.report}
             key={group}
             actions={actions}
             viewerId={viewerId}
@@ -2189,6 +2211,8 @@ export function FactoryTicketBoard({
                   return (
                     <TicketLane
                       onKindRefused={onKindRefused}
+                      sort={sort}
+                      reportTicketPages={loadedPages.report}
                       actions={actions}
                       viewerId={viewerId}
                       inTab
@@ -2213,6 +2237,8 @@ export function FactoryTicketBoard({
                 return (
                   <TicketLane
                     onKindRefused={onKindRefused}
+                    sort={sort}
+                    reportTicketPages={loadedPages.report}
                     actions={actions}
                     viewerId={viewerId}
                     key={stage.id}
@@ -2321,6 +2347,8 @@ interface PageMarkers {
 
 function TicketLane({
   onKindRefused,
+  sort,
+  reportTicketPages,
   actions,
   viewerId,
   projectId,
@@ -2342,6 +2370,8 @@ function TicketLane({
   overlayClearance,
 }: {
   onKindRefused: () => void;
+  sort?: TicketSort;
+  reportTicketPages: ReportTicketPages;
   actions: TicketActions;
   viewerId: string | null;
   projectId: string;
@@ -2390,6 +2420,7 @@ function TicketLane({
     ...factoryKeys.boardView(projectId, viewerId, actions),
     "lane",
     stage.id,
+    sort ?? null,
   ]);
   const laneKey = useMemo<unknown[]>(() => JSON.parse(laneKeyText), [laneKeyText]);
   // Pages whose markers were not read during a rate-limit window: [lane view, cursor], as text.
@@ -2495,12 +2526,12 @@ function TicketLane({
     queryKey: laneKey,
     gcTime: 0,
     queryFn: async ({ pageParam, signal }): Promise<LanePage> => {
-      // Both read the same page of the stage, so each card gets its read marker.
+      // Read-state accepts only default-order cursors, so sorted lanes omit markers.
       const cursorKey = JSON.stringify(pageParam);
       const cachedReads = queryClient.getQueryData<TicketReadPages>(readKey)?.[cursorKey];
       const [tickets, reads] = await Promise.all([
-        listTickets(projectId, stage.id, pageParam, actions, signal),
-        actions.needs || actions.owner !== undefined || actions.kind !== undefined
+        listTickets(projectId, stage.id, pageParam, actions, signal, sort),
+        sort || actions.needs || actions.owner !== undefined || actions.kind !== undefined
           ? Promise.resolve<PageMarkers>({ data: [], deferred: false })
           : readMarkers(pageParam, cachedReads),
       ]);
@@ -2537,6 +2568,8 @@ function TicketLane({
   });
   useReportRefusal(actions.kind !== undefined ? lane.error : null, onKindRefused, "kind");
   const pages = lane.data?.pages ?? [];
+  const tickets = useMemo(() => lane.data?.pages.flatMap((page) => page.tickets), [lane.data]);
+  useReportTicketPages(reportTicketPages, stage.id, tickets);
   let content: ReactNode = (
     <TicketCards
       desktopPresentation={!inTab}
