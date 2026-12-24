@@ -1142,8 +1142,8 @@ def set_reviewer(
     With *by_lead*, the project's Lead chooses them through its tool, which has checked
     that the call comes from the Lead's own session: only on a project set up since the
     Lead could, while no one has set or cleared them, and never the Lead itself. Any
-    choice ends that, so changing them after it stays with a person. Extra reviewers
-    must be created by a person, checked when they're chosen.
+    choice ends that, so changing them after it stays with a person. Additional reviewers
+    in that initial choice must have been created by a person.
 
     Work that goes to one reviewer, such as a ticket that moves into review, goes to
     the first one listed.
@@ -1178,15 +1178,16 @@ def set_reviewer(
                 "are the owner's to choose: they can do it in the Team panel",
                 code=ErrorCode.FORBIDDEN,
             )
-        for identity_id in keys[1:]:
-            identity = get_envelope_row(
-                session, SqlProjectIdentity, (current_workspace_id(), project.id, identity_id)
-            )
-            if identity is not None and identity.created_by_session_id is not None:
-                raise OmnigentError(
-                    "Extra reviewers must be identities created by a person",
-                    code=ErrorCode.INVALID_INPUT,
+        if by_lead:
+            for identity_id in keys[1:]:
+                identity = get_envelope_row(
+                    session, SqlProjectIdentity, (current_workspace_id(), project.id, identity_id)
                 )
+                if identity is not None and identity.created_by_session_id is not None:
+                    raise OmnigentError(
+                        "Extra reviewers must be identities created by a person",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
         if project.user_id == caller.user_id:
             return
         level = factory.project_level(project, caller.user_id, session=session)
