@@ -174,7 +174,7 @@ export function ToolCard({
   const view = toolViewFor(name);
   const [open, setOpen] = useState(false);
   const fullOutput = useFullToolOutput(truncatedOutputItemId, open);
-  const outputLoading = truncatedOutputItemId !== undefined && fullOutput.output === undefined;
+  const outputPending = truncatedOutputItemId !== undefined && fullOutput.output === undefined;
   const shownOutput = fullOutput.output ?? output;
   const call = useMemo<ToolCall>(
     () => ({ name, args, output: shownOutput, state }),
@@ -233,9 +233,10 @@ export function ToolCard({
           ref={bodyRef}
           className="mt-1 ml-2 space-y-2 border-l pl-3 py-1 text-sm [&_code]:text-sm [&_pre]:text-sm data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in"
         >
-          {outputLoading ? (
+          {outputPending && (
             <ToolOutputLoading failed={fullOutput.failed} onRetry={fullOutput.retry} />
-          ) : (
+          )}
+          {(!outputPending || fullOutput.failed) && (
             <DefaultToolBody call={call} duration={displayDuration} view={view} />
           )}
         </CollapsibleContent>
@@ -248,7 +249,7 @@ export function ToolCard({
 function useFullToolOutput(itemId: string | undefined, enabled: boolean) {
   const conversationId = useScopedConversationId();
   const [loaded, setLoaded] = useState<{ itemId: string; output: string } | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [failedItemId, setFailedItemId] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const output = loaded !== null && loaded.itemId === itemId ? loaded.output : undefined;
   useEffect(() => {
@@ -256,16 +257,22 @@ function useFullToolOutput(itemId: string | undefined, enabled: boolean) {
       return;
     }
     const controller = new AbortController();
-    setFailed(false);
+    setFailedItemId(null);
     fetchSessionItem(conversationId, itemId, controller.signal).then(
-      (item) => setLoaded({ itemId, output: item.output }),
+      (item) => {
+        if (!controller.signal.aborted) setLoaded({ itemId, output: item.output });
+      },
       () => {
-        if (!controller.signal.aborted) setFailed(true);
+        if (!controller.signal.aborted) setFailedItemId(itemId);
       },
     );
     return () => controller.abort();
   }, [enabled, conversationId, itemId, output, attempt]);
-  return { output, failed, retry: () => setAttempt((count) => count + 1) };
+  return {
+    output,
+    failed: conversationId === null || (itemId !== undefined && failedItemId === itemId),
+    retry: () => setAttempt((count) => count + 1),
+  };
 }
 
 function ToolOutputLoading({ failed, onRetry }: { failed: boolean; onRetry: () => void }) {
