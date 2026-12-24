@@ -35,6 +35,7 @@ from omnigent.db.query_context import current_query_name, query_name_scope
 from omnigent.db.utils import (
     _ITEM_TYPES,
     _create_engine,
+    _install_idle_ping,
     _is_read_only_statement,
     clear_engine_cache,
     create_small_pool_engine,
@@ -612,6 +613,54 @@ class TestPooledConnectionReuse:
 
         assert len(set(checkouts)) == 1, "both reads must reuse one pooled connection"
         assert "written_elsewhere" in seen
+
+    def test_postgres_reads_before_a_write_run_outside_a_transaction(
+        self, db_uri: str, pooled_engine: tuple[Engine, list[int]]
+    ) -> None:
+        engine, _checkouts = pooled_engine
+        if engine.dialect.name != "postgresql":
+            pytest.skip("deferred BEGIN applies to Postgres through psycopg")
+        managed = make_managed_session_maker(engine)
+
+        def in_transaction(session: Session) -> bool:
+            return session.connection().connection.driver_connection.info.transaction_status != 0
+
+        with managed() as session:
+            session.execute(select(SqlUser.id)).all()
+            assert not in_transaction(session)
+            session.execute(select(SqlUser.id).with_for_update(read=True)).all()
+            assert in_transaction(session)
+        with managed() as session:
+            session.execute(text("SELECT pg_advisory_xact_lock(1)")).all()
+            assert in_transaction(session)
+        with pytest.raises(ValueError, match="simulated failure"):
+            with managed() as session:
+                session.execute(select(SqlUser.id)).all()
+                session.execute(insert(SqlUser).values(id="deferred_write", is_admin=False))
+                raise ValueError("simulated failure")
+        with managed() as session:
+            session.execute(select(SqlUser.id)).all()
+            session.add(SqlUser(id="deferred_commit", is_admin=False))
+
+        user_ids = _user_ids(db_uri)
+        assert "deferred_write" not in user_ids
+        assert "deferred_commit" in user_ids
+
+    def test_idle_ping_skips_recently_used_connections(self, tmp_path: Path) -> None:
+        engine = create_plain_engine(f"sqlite:///{tmp_path / 'ping.db'}")
+        pings: list[object] = []
+        engine.dialect.do_ping = lambda dbapi_connection: pings.append(dbapi_connection) or True
+        _install_idle_ping(engine, 60.0)
+
+        engine.connect().close()
+        engine.connect().close()
+        assert pings == []
+
+        for record in list(engine.pool._pool.queue):
+            record.info["omnigent.last_used"] -= 61.0
+        engine.connect().close()
+        assert len(pings) == 1
+        engine.dispose()
 
     def test_connection_is_clean_after_failed_session(
         self, db_uri: str, pooled_engine: tuple[Engine, list[int]]
