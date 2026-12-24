@@ -14,6 +14,7 @@ import type { AutomaticReadPacers } from "@/lib/githubAutomaticReads";
 import { DUE_STEP_MS, IDLE_AFTER_MS } from "./pacing";
 import {
   COALESCE_MS,
+  HOVER_COALESCE_MS,
   PullRequestMetadataScheduler,
   type ActivitySource,
   type Target,
@@ -1776,5 +1777,243 @@ describe("an idle tab, on the document's own activity", () => {
     await advance(60_000);
 
     expect(transport.calls).toHaveLength(1);
+  });
+});
+
+describe("the user's hovers, read by the tab they happen in", () => {
+  /** A shown open pull request cold-filled at the start; then each answer `answer` gives. */
+  async function shownRow(
+    options: {
+      pacers?: ReturnType<typeof testPacers>;
+      answer?: FakeTransport["answer"];
+      urls?: string[];
+    } = {},
+  ) {
+    const pacers = options.pacers ?? testPacers();
+    const transport = new FakeTransport();
+    const later =
+      options.answer ??
+      ((call: ListStatsCall) => revalidation(call, Date.now(), () => ({ unchanged: true })));
+    transport.answer = (call, index) =>
+      call.revalidate ? later(call, index) : transport.coldFill(call, Date.now());
+    const shown = await tab({ transport, pacers: pacers.pacers });
+    for (const url of options.urls ?? [URL]) shown.scheduler.want({ ...TARGET, url }, VISIBLE);
+    await settle();
+    expect(transport.calls.every(({ call }) => !call.revalidate)).toBe(true);
+    return { ...shown, ...pacers, coldFills: transport.calls.length };
+  }
+
+  const revalidations = (transport: FakeTransport) =>
+    transport.calls.filter(({ call }) => call.revalidate);
+  /** Let a hover's second of coalescing pass, and what it sends settle. */
+  const hoverSettles = () => advance(HOVER_COALESCE_MS + DUE_STEP_MS, 500);
+
+  it("reads a hovered row within a second with REST alone, and not again within a minute", async () => {
+    const { transport, scheduler } = await shownRow();
+    await advance(2 * 60_000);
+
+    scheduler.hover([TARGET]);
+    await hoverSettles();
+    expect(revalidations(transport)).toHaveLength(1);
+    // A conditional REST read that asks no CI: no GraphQL.
+    expect(revalidations(transport)[0].call.validators[URL]?.readCi).toBe(false);
+
+    scheduler.hover([TARGET]);
+    await hoverSettles();
+    expect(revalidations(transport)).toHaveLength(1);
+
+    await advance(60_000);
+    scheduler.hover([TARGET]);
+    await hoverSettles();
+    expect(revalidations(transport)).toHaveLength(2);
+  });
+
+  it("lets go of a hover whose read failed, and reads the next hover at once", async () => {
+    const { transport, scheduler } = await shownRow({
+      answer: () => {
+        throw new Error("the host went away");
+      },
+    });
+    await advance(2 * 60_000);
+
+    scheduler.hover([TARGET]);
+    await hoverSettles();
+    expect(revalidations(transport)).toHaveLength(1);
+    // Not tried again on its own.
+    await advance(30_000);
+    expect(revalidations(transport)).toHaveLength(1);
+
+    // The failure recorded nothing, so it doesn't hold the next hover back.
+    scheduler.hover([TARGET]);
+    await hoverSettles();
+    expect(revalidations(transport)).toHaveLength(2);
+  });
+
+  it("sends twenty rows hovered within two seconds in at most two calls", async () => {
+    const urls = Array.from({ length: 20 }, (_, index) => urlOf(index + 1));
+    const { transport, scheduler } = await shownRow({ urls });
+    await advance(2 * 60_000);
+
+    await repeat(20, async (index) => {
+      scheduler.hover([{ ...TARGET, url: urls[index] }]);
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    await advance(5_000, 500);
+
+    const hovers = revalidations(transport);
+    expect(hovers.length).toBeLessThanOrEqual(2);
+    expect(hovers.flatMap(({ call }) => call.prUrls).sort()).toEqual([...urls].sort());
+  });
+
+  it("holds a hover through the unfocused pause, and reads it once the pause ends", async () => {
+    const { transport, scheduler, setPaused } = await shownRow();
+    await advance(2 * 60_000);
+    setPaused(true);
+
+    scheduler.hover([TARGET]);
+    await hoverSettles();
+    expect(revalidations(transport)).toHaveLength(0);
+
+    setPaused(false);
+    await hoverSettles();
+    expect(revalidations(transport)).toHaveLength(1);
+  });
+
+  it("sends nothing for a hover where the host serves only cold fills", async () => {
+    const { transport, scheduler, coldFills } = await shownRow();
+    transport.capabilities = new Set([COLD_FILL_CAPABILITY]);
+    await advance(2 * 60_000);
+
+    scheduler.hover([TARGET]);
+    await hoverSettles();
+
+    expect(transport.calls).toHaveLength(coldFills);
+  });
+
+  it("is answered by a read already out, with no read of its own", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { transport, scheduler } = await shownRow({
+      answer: async (call) => {
+        await held;
+        return revalidation(call, Date.now(), () => ({ unchanged: true }));
+      },
+    });
+    // The 15-minute confirmation goes out and waits.
+    await advance(CONFIRM_MS + DUE_STEP_MS);
+    expect(revalidations(transport)).toHaveLength(1);
+
+    scheduler.hover([TARGET]);
+    release();
+    await hoverSettles();
+    await hoverSettles();
+
+    expect(revalidations(transport)).toHaveLength(1);
+  });
+
+  it("sends nothing more once an answer turns the catalog off for the session", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const urls = [URL, urlOf(2)];
+    const { transport, scheduler } = await shownRow({
+      urls,
+      // A host that rolled back: its answer carries no catalog stamp.
+      answer: async () => {
+        await held;
+        return { object: "list", mode: "revalidate", data: [] };
+      },
+    });
+    await advance(2 * 60_000);
+    scheduler.hover([TARGET]);
+    await hoverSettles();
+    expect(revalidations(transport)).toHaveLength(1);
+
+    // Hovered while that call is out; its answer then turns the catalog off.
+    scheduler.hover([{ ...TARGET, url: urlOf(2) }]);
+    release();
+    await hoverSettles();
+    await advance(2 * 60_000);
+    scheduler.hover([TARGET]);
+    await hoverSettles();
+
+    // The catalog forgot the session's rows, so nothing is left for a hover to read.
+    expect(scheduler.hostDisabled(SESSION)).toBe(true);
+    expect(revalidations(transport)).toHaveLength(1);
+  });
+
+  it("never has two calls out for one reader, a hover's and the schedule's", async () => {
+    let active = 0;
+    let most = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const urls = [URL, urlOf(2)];
+    const { transport, scheduler } = await shownRow({
+      urls,
+      answer: async (call) => {
+        active += 1;
+        most = Math.max(most, active);
+        await gate;
+        active -= 1;
+        return revalidation(call, Date.now(), () => ({ unchanged: true }));
+      },
+    });
+    // The reservation for the 15-minute confirmation is slow to answer.
+    let reserved!: (allowed: boolean) => void;
+    vi.spyOn(
+      scheduler as unknown as { reserve: () => Promise<boolean> },
+      "reserve",
+    ).mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          reserved = resolve;
+        }),
+    );
+    await advance(CONFIRM_MS - 30_000 + DUE_STEP_MS);
+    await advance(30_000);
+
+    // A hover on the other row while the schedule's slot is being reserved.
+    scheduler.hover([{ ...TARGET, url: urlOf(2) }]);
+    await hoverSettles();
+    expect(revalidations(transport)).toHaveLength(0);
+
+    reserved(true);
+    await hoverSettles();
+    release();
+    await hoverSettles();
+
+    expect(revalidations(transport).length).toBeGreaterThanOrEqual(1);
+    expect(most).toBe(1);
+  });
+
+  it("is read by the tab it happens in, never forwarded to the leader", async () => {
+    const locks = fakeLocks();
+    const channel = fakeChannels();
+    const leaderTransport = new FakeTransport();
+    leaderTransport.answer = (call) =>
+      call.revalidate
+        ? revalidation(call, Date.now(), () => ({ unchanged: true }))
+        : leaderTransport.coldFill(call, Date.now());
+    const leader = await tab({ transport: leaderTransport, locks, channel, tabId: "leader" });
+    leader.scheduler.want(TARGET, VISIBLE);
+    await settle();
+    const forwarderTransport = new FakeTransport();
+    forwarderTransport.answer = leaderTransport.answer;
+    const forwarder = await tab({ transport: forwarderTransport, locks, channel, tabId: "other" });
+    forwarder.scheduler.want(TARGET, VISIBLE);
+    await settle();
+    const leaderCalls = leaderTransport.calls.length;
+    await advance(2 * 60_000);
+
+    forwarder.scheduler.hover([TARGET]);
+    await hoverSettles();
+
+    expect(revalidations(forwarderTransport)).toHaveLength(1);
+    expect(leaderTransport.calls).toHaveLength(leaderCalls);
   });
 });

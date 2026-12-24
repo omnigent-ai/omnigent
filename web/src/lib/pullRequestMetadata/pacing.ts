@@ -14,6 +14,8 @@ export const DUE_STEP_MS = 5 * SECOND_MS;
 export const CI_CONFIRM_MS = 30 * MINUTE_MS;
 /** A tab nobody has used for this long checks pending CI every 15 minutes and the rest hourly. */
 export const IDLE_AFTER_MS = 3 * MINUTE_MS;
+/** A row the user hovers isn't read for it again within this long of this tab's last answer. */
+export const HOVER_COOLDOWN_MS = MINUTE_MS;
 /** Pending CI is checked this long after its last read, doubling while it stays pending. */
 export const PENDING_CI_FIRST_MS = 3 * MINUTE_MS;
 export const PENDING_CI_MAX_MS = 15 * MINUTE_MS;

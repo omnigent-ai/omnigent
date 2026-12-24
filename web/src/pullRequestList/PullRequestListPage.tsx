@@ -162,6 +162,7 @@ import { useListStackNesting } from "./useListStackNesting";
 import { type PullRequestEntryOwners, useRegisterListedEntries } from "./pullRequestEntryOwners";
 import { usePullRequestListPageView } from "./usePullRequestListPageView";
 import { useListGroupsTop } from "./useListGroupsTop";
+import { useRowHoverCue } from "./useRowHoverCue";
 import { usePullRequestRowReadAhead } from "./usePullRequestRowReadAhead";
 import { SUB_AGENT_LIST_CAP } from "@/hooks/useSessionDescendants";
 import {
@@ -283,6 +284,7 @@ export function PullRequestListPage(props: PullRequestListPageProps) {
     rowCommands,
     mergeDialog,
     changeInFlightFor,
+    hoverRow,
   } = usePullRequestListEntries(props, {
     approveOnRows: true,
     lifecycleOnRows: true,
@@ -553,13 +555,21 @@ export function PullRequestListPage(props: PullRequestListPageProps) {
     ownRow: (url) => !props.sessionSources?.get(url)?.session,
     hostAvailable: active && !props.hostOffline && !sandboxAsleep,
   });
+  // A rest on a row also asks the catalog to read it, where the catalog keeps it.
+  const hoverCue = useRowHoverCue(hoverRow);
   const pointerRow = useRef<string | null>(null);
   const restPointerOn = (url: string | null) => {
     const before = pointerRow.current;
     if (before === url) return;
     pointerRow.current = url;
-    if (before) rowReadAhead?.pointerLeave(before);
-    if (url) rowReadAhead?.pointerEnter(url);
+    if (before) {
+      rowReadAhead?.pointerLeave(before);
+      hoverCue?.pointerLeave(before);
+    }
+    if (url) {
+      rowReadAhead?.pointerEnter(url);
+      hoverCue?.pointerEnter(url);
+    }
   };
   // Read-ahead coming back, e.g. the host reconnecting, picks up a pointer still on its row.
   useEffect(() => {
@@ -569,9 +579,11 @@ export function PullRequestListPage(props: PullRequestListPageProps) {
   const keyboardRestOn = useCallback(
     (url: string | undefined) => {
       const list = listRef.current;
-      rowReadAhead?.focus(list && list.contains(document.activeElement) ? (url ?? null) : null);
+      const resting = list && list.contains(document.activeElement) ? (url ?? null) : null;
+      rowReadAhead?.focus(resting);
+      hoverCue?.focus(resting);
     },
-    [rowReadAhead],
+    [rowReadAhead, hoverCue],
   );
   useEffect(() => keyboardRestOn(activeRow), [activeRow, keyboardRestOn]);
   const idBase = useId();
@@ -1824,6 +1836,7 @@ export function PullRequestListPage(props: PullRequestListPageProps) {
             onBlur={(event) => {
               if (!listRef.current?.contains(event.relatedTarget as Node | null)) {
                 rowReadAhead?.focus(null);
+                hoverCue?.focus(null);
               }
             }}
             onFocus={(event) => {

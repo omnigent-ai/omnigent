@@ -297,6 +297,11 @@ export interface PullRequestListEntries {
   mergeDialog: ReactNode;
   /** What a state change GitHub is making to `url` now says on its row, e.g. "Closing…". */
   changeInFlightFor: (url: string) => string | null;
+  /**
+   * Tell the catalog the user rested on a row; null where the list isn't active or the catalog
+   * doesn't serve its session, so the list tracks no rests.
+   */
+  hoverRow: ((url: string) => void) | null;
 }
 
 export interface PullRequestListEntriesOptions {
@@ -444,6 +449,14 @@ export function usePullRequestListEntries(
     catalogEntries,
     exceptions,
   ]);
+  /** Tell the catalog the user rested on a row it keeps; other rows read as before. */
+  const hoverRow = useCallback(
+    (url: string) => {
+      const target = catalogTargets.find((candidate) => candidate.url === url);
+      if (metadata && target) metadata.scheduler.hover([target]);
+    },
+    [metadata, catalogTargets],
+  );
   const infos = usePullRequestInfos(
     conversationId,
     associations.map((association) => association.url),
@@ -1137,6 +1150,7 @@ export function usePullRequestListEntries(
     rowCommands,
     mergeDialog,
     changeInFlightFor,
+    hoverRow: active && metadataAsks ? hoverRow : null,
   };
 }
 

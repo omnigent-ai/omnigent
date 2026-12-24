@@ -84,6 +84,7 @@ vi.mock("@/shell/usePullRequestListEntries", () => ({
       rowCommands: [],
       mergeDialog: null,
       changeInFlightFor: () => null,
+      hoverRow: null,
     };
   },
 }));

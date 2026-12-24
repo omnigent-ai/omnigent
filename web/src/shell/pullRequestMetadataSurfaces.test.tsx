@@ -225,7 +225,10 @@ function wrapper({ children }: { children: ReactNode }) {
   );
 }
 
-function renderList(options?: Parameters<typeof usePullRequestListEntries>[1]) {
+function renderList(
+  options?: Parameters<typeof usePullRequestListEntries>[1],
+  props: Partial<Parameters<typeof usePullRequestListEntries>[0]> = {},
+) {
   return renderHook(
     () =>
       usePullRequestListEntries(
@@ -238,6 +241,7 @@ function renderList(options?: Parameters<typeof usePullRequestListEntries>[1]) {
           onSelect: () => {},
           unlinkPending: false,
           managesSessionLinks: false,
+          ...props,
         },
         options,
       ),
@@ -334,6 +338,38 @@ describe("the Pull Requests list on the catalog", () => {
     expect(transport.calls.length).toBeGreaterThan(0);
     expect(transport.calls[0].revalidate).toBe(true);
     expect(result.current.rows[0].title).toBe("Kept title");
+  });
+
+  it("reads a row the user rests on with one REST revalidation, asking no CI", async () => {
+    await keptEntry();
+    const transport = new FakeTransport();
+    transport.answer = unchanged;
+    await openCatalog(transport);
+    const { result } = renderList();
+    await settle();
+    // Read a minute after load, as a kept row is: past that, a hover reads it.
+    await settle(2 * 60_000);
+    const before = transport.calls.length;
+
+    act(() => result.current.hoverRow?.(URL));
+    await settle(2000);
+
+    const hovered = transport.calls.slice(before);
+    expect(hovered).toHaveLength(1);
+    expect(hovered[0].revalidate).toBe(true);
+    expect(hovered[0].validators[URL]?.readCi).toBe(false);
+  });
+
+  it("takes no hovers while the list is inactive, or with the flag off", async () => {
+    const off = renderList();
+    expect(off.result.current.hoverRow).toBeNull();
+    off.unmount();
+
+    await keptEntry();
+    await openCatalog(new FakeTransport());
+    const inactive = renderList(undefined, { active: false });
+    await settle();
+    expect(inactive.result.current.hoverRow).toBeNull();
   });
 
   it("never reads a merged row again on its own", async () => {
