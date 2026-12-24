@@ -4137,7 +4137,7 @@ it.each(
       `/projects/Payments?projectId=${PROJECT_ID}&connections=${provider}&connection=connection-1`,
     );
     if (mode === "viewer") {
-      expect(within(menu).getByText(/Ask the owner or a project Manager/)).toBeVisible();
+      expect(within(menu).getByText(/Ask the project owner to manage it/)).toBeVisible();
       expect(within(menu).queryByText(/Go there to pause/)).toBeNull();
     }
     if (mode === "current") {

@@ -35,7 +35,7 @@ export function factoryWatcherMessage(
   if (readOnly)
     return (
       `This automation is managed by the project's ${names[provider]} connection ` +
-      "in Factory Connections. Ask the owner or a project Manager to manage it."
+      "in Factory Connections. Ask the project owner to manage it."
     );
   return (
     `This automation is managed by the project's ${names[provider]} connection ` +
