@@ -180,7 +180,7 @@ export function FactoryTicketDecision({
   // Measured on the server's copy as stored, before trimming.
   const cut = codePointLength(ask.question ?? "") >= STORED_QUESTION_LIMIT;
   const isQuestion = ask.reason === QUESTION_REASON;
-  const title = hasSignableApproval ? "Your sign-off is needed" : askAttentionText(ask, viewerId);
+  const title = hasSignableApproval ? "Your approval is needed" : askAttentionText(ask, viewerId);
   const position = typeof ask.position === "number" ? ask.position : null;
   const seeFullAsk = position !== null && onShowAsk && (
     <SeeFullAsk position={position} onShowAsk={onShowAsk} />
@@ -235,7 +235,7 @@ export function FactoryTicketDecision({
         }
       />
       {!isQuestion && (
-        <p className="text-sm text-muted-foreground">Required sign-off: {ask.reason}</p>
+        <p className="text-sm text-muted-foreground">Required approval: {ask.reason}</p>
       )}
       {needsViewer && !canAnswer && (
         <p className="text-sm text-muted-foreground">

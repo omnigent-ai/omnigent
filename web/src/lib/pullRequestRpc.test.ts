@@ -87,6 +87,15 @@ describe("a call no route served", () => {
     expect((error as Error).message).toMatch(/Update the host/);
   });
 
+  it("stops waiting on later routes once one lists the method it asked for", async () => {
+    api.servingRoutes.mockResolvedValue({ serving: [route(["ListLabels"])], failures: [] });
+    await readPullRequestRpc(SESSION, "getPullRequest", read).catch(() => {});
+
+    const enough = api.servingRoutes.mock.calls[0][2] as (answer: unknown) => boolean;
+    expect(enough(route(["GetPullRequest"]))).toBe(true);
+    expect(enough(route(["ListLabels"]))).toBe(false);
+  });
+
   it("reads a host that lists the method but didn't answer as not reached", async () => {
     api.servingRoutes.mockResolvedValue({ serving: [route(["GetPullRequest"])], failures: [] });
     await expect(readPullRequestRpc(SESSION, "getPullRequest", read)).rejects.toBeInstanceOf(
