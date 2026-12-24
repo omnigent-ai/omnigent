@@ -6647,9 +6647,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         # prefetch fallback.
         acl_pushdown = needs_meta_filter and self._conv_engine is self._engine
 
-        # A permission-scoped cursor must have a grant before any split-DB prefetch.
+        # Callers that can resolve private cursors validate before split-DB prefetch.
         cursor_viewer = accessible_by if accessible_by is not None else owned_by
-        if cursor_viewer is not None:
+        if cursor_viewer is not None and cursor_positions is not None:
             for cursor_id in (after, before):
                 if cursor_id:
                     self._require_cursor_grant(cursor_id, cursor_viewer)
@@ -6696,6 +6696,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                     qualifying_ids = list(
                         accessible_set if accessible_set is not None else owned_set or set()
                     )
+
+        # Preserve raw cursor validation after the split-DB prefetch.
+        if cursor_viewer is not None and cursor_positions is None:
+            for cursor_id in (after, before):
+                if cursor_id:
+                    self._require_cursor_grant(cursor_id, cursor_viewer)
 
         # Split databases can't join to agents. Resolve the IDs before opening
         # the conversation session so the lookups don't overlap.

@@ -1732,8 +1732,9 @@ class ConversationStore(ABC):
             e.g. ``"conv_abc123"``.
         :param before: Cursor conversation ID; return conversations
             appearing before this one in sort order.
-        :param cursor_positions: Already-read cursor projections from this request;
-            access checks still run independently.
+        :param cursor_positions: Already-read cursor projections from this request.
+            None keeps the raw-cursor order; any mapping, even empty, validates cursors
+            before prefetching.
         :param kind: Filter to conversations of this kind. Exact
             match. ``"default"`` returns only user-initiated.
             ``"sub_agent"`` returns only sub-agent conversations.

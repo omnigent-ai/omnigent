@@ -1345,8 +1345,9 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     assert stale.status_code == 400 and hidden not in stale.text
 
 
-async def test_private_cursor_split_database_enumerates_grants_once(
-    runtime_init: None, db_uri: str, tmp_path: Path
+@pytest.mark.parametrize("cursor", ["private", "raw_granted", "raw_without_grant"])
+async def test_split_database_cursor_grant_queries(
+    runtime_init: None, db_uri: str, tmp_path: Path, cursor: str
 ) -> None:
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.server.app import create_app
@@ -1392,6 +1393,51 @@ async def test_private_cursor_split_database_enumerates_grants_once(
             ORCHESTRATION_SOURCE_HEADER: first,
         }
         params = {"order": "asc", "limit": 1}
+        if cursor != "private":
+            _set_factory(app, False)
+            if cursor == "raw_without_grant":
+                permissions.revoke(ALICE, first)
+            with recorded_statements(
+                engines=[store._engine, store._conv_engine], own_work_only=True
+            ) as statements:
+                response = await client.get(
+                    "/v1/sessions", params={**params, "after": first}, headers=_as_user(ALICE)
+                )
+            assert response.status_code == (400 if cursor == "raw_without_grant" else 200)
+            if cursor == "raw_granted":
+                assert _listed(response) == {hidden}
+            expected_sequence = [
+                "PRAGMA foreign_keys = ON",
+                "PRAGMA busy_timeout = 20000",
+                "SELECT session_permissions.conversation_id FROM session_permissions "
+                "WHERE session_permissions.workspace_id = ? AND session_permissions.user_id = ?",
+                "SELECT session_permissions.conversation_id FROM session_permissions "
+                "WHERE session_permissions.workspace_id = ? "
+                "AND session_permissions.conversation_id = ? AND session_permissions.user_id = ?",
+            ]
+            if cursor == "raw_granted":
+                expected_sequence.extend(
+                    [
+                        "PRAGMA foreign_keys = ON",
+                        "PRAGMA busy_timeout = 20000",
+                        "SELECT conversations.created_at, conversations.rowid FROM conversations",
+                        "SELECT conversations.workspace_id, conversations.id,",
+                        "SELECT conversation_labels.conversation_id AS conversation_id,",
+                        "SELECT omnigent_conversation_metadata.workspace_id,",
+                        "SELECT users.is_admin FROM users",
+                        "SELECT session_permissions.workspace_id,",
+                        "SELECT agents.workspace_id,",
+                        "SELECT conversations.parent_conversation_id, conversations.id "
+                        "FROM conversations",
+                        "SELECT omnigent_conversation_metadata.id, "
+                        "omnigent_conversation_metadata.pull_requests "
+                        "FROM omnigent_conversation_metadata",
+                    ]
+                )
+            assert len(statements) == len(expected_sequence), statements
+            for actual, expected in zip(statements, expected_sequence, strict=True):
+                assert " ".join(actual.split()).startswith(expected), statements
+            return
         denied = await client.get(
             "/v1/sessions", params={**params, "after": first}, headers=headers
         )

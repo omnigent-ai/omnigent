@@ -4049,7 +4049,7 @@ def register_core_routes(
 
         def _list_store_page(page_limit: int) -> PagedList[Conversation]:
             cursor_options: _SessionListCursorOptions = {}
-            if cursor_positions:
+            if scope_can_filter:
                 cursor_options["cursor_positions"] = cursor_positions
             page = conversation_store.list_conversations(
                 limit=page_limit,
