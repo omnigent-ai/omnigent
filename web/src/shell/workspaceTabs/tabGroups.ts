@@ -52,6 +52,7 @@ export function tabGroupOf(tab: WorkspaceTab): TabGroupId {
     case "terminal":
       return "shells";
     case "web":
+    case "chrome":
       return "pages";
     default:
       return "other";

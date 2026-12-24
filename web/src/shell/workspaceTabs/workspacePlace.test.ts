@@ -34,6 +34,9 @@ describe("placeIdentity", () => {
     [{ kind: "chat", id: "c" }, "chat:c"],
     [{ kind: "search", query: "q" }, "search"],
     [{ kind: "web", url: "https://example.com/" }, null],
+    [{ kind: "chrome" }, "chrome"],
+    [{ kind: "chrome", tab: "t1" }, "chrome:t1"],
+    [{ kind: "chrome", opening: "o1" }, "chrome-opening:o1"],
   ])("%o → %s", (place, identity) => {
     expect(placeIdentity(place)).toBe(identity);
   });

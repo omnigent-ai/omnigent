@@ -1944,6 +1944,139 @@ describe("Switch app: a New tab in a closed tab's place", () => {
   });
 });
 
+describe("the Chrome rail mirror", () => {
+  const chrome = (
+    id: string,
+    place: Extract<WorkspacePlace, { kind: "chrome" }>,
+  ): WorkspaceTab => ({
+    id,
+    place,
+    binding: { kind: "chrome" },
+    openedBy: "restore",
+  });
+  const hostA = { kind: "chrome", tab: "host-a" } as const;
+  const opening = { kind: "chrome", opening: "request-b" } as const;
+
+  it("mirrors in the background and settles an opening in place by host id", () => {
+    const { store } = makeStore({
+      initial: initial([files, chrome("A", hostA), chrome("B", opening)], "F"),
+    });
+    store.mirrorChromeTabs([hostA, opening, { kind: "chrome", tab: "agent" }], hostA);
+    expect(store.selectedTabId()).toBe("F");
+    store.settleChromeOpening("request-b", "host-b");
+    expect(store.findTab("B")?.place).toEqual({ kind: "chrome", tab: "host-b" });
+    expect(store.tabs().map((tab) => tab.id)).toEqual(["F", "A", "B", "n1"]);
+    store.mirrorChromeTabs([hostA, { kind: "chrome", tab: "agent" }], hostA);
+    expect(store.findTab("B")).toBeUndefined();
+    expect(store.snapshot().canReopen).toBe(false);
+    expect(store.selectedTabId()).toBe("F");
+  });
+
+  it("reopens an older tab past a Chrome one while Chrome tabs can't open", async () => {
+    const { store } = makeStore({ initial: initial([files, chrome("A", hostA)], "A") });
+    let allowed = false;
+    const reopen = vi.fn();
+    store.setChromeActions({
+      canOpen: () => allowed,
+      drawing: () => false,
+      select: vi.fn(),
+      close: vi.fn(),
+      url: () => "https://example.com/page",
+      reopen,
+    });
+    await store.close("F");
+    await store.close("A");
+    const reopened = store.reopenClosed();
+    expect(store.findTab(reopened!)?.place).toEqual(files.place);
+    expect(reopen).not.toHaveBeenCalled();
+    allowed = true;
+    store.reopenClosed();
+    expect(reopen).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the last tab's pane until a close resolves and retains an unsuccessful reopen", async () => {
+    const { store } = makeStore({ initial: initial([files, chrome("A", hostA)], "A") });
+    let refused = () => {};
+    let opened = () => {};
+    let drawing = false;
+    const reopen = vi.fn((_entry, onOpened: () => void) => {
+      opened = onOpened;
+    });
+    store.setChromeActions({
+      canOpen: () => true,
+      drawing: () => drawing,
+      select: vi.fn(),
+      close: (_place, _shown, onRefused) => {
+        refused = onRefused;
+      },
+      url: () => "https://example.com/page",
+      reopen,
+    });
+    await store.close("A");
+    expect(store.selectedTab()?.place).toEqual({ kind: "chrome" });
+    expect(store.snapshot().canReopen).toBe(true);
+    expect(store.recentPlaces("F")).toEqual([]);
+    store.mirrorChromeTabs([{ kind: "chrome" }], { kind: "chrome" });
+    refused();
+    store.mirrorChromeTabs([hostA], hostA);
+    expect(store.selectedTab()?.place).toEqual(hostA);
+    expect(store.snapshot().canReopen).toBe(false);
+
+    await store.close(store.selectedTabId()!);
+    drawing = true;
+    store.reopenClosed();
+    expect(reopen).not.toHaveBeenCalled();
+    drawing = false;
+    store.reopenClosed();
+    expect(reopen).toHaveBeenCalledOnce();
+    expect(store.snapshot().canReopen).toBe(true);
+    opened();
+    expect(store.snapshot().canReopen).toBe(false);
+  });
+
+  it("holds selection and closes while drawing and forgets a refused close", async () => {
+    const { store } = makeStore({
+      initial: initial(
+        [files, chrome("A", hostA), chrome("B", { kind: "chrome", tab: "host-b" })],
+        "A",
+      ),
+    });
+    let drawing = true;
+    let refused = () => {};
+    const select = vi.fn();
+    const close = vi.fn((_place, _shown, onRefused: () => void) => {
+      refused = onRefused;
+    });
+    const reopen = vi.fn();
+    store.setChromeActions({
+      canOpen: () => true,
+      drawing: () => drawing,
+      select,
+      close,
+      reopen,
+      url: () => "https://example.com/",
+    });
+    expect(store.select("B")).toBe(false);
+    expect(await store.close("B")).toEqual({ ok: false, cancelled: true });
+    expect(store.select("F")).toBe(true);
+    drawing = false;
+    store.select("A");
+    await store.close("A");
+    expect(store.selectedTabId()).toBe("B");
+    expect(close).toHaveBeenCalledOnce();
+    expect(store.snapshot().canReopen).toBe(true);
+    refused();
+    expect(store.snapshot().canReopen).toBe(false);
+    store.mirrorChromeTabs([hostA, { kind: "chrome", tab: "host-b" }], {
+      kind: "chrome",
+      tab: "host-b",
+    });
+    expect(
+      store.tabs().filter((tab) => "place" in tab && tab.place.kind === "chrome"),
+    ).toHaveLength(2);
+  });
+});
+
 describe("the Pull Requests app on the session's only pull request", () => {
   const ONLY = "https://github.com/o/r/pull/7";
   const appOnOnly: WorkspacePlace = {

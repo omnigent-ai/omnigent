@@ -68,6 +68,10 @@ export interface WorkspaceCommandFacts {
     availability?: CommandAvailability;
   }[];
   browser: boolean;
+  /** The owner can open the session's host Chrome browser; omitted when they can't. */
+  chromeBrowser?: boolean;
+  /** Overrides the Chrome browser command's availability, such as while Draw holds the tabs. */
+  chromeBrowserAvailability?: CommandAvailability;
   sideChat: boolean;
   /** `null` when the agent declares no terminals. */
   shells: ShellFacts | null;
@@ -80,7 +84,7 @@ export interface WorkspaceCommandFacts {
 
 export type WorkspaceCommand =
   | (WorkspaceCommandBase & { kind: "panel"; tab: DefaultWorkspaceTab })
-  | (WorkspaceCommandBase & { kind: "browser" | "side-chat" })
+  | (WorkspaceCommandBase & { kind: "browser" | "chrome-browser" | "side-chat" })
   | (WorkspaceCommandBase & {
       kind: "shell";
       shell: string;
@@ -190,7 +194,7 @@ export function shellCommands(shells: ShellFacts, chordsBound: boolean): Workspa
   ];
 }
 
-/** Everything the "+" menu opens, in its order: panels, browser, side chat, shells. */
+/** Everything the "+" menu opens, in its order: panels, browser, Chrome browser, side chat, shells. */
 export function workspaceOpenCommands(facts: WorkspaceCommandFacts): WorkspaceCommand[] {
   return [
     ...facts.openablePanels.map(({ tab, label, availability }): WorkspaceCommand => ({
@@ -212,6 +216,18 @@ export function workspaceOpenCommands(facts: WorkspaceCommandFacts): WorkspaceCo
             keywords: ["workspace", "browser", "web", "preview"],
             shortcut: facts.boundChords.browser ? "browser.new" : undefined,
             availability: AVAILABLE,
+          } satisfies WorkspaceCommand,
+        ]
+      : []),
+    ...(facts.chromeBrowser
+      ? [
+          {
+            kind: "chrome-browser",
+            id: "chrome-browser",
+            label: "Open a new Chrome browser tab",
+            menuLabel: "Chrome browser",
+            keywords: ["workspace", "chrome", "browser", "web"],
+            availability: facts.chromeBrowserAvailability ?? AVAILABLE,
           } satisfies WorkspaceCommand,
         ]
       : []),

@@ -7,6 +7,7 @@ import {
 } from "@/lib/chromeBrowserCommands";
 import { randomUUID } from "@/lib/randomUUID";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+import { browserPageLabel } from "@/lib/browserPageLabel";
 import { type ChromeBrowserTab, isNewTabUrl } from "./chromeBrowserProtocol";
 
 export const CHROME_BROWSER_LABEL = "Chrome browser";
@@ -30,9 +31,9 @@ export interface OpeningChromeTab {
   sent: boolean;
 }
 
-/** How a requested new tab ended. */
+/** How a requested new tab ended; `tabId` is the host tab it opened. */
 export type ChromeNewTabResult =
-  { ok: true } | { ok: false; reason: "failed" | "unsupported" | "cancelled" };
+  { ok: true; tabId: string } | { ok: false; reason: "failed" | "unsupported" | "cancelled" };
 
 interface RailState {
   conversationId: string;
@@ -127,6 +128,43 @@ function sameRail(a: RailState, b: RailState): boolean {
 }
 
 let lastOpeningKey = 0;
+
+/** A Chrome browser entry in the rail: a Chrome tab, a new one opening, or the single tab. */
+export type ChromeRailTab =
+  | { kind: "tab"; key: string; id: string; label: string }
+  | { kind: "opening"; key: string; openingKey: string; label: string }
+  | { kind: "single"; key: "chrome-browser"; label: string };
+
+/**
+ * The rail tabs for a session's Chrome browser. Once the host lists tabs, each is a tab, and
+ * so is each new tab until the host opens it. Until then, or with a host that can't open or
+ * close tabs, one tab stands for the Chrome browser. None while it isn't *allowed* and open.
+ */
+export function deriveChromeRailTabs(
+  chromeBrowser: Pick<ReturnType<typeof useChromeBrowserTab>, "open" | "tabs" | "opening">,
+  allowed: boolean,
+): ChromeRailTab[] {
+  if (!allowed || !chromeBrowser.open) return [];
+  const openingTabs = chromeBrowser.opening.map((tab): ChromeRailTab => ({
+    kind: "opening",
+    key: `chrome-opening:${tab.key}`,
+    openingKey: tab.key,
+    label: tab.title.trim() || "New tab",
+  }));
+  if (chromeBrowser.tabs && chromeBrowser.tabs.length > 0) {
+    return [
+      ...chromeBrowser.tabs.map((tab): ChromeRailTab => ({
+        kind: "tab",
+        key: `chrome-tab:${tab.id}`,
+        id: tab.id,
+        label: browserPageLabel(tab, "New tab"),
+      })),
+      ...openingTabs,
+    ];
+  }
+  if (openingTabs.length > 0 && chromeBrowser.tabs !== undefined) return openingTabs;
+  return [{ kind: "single", key: "chrome-browser", label: CHROME_BROWSER_LABEL }, ...openingTabs];
+}
 
 /**
  * A session's Chrome browser in the workspace rail, remembered per session: whether it is
@@ -223,8 +261,9 @@ export function useChromeBrowserTab(conversationId: string) {
   );
 
   /**
-   * Ask the host for a tab, blank or at *url*, shown once it opens. A blank one joins a
-   * blank one still opening, so repeated requests while the host is away open one tab.
+   * Ask the host for a tab, blank or at *url*, shown once it opens; returns its opening key.
+   * A blank one joins a blank one still opening, so repeated requests while the host is away
+   * open one tab.
    */
   const openTab = useCallback(
     (
@@ -266,6 +305,7 @@ export function useChromeBrowserTab(conversationId: string) {
       });
       if (onResult) newTabWaiters.set(key, [...(newTabWaiters.get(key) ?? []), onResult]);
       if (queued) queueChromeBrowserNewTab(conversationId, options.url, requestId);
+      return key;
     },
     [conversationId, update],
   );
@@ -400,7 +440,7 @@ export function useChromeBrowserTab(conversationId: string) {
               return [];
             }
             if (tab.show) pick = opened;
-            results.push([tab.key, { ok: true }]);
+            results.push([tab.key, { ok: true, tabId: opened }]);
             return [];
           }
           if (!answers.failed.includes(tab.requestId)) return [tab];

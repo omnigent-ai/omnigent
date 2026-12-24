@@ -16,6 +16,7 @@ import {
   replaceCurrent,
   replaceNewTab,
   restoreHistory,
+  rewriteTabPlaces,
   serializeHistory,
   swapCurrent,
   WORKSPACE_HISTORY_LIMIT,
@@ -72,6 +73,46 @@ describe("recordStep", () => {
     expect(describeHistory(recordStep(EMPTY_WORKSPACE_HISTORY, visit("F", file("a"))))).toBe(
       "[F:a*]",
     );
+  });
+});
+
+describe("rewriteTabPlaces", () => {
+  const opening: WorkspacePlace = { kind: "chrome", opening: "o1" };
+  const opened: WorkspacePlace = { kind: "chrome", tab: "host-1" };
+
+  it("rewrites every visit of the tab and keeps the cursor on its visit", () => {
+    const state: WorkspaceHistoryState = {
+      visits: [visit("C", opening), visit("F", file("a")), visit("C", opening)],
+      cursor: 1,
+    };
+    expect(rewriteTabPlaces(state, "C", opened)).toEqual({
+      visits: [visit("C", opened), visit("F", file("a")), visit("C", opened)],
+      cursor: 1,
+    });
+  });
+
+  it("collapses repeats it makes, moving the cursor with its visit", () => {
+    const state: WorkspaceHistoryState = {
+      visits: [visit("C", opening), visit("C", opened), visit("F", file("a"))],
+      cursor: 1,
+    };
+    expect(rewriteTabPlaces(state, "C", opened)).toEqual({
+      visits: [visit("C", opened), visit("F", file("a"))],
+      cursor: 0,
+    });
+  });
+
+  it("returns the same state when nothing changes", () => {
+    const state = historyStartingAt(visit("C", opened));
+    expect(rewriteTabPlaces(state, "C", opened)).toBe(state);
+    expect(rewriteTabPlaces(state, "missing", opening)).toBe(state);
+  });
+
+  it("is available on the history object", () => {
+    const history = new WorkspaceHistory();
+    history.recordStep(visit("C", opening));
+    history.rewriteTabPlaces("C", opened);
+    expect(history.serialize()).toEqual({ visits: [visit("C", opened)], cursor: 0 });
   });
 });
 

@@ -163,6 +163,32 @@ describe("workspaceOpenCommands", () => {
     expect(browser.shortcut).toBe("browser.new");
   });
 
+  it("lists the Chrome browser after the browser only when the owner can open it", () => {
+    expect(workspaceOpenCommands(facts()).map((command) => command.id)).not.toContain(
+      "chrome-browser",
+    );
+    const commands = workspaceOpenCommands(
+      facts({
+        chromeBrowser: true,
+        chromeBrowserAvailability: unavailableBecause("Finish drawing first."),
+      }),
+    );
+    expect(commands.map((command) => command.id).slice(0, 3)).toEqual([
+      "panel:changes",
+      "browser",
+      "chrome-browser",
+    ]);
+    expect(commands[2]).toMatchObject({
+      kind: "chrome-browser",
+      label: "Open a new Chrome browser tab",
+      menuLabel: "Chrome browser",
+      availability: { available: false, reason: "Finish drawing first." },
+    });
+    expect(workspaceOpenCommands(facts({ chromeBrowser: true }))[2].availability).toEqual(
+      AVAILABLE,
+    );
+  });
+
   it("leaves out what the session can't open", () => {
     const commands = workspaceOpenCommands(
       facts({ openablePanels: [], browser: false, sideChat: false, shells: null }),

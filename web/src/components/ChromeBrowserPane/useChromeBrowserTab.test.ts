@@ -8,7 +8,11 @@ import {
 } from "@/lib/chromeBrowserCommands";
 import { writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import type { ChromeBrowserTab, TabRequestAnswers } from "./chromeBrowserProtocol";
-import { resetChromeBrowserTabsForTests, useChromeBrowserTab } from "./useChromeBrowserTab";
+import {
+  deriveChromeRailTabs,
+  resetChromeBrowserTabsForTests,
+  useChromeBrowserTab,
+} from "./useChromeBrowserTab";
 
 const TABS = [
   { id: "t1", title: "Home", url: "https://example.com/" },
@@ -66,7 +70,11 @@ describe("useChromeBrowserTab with a host that answers new tabs by request", () 
   }
 
   it.each([
-    ["opened it", (id: string) => ({ opened: { [id]: "n1" }, failed: [] }), { ok: true }],
+    [
+      "opened it",
+      (id: string) => ({ opened: { [id]: "n1" }, failed: [] }),
+      { ok: true, tabId: "n1" },
+    ],
     [
       "opened none",
       (id: string) => ({ opened: {}, failed: [id] }),
@@ -83,6 +91,34 @@ describe("useChromeBrowserTab with a host that answers new tabs by request", () 
     expect(results).toEqual([expected]);
     expect(rail().opening).toEqual([]);
     expect(takeChromeBrowserNewTabs("conv_h")).toEqual([]);
+  });
+
+  it("answers each of two new tabs with its own host tab, by request id", () => {
+    const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
+    report(result.current, TABS, "t1", { firstOfConnection: true });
+    const results: unknown[] = [];
+    let keys: string[] = [];
+    act(() => {
+      keys = [
+        result.current.openTab({ url: "https://example.net/" }, (each) => results.push(each)),
+        result.current.openTab({ url: "https://example.edu/" }, (each) => results.push(each)),
+      ];
+    });
+    const [first, second] = sendQueued(() => result.current);
+
+    expect(keys).toEqual(result.current.opening.map((tab) => tab.key));
+    // Each answer names its own tab, whatever order the host lists them in.
+    report(result.current, [...TABS, blank("n2"), blank("n1")], "t1", {
+      requests: {
+        opened: { [second.requestId ?? ""]: "n1", [first.requestId ?? ""]: "n2" },
+        failed: [],
+      },
+    });
+
+    expect(results).toEqual([
+      { ok: true, tabId: "n2" },
+      { ok: true, tabId: "n1" },
+    ]);
   });
 
   it("gives up on a new tab sent on a connection that dropped, asking for it no more", () => {
@@ -184,5 +220,40 @@ describe("useChromeBrowserTab picks", () => {
     expect(result.current.opening).toEqual([]);
     expect(result.current.tabs?.map((tab) => tab.id)).toEqual(["b0"]);
     expect(result.current.selectedTabId).toBe("b0");
+  });
+});
+
+describe("deriveChromeRailTabs", () => {
+  const opening = [{ key: "opening-1", title: " ", url: undefined }] as Rail["opening"];
+
+  it.each([
+    ["not allowed", { open: true, tabs: TABS, opening }, false, []],
+    ["not open", { open: false, tabs: TABS, opening }, true, []],
+    [
+      "listed tabs, then openings",
+      { open: true, tabs: TABS, opening },
+      true,
+      ["chrome-tab:t1", "chrome-tab:t2", "chrome-opening:opening-1"],
+    ],
+    [
+      "an empty list with openings",
+      { open: true, tabs: [], opening },
+      true,
+      ["chrome-opening:opening-1"],
+    ],
+    ["an empty list", { open: true, tabs: [], opening: [] }, true, ["chrome-browser"]],
+    [
+      "an older host",
+      { open: true, tabs: undefined, opening },
+      true,
+      ["chrome-browser", "chrome-opening:opening-1"],
+    ],
+  ])("derives %s", (_case, rail, allowed, keys) => {
+    expect(deriveChromeRailTabs(rail, allowed).map((tab) => tab.key)).toEqual(keys);
+  });
+
+  it("labels tabs by page and a blank opening as New tab", () => {
+    const tabs = deriveChromeRailTabs({ open: true, tabs: TABS, opening }, true);
+    expect(tabs.map((tab) => tab.label)).toEqual(["Home", "Docs", "New tab"]);
   });
 });

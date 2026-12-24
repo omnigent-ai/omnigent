@@ -54,6 +54,21 @@ describe("newTabEntries", () => {
     ]);
   });
 
+  it("lists Chrome browser as a command row after Browser, with its availability", () => {
+    expect(entries().map((entry) => entry.id)).not.toContain("chrome-browser");
+    const withChrome = entries({
+      chromeBrowser: true,
+      chromeBrowserAvailability: unavailableBecause("Finish drawing first."),
+    });
+    const ids = withChrome.map((entry) => entry.id);
+    expect(ids.indexOf("chrome-browser")).toBe(ids.indexOf("browser") + 1);
+    expect(withChrome.find((entry) => entry.id === "chrome-browser")).toMatchObject({
+      label: "Chrome browser",
+      disabledReason: "Finish drawing first.",
+      action: { kind: "command", command: { kind: "chrome-browser" } },
+    });
+  });
+
   it("maps apps to the places they show and the shell to its command", () => {
     const byId = Object.fromEntries(entries().map((entry) => [entry.id, entry]));
     expect(byId.files.action).toEqual({ kind: "place", place: { kind: "files" } });

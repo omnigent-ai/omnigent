@@ -217,6 +217,7 @@ describe("parseWorkspaceLink / formatWorkspaceLink", () => {
     ["omnigent://new?app=files", "no app"],
     ["omnigent://web?url=file%3A%2F%2F%2Fetc%2Fpasswd", "Only http and https"],
     ["omnigent://teleport", "no workspace place"],
+    ["omnigent://chrome/host-1", "no workspace place"],
     ["omnigent://agent/a/b", "at most one ID"],
     ["omnigent://terminal/%E0%A4%A", "percent-encoding"],
     ["ftp://example.com", "isn't a workspace link"],

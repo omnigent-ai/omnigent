@@ -43,6 +43,7 @@ export interface OpenOptions {
 /** The resource a bound tab owns for its whole life. */
 export type TabBinding =
   | { kind: "browser-view"; viewKey: string }
+  | { kind: "chrome" }
   | { kind: "terminal"; key: string }
   | { kind: "chat"; id?: string }
   | { kind: "agent"; id: string }
@@ -121,6 +122,8 @@ export function bindingForPlace(place: WorkspacePlace): TabBinding | undefined {
       return place.id === undefined ? { kind: "chat" } : { kind: "chat", id: place.id };
     case "web":
       return { kind: "browser-view", viewKey: "" };
+    case "chrome":
+      return { kind: "chrome" };
     case "space":
       return place.id === undefined ? { kind: "space" } : { kind: "space", id: place.id };
     default:
@@ -136,6 +139,9 @@ export function canShow(tab: PlanTab, place: WorkspacePlace): boolean {
   switch (tab.binding.kind) {
     case "browser-view":
       return true;
+    // Chrome tabs mirror the host's: none is reused or navigated by a plan.
+    case "chrome":
+      return false;
     case "terminal":
       return needed.kind === "terminal" && needed.key === tab.binding.key;
     case "agent":
@@ -153,6 +159,8 @@ function refusalFor(place: WorkspacePlace, tab: PlanTab): string {
       return "That tab shows a shell.";
     case "browser-view":
       return "That tab shows a web page.";
+    case "chrome":
+      return "That tab shows the Chrome browser.";
     case "chat":
       return "That tab shows a side chat.";
     case "agent":
@@ -160,6 +168,7 @@ function refusalFor(place: WorkspacePlace, tab: PlanTab): string {
     case "space":
       return "That tab shows a space.";
     default:
+      if (place.kind === "chrome") return "The Chrome browser opens in its own tab.";
       return bindingForPlace(place)?.kind === "browser-view"
         ? "Web pages open in a browser tab."
         : "That tab can't show this.";

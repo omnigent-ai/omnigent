@@ -122,6 +122,22 @@ export function replaceNewTab(
 }
 
 /**
+ * A tab's visits now show `place` (an opening that became a host tab); repeats this makes
+ * collapse, and the cursor stays on the visit it was on.
+ */
+export function rewriteTabPlaces(
+  state: WorkspaceHistoryState,
+  tabId: TabId,
+  place: WorkspacePlace,
+): WorkspaceHistoryState {
+  if (!state.visits.some((visit) => visit.tabId === tabId && !samePlace(visit.place, place))) {
+    return state;
+  }
+  const visits = state.visits.map((visit) => (visit.tabId === tabId ? { ...visit, place } : visit));
+  return collapseRepeats({ visits, cursor: state.cursor });
+}
+
+/**
  * Remove a closed or ended tab's visits. When the cursor was on that tab it
  * moves to the nearest earlier surviving visit, else the nearest later one, and
  * that visit is returned for the caller to restore as Back would. Null when the
@@ -328,6 +344,10 @@ export class WorkspaceHistory {
 
   replaceNewTab(oldTabId: TabId, visit: Visit): void {
     this.current = replaceNewTab(this.current, oldTabId, visit);
+  }
+
+  rewriteTabPlaces(tabId: TabId, place: WorkspacePlace): void {
+    this.current = rewriteTabPlaces(this.current, tabId, place);
   }
 
   removeTab(tabId: TabId): Visit | null {
