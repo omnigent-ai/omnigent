@@ -174,7 +174,6 @@ from omnigent.stores.conversation_store import (
     STUCK_NOTIFIED_LABEL_KEY,
     BoundedSessionOwner,
     ConcurrentLabelInsert,
-    ConversationActivityFacts,
     ConversationAlreadyExistsError,
     ConversationNotFoundError,
     ConversationPlacement,
@@ -2251,59 +2250,6 @@ class SqlAlchemyConversationStore(ConversationStore):
             parent_conversation_id=row.parent_conversation_id,
             archived=bool(row.archived),
             side_chat=side_chat_parent_id is not None,
-        )
-
-    def get_activity_facts(
-        self, conversation_id: str, *, with_usage: bool = False
-    ) -> ConversationActivityFacts | None:
-        """Read the session's identity, placement, overrides and, optionally, usage alone.
-
-        Like :meth:`get_conversation_placement`, this skips the labels and the
-        session state, which can grow.
-        """
-        with (
-            shared_read_scope(),
-            self._conv_session("select_conversation_activity_facts") as session,
-        ):
-            row = session.execute(
-                select(
-                    SqlConversation.id,
-                    SqlConversation.agent_id,
-                    SqlConversation.parent_conversation_id,
-                    SqlConversation.root_conversation_id,
-                    SqlConversation.session_overrides,
-                ).where(
-                    SqlConversation.workspace_id == current_workspace_id(),
-                    SqlConversation.id == conversation_id,
-                )
-            ).first()
-            if row is None:
-                return None
-            meta_columns = [SqlConversationMetadata.host_id]
-            if with_usage:
-                meta_columns.append(SqlConversationMetadata.session_usage)
-            with self._session("select_conversation_activity_metadata") as meta_session:
-                meta = meta_session.execute(
-                    select(*meta_columns).where(
-                        SqlConversationMetadata.workspace_id == current_workspace_id(),
-                        SqlConversationMetadata.id == conversation_id,
-                    )
-                ).first()
-        overrides = _decode_session_overrides(row.session_overrides)
-        session_usage: dict[str, Any] | None = None
-        if with_usage:
-            stored = meta.session_usage if meta is not None else None
-            session_usage = json.loads(stored) if stored else {}
-        return ConversationActivityFacts(
-            id=row.id,
-            agent_id=row.agent_id,
-            kind="sub_agent" if row.parent_conversation_id is not None else "default",
-            parent_conversation_id=row.parent_conversation_id,
-            root_conversation_id=row.root_conversation_id,
-            host_id=meta.host_id if meta is not None else None,
-            model_override=overrides["model_override"],
-            cost_control_mode_override=overrides["cost_control_mode_override"],
-            session_usage=session_usage,
         )
 
     def has_stored_conversation(self, conversation_id: str) -> bool:

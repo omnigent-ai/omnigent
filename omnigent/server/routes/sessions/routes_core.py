@@ -1043,64 +1043,6 @@ def _grant_continuation(permission_store: Any, session_id: str, grants: dict[str
         permission_store.grant(user_id, session_id, level)
 
 
-def _report_activity(what: str, build: Callable[[], activity_reporting.ServerActivity]) -> None:
-    """Report the activity *build* returns, only when an observer is installed.
-
-    *build* runs only then, so the default does no work. A build that raises is
-    logged and nothing is reported.
-
-    :param what: Names the activity in the log, e.g. ``"session created"``.
-    """
-    if not activity_reporting.server_activity_observed():
-        return
-    try:
-        activity = build()
-    except Exception:
-        _logger.warning("server activity: %s not built", what, exc_info=True)
-        return
-    activity_reporting.report_server_activity(activity)
-
-
-def _on_managed_sandbox(request: Request, host_id: str | None) -> bool:
-    """Whether *host_id* is connected as a server-provisioned sandbox."""
-    from omnigent.server.sharing_settings import host_is_managed_sandbox
-
-    return host_is_managed_sandbox(getattr(request.app.state, "host_registry", None), host_id)
-
-
-def _requested_create_facts(body: SessionCreateInput) -> dict[str, Any]:
-    """What a JSON create *body* asked for, as :class:`SessionCreated` fields."""
-    return {
-        "requested_host_type": body.host_type,
-        "host_id_requested": body.host_id is not None,
-        "requested_parent_id": body.parent_session_id,
-        "git_requested": body.git is not None,
-        "initial_item_count": len(body.initial_items or []),
-        "requested_cost_control_mode": body.cost_control_mode_override,
-    }
-
-
-def _session_create_failed(
-    exc: Exception, *, actor_id: str | None, origin: str, body: SessionCreateInput | None = None
-) -> activity_reporting.SessionCreated:
-    """The :class:`SessionCreated` of a create that raised *exc*, with its real status.
-
-    :param body: The JSON create's request, whose asks it carries; ``None`` for others.
-    """
-    status, failure_kind = activity_reporting._failure_status(exc)
-    return activity_reporting.SessionCreated(
-        session_id=None,
-        http_status=status,
-        actor_id=actor_id,
-        origin=origin,
-        continuation=False,
-        session=None,
-        succeeded=False,
-        failure_kind=failure_kind,
-        **(_requested_create_facts(body) if body is not None else {}),
-    )
-
-
 def register_core_routes(
     router: APIRouter,
     *,
@@ -2289,13 +2231,27 @@ def register_core_routes(
             try:
                 result = await _create_bundled_session_from_multipart(request, user_id)
             except Exception as exc:
-                _report_activity(
-                    "bundled session create failure",
-                    functools.partial(
-                        _session_create_failed, exc, actor_id=user_id, origin="bundled_create"
-                    ),
-                )
+                if activity_reporting.server_activity_observed():
+                    await activity_reporting.report_server_activity(
+                        activity_reporting.BundledSessionCreated(
+                            session_id=None,
+                            http_status=None,
+                            actor_id=user_id,
+                            request=request,
+                            error=exc,
+                        )
+                    )
                 raise
+            if activity_reporting.server_activity_observed():
+                await activity_reporting.report_server_activity(
+                    activity_reporting.BundledSessionCreated(
+                        session_id=result.session_id,
+                        http_status=201,
+                        actor_id=user_id,
+                        request=request,
+                        result=result,
+                    )
+                )
             # Surface the freshly-minted session id (the request path has no
             # {session_id} on create); the middleware promotes a bag session_id
             # to the audit row's session_id column.
@@ -2681,16 +2637,17 @@ def register_core_routes(
                     # Not a failed create: the handler below returns the winning session.
                     raise
                 except Exception as exc:
-                    _report_activity(
-                        "session create failure",
-                        functools.partial(
-                            _session_create_failed,
-                            exc,
-                            actor_id=user_id,
-                            origin="create",
-                            body=body,
-                        ),
-                    )
+                    if activity_reporting.server_activity_observed():
+                        await activity_reporting.report_server_activity(
+                            activity_reporting.SessionCreated(
+                                session_id=None,
+                                http_status=None,
+                                actor_id=user_id,
+                                request=request,
+                                body=body,
+                                error=exc,
+                            )
+                        )
                     raise
                 # Notify the runner about the new session so it can resolve
                 # the spec and cache sub_agent_name before the first turn.
@@ -2986,27 +2943,25 @@ def register_core_routes(
                         "The role start changed; retry the request", code=ErrorCode.CONFLICT
                     )
                 resp.labels.pop(PROJECT_IDENTITY_PENDING_LABEL_KEY, None)
-            # Reported once the create stands, after a role start is ready.
-            _report_activity(
-                "session created",
-                lambda: activity_reporting.SessionCreated(
-                    session_id=resp.id,
-                    http_status=201,
-                    actor_id=user_id,
-                    origin="create",
-                    continuation=False,
-                    session=activity_reporting.SessionFacts.of(conv),
-                    harness=resp.harness,
-                    host_is_managed_sandbox=_on_managed_sandbox(request, resp.host_id),
-                    **_requested_create_facts(body),
-                ),
-            )
-            return resp
         except (Exception, asyncio.CancelledError):
             if role_session is not None:
                 # Undo failed internal creates before a retry can make another session.
                 await _finish_undo(unreturned)
             raise
+        # Reported once the create stands, after a role start is ready.
+        if activity_reporting.server_activity_observed():
+            await activity_reporting.report_server_activity(
+                activity_reporting.SessionCreated(
+                    session_id=resp.id,
+                    http_status=201,
+                    actor_id=user_id,
+                    request=request,
+                    body=body,
+                    response=resp,
+                    conversation=conv,
+                )
+            )
+        return resp
 
     async def create_session_for_person(
         request: Request,
@@ -3563,40 +3518,6 @@ def register_core_routes(
                     workspace=parsed_metadata.workspace,
                     host_id=parsed_metadata.host_id,
                 )
-            if activity_reporting.server_activity_observed():
-                # The insert returns only ids, so the new row's facts are read back
-                # narrowly. A read that fails drops the report.
-                try:
-                    created_facts = await asyncio.to_thread(
-                        conversation_store.get_activity_facts, result.session_id
-                    )
-                except Exception:
-                    _logger.warning(
-                        "server activity: bundled session created not built", exc_info=True
-                    )
-                else:
-                    from omnigent.harness_aliases import canonicalize_harness
-
-                    bundled_harness = spec_harness(spec)
-                    _report_activity(
-                        "bundled session created",
-                        lambda: activity_reporting.SessionCreated(
-                            session_id=result.session_id,
-                            http_status=201,
-                            actor_id=user_id,
-                            origin="bundled_create",
-                            continuation=False,
-                            session=(
-                                None
-                                if created_facts is None
-                                else activity_reporting.SessionFacts.of_projection(created_facts)
-                            ),
-                            harness=canonicalize_harness(bundled_harness) or bundled_harness,
-                            host_is_managed_sandbox=_on_managed_sandbox(
-                                request, None if created_facts is None else created_facts.host_id
-                            ),
-                        ),
-                    )
             return result
 
         if parsed_metadata.parent_session_id is not None:
@@ -6561,20 +6482,22 @@ def register_core_routes(
             user_id, session_id, access.conversation
         )
         # A model set or cleared is reported once the whole PATCH has succeeded.
-        if (model_override is not None or clear_model) and conv is not None:
-            previous = conv
-            _report_activity(
-                "model changed",
-                lambda: activity_reporting.ModelChanged(
+        if (
+            activity_reporting.server_activity_observed()
+            and (model_override is not None or clear_model)
+            and conv is not None
+        ):
+            await activity_reporting.report_server_activity(
+                activity_reporting.ModelChanged(
                     session_id=session_id,
                     http_status=200,
                     actor_id=user_id,
-                    previous=activity_reporting.SessionFacts.of(previous),
-                    change="cleared" if clear_model else "set",
-                    model=None if clear_model else updated.model_override,
-                    silent=body.silent,
+                    previous=conv,
+                    updated=updated,
+                    body=body,
+                    clear_model=clear_model,
                     deferred=defer_side_settings,
-                ),
+                )
             )
         return snapshot
 
@@ -6661,20 +6584,17 @@ def register_core_routes(
         """
         fork = await _fork_session(request, source_id, body)
         assert fork is not None
-        _report_activity(
-            "session forked",
-            lambda: activity_reporting.SessionCreated(
-                session_id=fork.id,
-                http_status=201,
-                actor_id=_get_user_id(request, auth_provider),
-                origin="fork",
-                continuation=body.continuation,
-                session=activity_reporting.SessionFacts.of_response(fork),
-                harness=fork.harness,
-                host_is_managed_sandbox=_on_managed_sandbox(request, fork.host_id),
-                requested_host_type=body.host_type,
-            ),
-        )
+        if activity_reporting.server_activity_observed():
+            await activity_reporting.report_server_activity(
+                activity_reporting.SessionForked(
+                    session_id=fork.id,
+                    http_status=201,
+                    actor_id=_get_user_id(request, auth_provider),
+                    request=request,
+                    body=body,
+                    response=fork,
+                )
+            )
         return fork
 
     async def _fork_session(
@@ -8403,19 +8323,17 @@ def register_core_routes(
                     ),
                 )
                 # The one report of this continuation; its fork is not reported as one.
-                _report_activity(
-                    "session continued",
-                    lambda: activity_reporting.SessionCreated(
-                        session_id=fork.id,
-                        http_status=202 if reason == "clear" else 200,
-                        actor_id=user_id,
-                        origin=reason,
-                        continuation=True,
-                        session=activity_reporting.SessionFacts.of_response(fork),
-                        harness=fork.harness,
-                        host_is_managed_sandbox=_on_managed_sandbox(request, fork.host_id),
-                    ),
-                )
+                if activity_reporting.server_activity_observed():
+                    await activity_reporting.report_server_activity(
+                        activity_reporting.SessionContinued(
+                            session_id=fork.id,
+                            http_status=202 if reason == "clear" else 200,
+                            actor_id=user_id,
+                            request=request,
+                            reason=reason,
+                            response=fork,
+                        )
+                    )
                 return fork.id
 
         # Shielded: once allowed, the move runs to its end (placed, or rolled

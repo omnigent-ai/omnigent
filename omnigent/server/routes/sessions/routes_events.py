@@ -108,11 +108,9 @@ from omnigent.server._elicitation_registry import (
 )
 from omnigent.server.activity_reporting import (
     InputReceived,
-    SessionFacts,
-    TurnEnded,
+    SessionStatusReported,
     report_server_activity,
     server_activity_observed,
-    server_activity_taken,
 )
 from omnigent.server.agent_session_scope import (
     agent_scope_enabled,
@@ -2322,51 +2320,22 @@ def register_events_routes(
                     conv, agent_store=agent_store, agent_cache=agent_cache
                 ),
             )
-        # A session input is reported once its outcome is known, from the returns
-        # below. Approvals and runner-relayed events are not inputs.
         input_policy_verdict: str | None = None
-        input_fields: dict[str, Any] | None = None
-        if server_activity_observed() and body.type in (
-            "message",
-            _INTERRUPT_TYPE,
-            _STOP_SESSION_TYPE,
-            _SLASH_COMMAND_TYPE,
-        ):
-            try:
-                input_content = body.data.get("content")
-                input_blocks = (
-                    [block.get("type") for block in input_content if isinstance(block, dict)]
-                    if isinstance(input_content, list)
-                    else []
-                )
-                input_role = body.data.get("role")
-                input_origin = body.data.get("origin")
-                input_fields = {
-                    "session_id": session_id,
-                    "http_status": 202,
-                    "actor_id": user_id,
-                    "session": SessionFacts.of(conv),
-                    "event_type": body.type,
-                    "role": input_role
-                    if body.type == "message" and isinstance(input_role, str)
-                    else None,
-                    "model_override_present": body.model_override is not None,
-                    "client_tool_count": len(body.tools or []),
-                    "message_origin": input_origin if isinstance(input_origin, str) else None,
-                    "input_bytes": len(json.dumps(body.data)),
-                    "attachment_count": sum(
-                        block in ("input_image", "input_file") for block in input_blocks
-                    ),
-                    "has_image": "input_image" in input_blocks,
-                }
-            except Exception:
-                _logger.warning("Couldn't describe the input to %s", session_id, exc_info=True)
+        input_conversation = conv
 
-        def _report_input(outcome: str, policy_verdict: str | None = None) -> None:
-            """Report this input's *outcome*, when an observer is installed."""
-            if input_fields is not None:
-                report_server_activity(
-                    InputReceived(outcome=outcome, policy_verdict=policy_verdict, **input_fields)
+        async def _report_input(outcome: str, policy_verdict: str | None = None) -> None:
+            """Report this event's *outcome*, when an observer is installed."""
+            if server_activity_observed():
+                await report_server_activity(
+                    InputReceived(
+                        session_id=session_id,
+                        http_status=202,
+                        actor_id=user_id,
+                        body=body,
+                        conversation=input_conversation,
+                        outcome=outcome,
+                        policy_verdict=policy_verdict,
+                    )
                 )
 
         if (
@@ -2752,7 +2721,7 @@ def register_events_routes(
                 # /events so postEvent doesn't throw on an unexpected
                 # response body. queued=False signals the event was
                 # handled synchronously (denied, not queued for a turn).
-                _report_input("denied", _input_verdict.get("verdict"))
+                await _report_input("denied", _input_verdict.get("verdict"))
                 return {"queued": False, "denied": True, "reason": reason}
             input_policy_verdict = "allow"
             start_fire_stage("input_validation", session_id=session_id)
@@ -2784,7 +2753,7 @@ def register_events_routes(
                 # leading running is not).
                 _publish_input_deny_terminal(session_id, conv, reason)
                 _publish_status(session_id, "idle")
-                _report_input("denied", _input_verdict.get("verdict"))
+                await _report_input("denied", _input_verdict.get("verdict"))
                 return {"queued": False, "denied": True, "reason": reason}
             input_policy_verdict = "allow"
             start_fire_stage("input_validation", session_id=session_id)
@@ -3147,7 +3116,7 @@ def register_events_routes(
                     session_id,
                     {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE},
                 )
-            _report_input("accepted")
+            await _report_input("accepted")
             return {"queued": False}
         if body.type == _STOP_SESSION_TYPE:
             control_runner = await _get_runner_client(
@@ -3370,7 +3339,7 @@ def register_events_routes(
                 )
             except Exception:
                 pass
-            _report_input("accepted")
+            await _report_input("accepted")
             return {"queued": False}
         if body.type == _APPROVAL_TYPE:
             # Deliver the verdict through the shared resolver: it
@@ -3391,6 +3360,7 @@ def register_events_routes(
             await _apply_pending_policy_ask_writes(
                 session_id, conv, conversation_store, agent_store, body.data
             )
+            await _report_input("accepted")
             return {"queued": False}
         if body.type == _MCP_ELICITATION_TYPE:
             # The runner's inline MCP elicitation callback fires when
@@ -4012,57 +3982,22 @@ def register_events_routes(
                 background_tasks=bg_tasks,
                 blocked_on=blocked_on,
             )
-            # A native harness's turn doesn't pass the runner relay, so a status
-            # that proves the turn's outcome reports the turn's end.
             if server_activity_observed():
-                raw_turn_outcome = data.get("turn_outcome")
-                reported_turn_outcome = (
-                    raw_turn_outcome if isinstance(raw_turn_outcome, str) else None
+                await report_server_activity(
+                    SessionStatusReported(
+                        session_id=session_id,
+                        http_status=None,
+                        conversation=conv,
+                        status=status,
+                        data=data,
+                        response_id=response_id,
+                        error=status_error,
+                        agent_store=agent_store,
+                        agent_cache=agent_cache,
+                        harness=harness,
+                        harness_resolved=harness_resolved,
+                    )
                 )
-                terminal_event: str | None = None
-                if reported_turn_outcome in {"completed", "failed", "cancelled"}:
-                    terminal_event = f"response.{reported_turn_outcome}"
-                elif status == "failed":
-                    terminal_event = "response.failed"
-                elif turn_completed:
-                    terminal_event = "response.completed"
-                if (
-                    terminal_event is not None
-                    and isinstance(response_id, str)
-                    and response_id
-                    and server_activity_taken(TurnEnded, observed_at="status")
-                ):
-                    if not harness_resolved:
-                        try:
-                            harness = await asyncio.to_thread(
-                                _native_pane_harness,
-                                conv,
-                                agent_store=agent_store,
-                                agent_cache=agent_cache,
-                            )
-                            harness_resolved = True
-                        except Exception:
-                            _logger.warning(
-                                "Couldn't resolve the harness of %s for its turn end",
-                                session_id,
-                                exc_info=True,
-                            )
-                    if harness_resolved and is_native_harness(harness):
-                        report_server_activity(
-                            TurnEnded(
-                                session_id=session_id,
-                                http_status=None,
-                                response_id=response_id,
-                                terminal_event=terminal_event,
-                                observed_at="status",
-                                session=SessionFacts.of(conv),
-                                error_code=status_error.code if status_error is not None else None,
-                                harness=harness,
-                                status=status,
-                                turn_outcome=reported_turn_outcome,
-                                turn_completed=turn_completed,
-                            )
-                        )
             if (
                 conv.parent_conversation_id is not None
                 and status in {"idle", "failed"}
@@ -5018,7 +4953,7 @@ def register_events_routes(
                     runner_router,
                     created_by=created_by,
                 )
-                _report_input("persisted_as_failure", input_policy_verdict)
+                await _report_input("persisted_as_failure", input_policy_verdict)
                 return _rejected_reply(item_id, offline_error.message)
             # Raise so the Omnigent server doesn't persist an item the
             # harness will never see. Other event paths (interrupt,
@@ -5353,7 +5288,7 @@ def register_events_routes(
             )
             if pending_background_title is not None:
                 pending_background_title.schedule(expected_seed_title=conv.title)
-            _report_input("accepted", input_policy_verdict)
+            await _report_input("accepted", input_policy_verdict)
             return {"queued": True, "item_id": item_id}
         if forwarding_cap is not None:
             if startup is None:
@@ -5437,7 +5372,7 @@ def register_events_routes(
         # stability) and relies on stableKey + FIFO instead.
         if dispatch.pending_id is not None:
             response["pending_id"] = dispatch.pending_id
-        _report_input(
+        await _report_input(
             "accepted" if dispatch.rejected is None else "rejected", input_policy_verdict
         )
         if dispatch.rejected is not None:

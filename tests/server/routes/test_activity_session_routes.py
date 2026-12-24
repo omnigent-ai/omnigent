@@ -1,12 +1,12 @@
 """Activity reports from the session create, fork, continuation and model routes.
 
 A create, a bundled create and a fork each report the session they made once it
-stands; a failed create reports the status it answered. A rewind, a clear and a
-role restart each report the one session they continue in, and never as a fork.
-A model set or cleared reports once its whole PATCH succeeds. Reports are built
-only when an observer is installed: with the default these routes run the
-statements they always ran, and an observer adds no read of a row the route
-already holds, only the one narrow projection a bundled create needs.
+stands, with the request, its body and the response in hand; a failed create
+reports the error it raised. A rewind, a clear and a role restart each report the
+one session they continue in, and never as a fork. A model set or cleared reports
+once its whole PATCH succeeds, with the session as it was and as it is. With the
+default observer these routes run the statements they always ran, and an
+observer adds none.
 """
 
 from __future__ import annotations
@@ -22,8 +22,15 @@ import sqlalchemy as sa
 from fastapi import FastAPI
 
 from omnigent.db.utils import now_epoch
+from omnigent.errors import OmnigentError
 from omnigent.server import activity_reporting
-from omnigent.server.activity_reporting import ModelChanged, SessionCreated, SessionFacts
+from omnigent.server.activity_reporting import (
+    BundledSessionCreated,
+    ModelChanged,
+    SessionContinued,
+    SessionCreated,
+    SessionForked,
+)
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests._helpers.statements import recorded_statements
@@ -63,12 +70,6 @@ def reports(app: FastAPI, activity_reports: RecordingObserver) -> RecordingObser
     return _observe(activity_reports)
 
 
-def _facts(store: SqlAlchemyConversationStore, session_id: str) -> SessionFacts:
-    conv = store.get_conversation(session_id)
-    assert conv is not None
-    return SessionFacts.of(conv)
-
-
 def _continuation_feature_on(app: FastAPI) -> None:
     app.state.feature_flags = resolve_feature_flags(
         {FEATURES_ENV_VAR: "terminal_rewind_continuation"}
@@ -93,9 +94,8 @@ def _added(statements: Sequence[str], baseline: Sequence[str]) -> Counter[str]:
 
 
 async def test_a_bundled_create_and_a_create_report_their_sessions(
-    client: httpx.AsyncClient, db_uri: str, reports: RecordingObserver
+    client: httpx.AsyncClient, reports: RecordingObserver
 ) -> None:
-    store = SqlAlchemyConversationStore(db_uri)
     bundled = await _bundled_create(
         client, build_agent_bundle("activity-agent", executor=_CLAUDE_SDK)
     )
@@ -117,33 +117,30 @@ async def test_a_bundled_create_and_a_create_report_their_sessions(
     assert created.status_code == 201, created.text
     created_id = created.json()["id"]
 
-    assert reports.activities == [
-        SessionCreated(
-            session_id=bundled_id,
-            http_status=201,
-            actor_id=None,
-            origin="bundled_create",
-            continuation=False,
-            session=_facts(store, bundled_id),
-            harness="claude-sdk",
-        ),
-        SessionCreated(
-            session_id=created_id,
-            http_status=201,
-            actor_id=None,
-            origin="create",
-            continuation=False,
-            session=_facts(store, created_id),
-            harness=created.json()["harness"],
-            requested_host_type="external",
-            initial_item_count=1,
-            requested_cost_control_mode="on",
-        ),
-    ]
-    assert created.json()["harness"] == "claude-sdk"
+    bundled_report, created_report = reports.activities
+    assert isinstance(bundled_report, BundledSessionCreated)
+    assert (bundled_report.session_id, bundled_report.http_status) == (bundled_id, 201)
+    assert bundled_report.actor_id is None
+    assert bundled_report.request.url.path == "/v1/sessions"
+    assert bundled_report.result is not None
+    assert bundled_report.result.session_id == bundled_id
+    assert bundled_report.error is None
+
+    assert isinstance(created_report, SessionCreated)
+    assert (created_report.session_id, created_report.http_status) == (created_id, 201)
+    assert created_report.actor_id is None
+    assert created_report.request.url.path == "/v1/sessions"
+    assert created_report.body.agent_id == bundled.json()["agent_id"]
+    assert created_report.body.cost_control_mode_override == "on"
+    assert len(created_report.body.initial_items or []) == 1
+    assert created_report.response is not None
+    assert created_report.response.id == created_id
+    assert created_report.conversation is not None
+    assert created_report.conversation.id == created_id
+    assert created_report.error is None
 
 
-async def test_a_failed_create_reports_the_status_it_answered(
+async def test_a_failed_create_reports_the_error_it_raised(
     client: httpx.AsyncClient, reports: RecordingObserver
 ) -> None:
     agent = await create_test_agent(client)
@@ -159,41 +156,26 @@ async def test_a_failed_create_reports_the_status_it_answered(
     )
 
     assert resp.status_code >= 400, resp.text
-    assert reports.activities == [
-        SessionCreated(
-            session_id=None,
-            http_status=resp.status_code,
-            actor_id=None,
-            origin="create",
-            continuation=False,
-            session=None,
-            host_id_requested=True,
-            requested_host_type="external",
-            requested_cost_control_mode="off",
-            succeeded=False,
-            failure_kind="omnigent_error",
-        )
-    ]
+    (failed,) = reports.activities
+    assert isinstance(failed, SessionCreated)
+    assert (failed.session_id, failed.http_status, failed.actor_id) == (None, None, None)
+    assert failed.body.host_id == "no-such-host"
+    assert failed.body.cost_control_mode_override == "off"
+    assert (failed.response, failed.conversation) == (None, None)
+    assert isinstance(failed.error, OmnigentError)
 
 
-async def test_a_failed_bundled_create_reports_the_status_it_answered(
+async def test_a_failed_bundled_create_reports_the_error_it_raised(
     client: httpx.AsyncClient, reports: RecordingObserver
 ) -> None:
     resp = await _bundled_create(client, b"not a bundle")
 
     assert resp.status_code >= 400, resp.text
-    (failed,) = reports.of(SessionCreated)
-    assert failed == SessionCreated(
-        session_id=None,
-        http_status=resp.status_code,
-        actor_id=None,
-        origin="bundled_create",
-        continuation=False,
-        session=None,
-        succeeded=False,
-        failure_kind=failed.failure_kind,
-    )
-    assert failed.failure_kind in {"http_exception", "omnigent_error"}
+    (failed,) = reports.activities
+    assert isinstance(failed, BundledSessionCreated)
+    assert (failed.session_id, failed.http_status, failed.actor_id) == (None, None, None)
+    assert failed.result is None
+    assert isinstance(failed.error, Exception)
 
 
 # -- forks and continuations ----------------------------------------------------------
@@ -221,18 +203,13 @@ async def test_a_fork_is_reported_once_from_its_route(
 
     assert resp.status_code == 201, resp.text
     fork_id = resp.json()["id"]
-    assert reports.activities == [
-        SessionCreated(
-            session_id=fork_id,
-            http_status=201,
-            actor_id=None,
-            origin="fork",
-            continuation=continuation,
-            session=_facts(store, fork_id),
-            harness="claude-sdk",
-            requested_host_type="external",
-        )
-    ]
+    (forked,) = reports.activities
+    assert isinstance(forked, SessionForked)
+    assert (forked.session_id, forked.http_status, forked.actor_id) == (fork_id, 201, None)
+    assert forked.request.url.path == f"/v1/sessions/{source_id}/fork"
+    assert forked.body.continuation is continuation
+    assert forked.body.up_to_response_id == "resp_1"
+    assert forked.response.id == fork_id
 
 
 @pytest.mark.parametrize(("command", "status"), [("rewind", 200), ("clear", 202)])
@@ -254,17 +231,15 @@ async def test_a_continuation_reports_its_one_new_session(
     new_id = resp.json()["session_id"]
     assert new_id != source_id
     assert live_runner.superseded == [(source_id, new_id, command)]
-    assert reports.activities == [
-        SessionCreated(
-            session_id=new_id,
-            http_status=status,
-            actor_id=None,
-            origin=command,
-            continuation=True,
-            session=_facts(store, new_id),
-            harness="claude-sdk",
-        )
-    ]
+    (continued,) = reports.activities
+    assert isinstance(continued, SessionContinued)
+    assert (continued.session_id, continued.http_status, continued.actor_id) == (
+        new_id,
+        status,
+        None,
+    )
+    assert continued.reason == command
+    assert continued.response.id == new_id
 
 
 async def test_a_role_restart_reports_its_one_new_session(restart_case: Any) -> None:
@@ -275,19 +250,11 @@ async def test_a_role_restart_reports_its_one_new_session(restart_case: Any) -> 
 
         assert not failed, result
         new_id = result["session_id"]
-        conv = case.store.get_conversation(new_id)
-        assert conv is not None
-        (created,) = observer.of(SessionCreated)
-        assert created == SessionCreated(
-            session_id=new_id,
-            http_status=200,
-            actor_id=created.actor_id,
-            origin="role_restart",
-            continuation=True,
-            session=SessionFacts.of(conv),
-            harness=created.harness,
-        )
-        assert created.actor_id is not None
+        (continued,) = observer.of(SessionContinued)
+        assert (continued.session_id, continued.http_status) == (new_id, 200)
+        assert continued.reason == "role_restart"
+        assert continued.response.id == new_id
+        assert continued.actor_id is not None
 
 
 # -- model changes --------------------------------------------------------------------
@@ -305,41 +272,40 @@ async def _session(client: httpx.AsyncClient, db_uri: str, **create: Any) -> str
 
 
 @pytest.mark.parametrize(
-    ("patch", "change", "model"),
+    ("patch", "cleared", "model"),
     [
-        ({"model_override": "gpt-5.6-sol"}, "set", "gpt-5.6-sol"),
-        ({"model_override": "gpt-5.6-sol", "silent": True}, "set", "gpt-5.6-sol"),
-        ({"model_override": "default"}, "cleared", None),
+        ({"model_override": "gpt-5.6-sol"}, False, "gpt-5.6-sol"),
+        ({"model_override": "gpt-5.6-sol", "silent": True}, False, "gpt-5.6-sol"),
+        ({"model_override": "default"}, True, None),
     ],
     ids=["set", "silent", "cleared"],
 )
-async def test_a_model_change_reports_the_session_as_it_was(
+async def test_a_model_change_reports_the_session_as_it_was_and_is(
     client: httpx.AsyncClient,
     db_uri: str,
     reports: RecordingObserver,
     patch: dict[str, Any],
-    change: str,
+    cleared: bool,
     model: str | None,
 ) -> None:
     session_id = await _session(client, db_uri)
-    previous = _facts(SqlAlchemyConversationStore(db_uri), session_id)
     reports.activities.clear()
 
     resp = await client.patch(f"/v1/sessions/{session_id}", json=patch)
 
     assert resp.status_code == 200, resp.text
-    assert previous.model_override == "gpt-5.6-luna"
-    assert reports.activities == [
-        ModelChanged(
-            session_id=session_id,
-            http_status=200,
-            actor_id=None,
-            previous=previous,
-            change=change,
-            model=model,
-            silent=bool(patch.get("silent")),
-        )
-    ]
+    (changed,) = reports.activities
+    assert isinstance(changed, ModelChanged)
+    assert (changed.session_id, changed.http_status, changed.actor_id) == (
+        session_id,
+        200,
+        None,
+    )
+    assert changed.previous.model_override == "gpt-5.6-luna"
+    assert changed.updated.model_override == model
+    assert changed.body.silent is bool(patch.get("silent"))
+    assert changed.clear_model is cleared
+    assert changed.deferred is False
 
 
 async def test_a_patch_without_a_model_reports_nothing(
@@ -407,6 +373,9 @@ async def _prepared(
     if operation == "create":
         agent = await create_test_agent(client)
         return lambda: client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    if operation == "bundled":
+        bundle = build_agent_bundle("activity-agent")
+        return lambda: _bundled_create(client, bundle)
     if operation == "fork":
         source_id = await create_placed_session(client, store, host=False, runner_id=None)
         return lambda: client.post(f"/v1/sessions/{source_id}/fork", json={})
@@ -419,8 +388,8 @@ async def _prepared(
     )
 
 
-@pytest.mark.parametrize("operation", ["create", "fork", "rewind", "model"])
-async def test_an_observer_adds_no_statement_to_a_route_holding_its_row(
+@pytest.mark.parametrize("operation", ["create", "bundled", "fork", "rewind", "model"])
+async def test_an_observer_adds_no_statement(
     client: httpx.AsyncClient,
     db_uri: str,
     live_runner: LiveRunner,
@@ -453,24 +422,3 @@ async def test_an_observer_adds_no_statement_to_a_route_holding_its_row(
     assert default, "no statement was recorded"
     assert observer.activities, "the observed request reported nothing"
     assert _added(observed, default) == Counter()
-
-
-async def test_an_observer_adds_one_narrow_read_to_a_bundled_create(
-    client: httpx.AsyncClient, db_uri: str
-) -> None:
-    bundle = build_agent_bundle("activity-agent")
-    assert (await _bundled_create(client, bundle)).status_code == 201
-    with recorded_statements(engines=[sa.Engine], own_work_only=True) as default:
-        assert (await _bundled_create(client, bundle)).status_code == 201
-    observer = _observe(RecordingObserver())
-    with recorded_statements(engines=[sa.Engine], own_work_only=True) as observed:
-        resp = await _bundled_create(client, bundle)
-    assert resp.status_code == 201, resp.text
-    store = SqlAlchemyConversationStore(db_uri)
-    with recorded_statements(engines=[sa.Engine], own_work_only=True) as projection:
-        store.get_activity_facts(resp.json()["session_id"])
-
-    assert len(observer.of(SessionCreated)) == 1
-    assert projection
-    assert _added(observed, default) == Counter(projection)
-    assert not any("session_state" in statement.lower() for statement in projection)

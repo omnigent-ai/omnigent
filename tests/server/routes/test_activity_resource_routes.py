@@ -1,10 +1,11 @@
 """Activity reports from the comment, permission, file upload and shell routes.
 
 Each route reports once its outcome is known, to the observer an embedding
-application installs. A failure reports the status the route answered with. A
-report is built, and the permission routes read their one narrow session
-projection, only when an observer is installed, so with the default the routes
-run the statements they always ran.
+application installs, with what the route has in hand: the stored comment, the
+stored file's resource, the shell request's body, the permission granted or
+revoked. A failed shell command reports the error it raised. A report is built
+only when an observer is installed, and an observer adds no statement, so the
+routes run the statements they always ran.
 """
 
 from __future__ import annotations
@@ -18,10 +19,11 @@ from typing import Any
 
 import httpx
 import pytest
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 from starlette.datastructures import UploadFile
 
+from omnigent.errors import OmnigentError
 from omnigent.runtime import set_runner_router
 from omnigent.server import activity_reporting
 from omnigent.server.activity_reporting import (
@@ -29,7 +31,6 @@ from omnigent.server.activity_reporting import (
     FileUploaded,
     PermissionChanged,
     ServerActivity,
-    SessionFacts,
     ShellCommandRun,
 )
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
@@ -65,20 +66,20 @@ _SHELL_RESULT = {
 }
 
 
-class _FailingObserver:
+class _FailingObserver(RecordingObserver):
     """An observer whose every report raises."""
 
-    def handle(self, activity: ServerActivity) -> None:
-        raise RuntimeError(f"observer down on {activity.name}")
+    async def handle(self, activity: ServerActivity) -> None:
+        raise RuntimeError(f"observer down on {type(activity).__name__}")
 
 
-def _observe(observer: object) -> None:
+def _observe(observer: RecordingObserver) -> None:
     """Install *observer* the way an embedding application does, after the app is built.
 
     ``create_app`` installs its own observer, the default for the shared app
     fixtures, so an observer installed before the app would be replaced.
     """
-    activity_reporting.install_server_activity_observer(observer)  # type: ignore[arg-type]
+    activity_reporting.install_server_activity_observer(observer)
 
 
 def _owned_session(db_uri: str, *, grantee: str | None = None) -> str:
@@ -161,16 +162,16 @@ async def _shell(
 # -- comments -------------------------------------------------------------------------
 
 
-async def test_a_comment_is_reported_before_its_trigger_event(
+async def test_a_comment_is_reported_after_its_trigger_event(
     auth_client: httpx.AsyncClient, db_uri: str
 ) -> None:
     session_id = _owned_session(db_uri)
     order: list[str] = []
 
     class _Ordered(RecordingObserver):
-        def handle(self, activity: ServerActivity) -> None:
-            order.append(activity.name)
-            super().handle(activity)
+        async def handle(self, activity: ServerActivity) -> None:
+            order.append(type(activity).__name__)
+            await super().handle(activity)
 
     def triggers_enabled() -> bool:
         # Asked first thing by the trigger notification; off, so nothing is queued.
@@ -190,15 +191,16 @@ async def test_a_comment_is_reported_before_its_trigger_event(
         session_triggers.configure(None)
 
     assert response.status_code == 200
-    assert order == ["omnigent.comment.created", "trigger"]
-    assert observer.activities == [
-        CommentCreated(
-            session_id=session_id,
-            http_status=None,
-            actor_id=_ALICE,
-            comment_id=response.json()["id"],
-        )
-    ]
+    assert order == ["trigger", "CommentCreated"]
+    (created,) = observer.activities
+    assert isinstance(created, CommentCreated)
+    assert (created.session_id, created.http_status, created.actor_id) == (
+        session_id,
+        None,
+        _ALICE,
+    )
+    assert created.comment.id == response.json()["id"]
+    assert created.comment.body == "Looks good"
 
 
 # -- permissions ----------------------------------------------------------------------
@@ -208,7 +210,7 @@ async def test_a_comment_is_reported_before_its_trigger_event(
     ("change", "status", "level"),
     [("grant", 200, LEVEL_READ), ("revoke", 204, None)],
 )
-async def test_a_permission_change_reports_from_one_narrow_read(
+async def test_a_permission_change_reports_and_adds_no_statement(
     auth_client: httpx.AsyncClient, db_uri: str, change: str, status: int, level: int | None
 ) -> None:
     grantee = _BOB if change == "revoke" else None
@@ -229,24 +231,16 @@ async def test_a_permission_change_reports_from_one_narrow_read(
         assert (
             await _change_permission(auth_client, observed_session, change)
         ).status_code == status
-    store = SqlAlchemyConversationStore(db_uri)
-    with recorded_statements(db_uri) as projection:
-        store.get_activity_facts(observed_session)
 
-    # The default adds nothing; an observer adds exactly one narrow read.
-    assert _added(observed, default) == Counter(projection)
-    assert projection
-    assert not any("session_state" in statement.lower() for statement in projection)
-    conv = store.get_conversation(observed_session)
-    assert conv is not None
+    assert default
+    assert _added(observed, default) == Counter()
     assert observer.activities == [
         PermissionChanged(
             session_id=observed_session,
             http_status=status,
             actor_id=_ALICE,
-            session=SessionFacts.of(conv),
+            grantee=_BOB,
             level=level,
-            revoked=change == "revoke",
         )
     ]
 
@@ -268,14 +262,15 @@ def test_an_upload_reports_the_stored_file(
             session_id=session_id,
             http_status=201,
             actor_id=None,
-            file_id=response.json()["id"],
-            size_bytes=4,
+            resource=response.json(),
+            size=4,
             content_type="text/plain",
+            initial_input=False,
         )
     ]
 
 
-def test_an_upload_the_store_refuses_reports_its_real_status(
+def test_an_upload_the_store_refuses_reports_nothing(
     upload_client: tuple[TestClient, str],  # noqa: F811 — the imported fixture
     activity_reports: RecordingObserver,
     tmp_path: Path,
@@ -288,22 +283,11 @@ def test_an_upload_the_store_refuses_reports_its_real_status(
     response = _upload(client, session_id)
 
     assert response.status_code == 500
-    assert activity_reports.activities == [
-        FileUploaded(
-            session_id=session_id,
-            http_status=500,
-            actor_id=None,
-            file_id=None,
-            size_bytes=4,
-            content_type="text/plain",
-            succeeded=False,
-            failure_kind="omnigent_error",
-        )
-    ]
+    assert activity_reports.activities == []
 
 
 @pytest.mark.parametrize("stored", [True, False])
-async def test_an_initial_input_upload_reports_with_its_session_create(
+async def test_an_initial_input_upload_reports_with_no_status_of_its_own(
     db_uri: str, tmp_path: Path, activity_reports: RecordingObserver, stored: bool
 ) -> None:
     store = SqlAlchemyConversationStore(db_uri)
@@ -334,26 +318,28 @@ async def test_an_initial_input_upload_reports_with_its_session_create(
         )
 
     assert response.status_code == (200 if stored else 500)
-    # Its own status is the create's, so a stored initial file reports none.
-    assert activity_reports.activities == [
-        FileUploaded(
-            session_id=session_id,
-            http_status=None if stored else 500,
-            actor_id=None,
-            file_id=response.json()["id"] if stored else None,
-            size_bytes=4,
-            content_type="text/plain",
-            with_session_create=True,
-            succeeded=stored,
-            failure_kind=None if stored else "omnigent_error",
-        )
-    ]
+    # Its status is the create's, so a stored initial file reports none of its own.
+    assert activity_reports.activities == (
+        [
+            FileUploaded(
+                session_id=session_id,
+                http_status=None,
+                actor_id=None,
+                resource=response.json(),
+                size=4,
+                content_type="text/plain",
+                initial_input=True,
+            )
+        ]
+        if stored
+        else []
+    )
 
 
 # -- the environment shell ------------------------------------------------------------
 
 
-async def test_a_shell_command_reports_its_length(
+async def test_a_shell_command_reports_its_request(
     shell_client: tuple[httpx.AsyncClient, str], activity_reports: RecordingObserver
 ) -> None:
     client, session_id = shell_client
@@ -367,38 +353,33 @@ async def test_a_shell_command_reports_its_length(
             http_status=200,
             actor_id=None,
             environment_id="default",
-            command_length=len("echo hello"),
+            body={"command": "echo hello"},
         )
     ]
 
 
 @pytest.mark.parametrize(
-    ("runner_status", "failure_kind"),
-    # A refusal the proxy raises as an HTTP exception keeps its own status, not 500.
-    [(409, "http_exception"), (404, "omnigent_error")],
+    ("runner_status", "error_type"),
+    # A refusal the proxy raises as an HTTP exception reaches the observer as one.
+    [(409, HTTPException), (404, OmnigentError)],
 )
-async def test_a_failed_shell_command_reports_the_status_it_answered(
+async def test_a_failed_shell_command_reports_the_error_it_raised(
     shell_client: tuple[httpx.AsyncClient, str],
     activity_reports: RecordingObserver,
     runner_status: int,
-    failure_kind: str,
+    error_type: type[Exception],
 ) -> None:
     client, session_id = shell_client
 
     response = await _shell(client, session_id, runner_status=runner_status)
 
     assert response.status_code == runner_status
-    assert activity_reports.activities == [
-        ShellCommandRun(
-            session_id=session_id,
-            http_status=runner_status,
-            actor_id=None,
-            environment_id="default",
-            command_length=len("echo hello"),
-            succeeded=False,
-            failure_kind=failure_kind,
-        )
-    ]
+    (failed,) = activity_reports.activities
+    assert isinstance(failed, ShellCommandRun)
+    assert (failed.session_id, failed.http_status, failed.actor_id) == (session_id, None, None)
+    assert failed.environment_id == "default"
+    assert failed.body == {"command": "echo hello"}
+    assert type(failed.error) is error_type
 
 
 # -- an observer that raises ----------------------------------------------------------
@@ -421,9 +402,9 @@ async def test_an_observer_that_raises_never_fails_a_comment_or_permission_chang
         for record in caplog.records
         if record.name == activity_reporting.__name__
     ] == [
-        "server activity observer failed on omnigent.comment.created",
-        "server activity observer failed on omnigent.session.permission_changed",
-        "server activity observer failed on omnigent.session.permission_changed",
+        "server activity observer failed on CommentCreated",
+        "server activity observer failed on PermissionChanged",
+        "server activity observer failed on PermissionChanged",
     ]
 
 

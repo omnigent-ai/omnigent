@@ -1,16 +1,16 @@
-"""Activity reports from the session events route: inputs and native turn ends.
+"""Activity reports from the session events route: inputs and session statuses.
 
-An input is reported once its outcome is known. A native harness's status that
-proves the turn's outcome reports the turn's end, once the observer says it takes
-it. With the do-nothing default, the route builds no report and resolves no
-harness for one, so it runs the statements it always ran.
+An input is reported once its outcome is known, with the event's body and the
+stored session in hand. A session status is reported once it is published, with
+the harness the route resolved, if it resolved one. With the do-nothing default
+the route builds no report, and an observer adds no statement and no harness
+resolve, so the route runs what it always ran.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import threading
 from collections import Counter
@@ -28,8 +28,7 @@ from omnigent.server import activity_reporting, session_live_state
 from omnigent.server.activity_reporting import (
     InputReceived,
     ServerActivity,
-    SessionFacts,
-    TurnEnded,
+    SessionStatusReported,
 )
 from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes.sessions import routes_events
@@ -40,7 +39,7 @@ from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemySche
 from omnigent.tools.builtins.load_skill import format_skill_meta_text
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
-from tests.server._activity_capture import RecordingObserver, SelectiveObserver, TakesCall
+from tests.server._activity_capture import RecordingObserver
 from tests.server.helpers import (
     create_session_for_agent,
     create_test_agent,
@@ -52,27 +51,24 @@ _OPENCODE = {"type": "omnigent", "config": {"harness": "opencode-native"}}
 _SKILL = {"name": "review", "description": "Review the change.", "content": "Look hard."}
 
 
-def _observe(observer: object) -> None:
+def _observe(observer: RecordingObserver | None) -> None:
     """Install *observer* the way an embedding application does, after the app is built.
 
     ``create_app`` installs its own observer, the default for the shared app
     fixtures, so an observer installed before the app would be replaced.
     """
-    activity_reporting.install_server_activity_observer(observer)  # type: ignore[arg-type]
+    activity_reporting.install_server_activity_observer(observer)
 
 
-def _takes_everything(_call: TakesCall) -> bool:
-    return True
+class _Raising(RecordingObserver):
+    """An observer whose every report raises *exc*."""
 
+    def __init__(self, exc: BaseException) -> None:
+        super().__init__()
+        self.exc = exc
 
-def _declines_status_turn_ends(call: TakesCall) -> bool:
-    return not (call.activity_type is TurnEnded and call.observed_at == "status")
-
-
-def _facts(db_uri: str, session_id: str) -> SessionFacts:
-    conv = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
-    assert conv is not None
-    return SessionFacts.of(conv)
+    async def handle(self, activity: ServerActivity) -> None:
+        raise self.exc
 
 
 def _message(role: str = "user", text: str = "hello", **data: Any) -> dict[str, Any]:
@@ -207,29 +203,25 @@ async def _attach_policy(client: httpx.AsyncClient, session_id: str, action: str
     assert response.status_code == 200, response.text
 
 
-def _input(
-    db_uri: str,
+def _assert_input(
+    activity: ServerActivity,
     session_id: str,
     event: dict[str, Any],
     *,
     outcome: str,
     policy_verdict: str | None,
-    **fields: Any,
 ) -> InputReceived:
-    data = event.get("data", {})
-    role = data.get("role") if event["type"] == "message" else None
-    return InputReceived(
-        session_id=session_id,
-        http_status=202,
-        actor_id=None,
-        outcome=outcome,
-        session=_facts(db_uri, session_id),
-        event_type=event["type"],
-        role=role,
-        policy_verdict=policy_verdict,
-        input_bytes=len(json.dumps(data)),
-        **fields,
+    """Check *activity* reports *event*'s *outcome* on *session_id*, and return it."""
+    assert isinstance(activity, InputReceived)
+    assert (activity.session_id, activity.http_status, activity.actor_id) == (
+        session_id,
+        202,
+        None,
     )
+    assert (activity.outcome, activity.policy_verdict) == (outcome, policy_verdict)
+    assert activity.body.type == event["type"]
+    assert activity.conversation.id == session_id
+    return activity
 
 
 # -- inputs -------------------------------------------------------------------------
@@ -259,16 +251,10 @@ async def test_a_message_the_runner_takes_reports_accepted(
 
     assert response.status_code == 202, response.text
     assert response.json().get("rejected") is None
-    assert observer.of(InputReceived) == [
-        _input(
-            db_uri,
-            session_id,
-            event,
-            outcome="accepted",
-            policy_verdict=policy_verdict,
-            message_origin=event["data"].get("origin"),
-        )
-    ]
+    (reported,) = observer.of(InputReceived)
+    _assert_input(reported, session_id, event, outcome="accepted", policy_verdict=policy_verdict)
+    assert reported.body.data["role"] == event["data"]["role"]
+    assert reported.body.data.get("origin") == event["data"].get("origin")
 
 
 async def test_a_denied_message_reports_the_verdict_and_what_it_carried(
@@ -297,19 +283,11 @@ async def test_a_denied_message_reports_the_verdict_and_what_it_carried(
 
     assert response.status_code == 202, response.text
     assert response.json()["denied"] is True
-    assert observer.activities == [
-        _input(
-            db_uri,
-            session_id,
-            event,
-            outcome="denied",
-            policy_verdict="deny",
-            model_override_present=True,
-            client_tool_count=1,
-            attachment_count=2,
-            has_image=True,
-        )
-    ]
+    (reported,) = observer.activities
+    _assert_input(reported, session_id, event, outcome="denied", policy_verdict="deny")
+    assert reported.body.model_override == "gpt-5"
+    assert len(reported.body.tools or []) == 1
+    assert reported.body.data["content"] == event["data"]["content"]
 
 
 async def test_a_denied_slash_command_reports_the_verdict(
@@ -325,12 +303,11 @@ async def test_a_denied_slash_command_reports_the_verdict(
 
     assert response.status_code == 202, response.text
     assert response.json()["denied"] is True
-    assert observer.activities == [
-        _input(db_uri, session_id, event, outcome="denied", policy_verdict="deny")
-    ]
+    (reported,) = observer.activities
+    _assert_input(reported, session_id, event, outcome="denied", policy_verdict="deny")
 
 
-async def test_an_asked_slash_command_reports_the_verdict_and_its_approval_reports_nothing(
+async def test_an_asked_slash_command_reports_the_verdict_and_its_approval_reports_accepted(
     policy_client: httpx.AsyncClient, db_uri: str, policy_handlers: None
 ) -> None:
     session_id = await _session(policy_client, skills=[_SKILL])
@@ -361,9 +338,19 @@ async def test_an_asked_slash_command_reports_the_verdict_and_its_approval_repor
     assert approval.status_code == 202, approval.text
     assert response.status_code == 202, response.text
     assert response.json()["denied"] is True
-    assert observer.activities == [
-        _input(db_uri, session_id, event, outcome="denied", policy_verdict="deny")
-    ]
+    by_type = {a.body.type: a for a in observer.of(InputReceived)}
+    assert len(observer.activities) == len(by_type) == 2
+    _assert_input(
+        by_type["slash_command"], session_id, event, outcome="denied", policy_verdict="deny"
+    )
+    approved = _assert_input(
+        by_type["approval"],
+        session_id,
+        {"type": "approval"},
+        outcome="accepted",
+        policy_verdict=None,
+    )
+    assert approved.body.data["action"] == "decline"
 
 
 async def test_a_slash_command_the_runner_takes_reports_accepted_with_the_passed_policy(
@@ -385,9 +372,8 @@ async def test_a_slash_command_the_runner_takes_reports_accepted_with_the_passed
 
     assert response.status_code == 202, response.text
     assert response.json()["queued"] is True
-    assert observer.activities == [
-        _input(db_uri, session_id, event, outcome="accepted", policy_verdict="allow")
-    ]
+    (reported,) = observer.activities
+    _assert_input(reported, session_id, event, outcome="accepted", policy_verdict="allow")
 
 
 async def test_a_slash_command_with_no_agent_is_refused_before_any_outcome(
@@ -418,9 +404,8 @@ async def test_an_interrupt_or_stop_reports_accepted_with_no_policy_step(
     response = await _post(client, session_id, event)
 
     assert response.status_code == 202, response.text
-    assert observer.activities == [
-        _input(db_uri, session_id, event, outcome="accepted", policy_verdict=None)
-    ]
+    (reported,) = observer.activities
+    _assert_input(reported, session_id, event, outcome="accepted", policy_verdict=None)
 
 
 async def test_a_native_message_with_no_runner_reports_persisted_as_failure(
@@ -441,9 +426,10 @@ async def test_a_native_message_with_no_runner_reports_persisted_as_failure(
 
     assert response.status_code == 202, response.text
     assert response.json()["rejected"] is True
-    assert observer.activities == [
-        _input(db_uri, session_id, event, outcome="persisted_as_failure", policy_verdict="allow")
-    ]
+    (reported,) = observer.activities
+    _assert_input(
+        reported, session_id, event, outcome="persisted_as_failure", policy_verdict="allow"
+    )
 
 
 async def test_a_native_message_whose_terminal_fails_to_start_reports_rejected(
@@ -465,26 +451,21 @@ async def test_a_native_message_whose_terminal_fails_to_start_reports_rejected(
 
     assert response.status_code == 202, response.text
     assert response.json()["rejected"] is True
-    assert observer.activities == [
-        _input(db_uri, session_id, event, outcome="rejected", policy_verdict="allow")
-    ]
+    (reported,) = observer.activities
+    _assert_input(reported, session_id, event, outcome="rejected", policy_verdict="allow")
 
 
 async def test_an_observer_that_raises_never_fails_an_input(
     client: httpx.AsyncClient, caplog: pytest.LogCaptureFixture
 ) -> None:
-    class Failing:
-        def handle(self, activity: ServerActivity) -> None:
-            raise RuntimeError(f"observer down on {activity.name}")
-
     session_id = await _session(client)
-    _observe(Failing())
+    _observe(_Raising(RuntimeError("observer down")))
 
     with caplog.at_level(logging.WARNING):
         response = await _post(client, session_id, {"type": "interrupt"})
 
     assert response.status_code == 202, response.text
-    assert "observer down on omnigent.session.input_received" in caplog.text
+    assert "server activity observer failed on InputReceived" in caplog.text
 
 
 async def test_with_the_default_an_input_runs_the_statements_it_runs_observed(
@@ -509,55 +490,52 @@ async def test_with_the_default_an_input_runs_the_statements_it_runs_observed(
     assert Counter(observed) == Counter(default)
 
 
-# -- native turn ends ---------------------------------------------------------------
+# -- session statuses ---------------------------------------------------------------
 
 
-_PROVED_EDGES = [
-    pytest.param("idle", {"turn_outcome": "completed"}, "response.completed", id="completed"),
-    pytest.param("running", {"turn_outcome": "failed"}, "response.failed", id="failed-on-running"),
-    pytest.param("idle", {"turn_outcome": "cancelled"}, "response.cancelled", id="cancelled"),
-    pytest.param("failed", {}, "response.failed", id="failed"),
-    pytest.param("idle", {"turn_completed": True}, "response.completed", id="turn-completed"),
-]
-
-
-@pytest.mark.parametrize(("status", "data", "terminal_event"), _PROVED_EDGES)
-async def test_a_native_status_that_proves_the_turn_reports_its_end(
-    client: httpx.AsyncClient,
-    db_uri: str,
-    harness_resolves: list[str],
-    status: str,
-    data: dict[str, Any],
-    terminal_event: str,
+async def test_a_status_reports_what_the_route_has_in_hand(
+    app: FastAPI, client: httpx.AsyncClient, harness_resolves: list[str]
 ) -> None:
-    """An observer without ``takes`` takes the status turn end: one resolve, one report."""
+    session_id = await _session(client, _CODEX)
+    observer = RecordingObserver()
+    _observe(observer)
+    event = _status("idle", response_id="resp_1", turn_completed=True, turn_outcome="completed")
+
+    response = await _post(client, session_id, event)
+
+    assert response.status_code == 202, response.text
+    # No trigger or recovery needs the harness, so neither the route nor its report resolves it.
+    assert harness_resolves == []
+    (reported,) = observer.activities
+    assert isinstance(reported, SessionStatusReported)
+    assert (reported.session_id, reported.http_status) == (session_id, None)
+    assert reported.conversation.id == session_id
+    assert (reported.status, reported.response_id, reported.error) == ("idle", "resp_1", None)
+    assert reported.data["turn_outcome"] == "completed"
+    assert reported.data["turn_completed"] is True
+    assert reported.agent_store is app.state.agent_store
+    assert (reported.harness, reported.harness_resolved) == (None, False)
+
+
+async def test_a_status_reports_the_harness_the_route_resolved(
+    client: httpx.AsyncClient, db_uri: str, harness_resolves: list[str]
+) -> None:
     session_id = await _session(client, _CODEX)
     observer = RecordingObserver()
     _observe(observer)
 
-    response = await _post(client, session_id, _status(status, response_id="resp_1", **data))
+    with _triggers_on(db_uri):
+        response = await _post(
+            client, session_id, _status("idle", response_id="resp_1", turn_completed=True)
+        )
 
     assert response.status_code == 202, response.text
     assert harness_resolves == [session_id]
-    assert observer.of(TurnEnded) == [
-        TurnEnded(
-            session_id=session_id,
-            http_status=None,
-            response_id="resp_1",
-            terminal_event=terminal_event,
-            observed_at="status",
-            session=_facts(db_uri, session_id),
-            harness="codex-native",
-            status=status,
-            turn_outcome=data.get("turn_outcome"),
-            turn_completed=data.get("turn_completed", False),
-        )
-    ]
+    (reported,) = observer.of(SessionStatusReported)
+    assert (reported.harness, reported.harness_resolved) == ("codex-native", True)
 
 
-async def test_a_failed_native_status_reports_its_error_code(
-    client: httpx.AsyncClient, db_uri: str
-) -> None:
+async def test_a_failed_status_reports_its_error(client: httpx.AsyncClient) -> None:
     session_id = await _session(client, _OPENCODE)
     observer = RecordingObserver()
     _observe(observer)
@@ -567,195 +545,72 @@ async def test_a_failed_native_status_reports_its_error_code(
     )
 
     assert response.status_code == 202, response.text
-    [turn_end] = observer.of(TurnEnded)
-    assert turn_end.error_code == "native_turn_error"
-    assert (turn_end.terminal_event, turn_end.harness) == ("response.failed", "opencode-native")
+    (reported,) = observer.of(SessionStatusReported)
+    assert reported.status == "failed"
+    assert reported.error is not None
+    assert reported.error.code == "native_turn_error"
 
 
-@pytest.mark.parametrize(
-    ("status", "data"),
-    [
-        pytest.param("idle", {"response_id": "resp_1"}, id="idle-without-turn-completed"),
-        pytest.param("running", {"response_id": "resp_1"}, id="running"),
-        pytest.param(
-            "idle", {"response_id": "resp_1", "turn_outcome": "paused"}, id="unknown-outcome"
-        ),
-        pytest.param("idle", {"turn_completed": True}, id="no-response-id"),
-        pytest.param("failed", {"response_id": ""}, id="empty-response-id"),
-    ],
-)
-async def test_a_native_status_that_proves_no_turn_end_is_neither_asked_nor_reported(
-    client: httpx.AsyncClient,
-    harness_resolves: list[str],
-    status: str,
-    data: dict[str, Any],
-) -> None:
-    session_id = await _session(client, _CODEX)
-    observer = SelectiveObserver(_takes_everything)
-    _observe(observer)
-
-    response = await _post(client, session_id, _status(status, **data))
-
-    assert response.status_code == 202, response.text
-    assert observer.takes_calls == []
-    assert harness_resolves == []
-    assert observer.activities == []
-
-
-async def test_takes_is_asked_once_for_each_proved_status_turn_end(
+async def test_each_status_reports_once_in_order(
     client: httpx.AsyncClient, harness_resolves: list[str]
 ) -> None:
     session_id = await _session(client, _CODEX)
-    observer = SelectiveObserver(_takes_everything)
+    observer = RecordingObserver()
     _observe(observer)
-
-    for event in (
+    events = [
         _status("running", response_id="resp_1"),
         _status("idle", response_id="resp_1", turn_completed=True),
         _status("running", response_id="resp_2"),
         _status("failed", response_id="resp_2"),
-    ):
-        assert (await _post(client, session_id, event)).status_code == 202
-
-    assert observer.takes_calls == [TakesCall(TurnEnded, "status"), TakesCall(TurnEnded, "status")]
-    assert harness_resolves == [session_id, session_id]
-    assert [(a.response_id, a.terminal_event) for a in observer.of(TurnEnded)] == [
-        ("resp_1", "response.completed"),
-        ("resp_2", "response.failed"),
     ]
 
+    for event in events:
+        assert (await _post(client, session_id, event)).status_code == 202
 
-async def test_a_non_native_status_turn_end_is_resolved_but_not_reported(
-    client: httpx.AsyncClient, harness_resolves: list[str]
-) -> None:
-    session_id = await _session(client)
-    observer = RecordingObserver()
-    _observe(observer)
-
-    response = await _post(
-        client, session_id, _status("idle", response_id="resp_1", turn_completed=True)
-    )
-
-    assert response.status_code == 202, response.text
-    assert harness_resolves == [session_id]
-    assert observer.activities == []
+    assert [(a.status, a.response_id) for a in observer.of(SessionStatusReported)] == [
+        ("running", "resp_1"),
+        ("idle", "resp_1"),
+        ("running", "resp_2"),
+        ("failed", "resp_2"),
+    ]
+    assert harness_resolves == []
 
 
-@pytest.mark.parametrize("harness_resolved", [False, True], ids=["unresolved", "resolved"])
-async def test_an_observer_that_declines_status_turn_ends_gets_no_resolve_and_no_report(
-    client: httpx.AsyncClient,
-    db_uri: str,
-    harness_resolves: list[str],
-    harness_resolved: bool,
+async def test_an_observer_that_raises_never_fails_a_status(
+    client: httpx.AsyncClient, caplog: pytest.LogCaptureFixture
 ) -> None:
     session_id = await _session(client, _CODEX)
-    observer = SelectiveObserver(_declines_status_turn_ends)
-    _observe(observer)
-
-    with _triggers_on(db_uri) if harness_resolved else contextlib.nullcontext():
-        response = await _post(
-            client, session_id, _status("idle", response_id="resp_1", turn_completed=True)
-        )
-
-    assert response.status_code == 202, response.text
-    assert observer.takes_calls == [TakesCall(TurnEnded, "status")]
-    # Only an idle status that a trigger or recovery needs resolves the harness, as before.
-    assert harness_resolves == ([session_id] if harness_resolved else [])
-    assert observer.activities == []
-
-
-async def test_a_takes_that_raises_counts_as_declined(
-    client: httpx.AsyncClient,
-    harness_resolves: list[str],
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    def takes(_call: TakesCall) -> bool:
-        raise RuntimeError("takes down")
-
-    session_id = await _session(client, _CODEX)
-    observer = SelectiveObserver(takes)
-    _observe(observer)
+    _observe(_Raising(RuntimeError("observer down")))
 
     with caplog.at_level(logging.WARNING):
         response = await _post(client, session_id, _status("failed", response_id="resp_1"))
 
     assert response.status_code == 202, response.text
-    assert len(observer.takes_calls) == 1
-    assert caplog.text.count("takes failed for") == 1
-    assert harness_resolves == []
-    assert observer.activities == []
+    assert "server activity observer failed on SessionStatusReported" in caplog.text
 
 
 # The route lets a cancel through. The app answers a cancel that escaped its route with 499.
 _CANCELLED_REQUEST = 499
 
 
-async def test_a_takes_cancelled_leaves_the_route(
-    client: httpx.AsyncClient, harness_resolves: list[str]
-) -> None:
-    def takes(_call: TakesCall) -> bool:
-        raise asyncio.CancelledError
-
+async def test_an_observer_cancelled_leaves_the_route(client: httpx.AsyncClient) -> None:
     session_id = await _session(client, _CODEX)
-    observer = SelectiveObserver(takes)
-    _observe(observer)
+    _observe(_Raising(asyncio.CancelledError()))
 
     response = await _post(client, session_id, _status("failed", response_id="resp_1"))
 
     assert response.status_code == _CANCELLED_REQUEST, response.text
-    assert len(observer.takes_calls) == 1
-    assert harness_resolves == []
-    assert observer.activities == []
 
 
-async def test_a_resolve_cancelled_leaves_the_route_before_any_report(
-    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def cancelled(_conv: Any, **_kwargs: Any) -> str | None:
-        raise asyncio.CancelledError
-
-    session_id = await _session(client, _CODEX)
-    monkeypatch.setattr(routes_events, "_native_pane_harness", cancelled)
-    observer = SelectiveObserver(_takes_everything)
-    _observe(observer)
-
-    response = await _post(client, session_id, _status("failed", response_id="resp_1"))
-
-    assert response.status_code == _CANCELLED_REQUEST, response.text
-    assert observer.takes_calls == [TakesCall(TurnEnded, "status")]
-    assert observer.activities == []
-
-
-async def test_a_resolve_that_fails_is_logged_and_reports_nothing(
-    client: httpx.AsyncClient,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    def fails(_conv: Any, **_kwargs: Any) -> str | None:
-        raise RuntimeError("agent store down")
-
-    session_id = await _session(client, _CODEX)
-    monkeypatch.setattr(routes_events, "_native_pane_harness", fails)
-    observer = SelectiveObserver(_takes_everything)
-    _observe(observer)
-
-    with caplog.at_level(logging.WARNING):
-        response = await _post(client, session_id, _status("failed", response_id="resp_1"))
-
-    assert response.status_code == 202, response.text
-    assert f"Couldn't resolve the harness of {session_id} for its turn end" in caplog.text
-    assert observer.activities == []
-
-
-async def test_a_native_sub_agent_turn_end_resolves_its_harness_once(
+async def test_a_native_sub_agent_status_resolves_its_harness_once(
     app: FastAPI, client: httpx.AsyncClient, db_uri: str, harness_resolves: list[str]
 ) -> None:
-    """The sub-agent block reuses the resolve, so its outcome is the one it records unobserved."""
+    """An observer adds no resolve, so the sub-agent records the outcome it records unobserved."""
     created = await create_test_agent(client, executor=_CODEX)
     store = SqlAlchemyConversationStore(db_uri)
     edge = _status("idle", response_id="resp_1", turn_completed=True, turn_outcome="completed")
 
-    async def returned_edges(observer: SelectiveObserver | None) -> list[tuple[str, Any]]:
+    async def returned_edges(observer: RecordingObserver | None) -> list[tuple[str, Any]]:
         parent_id = await create_session_for_agent(client, created["id"])
         child = store.create_conversation(
             kind="sub_agent", parent_conversation_id=parent_id, agent_id=created["id"]
@@ -772,16 +627,16 @@ async def test_a_native_sub_agent_turn_end_resolves_its_harness_once(
         ]
 
     unobserved = await returned_edges(None)
-    observer = SelectiveObserver(_takes_everything)
+    observer = RecordingObserver()
     observed = await returned_edges(observer)
 
     assert unobserved == [("session.subagent.returned", "completed")]
     assert observed == unobserved
-    [turn_end] = observer.of(TurnEnded)
-    assert (turn_end.harness, turn_end.session.kind) == ("codex-native", "sub_agent")
+    (reported,) = observer.of(SessionStatusReported)
+    assert reported.conversation.kind == "sub_agent"
 
 
-# Measured on main, before the status route reported turn ends, for each edge below.
+# Measured on main, before the status route reported anything, for each edge below.
 _MAIN_STATUS_STATEMENTS = {"failed": 26, "turn-completed": 26}
 
 
@@ -794,26 +649,17 @@ _MAIN_STATUS_STATEMENTS = {"failed": 26, "turn-completed": 26}
         ),
     ],
 )
-async def test_with_the_default_a_status_turn_end_runs_mains_statements(
+async def test_a_status_runs_mains_statements_with_and_without_an_observer(
     app: FastAPI,
     client: httpx.AsyncClient,
     db_uri: str,
     harness_resolves: list[str],
-    monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
     edge: dict[str, Any],
 ) -> None:
-    """No observer: no resolve, no report, and main's statements. A declining one runs the same."""
+    """No observer: main's statements and no resolve. An observer runs the same."""
     assert getattr(app.state, "host_session_recoverer", None) is None
     assert not session_triggers.enabled()
-    reported: list[ServerActivity] = []
-    report = routes_events.report_server_activity
-
-    def spy(activity: ServerActivity) -> None:
-        reported.append(activity)
-        report(activity)
-
-    monkeypatch.setattr(routes_events, "report_server_activity", spy)
     sessions = [await _session(client, _CODEX) for _ in range(3)]
     # Warm per-process caches first, so the measured edges match.
     assert (await _post(client, sessions[0], edge)).status_code == 202
@@ -823,14 +669,13 @@ async def test_with_the_default_a_status_turn_end_runs_mains_statements(
     with recorded_statements(db_uri, own_work_only=True) as default:
         assert (await _post(client, sessions[1], edge)).status_code == 202
         await _settle_live_state()
-    assert harness_resolves == []
-    assert reported == []
-    _observe(SelectiveObserver(_declines_status_turn_ends))
-    with recorded_statements(db_uri, own_work_only=True) as declined:
+    observer = RecordingObserver()
+    _observe(observer)
+    with recorded_statements(db_uri, own_work_only=True) as observed:
         assert (await _post(client, sessions[2], edge)).status_code == 202
         await _settle_live_state()
 
     assert len(default) == _MAIN_STATUS_STATEMENTS[request.node.callspec.id], default
-    assert Counter(declined) == Counter(default)
+    assert Counter(observed) == Counter(default)
     assert harness_resolves == []
-    assert reported == []
+    assert len(observer.of(SessionStatusReported)) == 1

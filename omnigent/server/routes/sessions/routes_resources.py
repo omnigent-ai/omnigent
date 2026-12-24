@@ -686,77 +686,6 @@ def _runner_takes_chunked_bodies(conversation: Conversation) -> bool:
     )
 
 
-def _report_file_upload(
-    request: Request,
-    auth_provider: AuthProvider | None,
-    session_id: str,
-    *,
-    resource: dict[str, Any] | None,
-    size_bytes: int,
-    content_type: str,
-    initial_input: bool,
-    failure: Exception | None = None,
-) -> None:
-    """Report a finished upload. A failed build is logged and dropped, never raised.
-
-    The initial-input upload answers as part of its session's create, so it has no
-    status of its own when it succeeds.
-    """
-    try:
-        if failure is None:
-            http_status, failure_kind = (None if initial_input else 201), None
-        else:
-            http_status, failure_kind = activity_reporting._failure_status(failure)
-        activity = activity_reporting.FileUploaded(
-            session_id=session_id,
-            http_status=http_status,
-            actor_id=_get_user_id(request, auth_provider),
-            file_id=resource["id"] if resource is not None else None,
-            size_bytes=size_bytes,
-            content_type=content_type,
-            with_session_create=initial_input,
-            succeeded=failure is None,
-            failure_kind=failure_kind,
-        )
-    except Exception:
-        _logger.warning("server activity: upload to %s not reported", session_id, exc_info=True)
-        return
-    activity_reporting.report_server_activity(activity)
-
-
-def _report_shell_command_run(
-    request: Request,
-    auth_provider: AuthProvider | None,
-    session_id: str,
-    environment_id: str,
-    body: object,
-    *,
-    failure: Exception | None = None,
-) -> None:
-    """Report a finished shell request. A failed build is logged and dropped, never raised."""
-    try:
-        command = body.get("command") if isinstance(body, dict) else None
-        if failure is None:
-            http_status, failure_kind = 200, None
-        else:
-            http_status, failure_kind = activity_reporting._failure_status(failure)
-        activity = activity_reporting.ShellCommandRun(
-            session_id=session_id,
-            http_status=http_status,
-            actor_id=_get_user_id(request, auth_provider),
-            environment_id=environment_id,
-            command_length=len(command) if isinstance(command, str) else 0,
-            succeeded=failure is None,
-            failure_kind=failure_kind,
-        )
-    except Exception:
-        _logger.warning(
-            "server activity: shell command on %s not reported", session_id, exc_info=True
-        )
-        return
-    activity_reporting.report_server_activity(activity)
-
-
 def register_resources_routes(
     router: APIRouter,
     *,
@@ -3211,32 +3140,20 @@ def register_resources_routes(
 
             # Joined as one unit so cancellation can't separate a stored file from
             # its resource event or release the quota lock before both are written.
-            try:
-                resource = await await_joined(_store_and_announce(file_store, artifact_store))
-            except Exception as exc:
-                if activity_reporting.server_activity_observed():
-                    _report_file_upload(
-                        request,
-                        auth_provider,
-                        session_id,
-                        resource=None,
-                        size_bytes=len(content),
-                        content_type=content_type,
-                        initial_input=initial_input,
-                        failure=exc,
-                    )
-                raise
-            if activity_reporting.server_activity_observed():
-                _report_file_upload(
-                    request,
-                    auth_provider,
-                    session_id,
+            resource = await await_joined(_store_and_announce(file_store, artifact_store))
+        if activity_reporting.server_activity_observed():
+            await activity_reporting.report_server_activity(
+                activity_reporting.FileUploaded(
+                    session_id=session_id,
+                    http_status=None if initial_input else 201,
+                    actor_id=_get_user_id(request, auth_provider),
                     resource=resource,
-                    size_bytes=len(content),
+                    size=len(content),
                     content_type=content_type,
                     initial_input=initial_input,
                 )
-            return resource
+            )
+        return resource
 
     async def _upload_initial_file(
         request: Request, session_id: str, file: UploadFile
@@ -4687,12 +4604,27 @@ def register_resources_routes(
             )
         except Exception as exc:
             if activity_reporting.server_activity_observed():
-                _report_shell_command_run(
-                    request, auth_provider, session_id, environment_id, body, failure=exc
+                await activity_reporting.report_server_activity(
+                    activity_reporting.ShellCommandRun(
+                        session_id=session_id,
+                        http_status=None,
+                        actor_id=_get_user_id(request, auth_provider),
+                        environment_id=environment_id,
+                        body=body,
+                        error=exc,
+                    )
                 )
             raise
         if activity_reporting.server_activity_observed():
-            _report_shell_command_run(request, auth_provider, session_id, environment_id, body)
+            await activity_reporting.report_server_activity(
+                activity_reporting.ShellCommandRun(
+                    session_id=session_id,
+                    http_status=200,
+                    actor_id=_get_user_id(request, auth_provider),
+                    environment_id=environment_id,
+                    body=body,
+                )
+            )
         return result
 
     # ── Pull requests (stored on the server) ──────────────────────

@@ -191,8 +191,14 @@ def register_permissions_routes(
         _announce_session_added(grantee, session_id)
         add_audit_attrs(target_user_id=grantee, level=perm.level)
         if activity_reporting.server_activity_observed():
-            await _report_permission_change(
-                conversation_store, session_id, actor_id=user_id, http_status=200, level=perm.level
+            await activity_reporting.report_server_activity(
+                activity_reporting.PermissionChanged(
+                    session_id=session_id,
+                    http_status=200,
+                    actor_id=user_id,
+                    grantee=grantee,
+                    level=perm.level,
+                )
             )
         return PermissionObject(
             user_id=perm.user_id,
@@ -287,8 +293,14 @@ def register_permissions_routes(
         # reports the now-inaccessible id as removed. No extra push needed.
         add_audit_attrs(target_user_id=target_user_id, left_self=leaving_self)
         if activity_reporting.server_activity_observed():
-            await _report_permission_change(
-                conversation_store, session_id, actor_id=user_id, http_status=204, level=None
+            await activity_reporting.report_server_activity(
+                activity_reporting.PermissionChanged(
+                    session_id=session_id,
+                    http_status=204,
+                    actor_id=user_id,
+                    grantee=target_user_id,
+                    level=None,
+                )
             )
         return Response(status_code=204)
 
@@ -529,35 +541,3 @@ def _to_agent_object(
         terminals=terminals,
         loads_user_settings=loads_user_settings,
     )
-
-
-async def _report_permission_change(
-    conversation_store: ConversationStore,
-    session_id: str,
-    *,
-    actor_id: str | None,
-    http_status: int,
-    level: int | None,
-) -> None:
-    """Report a grant, or a revoke when *level* is ``None``, with one narrow session read.
-
-    A failed read or build is logged and the report is dropped; the change itself stands.
-    """
-    try:
-        facts = await asyncio.to_thread(conversation_store.get_activity_facts, session_id)
-        activity = activity_reporting.PermissionChanged(
-            session_id=session_id,
-            http_status=http_status,
-            actor_id=actor_id,
-            session=(
-                activity_reporting.SessionFacts.of_projection(facts) if facts is not None else None
-            ),
-            level=level,
-            revoked=level is None,
-        )
-    except Exception:
-        _logger.warning(
-            "server activity: permission change on %s not reported", session_id, exc_info=True
-        )
-        return
-    activity_reporting.report_server_activity(activity)

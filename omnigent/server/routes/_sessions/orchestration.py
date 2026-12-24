@@ -12507,13 +12507,7 @@ async def _relay_runner_stream_once(
             frame_fragments: list[str] = []
             from omnigent.server import activity_reporting
 
-            timer = (
-                activity_reporting.RelayTurnTimer()
-                if activity_reporting.server_activity_taken(
-                    activity_reporting.TurnEnded, observed_at="stream"
-                )
-                else None
-            )
+            relay_observer = activity_reporting.open_relay_stream(session_id, conversation_store)
             text_chunks = cast(AsyncGenerator[str, None], resp.aiter_text())
             async for chunk in text_chunks:
                 for frame in _runner_sse_frames(chunk, frame_fragments):
@@ -12824,8 +12818,8 @@ async def _relay_runner_stream_once(
                             _llm_response_denied_turns.pop(session_id, None)
                         continue
 
-                    if timer is not None:
-                        timer.saw_stream_event(evt_type)
+                    if relay_observer is not None:
+                        relay_observer.saw(evt_type, event)
 
                     # Terminal spin-up status from the runner's auto-create
                     # path. Re-publish via _publish_terminal_pending so the
@@ -13264,14 +13258,8 @@ async def _relay_runner_stream_once(
                     ):
                         continue
 
-                    if timer is not None:
-                        await timer.saw_delivered_event(
-                            evt_type,
-                            event,
-                            session_id=session_id,
-                            turn_response_id=turn_response_id,
-                            conversation_store=conversation_store,
-                        )
+                    if relay_observer is not None:
+                        relay_observer.delivered(evt_type, event)
 
                     # Reset the turn-scoped response_id on any
                     # terminal event so it doesn't leak to the
@@ -13283,6 +13271,8 @@ async def _relay_runner_stream_once(
                         ):
                             _session_response_opener_cache.pop(session_id, None)
                         conversation_events.response_id = None
+                        if relay_observer is not None:
+                            await relay_observer.turn_ended(event, response_id=turn_response_id)
 
                     # Patch the live event's response_id for
                     # function_call_output items whose call_id maps

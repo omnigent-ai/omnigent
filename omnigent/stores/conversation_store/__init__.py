@@ -79,32 +79,6 @@ class ConversationPlacement:
 
 
 @dataclass(frozen=True)
-class ConversationActivityFacts:
-    """A session's identity, placement and overrides, without its labels or session state.
-
-    :param id: The session's canonical id, e.g. ``"conv_abc123"``.
-    :param agent_id: The bound agent's id, or ``None``.
-    :param kind: ``"default"``, or ``"sub_agent"`` for a session with a parent.
-    :param parent_conversation_id: The session that spawned it, or ``None``.
-    :param root_conversation_id: Its top-level session; its own id for a root.
-    :param host_id: The host it runs on, or ``None``.
-    :param model_override: The per-session model override, or ``None``.
-    :param cost_control_mode_override: The per-session cost-control mode, or ``None``.
-    :param session_usage: Its stored usage counters when read with them, else ``None``.
-    """
-
-    id: str
-    agent_id: str | None
-    kind: str
-    parent_conversation_id: str | None
-    root_conversation_id: str
-    host_id: str | None
-    model_override: str | None
-    cost_control_mode_override: str | None
-    session_usage: dict[str, Any] | None = None
-
-
-@dataclass(frozen=True)
 class DeliveryClaim:
     """Validate a pinned receipt and optionally complete it with its destination input."""
 
@@ -1263,32 +1237,6 @@ class ConversationStore(ABC):
             parent_conversation_id=conversation.parent_conversation_id,
             archived=conversation.archived,
             side_chat=conversation.side_chat_parent_id is not None,
-        )
-
-    def get_activity_facts(
-        self, conversation_id: str, *, with_usage: bool = False
-    ) -> ConversationActivityFacts | None:
-        """Return the session's facts for an activity report, or ``None`` if it does not exist.
-
-        Stores that can should read only these fields; this default reads the
-        whole conversation.
-
-        :param conversation_id: Unique conversation identifier, e.g. ``"conv_abc123"``.
-        :param with_usage: Also return the session's stored usage counters.
-        """
-        conversation = self.get_conversation(conversation_id, label_keys=())
-        if conversation is None:
-            return None
-        return ConversationActivityFacts(
-            id=conversation.id,
-            agent_id=conversation.agent_id,
-            kind=conversation.kind,
-            parent_conversation_id=conversation.parent_conversation_id,
-            root_conversation_id=conversation.root_conversation_id,
-            host_id=conversation.host_id,
-            model_override=conversation.model_override,
-            cost_control_mode_override=conversation.cost_control_mode_override,
-            session_usage=dict(conversation.session_usage) if with_usage else None,
         )
 
     def get_parent_launch_context(self, parent: Conversation) -> tuple[Conversation, Agent | None]:

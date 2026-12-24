@@ -267,16 +267,13 @@ def create_comments_router(
             # client's Edit/Delete affordances key off ``created_by is None``.
             created_by=attribution_user(user_id),
         )
+        session_triggers.notify("comment.created", session_id, occurrence=comment.id)
         if activity_reporting.server_activity_observed():
-            activity_reporting.report_server_activity(
+            await activity_reporting.report_server_activity(
                 activity_reporting.CommentCreated(
-                    session_id=session_id,
-                    http_status=None,
-                    actor_id=user_id,
-                    comment_id=comment.id,
+                    session_id=session_id, http_status=None, actor_id=user_id, comment=comment
                 )
             )
-        session_triggers.notify("comment.created", session_id, occurrence=comment.id)
         return asdict(comment)
 
     @router.get("/sessions/{session_id}/comments")
