@@ -38,6 +38,7 @@ from omnigent.inner.executor import (
     ExecutorEvent,
     ExecutorWait,
     InjectionDeliveryAmbiguous,
+    InterruptOutcome,
     LiveMcpHarnessNotRunning,
     LiveMcpServerStatus,
     Message,
@@ -304,7 +305,10 @@ class ExecutorAdapter(HarnessApp):
             extra[CONVERSATION_ID_EXTRA_KEY] = conversation_id
         # model_override is the per-request override; takes precedence over the spec default.
         config = ExecutorConfig(
-            model=request.model_override, extra=extra, session_id=ctx.session_id
+            model=request.model_override,
+            extra=extra,
+            factory_role_automation=ctx.factory_role_automation,
+            session_id=ctx.session_id,
         )
         tools = _normalize_tool_schemas(request.tools or [])
         system_prompt = request.instructions or ""
@@ -672,7 +676,8 @@ class ExecutorAdapter(HarnessApp):
             if self._current_ctx is ctx:
                 self._current_ctx = None
                 self._current_agent = None
-            if not clean_exit:
+            # A newer turn already running on this executor owns it; reaping would end that turn.
+            if not clean_exit and self._current_ctx is None:
                 self._abandon_executor(executor)
             turn_finished.set()
 
@@ -735,8 +740,25 @@ class ExecutorAdapter(HarnessApp):
         reach a session that is still running; an unconfirmed stop drops the executor at once
         and reaps it in the background, so the response stays within the runner's deadline.
         """
-        response = await super()._handle_interrupt_event()
         executor = self._executor
+        if executor is not None and executor.interrupt_requires_confirmation():
+            try:
+                async with asyncio.timeout(2.8):
+                    outcome = await executor.interrupt_session_outcome(self._session_key)
+            except Exception:
+                _logger.warning(
+                    "inner session %s interrupt failed", self._session_key, exc_info=True
+                )
+                return Response(status_code=503)
+            if outcome is InterruptOutcome.FAILED:
+                return Response(status_code=503)
+            if outcome is InterruptOutcome.ALREADY_FINISHED:
+                return Response(status_code=200)
+            if not self._in_flight:
+                return Response(status_code=204)
+            return await super()._handle_interrupt_event()
+
+        response = await super()._handle_interrupt_event()
         if executor is None:
             return response
         if not executor.resumes_after_interrupt():
@@ -1072,7 +1094,9 @@ class ExecutorAdapter(HarnessApp):
         label = self._harness_label
         # Extra field, stamped only when present so other cards serialize unchanged.
         extras: dict[str, Any] = (
-            {"ask_user_question": ask_user_question} if ask_user_question else {}
+            {"ask_user_question": ask_user_question, "tool_name": tool_name}
+            if ask_user_question
+            else {}
         )
         return ElicitationRequestParams(
             mode="form",

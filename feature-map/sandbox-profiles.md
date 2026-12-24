@@ -27,6 +27,9 @@ Omnigent stores the provider/profile revision and trusted execution identity.
   action use this same profile-enabled fork dialog.
 - Reconnect → Clone uses the same searchable, capped picker and source-profile
   default when a sandbox destination supports profiles.
+- Resume a session with no host (an imported one): Resume on a machine → sandbox
+  → Sandbox profile, offered when the server reports `managed_host_sandbox_profile`.
+  A profile an earlier attach saved is shown read-only and reused.
 - Settings has no sandbox editor. `/settings/sandboxes` falls back to General.
 
 ## Driving it with the repro environment

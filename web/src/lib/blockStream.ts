@@ -634,6 +634,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
         callId: event.callId,
         agentName: ex?.agentName ?? "",
         output: event.output,
+        ...(event.cancelled === true ? { cancelled: true } : {}),
       } satisfies ToolResultBlock;
       // Drop from `pendingTools` (current turn only — the live tool is
       // still pending) so the next text_delta / response_created sweep

@@ -391,6 +391,11 @@ export interface ServerInfo {
    */
   move_to_managed_sandbox?: boolean;
   /**
+   * True when ``POST /v1/sessions/{id}/managed-host`` accepts a sandbox profile
+   * for a session with no host; older servers reject the field. Fails to ``false``.
+   */
+  managed_host_sandbox_profile?: boolean;
+  /**
    * True when the server stores user agents (``omnigent agent add``,
    * ``GET /v1/agents?scope=user``). Gates the picker's "my agents" source
    * and the Import bundle button. Absent on older servers (off).
@@ -500,6 +505,12 @@ export interface ServerInfo {
    * repeated with the returned cursor until it is null; absent on older servers (off).
    */
   inbox_mark_all_read?: boolean;
+  /**
+   * The same batch call takes ``dismiss: true`` and closes open (unread or
+   * read) items with the ``not_now`` resolution, atomically open-only; absent
+   * on older servers (off).
+   */
+  inbox_dismiss_all?: boolean;
   /**
    * Automations shared with the viewer can be listed (``/v1/scheduled-tasks/shared``);
    * absent on older servers (off), including some that advertise sharing.
@@ -703,6 +714,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   session_fork_workspaces: false,
   session_fork_permission_mode: false,
   move_to_managed_sandbox: false,
+  managed_host_sandbox_profile: false,
   comment_anchor_metadata: false,
   branding: null,
   picker: UNRESTRICTED_PICKER,
@@ -999,6 +1011,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         session_fork_workspaces: data.session_fork_workspaces === true,
         session_fork_permission_mode: data.session_fork_permission_mode === true,
         move_to_managed_sandbox: data.move_to_managed_sandbox === true,
+        managed_host_sandbox_profile: data.managed_host_sandbox_profile === true,
         agent_install: data.agent_install === true,
         agent_detail: data.agent_detail === true,
         agent_config_edit: data.agent_config_edit === true,
@@ -1032,6 +1045,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         scheduled_task_sharing: data.scheduled_task_sharing === true,
         inbox_items_available: data.inbox_items_available === true,
         inbox_mark_all_read: data.inbox_mark_all_read === true,
+        inbox_dismiss_all: data.inbox_dismiss_all === true,
         scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,
         scheduled_task_run_pull_requests: data.scheduled_task_run_pull_requests === true,
         chrome_browser_profile_setup: data.chrome_browser_profile_setup === true,
