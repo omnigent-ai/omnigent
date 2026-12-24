@@ -12,7 +12,7 @@ This drives the real chain the ``Sidebar`` unit tests mock out: the live
 ``PATCH /v1/sessions/{id}`` project move → the ``project_id`` membership on the
 refreshed ``GET /v1/sessions`` list → the pinned peel keeping that membership →
 the hover flyout resolving the project name (``project_id`` → name via the
-project list, falling back to the legacy ``omni_project`` label). A browser
+project list). A browser
 hover (which jsdom can't do) is what actually opens the Radix HoverCard here.
 """
 

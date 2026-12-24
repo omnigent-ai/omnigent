@@ -1,0 +1,211 @@
+{
+  "project_scopes": {
+    "agents": [
+      "omnigent.stores.agent_store.sqlalchemy_store:SqlAlchemyAgentStore.create_project_agent",
+      "omnigent.stores.agent_store.sqlalchemy_store:SqlAlchemyAgentStore.promote_project_agent",
+      "omnigent.stores.agent_store.sqlalchemy_store:SqlAlchemyAgentStore.detach_project_agents",
+      "omnigent.stores.agent_store.sqlalchemy_store:SqlAlchemyAgentStore.list_user_agents",
+      "omnigent.stores.agent_store.sqlalchemy_store:SqlAlchemyAgentStore._recover_orphaned_project_agents",
+      "omnigent.factory.project_agents:",
+      "omnigent.factory.identity_store:",
+      "omnigent.factory.runtime:FactoryRuntime.detach_deleted_project_agents"
+    ],
+    "files": [
+      "omnigent.factory.files:",
+      "omnigent.factory.file_lifecycle:",
+      "omnigent.factory.file_folders:",
+      "omnigent.factory.runtime:FactoryRuntime._delete_project_files"
+    ],
+    "preferences": [
+      "omnigent.factory.seen:",
+      "omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.save_order",
+      "omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.delete",
+      "omnigent.factory.share_provider:SqlProjectShareProvider.revoke",
+      "omnigent.factory.share_provider:SqlProjectShareProvider.on_project_deleted",
+      "omnigent.server.accounts_store:SqlAlchemyAccountStore.delete_user"
+    ],
+    "comments": [
+      "omnigent.factory.file_comments:",
+      "omnigent.factory.runtime:FactoryRuntime._delete_project_file_review"
+    ],
+    "scheduled_tasks": [
+      "omnigent.factory.beta.slack_link:",
+      "omnigent.factory.beta.slack_manager:",
+      "omnigent.factory.slack_manager_",
+      "omnigent.server.routes.scheduled_tasks:",
+      "omnigent.server.scheduled.dispatch_scheduler:",
+      "omnigent.server.scheduled.scheduler:",
+      "omnigent.server.scheduled.fire:",
+      "omnigent.server.scheduled.run_reconciler:",
+      "omnigent.server.scheduled.session_triggers:",
+      "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.update_run",
+      "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.reset_dispatch_cursors",
+      "omnigent.server.accounts_store:",
+      "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.clear_project_id"
+    ]
+  },
+  "session_scopes": {
+    "files": [
+      "omnigent.server.routes.sessions.",
+      "omnigent.server.routes._sessions.",
+      "omnigent.server.routes.files:",
+      "omnigent.server.scheduled.source_session:",
+      "omnigent.server.routes.imports:",
+      "omnigent.server.routes.scheduled_tasks:",
+      "omnigent.server.scheduled.fire:"
+    ],
+    "comments": [
+      "omnigent.server.routes.comments:",
+      "omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore.delete_conversation.delete_metadata"
+    ],
+    "preferences": [
+      "omnigent.stores.preference_store.sqlalchemy_store:",
+      "omnigent.stores.proactive_agent_settings_store:",
+      "omnigent.stores.host_store:",
+      "omnigent.stores.conversation_store.sqlalchemy_store:",
+      "omnigent.stores.user_settings_store:",
+      "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.set_default_timezone"
+    ],
+    "agents": [
+      "omnigent.server.app:",
+      "omnigent.server.routes.builtin_agents:",
+      "omnigent.server.bundles:",
+      "omnigent.runtime.agent_cache:",
+      "omnigent.server.scheduled.source_session:",
+      "omnigent.server.routes.session_mcp_servers:",
+      "omnigent.server.routes.sessions.",
+      "omnigent.server.routes.scheduled_tasks:"
+    ],
+    "scheduled_tasks": [
+      "omnigent.server.proactive_agent:"
+    ]
+  },
+  "implementations": {
+    "omnigent.stores.host_store:HostStore": "omnigent.stores.host_store:HostStore",
+    "omnigent.stores.proactive_agent_settings_store:ProactiveAgentSettingsStore": "omnigent.stores.proactive_agent_settings_store:ProactiveAgentSettingsStore",
+    "omnigent.stores.conversation_store:ConversationStore": "omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore",
+    "omnigent.stores.scheduled_task_store:ScheduledTaskStore": "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore",
+    "omnigent.stores.memory_store:MemoryStore": "omnigent.stores.memory_store.sqlalchemy_store:SqlAlchemyMemoryStore",
+    "omnigent.stores.permission_store:PermissionStore": "omnigent.stores.permission_store.sqlalchemy_store:SqlAlchemyPermissionStore",
+    "omnigent.stores.inbox_item_store:InboxItemStore": "omnigent.stores.inbox_item_store.sqlalchemy_store:SqlAlchemyInboxItemStore",
+    "omnigent.stores.comment_store:CommentStore": "omnigent.stores.comment_store.sqlalchemy_store:SqlAlchemyCommentStore",
+    "omnigent.stores.project_store:ProjectStore": "omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore",
+    "omnigent.stores.preference_store:PreferenceStore": "omnigent.stores.preference_store.sqlalchemy_store:SqlAlchemyPreferenceStore",
+    "omnigent.stores.file_store:FileStore": "omnigent.stores.file_store.sqlalchemy_store:SqlAlchemyFileStore",
+    "omnigent.stores.agent_store:AgentStore": "omnigent.stores.agent_store.sqlalchemy_store:SqlAlchemyAgentStore",
+    "omnigent.stores.policy_store:PolicyStore": "omnigent.stores.policy_store.sqlalchemy_store:SqlAlchemyPolicyStore",
+    "omnigent.factory.ticket_store:ProjectTicketStore": "omnigent.factory.ticket_store:SqlAlchemyProjectTicketStore",
+    "omnigent.factory.identity_store:ProjectIdentityStore": "omnigent.factory.identity_store:SqlAlchemyProjectIdentityStore",
+    "omnigent.factory.project_settings:FactorySettingsStore": "omnigent.factory.project_settings:SqlAlchemyFactorySettingsStore",
+    "omnigent.factory.share_provider:SqlProjectShareProvider": "omnigent.factory.share_provider:SqlProjectShareProvider",
+    "omnigent.factory.seen:FactorySeenStore": "omnigent.factory.seen:SqlAlchemyFactorySeenStore",
+    "omnigent.factory.beta.store:BetaFactoryStore": "omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore",
+    "omnigent.stores.artifact_store:ArtifactStore": "omnigent.stores.artifact_store.local:LocalArtifactStore",
+    "omnigent.stores.scheduled_task_store.dispatch:ScheduledTaskDispatchStore": "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore",
+    "omnigent.stores.space_store:SpaceStore": "omnigent.stores.space_store.local:LocalSpaceStore",
+    "omnigent.server.admin_list:AdminFlagStore": "omnigent.server.accounts_store:SqlAlchemyAccountStore omnigent.stores.permission_store.sqlalchemy_store:SqlAlchemyPermissionStore",
+    "omnigent.connections:ConnectionStore": "omnigent.connections.github:GithubConnectionStore omnigent.connections.databricks:DatabricksConnectionStore",
+    "omnigent.server.routes.connections_base:ConnectionHooks": "omnigent.server.routes.connections_github:GithubConnectionHooks omnigent.server.routes.connections_databricks:DatabricksConnectionHooks",
+    "omnigent.server.scheduled.scheduler:_ActiveTaskSource": "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore"
+  },
+  "receivers": {
+    "host_store _host_store": "omnigent.stores.host_store:HostStore",
+    "proactive_agent_settings_store _proactive_agent_settings_store": "omnigent.stores.proactive_agent_settings_store:ProactiveAgentSettingsStore",
+    "conversation_store _conversation_store _sessions conv_store": "omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore",
+    "scheduled_task_store _scheduled_task_store": "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore",
+    "memory_store _memory_store": "omnigent.stores.memory_store.sqlalchemy_store:SqlAlchemyMemoryStore",
+    "permission_store _permission_store": "omnigent.stores.permission_store.sqlalchemy_store:SqlAlchemyPermissionStore",
+    "inbox_item_store _inbox_item_store": "omnigent.stores.inbox_item_store.sqlalchemy_store:SqlAlchemyInboxItemStore",
+    "comment_store _comment_store": "omnigent.stores.comment_store.sqlalchemy_store:SqlAlchemyCommentStore",
+    "project_store _project_store": "omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore",
+    "preference_store _preference_store": "omnigent.stores.preference_store.sqlalchemy_store:SqlAlchemyPreferenceStore",
+    "file_store _file_store": "omnigent.stores.file_store.sqlalchemy_store:SqlAlchemyFileStore",
+    "agent_store _agent_store": "omnigent.stores.agent_store.sqlalchemy_store:SqlAlchemyAgentStore",
+    "policy_store _policy_store": "omnigent.stores.policy_store.sqlalchemy_store:SqlAlchemyPolicyStore",
+    "project_ticket_store _project_ticket_store": "omnigent.factory.ticket_store:SqlAlchemyProjectTicketStore",
+    "project_identity_store _project_identity_store": "omnigent.factory.identity_store:SqlAlchemyProjectIdentityStore",
+    "factory_settings_store _factory_settings_store": "omnigent.factory.project_settings:SqlAlchemyFactorySettingsStore",
+    "factory_seen_store _factory_seen_store": "omnigent.factory.seen:SqlAlchemyFactorySeenStore",
+    "beta_factory_store _beta_factory_store": "omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore",
+    "factory _factory runtime _runtime": "omnigent.factory.runtime:FactoryRuntime",
+    "access_provider": "omnigent.factory.share_provider:SqlProjectShareProvider",
+    "artifact_store": "omnigent.stores.artifact_store.local:LocalArtifactStore",
+    "account_store": "omnigent.server.accounts_store:SqlAlchemyAccountStore",
+    "settings_store user_settings_store": "omnigent.stores.user_settings_store:UserSettingsStore",
+    "github_store": "omnigent.connections.github:GithubConnectionStore"
+  },
+  "returns": {
+    "omnigent.factory.access:factory_for": "omnigent.factory.runtime:FactoryRuntime"
+  },
+  "callbacks": {
+    "omnigent.factory.runtime:FactoryRuntime.call_tool": [
+      "omnigent.factory.tools:FactoryTools.call",
+      "omnigent.factory.beta.tools:BetaToolProvider.call"
+    ],
+    "omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.purge_steps": [
+      "omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._purge_documents",
+      "omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._purge_events",
+      "omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._purge_worker_leases"
+    ]
+  },
+  "session_workers": [
+    "omnigent.factory.notifications:FactoryNotifications.start",
+    "omnigent.factory.runtime:FactoryRuntime.start_beta_hooks",
+    "omnigent.factory.runtime:FactoryRuntime.start_beta_retention",
+    "omnigent.factory.runtime:FactoryRuntime._sessions_deleted"
+  ],
+  "dispatchers": {
+    "omnigent.factory.tools:FactoryTools._call": [
+      [
+        "omnigent.factory.tools",
+        "TOOLS"
+      ]
+    ],
+    "omnigent.factory.beta.tools:BetaToolProvider._run": [
+      [
+        "omnigent.factory.beta.tools",
+        "TOOLS"
+      ]
+    ]
+  },
+  "scope_types": {
+    "omnigent.factory.beta.pr_metrics:_start_cursor": {
+      "store": "omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore"
+    },
+    "omnigent.server.proactive_agent:_free_task_id": {
+      "store": "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore"
+    },
+    "omnigent.factory.beta.slack_manager:_first_start_refusal": {
+      "store": "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore"
+    },
+    "omnigent.server.mcp_registry:McpRegistry.connected": {
+      "store": "omnigent.connections.github:GithubConnectionStore omnigent.connections.databricks:DatabricksConnectionStore omnigent.stores.credential_store.sqlalchemy_store:CredentialStore"
+    },
+    "omnigent.factory.beta.pr_metrics:_advance_cursor": {
+      "store": "omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore"
+    },
+    "omnigent.factory.beta.pr_metrics:merged_pr_page": {
+      "store": "omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore"
+    },
+    "omnigent.server.proactive_agent:ProactiveProvisioner.ensure_task": {
+      "store": "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore"
+    },
+    "omnigent.server.routes.proactive_agent_admin:_all_tasks": {
+      "store": "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore"
+    }
+  },
+  "scope_functions": {
+    "omnigent.factory.file_lifecycle:scope": "files comments",
+    "omnigent.factory.files:files_scope": "files comments",
+    "omnigent.factory.file_folders:folders_scope": "files",
+    "omnigent.factory.seen:seen_key": "preferences"
+  },
+  "type_preserving_calls": "partial get values list tuple cast select query scalar scalars execute where limit one first one_or_none scalar_one_or_none get_envelope_row select_envelope_rows open_envelope_rows all order_by with_for_update join offset filter filter_by options",
+  "scope_notes": [
+    "Fixed session namespaces win; task completion/account cleanup may include project rows."
+  ],
+  "ownership_exceptions": {
+    "session": "omnigent_conversation_metadata",
+    "project": "projects omnigent_conversation_metadata[project_id]"
+  }
+}

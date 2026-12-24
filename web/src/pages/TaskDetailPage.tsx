@@ -16,6 +16,7 @@
  * an invented summary line.
  */
 
+import { joinTitle, useDocumentTitle } from "@/lib/documentTitle";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   CalendarOffIcon,
@@ -112,6 +113,7 @@ import {
   formatRunDuration,
   formatRunTimestamp,
 } from "@/lib/scheduleText";
+import { describeOmnigentEventTrigger } from "@/lib/omnigentEventTriggers";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { AUTOMATION_SHARE_PARAM } from "@/lib/automationFromSession";
 import { isFeatureEnabled, sandboxOptionLabel } from "@/lib/capabilities";
@@ -196,6 +198,7 @@ function TaskDetailContent({
   const [highlightedRunId, setHighlightedRunId] = useState<string | null>(null);
 
   const { data: task, isLoading, isError, error, refetch } = taskQuery;
+  useDocumentTitle(joinTitle(task?.name, "Automations"));
   const watcher = useFactoryWatcher();
   // Run history only fetches once we have a real id.
   const {
@@ -425,7 +428,9 @@ function TaskDetailContent({
     !task.permissionMode || (permissionOption?.value === "default" && harness !== "claude-native")
       ? "Agent default"
       : (permissionOption?.label ?? task.permissionMode);
-  const scheduleSummary = describeSchedule(task.rrule, task.timezone);
+  const scheduleSummary = task.triggerConfig
+    ? describeOmnigentEventTrigger(task.triggerConfig)
+    : describeSchedule(task.rrule, task.timezone);
   const readOnly = isSharedWithViewer(task);
   const canShare = !watcher.restricted && canShareAutomation(info, viewerId, task.ownerUserId);
   // As for sessions, a reason such as sharing off disables Share rather than hiding it.
@@ -712,8 +717,8 @@ function TaskDetailContent({
           {paused ? "Paused" : "Active"}
         </span>
         <span className="text-muted-foreground" data-testid="task-detail-schedule">
-          {triggerMode ? "Runs when new items match" : scheduleSummary}
-          {!triggerMode && nextRun && ` · Next run ${nextRun}`}
+          {triggerMode && !task.triggerConfig ? "Runs when new items match" : scheduleSummary}
+          {!triggerMode && !task.triggerConfig && nextRun && ` · Next run ${nextRun}`}
         </span>
       </div>
 

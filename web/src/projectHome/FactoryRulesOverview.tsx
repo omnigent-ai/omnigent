@@ -2,6 +2,8 @@ import { useEffect, useSyncExternalStore, type ReactNode } from "react";
 import { skipToken, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FACTORY_SHARE_LEVEL_LABELS, sharingUnsupported } from "./FactoryShareDialog";
 import { Button } from "@/components/ui/button";
+import { FilePathAwareMessageResponse } from "@/components/blocks/ChatMarkdown";
+import { MANDATE_PREVIEW_CLASS } from "./mandateText";
 import {
   factoryKeys,
   factorySharesKey,
@@ -18,6 +20,7 @@ import { StageIcon } from "./FactoryStageAppearance";
 import { useLocation, useRebasePath } from "@/lib/routing";
 import { getShareableAppLink } from "@/lib/shareLink";
 import { FactoryBoardReadersField } from "./FactoryBoardReadersField";
+import { FactoryAccessRow } from "./FactoryAccessRow";
 import { FactoryApprovalRules } from "./FactoryApprovalRules";
 import { FactoryWorkRulesEditor } from "./FactoryWorkRulesEditor";
 import { FactoryHelperLimitField } from "./FactoryHelperLimitField";
@@ -148,7 +151,8 @@ export function FactoryRulesOverview({
       <p role="status">Config is unavailable. Reload the page to check access again.</p>
     ) : null;
   const sharedPeople = shares.data?.pages.flatMap((page) => page.data) ?? [];
-  const work = settings.work_rules?.format === 2 ? settings.work_rules : undefined;
+  // Deprecated format-2 response support; remove in 0.30.0.
+  const work = [2, 3].includes(settings.work_rules?.format ?? 0) ? settings.work_rules : undefined;
   const approvals = work?.approvals;
   function copyProjectUrl() {
     const url = getShareableAppLink(
@@ -185,11 +189,24 @@ export function FactoryRulesOverview({
             <FileTextIcon aria-hidden className="size-5 text-brand-accent" />
             Agent instructions
           </h4>
-          <p className="whitespace-pre-wrap break-words">
-            {typeof settings.mandate !== "string"
-              ? "Not available yet"
-              : settings.mandate || "No mandate configured."}
-          </p>
+          <div className="max-h-[55dvh] overflow-y-auto break-words">
+            {typeof settings.mandate === "string" && settings.mandate.trim() ? (
+              <FilePathAwareMessageResponse
+                mode="static"
+                breaks
+                literalHtml
+                className={MANDATE_PREVIEW_CLASS}
+              >
+                {settings.mandate}
+              </FilePathAwareMessageResponse>
+            ) : (
+              <p>
+                {typeof settings.mandate !== "string"
+                  ? "Not available yet"
+                  : "No mandate configured."}
+              </p>
+            )}
+          </div>
         </Section>
       </div>
       <div hidden={selected !== "stages"}>
@@ -250,6 +267,8 @@ export function FactoryRulesOverview({
               rules={work}
               canEdit={(owner || manage) && !!settings.work_rules_fingerprint}
               limitReached={settings.kind_limit_reached}
+              slots={settings.kind_slots_available}
+              fingerprint={settings.work_rules_fingerprint}
             />
           )}
         </Section>
@@ -258,17 +277,39 @@ export function FactoryRulesOverview({
         <Section title="Approvals">
           {work && approvals ? (
             <FactoryApprovalRules
+              stages={settings.stages.stages}
               key={projectId + String(owner)}
               projectId={projectId}
               work={work}
               rules={approvals}
+              labelFilters={settings.approval_label_filters === true}
+              people={{
+                supported: settings.approval_delegation === true,
+                members:
+                  refused || sharesRefusal.data || shares.isError
+                    ? []
+                    : sharedPeople
+                        .filter((person) => person.level === "editor" || person.level === "manager")
+                        .map((person) => person.user_id),
+                unavailable: !!(refused || sharesRefusal.data || shares.isError),
+                loading: shares.isFetching,
+                loadMore:
+                  active &&
+                  shares.hasNextPage &&
+                  !shares.isFetching &&
+                  !refused &&
+                  !sharesRefusal.data &&
+                  !shares.isError
+                    ? () => void shares.fetchNextPage()
+                    : undefined,
+              }}
               template={settings.software_template}
               limits={settings.approval_limits}
               fingerprint={owner ? settings.work_rules_fingerprint : undefined}
             />
           ) : (
             <p className="text-muted-foreground">
-              Effective sign-off policy: Not available yet. Check the ticket for current
+              Effective approval policy: Not available yet. Check the ticket for current
               requirements.
             </p>
           )}
@@ -320,14 +361,15 @@ export function FactoryRulesOverview({
                   className="flex max-h-48 flex-col gap-2 overflow-y-auto rounded-lg border border-border/60 p-3"
                 >
                   {sharedPeople.map((share) => (
-                    <li
-                      key={share.user_id}
-                      className="flex items-center justify-between gap-2 text-sm"
-                    >
-                      <span className="truncate">{share.user_id}</span>
-                      <span className="shrink-0 text-muted-foreground">
-                        {FACTORY_SHARE_LEVEL_LABELS[share.level]}
-                      </span>
+                    <li key={share.user_id}>
+                      <FactoryAccessRow
+                        id={share.user_id}
+                        trailing={
+                          <span className="shrink-0 text-muted-foreground">
+                            {FACTORY_SHARE_LEVEL_LABELS[share.level]}
+                          </span>
+                        }
+                      />
                     </li>
                   ))}
                 </ul>
@@ -383,7 +425,7 @@ export function FactoryRulesOverview({
             </div>
             {onSettings && (
               <Button variant="outline" size="sm" onClick={onSettings}>
-                Session defaults…
+                Session defaults
               </Button>
             )}
           </div>

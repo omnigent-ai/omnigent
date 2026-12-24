@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import os
@@ -73,7 +74,7 @@ from omnigent.inner.native_attachments import attachment_cache_dir, materialize_
 from omnigent.runner import create_runner_app
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from tests._helpers.native_bridge import isolate_native_bridge_roots
-from tests.runner.conftest import _runner_client
+from tests.runner.conftest import _FakeProcessManager, _runner_client, _ScriptedHarnessClient
 from tests.runner.helpers import NullServerClient
 
 # One resolver per native family — the session_id-keyed dir each harness leaves
@@ -115,6 +116,49 @@ async def client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
         yield c
 
 
+async def test_delete_session_releases_pre_handoff_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = _ScriptedHarnessClient([])
+    manager = _FakeProcessManager(harness)
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def get_client(conversation_id: str, harness: str, env: Any = None) -> Any:
+        entered.set()
+        await gate.wait()
+        raise AssertionError("stream should remain parked")
+
+    monkeypatch.setattr(manager, "get_client", get_client)
+    app = create_runner_app(process_manager=manager, server_client=NullServerClient())
+    handoffs = inspect.getclosurevars(app.state.begin_turn_slot).nonlocals["_turn_handoff_state"]
+    session_id = f"conv_{uuid.uuid4().hex}"
+    async with _runner_client(app) as client:
+        stream = asyncio.create_task(
+            client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "harness": "openai-agents",
+                    "content": [{"type": "input_text", "text": "hello"}],
+                },
+            )
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert handoffs[session_id] == (app.state.turn_bind_epoch[session_id], False)
+            assert app.state.active_turns[session_id] is None
+            response = await client.delete(f"/v1/sessions/{session_id}")
+            assert response.status_code == 200
+            assert session_id not in app.state.turn_bind_epoch
+            assert session_id not in handoffs
+        finally:
+            stream.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await stream
+
+
 async def test_delete_session_removes_native_bridge_dir(
     client: httpx.AsyncClient,
     tmp_path: Path,
@@ -140,6 +184,37 @@ async def test_delete_session_removes_native_bridge_dir(
 
     assert not bridge_dir.exists(), "bridge dir (with token) must be deleted"
     assert not cached.exists()
+
+
+async def test_delete_session_forgets_qwen_stops_only_after_its_forwarder_is_gone(
+    client: httpx.AsyncClient,
+) -> None:
+    """A deleted qwen session drops its pending Stops, but not while its forwarder still runs."""
+    import asyncio
+
+    from omnigent.harnesses.qwen_native import bridge as qwen_bridge
+    from omnigent.runner.native import orchestration as native_orchestration
+
+    session_id = f"conv_{uuid.uuid4().hex}"
+    bridge_dir = qwen_bridge_dir(session_id)
+    qwen_bridge.mark_turn_interrupted(bridge_dir)
+    seen_at_cancel: list[bool] = []
+
+    async def forwarder() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            seen_at_cancel.append(str(bridge_dir) in qwen_bridge._INTERRUPTED_TURNS)
+            raise
+
+    native_orchestration._AUTO_FORWARDER_TASKS[session_id] = asyncio.create_task(forwarder())
+    await asyncio.sleep(0)
+
+    resp = await client.delete(f"/v1/sessions/{session_id}")
+
+    assert resp.status_code == 200
+    assert seen_at_cancel == [True]
+    assert str(bridge_dir) not in qwen_bridge._INTERRUPTED_TURNS
 
 
 async def test_session_teardown_preserves_host_identity_on_same_boot_resume(

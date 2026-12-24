@@ -195,7 +195,7 @@ def test_terminal_takes_file_pastes_and_drops(
 
     # Closing the shell removes what was staged for it.
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("button", name=re.compile(r"^Close ")).last.click()
+    rail.get_by_role("button", name=re.compile(r"^Close (?!right panel$)")).last.click()
     poll_until(lambda: not pasted.exists() and not dropped.exists(), timeout_s=30)
     assert not pasted.parent.parent.exists()
 
