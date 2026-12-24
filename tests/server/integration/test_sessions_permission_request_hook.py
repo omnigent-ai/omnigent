@@ -4334,6 +4334,100 @@ async def test_re_mirrored_earlier_question_result_does_not_end_a_new_wait(
     capture_task.cancel()
 
 
+async def test_web_answer_to_one_identical_question_does_not_clear_its_twin(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A web answer to one of two identical questions must not settle the other.
+
+    The answered question's tool result is mirrored with no mirrored call for
+    the twin. That result belongs to the web answer, so it must not clear the
+    twin, which the terminal answer for the twin's own call still settles.
+    """
+    agent = await create_test_agent(client, "test-web-answered-twin-question")
+    session_id = await _create_session(client, agent["id"])
+    captured: list[dict[str, Any]] = []
+    capture_task = asyncio.create_task(_subscribe_into(session_id, captured))
+    await asyncio.sleep(0.05)
+    payload = {
+        **await _claude_permission_payload("AskUserQuestion"),
+        "tool_input": _IDENTICAL_QUESTION,
+    }
+    hook_one = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    elicitation_one = (
+        await _wait_for_event(
+            captured,
+            lambda e: e.get("type") == "response.elicitation_request",
+        )
+    )["elicitation_id"]
+    hook_two = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    await _wait_for_event(
+        captured,
+        lambda e: (
+            e.get("type") == "response.elicitation_request"
+            and e.get("elicitation_id") != elicitation_one
+        ),
+    )
+
+    verdict = await _post_approval(client, session_id, elicitation_one, "accept")
+    assert verdict.status_code == 202, verdict.text
+    answered = await asyncio.wait_for(hook_one, timeout=budget(5.0))
+    assert answered.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+
+    # Claude runs the answered question's call. Its twin's call is never mirrored.
+    question_call = {
+        "agent": "Claude",
+        "name": "AskUserQuestion",
+        "arguments": json.dumps(_IDENTICAL_QUESTION, separators=(",", ":")),
+        "call_id": "toolu_question_answered",
+    }
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call",
+        question_call,
+        source_id="src_fc_answered",
+        response_id="resp_answered",
+    )
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call_output",
+        {"call_id": "toolu_question_answered", "output": "answered"},
+        source_id="src_fco_answered",
+        response_id="resp_answered",
+    )
+    # The twin's wait must stay open through this window; there is no condition to poll for.
+    await asyncio.sleep(0.3)  # custom-lint: disable=sleep-then-assert -- negative wait window
+    assert not hook_two.done(), "the web-answered question's result settled its identical twin"
+
+    # The twin's own call, mirrored later, still settles it in the terminal.
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call",
+        {**question_call, "call_id": "toolu_question_twin"},
+        source_id="src_fc_twin",
+        response_id="resp_twin",
+    )
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call_output",
+        {"call_id": "toolu_question_twin", "output": "answered"},
+        source_id="src_fco_twin",
+        response_id="resp_twin",
+    )
+    response = await asyncio.wait_for(hook_two, timeout=budget(5.0))
+    assert response.status_code == 200
+    assert response.headers.get("X-Omnigent-Elicitation-Resolved-Elsewhere") == "1"
+    capture_task.cancel()
+
+
 async def test_pre_permission_tool_call_does_not_deny_permission_hook(
     client: httpx.AsyncClient,
 ) -> None:

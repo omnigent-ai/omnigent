@@ -324,6 +324,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_terminal_pending_cache,
     _session_turn_end_notifications,
     _unbound_managed_launch_tasks,
+    _web_answered_prompt_credits,
     genie_permission_turn_fields,
     get_caps,
     get_server_runner_router,
@@ -780,6 +781,8 @@ async def _publish_and_wait_for_harness_elicitation(
             verdict = future.result()
             settled_action = getattr(verdict, "action", None)
             parked.verdict = verdict
+            if tool_name is not None:
+                _record_web_answer_credit(session_id, tool_name, tool_input)
             return verdict
         settled = parked.resolved_elsewhere.is_set()
         if settled:
@@ -5638,10 +5641,11 @@ def _remember_mirrored_tool_call(session_id: str, data: FunctionCallData) -> Non
     :param data: The mirrored call, e.g. ``name="Bash"`` with
         ``arguments='{"command": "ls"}'``.
     """
-    cached = _recent_mirrored_tool_calls.get(data.call_id)
+    key = (session_id, data.call_id)
+    cached = _recent_mirrored_tool_calls.get(key)
     if cached is not None and cached.answered:
         return
-    _recent_mirrored_tool_calls[data.call_id] = _mirrored_tool_call(data, session_id)
+    _recent_mirrored_tool_calls[key] = _mirrored_tool_call(data, session_id)
 
 
 def _resolve_parked_prompt_for_mirrored_result(session_id: str, call_id: str) -> None:
@@ -5659,10 +5663,12 @@ def _resolve_parked_prompt_for_mirrored_result(session_id: str, call_id: str) ->
     :param session_id: Session the result was mirrored into, e.g. ``"conv_abc123"``.
     :param call_id: The ``function_call_output``'s call id, e.g. ``"toolu_abc"``.
     """
-    identity = _recent_mirrored_tool_calls.get(call_id)
-    if identity is None or identity.answered:
+    identity = _recent_mirrored_tool_calls.get((session_id, call_id))
+    if identity is None or identity.answered or identity.session_id != session_id:
         return
     identity.answered = True
+    if _consume_web_answer_credit(session_id, identity):
+        return
     if not any(
         parked.session_id == session_id
         and parked.tool_name == identity.tool_name
@@ -5681,6 +5687,57 @@ def _resolve_parked_prompt_for_mirrored_result(session_id: str, call_id: str) ->
     _signal_terminal_resolved_harness_elicitation(
         session_id, identity.tool_name, identity.tool_input
     )
+
+
+def _web_answer_credit_key(
+    session_id: str, tool_name: str, tool_input: dict[str, Any] | None
+) -> tuple[str, str, str]:
+    """
+    Key a web-answer credit by session, tool and canonical input.
+
+    :param session_id: Session the prompt belongs to, e.g. ``"conv_abc123"``.
+    :param tool_name: Gated tool name, e.g. ``"AskUserQuestion"``.
+    :param tool_input: Gated tool input, or ``None`` when the prompt had none.
+    :returns: A key matching the mirrored result of the same call.
+    """
+    return (
+        session_id,
+        tool_name,
+        json.dumps(tool_input or {}, sort_keys=True, separators=(",", ":")),
+    )
+
+
+def _record_web_answer_credit(
+    session_id: str, tool_name: str, tool_input: dict[str, Any] | None
+) -> None:
+    """
+    Record that a web verdict settled a prompt whose tool result is still to come.
+
+    :param session_id: Session the prompt belongs to, e.g. ``"conv_abc123"``.
+    :param tool_name: Gated tool name, e.g. ``"Bash"``.
+    :param tool_input: Gated tool input, or ``None``.
+    """
+    key = _web_answer_credit_key(session_id, tool_name, tool_input)
+    _web_answered_prompt_credits[key] = _web_answered_prompt_credits.get(key, 0) + 1
+
+
+def _consume_web_answer_credit(session_id: str, identity: _MirroredToolCall) -> bool:
+    """
+    Spend one web-answer credit on a mirrored result of the same identity.
+
+    :param session_id: Session the result was mirrored into, e.g. ``"conv_abc123"``.
+    :param identity: The mirrored call's tool identity.
+    :returns: ``True`` when a credit was spent, so the result clears nothing.
+    """
+    key = _web_answer_credit_key(session_id, identity.tool_name, identity.tool_input)
+    count = _web_answered_prompt_credits.get(key, 0)
+    if count <= 0:
+        return False
+    if count == 1:
+        del _web_answered_prompt_credits[key]
+    else:
+        _web_answered_prompt_credits[key] = count - 1
+    return True
 
 
 def _mirrored_tool_call(data: FunctionCallData, session_id: str) -> _MirroredToolCall:
@@ -5733,7 +5790,7 @@ async def _drive_terminal_resolved_elicitation_from_store(
     data = persisted.data
     if persisted.type != "function_call_output" or not isinstance(data, FunctionCallOutputData):
         return
-    if data.call_id in _recent_mirrored_tool_calls:
+    if (session_id, data.call_id) in _recent_mirrored_tool_calls:
         return
     if not any(
         parked.session_id == session_id and not parked.resolved_elsewhere.is_set()

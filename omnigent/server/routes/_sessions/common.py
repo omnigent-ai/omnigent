@@ -897,7 +897,7 @@ class _MirroredToolCall:
     """
     Tool identity of a forwarder-mirrored ``function_call``.
 
-    Cached by ``call_id`` so a later ``function_call_output`` (which
+    Cached by ``(session_id, call_id)`` so a later ``function_call_output`` (which
     carries only ``call_id`` + ``output``) can recover the tool it
     belongs to and correlate it to a parked permission prompt. See
     :data:`_recent_mirrored_tool_calls`.
@@ -921,8 +921,16 @@ class _MirroredToolCall:
 # Workspace-scoped: a native call_id can be derived from the conversation id
 # (e.g. Antigravity's ``agy_call_<conversation_id>_<step>``), which collides
 # across workspaces for an imported session.
-_recent_mirrored_tool_calls: WorkspaceScopedCache[str, _MirroredToolCall] = WorkspaceScopedCache(
-    lambda: cachetools.LRUCache(maxsize=2048)
+_recent_mirrored_tool_calls: WorkspaceScopedCache[tuple[str, str], _MirroredToolCall] = (
+    WorkspaceScopedCache(lambda: cachetools.LRUCache(maxsize=2048))
+)
+
+# Web verdicts whose tool result has not been mirrored yet, counted by
+# ``(session_id, tool_name, canonical tool input)``. Each credit absorbs one
+# mirrored result of that identity, so an answered prompt's own result cannot
+# settle an identical prompt that is still waiting.
+_web_answered_prompt_credits: WorkspaceScopedCache[tuple[str, str, str], int] = (
+    WorkspaceScopedCache(lambda: cachetools.LRUCache(maxsize=512))
 )
 
 
@@ -1493,6 +1501,7 @@ __all__ = [
     "_session_turn_end_notifications",
     "_shutdown_cancelled_managed_launch_tasks",
     "_unbound_managed_launch_tasks",
+    "_web_answered_prompt_credits",
     "deny_sentinel",
     "get_server_host_registry",
     "get_server_runner_router",
