@@ -1365,7 +1365,7 @@ async def _start_identity_session(
                 raise
             if isinstance(exc, OmnigentError) and exc.code != ErrorCode.RUNNER_UNAVAILABLE:
                 raise
-            late = factory.finish_role_start(key, finish_pending, trigger=trigger)
+            late = factory.finish_role_start(key, finish_pending, trigger=trigger, report=joining)
             if late != "finishing":
                 pending.cancel()
             if late != "unavailable":

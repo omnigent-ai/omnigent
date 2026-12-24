@@ -675,16 +675,18 @@ class FactoryRuntime:
         finish: Callable[[], Awaitable[None]],
         *,
         trigger: str = "automatic",
+        report: RoleStartReport | None = None,
     ) -> Literal["finishing", "owned", "unavailable"]:
         """Own one late adoption per scoped start key for at most the join window.
 
         ``owned`` means an earlier attempt's finisher already owns the key and reports it.
+        A supplied report keeps a replacement finisher's outcomes shared with earlier attempts.
         """
         with self._lock:
             if key in self._role_finishers:
                 return "owned"
             if not self._role_finishers_closed and len(self._role_finishers) < _ROLE_FINISH_LIMIT:
-                report = self._role_start_reports[key] = RoleStartReport()
+                report = self._role_start_reports[key] = report or RoleStartReport()
                 self._role_finishers[key] = asyncio.create_task(
                     self._finish_role_start(key, finish, trigger=trigger, report=report)
                 )

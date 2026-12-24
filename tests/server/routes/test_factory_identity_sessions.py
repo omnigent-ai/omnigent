@@ -1285,6 +1285,7 @@ async def test_a_late_start_is_adopted_once_an_unavailable_plane_answers(
             "deadline-retry-joins-fail-first",
             "deadline-retry-joins-fail-last",
             "deadline-retry-outlives-finisher",
+            "deadline-retry-replaces-finisher",
             "deadline-expired",
             "deadline-limit",
             "deadline-shutdown",
@@ -1303,7 +1304,9 @@ async def test_a_late_start_is_adopted_once_an_unavailable_plane_answers(
         if (state, form) != ("deadline-cancel", "http")
         # Only a split plane's caller gives up and retries while the plane still answers.
         and not (
-            state.startswith(("deadline-retry-joins", "deadline-retry-outlives"))
+            state.startswith(
+                ("deadline-retry-joins", "deadline-retry-outlives", "deadline-retry-replaces")
+            )
             and form == "inprocess"
         )
     ]
@@ -1751,27 +1754,40 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                         ] == ["factory_role_session_start_failed"]
                         return
                     assert joined.status_code == 200, joined.text
-                if state == "deadline-retry-outlives-finisher":
-                    # A retry still creating when the finisher fails reports its own success.
+                if state in {
+                    "deadline-retry-outlives-finisher",
+                    "deadline-retry-replaces-finisher",
+                }:
+                    # A retry still creating when the finisher fails keeps their shared report.
                     from unittest.mock import Mock
 
-                    monkeypatch.setattr(identity_sessions, "_ROLE_START_WAIT", 10)
+                    replaces = state == "deadline-retry-replaces-finisher"
+                    monkeypatch.setattr(
+                        identity_sessions, "_ROLE_START_WAIT", 1 if replaces else 10
+                    )
                     usage = Mock()
                     monkeypatch.setattr(app.state.factory, "queue_usage", usage)
                     role_sessions = app.state.role_sessions
                     create = role_sessions.create
                     retry_creating, fail_finisher = asyncio.Event(), asyncio.Event()
+                    finisher_creating = asyncio.Event()
 
                     async def create_or_fail(request: Any, *, recovering: bool = False) -> Any:
                         if asyncio.current_task() in set(
                             app.state.factory._role_finishers.values()
                         ):
+                            finisher_creating.set()
                             await fail_finisher.wait()
                             raise OmnigentError("Late start refused", code=ErrorCode.CONFLICT)
                         retry_creating.set()
+                        if replaces:
+                            await release.wait()
+                            raise OmnigentError("Late start refused", code=ErrorCode.CONFLICT)
                         return await create(request, recovering=recovering)
 
                     monkeypatch.setattr(role_sessions, "create", create_or_fail)
+                    if replaces:
+                        await asyncio.wait_for(finisher_creating.wait(), 10)
                     retrying = asyncio.create_task(_start(first, project_id, identity_id))
                     await asyncio.wait_for(retry_creating.wait(), 10)
                     fail_finisher.set()
@@ -1781,6 +1797,22 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                         ),
                         10,
                     )
+                    if replaces:
+                        retried = await retrying
+                        assert retried.status_code == 503, retried.text
+                        assert len(app.state.factory._role_finishers) == 1
+                        release.set()
+                        await asyncio.wait_for(
+                            asyncio.gather(*app.state.factory._role_finishers.values()), 10
+                        )
+                        assert [
+                            record.event_name
+                            for record in caplog.records
+                            if getattr(record, "event_name", "").startswith(
+                                "factory_role_session_"
+                            )
+                        ] == ["factory_role_session_start_failed"]
+                        return
                     release.set()
                     retried = await retrying
                     assert retried.status_code == 200, retried.text
