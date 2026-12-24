@@ -66,6 +66,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -103,6 +104,7 @@ from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
+    genie_session_permission_mode,
 )
 from omnigent.scheduled_context import current_scheduled_run
 from omnigent.server.auth import (
@@ -129,7 +131,11 @@ from omnigent.server.routes._session_create_validation import (
     validate_session_agent,
     validate_session_model_metadata,
 )
-from omnigent.server.routes._sessions.common import _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
+from omnigent.server.routes._sessions.common import (
+    _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
+    _CLAUDE_NATIVE_OWNER_PERMISSION_MODES,
+    _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+)
 from omnigent.server.routes._sessions.helpers import (
     _announce_session_added,
     _session_status_from_cache,
@@ -162,10 +168,13 @@ from omnigent.server.scheduled.run_sharing import (
     sync_continued_session,
 )
 from omnigent.server.scheduled.schedule import (
+    DEFERRED_START_DEADLINE_S,
+    DEFERRED_START_STEPS_S,
     RATE_LIMITED_STARTUP_ERROR_CODE,
     RETRYABLE_STARTUP_ERROR_CODES,
     continued_sandbox_host_id,
     continued_task_sandbox_host_id,
+    deferred_start_delay_s,
     is_event_trigger_key,
     is_trigger_automation,
     joins_session_sandbox,
@@ -173,6 +182,7 @@ from omnigent.server.scheduled.schedule import (
     original_trigger_key,
     strip_trigger_header,
     task_timezone,
+    timer_interval,
     timer_origin,
 )
 from omnigent.server.scheduled.source_session import (
@@ -362,6 +372,9 @@ class FireDeps:
     agent_cache: Any | None = None
     runner_router: Any | None = None
     tunnel_registry: Any | None = None
+    # The server's bulk runner liveness (what ``/health`` reports), keyed by session id.
+    # ``None`` treats every runner-bound session as live.
+    liveness_lookup: Callable[[list[str]], dict[str, Any]] | None = None
     file_store: Any | None = None
     artifact_store: Any | None = None
     # Managed-sandbox execution target. Both are needed to provision a fresh
@@ -1603,7 +1616,11 @@ async def _sandbox_never_started(deps: FireDeps, task: ScheduledTask, conv: Conv
     ):
         return False
     problem = await continued_session_problem(
-        task, conv, host_store=deps.host_store, permission_store=deps.permission_store
+        task,
+        conv,
+        host_store=deps.host_store,
+        permission_store=deps.permission_store,
+        liveness_lookup=deps.liveness_lookup,
     )
     return problem is None
 
@@ -1641,6 +1658,7 @@ async def _continue_session(
         host_store=deps.host_store,
         permission_store=deps.permission_store,
         agents_by_id=agents_by_id,
+        liveness_lookup=deps.liveness_lookup,
     )
     if problem is not None:
         reason, error_code = problem
@@ -1912,6 +1930,12 @@ def _launch_args_approval_skipping_mode(
     launch_args: Sequence[str], *, harness: str | None = None
 ) -> str | None:
     """Check original arguments first, then permission options using equals spellings."""
+    from omnigent.harness_aliases import canonicalize_harness
+
+    if canonicalize_harness(harness) == "genie":
+        # Genie reads its own flag; with none, a session runs with full access.
+        genie_mode = genie_session_permission_mode(launch_args)
+        return genie_mode if genie_mode in APPROVAL_SKIPPING_PERMISSION_MODES else None
     options = list(launch_args)
     for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
         if launch_args_contain(options, needle):
@@ -1929,8 +1953,6 @@ def _launch_args_approval_skipping_mode(
     for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
         if launch_args_contain(launch_args, needle):
             return " ".join(needle)
-    from omnigent.harness_aliases import canonicalize_harness
-
     # An unresolved harness keeps the conservative policy check.
     if canonicalize_harness(harness) in (
         None,
@@ -1964,8 +1986,17 @@ def launch_args_skip_approval(launch_args: Sequence[str], *, harness: str | None
     return _launch_args_approval_skipping_mode(launch_args, harness=harness) is not None
 
 
+class _Unresolved(Enum):
+    """A harness the caller hasn't resolved; ``None`` is a resolved, unknown one."""
+
+    HARNESS = "unresolved"
+
+
 def session_approval_skipping_mode(
-    conv: Conversation, *, agents_by_id: Mapping[str, Agent] | None = None
+    conv: Conversation,
+    *,
+    agents_by_id: Mapping[str, Agent] | None = None,
+    harness: str | _Unresolved | None = _Unresolved.HARNESS,
 ) -> str | None:
     """The approval-skipping permission mode *conv* is running in, or ``None``.
 
@@ -1973,6 +2004,9 @@ def session_approval_skipping_mode(
     CLI, so it wins over the launch flags it may have replaced. Without a live
     label, check every original argument first, then permission options using
     the equals spelling, then Codex's own reading of its approval policy.
+
+    :param harness: *conv*'s harness when the caller already resolved it, so the
+        session's agent isn't read again.
     """
     claude_mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
     if claude_mode:
@@ -1982,7 +2016,11 @@ def session_approval_skipping_mode(
     from omnigent.server.routes._sessions.helpers import _resolve_harness
 
     launch_args = getattr(conv, "terminal_launch_args", None) or ()
-    harness = _resolve_harness(conv, agents_by_id=agents_by_id) if launch_args else None
+    if harness is _Unresolved.HARNESS:
+        harness = _resolve_harness(conv, agents_by_id=agents_by_id)
+    # An unflagged Genie session runs with full access, so its empty args skip approval.
+    if not launch_args and harness != "genie":
+        return None
     return _launch_args_approval_skipping_mode(launch_args, harness=harness)
 
 
@@ -2010,6 +2048,38 @@ async def _inherited_permission_problem(
     return None if problem is None else (problem, UNATTENDED_PERMISSION_ERROR_CODE)
 
 
+def _relaunch_approval_skipping_mode(conv: Conversation) -> str | None:
+    """The approval-skipping mode a stopped Claude Code session relaunches in, or ``None``.
+
+    The runner relaunches from the saved args and owner memory, so the mode is what those
+    resolve to, not the unreadable pane label.
+    """
+    from omnigent.harnesses.claude_native.bridge import (  # noqa: FlagLocalImports
+        claude_effective_permission_mode,
+    )
+
+    mode = claude_effective_permission_mode(
+        conv.terminal_launch_args, conv.labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY)
+    )
+    return mode if mode in APPROVAL_SKIPPING_PERMISSION_MODES else None
+
+
+def _runner_is_live(
+    conv: Conversation, liveness_lookup: Callable[[list[str]], dict[str, Any]] | None
+) -> bool:
+    """Whether *conv*'s runner is up, judged as ``/health`` judges it.
+
+    ``runner_id`` outlives a stop or crash until the next launch replaces it, so the
+    binding alone does not mean a runner is reading the pane.
+    """
+    if getattr(conv, "runner_id", None) is None:
+        return False
+    if liveness_lookup is None:
+        return True
+    entry = liveness_lookup([conv.id]).get(conv.id)
+    return entry is None or entry.runner_online
+
+
 async def continued_session_problem(
     task: ScheduledTask,
     conv: Conversation | None,
@@ -2017,6 +2087,7 @@ async def continued_session_problem(
     host_store: Any | None,
     permission_store: Any | None,
     agents_by_id: Mapping[str, Agent] | None = None,
+    liveness_lookup: Callable[[list[str]], dict[str, Any]] | None = None,
 ) -> tuple[str, str] | None:
     """Why ``conv`` cannot take *task*'s prompts, with an error code, or ``None`` if it can.
 
@@ -2031,6 +2102,7 @@ async def continued_session_problem(
         host_store=host_store,
         permission_store=permission_store,
         agents_by_id=agents_by_id,
+        liveness_lookup=liveness_lookup,
     )
 
 
@@ -2041,6 +2113,7 @@ def check_continued_session(
     host_store: Any | None,
     permission_store: Any | None,
     agents_by_id: Mapping[str, Agent] | None = None,
+    liveness_lookup: Callable[[list[str]], dict[str, Any]] | None = None,
 ) -> tuple[str, str] | None:
     """Check a stored continuation from a worker, shared by firing and manager health."""
     if conv is None:
@@ -2057,11 +2130,17 @@ def check_continued_session(
     if conv.agent_id != task.agent_id:
         return "the session runs a different agent", "continued_session_incompatible"
     # A task without a mode wakes the session in whatever mode it is in.
-    session_mode = (
-        session_approval_skipping_mode(conv, agents_by_id=agents_by_id)
-        if _asks_for_approval(task)
-        else None
-    )
+    unknown_mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY) == "unknown"
+    if unknown_mode and _asks_for_approval(task) and _runner_is_live(conv, liveness_lookup):
+        # Only a live runner's unreadable pane leaves its mode unknown.
+        return "the session's permission mode is unknown", UNATTENDED_PERMISSION_ERROR_CODE
+    session_mode: str | None = None
+    if _asks_for_approval(task):
+        if unknown_mode:
+            # A stopped session relaunches from its args and owner memory, never from the pane.
+            session_mode = _relaunch_approval_skipping_mode(conv)
+        else:
+            session_mode = session_approval_skipping_mode(conv, agents_by_id=agents_by_id)
     if session_mode is not None:
         return (
             f"the session is in permission mode {session_mode!r}, which skips approval, but the "
@@ -2602,6 +2681,10 @@ async def _permission_mode_launch_options(
             ) from exc
         if role_options is not None:
             return role_options
+    if task.permission_mode is None and harness == "genie":
+        # Nobody watches an automation's runs, so a Genie one with no saved mode lets
+        # Genie's reviewer approve, rather than run unflagged with full access.
+        return list(PERMISSION_LAUNCH_ARGS["genie"]["approve-for-me"]), {}
     if task.permission_mode is None and not factory_active:
         return None, {}
     if task.permission_mode is None:
@@ -2935,6 +3018,13 @@ async def _create_session_resources(
     )
     workspace = task.workspace
     labels = {**labels, **permission_labels}
+    task_mode = task.permission_mode
+    if (
+        task_mode is not None
+        and task_mode in _CLAUDE_NATIVE_OWNER_PERMISSION_MODES
+        and launch_args == ["--permission-mode", task_mode]
+    ):
+        labels[_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY] = task_mode
     worktree = None
     if task.base_branch is not None:
         if task.execution_target != "connected_host" or not task.host_id or not workspace:
@@ -3103,7 +3193,16 @@ async def _copy_source_session_for_run(
             raise _CannotLaunchScheduledFire(
                 exc.message, error_code="source_session_incompatible"
             ) from exc
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
     agent_changed = source is not None and source.agent_id != task.agent_id
+    if (
+        source is not None
+        and not agent_changed
+        and source.project_id == project_id
+        and PROJECT_IDENTITY_LABEL_KEY in source.labels
+    ):
+        labels = {**labels, PROJECT_IDENTITY_LABEL_KEY: source.labels[PROJECT_IDENTITY_LABEL_KEY]}
     dropped = run_copy_dropped_label_keys(
         source.labels if source is not None else {}, agent_changed=agent_changed
     )
@@ -3807,6 +3906,8 @@ async def _send_prompt(
             file_store=deps.file_store,
             artifact_store=deps.artifact_store,
             created_by=task.user_id or RESERVED_USER_LOCAL,
+            user_authored=False,
+            factory=getattr(deps.app_state, "factory", None),
             runner_router=deps.runner_router,
             agent_revision=agent_revision,
         )
@@ -3850,6 +3951,7 @@ def _make_managed_sandbox_dispatch(deps: FireDeps) -> LaunchDispatch:
                 _prompt_event(run_prompt_text(task)),
                 user_id=task.user_id or RESERVED_USER_LOCAL,
                 headers=Headers({BACKGROUND_SESSION_TITLES_HEADER: "on"}),
+                user_authored=False,
             )
         except BaseException:
             if progress is not None:
@@ -4168,6 +4270,18 @@ class _ClaimedRunRecorder:
         """Return a timer's firing unsent, for the replica that owns *host_id* to claim."""
         await self._lease.hand_back_timer_firing(host_id)
 
+    async def defer_timer_firing(
+        self, retry_at: int, *, deadline: int, error: str, error_code: str
+    ) -> bool:
+        """Return a timer's firing unsent, due again at *retry_at* on the same host.
+
+        :returns: ``False``, with nothing written, if the write would make it due after
+            *deadline*.
+        """
+        return await self._lease.defer_timer_firing(
+            retry_at, deadline=deadline, error=error, error_code=error_code
+        )
+
     async def finish(
         self,
         status: str,
@@ -4420,7 +4534,7 @@ async def _timer_session_problem(
         return "the session no longer exists"
     if conv.archived:
         return "the session is archived"
-    if is_session_closed(conv.labels, conv.title):
+    if is_session_closed(conv.labels, conv.title, conversation_id=conv.id):
         return "the session is closed to new messages"
     if deps.permission_store is not None and not await asyncio.to_thread(
         check_session_access,
@@ -4433,6 +4547,41 @@ async def _timer_session_problem(
     ):
         return "the timer's owner can no longer send messages to the session"
     return None
+
+
+def _timer_identity_retries_enabled(deps: FireDeps) -> bool:
+    """Whether a one-shot timer whose owner couldn't be acted for fires again later."""
+    flags = getattr(deps.app_state, "feature_flags", None)
+    return flags is not None and flags.enabled(Feature.TIMER_IDENTITY_RETRIES)
+
+
+def _timer_identity_retry_at(task: ScheduledTask, now: float) -> int | None:
+    """When a one-shot timer fires again after its owner couldn't be acted for, or ``None``.
+
+    The wait grows with how late the timer already is, over the deferred-start steps,
+    and the firing gives up once the next try would land ``DEFERRED_START_DEADLINE_S``
+    after the timer was due. A repeating timer's next firing is its retry, and other
+    tasks keep their own retry settings, so both get ``None``.
+
+    :param task: The claimed task, e.g. a ``kind="timer"`` task with ``COUNT=1``.
+    :param now: The time of the failed firing, as a Unix time.
+    :returns: When the timer is due again, as a Unix time, or ``None``.
+    """
+    if task.kind != "timer" or not is_one_time_rule(task.rrule):
+        return None
+    due = task.created_at + timer_interval(task.rrule)
+    attempt = 1 + sum(now - due >= step for step in DEFERRED_START_STEPS_S)
+    retry_at = math.ceil(now + deferred_start_delay_s(attempt))
+    return retry_at if retry_at <= _timer_identity_deadline(task) else None
+
+
+def _timer_identity_deadline(task: ScheduledTask) -> int:
+    """The latest a one-shot timer may be due again after its owner couldn't be acted for.
+
+    :param task: A ``kind="timer"`` task with ``COUNT=1``.
+    :returns: ``DEFERRED_START_DEADLINE_S`` after the timer was due, as a Unix time.
+    """
+    return task.created_at + timer_interval(task.rrule) + DEFERRED_START_DEADLINE_S
 
 
 class TimerWakeRefused(Exception):
@@ -4597,6 +4746,22 @@ class ClaimedRunExecutor:
                 _logger.warning(
                     "scheduled fire: could not act as the owner of task %s", task.id, exc_info=True
                 )
+                # No wake went out, and a lost one-shot timer can't be set again, so retry it.
+                # Off with ``timer_identity_retries``: the firing fails as before. A
+                # deployment's gate may read a remote flag service, so it's read off the loop.
+                retry_at = _timer_identity_retry_at(task, self._now())
+                if retry_at is not None and await asyncio.to_thread(
+                    _timer_identity_retries_enabled, self._deps
+                ):
+                    # The write checks the deadline again, since it can commit well after
+                    # *retry_at* was chosen; past it, the firing fails below.
+                    if await recorder.defer_timer_firing(
+                        retry_at,
+                        deadline=_timer_identity_deadline(task),
+                        error="Could not act as the timer's owner; the firing tries again.",
+                        error_code="owner_identity_unavailable",
+                    ):
+                        return
                 await recorder.finish(
                     "failed",
                     error="Could not act as the automation's owner. "

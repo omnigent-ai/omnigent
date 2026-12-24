@@ -42,8 +42,7 @@ export function projectRepository(value: unknown): ProjectRepository | undefined
  *
  * `undefined` means the config is still loading for a project that has one — the
  * machine WAITS in that case so a generic default can't win the race. Pass an
- * empty object `{}` for "no config / nothing to wait for" (a label-only folder
- * with no first-class row, or a genuinely empty config) so the machine settles
+ * empty object `{}` for "no config / nothing to wait for" so the machine settles
  * immediately and the generic defaults take over.
  */
 export interface ProjectPrefillConfig {

@@ -21,6 +21,7 @@ from typing import NotRequired, TypedDict
 import httpx
 
 from omnigent.debug_logging import debug_event
+from omnigent.entities.conversation import USER_SESSION_TITLE_MAX_CHARS, external_item_id
 from omnigent.entities.session_resources import terminal_resource_id
 from omnigent.errors import ErrorCode
 from omnigent.harnesses.claude_native.bridge import (
@@ -71,6 +72,13 @@ from omnigent.harnesses.claude_native.compaction_snapshot import (
 from omnigent.harnesses.claude_native.diagnostics import ClaudeDebugLogFollower
 from omnigent.harnesses.claude_native.input_completion import ClaudeInputBoundaries
 from omnigent.harnesses.claude_native.message_display_hook import MESSAGE_DELTAS_FILE
+from omnigent.harnesses.claude_native.rewind import (
+    AbandonedPrompt,
+    RewindMark,
+    RewindPoint,
+    examined_end,
+    find_branched_prompt,
+)
 from omnigent.harnesses.claude_native.status import sync_raw_status_context
 from omnigent.inner.hook_scripts.subagent_router import AGENT_TOOL_NAMES
 from omnigent.models.model_metadata import concrete_reported_model
@@ -80,6 +88,8 @@ from omnigent.native._native_post_delivery import (
     post_may_have_been_delivered,
 )
 from omnigent.native._native_supersession import (
+    REWIND_LINK_TEXT,
+    REWIND_OUTCOME,
     clear_replacement_create_body,
     unfiled_clear_replacement_body,
 )
@@ -100,7 +110,7 @@ from omnigent.session_event_batch import (
     MAX_SESSION_EVENT_BATCH_EVENTS,
     encode_session_event_batch,
 )
-from omnigent.util.http_retry import RateLimitGate, retry_wait_seconds
+from omnigent.util.http_retry import RateLimitGate, retry_wait_seconds, wait_out_rate_limits
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS, EFFORT_CLEAR_VALUES
 from omnigent.version import VERSION
 
@@ -190,6 +200,10 @@ _OBSERVER_HOOK_STDERR_READ_BYTES = 64 * 1024
 # every pane-derived signal; they change on a human action or a retry backoff,
 # so 2s of lag is imperceptible and keeps the subprocess rate low.
 _PANE_POLL_INTERVAL_S = 2.0
+# Pages of 1000 session items read to place a /rewind that landed in rebuilt history.
+_REWIND_ITEM_PAGES = 20
+# Polls spent asking who owns the terminal after a lost transfer response.
+_REWIND_RETRY_POLLS = 60
 # Claude Code names a retried request's status only from attempt 3 (or its last),
 # after its own credential refreshes, so a 401/403 there outlived a refresh.
 _REJECTED_API_RETRY_STATUSES = frozenset({401, 403})
@@ -200,6 +214,8 @@ _UNSUPPORTED_PERMISSION_MODE_STATUSES = frozenset({400, 422})
 # Pause before offering a rejected mode again, so a server upgraded under a
 # live runner picks the observation up without a footer change.
 _REJECTED_PERMISSION_MODE_RETRY_S = 300.0
+# Consecutive unreadable footers before the mode is reported as unknown.
+_UNREADABLE_PERMISSION_MODE_POLLS = 3
 # Bound on the per-session ring of already-relayed /btw exchange keys. The
 # overlay persists (and stacks history) across polls, so a handful of keys
 # covers a session's side chats while keeping the dedupe set small.
@@ -947,6 +963,10 @@ class TranscriptForwardState:
         has no output yet. Cleared by subsequent output and persisted for retries.
     :param api_error_response_id: Response that produced the retained API error.
         A queued prompt can clear ``current_response_id`` before its hook posts.
+    :param rewound_parent_uuid: Record the conversation was last rewound to, so
+        the one prompt that continues from there is not a second rewind.
+    :param rewound_resume_offset: Where this session's cursor started after that
+        rewind; only the first prompt from there on is exempt.
     """
 
     transcript_path: Path
@@ -962,6 +982,8 @@ class TranscriptForwardState:
     stop_hook_feedback_at: float | None = None
     api_error_context: FailureContext | None = None
     api_error_response_id: str | None = None
+    rewound_parent_uuid: str | None = None
+    rewound_resume_offset: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1063,6 +1085,7 @@ class _ForwardDedupeState:
     # survive retries, including a switch back to the last posted mode.
     observed_permission_mode: str | None = None
     permission_mode_change_pending: bool = False
+    unreadable_permission_mode_polls: int = 0
     # Mode the server rejected as unsupported, skipped until the pane shows
     # another mode or the retry deadline passes, so a mixed-version
     # deployment is not re-posted every poll.
@@ -1113,6 +1136,18 @@ class _ForwardDedupeState:
     # partial answer.
     btw_pending_key: str | None = None
     posted_btw_keys: dict[str, None] = field(default_factory=dict)
+    # The rewind last acted on, so one whose move failed is not found again by the
+    # prompt that continues it.
+    rewind_mark: RewindMark | None = None
+    # Why forwarding is halted after a rewind that may have moved the terminal, or whose
+    # finishing failed. Nothing is forwarded for the session while this is set, so the
+    # continuation is never posted to the session it branched away from. In memory only: a
+    # runner restart forwards again.
+    rewind_halted: str | None = None
+    # A rewind refused with a rate limit before anything moved, tried again by later polls.
+    rewind_retry: _RewindRetry | None = None
+    # The old session of a finished rewind that still has to be released, retried per poll.
+    old_session_release: _PendingRelease | None = None
     # Hook cursor of the latest parent prompt; it identifies a turn before any output.
     prompt_submit_cursor: int | None = None
     # The visible API retry already reported as failed / interrupted, and its prompt;
@@ -1816,8 +1851,8 @@ async def forward_claude_transcript_to_session(
                         and _transcript_shape(transcript_path) == _TRANSCRIPT_UNUSABLE
                     ):
                         # Reads of an unusable transcript would raise and restart this
-                        # loop, so the poll forwards hook records only; the saved
-                        # transcript cursor is left untouched for when the file is usable.
+                        # loop, so the poll forwards hook records and the model only; the
+                        # saved transcript cursor is left untouched for when the file is usable.
                         hook_state = await _forward_available_status_events(
                             client=client,
                             session_id=current_session_id,
@@ -1833,6 +1868,13 @@ async def forward_claude_transcript_to_session(
                             diagnostic_health=diagnostic_health,
                             hooks_cutoff_byte_offset=None,
                         )
+                        await _forward_model_from_status(
+                            client=client,
+                            session_id=current_session_id,
+                            bridge_dir=bridge_dir,
+                            dedupe=dedupe,
+                            rate_limit_gate=rate_limit_gate,
+                        )
                     elif transcript_path is not None:
                         state = await _ensure_state_for_transcript(
                             bridge_dir=bridge_dir,
@@ -1842,6 +1884,101 @@ async def forward_claude_transcript_to_session(
                             session_id=current_session_id,
                             start_at_offset=start_at_offset,
                         )
+                        hooks_cutoff_byte_offset, snapshot_end = await asyncio.to_thread(
+                            _poll_snapshot, bridge_dir / _HOOKS_FILE, transcript_path
+                        )
+                        if state.byte_offset is not None:
+                            # Nothing is forwarded past what the rewind checks looked at; a
+                            # larger backlog drains over the next polls.
+                            clipped_end = await asyncio.to_thread(
+                                examined_end,
+                                transcript_path,
+                                cursor=state.byte_offset,
+                                end=snapshot_end,
+                            )
+                            if clipped_end < snapshot_end and hook_state is not None:
+                                # A Stop must not outrun the replies left for the next poll.
+                                hooks_cutoff_byte_offset = hook_state.byte_offset
+                            snapshot_end = clipped_end
+                        if dedupe.old_session_release is not None:
+                            await _retry_old_session_release(client, dedupe)
+                        rotation: str | None = None
+                        rewind_plan: _RewindPlan | None = None
+                        if dedupe.rewind_halted is not None:
+                            # Nothing is acted on or forwarded until the halt is cleared.
+                            pass
+                        elif dedupe.rewind_retry is not None:
+                            # A rate limit stopped this rewind before anything moved.
+                            rewind_plan = dedupe.rewind_retry.plan
+                        else:
+                            rewind_plan = await _plan_session_rewind(
+                                state=state,
+                                dedupe=dedupe,
+                                agent_name=agent_name,
+                                snapshot_end=snapshot_end,
+                            )
+                        if rewind_plan is not None:
+                            if state.byte_offset is not None and (
+                                state.byte_offset < rewind_plan.resume_offset
+                            ):
+                                # What the old branch wrote before the rewind stays with
+                                # the old session.
+                                state = await _forward_available_items(
+                                    client=client,
+                                    session_id=current_session_id,
+                                    bridge_dir=bridge_dir,
+                                    agent_name=agent_name,
+                                    state=state,
+                                    retry_tracker=item_retries,
+                                    compaction_retry_tracker=compaction_retries,
+                                    skip_user_messages=skip_user_messages,
+                                    dedupe=dedupe,
+                                    batch_capability=session_event_batch_capability,
+                                    end_offset=rewind_plan.resume_offset,
+                                )
+                            if (
+                                state.byte_offset is not None
+                                and state.byte_offset < rewind_plan.resume_offset
+                            ):
+                                # Not all of it went up yet; the next poll plans again.
+                                await asyncio.sleep(poll_interval_s)
+                                continue
+                            rotation = await _rotate_session_for_rewind(
+                                client=client,
+                                session_id=current_session_id,
+                                bridge_dir=bridge_dir,
+                                plan=rewind_plan,
+                                dedupe=dedupe,
+                                agent_name=agent_name,
+                            )
+                        if rotation is not None:
+                            await _cancel_subagent_forward_task(subagent_task)
+                            subagent_task = None
+                            session_id = rotation
+                            state = None
+                            # The transcript is unchanged, so sub-agent state stays as is.
+                            item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                            status_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                            compaction_retries = _PostRetryTracker()
+                            external_session_id_mirrored = False
+                            external_session_id_failures = 0
+                            external_session_id_retry_at = 0.0
+                            task_subjects = {}
+                            task_statuses = {}
+                            task_order = []
+                            # The fork is a fresh dedupe context: its first usage, model
+                            # and cost observations must post against no baseline.
+                            old_release = dedupe.old_session_release
+                            dedupe = _ForwardDedupeState()
+                            dedupe.old_session_release = old_release
+                            cost_cache = {}
+                            await asyncio.sleep(poll_interval_s)
+                            continue
+                        if dedupe.rewind_halted is not None or dedupe.rewind_retry is not None:
+                            # The move is unfinished or unconfirmed, so anything forwarded now
+                            # could be posted to the session the rewind branched away from.
+                            await asyncio.sleep(poll_interval_s)
+                            continue
                         # Read deltas first for the lowest-latency preview. The
                         # runtime reconciler handles either delta/item order.
                         delta_state = await _forward_available_deltas(
@@ -1860,13 +1997,6 @@ async def forward_claude_transcript_to_session(
                         # the same poll would lose the boundary. Cursor-keyed, so
                         # the main hook phase below does not re-mint.
                         await _prescan_precompact_edges(bridge_dir, hook_state)
-                        # Claude writes a turn's reply before firing Stop, so hooks
-                        # visible before this transcript read never outrun the items
-                        # they end; later hooks wait for the next poll.
-                        hooks_file = bridge_dir / _HOOKS_FILE
-                        hooks_cutoff_byte_offset = (
-                            hooks_file.stat().st_size if hooks_file.is_file() else None
-                        )
                         state = await _forward_available_items(
                             client=client,
                             session_id=current_session_id,
@@ -1878,6 +2008,7 @@ async def forward_claude_transcript_to_session(
                             skip_user_messages=skip_user_messages,
                             dedupe=dedupe,
                             batch_capability=session_event_batch_capability,
+                            end_offset=snapshot_end,
                         )
                         hook_state = await _forward_available_status_events(
                             client=client,
@@ -1973,6 +2104,7 @@ async def forward_claude_transcript_to_session(
                             bridge_dir=bridge_dir,
                             dedupe=dedupe,
                             response_id=state.current_response_id,
+                            rate_limit_gate=rate_limit_gate,
                         )
             except asyncio.CancelledError:
                 await _cancel_subagent_forward_task(subagent_task)
@@ -4323,26 +4455,55 @@ async def _create_fork_replacement_session(
     client: httpx.AsyncClient,
     old_session_id: str,
     bridge_dir: Path,
+    up_to_response_id: str | None = None,
+    empty: bool = False,
+    hand_over: bool = True,
 ) -> str:
     """
-    Create the forked Omnigent session for a Claude ``/fork``/``/branch``.
+    Create the forked Omnigent session for a Claude ``/fork``/``/branch``/``/rewind``.
 
     :param client: Omnigent HTTP client.
     :param old_session_id: Session being forked away from, e.g.
         ``"conv_old"``.
     :param bridge_dir: Native Claude bridge directory.
+    :param up_to_response_id: Last response the fork keeps, e.g.
+        ``"resp_claude_ab12"``, for a ``/rewind``; the fork then also keeps the
+        source's title and sharing. ``None`` forks the whole history as before.
+    :param empty: A ``/rewind`` to before the first prompt: the fork keeps no history,
+        but is the same source-preserving continuation, shared as the source is.
+    :param hand_over: Whether to point the bridge at the fork and release the old session
+        once the terminal moved. A rewind passes ``False`` and does both as retryable
+        steps of its own, so nothing after the transfer can lose a fork that owns the terminal.
     :returns: New Omnigent session id, e.g. ``"conv_fork"``.
     :raises httpx.HTTPError: If Omnigent rejects session fetch, fork,
         new-session binding, or terminal transfer. Clearing the old
         runner binding is best-effort after the bridge has rotated.
     :raises RuntimeError: If the Omnigent fork response is malformed.
+    :raises _AmbiguousTerminalTransfer: If the terminal transfer may have happened; the
+        fork is kept, for the poll loop to reconcile.
     """
     old = await _fetch_session_snapshot(client, old_session_id)
     runner_id = old.get("runner_id")
 
-    fork_resp = await client.post(
-        f"/v1/sessions/{url_component(old_session_id)}/fork",
-        json={},
+    rewind = up_to_response_id is not None or empty
+    bridge_id = read_bridge_id(bridge_dir) or old_session_id
+    fork_body: dict[str, object] = {}
+    if rewind:
+        if up_to_response_id is not None:
+            fork_body["up_to_response_id"] = up_to_response_id
+        else:
+            fork_body["empty"] = True
+        # A rewind carries the conversation on, so it is shared as the source is.
+        fork_body["continuation"] = True
+        title = old.get("title")
+        if isinstance(title, str) and title:
+            fork_body["title"] = title[:USER_SESSION_TITLE_MAX_CHARS]
+    # Only a 429 is sent again: it was refused before it was acted on, so a fork is not doubled.
+    fork_resp = await wait_out_rate_limits(
+        lambda: client.post(
+            f"/v1/sessions/{url_component(old_session_id)}/fork",
+            json=fork_body,
+        )
     )
     fork_resp.raise_for_status()
     forked = _parse_json_response(fork_resp, context=f"fork of session {old_session_id!r}")
@@ -4350,28 +4511,128 @@ async def _create_fork_replacement_session(
     if not isinstance(new_session_id, str) or not new_session_id:
         raise RuntimeError("fork replacement session response did not include id")
 
-    if isinstance(runner_id, str) and runner_id:
-        bind_resp = await client.patch(
-            f"/v1/sessions/{url_component(new_session_id)}",
-            json={"runner_id": runner_id},
+    try:
+        # The fork may carry no bridge id of its own. Without the live terminal's,
+        # binding the runner would launch a second Claude beside it and the
+        # transfer below would be refused.
+        label_resp = await wait_out_rate_limits(
+            lambda: client.patch(
+                f"/v1/sessions/{url_component(new_session_id)}",
+                json={"labels": {BRIDGE_ID_LABEL_KEY: bridge_id}},
+            )
         )
-        bind_resp.raise_for_status()
+        label_resp.raise_for_status()
+
+        if isinstance(runner_id, str) and runner_id:
+            bind_resp = await wait_out_rate_limits(
+                lambda: client.patch(
+                    f"/v1/sessions/{url_component(new_session_id)}",
+                    json={"runner_id": runner_id},
+                )
+            )
+            bind_resp.raise_for_status()
+    except BaseException:
+        # Nothing has moved to the fork yet, so removing it loses nothing.
+        await _discard_unplaced_fork(client, new_session_id)
+        raise
 
     terminal_id = terminal_resource_id("claude", "main")
-    transfer_resp = await client.post(
-        (
-            f"/v1/sessions/{url_component(old_session_id)}"
-            f"/resources/terminals/{url_component(terminal_id)}/transfer"
-        ),
-        json={"target_session_id": new_session_id},
-    )
-    transfer_resp.raise_for_status()
+    try:
+        # A 429 was refused before it was acted on, so it is safe to send again.
+        transfer_resp = await wait_out_rate_limits(
+            lambda: client.post(
+                (
+                    f"/v1/sessions/{url_component(old_session_id)}"
+                    f"/resources/terminals/{url_component(terminal_id)}/transfer"
+                ),
+                json={"target_session_id": new_session_id},
+            )
+        )
+        transfer_resp.raise_for_status()
+    except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+        # Only a refusal is definitive. A timeout, dropped response or server error
+        # may follow a transfer that happened, and deleting the fork would then
+        # close the live terminal it now owns.
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500:
+            await _discard_unplaced_fork(client, new_session_id)
+            if rewind and exc.response.status_code == 404:
+                # The source no longer has the terminal: an earlier transfer, whose result
+                # was lost, probably gave it to another fork. Do not carry on as if it had not.
+                raise _TerminalAlreadyMoved(old_session_id) from exc
+            raise
+        if isinstance(exc, httpx.ConnectError | httpx.ConnectTimeout | httpx.PoolTimeout):
+            # Never delivered, so nothing moved and the fork can go.
+            await _discard_unplaced_fork(client, new_session_id)
+            raise
+        if rewind:
+            raise _AmbiguousTerminalTransfer(new_session_id) from exc
+        raise
 
-    write_active_session_id(bridge_dir, new_session_id)
-    clear_resp = await client.patch(
-        f"/v1/sessions/{url_component(old_session_id)}",
-        json={"runner_id": ""},
-    )
+    if hand_over:
+        write_active_session_id(bridge_dir, new_session_id)
+        await _release_old_session(
+            client, old_session_id=old_session_id, new_session_id=new_session_id, rekey_old=rewind
+        )
+    return new_session_id
+
+
+class _TerminalAlreadyMoved(Exception):
+    """The source session no longer has the terminal a rewind meant to move."""
+
+    def __init__(self, old_session_id: str) -> None:
+        super().__init__(f"{old_session_id} no longer owns the terminal")
+
+
+class _AmbiguousTerminalTransfer(Exception):
+    """A rewind's terminal transfer got no definitive answer; the fork is kept to reconcile."""
+
+    def __init__(self, new_session_id: str) -> None:
+        super().__init__(f"terminal transfer to {new_session_id} has an unknown result")
+        self.new_session_id = new_session_id
+
+
+async def _release_old_session(
+    client: httpx.AsyncClient,
+    *,
+    old_session_id: str,
+    new_session_id: str,
+    rekey_old: bool,
+) -> bool:
+    """
+    Release the old session from the live terminal once a fork owns it.
+
+    :param client: Omnigent HTTP client.
+    :param old_session_id: The session the terminal came from, e.g. ``"conv_old"``.
+    :param new_session_id: The fork that owns it, e.g. ``"conv_fork"``.
+    :param rekey_old: Whether the old session gets its own bridge id, as a rewind's does.
+    :returns: ``False`` only when the attempt may succeed later (a dropped connection or
+        server error); a refusal is logged and not retried.
+    """
+    # Re-key the old session as /clear does, so resuming it never shares the
+    # live terminal's bridge directory.
+    try:
+        clear_resp = await wait_out_rate_limits(
+            lambda: client.patch(
+                f"/v1/sessions/{url_component(old_session_id)}",
+                json={
+                    "runner_id": "",
+                    **(
+                        {"labels": {BRIDGE_ID_LABEL_KEY: f"{old_session_id}-cleared"}}
+                        if rekey_old
+                        else {}
+                    ),
+                },
+            )
+        )
+    except httpx.TransportError:
+        _logger.warning(
+            "Could not release the old claude-native session; old_session=%s new_session=%s",
+            old_session_id,
+            new_session_id,
+            exc_info=True,
+            extra={"session_id": old_session_id},
+        )
+        return False
     if clear_resp.status_code >= 400:
         _logger.warning(
             "Failed to clear old claude-native runner binding after /fork; "
@@ -4382,7 +4643,464 @@ async def _create_fork_replacement_session(
             clear_resp.text,
             extra={"session_id": old_session_id},
         )
-    return new_session_id
+        # A rate limit that outlasted the wait is unfinished too, not a refusal.
+        return clear_resp.status_code < 500 and clear_resp.status_code != 429
+    return True
+
+
+async def _discard_unplaced_fork(client: httpx.AsyncClient, session_id: str) -> None:
+    """
+    Delete a fork whose terminal never moved to it, so it is not left in the sidebar.
+
+    Best effort and not retried: the rotation has already failed and is only
+    being reported.
+
+    :param client: Omnigent HTTP client.
+    :param session_id: The fork to remove, e.g. ``"conv_fork"``.
+    """
+    try:
+        resp = await wait_out_rate_limits(
+            lambda: client.delete(f"/v1/sessions/{url_component(session_id)}")
+        )
+        resp.raise_for_status()
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        _logger.warning(
+            "Failed to remove the unplaced fork %s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+
+
+@dataclass
+class _RewindRetry:
+    """A rewind a rate limit stopped before the fork moved anything, and its tries so far."""
+
+    plan: _RewindPlan
+    tries: int = 0
+
+
+@dataclass
+class _PendingRelease:
+    """The old session of a finished rewind that is still bound to the runner."""
+
+    old_session_id: str
+    new_session_id: str
+    attempts: int = 0
+
+
+@dataclass(frozen=True)
+class _RewindPlan:
+    """
+    A rewind to act on this poll.
+
+    :param transcript_path: The transcript the rewind was found in.
+    :param point: Where the conversation was cut.
+    :param resume_offset: Where the new session's transcript cursor starts: the
+        prompt that continues the rewind when it is already written, otherwise
+        the snapshot end. Records before it still belong to the old session.
+    """
+
+    transcript_path: Path
+    point: RewindPoint
+    resume_offset: int
+
+
+async def _plan_session_rewind(
+    *,
+    state: TranscriptForwardState,
+    dedupe: _ForwardDedupeState,
+    agent_name: str,
+    snapshot_end: int,
+) -> _RewindPlan | None:
+    """
+    Decide from one transcript snapshot whether Claude's own ``/rewind`` rewound it.
+
+    Claude rewinds in memory, so neither hooks nor the transcript say so until
+    the next prompt: one that continues from an older record is the exact
+    signal. It reads only up to *snapshot_end*, which the caller also forwards up to.
+
+    :param state: Current transcript cursor.
+    :param dedupe: Per-session state holding the last rewind acted on.
+    :param agent_name: Agent/model name the transcript parser stamps on items.
+    :param snapshot_end: Byte offset after the last complete record this poll uses.
+    :returns: The plan, or ``None`` when nothing rewound.
+    """
+    if state.byte_offset is None:
+        return None
+    path = state.transcript_path
+    mark = dedupe.rewind_mark
+    if mark is None and state.rewound_resume_offset is not None:
+        mark = RewindMark(state.rewound_parent_uuid, state.rewound_resume_offset)
+    branched = await asyncio.to_thread(
+        find_branched_prompt,
+        path,
+        cursor=state.byte_offset,
+        end=snapshot_end,
+        agent_name=agent_name,
+        mark=mark,
+    )
+    if branched is None:
+        return None
+    return _RewindPlan(path, branched.point, branched.offset)
+
+
+async def _rewind_cutoff_response_id(
+    client: httpx.AsyncClient, *, session_id: str, point: RewindPoint
+) -> tuple[bool, str | None]:
+    """
+    Name the last response the rewound session keeps, as the server stored it.
+
+    The transcript can only say which response a record would be posted under;
+    after a cold resume the earlier items were rebuilt under other ids. The
+    server's own items are the ground truth, so the cut is the item just before
+    the first prompt that was rewound away.
+
+    :param client: Omnigent HTTP client.
+    :param session_id: The session being rewound, e.g. ``"conv_old"``.
+    :param point: Where the transcript says the conversation was cut.
+    :returns: ``(found, response_id)``. ``found`` is whether the server placed
+        the cut; ``response_id`` is ``None`` when nothing is kept. When the
+        server cannot place it, the transcript's own answer comes back unplaced.
+    """
+    abandoned = point.abandoned
+    if abandoned is None:
+        return False, point.kept_response_id
+    base = f"/v1/sessions/{url_component(session_id)}/items"
+    try:
+        for source_id in abandoned.source_ids:
+            # Newest first, ``after`` names the items older than the rewound-away prompt.
+            found, response_id = await _response_before_item(
+                client, base, external_item_id(session_id, source_id)
+            )
+            if found:
+                return True, response_id
+        previous: str | None = None
+        after: str | None = None
+        text_matches: list[str | None] = []
+        for _ in range(_REWIND_ITEM_PAGES):
+            params: dict[str, str | int] = {"order": "asc", "limit": 1000}
+            if after is not None:
+                params["after"] = after
+            resp = await client.get(base, params=params)
+            if resp.status_code != 200:
+                break
+            page = resp.json()
+            for item in page.get("data", []):
+                if _rebuilt_record_uuid(session_id, abandoned, item) == abandoned.uuid:
+                    return True, previous
+                if abandoned.text and _is_user_message_with_text(item, abandoned.text):
+                    text_matches.append(previous)
+                response_id = item.get("response_id")
+                if isinstance(response_id, str) and response_id.startswith("resp_"):
+                    previous = response_id
+            if not page.get("has_more") or not page.get("last_id"):
+                # A continuation's copied items have new ids, so a prompt that is the
+                # only one with this text is still placed; an ambiguous one is not.
+                if len(text_matches) == 1:
+                    return True, text_matches[0]
+                break
+            after = page["last_id"]
+    except (httpx.HTTPError, ValueError):
+        _logger.warning(
+            "Could not read session items to place a /rewind; using the transcript's cut",
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+    return False, point.kept_response_id
+
+
+async def _response_before_item(
+    client: httpx.AsyncClient, base: str, item_id: str
+) -> tuple[bool, str | None]:
+    """
+    Find the response of the nearest item before *item_id*, reading as far back as needed.
+
+    Journal and sub-agent markers have no response of their own, so a page of them says
+    nothing; it keeps reading older pages within a budget. Only a history that ends
+    without one is empty, and a budget that runs out is not.
+
+    :param client: Omnigent HTTP client.
+    :param base: The session's items path.
+    :param item_id: The item the prompt was posted as.
+    :returns: ``(found, response_id)``: whether *item_id* exists, and the response before
+        it, ``None`` only when nothing precedes it.
+    :raises _RewindCutUnknown: When the budget ends before a response or the start.
+    """
+    after = item_id
+    for _ in range(_REWIND_ITEM_PAGES):
+        resp = await client.get(base, params={"after": after, "order": "desc", "limit": 100})
+        if resp.status_code != 200:
+            return False, None
+        page = resp.json()
+        if (response_id := _last_response_id(page.get("data"))) is not None:
+            return True, response_id
+        if not page.get("has_more") or not page.get("last_id"):
+            return True, None
+        after = page["last_id"]
+    raise _RewindCutUnknown(item_id)
+
+
+class _RewindCutUnknown(Exception):
+    """Too many items follow the retained reply to say where a rewind cut, so nothing is forked."""
+
+
+def _is_user_message_with_text(item: dict[str, object], text: str) -> bool:
+    """Whether *item* is a user message whose text is exactly *text*."""
+    if item.get("type") != "message" or item.get("role") != "user":
+        return False
+    content = item.get("content")
+    parts = content if isinstance(content, list) else []
+    joined = "\n".join(
+        part["text"]
+        for part in parts
+        if isinstance(part, dict) and isinstance(part.get("text"), str)
+    )
+    return joined == text
+
+
+def _last_response_id(items: object) -> str | None:
+    """Return the response id of the nearest item (newest first) that has a real one."""
+    for item in items if isinstance(items, list) else []:
+        response_id = item.get("response_id") if isinstance(item, dict) else None
+        if isinstance(response_id, str) and response_id.startswith("resp_"):
+            return response_id
+    return None
+
+
+def _rebuilt_record_uuid(
+    session_id: str, abandoned: AbandonedPrompt, item: dict[str, object]
+) -> str:
+    """Return the uuid a cold resume gave the transcript record it rebuilt *item* as."""
+    from omnigent.harnesses.claude_native.main import _synthetic_claude_transcript_uuid
+
+    return _synthetic_claude_transcript_uuid(
+        session_id=session_id,
+        external_session_id=abandoned.claude_session_id or "",
+        item=item,
+        index=0,
+    )
+
+
+async def _server_forks_continuations(client: httpx.AsyncClient) -> bool:
+    """
+    Ask the server, once per rewind, whether it takes a continuation fork.
+
+    :param client: Omnigent HTTP client.
+    :returns: ``True`` only when ``GET /v1/info`` says so; a server that predates it,
+        has the feature off, or cannot be read leaves the rewind unhandled.
+    """
+    try:
+        resp = await wait_out_rate_limits(lambda: client.get("/v1/info"))
+        resp.raise_for_status()
+        enabled = resp.json().get("session_fork_continuation") is True
+    except (httpx.HTTPError, ValueError):
+        _logger.warning("Could not read /v1/info before a /rewind", exc_info=True)
+        return False
+    if not enabled:
+        _logger.info("This server does not take continuation forks; leaving a /rewind as it is")
+    return enabled
+
+
+async def _rotate_session_for_rewind(
+    *,
+    client: httpx.AsyncClient,
+    session_id: str,
+    bridge_dir: Path,
+    plan: _RewindPlan,
+    dedupe: _ForwardDedupeState,
+    agent_name: str,
+) -> str | None:
+    """
+    Move the terminal to a fork cut at *plan*, leaving the old session its history.
+
+    :param client: Omnigent HTTP client.
+    :param session_id: Currently active Omnigent session id, e.g. ``"conv_old"``.
+    :param bridge_dir: Native Claude bridge directory.
+    :param plan: The rewind to carry out.
+    :param dedupe: Per-session state; records that this rewind was acted on.
+    :param agent_name: Agent/model name for the old session's notice.
+    :returns: New active session id when the rotation succeeded, otherwise
+        ``None`` (the rotation failed and was consumed to avoid a loop).
+    """
+    point = plan.point
+    # Consume this rewind EXACTLY ONCE, as _maybe_rotate_session_on_fork does:
+    # a failed rotation must not be found again by the next poll.
+    dedupe.rewind_mark = RewindMark(point.parent_uuid, plan.resume_offset)
+    if not await _server_forks_continuations(client):
+        # Off, or an older server: the rewind is left as it always was, with the chat
+        # on the old session.
+        dedupe.rewind_retry = None
+        return None
+    new_session_id: str | None = None
+    try:
+        _, cutoff = await _rewind_cutoff_response_id(client, session_id=session_id, point=point)
+        # A rewind to before the first prompt is the same continuation with nothing kept,
+        # not a new session, so it is shared as the source is.
+        new_session_id = await _create_fork_replacement_session(
+            client=client,
+            old_session_id=session_id,
+            bridge_dir=bridge_dir,
+            up_to_response_id=cutoff,
+            empty=cutoff is None,
+            hand_over=False,
+        )
+    except asyncio.CancelledError:
+        raise
+    except httpx.HTTPStatusError as exc:
+        retry = dedupe.rewind_retry or _RewindRetry(plan)
+        if exc.response.status_code == 429 and retry.tries < _REWIND_RETRY_POLLS:
+            # Refused before anything moved: keep the plan, and the poll waits and asks again.
+            retry.tries += 1
+            dedupe.rewind_retry = retry
+            _logger.warning(
+                "Claude /rewind was rate limited before it moved; trying again next poll. "
+                "old_session=%s",
+                session_id,
+                extra={"session_id": session_id},
+            )
+            return None
+        dedupe.rewind_retry = None
+        _logger.exception(
+            "Claude /rewind rotation failed; consuming the rewind to avoid a "
+            "re-rotation loop. old_session=%s",
+            session_id,
+            extra={"session_id": session_id},
+        )
+    except _AmbiguousTerminalTransfer as exc:
+        # The terminal may have moved to the fork. Nothing here can tell which session owns
+        # it, so the fork is kept and the session stops forwarding rather than posting the
+        # continuation to the wrong one. A restart forwards again.
+        dedupe.rewind_halted = (
+            f"the terminal transfer to {exc.new_session_id} has an unknown result"
+        )
+        _logger.error(
+            "Claude /rewind halted forwarding: %s. Fork %s was kept and may own the "
+            "terminal; check it, or rewind again. old_session=%s",
+            dedupe.rewind_halted,
+            exc.new_session_id,
+            session_id,
+            extra={"session_id": session_id},
+        )
+    except _TerminalAlreadyMoved:
+        dedupe.rewind_halted = f"{session_id} no longer owns the terminal"
+        _logger.error(
+            "Claude /rewind halted forwarding: %s, so an earlier transfer probably moved it "
+            "to another fork. Check the newest fork of this session. old_session=%s",
+            dedupe.rewind_halted,
+            session_id,
+            extra={"session_id": session_id},
+        )
+    except Exception:
+        _logger.exception(
+            "Claude /rewind rotation failed; consuming the rewind to avoid a "
+            "re-rotation loop. old_session=%s",
+            session_id,
+            extra={"session_id": session_id},
+        )
+    if new_session_id is None:
+        return None
+    dedupe.rewind_retry = None
+    # The fork owns the terminal, so nothing from here is undone.
+    if await _finalize_rewind(
+        client,
+        bridge_dir=bridge_dir,
+        old_session_id=session_id,
+        new_session_id=new_session_id,
+        plan=plan,
+        dedupe=dedupe,
+        agent_name=agent_name,
+    ):
+        return new_session_id
+    return None
+
+
+async def _finalize_rewind(
+    client: httpx.AsyncClient,
+    *,
+    bridge_dir: Path,
+    old_session_id: str,
+    new_session_id: str,
+    plan: _RewindPlan,
+    dedupe: _ForwardDedupeState,
+    agent_name: str,
+) -> bool:
+    """
+    Finish a rewind whose fork owns the terminal: bridge, cursor, notice, release.
+
+    :param client: Omnigent HTTP client.
+    :param bridge_dir: Native Claude bridge directory.
+    :param old_session_id: The session the rewind started from, e.g. ``"conv_old"``.
+    :param new_session_id: The fork, e.g. ``"conv_fork"``.
+    :param plan: The rewind carried out.
+    :param dedupe: Per-session state; takes the release to retry, or the halt.
+    :param agent_name: Agent/model name for the old session's notice.
+    :returns: ``True`` when the bridge and the cursor name the fork. On ``False`` the
+        session is halted, since the terminal moved but the bridge may not say so.
+    """
+    try:
+        write_active_session_id(bridge_dir, new_session_id)
+        await _write_forward_state_async(
+            bridge_dir,
+            TranscriptForwardState(
+                transcript_path=plan.transcript_path,
+                line_cursor=0,
+                byte_offset=plan.resume_offset,
+                cursor_fingerprint=_jsonl_cursor_fingerprint(
+                    plan.transcript_path, plan.resume_offset
+                ),
+                rewound_parent_uuid=plan.point.parent_uuid,
+                rewound_resume_offset=plan.resume_offset,
+            ),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        dedupe.rewind_halted = (
+            f"the terminal moved to {new_session_id} but the bridge was not updated"
+        )
+        _logger.exception(
+            "Claude /rewind halted forwarding: %s. old_session=%s",
+            dedupe.rewind_halted,
+            old_session_id,
+            extra={"session_id": old_session_id},
+        )
+        return False
+    # Best effort by design: it logs and swallows its own failures.
+    await _post_clear_supersession(
+        client,
+        old_session_id=old_session_id,
+        new_session_id=new_session_id,
+        agent_name=agent_name,
+        outcome=REWIND_OUTCOME,
+        link_text=REWIND_LINK_TEXT,
+        reason="rewind",
+    )
+    if not await _release_old_session(
+        client, old_session_id=old_session_id, new_session_id=new_session_id, rekey_old=True
+    ):
+        dedupe.old_session_release = _PendingRelease(old_session_id, new_session_id)
+    return True
+
+
+async def _retry_old_session_release(
+    client: httpx.AsyncClient, dedupe: _ForwardDedupeState
+) -> None:
+    """Retry releasing the old session of a finished rewind, a bounded number of polls."""
+    release = dedupe.old_session_release
+    if release is None:
+        return
+    release.attempts += 1
+    done = await _release_old_session(
+        client,
+        old_session_id=release.old_session_id,
+        new_session_id=release.new_session_id,
+        rekey_old=True,
+    )
+    if done or release.attempts >= _REWIND_RETRY_POLLS:
+        dedupe.old_session_release = None
 
 
 def _stop_failure_detail(
@@ -4675,7 +5393,9 @@ async def _fetch_session_snapshot(
     :raises httpx.HTTPError: If Omnigent returns a non-2xx status.
     :raises RuntimeError: If the response body is not a JSON object.
     """
-    resp = await client.get(f"/v1/sessions/{url_component(session_id)}")
+    resp = await wait_out_rate_limits(
+        lambda: client.get(f"/v1/sessions/{url_component(session_id)}")
+    )
     resp.raise_for_status()
     return _parse_json_response(resp, context=f"session {session_id!r} snapshot")
 
@@ -5033,6 +5753,24 @@ async def _forward_available_status_events(
                             hook_recorded_at=record.recorded_at,
                         ),
                     )
+            if (
+                record.event_name == "SessionStart"
+                and record.source == "startup"
+                and record.model is not None
+                and dedupe.observed_model is None
+                and not _is_subagent_hook_record(
+                    record, parent_claude_session_ids=parent_claude_session_ids
+                )
+            ):
+                # Launch report for panes whose statusLine never runs; later
+                # statusLine or transcript observations still win.
+                await _post_model_change_if_new(
+                    client,
+                    session_id=session_id,
+                    dedupe=dedupe,
+                    model=record.model,
+                    rate_limit_gate=retry_tracker.rate_limit_gate,
+                )
             # Compaction boundary (PreCompact / SessionStart source=compact)
             # → forward as a compaction-status event so the web UI brackets
             # Claude's real terminal compaction with its spinner. Best-effort:
@@ -5875,6 +6613,7 @@ async def _forward_available_items(
     compaction_retry_tracker: _PostRetryTracker | None = None,
     skip_user_messages: bool = False,
     batch_capability: _SessionEventBatchCapability | None = None,
+    end_offset: int | None = None,
 ) -> TranscriptForwardState:
     """
     Forward currently available transcript items after ``state``.
@@ -5892,6 +6631,8 @@ async def _forward_available_items(
         mutated in place to suppress duplicate ``external_*`` events.
     :param batch_capability: Whether the server accepts event arrays. With it, a backlog left
         by a failed post goes up in arrays rather than one request per item.
+    :param end_offset: Forward only records before this byte offset, the snapshot the
+        poll's rewind check looked at; ``None`` forwards to the end.
     :returns: The updated transcript cursor state. On post failure it
         is the last durable cursor so retries don't re-post successful
         items.
@@ -5918,6 +6659,7 @@ async def _forward_available_items(
         dedupe.settled_response_id,
         dedupe.pending_settled_response_id,
         dedupe.pending_settled_at,
+        end_offset,
     )
     items = result.items
     if not items:
@@ -6584,6 +7326,7 @@ def _read_transcript_items_for_state(
     settled_response_id: str | None = None,
     pending_settled_response_id: str | None = None,
     pending_settled_at: float | None = None,
+    end_offset: int | None = None,
 ) -> TranscriptReadResult:
     """
     Read transcript items using the best cursor available in ``state``.
@@ -6595,6 +7338,8 @@ def _read_transcript_items_for_state(
     :param pending_settled_response_id: Stopped turn awaiting transcript
         quiescence; peer inputs can already establish a new turn.
     :param pending_settled_at: Timestamp of the pending Stop edge.
+    :param end_offset: Byte offset the read stops at, so the items match the
+        snapshot a caller already inspected. ``None`` reads to the end.
     :returns: Transcript items and updated cursors. States without a
         byte offset are migrated by one line-cursor compatibility scan.
     """
@@ -6619,6 +7364,7 @@ def _read_transcript_items_for_state(
         pending_settled_response_id=pending_settled_response_id,
         pending_settled_at=pending_settled_at,
         settled_at=state.settled_at,
+        byte_limit=None if end_offset is None else max(0, end_offset - state.byte_offset),
     )
 
 
@@ -7118,6 +7864,7 @@ async def _forward_pane_signals(
     bridge_dir: Path,
     dedupe: _ForwardDedupeState,
     response_id: str | None = None,
+    rate_limit_gate: RateLimitGate | None = None,
 ) -> None:
     """
     Share one throttled Claude pane capture across the pane-signal relays.
@@ -7135,6 +7882,8 @@ async def _forward_pane_signals(
     :param bridge_dir: Native Claude bridge directory.
     :param dedupe: Shared per-session dedupe state; mutated in place.
     :param response_id: Active turn's response id, or ``None`` when unknown.
+    :param rate_limit_gate: The session's shared rate-limit gate, passed to the
+        permission-mode relay.
     """
     now = time.monotonic()
     if now < dedupe.pane_next_read:
@@ -7144,7 +7893,12 @@ async def _forward_pane_signals(
         _read_pane_observation, bridge_dir, session_id=session_id
     )
     await _relay_permission_mode(
-        client, session_id=session_id, mode=signals.permission_mode, dedupe=dedupe
+        client,
+        session_id=session_id,
+        mode=signals.permission_mode,
+        dedupe=dedupe,
+        decision_dialog=signals.decision_dialog,
+        rate_limit_gate=rate_limit_gate,
     )
     await _relay_btw_overlay(
         client, session_id=session_id, overlay=signals.btw_overlay, dedupe=dedupe
@@ -7306,6 +8060,8 @@ async def _relay_permission_mode(
     session_id: str,
     mode: str | None,
     dedupe: _ForwardDedupeState,
+    decision_dialog: bool = False,
+    rate_limit_gate: RateLimitGate | None = None,
 ) -> None:
     """
     Mirror the pane's permission-mode footer to the session label.
@@ -7315,10 +8071,10 @@ async def _relay_permission_mode(
     switch. The launch mode is posted too, not just later switches: a session
     started in manual mode carries no ``--permission-mode`` arg and no mode
     label, so with nothing posted the web picker has no mode to render and
-    hides itself. Best-effort and idempotent — an unchanged or unreadable
-    (``None``) mode is a no-op, and a failed POST is retried next poll. A mode
-    the server rejects as unsupported is retried only after a pause, or as
-    soon as the footer changes.
+    hides itself. Best-effort and idempotent. An unreadable footer is reported
+    as ``unknown`` once it stays unreadable for several polls, and a failed POST
+    is retried next poll. A mode the server rejects as unsupported is retried
+    only after a pause, or as soon as the footer changes.
 
     Only a change between readable observations establishes a selection.
     A switch before the first readable footer is indistinguishable from a
@@ -7328,27 +8084,46 @@ async def _relay_permission_mode(
     :param session_id: Omnigent session/conversation id.
     :param mode: The permission-mode footer parsed from the pane, or ``None``.
     :param dedupe: Shared per-session dedupe state; mutated in place.
+    :param decision_dialog: Whether a decision dialog hides the footer. The
+        footer returns when the dialog closes, so a wait for the user's answer
+        does not count toward unknown.
+    :param rate_limit_gate: The session's shared rate-limit gate; while it is closed
+        the report waits for a later poll.
     """
-    if mode is None:
+    unreadable = mode is None
+    if unreadable and decision_dialog:
         return
-    if dedupe.observed_permission_mode is not None and mode != dedupe.observed_permission_mode:
-        dedupe.permission_mode_change_pending = True
-        dedupe.rejected_permission_mode = None
-    dedupe.observed_permission_mode = mode
+    if unreadable:
+        dedupe.unreadable_permission_mode_polls += 1
+        if dedupe.unreadable_permission_mode_polls < _UNREADABLE_PERMISSION_MODE_POLLS:
+            return
+        mode = "unknown"
+    else:
+        dedupe.unreadable_permission_mode_polls = 0
+        if dedupe.observed_permission_mode is not None and mode != dedupe.observed_permission_mode:
+            dedupe.permission_mode_change_pending = True
+        dedupe.observed_permission_mode = mode
+        if dedupe.rejected_permission_mode != mode:
+            dedupe.rejected_permission_mode = None
     if mode == dedupe.rejected_permission_mode:
         if time.monotonic() < dedupe.rejected_permission_mode_retry_at:
             return
         dedupe.rejected_permission_mode = None
-    if mode == dedupe.posted_permission_mode and not dedupe.permission_mode_change_pending:
+    if mode == dedupe.posted_permission_mode and (
+        unreadable or not dedupe.permission_mode_change_pending
+    ):
+        return
+    if rate_limit_gate is not None and rate_limit_gate.remaining_s() > 0:
         return
     try:
         await _post_external_permission_mode_change(
             client,
             session_id=session_id,
-            mode=mode,
-            initial_observation=not dedupe.permission_mode_change_pending,
+            mode=mode or "unknown",
+            initial_observation=unreadable or not dedupe.permission_mode_change_pending,
         )
     except httpx.HTTPError as exc:
+        _record_rate_limit(rate_limit_gate, exc)
         if (
             isinstance(exc, httpx.HTTPStatusError)
             and exc.response.status_code in _UNSUPPORTED_PERMISSION_MODE_STATUSES
@@ -7377,7 +8152,10 @@ async def _relay_permission_mode(
         )
         return
     dedupe.posted_permission_mode = mode
-    dedupe.permission_mode_change_pending = False
+    if rate_limit_gate is not None:
+        rate_limit_gate.reset()
+    if not unreadable:
+        dedupe.permission_mode_change_pending = False
 
 
 async def _relay_btw_overlay(
@@ -7691,9 +8469,8 @@ async def _forward_model_from_status(
     :param dedupe: Shared per-session model dedupe state.
     """
     status_state = await asyncio.to_thread(read_claude_context_state, bridge_dir)
-    if status_state is None:
-        return
-    model = status_state.get("model")
+    # Without a statusLine, still retry a model a hook observed but failed to post.
+    model = status_state.get("model") if status_state is not None else None
     await _post_model_change_if_new(
         client,
         session_id=session_id,
@@ -8990,6 +9767,8 @@ def _read_forward_state(bridge_dir: Path) -> TranscriptForwardState | None:
     settled_at = raw.get("settled_at")
     stop_hook_feedback_at = raw.get("stop_hook_feedback_at")
     cursor_fingerprint = raw.get("cursor_fingerprint")
+    rewound_parent_uuid = raw.get("rewound_parent_uuid")
+    rewound_resume_offset = raw.get("rewound_resume_offset")
     seen_source_ids = raw.get("seen_source_ids", [])
     if not isinstance(transcript_path, str) or not isinstance(line_cursor, int):
         return None
@@ -9033,6 +9812,10 @@ def _read_forward_state(bridge_dir: Path) -> TranscriptForwardState | None:
         stop_hook_feedback_at=stop_hook_feedback_at,
         api_error_context=normalize_failure_context(raw.get("api_error_context")) or None,
         api_error_response_id=api_error_response_id,
+        rewound_parent_uuid=rewound_parent_uuid if isinstance(rewound_parent_uuid, str) else None,
+        rewound_resume_offset=rewound_resume_offset
+        if isinstance(rewound_resume_offset, int) and not isinstance(rewound_resume_offset, bool)
+        else None,
     )
 
 
@@ -9061,6 +9844,10 @@ def _write_forward_state(bridge_dir: Path, state: TranscriptForwardState) -> Non
         payload["byte_offset"] = state.byte_offset
     if state.cursor_fingerprint is not None:
         payload["cursor_fingerprint"] = state.cursor_fingerprint
+    if state.rewound_parent_uuid is not None:
+        payload["rewound_parent_uuid"] = state.rewound_parent_uuid
+    if state.rewound_resume_offset is not None:
+        payload["rewound_resume_offset"] = state.rewound_resume_offset
     if state.api_error_context is not None:
         payload["api_error_context"] = normalize_failure_context(state.api_error_context)
         if state.api_error_response_id is not None:
@@ -9154,6 +9941,22 @@ def _hook_end_offset(bridge_dir: Path) -> int:
         ``0`` when no complete hook record exists yet.
     """
     return _complete_jsonl_end_offset(bridge_dir / _HOOKS_FILE)
+
+
+def _poll_snapshot(hooks_file: Path, transcript_path: Path) -> tuple[int | None, int]:
+    """
+    Fix what one poll treats as already written: the hooks file, then the transcript.
+
+    Claude writes a turn's reply before firing Stop, so hooks are sampled first:
+    capture hooks first so Stop cannot outrun its reply.
+
+    :param hooks_file: The bridge's ``hooks.jsonl``.
+    :param transcript_path: Claude transcript path.
+    :returns: ``(hooks cutoff, transcript snapshot end)`` byte offsets; the
+        cutoff is ``None`` when there is no hooks file yet.
+    """
+    hooks_cutoff = hooks_file.stat().st_size if hooks_file.is_file() else None
+    return hooks_cutoff, _transcript_end_offset(transcript_path)
 
 
 def _complete_jsonl_end_offset(path: Path) -> int:

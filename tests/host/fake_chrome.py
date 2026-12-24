@@ -4,8 +4,10 @@ Run as ``python fake_chrome.py --remote-debugging-port=N --user-data-dir=DIR ...
 Like Chrome it refuses a profile another process has locked, holds
 ``SingletonLock`` while running, and serves ``/json/version``,
 ``/json/close/<id>`` and a browser-level DevTools WebSocket that answers the
-Target and Page commands the runner bridge sends. It opens one ``about:blank``
-tab at startup, as Chrome does.
+Target and Page commands the runner bridge sends, and records
+``Browser.setPermission`` grants in :data:`PERMISSIONS_FILE`, with a revocation
+when a client that granted one leaves, as Chrome takes its grants back then. It
+opens one ``about:blank`` tab at startup, as Chrome does.
 
 With ``--remote-debugging-pipe`` it is the visible setup window instead: DevTools
 on fds 3 and 4, one tab on the start URL, and once the host enables target
@@ -15,6 +17,12 @@ in the ``--profile-directory`` profile, ``Default`` without one.
 - ``switch_profile``: a work-account sign-in. The first tab closes, a tab in
   ``Profile 1`` opens, then lands on :data:`DONE_URL`.
 - ``switch_without_account``: as ``switch_profile``, but no account is signed in.
+- ``switch_and_wait``: as ``switch_profile``, but the new tab stays on a sign-in page,
+  then writes :data:`SWITCHED_MARKER` in the profile folder.
+- ``switch_then_error``: signs ``Profile 1`` in and closes the first tab, then
+  answers ``Target.getTargets`` with an error, as a Chrome in trouble may.
+- ``retitle``: the first tab's title keeps changing, with no page change; it writes
+  :data:`RETITLED_MARKER` in the profile folder at the first change.
 - ``done_in_first_profile``: the first tab lands on :data:`DONE_URL` in its
   profile, then the window closes; no account.
 - ``sign_in_in_place``: an expired sign-in redone in the first tab's profile,
@@ -44,8 +52,16 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.http11 import Request, Response
 
 DONE_URL = "https://done.example.com/home"
+# Each ``Browser.setPermission`` the headless browser took, one JSON line per grant, and
+# ``{"revoked": true}`` when a client that granted leaves.
+PERMISSIONS_FILE = "fake-permissions.jsonl"
+# While this file is in the profile folder, ``Browser.setPermission`` gets no answer and is
+# recorded as ``{"withheld": true}``, as from a Chrome that's slow to answer.
+PERMISSIONS_HOLD_FILE = "fake-permissions-hold"
 SWITCH_DELAY_S = 0.3
 WINDOW_CLOSED_MARKER = "fake-window-closed"
+SWITCHED_MARKER = "fake-switched"
+RETITLED_MARKER = "fake-retitled"
 
 
 def _flag(name: str, default: str | None = None) -> str:
@@ -57,8 +73,9 @@ def _flag(name: str, default: str | None = None) -> str:
 
 
 class _Browser:
-    def __init__(self, port: int) -> None:
+    def __init__(self, port: int, profile: Path) -> None:
         self.port = port
+        self.profile = profile
         self.targets: dict[str, dict[str, Any]] = {}
         self.connections: set[ServerConnection] = set()
         self._next = 0
@@ -91,13 +108,25 @@ class _Browser:
 
     async def devtools(self, connection: ServerConnection) -> None:
         self.connections.add(connection)
+        granted = False
         try:
             async for raw in connection:
                 command = json.loads(raw)
+                if (
+                    command["method"] == "Browser.setPermission"
+                    and (self.profile / PERMISSIONS_HOLD_FILE).exists()
+                ):
+                    with (self.profile / PERMISSIONS_FILE).open("a", encoding="utf-8") as held:
+                        held.write(json.dumps({"withheld": True}) + "\n")
+                    continue
+                granted = granted or command["method"] == "Browser.setPermission"
                 result = self._result(command["method"], command.get("params", {}))
                 await connection.send(json.dumps({"id": command["id"], "result": result}))
         finally:
             self.connections.discard(connection)
+            if granted:
+                with (self.profile / PERMISSIONS_FILE).open("a", encoding="utf-8") as revoked:
+                    revoked.write(json.dumps({"revoked": True}) + "\n")
 
     def _result(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "Target.getTargets":
@@ -114,6 +143,9 @@ class _Browser:
             return {"frameTree": {"frame": {"id": "main"}}}
         if method == "Page.getNavigationHistory":
             return {"currentIndex": 0, "entries": [{"id": 1, "url": "about:blank", "title": ""}]}
+        if method == "Browser.setPermission":
+            with (self.profile / PERMISSIONS_FILE).open("a", encoding="utf-8") as granted:
+                granted.write(json.dumps(params) + "\n")
         return {}
 
 
@@ -129,6 +161,8 @@ class _SetupWindow:
         self.stop = stop
         self.targets: dict[str, dict[str, Any]] = {}
         self.signed_in: str | None = None
+        # Target.getTargets answers with an error, once the script says so.
+        self.failing = False
         self._discovering = False
         self._played = False
         self._next = 0
@@ -169,20 +203,27 @@ class _SetupWindow:
     async def play(self) -> None:
         await asyncio.sleep(SWITCH_DELAY_S)
         first = next(iter(self.targets))
-        if self.script in {"switch_profile", "switch_without_account"}:
-            if self.script == "switch_profile":
+        if self.script in {"switch_profile", "switch_without_account", "switch_and_wait"}:
+            if self.script != "switch_without_account":
                 self.signed_in = "Profile 1"
             self.close_tab(first)
             await asyncio.sleep(SWITCH_DELAY_S)
             second = self.open_tab("https://sso.example.com/consent", "Profile 1")
-            await asyncio.sleep(SWITCH_DELAY_S)
-            self.navigate(second, DONE_URL)
+            if self.script == "switch_and_wait":
+                (self.profile / SWITCHED_MARKER).touch()
+            else:
+                await asyncio.sleep(SWITCH_DELAY_S)
+                self.navigate(second, DONE_URL)
         elif self.script == "sign_in_in_place":
             self.signed_in = self.first_profile
             self.navigate(first, DONE_URL)
         elif self.script == "done_in_first_profile":
             self.navigate(first, DONE_URL)
             await asyncio.sleep(SWITCH_DELAY_S)
+            self.close_tab(first)
+        elif self.script == "switch_then_error":
+            self.signed_in = "Profile 1"
+            self.failing = True
             self.close_tab(first)
         elif self.script == "sign_in_then_close":
             self.signed_in = "Default"
@@ -192,6 +233,13 @@ class _SetupWindow:
             (self.profile / WINDOW_CLOSED_MARKER).touch()
         elif self.script == "die":
             os._exit(1)
+        elif self.script == "retitle":
+            while first in self.targets:
+                await asyncio.sleep(0.1)
+                self.targets[first]["title"] = f"Signing in {self._next}"
+                self._next += 1
+                self.event("Target.targetInfoChanged", {"targetInfo": self.targets[first]})
+                (self.profile / RETITLED_MARKER).touch()
 
     def handle(self, command: dict[str, Any]) -> None:
         method = command["method"]
@@ -202,16 +250,26 @@ class _SetupWindow:
             result = {"targetInfos": list(self.targets.values())}
         elif method == "Browser.close":
             self.stop.set()
-        self.send({"id": command["id"], "result": result})
+        if self.failing and method == "Target.getTargets":
+            self.send({"id": command["id"], "error": {"message": "Internal error"}})
+        else:
+            self.send({"id": command["id"], "result": result})
         if self._discovering and not self._played:
             self._played = True
             asyncio.get_running_loop().create_task(self.play())
 
     def write_local_state(self) -> None:
-        info_cache: dict[str, dict[str, str]] = {"Default": {}}
+        # As Chrome does: other profiles' entries stay, and the last one used is named.
+        try:
+            before = json.loads((self.profile / "Local State").read_text(encoding="utf-8"))
+            info_cache = dict(before["profile"]["info_cache"])
+        except (OSError, ValueError, KeyError, TypeError):
+            info_cache = {}
+        info_cache.setdefault("Default", {})
         if self.signed_in is not None:
             info_cache[self.signed_in] = {"user_name": "user@example.com"}
-        local_state = {"profile": {"info_cache": info_cache, "last_used": self.signed_in}}
+        last_used = self.signed_in or self.first_profile
+        local_state = {"profile": {"info_cache": info_cache, "last_used": last_used}}
         (self.profile / "Local State").write_text(json.dumps(local_state), encoding="utf-8")
 
 
@@ -255,7 +313,7 @@ async def _main() -> None:
             window.write_local_state()
             return
         port = int(_flag("remote-debugging-port"))
-        browser = _Browser(port)
+        browser = _Browser(port, profile)
         async with serve(browser.devtools, "127.0.0.1", port, process_request=browser.http):
             await stop.wait()
     finally:

@@ -5,12 +5,15 @@ import json
 import httpx
 import pytest
 
+from omnigent.runner import session_projects
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.session_projects import (
     execute_project_list,
     execute_project_update,
     execute_session_update,
+    resolve_project_id,
 )
+from omnigent.stores.conversation_store import RETIRED_PROJECT_LABEL_KEY
 
 pytestmark = pytest.mark.asyncio
 
@@ -77,7 +80,7 @@ async def test_update_refuses_a_server_without_source_checks_before_any_write(in
     assert [(r.method, r.url.path) for r in requests] == [("GET", "/v1/info")]
 
 
-def _session_server(requests: list[httpx.Request]):
+def _session_server(requests: list[httpx.Request], *, snapshot: dict | None = None):
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         path = request.url.path
@@ -99,7 +102,9 @@ def _session_server(requests: list[httpx.Request]):
         if request.method == "GET" and path.endswith(MISSING):
             return httpx.Response(404, json={"detail": "Session not found"})
         if request.method == "GET":
-            return httpx.Response(200, json={"id": path.rsplit("/", 1)[-1], "labels": {}})
+            return httpx.Response(
+                200, json={"id": path.rsplit("/", 1)[-1], "labels": {}, **(snapshot or {})}
+            )
         return httpx.Response(200, json={})
 
     return handler
@@ -127,28 +132,51 @@ async def test_update_refuses_a_session_it_cannot_refile_without_any_write(sessi
     assert not [r for r in requests if r.url.path == "/v1/projects" or r.method != "GET"]
 
 
-async def test_update_files_the_session_and_sends_the_source_header():
+@pytest.mark.parametrize(
+    ("project", "snapshot", "project_id"),
+    [
+        (" Q3 ", {}, PROJECT_ID),
+        ("", {"labels": {RETIRED_PROJECT_LABEL_KEY: "Old folder"}}, ""),
+        (
+            "Q3",
+            {"project_id": PROJECT_ID, "labels": {RETIRED_PROJECT_LABEL_KEY: "Old folder"}},
+            PROJECT_ID,
+        ),
+    ],
+    ids=["file", "unfile-label-only", "clear-same-project"],
+)
+async def test_update_files_the_session_and_sends_the_source_header(project, snapshot, project_id):
     requests: list[httpx.Request] = []
     hyphenated_source = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
-    async with _client(_session_server(requests)) as client:
+    async with _client(_session_server(requests, snapshot=snapshot)) as client:
         result = json.loads(
             await execute_session_update(
-                {"session_id": hyphenated_source, "project": " Q3 "}, client, SOURCE
+                {"session_id": hyphenated_source, "project": project}, client, SOURCE
             )
         )
     assert result == {
         "session_id": hyphenated_source,
         "status": "updated",
-        "project": "Q3",
+        "project": project.strip() or None,
         "project_created": False,
     }
     (patched,) = [r for r in requests if r.method == "PATCH"]
     assert patched.url.path == f"/v1/sessions/{SOURCE}"
     assert patched.headers[ORCHESTRATION_SOURCE_HEADER] == SOURCE
     assert json.loads(patched.content) == {
-        "project_id": PROJECT_ID,
-        "labels": {"omni_project": ""},
+        "project_id": project_id,
+        "labels": {RETIRED_PROJECT_LABEL_KEY: ""},
     }
+
+
+async def test_update_sends_nothing_when_already_filed_without_the_retired_label():
+    requests: list[httpx.Request] = []
+    async with _client(_session_server(requests, snapshot={"project_id": PROJECT_ID})) as client:
+        result = json.loads(
+            await execute_session_update({"session_id": SOURCE, "project": "Q3"}, client, SOURCE)
+        )
+    assert result["status"] == "unchanged"
+    assert not [r for r in requests if r.method == "PATCH"]
 
 
 async def test_update_maps_a_family_refusal_from_the_server():
@@ -223,7 +251,7 @@ async def test_list_pages_projects_and_sessions_until_the_last_page():
         "project": "Q3",
         "this_session": True,
     }
-    assert first["sessions"][1]["project"] == "Legacy folder"
+    assert first["sessions"][1]["project"] is None
     assert first["sessions"][1]["moves_with"] == SOURCE
     assert first["next_cursor"] == FAMILY_MEMBER and first["projects_next_cursor"] == "1" * 32
     assert seen["sessions"][1]["after"] == FAMILY_MEMBER
@@ -405,9 +433,8 @@ async def test_project_update_keeps_other_config_when_changing_the_icon(args, ex
     assert patched.url.path == f"/v1/projects/{PROJECT_ID}"
     assert patched.headers[ORCHESTRATION_SOURCE_HEADER] == SOURCE
     assert json.loads(patched.content) == body
-    # Only a rename has label members left behind under the old name to look for.
-    swept = [r for r in requests if r.url.path == "/v1/sessions"]
-    assert len(swept) == (1 if "name" in args else 0)
+    # The update changes only the project row; no session is read or moved.
+    assert not [r for r in requests if r.url.path == "/v1/sessions"]
 
 
 @pytest.mark.parametrize(
@@ -510,163 +537,35 @@ async def test_update_refuses_to_archive_a_session_on_the_callers_runner():
     assert not [r for r in requests if r.method == "PATCH"]
 
 
-async def test_project_rename_refiles_members_that_belong_through_the_legacy_label():
+async def test_project_rename_only_updates_the_project_row():
     requests: list[httpx.Request] = []
-    members = [
-        {"id": PARENT, "labels": {"omni_project": "Q3"}},
-        {
-            "id": FAMILY_MEMBER,
-            "labels": {"omni_project": "Q3"},
-            "family": {"representative_id": PARENT},
-        },
-        {"id": SUB_AGENT, "project_id": PROJECT_ID},
-    ]
-    async with _client(_project_server(requests, pages=[members])) as client:
+    async with _client(_project_server(requests)) as client:
         result = json.loads(
             await execute_project_update({"project": "Q3", "name": "Q4"}, client, SOURCE)
         )
     assert result == {"project": "Q4", "status": "updated", "previous_name": "Q3"}
-    swept = [r for r in requests if r.url.path == "/v1/sessions"]
-    assert swept[0].url.params["project"] == "Q3"
-    renamed, refiled = [r for r in requests if r.method == "PATCH"]
-    assert renamed.url.path == f"/v1/projects/{PROJECT_ID}"
-    assert refiled.url.path == f"/v1/sessions/{PARENT}"
-    assert refiled.headers[ORCHESTRATION_SOURCE_HEADER] == SOURCE
-    assert json.loads(refiled.content) == {
-        "project_id": PROJECT_ID,
-        "labels": {"omni_project": ""},
-    }
+    assert not [r for r in requests if r.url.path == "/v1/sessions"]
+    assert [r.url.path for r in requests if r.method == "PATCH"] == [f"/v1/projects/{PROJECT_ID}"]
 
 
-def _label_folder_server(requests: list[httpx.Request], *, create_status: int = 200):
-    """Q3 exists only as a session label; project lists must be paged."""
-    created = {"id": PROJECT_ID, "name": "", "config": {}}
-    raced = {"id": PROJECT_ID, "name": "Q3", "config": {}}
+async def test_project_update_requires_a_project_row():
+    requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        path = request.url.path
-        if path == "/v1/info":
+        if request.url.path == "/v1/info":
             return httpx.Response(200, json=ORGANIZE_INFO)
-        if path == "/v1/projects" and request.method == "GET":
-            assert request.url.params.get("limit"), "project lists must be paged"
-            if create_status == 409 and request.url.params.get("after") == "1" * 32:
-                return httpx.Response(200, json={"data": [raced], "has_more": False})
-            first = {"id": "1" * 32, "name": "Other"}
-            more = create_status == 409 and len([r for r in requests if r.method == "POST"]) > 0
-            body = {"data": [first], "has_more": more, "last_id": first["id"]}
-            return httpx.Response(200, json=body)
-        if path == "/v1/projects" and request.method == "POST":
-            if create_status != 200:
-                return httpx.Response(create_status, json={"detail": "taken"})
-            body = json.loads(request.content)
-            return httpx.Response(200, json={**created, **body})
-        if path == "/v1/sessions":
-            row = {"id": PARENT, "labels": {"omni_project": "Q3"}}
-            return httpx.Response(200, json={"data": [row], "has_more": False})
-        return httpx.Response(200, json={})
+        assert request.url.path == "/v1/projects" and request.method == "GET"
+        return httpx.Response(200, json={"data": [], "has_more": False})
 
-    return handler
-
-
-async def test_project_update_promotes_a_label_only_folder_under_its_final_name():
-    requests: list[httpx.Request] = []
-    async with _client(_label_folder_server(requests)) as client:
+    async with _client(handler) as client:
         result = json.loads(
             await execute_project_update(
                 {"project": "Q3", "name": "Q4", "icon": "🧪"}, client, SOURCE
             )
         )
-    assert result == {"project": "Q4", "status": "updated", "previous_name": "Q3", "icon": "🧪"}
-    (created,) = [r for r in requests if r.method == "POST"]
-    assert json.loads(created.content) == {"name": "Q4", "config": {"icon": "🧪"}}
-    assert created.headers[ORCHESTRATION_SOURCE_HEADER] == SOURCE
-    assert [r.url.path for r in requests if r.method == "PATCH"] == [f"/v1/sessions/{PARENT}"]
-
-
-async def test_label_only_rename_into_a_taken_name_changes_nothing():
-    requests: list[httpx.Request] = []
-    async with _client(_label_folder_server(requests, create_status=409)) as client:
-        result = json.loads(
-            await execute_project_update({"project": "Q3", "name": "Taken"}, client, SOURCE)
-        )
-    assert result == {"project": "Q3", "error": "a project named 'Taken' already exists"}
-    assert [r.method for r in requests if r.method not in ("GET",)] == ["POST"]
-
-
-async def test_label_only_promotion_reuses_a_concurrent_promotion_found_on_a_later_page():
-    requests: list[httpx.Request] = []
-    async with _client(_label_folder_server(requests, create_status=409)) as client:
-        result = json.loads(
-            await execute_project_update({"project": "Q3", "icon": "🧪"}, client, SOURCE)
-        )
-    assert result == {"project": "Q3", "status": "updated", "icon": "🧪"}
-    lookups = [r.url.params.get("after") for r in requests if r.url.path == "/v1/projects"]
-    assert lookups[-2:] == [None, "1" * 32]
-    patched = [(r.url.path, json.loads(r.content)) for r in requests if r.method == "PATCH"]
-    assert patched == [
-        (f"/v1/projects/{PROJECT_ID}", {"config": {"icon": "🧪"}}),
-        (f"/v1/sessions/{PARENT}", {"project_id": PROJECT_ID, "labels": {"omni_project": ""}}),
-    ]
-
-
-async def test_project_rename_reports_members_it_could_not_move_across_pages():
-    requests: list[httpx.Request] = []
-    pages = [
-        [],
-        [
-            {"id": PARENT, "labels": {"omni_project": "Q3"}},
-            {"id": FAILING, "labels": {"omni_project": "Q3"}},
-            {"id": READ_SHARED, "labels": {"omni_project": "Q3"}},
-        ],
-    ]
-    base = _project_server(requests, pages=pages)
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "PATCH" and request.url.path.endswith(FAILING):
-            requests.append(request)
-            raise httpx.ConnectError("connection reset")
-        if request.method == "PATCH" and request.url.path.endswith(READ_SHARED):
-            requests.append(request)
-            return httpx.Response(403, json={"detail": "forbidden"})
-        return base(request)
-
-    async with _client(handler) as client:
-        result = json.loads(
-            await execute_project_update({"project": "Q3", "name": "Q4"}, client, SOURCE)
-        )
-    assert result == {
-        "project": "Q4",
-        "status": "partial",
-        "sessions_not_moved": [FAILING, READ_SHARED],
-        "previous_name": "Q3",
-    }
-    assert [r.url.params.get("after") for r in requests if r.url.path == "/v1/sessions"] == [
-        None,
-        "1",
-    ]
-    patched = [r.url.path for r in requests if r.method == "PATCH"]
-    assert patched == [
-        f"/v1/projects/{PROJECT_ID}",
-        f"/v1/sessions/{PARENT}",
-        f"/v1/sessions/{FAILING}",
-        f"/v1/sessions/{READ_SHARED}",
-    ]
-
-
-async def test_project_rename_warns_when_the_member_walk_hits_its_page_cap(monkeypatch):
-    from omnigent.runner import session_projects
-
-    monkeypatch.setattr(session_projects, "_MAX_LOOKUP_PAGES", 2)
-    requests: list[httpx.Request] = []
-    async with _client(_project_server(requests, pages=[[], [], [], []])) as client:
-        result = json.loads(
-            await execute_project_update({"project": "Q3", "name": "Q4"}, client, SOURCE)
-        )
-    assert result["status"] == "partial"
-    assert result["warning"].startswith("the project has too many sessions to check them all;")
-    assert "sys_project_list project='Q3'" in result["warning"]
-    assert len([r for r in requests if r.url.path == "/v1/sessions"]) == 2
+    assert result["error"].startswith("no project named 'Q3'")
+    assert all(r.method == "GET" for r in requests)
 
 
 async def test_update_sends_title_archive_and_an_existing_project_in_one_patch():
@@ -830,47 +729,39 @@ async def test_update_reports_a_project_it_created_before_a_refused_patch():
     }
 
 
-async def test_project_rename_reports_a_member_check_that_fails_after_the_rename():
+async def test_resolve_project_id_pages_to_an_existing_project():
     requests: list[httpx.Request] = []
-    base = _project_server(requests)
+    target = {"id": PROJECT_ID, "name": "factory workers"}
+    other = {"id": "1" * 32, "name": "Other"}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/sessions":
-            requests.append(request)
-            return httpx.Response(503, text="unavailable")
-        return base(request)
+        requests.append(request)
+        assert request.method == "GET", "an existing project must not be created again"
+        assert request.url.params.get("limit"), "project lists must be paged"
+        if request.url.params.get("after") == other["id"]:
+            return httpx.Response(200, json={"data": [target], "has_more": False})
+        return httpx.Response(
+            200, json={"data": [other], "has_more": True, "last_id": other["id"]}
+        )
 
     async with _client(handler) as client:
-        result = json.loads(
-            await execute_project_update({"project": "Q3", "name": "Q4"}, client, SOURCE)
-        )
-    assert result == {
-        "project": "Q4",
-        "status": "partial",
-        "error": "project updated, but its sessions could not be checked: "
-        "could not list the project's sessions: HTTP 503",
-    }
-    assert [r.url.path for r in requests if r.method == "PATCH"] == [f"/v1/projects/{PROJECT_ID}"]
+        assert await resolve_project_id(client, " factory workers ") == (PROJECT_ID, False)
+    assert [r.url.params.get("after") for r in requests] == [None, other["id"]]
 
 
-async def test_project_rename_does_not_move_sessions_from_a_reused_old_name():
+async def test_resolve_project_id_stops_at_the_page_cap_without_creating():
     requests: list[httpx.Request] = []
-    other_project = "9" * 32
-    # After the rename, "Q3" names another project, and the listing returns its sessions.
-    members = [
-        {"id": FAMILY_MEMBER, "project_id": other_project, "labels": {}},
-        {"id": SUB_AGENT, "project_id": other_project, "labels": {"omni_project": "Q3"}},
-        {"id": PARENT, "labels": {"omni_project": "Q3"}},
-    ]
-    async with _client(_project_server(requests, pages=[members])) as client:
-        result = json.loads(
-            await execute_project_update({"project": "Q3", "name": "Q4"}, client, SOURCE)
-        )
-    assert result == {"project": "Q4", "status": "updated", "previous_name": "Q3"}
-    assert [r.url.path for r in requests if r.method == "PATCH"] == [
-        f"/v1/projects/{PROJECT_ID}",
-        f"/v1/sessions/{PARENT}",
-    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert request.method == "GET", "an unfinished search must not create a project"
+        row = {"id": f"{len(requests):032d}", "name": "Other"}
+        return httpx.Response(200, json={"data": [row], "has_more": True, "last_id": row["id"]})
+
+    async with _client(handler) as client:
+        with pytest.raises(ValueError, match="too many to search"):
+            await resolve_project_id(client, "factory workers")
+    assert len(requests) == session_projects._MAX_LOOKUP_PAGES
 
 
 @pytest.mark.parametrize(

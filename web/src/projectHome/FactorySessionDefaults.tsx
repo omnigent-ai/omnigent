@@ -19,6 +19,7 @@ import {
 } from "@/lib/factoryApi";
 import { SESSION_EFFORT_VALUES } from "@/lib/sessionCapabilities";
 import { ApiError } from "@/lib/sessionsApi";
+import { FactoryAgentLabel } from "./FactoryHarnessLabel";
 
 /** Select sentinel for "Agent default"; Radix Select can't hold an empty value. */
 const AGENT_DEFAULT = "__agent_default__";
@@ -185,7 +186,13 @@ function DefaultsForm({
         <dt>Base branch</dt>
         <dd>{defaults.base_branch ?? "Default branch"}</dd>
         <dt>Agent</dt>
-        <dd>{defaults.agent_name ?? "Not configured"}</dd>
+        <dd>
+          {defaults.agent_name == null ? (
+            "Not configured"
+          ) : (
+            <FactoryAgentLabel name={defaults.agent_name} />
+          )}
+        </dd>
       </dl>
       {Object.entries(defaults.unavailable).map(([key, reason]) => (
         <p key={key} role="status">
