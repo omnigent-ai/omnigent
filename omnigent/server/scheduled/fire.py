@@ -248,6 +248,7 @@ from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
     from omnigent.server.managed_hosts import ManagedLaunch, ManagedLaunchTracker
+    from omnigent.server.routes._sessions.orchestration import ObservedManagedHost
     from omnigent.spec import ExecutorSpec
     from omnigent.stores.host_store import Host
 
@@ -3789,7 +3790,7 @@ def _relaunch_backing_off(deps: FireDeps, session_id: str) -> bool:
 
 async def _refuse_timer_wake_without_host_here(
     deps: FireDeps, conv: Conversation, host: Host | None
-) -> None:
+) -> ObservedManagedHost | None:
     """Refuse a timer's wake, before any wake, when this replica can't hold its host.
 
     A host connected to another replica raises a replay-safe :class:`WrongReplicaError`,
@@ -3800,8 +3801,13 @@ async def _refuse_timer_wake_without_host_here(
     flight, is left to the ladder: its row can still read live, and it is woken as usual.
     The host row is read at most once, and not at all when *host* is the row this
     dispatch already loaded, so the ladder never runs after a read that settled it.
+
+    :returns: A managed host left to the ladder, as read here, for the ladder to reuse;
+        ``None`` when nothing was read.
     """
-    from omnigent.server.routes._sessions.orchestration import _managed_host_connected_elsewhere
+    from omnigent.server.routes._sessions.orchestration import (
+        observe_managed_host_connected_elsewhere,
+    )
 
     host_id = conv.host_id
     if (
@@ -3809,13 +3815,13 @@ async def _refuse_timer_wake_without_host_here(
         or deps.host_registry is None
         or deps.host_registry.get(host_id) is not None
     ):
-        return
+        return None
     if (
         conv.runner_id is not None
         and deps.tunnel_registry is not None
         and conv.runner_id in deps.tunnel_registry
     ):
-        return
+        return None
     elsewhere = WrongReplicaError(
         f"host {host_id} is connected to another replica", host_id=host_id, replay_safe=True
     )
@@ -3824,13 +3830,17 @@ async def _refuse_timer_wake_without_host_here(
     if host is None or host.host_id != host_id:
         host = await asyncio.to_thread(deps.host_store.get_host, host_id)
     if host is None:
-        return
+        return None
     if host.sandbox_provider is None:
         if host_is_live(host):
             raise elsewhere
         raise _SessionUnreachableError(f"no runner can be reached or woken for session {conv.id}")
-    if host_is_live(host) and await _managed_host_connected_elsewhere(conv, host, deps.app_state):
+    connected, observed = await observe_managed_host_connected_elsewhere(
+        conv, host, deps.app_state
+    )
+    if connected:
         raise elsewhere
+    return observed
 
 
 def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
@@ -3888,10 +3898,11 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                         f"sandbox host {host.host_id!r} is not owned by the scheduled task owner",
                         error_code="host_not_owned",
                     )
+            observed_host = None
             if task.kind == "timer" and await asyncio.to_thread(_timer_host_retries_enabled, deps):
                 # Before the wake: waking a host connected elsewhere would restart it,
                 # and every retry would restart it again.
-                await _refuse_timer_wake_without_host_here(deps, conv, host)
+                observed_host = await _refuse_timer_wake_without_host_here(deps, conv, host)
             runner_client, conv = await ensure_runner_connected(
                 session_id=conv.id,
                 conv=conv,
@@ -3899,6 +3910,7 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                 conversation_store=deps.conversation_store,
                 runner_router=deps.runner_router,
                 unattended=True,
+                observed_host=observed_host,
             )
             if runner_client is None:
                 host_conn = (

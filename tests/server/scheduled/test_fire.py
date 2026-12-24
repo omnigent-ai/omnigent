@@ -5117,13 +5117,16 @@ async def test_a_timer_whose_host_is_on_another_replica_is_refused_unsent(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sandbox", ["connected", "stopped", "in_flight"])
 @pytest.mark.parametrize("retries", [True, False], ids=["timer_host_retries", "off"])
 async def test_a_timer_never_wakes_a_managed_host_connected_to_another_replica(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, retries: bool
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, retries: bool, sandbox: str
 ) -> None:
     """A timer whose resumable managed host is connected elsewhere is refused before any wake.
 
     Waking it here would restart a healthy host, and each retry would restart it again.
+    A stopped sandbox or a wake already in flight goes on as before, without the early
+    check reading the host or asking the provider a second time.
     """
     from omnigent.errors import WrongReplicaError
     from omnigent.runner.routing import RunnerRouter
@@ -5157,7 +5160,13 @@ async def test_a_timer_never_wakes_a_managed_host_connected_to_another_replica(
     )
     launcher = FakeSandboxLauncher(can_resume=True)
     launcher.provider = "islo"  # type: ignore[misc]
-    launcher.is_running = lambda _sandbox_id: True  # type: ignore[method-assign]
+    status_calls: list[str] = []
+
+    def _is_running(sandbox_id: str) -> bool:
+        status_calls.append(sandbox_id)
+        return sandbox != "stopped"
+
+    launcher.is_running = _is_running  # type: ignore[method-assign]
     sandbox_config = ManagedSandboxDeployment.single(
         ManagedSandboxConfig(
             server_url="https://managed-test.example.com",
@@ -5215,19 +5224,29 @@ async def test_a_timer_never_wakes_a_managed_host_connected_to_another_replica(
 
     # Two successive tries, as a retried firing makes.
     for _ in range(2):
+        status_calls.clear()
+        if sandbox == "in_flight":
+            tracker.begin(conv.id)
+            asyncio.get_running_loop().call_later(0.05, tracker.finish, conv.id)
+        before = len(wakes)
         with (
             recorded_statements(db_uri) as statements,
             pytest.raises(WrongReplicaError) as refused,
         ):
-            await dispatch(conv, task)
+            await asyncio.wait_for(dispatch(conv, task), 10)
         assert refused.value.host_id == host_id
-        # On, each try reads the host row once; off, only the wake ladder reads it.
+        # A connected host is refused on the one host read and provider call
+        # the early check makes. Otherwise the wake goes ahead on those same
+        # observations, so a try costs what it costs with the feature off.
         queries = [sql for sql in statements if not sql.startswith("PRAGMA")]
-        assert len(queries) == (1 if retries else 3), queries
+        assert len(queries) == (1 if retries and sandbox == "connected" else 3), queries
         assert all(sql.startswith("SELECT hosts.") for sql in queries), queries
+        assert status_calls == ["sb-managed-elsewhere"]
+        # Off, a connected host is woken as before; a stopped sandbox is woken
+        # either way, and an in-flight wake is joined rather than repeated.
+        woke = {"connected": not retries, "stopped": True, "in_flight": False}[sandbox]
+        assert wakes[before:] == ([host_id] if woke else [])
     send.assert_not_awaited()
-    # Off, the firing isn't retried, so its one try wakes the host as before.
-    assert wakes == ([] if retries else [host_id, host_id])
 
 
 @pytest.mark.asyncio
