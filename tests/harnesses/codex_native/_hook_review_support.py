@@ -27,10 +27,11 @@ class HookReviewTerminal:
     Pressing Enter sets :attr:`answered` and shows an idle screen. The fake
     pane notifies idle listeners only when :meth:`pane_went_quiet` is called.
 
-    :param screens: Screens returned by successive reads; the last one repeats.
+    :param screens: Screens returned by successive reads; the last one repeats. An
+        exception in place of a screen is raised by that read.
     """
 
-    def __init__(self, *screens: str) -> None:
+    def __init__(self, *screens: str | Exception) -> None:
         self.screens = list(screens)
         self.sent: list[str] = []
         self.selected_option = 1
@@ -42,6 +43,8 @@ class HookReviewTerminal:
         assert join_wrapped
         self.reads += 1
         screen = self.screens.pop(0) if len(self.screens) > 1 else self.screens[0]
+        if isinstance(screen, Exception):
+            raise screen
         if "Hooks need review" in screen:
             lines = []
             for line in screen.splitlines():

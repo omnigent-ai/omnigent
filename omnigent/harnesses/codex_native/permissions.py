@@ -425,7 +425,12 @@ async def supervise_codex_hook_review_mirror(
     trust_indeterminate = False
     try:
         while True:
-            prompt = parse_codex_hook_review_prompt(await _read_screen(terminal) or "")
+            screen = await _read_screen(terminal)
+            if screen is None:
+                # A failed read shows nothing; the pane may not go quiet again, so read again.
+                await asyncio.sleep(poll_interval_s)
+                continue
+            prompt = parse_codex_hook_review_prompt(screen)
             if prompt is None:
                 answered_without_card = None
                 if loop.time() < deadline:

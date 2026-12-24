@@ -329,15 +329,16 @@ async def test_supervisor_releases_the_pending_card(
     assert terminal.sent == []
 
 
+@pytest.mark.parametrize("first_read_fails", [False, True], ids=["read-ok", "read-fails"])
 async def test_review_after_the_startup_window_still_gets_a_card(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, first_read_fails: bool
 ) -> None:
     """
     A review that appears after the startup window is still mirrored.
 
     The window only bounds the screen polling. Once it has passed, the next
     pane-quiet edge brings the review in, so a hook that lands late is not left
-    waiting on a menu nobody can see.
+    waiting on a menu nobody can see, even when the read after that edge fails.
     """
     monkeypatch.setattr(permissions, "_STARTUP_OBSERVATION_WINDOW_S", 0)
     terminal = HookReviewTerminal("Codex is ready")
@@ -345,7 +346,10 @@ async def test_review_after_the_startup_window_still_gets_a_card(
 
     async def review_appears_late() -> None:
         await poll_until_async(lambda: terminal.reads >= 1)
-        terminal.screens = [HOOK_REVIEW_SCREEN]
+        failed_read: list[str | Exception] = (
+            [RuntimeError("tmux busy")] if first_read_fails else []
+        )
+        terminal.screens = [*failed_read, HOOK_REVIEW_SCREEN]
         terminal.pane_went_quiet()
 
     reviewer = asyncio.create_task(review_appears_late())
