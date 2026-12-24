@@ -334,10 +334,7 @@ describe("ErrorBanner", () => {
       "provider_auth_failed",
       "The model provider didn't accept the agent's credentials. Sign in again on the host, then retry.",
     ],
-    [
-      "provider_invalid_request",
-      "The model provider rejected the request as invalid, so this turn didn't run.",
-    ],
+    ["provider_invalid_request", "The model provider rejected a request as invalid."],
     [
       "content_policy_refusal",
       "The model's safeguards refused this message. Start a new session and rephrase it without the flagged content.",

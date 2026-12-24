@@ -944,9 +944,7 @@ _FAILURE_CODE_DESCRIPTIONS: dict[str, str] = {
         "The model provider didn't accept the agent's credentials. Sign in again on the "
         "host, then retry."
     ),
-    PROVIDER_INVALID_REQUEST: (
-        "The model provider rejected the request as invalid, so this turn didn't run."
-    ),
+    PROVIDER_INVALID_REQUEST: "The model provider rejected a request as invalid.",
     "native_turn_error": "The agent ran into an error during this turn.",
     "claude_prompt_pending": (
         "Message not sent: Claude Code is waiting for you to answer a prompt in its terminal."

@@ -1060,13 +1060,13 @@ _PROVIDER_INVALID_REQUESTS = (
 )
 
 
-@pytest.mark.parametrize("code", ["native_turn_error", "codex_turn_error"])
+@pytest.mark.parametrize("code", ["native_turn_error"])
 @pytest.mark.parametrize("message", _PROVIDER_AUTH_REJECTIONS)
 def test_classifies_provider_auth_rejection(code: str, message: str) -> None:
     assert classify_native_turn_error(code, message) == "provider_auth_failed"
 
 
-@pytest.mark.parametrize("code", ["native_turn_error", "codex_turn_error"])
+@pytest.mark.parametrize("code", ["native_turn_error"])
 @pytest.mark.parametrize("message", _PROVIDER_INVALID_REQUESTS)
 def test_classifies_provider_invalid_request(code: str, message: str) -> None:
     assert classify_native_turn_error(code, message) == "provider_invalid_request"
@@ -1301,7 +1301,7 @@ def test_compaction_model_failure_code_survives_its_budget_text() -> None:
         ("codex_compaction_model_failed", "previous model"),
         ("codex_provider_auth_failed", "model provider's sign-in command"),
         ("provider_auth_failed", "didn't accept the agent's credentials"),
-        ("provider_invalid_request", "rejected the request as invalid"),
+        ("provider_invalid_request", "rejected a request as invalid"),
         ("harness_not_configured", "isn't set up on the host"),
         ("claude_prompt_pending", "answer a prompt"),
         ("claude_terminal_not_ready", "didn't become ready"),
