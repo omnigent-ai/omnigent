@@ -5,6 +5,7 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
 } from "react";
@@ -40,6 +41,12 @@ import { TurnRail, type Turn } from "@/pages/TurnRail";
 import { FloatingBannerStack, StreamBudgetBanner } from "@/components/StreamBudgetBanner";
 import { useSessionTasks } from "@/hooks/useSessionTasks";
 import { FactorySessionIdentity } from "@/projectHome/FactorySessionIdentity";
+import {
+  FactoryCardPinsProvider,
+  PinnedFactoryCards,
+  useFactoryCardPins,
+} from "@/components/blocks/FactoryCardPins";
+import { showsUncommittedBelowReply } from "@/lib/factoryCardPins";
 import { useSearchParams } from "@/lib/routing";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
 import { onFindOpened } from "@/lib/nativeBridge";
@@ -360,6 +367,9 @@ function TranscriptImpl({
   ]);
 
   const pendingElicitations = useMemo(() => collectPendingElicitations(bubbles), [bubbles]);
+  // A message still sending, failed or queued shows below the newest reply, so nothing pins under it.
+  const showsUncommitted = useMemo(() => showsUncommittedBelowReply(bubbles), [bubbles]);
+  const factoryPins = useFactoryCardPins(blocks, showsUncommitted ? null : conversationId);
   const hideSessionMessages = usePeerSessionMessageDisplay() === "hide";
   const streamBubbles = useMemo(
     () =>
@@ -576,19 +586,24 @@ function TranscriptImpl({
               <>
                 {/* Older pages prepend here while their request is in flight. */}
                 {display.loadingMoreHistory && <HistoryLoadingIndicator />}
-                <VirtualBubbleList
-                  bubbles={display.streamBubbles}
-                  scrollEl={scroller?.el ?? null}
-                  lastAssistantIndex={lastAssistantIndex}
-                  showsWorking={display.showsWorking}
-                  sessionIdle={sessionStatus === "idle"}
-                  conversationId={display.conversationId}
-                  hasTasks={display.hasTasks}
-                  loadingMoreHistory={display.loadingMoreHistory}
-                  disableVirtualization={disableVirtualization}
-                  messageId={messageId}
-                  onGeometryChange={onGeometryChange}
-                />
+                <FactoryCardPinsProvider pins={factoryPins}>
+                  <VirtualBubbleList
+                    bubbles={display.streamBubbles}
+                    scrollEl={scroller?.el ?? null}
+                    lastAssistantIndex={lastAssistantIndex}
+                    showsWorking={display.showsWorking}
+                    sessionIdle={sessionStatus === "idle"}
+                    conversationId={display.conversationId}
+                    hasTasks={display.hasTasks}
+                    loadingMoreHistory={display.loadingMoreHistory}
+                    disableVirtualization={disableVirtualization}
+                    recoveryDisabled={readOnly}
+                    messageId={messageId}
+                    onGeometryChange={onGeometryChange}
+                  />
+                  {/* The newest reply's waiting mandate proposal and team, pinned at its end. */}
+                  <PinnedFactoryCards pins={factoryPins} />
+                </FactoryCardPinsProvider>
                 {/* Pending elicitation cards, floated to the bottom of the chat
                 so an outstanding question stays in view. Newest renders last,
                 nearest the composer. Above the Working… indicator. */}
@@ -942,6 +957,7 @@ export function VirtualBubbleList({
   hasTasks,
   loadingMoreHistory,
   disableVirtualization,
+  recoveryDisabled = false,
   messageId,
   onGeometryChange,
 }: {
@@ -954,6 +970,8 @@ export function VirtualBubbleList({
   hasTasks: boolean;
   loadingMoreHistory: boolean;
   disableVirtualization: boolean;
+  /** Hide retry/recovery controls when the surrounding session is read-only. */
+  recoveryDisabled?: boolean;
   messageId?: string | null;
   /** Publishes virtualizer-derived geometry up to the rail/spacer. */
   onGeometryChange: (geometry: TranscriptGeometry) => void;
@@ -1279,7 +1297,9 @@ export function VirtualBubbleList({
     estimateSize: () => 280,
     getItemKey,
     gap: ROW_GAP_PX,
-    overscan: 6,
+    // Each row mounted beyond the viewport is a full markdown render on every session open,
+    // and assistant rows often outgrow the viewport, so two rows each side cover a scroll.
+    overscan: 2,
     scrollMargin,
     scrollToFn: (offset, options, instance) => {
       if (scrollEl && options.adjustments !== undefined && instance.scrollElement === scrollEl) {
@@ -1500,6 +1520,19 @@ export function VirtualBubbleList({
   const virtualItems = virtualizer.getVirtualItems();
   const range = virtualizer.range;
 
+  // The handoff offset comes from estimated heights. When the rows measure shorter than the
+  // viewport the browser keeps scrollTop where it was and fires no scroll event, so the range
+  // would stay at that estimated bottom and leave rows at the top of the viewport unmounted.
+  const [, rerange] = useReducer((revision: number) => revision + 1, 0);
+  useLayoutEffect(() => {
+    if (!scrollEl || disableVirtualization) return;
+    const offset = virtualizer.scrollOffset;
+    if (offset === null || offset <= scrollEl.scrollTop) return;
+    if (scrollEl.scrollHeight - scrollEl.clientHeight > 1) return;
+    virtualizer.scrollOffset = scrollEl.scrollTop;
+    rerange();
+  }, [conversationId, totalSize, scrollEl, disableVirtualization, virtualizer]);
+
   // The user turn owning the viewport midpoint, from the virtualizer's model —
   // NOT the windowed DOM. `getVirtualItemForOffset` maps a scroll offset to a
   // bubble index across ALL items (mounted or not), so a turn whose row is
@@ -1624,6 +1657,7 @@ export function VirtualBubbleList({
               actionsPersistent={
                 index === lastMessageIndex && bubble.kind === "assistant" && actionsPersist
               }
+              recoveryDisabled={recoveryDisabled}
             />
           </div>
         ))}
@@ -1663,6 +1697,7 @@ export function VirtualBubbleList({
               actionsPersistent={
                 item.index === lastMessageIndex && bubble.kind === "assistant" && actionsPersist
               }
+              recoveryDisabled={recoveryDisabled}
             />
           </div>
         );

@@ -21,14 +21,18 @@ function options(overrides: Partial<StartSideChatOptions> = {}): StartSideChatOp
     parentAgentId: "agent_parent",
     draftKey: "pending:one",
     text: "What changed?",
-    awaitingDrafts: { current: [] },
     onCreated: vi.fn(),
     ...overrides,
   };
 }
 
 beforeEach(() => {
-  useChatStore.setState({ sideChatComposers: {}, sideChatDrafts: {}, queuedMessages: [] });
+  useChatStore.setState({
+    sideChatComposers: {},
+    sideChatDrafts: {},
+    queuedMessages: [],
+    awaitingSideChatDrafts: [],
+  });
 });
 
 afterEach(() => {
@@ -77,15 +81,18 @@ describe("startSideChat on a native fork", () => {
     const send = vi.fn<ChatSend>(() => Promise.resolve());
     useChatStore.setState({ send });
     const create = vi.spyOn(sessionsApi, "createSideChat");
-    const awaitingDrafts = { current: ["pending:zero"] };
+    useChatStore.getState().queueAwaitingSideChatDraft("conv_parent", "pending:zero");
 
-    await startSideChat(options({ harness: "codex-native", awaitingDrafts }));
+    await startSideChat(options({ harness: "codex-native" }));
 
     expect(send).toHaveBeenCalledWith("/side What changed?", "agent_parent", undefined, {
       pinnedConversationId: "conv_parent",
       onError: expect.any(Function),
     });
-    expect(awaitingDrafts.current).toEqual(["pending:zero", "pending:one"]);
+    expect(useChatStore.getState().awaitingSideChatDrafts).toEqual([
+      { parentId: "conv_parent", draftKey: "pending:zero" },
+      { parentId: "conv_parent", draftKey: "pending:one" },
+    ]);
     expect(create).not.toHaveBeenCalled();
   });
 
@@ -94,27 +101,42 @@ describe("startSideChat on a native fork", () => {
       sendOptions?.onError?.("This host can't fork side chats.");
     });
     useChatStore.setState({ send });
-    const awaitingDrafts = { current: ["pending:zero"] };
+    useChatStore.getState().queueAwaitingSideChatDraft("conv_parent", "pending:zero");
 
-    await expect(
-      startSideChat(options({ harness: "codex-native", awaitingDrafts })),
-    ).rejects.toThrow("side chat send failed");
+    await expect(startSideChat(options({ harness: "codex-native" }))).rejects.toThrow(
+      "side chat send failed",
+    );
 
-    expect(awaitingDrafts.current).toEqual(["pending:zero"]);
+    expect(useChatStore.getState().awaitingSideChatDrafts).toEqual([
+      { parentId: "conv_parent", draftKey: "pending:zero" },
+    ]);
     expect(toast.error).toHaveBeenCalledWith("This host can't fork side chats.");
   });
 
   it("rejects without sending when there is no parent agent", async () => {
     const send = vi.fn<ChatSend>(() => Promise.resolve());
     useChatStore.setState({ send });
-    const awaitingDrafts = { current: [] };
 
     await expect(
-      startSideChat(options({ harness: "codex-native", parentAgentId: null, awaitingDrafts })),
+      startSideChat(options({ harness: "codex-native", parentAgentId: null })),
     ).rejects.toThrow("no agent");
 
     expect(send).not.toHaveBeenCalled();
-    expect(awaitingDrafts.current).toEqual([]);
+    expect(useChatStore.getState().awaitingSideChatDrafts).toEqual([]);
+  });
+
+  it("gives each parent's fork the oldest draft waiting on that parent", () => {
+    const store = useChatStore.getState();
+    store.queueAwaitingSideChatDraft("conv_parent", "pending:one");
+    store.queueAwaitingSideChatDraft("conv_other", "pending:other");
+    store.queueAwaitingSideChatDraft("conv_parent", "pending:two");
+
+    expect(store.takeAwaitingSideChatDraft("conv_parent")).toBe("pending:one");
+    expect(store.takeAwaitingSideChatDraft("conv_parent")).toBe("pending:two");
+    expect(store.takeAwaitingSideChatDraft("conv_parent")).toBeUndefined();
+    expect(useChatStore.getState().awaitingSideChatDrafts).toEqual([
+      { parentId: "conv_other", draftKey: "pending:other" },
+    ]);
   });
 });
 
@@ -168,6 +190,17 @@ describe("stopSideChat", () => {
     expect(onStopped).toHaveBeenCalledOnce();
     expect(stop).not.toHaveBeenCalled();
     expect(useChatStore.getState().sideChatComposers["pending:one"]).toBeUndefined();
+  });
+
+  it("takes a closed draft off the native fork waiting list", () => {
+    const store = useChatStore.getState();
+    store.queueAwaitingSideChatDraft("conv_parent", "pending:one");
+    store.queueAwaitingSideChatDraft("conv_parent", "pending:two");
+
+    void stopSideChat("pending:one", vi.fn());
+
+    // The next fork goes to the draft that's still open.
+    expect(store.takeAwaitingSideChatDraft("conv_parent")).toBe("pending:two");
   });
 
   it("only hides a sub-agent tab, in the same tick, leaving the sub-agent running", () => {

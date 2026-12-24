@@ -5,18 +5,20 @@ import { afterEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { useState } from "react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { SessionUpdatesProvider } from "@/hooks/SessionUpdatesProvider";
-import { factoryKeys } from "@/lib/factoryApi";
+import { factoryKeys, type IdentityPage, type ProjectIdentity } from "@/lib/factoryApi";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { wireListRow, WIRE_STREAMED_ROW } from "@/test/sessionListWire";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import type { Conversation } from "@/hooks/useConversations";
 import { writeProjectFolderCollapse } from "@/lib/projectFolderPaginationPreferences";
 import { sidebarConfig } from "@/lib/sidebarConfig";
+import { DEFAULT_SIDEBAR_VIEW, writeSidebarViewPreferences } from "@/lib/sidebarViewPreferences";
 import { projectByIdKey } from "@/lib/projectsApi";
 import { readSidebarOwnerFilter, writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
 import { ProjectHomeTitle, ProjectNewSessionButton } from "@/projectHome/ProjectHomeHeader";
@@ -26,8 +28,28 @@ import { FACTORY_SHARED_PROJECT_KEY, useFactoryProject } from "@/projectHome/use
 import { Sidebar } from "./Sidebar";
 import { SIDEBAR_ACTIVE_HIGHLIGHT } from "./sidebarStyles";
 import { EXPANDED_PROJECT_SECTIONS_STORAGE_KEY } from "./sidebarNav";
+import { FactoryTeamPanel } from "@/projectHome/FactoryTeamPanel";
 
 const activeHighlight = SIDEBAR_ACTIVE_HIGHLIGHT.split(" ");
+
+function TeamPinControls({ projectId }: { projectId: string }) {
+  const [open, setOpen] = useState(false);
+  const navigate = useNavigate();
+  return open ? (
+    <FactoryTeamPanel
+      projectId={projectId}
+      reviewerSetupNeeded={false}
+      focusOnOpen={false}
+      onClose={() => setOpen(false)}
+      onEditTeam={() => {}}
+      onOpenSession={(role) => navigate(`/c/${role.active_session_id}`)}
+    />
+  ) : (
+    <button type="button" onClick={() => setOpen(true)}>
+      Open pin controls
+    </button>
+  );
+}
 
 function OpenProject() {
   const location = useLocation();
@@ -96,8 +118,11 @@ function renderSharedProjects(
   ownerFilter?: "mine" | "shared" | "all",
   factoryOn = false,
   stream = false,
+  teamScope?: "owned" | "shared",
+  showHarness = false,
 ) {
   localStorage.clear();
+  writeSidebarViewPreferences({ ...DEFAULT_SIDEBAR_VIEW, show: showHarness ? ["harness"] : [] });
   if (ownerFilter) writeSidebarOwnerFilter(ownerFilter);
   const sharing = {
     requests: [] as string[],
@@ -118,6 +143,10 @@ function renderSharedProjects(
     loadedSharedSessions: [] as Conversation[],
     ownedProjectSessions: [] as unknown[],
     ownedProjectCursor: null as string | null,
+    ownedProjectPages: {} as Record<
+      string,
+      { data: unknown[]; has_more: boolean; last_id: string | null }
+    >,
     identityWait: null as Promise<void> | null,
     moves: [] as { id: string; project_id: string }[],
   };
@@ -173,11 +202,11 @@ function renderSharedProjects(
         if (url.searchParams.has("project"))
           return Response.json(
             url.searchParams.get("project") === namesake.name
-              ? {
+              ? (sharing.ownedProjectPages[url.searchParams.get("after") ?? "first"] ?? {
                   ...page(sharing.ownedProjectSessions),
                   has_more: sharing.ownedProjectCursor !== null,
                   last_id: sharing.ownedProjectCursor,
-                }
+                })
               : page([]),
           );
         body = page(
@@ -246,6 +275,7 @@ function renderSharedProjects(
     <>
       <Sidebar open onClose={() => {}} />
       <OpenProject />
+      {teamScope && <TeamPinControls projectId={teamScope === "shared" ? other.id : namesake.id} />}
       <Link to="/projects/Shared%20launch%20plan">Name-only project link</Link>
       <Link to={`/projects/Shared%20launch%20plan?projectId=${other.id}`}>Open shared project</Link>
       <Link to="/c/shared_session">Open shared session</Link>
@@ -298,7 +328,206 @@ function renderSharedProjects(
 }
 
 it.each(["shared", "owned"] as const)(
-  "updates off-window %s role summaries through the existing session watch",
+  "persists %s role pins and an unpinned Lead across remount and opens the pinned session",
+  async (scope) => {
+    const { other, namesake, mine, sharing, remount } = renderSharedProjects(
+      "all",
+      true,
+      false,
+      scope,
+    );
+    const projectId = scope === "shared" ? other.id : namesake.id;
+    const role = (id: string, name: string, isLead = false): ProjectIdentity => ({
+      id,
+      name,
+      is_lead: isLead,
+      instructions: "",
+      session_overrides: {},
+      active_session_id: `${id}-session`,
+      active_session: {
+        id: `${id}-session`,
+        title: `${name} session`,
+        state: "idle",
+        pending_elicitations_count: 0,
+        blocked_on: null,
+        updated_at: 1,
+      },
+      created_by_session_id: null,
+      router: false,
+      retired: null,
+    });
+    const lead = role("orchestrator", "Lead", true);
+    const reviewer = role("reviewer", "Reviewer");
+    const noSession = {
+      ...role("writer", "Writer"),
+      active_session_id: null,
+    };
+    const roster = [lead, reviewer, noSession];
+    if (scope === "shared") sharing.identities = roster;
+    else {
+      sharing.ownedFactory = true;
+      sharing.ownedIdentities = roster;
+      // Neither the global window nor the folder page supplies a session for this project.
+      sharing.loadedOwnedSessions = [];
+      sharing.ownedProjectSessions = [];
+    }
+    await screen.findByText(mine.title);
+    const expandFolder = async () => {
+      if (scope === "shared") {
+        const folder = (await screen.findByTitle(`Shared project: ${other.name}`)).closest(
+          "section",
+        )!;
+        fireEvent.click(
+          within(folder).getByRole("button", { name: `Expand shared project ${other.name}` }),
+        );
+        return folder;
+      }
+      const header = await screen.findByRole("button", { name: namesake.name });
+      fireEvent.click(header.querySelector("[data-section-toggle]")!);
+      return header.closest("section")!;
+    };
+    let folder = await expandFolder();
+    fireEvent.click(screen.getByText("Open pin controls", { selector: "button" }));
+    const leadTitle = await within(folder).findByText("Lead session");
+    expect(within(leadTitle.closest("a")!).getByTestId("factory-avatar")).toBeVisible();
+    let team = within(screen.getByRole("list", { name: "Team members" }));
+    expect(within(folder).queryByText("Sessions")).toBeNull();
+    expect(within(folder).queryByText("Reviewer session")).toBeNull();
+    expect(
+      Object.keys(localStorage).filter((key) => key.startsWith("omnigent:factory-role-pins:")),
+    ).toEqual([]);
+    const locationBeforePin = screen.getByTestId("opened-location").textContent;
+    // Keyboard activation changes pins without opening the session.
+    act(() => team.getByLabelText("Pin Reviewer", { selector: "button" }).focus());
+    expect(team.getByLabelText("Pin Reviewer", { selector: "button" })).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    expect(team.getByLabelText("Pin Reviewer", { selector: "button" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    const reviewerTitle = await within(folder).findByText("Reviewer session");
+    expect(within(reviewerTitle.closest("a")!).getByTestId("factory-avatar")).toBeVisible();
+    expect(screen.getByTestId("opened-location")).toHaveTextContent(locationBeforePin!);
+    fireEvent.click(reviewerTitle.closest("a")!);
+    expect(screen.getByTestId("opened-location")).toHaveTextContent("/c/reviewer-session");
+    // Return to the pin to verify Space after following the session link.
+    act(() => team.getByLabelText("Pin Reviewer", { selector: "button" }).focus());
+    await userEvent.keyboard(" ");
+    await waitFor(() => expect(within(folder).queryByText("Reviewer session")).toBeNull());
+    fireEvent.click(team.getByLabelText("Pin Reviewer", { selector: "button" }));
+    const awaiting = roster.map((member) =>
+      member.id === reviewer.id
+        ? {
+            ...member,
+            active_session: { ...member.active_session!, pending_elicitations_count: 1 },
+          }
+        : member,
+    );
+    act(() =>
+      client.setQueryData(factoryKeys.identities(projectId), { data: awaiting, next_cursor: null }),
+    );
+    await waitFor(() => {
+      expect(within(folder).getAllByText("Reviewer session")).toHaveLength(1);
+      const row = within(folder).getByText("Reviewer session").closest("li")!;
+      expect(within(row).getByText("Needs response")).toBeVisible();
+    });
+    fireEvent.click(team.getByLabelText("Pin Reviewer", { selector: "button" }));
+    expect(within(folder).getAllByText("Reviewer session")).toHaveLength(1);
+    fireEvent.click(team.getByLabelText("Pin Writer", { selector: "button" }));
+    expect(team.getByLabelText("Pin Writer", { selector: "button" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(within(folder).queryByText("Writer session")).toBeNull();
+    fireEvent.click(team.getByLabelText("Pin Reviewer", { selector: "button" }));
+    expect(team.getByLabelText("Pin Reviewer", { selector: "button" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    fireEvent.click(team.getByLabelText("Pin Lead", { selector: "button" }));
+    await waitFor(() => expect(within(folder).queryByText("Lead session")).toBeNull());
+    if (scope === "shared") {
+      const checkCollapsedMarker = async (runningRole: ProjectIdentity) => {
+        act(() =>
+          client.setQueryData(factoryKeys.identities(projectId), {
+            data: roster.map((member) => ({
+              ...member,
+              active_session: {
+                ...member.active_session!,
+                state: member.id === runningRole.id ? "running" : "idle",
+              },
+            })),
+            next_cursor: null,
+          }),
+        );
+        const runningMarker = '[data-testid="session-state-badge"][data-state="running"]';
+        await waitFor(() => {
+          const row = within(folder).getByText("Reviewer session").closest("li")!;
+          expect(!!row.querySelector(runningMarker)).toBe(runningRole === reviewer);
+        });
+        fireEvent.click(
+          within(folder).getByRole("button", { name: `Collapse shared project ${other.name}` }),
+        );
+        expect(
+          within(folder).getByRole("button", { name: `Expand shared project ${other.name}` }),
+        ).toHaveAttribute("aria-expanded", "false");
+        await waitFor(() =>
+          expect(!!folder.querySelector(runningMarker)).toBe(runningRole === reviewer),
+        );
+        folder = await expandFolder();
+      };
+      await checkCollapsedMarker(reviewer);
+      await checkCollapsedMarker(lead);
+    }
+    remount();
+    folder =
+      scope === "shared"
+        ? (await screen.findByTitle(`Shared project: ${other.name}`)).closest("section")!
+        : (await screen.findByRole("button", { name: namesake.name })).closest("section")!;
+    fireEvent.click(screen.getByText("Open pin controls", { selector: "button" }));
+    team = within(screen.getByRole("list", { name: "Team members" }));
+    expect(await team.findByLabelText("Pin Lead", { selector: "button" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(team.getByLabelText("Pin Reviewer", { selector: "button" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await within(folder).findByText("Reviewer session");
+    expect(
+      within(folder).getByRole("button", {
+        name: scope === "shared" ? `Collapse shared project ${other.name}` : namesake.name,
+      }),
+    ).toHaveAttribute("aria-expanded", "true");
+    expect(within(folder).queryByText("Lead session")).toBeNull();
+    act(() =>
+      client.setQueryData(factoryKeys.identities(projectId), {
+        data: roster.map((member) =>
+          member.id === reviewer.id
+            ? {
+                ...member,
+                retired: { retired_at: 2, reason: "Retired" },
+              }
+            : member,
+        ),
+        next_cursor: null,
+      }),
+    );
+    await waitFor(() => expect(within(folder).queryByText("Reviewer session")).toBeNull());
+    act(() =>
+      client.setQueryData(factoryKeys.identities(projectId), { data: roster, next_cursor: null }),
+    );
+    await within(folder).findByText("Reviewer session");
+    act(() =>
+      client.setQueryData(factoryKeys.identities(projectId), { data: [lead], next_cursor: null }),
+    );
+    await waitFor(() => expect(within(folder).queryByText("Reviewer session")).toBeNull());
+  },
+);
+
+it.each(["shared", "owned"] as const)(
+  "updates off-window %s role summaries, including failed ones, through the existing session watch",
   async (scope) => {
     vi.stubGlobal("WebSocket", SidebarSocket);
     const { other, namesake, mine, sharing } = renderSharedProjects("all", true, true);
@@ -411,6 +640,46 @@ it.each(["shared", "owned"] as const)(
     expect(client.getQueryState(rosterKey)?.dataUpdatedAt).toBe(1);
     expect(rosterPatches).toBe(2);
     unsubscribe();
+    // A failed role stays listed through later snapshot frames, then hides once it recovers.
+    const failedRow = { ...row, status: "failed" };
+    act(() => socket.emit({ type: "changed", items: [failedRow] }));
+    const failed = await within(folder).findByText(row.title);
+    expect(
+      within(failed.closest("li")!).getByLabelText("Latest message is an error"),
+    ).toBeVisible();
+    act(() => {
+      for (const watch of socket.sent) {
+        socket.emit({
+          type: "snapshot",
+          items: watch.session_ids.includes(row.id) ? [failedRow] : [],
+        });
+      }
+    });
+    expect(within(folder).getByText(row.title)).toBeVisible();
+    act(() => socket.emit({ type: "changed", items: [row] }));
+    await waitFor(() => expect(within(folder).queryByText(row.title)).toBeNull());
+    expect(socket.sent).toHaveLength(watchMessageCount);
+    // A disconnected session also reports a failed status, but it isn't listed as a failure.
+    act(() =>
+      socket.emit({
+        type: "changed",
+        items: [{ ...failedRow, labels: { "omnigent.latest_activity_error": "disconnected" } }],
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        client
+          .getQueryData<{ data: ProjectIdentity[] }>(rosterKey)
+          ?.data.find((role) => role.active_session?.id === row.id)?.active_session?.state,
+      ).toBe("failed"),
+    );
+    await act(async () => {});
+    expect(within(folder).queryByText(row.title)).toBeNull();
+    const summary = () => client.getQueryData<IdentityPage>(rosterKey)?.data[0].active_session;
+    act(() => socket.emit({ type: "removed", ids: ["unrelated-session"] }));
+    expect(summary()?.id).toBe(row.id);
+    act(() => socket.emit({ type: "removed", ids: [row.id] }));
+    expect(summary()).toBeNull();
     expect(sharing.requests.some((path) => path.startsWith(`/v1/sessions/${row.id}`))).toBe(false);
     expect(
       sharing.requests.filter((path) => path.startsWith(`/v1/projects/${projectId}/identities?`)),
@@ -424,6 +693,70 @@ it.each(["shared", "owned"] as const)(
     expect(SidebarSocket.instances).toHaveLength(1);
   },
 );
+
+it("reserves roster watches across two folders within the shared 500-id cap", async () => {
+  vi.stubGlobal("WebSocket", SidebarSocket);
+  const { other, namesake, mine, sharing } = renderSharedProjects("all", true, true);
+  const role = (id: string) => ({
+    id: "orchestrator",
+    name: "Lead",
+    is_lead: true,
+    active_session_id: id,
+    active_session: {
+      id,
+      title: id,
+      state: "idle",
+      pending_elicitations_count: 0,
+      blocked_on: null,
+      updated_at: 1,
+    },
+  });
+  sharing.identities = [role("shared-roster")];
+  sharing.ownedIdentities = [role("owned-roster")];
+  sharing.ownedFactory = true;
+  // Filed rows past the cap: a folder mounts only its first page, while Shared with me
+  // mounts every row under the test setup's pass-through virtualizer.
+  sharing.loadedOwnedSessions = Array.from({ length: 600 }, (_, index) =>
+    wireListRow(`owned-${index}`, {
+      owner: mine.owner,
+      project_id: namesake.id,
+      labels: index === 0 ? { "omnigent.project_identity_id": "engineer" } : {},
+      parent_session_id: index === 1 ? "owned-roster" : null,
+    }),
+  );
+  sharing.ownedProjectSessions = sharing.loadedOwnedSessions;
+  await screen.findByTitle(`Shared project: ${other.name}`);
+  await act(() => client.invalidateQueries({ queryKey: ["conversations"] }));
+  fireEvent.click(screen.getByRole("button", { name: `Expand shared project ${other.name}` }));
+  const ownedHeader = screen.getByRole("button", { name: namesake.name });
+  fireEvent.click(ownedHeader.querySelector("[data-section-toggle]")!);
+  await waitFor(() => expect(SidebarSocket.instances).toHaveLength(1));
+  const socket = SidebarSocket.instances[0];
+  act(() => socket.open());
+  await waitFor(() => {
+    expect(socket.sent.at(-1)?.session_ids).toContain("shared-roster");
+    expect(socket.sent.at(-1)?.session_ids).toContain("owned-roster");
+  });
+  expect(socket.sent.at(-1)?.session_ids).toHaveLength(500);
+  for (const message of socket.sent) expect(message.session_ids.length).toBeLessThanOrEqual(500);
+  const sharedKey = factoryKeys.identities(other.id);
+  const ownedKey = factoryKeys.identities(namesake.id);
+  const sharedRoster = client.getQueryData<IdentityPage>(sharedKey);
+  act(() =>
+    socket.emit({ type: "changed", items: [{ id: "owned-roster", title: "Updated lead" }] }),
+  );
+  expect(client.getQueryData<IdentityPage>(ownedKey)?.data[0].active_session?.title).toBe(
+    "Updated lead",
+  );
+  expect(client.getQueryData(sharedKey)).toBe(sharedRoster);
+  act(() => socket.emit({ type: "removed", ids: ["shared-roster"] }));
+  expect(client.getQueryData<IdentityPage>(sharedKey)?.data[0].active_session).toBeNull();
+  expect(client.getQueryData<IdentityPage>(ownedKey)?.data[0].active_session?.id).toBe(
+    "owned-roster",
+  );
+  act(() => socket.emit({ type: "removed", ids: ["owned-roster"] }));
+  expect(client.getQueryData<IdentityPage>(ownedKey)?.data[0].active_session).toBeNull();
+});
 
 it.each([false, true])(
   "does not probe ordinary owned folders after expansion, Expand all or a cold remount (factory: %s)",
@@ -505,10 +838,20 @@ it("shows a retryable roster failure instead of an empty shared folder", async (
   expect(sharing.identityRequests).toHaveLength(2);
 });
 
-it.each([false, true, "legacy"] as const)(
-  "shows awaiting Factory roles without extra indent (folder: %s)",
-  async (folder) => {
-    const { namesake, mine, sharing } = renderSharedProjects("all", true);
+it.each(
+  ([false, true, "legacy"] as const).flatMap((folder) =>
+    (folder ? [false, true] : [false]).map((showHarness) => ({ folder, showHarness })),
+  ),
+)(
+  "flattens Factory role families and aligns titles (folder: $folder, Harness: $showHarness)",
+  async ({ folder, showHarness }) => {
+    const { namesake, own, mine, sharing } = renderSharedProjects(
+      "all",
+      true,
+      false,
+      undefined,
+      showHarness,
+    );
     const projectId = folder ? namesake.id : "f".repeat(32);
     sharing.ownedRoleProjectId = projectId;
     sharing.ownedFactory = true;
@@ -533,6 +876,11 @@ it.each([false, true, "legacy"] as const)(
     sharing.loadedOwnedSessions = folder
       ? [lead, ordinary, idle, child]
       : [lead, waiting, ordinary, idle, child];
+    const otherProjectSession = wireListRow("other-project-session", {
+      owner: mine.owner,
+      project_id: own.id,
+    });
+    if (folder) sharing.loadedOwnedSessions.push(otherProjectSession);
     sharing.ownedProjectSessions = [lead, waiting, ordinary, idle, child];
     sharing.ownedIdentities = [lead, waiting, idle].map((row) => ({
       id: row.id === "lead" ? "orchestrator" : row.id,
@@ -559,7 +907,14 @@ it.each([false, true, "legacy"] as const)(
       );
     await waitFor(() => expect(screen.queryByText(idle.title!)).toBeNull());
     const ordinaryRow = (await screen.findByText(ordinary.title!)).closest("li")!;
+    if (folder) {
+      const ordinaryHeader = screen.getByRole("button", { name: own.name });
+      fireEvent.click(ordinaryHeader.querySelector("[data-section-toggle]")!);
+      await screen.findByText(otherProjectSession.title!);
+    }
     await screen.findByRole("link", { name: new RegExp(waiting.title!) });
+    if (!folder)
+      await waitFor(() => expect(screen.getAllByTestId("factory-avatar")).toHaveLength(2));
     for (const session of [lead, waiting]) {
       const link = screen.getByRole("link", { name: new RegExp(session.title!) });
       expect(link).toHaveAttribute("href", `/c/${session.id}`);
@@ -567,6 +922,38 @@ it.each([false, true, "legacy"] as const)(
       expect(row).not.toHaveAttribute("data-sibling-session");
       expect(row.className).toBe(ordinaryRow.className);
       expect(row.parentElement).toBe(ordinaryRow.parentElement);
+      if (folder) {
+        const ordinaryLink = within(ordinaryRow).getByRole("link");
+        const otherProjectLink = screen.getByRole("link", {
+          name: new RegExp(otherProjectSession.title!),
+        });
+        expect(link.classList.contains("pl-8")).toBe(ordinaryLink.classList.contains("pl-8"));
+        expect(link.classList.contains("pl-8")).toBe(otherProjectLink.classList.contains("pl-8"));
+        expect(row.parentElement!.classList.contains("pl-6")).toBe(showHarness);
+        expect(otherProjectLink.closest("ul")).toHaveClass("pl-6");
+        expect(link).toHaveClass("px-2");
+        expect(ordinaryLink).toHaveClass("px-2");
+        const avatar = within(link).getByTestId("factory-avatar");
+        expect(avatar).toBeVisible();
+        expect(within(ordinaryLink).queryByTestId("session-row-harness") !== null).toBe(
+          showHarness,
+        );
+        expect(within(otherProjectLink).queryByTestId("session-row-harness") !== null).toBe(
+          showHarness,
+        );
+        expect(link).toHaveClass("items-center");
+        expect(avatar.parentElement).toHaveClass("size-4");
+        expect(avatar.parentElement).not.toHaveClass("absolute", "-left-6");
+        if (showHarness) {
+          expect(avatar.parentElement!.className).toBe(
+            within(ordinaryLink).getByTestId("session-row-harness").parentElement!.className,
+          );
+        } else {
+          expect(ordinaryLink).toHaveClass("flex-col", "justify-center");
+        }
+      } else {
+        expect(within(link).getByTestId("factory-avatar")).toBeVisible();
+      }
     }
     expect(
       within(screen.getByText(waiting.title!).closest("li")!).getByText("Needs response"),
@@ -643,6 +1030,9 @@ it.each([true, false])(
     sharing.identityWait = new Promise<void>((resolve) => {
       release = resolve;
     });
+    const settingsReads = () =>
+      sharing.requests.filter((path) => path === `/v1/projects/${other.id}/factory`).length;
+    const settingsReadsBeforeExpansion = settingsReads();
     const toggle = screen.getByRole("button", { name: `Expand shared project ${other.name}` });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(sharing.identityRequests).toEqual([]);
@@ -662,21 +1052,23 @@ it.each([true, false])(
       const lead = await within(folder).findByRole("link", { name: /Team lead/ });
       expect(within(folder).getAllByText("Team approval")).toHaveLength(1);
       expect(lead).toHaveAttribute("href", "/c/lead");
+      expect(within(lead).getByTestId("factory-avatar")).toBeVisible();
       for (const id of ["approval", "question"]) {
         const row = within(folder).getByText(`Team ${id}`).closest("li")!;
         expect(within(row).getByText("Needs response")).toBeVisible();
         expect(within(row).getByRole("link")).toHaveAttribute("href", `/c/${id}`);
+        expect(within(row).getByTestId("factory-avatar")).toBeVisible();
         expect(row).not.toHaveAttribute("data-sibling-session");
       }
       expect(within(folder).queryByText("Team idle")).toBeNull();
       expect(within(folder).queryByText("Team blocked-idle")).toBeNull();
       expect(within(folder).queryByText("Team retired")).toBeNull();
-      // Both folders use the same indented session-list container.
+      // Ordinary projects retain their indentation; Factory rows start at the Lead's avatar.
       fireEvent.click(
         screen.getByRole("button", { name: own.name }).querySelector("[data-section-toggle]")!,
       );
       const ownedFolder = screen.getByRole("button", { name: own.name }).closest("section")!;
-      expect(lead.closest("ul")).toHaveClass("pl-6");
+      expect(lead.closest("ul")).not.toHaveClass("pl-6");
       await waitFor(() => expect(ownedFolder.querySelector(".pl-6")).not.toBeNull());
     } else {
       await within(folder).findByText("Loaded awaiting role");
@@ -684,6 +1076,8 @@ it.each([true, false])(
     }
     const awaitingRow = within(folder).getByText("Loaded awaiting role").closest("li")!;
     expect(within(awaitingRow).getByText("Needs response")).toBeVisible();
+    expect(within(awaitingRow).getByTestId("factory-avatar")).toBeVisible();
+    expect(settingsReads()).toBe(settingsReadsBeforeExpansion);
     expect(within(awaitingRow).getByRole("link")).toHaveAttribute("href", "/c/newly-awaiting");
     expect(within(folder).queryByText("Loaded resolved role")).toBeNull();
     expect(within(folder).queryByText("Team resolved")).toBeNull();
@@ -1140,7 +1534,7 @@ it.each(["rename", "delete", "create"] as const)(
       permission_level: 4,
       created_at: 1,
       updated_at: 1,
-      labels: { omni_project: project.name } as Record<string, string>,
+      labels: {},
     }));
     vi.stubGlobal(
       "fetch",
@@ -1182,7 +1576,6 @@ it.each(["rename", "delete", "create"] as const)(
         } else if (session && init?.method === "PATCH") {
           const patch = JSON.parse(String(init.body));
           const labels = { ...session.labels, ...patch.labels };
-          if (labels.omni_project === "") delete labels.omni_project;
           Object.assign(session, patch, { labels });
           body = session;
         } else if (url.pathname === "/v1/sessions") {
@@ -1192,7 +1585,9 @@ it.each(["rename", "delete", "create"] as const)(
           } else {
             const name = url.searchParams.get("project");
             body = {
-              data: sessions.filter((s) => s.labels.omni_project === name),
+              data: sessions.filter(
+                (s) => s.project_id === projects.find((p) => p.name === name)?.id,
+              ),
               has_more: false,
             };
           }
@@ -1302,7 +1697,6 @@ it.each(["rename", "delete", "create"] as const)(
         expect(screen.queryByRole("dialog", { name: "Rename project" })).toBeNull(),
       );
       expect(current.name).toBe("Renamed");
-      expect(sessions[0].labels.omni_project).toBeUndefined();
       expect(sessions[0].project_id).toBe(current.id);
     } else {
       const dialog = await screen.findByRole("dialog", { name: "Delete project?" });
@@ -1316,7 +1710,56 @@ it.each(["rename", "delete", "create"] as const)(
     expect(sessions[1]).toMatchObject({
       project_id: namesake.id,
       archived: false,
-      labels: { omni_project: "Old" },
+      labels: {},
     });
   },
 );
+
+it("walks hidden role and worker pages on one folder click", async () => {
+  const { namesake, mine, sharing } = renderSharedProjects("all", true);
+  sharing.ownedFactory = true;
+  const idle = wireListRow("hidden-role", {
+    project_id: namesake.id,
+    owner: mine.owner,
+    labels: { "omnigent.project_identity_id": "reviewer" },
+  });
+  const worker = wireListRow("hidden-worker", {
+    project_id: namesake.id,
+    owner: mine.owner,
+    parent_session_id: idle.id,
+  });
+  sharing.ownedIdentities = [{ id: "reviewer", name: "Reviewer", active_session_id: idle.id }];
+  const first = Array.from({ length: 5 }, (_, index) =>
+    wireListRow(`visible-${index}`, {
+      project_id: namesake.id,
+      owner: mine.owner,
+      updated_at: 100 - index,
+    }),
+  );
+  const tail = wireListRow("visible-tail", {
+    project_id: namesake.id,
+    owner: mine.owner,
+    updated_at: 1,
+  });
+  sharing.ownedProjectPages = {
+    first: { data: first, has_more: true, last_id: "hidden-page" },
+    "hidden-page": { data: [idle, worker], has_more: true, last_id: "last-page" },
+    "last-page": { data: [tail], has_more: false, last_id: null },
+  };
+  await screen.findByText(mine.title);
+  act(() => {
+    client.setQueryData(factoryKeys.settings(namesake.id), { enabled: true });
+    client.setQueryData(factoryKeys.identities(namesake.id), { data: sharing.ownedIdentities });
+  });
+  const header = await screen.findByRole("button", { name: namesake.name });
+  fireEvent.click(header.querySelector("[data-section-toggle]")!);
+  const folder = within(header.closest("section")!);
+  await folder.findByText(first[4].title!);
+  expect(sharing.sessionRequests.filter((path) => path.includes("after="))).toHaveLength(0);
+  fireEvent.click(folder.getByTestId("project-show-more"));
+  await waitFor(() => expect(folder.queryByTestId("project-show-more")).toBeNull());
+  expect(sharing.sessionRequests.filter((path) => path.includes("after="))).toHaveLength(2);
+  expect(folder.queryByText(idle.title!)).toBeNull();
+  expect(folder.queryByText(worker.title!)).toBeNull();
+  expect(folder.getByText(tail.title!)).toBeVisible();
+});

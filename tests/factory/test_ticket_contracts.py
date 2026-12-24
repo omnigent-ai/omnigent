@@ -1,4 +1,4 @@
-"""Ticket privacy, wait/session interpretation and bounded database work."""
+"""Guards ticket privacy, option scanning, wait interpretation and bounded database work."""
 
 import contextlib
 import threading
@@ -842,7 +842,7 @@ def test_redacted_ask_boundaries(service: Any, db_uri: str, source: str) -> None
             title="Repeated ask",
             labels=[{"key": "needs-human", "value": secret + "?"}],
         )
-        for suffix in ("", "B", "B"):
+        for suffix, options in (("", None), ("B", None), ("B", ["Ship", "Hold"])):
             previous = filed["ask"]["position"]
             filed = tickets.update_ticket(
                 factory,
@@ -850,9 +850,12 @@ def test_redacted_ask_boundaries(service: Any, db_uri: str, source: str) -> None
                 filed["id"],
                 add_labels=[{"key": "needs-human", "value": secret + suffix + "?"}],
                 comment="@peer please review.",
+                ask_options=options,
             )
             assert filed["ask"]["responders"] == [peer]
             assert filed["ask"]["position"] > previous
+            # A refresh whose label redacts to the same stored value still takes choices.
+            assert filed["ask"].get("options", []) == (options or [])
         previous = filed["ask"]["position"]
         filed = tickets.update_ticket(
             factory,
@@ -1781,3 +1784,67 @@ def test_card_agent_interpretation(
     assert agent["state"] == expected and agent["can_respond"] is respond
     assert agent["name"] == "Builder" and agent["last_update"] == now - 60
     assert agent["redacted"] is False
+
+
+@pytest.mark.parametrize(
+    "options, expected",
+    [
+        (["Use token=example", "Other"], ["Use token=[REDACTED]", "Other"]),
+        (["token=first", "token=second"], None),
+        (["x " * 54 + "token=x", "Other"], None),
+    ],
+)
+def test_ask_options_are_scanned_and_revalidated(
+    service: Any, db_uri: str, options: list[str], expected: list[str] | None
+) -> None:
+    factory, owner = service
+    session = uuid.uuid4().hex
+    SqlAlchemyConversationStore(db_uri).create_conversation(
+        conversation_id=session, project_id=owner.project.id
+    )
+    agent = replace(owner, source_session_id=session)
+    filed = tickets.create_ticket(factory, owner, title="Choose wording")
+    arguments = {
+        "add_labels": [{"key": "needs-human", "value": "Choose wording"}],
+        "comment": "Which wording?",
+        "ask_options": options,
+    }
+    if expected is None:
+        with pytest.raises(OmnigentError) as error:
+            tickets.update_ticket(factory, agent, filed["id"], **arguments)
+        assert error.value.code == ErrorCode.INVALID_INPUT
+        assert tickets.get_ticket(factory, owner, filed["id"]) == filed
+    else:
+        raised = tickets.update_ticket(factory, agent, filed["id"], **arguments)
+        assert raised["ask"]["options"] == expected
+        event = tickets.list_events(factory, owner, filed["id"])["data"][-1]
+        assert event["payload"]["redacted"] == [
+            {"field": "ask_options:0", "rules": ["labeled_secret"]}
+        ]
+        assert "token=example" not in repr(event)
+
+
+def test_ask_options_are_accepted_and_advertised(service: Any) -> None:
+    from omnigent.factory.tools import FactoryTools, parse_tool_arguments
+    from omnigent.planes.api import TicketUpdateRequest
+
+    factory, _ = service
+    arguments = {"ticket_id": "a" * 32, "ask_options": ["First", "Second"]}
+    parsed = parse_tool_arguments("ticket_update", arguments)
+    assert parsed is not None and parsed.ask_options == ["First", "Second"]
+    request = TicketUpdateRequest(
+        workspace_id=0,
+        project_id="b" * 32,
+        actor={"session_id": "c" * 32, "user_id": None, "agent_identity_id": None},
+        **parsed.model_dump(),
+    )
+    assert TicketUpdateRequest.model_validate_json(request.model_dump_json()).ask_options == [
+        "First",
+        "Second",
+    ]
+    tool = next(tool for tool in FactoryTools(factory).tools() if tool["name"] == "ticket_update")
+    assert "ask_options" in tool["inputSchema"]["properties"]
+    assert (
+        "Pass one-line choices without @ in ask_options; keep them readable in the question too."
+        in tool["description"]
+    )

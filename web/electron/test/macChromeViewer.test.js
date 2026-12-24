@@ -33,6 +33,9 @@ function fakeChrome() {
   let onClose = () => {};
   const sessionsByTarget = new Map();
   const titles = { [TAB_A]: "Page A", [TAB_B]: "Page B" };
+  // A tab's address, when not its own `https://<id>.example/`, and what Runtime.evaluate answers.
+  const urls = {};
+  const page = { evaluate: null };
   const transport = {
     send(text) {
       const message = JSON.parse(text);
@@ -98,7 +101,9 @@ function fakeChrome() {
         const target = [...sessionsByTarget].find(([, session]) => session === sessionId)?.[0];
         return {
           currentIndex: 0,
-          entries: [{ id: 1, url: `https://${target}.example/`, title: titles[target] }],
+          entries: [
+            { id: 1, url: urls[target] ?? `https://${target}.example/`, title: titles[target] },
+          ],
         };
       }
       case "Page.getLayoutMetrics":
@@ -109,6 +114,8 @@ function fakeChrome() {
         };
       case "Page.captureScreenshot":
         return { data: JPEG };
+      case "Runtime.evaluate":
+        return { result: { value: page.evaluate } };
       default:
         return {};
     }
@@ -116,6 +123,8 @@ function fakeChrome() {
   return {
     connection: new CdpConnection(transport),
     commands,
+    urls,
+    page,
     sent: (method) => commands.filter((command) => command.method === method),
     sessionOf: (targetId) => sessionsByTarget.get(targetId),
     event: (method, params, sessionId) =>
@@ -176,6 +185,17 @@ function fakePort() {
   return port;
 }
 
+const until = async (check, ms = 2000) => {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error("timed out");
+    // oxlint-disable-next-line no-await-in-loop -- polls the viewer's own timer
+    await new Promise((resolve) => {
+      setTimeout(resolve, 5);
+    });
+  }
+};
+
 const settle = async (rounds = 8) => {
   for (let round = 0; round < rounds; round += 1) {
     // oxlint-disable-next-line no-await-in-loop -- each round lets one hop of replies land
@@ -185,7 +205,14 @@ const settle = async (rounds = 8) => {
   }
 };
 
-async function attached({ tabs = fakeTabs(), now, viewport, chrome = fakeChrome() } = {}) {
+async function attached({
+  tabs = fakeTabs(),
+  now,
+  viewport,
+  chrome = fakeChrome(),
+  openOktaVerify,
+  wallPollMs,
+} = {}) {
   const port = fakePort();
   const viewer = await attachMacChromeViewer({
     connection: chrome.connection,
@@ -194,6 +221,8 @@ async function attached({ tabs = fakeTabs(), now, viewport, chrome = fakeChrome(
     port,
     ...(now && { now }),
     ...(viewport && { viewport }),
+    ...(openOktaVerify && { openOktaVerify }),
+    ...(wallPollMs && { wallPollMs }),
   });
   await settle();
   return { chrome, port, tabs, viewer };
@@ -842,6 +871,68 @@ describe("macChromeViewer notices", () => {
       assert.equal(notices().length - before, more, frameId);
     }
     assert.equal(notices()[0], "The page tried to download a file; the desktop blocked it.");
+  });
+});
+
+describe("macChromeViewer sign-ins it can't finish in the picture", () => {
+  const notices = (port) =>
+    port
+      .json()
+      .filter((message) => message.type === "notice")
+      .map((message) => message.message);
+
+  it("hands the shown page's Okta Verify link to this Mac, and no other link", async () => {
+    const asked = [];
+    const { chrome, port, viewer } = await attached({
+      openOktaVerify: async (url) => {
+        asked.push(url);
+        return "opened";
+      },
+    });
+    const session = chrome.sessionOf(TAB_A);
+    const link = "com-okta-authenticator:/deviceChallenge?challengeRequest=abc";
+    for (const url of ["zoommtg://zoom.us/join", "https://example.com/next", link]) {
+      chrome.event(
+        "Page.frameRequestedNavigation",
+        { url, reason: "initialFrameNavigation" },
+        session,
+      );
+    }
+    await settle();
+    assert.deepEqual(asked, [link]);
+    assert.deepEqual(notices(port), ["Opening Okta Verify on this Mac…"]);
+    viewer.close();
+  });
+
+  it("tells the pane when an Okta page refuses this Chrome profile, and when it stops", async () => {
+    const chrome = fakeChrome();
+    chrome.urls[TAB_A] = "https://example.okta.com/oauth2/v1/authorize?x=1";
+    chrome.page.evaluate = "managed_profile";
+    const { port, viewer } = await attached({ chrome, wallPollMs: 5 });
+    const walls = () => port.json().filter((message) => message.type === "sign_in_wall");
+    await until(() => walls().length === 1);
+    chrome.page.evaluate = null;
+    await until(() => walls().length === 2);
+    assert.deepEqual(
+      walls().map((message) => message.reason),
+      ["managed_profile", null],
+    );
+    const [evaluate] = chrome.sent("Runtime.evaluate");
+    assert.equal(evaluate.params.returnByValue, true);
+    viewer.close();
+  });
+
+  it("never reads a page off the walls' sites", async () => {
+    const { chrome, port, viewer } = await attached({ wallPollMs: 5 });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
+    assert.deepEqual(chrome.sent("Runtime.evaluate"), []);
+    assert.deepEqual(
+      port.json().filter((message) => message.type === "sign_in_wall"),
+      [],
+    );
+    viewer.close();
   });
 });
 

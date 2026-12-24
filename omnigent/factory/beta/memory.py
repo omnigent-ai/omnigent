@@ -30,6 +30,18 @@ from omnigent.factory.beta.store import (
 )
 from omnigent.factory.identity_store import api_identity_id
 from omnigent.factory.instructions import fenced_data
+from omnigent.factory.memory_layout import (
+    PROJECT_MEMORY_ENTRY_CONVENTIONS as PROJECT_MEMORY_ENTRY_CONVENTIONS,
+)
+from omnigent.factory.memory_layout import (
+    PROJECT_MEMORY_FOLDERS as PROJECT_MEMORY_FOLDERS,
+)
+from omnigent.factory.memory_layout import (
+    PROJECT_MEMORY_LAYOUT as PROJECT_MEMORY_LAYOUT,
+)
+from omnigent.factory.memory_layout import (
+    PROJECT_MEMORY_LAYOUT_HELP as PROJECT_MEMORY_LAYOUT_HELP,
+)
 
 if TYPE_CHECKING:
     from omnigent.entities import Project

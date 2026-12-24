@@ -125,6 +125,11 @@ export function FactoryProjectAutomations({
         <h2 ref={heading} tabIndex={-1} className="mr-auto text-base font-medium outline-none">
           Automations
         </h2>
+        {owner && (
+          <Button variant="outline" size="sm" onClick={() => setCreating(true)}>
+            New automation
+          </Button>
+        )}
         <Button size="icon-sm" variant="ghost" aria-label="Close automations" onClick={onClose}>
           <XIcon className="size-4" />
         </Button>
@@ -157,11 +162,6 @@ export function FactoryProjectAutomations({
                   <p className="text-muted-foreground">
                     No automations are filed in this project yet.
                   </p>
-                  {owner && (
-                    <Button variant="outline" size="sm" onClick={() => setCreating(true)}>
-                      New automation
-                    </Button>
-                  )}
                 </div>
               )
             )}

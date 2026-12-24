@@ -28,6 +28,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harnesses.antigravity_native.credentials import databricks_token_source
 from omnigent.inner.credential_proxy import DatabricksProfileTokenProvider
 from omnigent.models.databricks_model_discovery import discover_databricks_gemini_models
+from omnigent.models.model_fallbacks import AGY_GOOGLE_PREVIEW_MODELS
 from omnigent.onboarding.gemini_gateway import GEMINI_BASE_URL_ENV
 from omnigent.util.uvicorn_server import NoSignalServer
 
@@ -56,6 +57,25 @@ def _model_key(model: str) -> str:
     )
 
 
+_PREVIEW_NAMES = {
+    name.removesuffix("-preview"): name for name in AGY_GOOGLE_PREVIEW_MODELS.model_ids
+}
+
+
+def agy_model_names(models: Iterable[str]) -> list[str]:
+    """Google's names for the served Gemini models: agy runs its tool loop only for
+    ids it knows (``system.ai.gemini-3-8-flash`` -> ``gemini-3.8-flash``)."""
+    names: list[str] = []
+    for model in models:
+        if "gemini-" not in model or "-image" in model:
+            continue
+        name = re.sub(r"(?<=\d)-(?=\d)", ".", model.split(".")[-1].removeprefix("databricks-"))
+        name = _PREVIEW_NAMES.get(name, name)
+        if name not in names:
+            names.append(name)
+    return names
+
+
 def resolve_model(model: str, available: Iterable[str]) -> str:
     """Match agy's spelling to the same served version, never another model."""
     matches = [candidate for candidate in available if _model_key(candidate) == _model_key(model)]
@@ -80,7 +100,13 @@ class GeminiDatabricksGateway:
         self.app = Starlette(routes=[Route("/{path:path}", self.forward, methods=["POST"])])
 
     async def forward(self, request: Request) -> JSONResponse | StreamingResponse:
-        if not hmac.compare_digest(request.headers.get("x-goog-api-key", ""), self.key):
+        # agy's Enterprise Gateway mode sends a Bearer token; its Gemini API route
+        # sends x-goog-api-key.
+        presented = request.headers.get("x-goog-api-key", "")
+        bearer = request.headers.get("authorization", "")
+        if not presented and bearer.lower().startswith("bearer "):
+            presented = bearer[len("bearer ") :]
+        if not hmac.compare_digest(presented.encode(), self.key.encode()):
             return JSONResponse({"error": {"message": "Invalid gateway session key"}}, 401)
         match = _GENERATE_PATH.fullmatch(request.url.path)
         if match is None:
@@ -157,10 +183,18 @@ async def run(profile: str, argv: list[str]) -> int:
                     **{
                         key: value
                         for key, value in os.environ.items()
-                        if not key.startswith(("DATABRICKS_", "OMNIGENT_DATABRICKS_"))
+                        if not key.startswith(
+                            ("DATABRICKS_", "OMNIGENT_DATABRICKS_", "AGY_LLM_GATEWAY_")
+                        )
                     },
                     "GEMINI_API_KEY": gateway.key,
                     GEMINI_BASE_URL_ENV: f"http://127.0.0.1:{port}",
+                    # Newer agy releases ignore GEMINI_API_KEY and ask for a Google login
+                    # unless these variables select their Enterprise Gateway mode.
+                    "AGY_LLM_GATEWAY_URL": f"http://127.0.0.1:{port}",
+                    "AGY_LLM_GATEWAY_API_KEY": gateway.key,
+                    "AGY_LLM_GATEWAY_WIRE_PROTOCOL": "genai",
+                    "AGY_LLM_GATEWAY_MODELS": ",".join(agy_model_names(models)),
                 }
                 env.pop(PROFILE_ENV, None)
                 child = await asyncio.create_subprocess_exec(*argv, env=env)

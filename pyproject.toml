@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "omnigent"
 # Keep in sync with omnigent/version.py's VERSION constant.
-version = "0.27.0.dev0"
+version = "0.28.0.dev0"
 description = "Omnigent: declarative agent authoring and runtime framework"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -26,8 +26,8 @@ dependencies = [
     # one version, so a published `omnigent==X` must resolve the SDK wheels
     # built alongside it (release-omnigent.yml verifies these pins match the
     # release tag). Local/editable installs still resolve via tool.uv.sources.
-    "omnigent-client==0.27.0.dev0",
-    "omnigent-ui-sdk==0.27.0.dev0",
+    "omnigent-client==0.28.0.dev0",
+    "omnigent-ui-sdk==0.28.0.dev0",
     # Merged from omnigent + omnigent.
     "pyyaml>=6.0,<7",
     # OpenClaw stores its wrapped acpx registry as JSON5.
@@ -51,8 +51,6 @@ dependencies = [
     # bytes; pin below 15 until upstream fixes the regression (see issue #1514).
     "websockets>=10.4,<15",
     "httpx>=0.27,<1",
-    # HTTP/2 framing for egress L7 inspection (omnigent/inner/egress/http2.py).
-    "h2>=4.0,<5",
     "ftfy>=6.0",
     # Portable zombie-aware PID liveness checks for the host daemon
     # lifecycle (omnigent/host/local_server.py).
@@ -164,7 +162,9 @@ cockroachdb = [
 # `all` carries dependencies moved out of the default install that internal
 # CI / dev workflows still exercise.
 all = [
+    "databricks-sdk>=0.159",
     "databricks-sdk[sandbox]>=0.153,<1",
+    "h2>=4.0,<5",
     "opentelemetry-sdk>=1.20,<2",
     "opentelemetry-exporter-otlp-proto-grpc>=1.20,<2",
     "opentelemetry-exporter-otlp-proto-http>=1.20,<2",
@@ -185,6 +185,11 @@ kms = ["boto3>=1.30,<2", "botocore>=1.30,<2"]
 # lazily, so only users of this backend need the extra.
 s3 = ["boto3>=1.30,<2", "botocore>=1.30,<2"]
 vertex = ["google-auth>=2.0,<3"]
+# The local linux_bwrap and darwin_seatbelt sandboxes. h2 lets their egress proxy
+# inspect HTTP/2, including gRPC rules (omnigent/inner/egress/http2.py); without it the
+# proxy offers HTTP/1.1 and refuses HTTP/2.
+linux-bwrap = ["h2>=4.0,<5"]
+darwin-seatbelt = ["h2>=4.0,<5"]
 # Modal sandbox launcher (`omnigent sandbox --provider modal`). The
 # launcher module ships in the base package and imports the SDK lazily,
 # so only users of the provider need this extra.
@@ -320,7 +325,7 @@ webrouter = ["webrouter>=0.17,<1"]
 # (`omnigent-client`, `omnigent-ui-sdk`) and the sub-package's own
 # `[project].version` in `integrations/slack/pyproject.toml`.
 slack = [
-    "omnigent-slack==0.27.0.dev0",
+    "omnigent-slack==0.28.0.dev0",
 ]
 # PostgreSQL storage backend. The server builds a psycopg engine whenever
 # the database URI is Postgres (``OMNIGENT_DATABASE_URI=postgresql+psycopg://…``
@@ -331,9 +336,9 @@ slack = [
 # when the URI is Postgres but this driver is absent.
 postgres = ["psycopg[binary]>=3.1,<4"]
 databricks = [
-    # 0.153 is the first SDK with streaming Sandbox command execution; the
+    # 0.159 is the first SDK with native Sandbox file upload/download; the
     # `sandbox` extra adds the grpcio it runs over.
-    "databricks-sdk[sandbox]>=0.153,<1",
+    "databricks-sdk[sandbox]>=0.159,<1",
     "opentelemetry-distro>=0,<1",
     # Databricks uses a Postgres control plane (Lakebase); reuse the single
     # psycopg pin from the `postgres` extra so the two never drift.

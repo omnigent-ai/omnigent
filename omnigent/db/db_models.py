@@ -106,8 +106,11 @@ class Uuid16(TypeDecorator[str]):
     def result_processor(self, dialect: Dialect, coltype: Any) -> _ResultProcessorType[str]:
         # Runs once per row for every id column, so hand SQLAlchemy the converter
         # itself instead of its per-value wrapper around process_result_value.
-        del dialect, coltype
-        return id_bytes_to_hex
+        to_bytes = self.impl_instance.result_processor(dialect, coltype)
+        if to_bytes is None:  # the driver returns bytes: sqlite, pymysql, psycopg
+            return id_bytes_to_hex
+        # D1 returns blobs as base64 text, which its LargeBinary processor decodes.
+        return lambda value: id_bytes_to_hex(to_bytes(value))
 
 
 class OmnigentBase(DeclarativeBase):
@@ -890,8 +893,7 @@ class SqlConversationMetadata(OmnigentBase):
     # Why a running session's agent is parked on a terminal prompt; NULL = not parked.
     blocked_on: Mapped[str | None] = mapped_column(String(128), nullable=True)
     # First-class project membership. Relates to projects.id; no DB FK
-    # (Rule R032). NULL = unfiled. Coexists with the implicit ``omni_project``
-    # label via the store's dual-read until labels are consolidated.
+    # (Rule R032). NULL = unfiled.
     project_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
     # Independent peers share a stable ID; NULL means a standalone session.
     family_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
@@ -954,8 +956,7 @@ class SqlProject(OmnigentBase):
 
     A user-defined, owner-private container that groups sessions (see
     ``designs/PROJECTS_PRD.md``). A project row exists independently of its
-    member sessions, so it can be empty, renamed, and carry its own config —
-    the things the implicit ``omni_project`` label could not. Session
+    member sessions, so it can be empty, renamed, and carry its own config. Session
     membership lives on ``omnigent_conversation_metadata.project_id``, not
     here; there is no DB foreign key (Rule R032).
 
@@ -1644,6 +1645,16 @@ class SqlConversationItem(ConversationBase):
             "conversation_id",
             "response_id",
             "id",
+        ),
+        Index(
+            "ix_conversation_items_pending_status_position",
+            "workspace_id",
+            "conversation_id",
+            "response_id",
+            "status",
+            "position",
+            "id",
+            "created_at",
         ),
         # Latest-message previews scan one type per conversation ordered by
         # position DESC (list_latest_message_items_for_conversations). Ordering
