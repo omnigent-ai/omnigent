@@ -113,7 +113,21 @@ def _validate_priority_column(column: Mapping[str, Any]) -> None:
     _validate_writable_column(column)
     bind = op.get_bind()
     type_sql = column["type"].compile(dialect=bind.dialect).upper()
-    if bind.dialect.name == "mysql":
+    if bind.dialect.name == "cockroachdb":
+        # CockroachDB reflects INT2 and INT8 alike as SQLAlchemy Integer.
+        type_sql = (
+            bind.execute(
+                sa.text(
+                    "SELECT data_type FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() "
+                    "AND table_name = :table_name AND column_name = :column_name"
+                ),
+                {"table_name": _TABLE, "column_name": "priority"},
+            )
+            .scalar_one()
+            .upper()
+        )
+    elif bind.dialect.name == "mysql":
         # Older MySQL versions reflect the display width, which does not change storage.
         type_sql = re.sub(r"^SMALLINT\([0-9]+\)$", "SMALLINT", type_sql)
     elif bind.dialect.name == "cloudflare_d1":
