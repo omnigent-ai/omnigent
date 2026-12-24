@@ -5492,10 +5492,16 @@ class _FamilyConversationStore(_ConversationStore):
         ]
 
 
+def _family_app(conversation_store: _ConversationStore, **router_options: Any) -> FastAPI:
+    app = _sessions_app(conversation_store, **router_options)
+    app.state.feature_flags = FeatureFlags(frozenset({Feature.FAMILY_RELATIVE_FILE_READS}))
+    return app
+
+
 @pytest.fixture
 async def family_client(runner_globals_reset: None) -> AsyncIterator[httpx.AsyncClient]:
     del runner_globals_reset
-    transport = httpx.ASGITransport(app=_sessions_app(_FamilyConversationStore()))
+    transport = httpx.ASGITransport(app=_family_app(_FamilyConversationStore()))
     async with httpx.AsyncClient(transport=transport, base_url="http://server") as c:
         yield c
 
@@ -5657,7 +5663,7 @@ async def test_filesystem_family_scope_fails_closed_without_a_host_or_bounded_wo
     query: dict[str, str],
 ) -> None:
     del runner_globals_reset
-    app = _sessions_app(_FamilyConversationStore(**store_options))
+    app = _family_app(_FamilyConversationStore(**store_options))
     fake_runner = _FakeRunnerClient(payload=_fs_list_payload())
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
     async with httpx.AsyncClient(
@@ -5875,7 +5881,7 @@ async def test_filesystem_family_scope_reads_relative_paths_only_from_shared_mem
     permissions = _StubPermissionStore()
     for session_id in granted_ids:
         permissions.add_grant("alice@example.com", session_id, LEVEL_EDIT)
-    app = _sessions_app(
+    app = _family_app(
         _FamilyConversationStore(),
         auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
         permission_store=permissions,
@@ -5915,6 +5921,42 @@ async def test_filesystem_family_scope_reads_no_relative_path_past_the_member_li
 
     assert response.status_code == 404, response.text
     assert fake_runner.calls == []
+
+
+@pytest.mark.asyncio
+async def test_filesystem_family_scope_refuses_relative_paths_while_its_flag_is_off(
+    runner_globals_reset: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Off, a relative family read is refused before any family lookup or runner read."""
+    del runner_globals_reset
+    store = _FamilyConversationStore()
+    family_lookups: list[str] = []
+    get_session_family = store.get_session_family
+
+    def record_family_lookup(session_id: str, **options: Any) -> list[Conversation]:
+        family_lookups.append(session_id)
+        return get_session_family(session_id, **options)
+
+    monkeypatch.setattr(store, "get_session_family", record_family_lookup)
+    fake_runner = _family_relative_runner(_FAMILY_WORKER_ID)
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    files = f"/v1/sessions/{_FAMILY_SOURCE_ID}/resources/environments/default/filesystem"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_sessions_app(store)), base_url="http://server"
+    ) as client:
+        relative = await client.get(f"{files}/shot.png", params={"scope": "family"})
+        assert relative.status_code == 400, relative.text
+        assert family_lookups == []
+        assert fake_runner.calls == []
+
+        absolute = await client.get(
+            f"{files}/workspace/project-worktrees/worker/shot.png",
+            params={"scope": "family", "base": "host"},
+        )
+
+    assert absolute.status_code == 200, absolute.text
+    assert absolute.headers["X-Omnigent-File-Scope"] == "family"
 
 
 _STORED_HOST_ID = "ab" * 16
@@ -5957,7 +5999,7 @@ async def test_filesystem_family_scope_reads_a_relative_path_from_a_stored_famil
     monkeypatch.setattr(sqlalchemy_store, "_fetch_labels_bulk", record_label_keys)
     fake_runner = _family_relative_runner(*(workers[name] for name in holders))
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
-    transport = httpx.ASGITransport(app=_sessions_app(store))  # type: ignore[arg-type]
+    transport = httpx.ASGITransport(app=_family_app(store))  # type: ignore[arg-type]
     async with httpx.AsyncClient(transport=transport, base_url="http://server") as client:
         response = await client.get(
             f"/v1/sessions/{source.id}/resources/environments/default/filesystem/shot.png",

@@ -4483,9 +4483,11 @@ def register_resources_routes(
             # Absolute paths arrive as ``base=host`` minus their leading slash, so a raw
             # leading slash is refused before normalization collapses it. Recorded
             # workspaces root only the primary environment.
+            flags = getattr(request.app.state, "feature_flags", FeatureFlags())
             if (
                 download
                 or requested_path.startswith("/")
+                or (not absolute and not flags.enabled(Feature.FAMILY_RELATIVE_FILE_READS))
                 or environment_id != DEFAULT_ENVIRONMENT_ID
             ):
                 raise HTTPException(status_code=400, detail="Family scope reads a file path")

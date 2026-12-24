@@ -10,6 +10,8 @@ import {
 import { pathInWorktree } from "@/hooks/useHostWorktrees";
 import { useSessionWorktrees } from "@/hooks/useSessionWorktrees";
 import { resolveChatFilePath, useWorkspaceEnvironment } from "@/hooks/useWorkspaceChangedFiles";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isFeatureEnabled } from "@/lib/capabilities";
 import { ApiError } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
 import {
@@ -103,6 +105,7 @@ export function WorkspaceMarkdownImage({ path, alt }: { path: string; alt: strin
   const missingAtRoot = missingKey === imageKey && resolved?.trusted === false && !loadedHere;
   const searchWorktrees = usesViewerWorkspace && missingAtRoot;
   const hostId = useSessionHostId();
+  const familyReads = isFeatureEnabled(useServerInfo(), "family_relative_file_reads");
   const worktrees = useSessionWorktrees(
     searchWorktrees ? conversationId : null,
     hostId,
@@ -117,8 +120,9 @@ export function WorkspaceMarkdownImage({ path, alt }: { path: string; alt: strin
           })
           .join("\0")
       : "";
-  // A changed worktree list searches its worktrees again before the family.
+  // A changed worktree list is searched again before the family.
   const searchFamily =
+    familyReads &&
     missingAtRoot &&
     (!searchWorktrees ||
       !hostId ||

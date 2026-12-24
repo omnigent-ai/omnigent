@@ -6,6 +6,8 @@ import { ImageLightboxProvider } from "@/components/ImageLightbox";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import type { FileContentResponse } from "@/hooks/useFileContent";
 import type * as workspaceFiles from "@/hooks/useWorkspaceChangedFiles";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { SLICE_KEY_PARAM } from "@/lib/routingKey";
 import { captureDownloads } from "@/test/downloadTestHelpers";
 import { BlockRenderer } from "./BlockRenderer";
@@ -95,27 +97,34 @@ function renderMarkdown(
     scopedId?: string;
     enabled?: boolean;
     streaming?: boolean;
+    familyReads?: boolean;
   } = {},
 ) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+  const info = {
+    ...FALLBACK_SERVER_INFO,
+    features: { family_relative_file_reads: options.familyReads ?? true },
+  };
   const element = (text: string, viewer = options.viewer ?? VIEWER) => (
-    <QueryClientProvider client={client}>
-      <FileViewerContext.Provider value={viewer}>
-        <ConversationScopeContext.Provider value={options.scopedId ?? null}>
-          <ImageLightboxProvider>
-            {options.enabled === false ? (
-              <FilePathAwareMessageResponse mode="static">{text}</FilePathAwareMessageResponse>
-            ) : (
-              <BlockRenderer
-                items={[{ kind: "text", itemId: "reply", text, final: !options.streaming }]}
-                sessionStatus={options.streaming ? "running" : "idle"}
-                isLastAssistant
-              />
-            )}
-          </ImageLightboxProvider>
-        </ConversationScopeContext.Provider>
-      </FileViewerContext.Provider>
-    </QueryClientProvider>
+    <CapabilitiesProvider info={info}>
+      <QueryClientProvider client={client}>
+        <FileViewerContext.Provider value={viewer}>
+          <ConversationScopeContext.Provider value={options.scopedId ?? null}>
+            <ImageLightboxProvider>
+              {options.enabled === false ? (
+                <FilePathAwareMessageResponse mode="static">{text}</FilePathAwareMessageResponse>
+              ) : (
+                <BlockRenderer
+                  items={[{ kind: "text", itemId: "reply", text, final: !options.streaming }]}
+                  sessionStatus={options.streaming ? "running" : "idle"}
+                  isLastAssistant
+                />
+              )}
+            </ImageLightboxProvider>
+          </ConversationScopeContext.Provider>
+        </FileViewerContext.Provider>
+      </QueryClientProvider>
+    </CapabilitiesProvider>
   );
   const result = render(element(markdown));
   return {
@@ -430,6 +439,26 @@ describe("assistant workspace markdown images", () => {
       expect(fileReads().filter((url) => url === familyRead)).toHaveLength(1);
       expect(createObjectURL).not.toHaveBeenCalled();
     });
+
+    it.each([
+      ["nested worktrees", NESTED_VIEWER, [`${FILES}/${FEATURE_SHOT}`, `${FILES}/${OTHER_SHOT}`]],
+      ["no host", VIEWER, []],
+    ])(
+      "keeps the chip without a family read after %s miss while family reads are off",
+      async (_name, viewer, worktreeReads) => {
+        serveReads({}, WORKTREES, imageResponse({}, "family"));
+        renderMarkdown("![Screenshot](.artifacts/shot.png)", { viewer, familyReads: false });
+
+        const expected = [`${FILES}/.artifacts/shot.png`, ...worktreeReads].map(
+          (url) => `${url}?scope=workspace`,
+        );
+        await waitFor(() => expect(fileReads()).toEqual(expected));
+        await act(async () => {});
+        expect(fileReads()).toEqual(expected);
+        expect(screen.getByRole("button", { name: "Open Screenshot (shot.png)" })).toBeVisible();
+        expect(createObjectURL).not.toHaveBeenCalled();
+      },
+    );
 
     it("keeps a loaded image when the worktree list changes", async () => {
       serveReads({ [FEATURE_SHOT]: 200 });

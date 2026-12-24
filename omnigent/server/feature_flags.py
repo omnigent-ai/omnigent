@@ -127,6 +127,7 @@ class Feature(StrEnum):
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
     BOUNDED_STORE_READS = "bounded_store_reads"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
+    FAMILY_RELATIVE_FILE_READS = "family_relative_file_reads"
 
 
 class FeatureIntent(StrEnum):
@@ -956,6 +957,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.34.0",
         frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.FAMILY_RELATIVE_FILE_READS,
+        description=(
+            "Show a chat image cited by a relative path from the one same-host family "
+            "session workspace that has it, after the session's own workspace misses"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
         default_enabled=False,
     ),
 )
