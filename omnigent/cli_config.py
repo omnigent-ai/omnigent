@@ -4734,7 +4734,7 @@ def _run_configure_harnesses_interactive() -> None:
                     "Copilot",
                     "Provider not usable",
                     "warn",
-                    "Fix copilot.provider in ~/.omnigent/config.yaml.",
+                    "Fix copilot.provider in Omnigent's config.yaml.",
                 )
             )
         elif _copilot_dbx is not None:

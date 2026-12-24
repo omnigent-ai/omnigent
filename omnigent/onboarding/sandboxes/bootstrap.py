@@ -627,13 +627,19 @@ def set_sandbox_host_name(launcher: SandboxLauncher, sandbox_id: str, host_name:
     :param host_name: New host name to write into config.yaml.
     :raises click.ClickException: If the remote command fails.
     """
-    click.echo(f"  → setting host name to '{host_name}' in ~/.omnigent/config.yaml")
+    click.echo(f"  → setting host name to '{host_name}' in the Omnigent config")
     # Quote the host name in single quotes for the python literal,
     # then escape any single quotes the user passed in.
     safe_name = host_name.replace("'", "\\'")
     py = (
         "import os, uuid, yaml; "
-        "p=os.path.expanduser('~/.omnigent/config.yaml'); "
+        "home=os.path.expanduser('~'); env=os.environ.get; "
+        "xdg=lambda v,d: os.path.join("
+        "env(v) if os.path.isabs(env(v,'')) else os.path.join(home,d),'omnigent'); "
+        "c=xdg('XDG_CONFIG_HOME','.config'); "
+        "new=os.path.isdir(xdg('XDG_DATA_HOME','.local/share')) "
+        "or os.path.isfile(os.path.join(c,'config.yaml')); "
+        "p=os.path.join(c if new else os.path.join(home,'.omnigent'),'config.yaml'); "
         "os.makedirs(os.path.dirname(p), exist_ok=True); "
         "cfg=yaml.safe_load(open(p)) if os.path.exists(p) else {}; "
         "cfg=cfg or {}; "

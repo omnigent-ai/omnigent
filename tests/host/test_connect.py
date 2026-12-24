@@ -160,7 +160,7 @@ def _isolated_model_catalog_store(
     seeing the real default layout.
     """
     store_dir = tmp_path_factory.mktemp("model_catalog_store")
-    monkeypatch.setattr("omnigent.models.model_catalog_store._data_dir", lambda: store_dir)
+    monkeypatch.setattr("omnigent.models.model_catalog_store._cache_dir", lambda: store_dir)
 
 
 @pytest.fixture(autouse=True)
@@ -11059,7 +11059,7 @@ async def test_handle_model_options_claude_sdk_serves_the_replayed_store_rows(
     from omnigent.models import model_catalog_store
     from omnigent.models.model_catalog import ModelEntry, ModelListing
 
-    monkeypatch.setattr(model_catalog_store, "_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(model_catalog_store, "_cache_dir", lambda: tmp_path)
     rows = [
         {"id": "sonnet", "model": "claude-sonnet-5", "displayName": "Sonnet 5", "isDefault": True}
     ]

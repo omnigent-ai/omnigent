@@ -62,9 +62,9 @@ from pathlib import Path
 
 from omnigent_client import OmnigentClient
 from omnigent_client import StaleCursorError as ClientStaleCursorError
-from omnigent_ui_sdk import state_dir
 
 from omnigent.errors import restart_on_stale_cursor
+from omnigent.process_logging import logs_root
 from omnigent.stores.conversation_store import (
     ConversationNotFoundError,
     ConversationStore,
@@ -81,11 +81,10 @@ _LOG_SCHEMA_VERSION = 1
 # this module while disambiguating their output via this field.
 _LOG_FORMAT = "omnigent-conversation"
 
-# Default log directory. Derives from the shared ``state_dir()`` so
-# ``OMNIGENT_DATA_DIR`` isolates it without replacing ``HOME``. The
-# fallback remains the legacy ``~/.omnigent/logs/`` location. Created
-# on first write.
-DEFAULT_LOG_DIR = state_dir() / "logs"
+# Default log directory. Shares ``logs_root()`` with the process logs so
+# ``OMNIGENT_DATA_DIR`` isolates it without replacing ``HOME``. Created on
+# first write.
+DEFAULT_LOG_DIR = logs_root()
 DEFAULT_LOG_ZIP_DIR = DEFAULT_LOG_DIR
 
 

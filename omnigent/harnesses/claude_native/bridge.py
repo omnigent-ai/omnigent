@@ -106,6 +106,7 @@ from omnigent.native.mcp_startup_trace import trace as _startup_trace
 from omnigent.native.unprompted_tools import UNPROMPTED_MEMORY_TOOLS, UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.runtime.ask_only_mcp import ask_only_mcp_calls
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
+from omnigent.state_layout import default_data_dir
 from omnigent.util.json_serialization import (
     json_value_is_unencodable,
     json_value_transport_safe,
@@ -932,6 +933,11 @@ def _under_claude_native_root(bridge_dir: Path) -> bool:
     )
 
 
+def _is_default_data_dir(path: Path) -> bool:
+    """Return whether *path* is Omnigent's own data dir rather than a custom one."""
+    return path.name == ".omnigent" or path == default_data_dir()
+
+
 def _trusted_parent_for_bridge_dir(target: Path) -> Path:
     """
     Return the trusted parent for an allowed bridge directory.
@@ -960,7 +966,7 @@ def _trusted_parent_for_bridge_dir(target: Path) -> Path:
         # directories below it: .omnigent and codex-native. In tests, the
         # monkeypatched root may not use that shape, so trust the direct parent.
         trusted_parent = codex_root.parent
-        if codex_root.name == "codex-native" and codex_root.parent.name == ".omnigent":
+        if codex_root.name == "codex-native" and _is_default_data_dir(codex_root.parent):
             trusted_parent = codex_root.parent.parent
         return _absolute_syntactic_path(trusted_parent)
 
@@ -972,7 +978,7 @@ def _trusted_parent_for_bridge_dir(target: Path) -> Path:
         # Codex-native. Trust $HOME in production, while allowing tests to
         # monkeypatch the bridge root to a different shape.
         trusted_parent = pi_root.parent
-        if pi_root.name == "pi-native" and pi_root.parent.name == ".omnigent":
+        if pi_root.name == "pi-native" and _is_default_data_dir(pi_root.parent):
             trusted_parent = pi_root.parent.parent
         return _absolute_syntactic_path(trusted_parent)
 
@@ -1001,9 +1007,8 @@ def _trusted_parent_for_bridge_dir(target: Path) -> Path:
     antigravity_root = _absolute_syntactic_path(antigravity_bridge_root())
     if target.is_relative_to(antigravity_root):
         trusted_parent = antigravity_root.parent
-        if (
-            antigravity_root.name == "antigravity-native"
-            and antigravity_root.parent.name == ".omnigent"
+        if antigravity_root.name == "antigravity-native" and _is_default_data_dir(
+            antigravity_root.parent
         ):
             trusted_parent = antigravity_root.parent.parent
         return _absolute_syntactic_path(trusted_parent)
@@ -1035,7 +1040,7 @@ def _trusted_parent_for_bridge_dir(target: Path) -> Path:
     opencode_root = _absolute_syntactic_path(opencode_bridge_root())
     if target.is_relative_to(opencode_root):
         trusted_parent = opencode_root.parent
-        if opencode_root.name == "opencode-native" and opencode_root.parent.name == ".omnigent":
+        if opencode_root.name == "opencode-native" and _is_default_data_dir(opencode_root.parent):
             trusted_parent = opencode_root.parent.parent
         return _absolute_syntactic_path(trusted_parent)
 
@@ -1736,6 +1741,8 @@ def _ensure_secure_dir(target: Path) -> None:
     ancestors.reverse()
     getuid = getattr(os, "getuid", None)
     my_uid = getuid() if getuid is not None else None
+    # A new home may not have ~/.local/share yet.
+    trusted_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     for ancestor in ancestors:
         _ensure_private_dir(ancestor, my_uid)
 

@@ -25,7 +25,7 @@ from filelock import FileLock, Timeout
 from omnigent.harnesses.antigravity_native.rpc import _RPC_CALL_TIMEOUT_S
 from omnigent.install_ledger import atomic_write_json
 from omnigent.native import native_bridge_common
-from omnigent.process_logging import DATA_DIR_ENV_VAR
+from omnigent.state_layout import layout_env
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -531,7 +531,7 @@ def build_mcp_config(
                     # Pin the relay to the RUNNER's real home and data dir so its
                     # bridge-root validation matches where the bridge dir lives. See docstring.
                     "HOME": str(Path.home()),
-                    DATA_DIR_ENV_VAR: str(native_bridge_common.native_bridge_data_dir()),
+                    **layout_env(),
                 },
             }
         }

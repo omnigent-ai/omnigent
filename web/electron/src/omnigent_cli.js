@@ -24,6 +24,7 @@ const os = require("os");
 const path = require("path");
 const yaml = require("js-yaml");
 
+const { defaultConfigDir, defaultDataDir, defaultStateDir } = require("./state_layout");
 const url = require("./url");
 
 /** Default timeout for the short status commands. */
@@ -92,7 +93,7 @@ function sameLoopbackServer(a, b) {
 
 /**
  * The Omnigent local runtime data dir — `$OMNIGENT_DATA_DIR` (with `~`
- * expanded) or `~/.omnigent`. Mirrors `_local_data_dir()` in
+ * expanded) or the default data dir. Mirrors `_local_data_dir()` in
  * omnigent/host/local_server.py. The local-server pidfile lives here.
  *
  * @returns {string}
@@ -103,12 +104,12 @@ function localDataDir() {
     const expanded = raw.startsWith("~") ? path.join(os.homedir(), raw.slice(1)) : raw;
     return path.resolve(expanded);
   }
-  return path.join(os.homedir(), ".omnigent");
+  return defaultDataDir();
 }
 
 /**
  * The Omnigent config dir — `$OMNIGENT_CONFIG_HOME` (with `~` expanded) or
- * `~/.omnigent`. config.yaml (machine identity) lives here; it can differ from
+ * the default config dir. config.yaml (machine identity) lives here; it can differ from
  * the data dir under test env overrides, but is the same by default.
  *
  * @returns {string}
@@ -119,21 +120,19 @@ function localConfigDir() {
     const expanded = raw.startsWith("~") ? path.join(os.homedir(), raw.slice(1)) : raw;
     return path.resolve(expanded);
   }
-  return path.join(os.homedir(), ".omnigent");
+  return defaultConfigDir();
 }
 
 /**
- * The shared Omnigent state dir, ALWAYS `~/.omnigent` — it ignores
- * `$OMNIGENT_DATA_DIR`, mirroring `state_dir()` in
- * sdks/ui/omnigent_ui_sdk/terminal/_config.py and `_HOST_PID_PATH` in
- * omnigent/cli.py (both hardcode `Path.home()/".omnigent"`). The auth-token
+ * The default data dir; unlike {@link localDataDir} it ignores
+ * `$OMNIGENT_DATA_DIR`. The auth-token
  * store and the daemon registry live here — NOT under the data dir. Only the
  * local-server pidfile honors `$OMNIGENT_DATA_DIR` (see {@link localDataDir}).
  *
  * @returns {string}
  */
 function stateDir() {
-  return path.join(os.homedir(), ".omnigent");
+  return defaultDataDir();
 }
 
 /** Memoized machine host id (stable once generated; never cache a null). */
@@ -779,10 +778,11 @@ async function startLocalServer(cliPath) {
 }
 
 /** Directory the background server writes its per-run logfile into. Mirrors
- * `open_process_log_file("server", root=<data_dir>/logs)` in local_server.py:
+ * `open_process_log_file("server")` in local_server.py:
  * files are named `server-<timestamp>.log` and created at spawn time. */
 function localServerLogDir() {
-  return path.join(localDataDir(), "logs", "server");
+  const root = process.env.OMNIGENT_DATA_DIR?.trim() ? localDataDir() : defaultStateDir();
+  return path.join(root, "logs", "server");
 }
 
 /**

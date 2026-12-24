@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Literal
 
 from omnigent.cli_invocation import WRAPPER_COMMAND_ENV
-from omnigent.process_logging import data_dir
+from omnigent.process_logging import logs_root
 
 LAUNCHD_LABEL = "ai.omnigent.host"
 SYSTEMD_UNIT = "omnigent-host.service"
@@ -46,7 +46,7 @@ def _service_for_current_platform() -> HostService:
     """Return the current platform's per-user service description."""
     system = platform.system()
     if system == "Darwin":
-        log_path = data_dir() / "logs" / "host" / "service.log"
+        log_path = logs_root() / "host" / "service.log"
         return HostService(
             kind="launchd",
             path=Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist",

@@ -36,6 +36,7 @@ from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed
 
 from omnigent.models import model_catalog
+from omnigent.state_layout import cache_dir, layout_env
 from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -120,10 +121,9 @@ from omnigent.inner.databricks_executor import (
     _read_databrickscfg_host,
 )
 from omnigent.models.codex_model_vocabulary import codex_spawn_model
-from omnigent.native import native_bridge_common, policy_allow_cache
+from omnigent.native import policy_allow_cache
 from omnigent.native.unprompted_tools import UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.process_logging import (
-    DATA_DIR_ENV_VAR,
     harness_stderr_capture_enabled,
     log_info_once,
     log_once,
@@ -435,12 +435,12 @@ def _codex_mcp_server_config_section(
         f'approval_mode = "{"prompt" if tool in prompted else "approve"}"\n'
         for tool in framework_approved_tools(routed_spawns=routed_spawns)
     )
-    relay_data_dir = native_bridge_common.native_bridge_data_dir()
+    relay_env = ", ".join(f"{k} = {json.dumps(v)}" for k, v in layout_env().items())
     return (
         f"[mcp_servers.omnigent]\n"
         f"command = {json.dumps(python)}\n"
         f"args = [{args_toml}]\n"
-        f"env = {{ {DATA_DIR_ENV_VAR} = {json.dumps(str(relay_data_dir))} }}\n\n"
+        f"env = {{ {relay_env} }}\n\n"
         f"{approvals}"
     )
 
@@ -2080,7 +2080,7 @@ def _probe_codex_home(config_overrides: Sequence[str]) -> Path:
     key = hashlib.sha256(
         "\n".join((str(source_home.resolve()), *config_overrides)).encode("utf-8")
     ).hexdigest()[:12]
-    home = native_bridge_common.native_bridge_data_dir() / "cache" / "codex-model-probe" / key
+    home = Path(os.path.abspath(cache_dir())) / "codex-model-probe" / key
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     # The bridge skips files that already exist, and config.toml is copied
     # (not symlinked), so drop the copy to re-read an edited source config.

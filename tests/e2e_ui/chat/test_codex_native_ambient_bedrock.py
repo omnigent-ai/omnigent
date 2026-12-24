@@ -144,7 +144,7 @@ def ambient_bedrock_codex_session(
     and no ``auth.json``, plus an empty ``OMNIGENT_CONFIG_HOME``.
 
     :returns: ``(base_url, session_id, home_dir)``; *home_dir* holds the
-        ``.omnigent/codex-native`` bridge state that records thread start.
+        ``codex-native`` bridge state that records thread start.
     """
     # Shared conftest helpers use env-trusting httpx calls; keep loopback off any proxy.
     for var in ("NO_PROXY", "no_proxy"):
@@ -288,7 +288,7 @@ def test_ambient_bedrock_codex_config_routes_the_native_launch(
 
     # A terminal turn outcome settles the wait; so does the thread starting, since a
     # rig without live AWS credentials may keep the routed Bedrock turn in flight.
-    bridge_root = home_dir / ".omnigent" / "codex-native"
+    bridge_root = home_dir / ".local" / "share" / "omnigent" / "codex-native"
     deadline = time.monotonic() + _TURN_OUTCOME_TIMEOUT_S
     settled = False
     thread_started = False

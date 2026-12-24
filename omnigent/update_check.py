@@ -49,7 +49,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from omnigent.process_logging import data_dir
+from omnigent.state_layout import cache_dir, single_tree
 
 if TYPE_CHECKING:
     # Imported only for type hints; the heavy/optional imports remain lazy
@@ -73,7 +73,7 @@ def _cache_dir() -> Path:
 
     :returns: ``$OMNIGENT_DATA_DIR`` when set, else ``~/.omnigent``.
     """
-    return data_dir()
+    return single_tree() or cache_dir()
 
 
 def _cache_file() -> Path:

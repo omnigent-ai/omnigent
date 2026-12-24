@@ -235,13 +235,26 @@ pub fn clean(dir: &Path) -> Result<()> {
 /// The developer's real omnigent `config.yaml` to seed a fresh pod from.
 ///
 /// Honors `OMNIGENT_CONFIG_HOME` if the parent env sets it (nested/test
-/// setups), else `~/.omnigent/config.yaml` via `HOME`. Returns `None` when the
+/// setups), else `$XDG_CONFIG_HOME/omnigent/config.yaml` if it exists, else
+/// `~/.omnigent/config.yaml` via `HOME`. Returns `None` when the
 /// file does not exist — a fresh pod then starts with an empty config, just
 /// like a first-run user.
 fn real_config_path() -> Option<PathBuf> {
     let home = match std::env::var_os("OMNIGENT_CONFIG_HOME") {
         Some(h) if !h.is_empty() => PathBuf::from(h),
-        _ => PathBuf::from(std::env::var_os("HOME")?).join(".omnigent"),
+        _ => {
+            let home = PathBuf::from(std::env::var_os("HOME")?);
+            let xdg = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .filter(|dir| dir.is_absolute())
+                .unwrap_or_else(|| home.join(".config"))
+                .join("omnigent");
+            if xdg.join("config.yaml").is_file() {
+                xdg
+            } else {
+                home.join(".omnigent")
+            }
+        }
     };
     let path = home.join("config.yaml");
     path.exists().then_some(path)
@@ -368,20 +381,24 @@ mod tests {
     }
 
     #[test]
-    fn real_config_path_falls_back_to_home_dot_omnigent() {
-        // With no OMNIGENT_CONFIG_HOME, the real config resolves under
-        // `$HOME/.omnigent/` — the path a normal pod run seeds from.
+    fn real_config_path_without_override_prefers_xdg_over_home_dot_omnigent() {
         let _guard = lock_test_env();
         let prev_cfg = std::env::var_os("OMNIGENT_CONFIG_HOME");
         let prev_home = std::env::var_os("HOME");
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
 
         let home = tempdir();
         std::fs::create_dir_all(home.join(".omnigent")).unwrap();
         std::fs::write(home.join(".omnigent/config.yaml"), "y: 2\n").unwrap();
 
         std::env::remove_var("OMNIGENT_CONFIG_HOME");
+        std::env::remove_var("XDG_CONFIG_HOME");
         std::env::set_var("HOME", &home);
-        let got = real_config_path();
+        let legacy = real_config_path();
+        let xdg_config = home.join(".config/omnigent/config.yaml");
+        std::fs::create_dir_all(xdg_config.parent().unwrap()).unwrap();
+        std::fs::write(&xdg_config, "z: 3\n").unwrap();
+        let xdg = real_config_path();
 
         match prev_cfg {
             Some(v) => std::env::set_var("OMNIGENT_CONFIG_HOME", v),
@@ -391,7 +408,11 @@ mod tests {
             Some(v) => std::env::set_var("HOME", v),
             None => std::env::remove_var("HOME"),
         }
+        if let Some(v) = prev_xdg {
+            std::env::set_var("XDG_CONFIG_HOME", v);
+        }
 
-        assert_eq!(got, Some(home.join(".omnigent/config.yaml")));
+        assert_eq!(legacy, Some(home.join(".omnigent/config.yaml")));
+        assert_eq!(xdg, Some(xdg_config));
     }
 }

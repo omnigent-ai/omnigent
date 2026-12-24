@@ -47,6 +47,8 @@ import os
 from pathlib import Path
 from typing import Protocol
 
+from omnigent.state_layout import default_data_dir
+
 logger = logging.getLogger(__name__)
 
 
@@ -70,7 +72,7 @@ def resolve_data_dir() -> Path:
     explicit_creds = os.environ.get("OMNIGENT_ADMIN_CREDENTIALS_PATH", "").strip()
     if explicit_creds:
         return Path(explicit_creds).parent
-    return Path.home() / ".omnigent"
+    return default_data_dir()
 
 
 def resolve_admin_list_path() -> Path:

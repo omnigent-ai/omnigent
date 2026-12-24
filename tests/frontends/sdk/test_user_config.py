@@ -16,12 +16,45 @@ from omnigent_ui_sdk.terminal import (
 )
 
 
-def test_user_config_path_uses_home_fallback(tmp_path, monkeypatch) -> None:
+def test_existing_home_directory_keeps_its_paths(tmp_path, monkeypatch) -> None:
+    (tmp_path / ".omnigent").mkdir()
     monkeypatch.delenv("OMNIGENT_DATA_DIR", raising=False)
     monkeypatch.delenv("OMNIGENT_CONFIG_HOME", raising=False)
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
 
     assert state_dir() == tmp_path / ".omnigent"
+    assert user_config_path() == tmp_path / ".omnigent" / "config.yaml"
+
+
+def test_new_install_uses_the_xdg_paths(tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv("OMNIGENT_DATA_DIR", raising=False)
+    monkeypatch.delenv("OMNIGENT_CONFIG_HOME", raising=False)
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+
+    assert state_dir() == tmp_path / ".local" / "share" / "omnigent"
+    assert user_config_path() == tmp_path / ".config" / "omnigent" / "config.yaml"
+
+
+def test_override_at_the_xdg_data_directory_keeps_the_existing_config(
+    tmp_path, monkeypatch
+) -> None:
+    data = tmp_path / ".local" / "share" / "omnigent"
+    data.mkdir(parents=True)
+    (tmp_path / ".omnigent").mkdir()
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(data))
+    monkeypatch.delenv("OMNIGENT_CONFIG_HOME", raising=False)
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+
+    assert user_config_path() == tmp_path / ".omnigent" / "config.yaml"
+
+
+def test_override_at_the_legacy_directory_keeps_config_there_from_the_start(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / ".omnigent"))
+    monkeypatch.delenv("OMNIGENT_CONFIG_HOME", raising=False)
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+
     assert user_config_path() == tmp_path / ".omnigent" / "config.yaml"
 
 

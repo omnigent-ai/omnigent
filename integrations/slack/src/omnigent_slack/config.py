@@ -83,20 +83,35 @@ def _normalize_oauth_scopes(raw: str) -> str:
     return " ".join(scopes)
 
 
+def _xdg_dir(variable: str, default: str) -> Path:
+    """Return Omnigent's directory below one XDG base directory."""
+    value = os.environ.get(variable, "")
+    return (Path(value) if os.path.isabs(value) else Path.home() / default) / "omnigent"
+
+
 def _local_data_dir() -> Path:
     """Return the local runtime data dir for the bot's SQLite store.
 
     Honors ``OMNIGENT_DATA_DIR`` (the shared data-isolation knob, so a
-    checkout/worktree keeps its own state), else ``~/.omnigent``. Kept as a
-    local copy rather than an import so the standalone ``omnigent-slack``
-    package stays decoupled from omnigent core.
+    checkout/worktree keeps its own state), else ``~/.omnigent`` for installs
+    that already have it, else ``$XDG_DATA_HOME/omnigent``. Kept as a local copy
+    of ``omnigent/state_layout.py`` rather than an import so the standalone
+    ``omnigent-slack`` package stays decoupled from omnigent core.
 
     :returns: The data directory path (callers create it lazily).
     """
     value = os.environ.get("OMNIGENT_DATA_DIR")
     if value:
         return Path(value).expanduser()
-    return Path.home() / ".omnigent"
+    data_dir = _xdg_dir("XDG_DATA_HOME", ".local/share")
+    config_dir = _xdg_dir("XDG_CONFIG_HOME", ".config")
+    legacy = Path.home() / ".omnigent"
+    if os.name != "posix":
+        return legacy
+    if data_dir.is_dir() or (config_dir / "config.yaml").is_file():
+        return data_dir
+    renamed = (Path.home() / ".omnigents", Path.home() / ".omniagents")
+    return legacy if any(path.is_dir() for path in (legacy, *renamed)) else data_dir
 
 
 class Settings(BaseSettings):
@@ -131,9 +146,8 @@ class Settings(BaseSettings):
     )
 
     # Bot SQLite store (thread→session map, user configs, encrypted tokens).
-    # Defaults under the runtime data dir (``OMNIGENT_DATA_DIR`` or
-    # ``~/.omnigent``) so the daemon doesn't depend on its launch cwd — set
-    # OMNIGENT_SLACK_DATABASE_PATH to override.
+    # Defaults under the runtime data dir (see ``_local_data_dir``) so the daemon
+    # doesn't depend on its launch cwd — set OMNIGENT_SLACK_DATABASE_PATH to override.
     database_path: Path = Field(
         default_factory=lambda: _local_data_dir() / "omnigent_slack.sqlite3",
         validation_alias="OMNIGENT_SLACK_DATABASE_PATH",

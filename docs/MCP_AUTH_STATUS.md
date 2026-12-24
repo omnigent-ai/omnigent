@@ -12,7 +12,8 @@ Claude sessions to keep Omnigent's tools; see
 
 ## Where it lives
 
-`~/.omnigent/mcp-auth-status.json`, or the absolute path in
+`~/.omnigent/mcp-auth-status.json` if it exists, else `mcp-auth-status.json` in the
+[data directory](DATA_DIR_LAYOUT.md), or the absolute path in
 `OMNIGENT_MCP_AUTH_STATUS_FILE` when `$HOME` is read-only or sandboxed. The path is
 used as given, so a relative value resolves against the host process's working
 directory; the host passes runners that resolved path.

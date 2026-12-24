@@ -129,8 +129,10 @@ from omnigent.process_logging import (
     data_dir,
     ensure_stdio_survives_unencodable_output,
     env_truthy,
+    logs_root,
     process_log_dir_reference,
 )
+from omnigent.state_layout import default_config_dir, state_dir, uses_legacy_layout
 from omnigent.util.json_types import JsonObject as _JsonObject
 from omnigent.util.server_url import ServerUrl, format_host_port
 from omnigent.util.server_url import org_id_from_url as _org_id_from_url
@@ -653,7 +655,7 @@ def _server_uvicorn_log_config(
 # Tests may set ``OMNIGENT_CONFIG_HOME`` to isolate subprocesses from a
 # developer's real ``~/.omnigent/config.yaml``.
 _CONFIG_HOME_ENV_VAR = "OMNIGENT_CONFIG_HOME"
-_GLOBAL_CONFIG_PATH: Path = Path.home() / ".omnigent" / "config.yaml"
+_GLOBAL_CONFIG_PATH: Path = default_config_dir() / "config.yaml"
 
 # Per-user state directories before / after the omniagents -> omnigent rename.
 # All per-user state (config, registered agents, auth tokens, the host daemon
@@ -696,7 +698,7 @@ def _migrate_legacy_state_dir() -> None:
 
     :returns: ``None``.
     """
-    if _STATE_DIR.exists():
+    if _STATE_DIR.exists() or not uses_legacy_layout():
         return
     if os.environ.get(_CONFIG_HOME_ENV_VAR) or os.environ.get(_DATA_DIR_ENV_VAR):
         return
@@ -2213,7 +2215,7 @@ def _start_cli_profile(
 
     timestamp = time.strftime("%Y%m%d-%H%M%S")
     microseconds = time.time_ns() // 1_000 % 1_000_000
-    profile_dir = data_dir() / "profiles"
+    profile_dir = state_dir() / "profiles"
     profile_dir.mkdir(parents=True, exist_ok=True)
     output_path = profile_dir / (f"omnigent-cli-{timestamp}-{microseconds:06d}-{os.getpid()}.prof")
     profiler = cProfile.Profile()
@@ -4919,7 +4921,7 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
     default=False,
     help=(
         "Spawn the server as a detached background process (the managed "
-        "local server recorded in ~/.omnigent/local_server.pid) instead of "
+        "local server recorded in local_server.pid) instead of "
         "running it in the foreground. Reuses a healthy background server if "
         "one is already up; otherwise spawns a detached one on a free "
         "loopback port and prints its URL."
@@ -9127,7 +9129,7 @@ def _run_smart_routing_removed() -> str:
 
 
 _FORK_HELP = "Fork an existing session by id and open the REPL on the fork."
-_LOG_HELP = "Write a JSON dump of the conversation to ~/.omnigent/logs/ on exit."
+_LOG_HELP = f"Write a JSON dump of the conversation to {_display_path(logs_root())}/ on exit."
 
 
 _DEFAULT_HARNESS_PROMPTS = {
@@ -10312,7 +10314,7 @@ def _require_live_conversation(
     default=False,
     help=(
         "Enable the SSE-to-UI debug pipeline: Ctrl+E event tape "
-        "overlay, JSONL event log (~/.omnigent/debug/), and "
+        "overlay, JSONL event log (debug/ next to the logs), and "
         "pipeline stage counters in the toolbar."
     ),
 )
@@ -10449,7 +10451,7 @@ def attach(
     default=False,
     help=(
         "Enable the SSE-to-UI debug pipeline: Ctrl+E event tape "
-        "overlay, JSONL event log (~/.omnigent/debug/), and "
+        "overlay, JSONL event log (debug/ next to the logs), and "
         "pipeline stage counters in the toolbar."
     ),
 )
@@ -13714,7 +13716,7 @@ def config_server(json_output: bool) -> None:
     "is_global",
     is_flag=True,
     default=False,
-    help="Write to ~/.omnigent/config.yaml (user-level) instead of the project config.",
+    help="Write to the user-level config.yaml instead of the project config.",
 )
 @click.argument("settings", nargs=-1, required=True, metavar="KEY=VALUE...")
 def config_set(is_global: bool, settings: tuple[str, ...]) -> None:
@@ -13759,7 +13761,7 @@ def config_set(is_global: bool, settings: tuple[str, ...]) -> None:
     "is_global",
     is_flag=True,
     default=False,
-    help="Remove from ~/.omnigent/config.yaml (user-level) instead of the project config.",
+    help="Remove from the user-level config.yaml instead of the project config.",
 )
 @click.argument("keys", nargs=-1, required=True, metavar="KEY...")
 def config_unset(is_global: bool, keys: tuple[str, ...]) -> None:
@@ -14659,7 +14661,8 @@ def debug_logs(
     output to all log files produced for a specific session across relaunches.
 
     \b
-    Log locations (relative to ~/.omnigent or $OMNIGENT_DATA_DIR):
+    Log locations (relative to $OMNIGENT_DATA_DIR, ~/.omnigent or
+    $XDG_STATE_HOME/omnigent):
       runner       logs/runner/runner-*.log
       host         logs/host/host-*.log
       server       logs/server/server-*.log
@@ -14683,8 +14686,6 @@ def debug_logs(
     import re
     import subprocess
 
-    from omnigent.host.local_server import _local_data_dir
-
     log_type = log_type.lower()
     alias_map = {"host-runner": "runner", "host-daemon": "host"}
     requested_log_type = log_type
@@ -14696,23 +14697,23 @@ def debug_logs(
     if follow and IS_WINDOWS:
         raise click.UsageError("--follow is not supported on Windows")
 
-    data_dir = _local_data_dir()
+    log_root = logs_root()
 
     _log_configs: dict[str, list[tuple[Path, str]]] = {
         # Include the legacy host-runner dir so old session logs remain visible.
         "runner": [
-            (data_dir / "logs" / "runner", "runner-*.log"),
-            (data_dir / "logs" / "host-runner", "runner-*.log"),
+            (log_root / "runner", "runner-*.log"),
+            (log_root / "host-runner", "runner-*.log"),
         ],
         "host": [
-            (data_dir / "logs" / "host", "host-*.log"),
-            (data_dir / "logs" / "host-daemon", "daemon-*.log"),
+            (log_root / "host", "host-*.log"),
+            (log_root / "host-daemon", "daemon-*.log"),
         ],
         # Covers both server-*.log and legacy local-server-*.log.
-        "server": [(data_dir / "logs" / "server", "*server*.log")],
+        "server": [(log_root / "server", "*server*.log")],
         "cli": [
-            (data_dir / "logs" / "cli", "cli-*.log"),
-            (data_dir / "logs", "cli-*.log"),
+            (log_root / "cli", "cli-*.log"),
+            (log_root, "cli-*.log"),
         ],
     }
 

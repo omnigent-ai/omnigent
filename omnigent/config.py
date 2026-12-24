@@ -24,6 +24,7 @@ from omnigent.preferences import (
     preferences_from_config,
     resolve_preferences,
 )
+from omnigent.state_layout import default_config_dir
 
 _log = logging.getLogger(__name__)
 _cwd_missing_warned = False
@@ -31,7 +32,7 @@ _cwd_missing_warned = False
 _Config: TypeAlias = dict[str, object]
 
 _CONFIG_HOME_ENV_VAR = "OMNIGENT_CONFIG_HOME"
-_GLOBAL_CONFIG_PATH = Path.home() / ".omnigent" / "config.yaml"
+_GLOBAL_CONFIG_PATH = default_config_dir() / "config.yaml"
 _LOCAL_CONFIG_RELPATH = Path(".omnigent") / "config.yaml"
 
 

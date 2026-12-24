@@ -42,7 +42,7 @@ from types import TracebackType
 from typing import BinaryIO, TextIO, TypedDict
 
 from omnigent.crash_ui import real_stderr, render_crash_screen
-from omnigent.process_logging import data_dir
+from omnigent.state_layout import state_dir
 
 # Saved at install time so we can defer to the originals for
 # KeyboardInterrupt / SystemExit and as a last-resort fallback if our
@@ -149,7 +149,7 @@ def _crashes_dir() -> Path:
     override = _CONFIG.get("crashes_dir")
     if override:
         return Path(override).expanduser()
-    return data_dir() / "crashes"
+    return state_dir() / "crashes"
 
 
 def _enable_faulthandler() -> None:

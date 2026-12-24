@@ -464,15 +464,15 @@ def test_attachment_cache_isolates_sessions_and_leaves_git_workspace_clean(
     assert status == ""
 
 
+@pytest.mark.parametrize("tree", [".omnigent", ".local/share/omnigent"])
 def test_attachment_cache_defaults_to_omnigent_folder(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tree: str
 ) -> None:
     """The default storage location is independent of the working directory."""
     monkeypatch.delenv("OMNIGENT_DATA_DIR")
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    assert (
-        attachment_cache_dir(tmp_path / "bridge").parent == tmp_path / ".omnigent" / "attachments"
-    )
+    (tmp_path / tree).mkdir(parents=True)
+    assert attachment_cache_dir(tmp_path / "bridge").parent == tmp_path / tree / "attachments"
 
 
 def test_workspace_attachment_lands_in_uploads_folder_and_leaves_git_clean(tmp_path: Path) -> None:

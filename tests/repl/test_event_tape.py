@@ -534,13 +534,26 @@ def test_build_tape_detail_invalid_key() -> None:
 # ── open_event_log ─────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("data_dir", [None, "data"])
+@pytest.mark.parametrize(
+    ("data_dir", "existing", "expected"),
+    [
+        ("data", None, "data"),
+        (None, ".omnigent", ".omnigent"),
+        (None, None, ".local/state/omnigent"),
+    ],
+)
 def test_open_event_log_creates_file(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, data_dir: str | None
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    data_dir: str | None,
+    existing: str | None,
+    expected: str,
 ) -> None:
     """``open_event_log`` creates the debug directory and returns a valid path."""
     # Redirect HOME so we don't pollute the real ~/.omnigent/debug/.
     monkeypatch.setattr(pathlib.Path, "home", lambda: tmp_path)
+    if existing is not None:
+        (tmp_path / existing).mkdir()
     # conftest sets OMNIGENT_DATA_DIR globally for test isolation.
     if data_dir is None:
         monkeypatch.delenv("OMNIGENT_DATA_DIR", raising=False)
@@ -551,7 +564,7 @@ def test_open_event_log_creates_file(
 
     assert path.parent.exists(), "Debug directory should be created."
     assert path.name == "events-sess_abc123.jsonl"
-    assert path.parent == tmp_path / (data_dir or ".omnigent") / "debug"
+    assert path.parent == tmp_path / expected / "debug"
 
 
 def test_open_event_log_sanitizes_id(

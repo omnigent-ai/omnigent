@@ -80,6 +80,7 @@ from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from omnigent.spec.repo_scope import repo_scope_dirs
 from omnigent.spec.types import RetryPolicy
+from omnigent.state_layout import data_dir
 from omnigent.telemetry.surface import harness_client_surface
 from omnigent.util.reasoning_effort import CODEX_EFFORTS, EFFORT_ALIASES, validate_effort
 
@@ -1191,7 +1192,7 @@ def _is_omnigent_private_codex_home(path: Path) -> bool:
         expanded.name == "codex-home"
         and len(parts) >= 4
         and parts[-3] == "codex-native"
-        and parts[-4] == ".omnigent"
+        and (parts[-4] == ".omnigent" or expanded.parents[2] == data_dir())
     ):
         return True
     return expanded.name.startswith(CODEX_HOME_PREFIX)

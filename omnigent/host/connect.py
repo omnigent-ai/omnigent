@@ -764,6 +764,10 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "GLAB_HOST",
         "GH_CONFIG_DIR",
         "XDG_CONFIG_HOME",
+        # Omnigent's own data, state and cache dirs follow these on XDG installs.
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
         "XDG_CONFIG_DIRS",
         # DATABRICKS_AUTH_STORAGE selects the token-storage backend ("secure"
         # OS keychain vs "plaintext" JSON cache) — also a non-secret selector.

@@ -512,38 +512,28 @@ async def test_window_title_none_skips_title_calls(
     )
 
 
-def test_default_history_file_matches_legacy_omnigent_path() -> None:
-    """
-    With no ``history_file`` override, the host's prompt session
-    persists input history to ``~/.omnigent_history`` — the
-    same path the legacy ``omnigent run`` CLI uses
-    (``omnigent/inner/cli.py:_cli_history_file_path``).
+@pytest.mark.parametrize(
+    ("existing", "expected"),
+    [
+        (".omnigent/", ".omnigent_history"),
+        (".omnigent_history", ".omnigent_history"),
+        (None, ".local/state/omnigent/history"),
+    ],
+)
+def test_default_history_file_follows_the_installed_layout(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, existing: str | None, expected: str
+) -> None:
+    """Existing users keep their recall; new installs get no file in the home directory."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    if existing is not None:
+        path = tmp_path / existing
+        path.mkdir() if existing.endswith("/") else path.touch()
 
-    What this proves: a user who flips between
-    ``omnigent run agent.yaml`` (legacy) and
-    ``omnigent run agent.yaml`` sees the same ↑ / Ctrl+R
-    recall in both, instead of two divergent histories. If the
-    default drifts (e.g. back to ``~/.omnigent-history``,
-    or to a fresh location), this test fails loud at the SDK
-    boundary so the divergence doesn't ship silently. The
-    history file's location is part of the Omnigent mode-vs-legacy
-    parity contract documented in
-    ``designs/RUN_OMNIGENT_REPL_PARITY.md``.
-    """
-    import os
+    history = TerminalHost(model_name="test")._prompt.history
 
-    host = TerminalHost(model_name="test")
-
-    expected = os.path.expanduser("~/.omnigent_history")
-    actual = host._prompt.history.filename
-    assert actual == expected, (
-        f"Default history_file resolved to {actual!r}; expected "
-        f"{expected!r}. If the path is ``~/.omnigent-history`` "
-        f"(the SDK's pre-unification default), the unification "
-        f"with the legacy CLI was reverted — users flipping "
-        f"between legacy and --omnigent would lose ↑ / Ctrl+R recall "
-        f"again."
-    )
+    assert history.filename == str(tmp_path / expected)
+    history.store_string("hello")
+    assert "hello" in (tmp_path / expected).read_text()
 
 
 @pytest.mark.asyncio

@@ -454,6 +454,22 @@ def test_debug_logs_runner_session_reads_new_and_legacy_dirs(
     assert "runner-conv_abc-old.log" in result.output
 
 
+def test_debug_logs_finds_the_logs_of_an_xdg_install(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Logs are in the state directory there, not next to the database."""
+    monkeypatch.delenv("OMNIGENT_DATA_DIR", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    log = tmp_path / ".local" / "state" / "omnigent" / "logs" / "server" / "server-1.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("listening\n")
+
+    result = CliRunner().invoke(cli, ["debug", "logs", "--type", "server", "--list"])
+
+    assert result.exit_code == 0, result.output
+    assert log.name in result.output
+
+
 def test_debug_logs_host_daemon_alias_reads_host_destination(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
