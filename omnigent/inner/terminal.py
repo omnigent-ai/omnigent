@@ -104,6 +104,7 @@ _TMUX_CONVERSATION_LINK_OPTION = "@omnigent-conversation-link"
 _TMUX_START_DIR_OPTION = "@omnigent-start-dir"
 
 _TMUX_START_ON_ATTACH_CHANNEL = "omnigent-start-on-attach"
+_TMUX_STARTED_ON_ATTACH_CHANNEL = "omnigent-started-on-attach"
 # Each terminal instance lives in a private tmpdir with this prefix
 # (see ``create_terminal_instance``). The owner-pid marker inside it
 # records the process that launched the instance so a later startup
@@ -2047,7 +2048,8 @@ class TerminalInstance:
                     "set-hook",
                     "-g",
                     "client-attached",
-                    f"wait-for -S {_TMUX_START_ON_ATTACH_CHANNEL}",
+                    f"wait-for -S {_TMUX_START_ON_ATTACH_CHANNEL} ; "
+                    f"wait-for -S {_TMUX_STARTED_ON_ATTACH_CHANNEL}",
                 ]
             )
         # ``pane-died`` is a window-scope hook that fires when remain-on-exit
@@ -2809,6 +2811,13 @@ class TerminalInstance:
         # this monotonic deadline passes, so a turn's setup lull does not
         # immediately re-grow the interval.
         hold_base_until = 0.0
+        if self.tmux_start_on_attach and not self.keep_alive_after_exit:
+            with contextlib.suppress(_TmuxProcessStartError):
+                baseline = self._capture_pane_state_or_none()
+                if baseline is not None:
+                    detector.tick(baseline[1])
+            if not self._wait_for_deferred_start(stop_event):
+                return
         self._probe_failures.clear()
         self._screen_watch_started_at = time.monotonic()
         while True:
@@ -2928,6 +2937,27 @@ class TerminalInstance:
                 and not self._fire_watch_callback(on_idle, "idle")
             ):
                 return
+
+    def _wait_for_deferred_start(self, stop_event: threading.Event) -> bool:
+        try:
+            waiter = subprocess.Popen(
+                [*self._tmux_base_cmd(), "wait-for", _TMUX_STARTED_ON_ATTACH_CHANNEL],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            return True
+        try:
+            while not stop_event.is_set():
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    waiter.wait(_IDLE_POLL_INTERVAL_SECONDS)
+                    return True
+            return False
+        finally:
+            if waiter.poll() is None:
+                waiter.kill()
+                waiter.wait()
 
     def _wait_next_idle_tick(
         self,
