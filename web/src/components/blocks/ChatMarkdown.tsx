@@ -12,7 +12,7 @@
 
 import type React from "react";
 import { useInRouterContext } from "react-router-dom";
-import { Link, useRebasePath } from "@/lib/routing";
+import { Link, useNavigate, useRebasePath } from "@/lib/routing";
 import { cloneElement, createContext, useContext, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -62,6 +62,7 @@ import {
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
 import { IN_APP_SPACE_OPEN, sameServerSpacePath } from "@/spaces/ui/spaceNavigation";
+import { isPlainSpaceClick } from "@/spaces/ui/useOpenSpaceInPlace";
 import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
 import {
   isPinned,
@@ -397,24 +398,53 @@ function currentServerSessionPath(href: unknown): string | null {
   return sameServerSessionPath(href, window.location);
 }
 
-/** A link to a page of this server, routed in the app like a session mention pill. */
-function ServerPageLink({
+/** A session link to this server, routed in the app like a session mention pill. */
+function ServerSessionLink({
   path,
-  state,
   className,
   children,
   target: _target,
   rel: _rel,
   ...props
-}: React.ComponentPropsWithoutRef<"a"> & { path: string; state?: unknown }) {
+}: React.ComponentPropsWithoutRef<"a"> & { path: string }) {
   const linkClass = cn(STREAMDOWN_LINK_CLASS, className);
   // Markdown also renders outside the router (stories, embeds); there the href navigates.
   return useInRouterContext() ? (
-    <Link to={path} state={state} className={linkClass} data-streamdown="link" {...props}>
+    <Link to={path} className={linkClass} data-streamdown="link" {...props}>
       {children}
     </Link>
   ) : (
     <a href={withBasePath(path)} className={linkClass} data-streamdown="link" {...props}>
+      {children}
+    </a>
+  );
+}
+
+/** A space link to this server: a plain click opens the space in the app, others follow the link. */
+function ServerSpaceLink({
+  path,
+  conversationId,
+  className,
+  children,
+  onClick,
+  ...props
+}: React.ComponentPropsWithoutRef<"a"> & { path: string; conversationId: string | undefined }) {
+  const navigate = useNavigate();
+  return (
+    <a
+      className={cn(STREAMDOWN_LINK_CLASS, className)}
+      data-streamdown="link"
+      {...props}
+      onClick={(event) => {
+        onClick?.(event);
+        if (isPlainSpaceClick(event)) {
+          event.preventDefault();
+          navigate(path, { state: IN_APP_SPACE_OPEN });
+        } else if (props.target === "_blank" && props.href) {
+          followLinkWithPopupFallback(event, props.href, conversationId);
+        }
+      }}
+    >
       {children}
     </a>
   );
@@ -510,6 +540,7 @@ export function WorkspaceFileLink({
   // Scopes the desktop in-app browser route to this conversation's view.
   const conversationId = useFileViewerConversationId();
   const rebasePath = useRebasePath();
+  const inRouter = useInRouterContext();
   const { root, home } = useChatLinkWorkspacePaths();
 
   if (!path) {
@@ -529,9 +560,9 @@ export function WorkspaceFileLink({
     const sessionPath = currentServerSessionPath(href);
     if (sessionPath) {
       return (
-        <ServerPageLink path={sessionPath} className={className} title={title} {...props}>
+        <ServerSessionLink path={sessionPath} className={className} title={title} {...props}>
           {children}
-        </ServerPageLink>
+        </ServerSessionLink>
       );
     }
     // Rebase an app-internal link (e.g. an agent's `/clear` "the new chat"
@@ -540,23 +571,27 @@ export function WorkspaceFileLink({
     // markdown anchors, so they are prefixed here.
     const destination = projectHref ?? href;
     const rebased = typeof destination === "string" ? withBasePath(destination) : destination;
-    const spacePath = typeof rebased === "string" ? sameServerSpacePath(rebased, rebasePath) : null;
+    const download = props.download != null && props.download !== false;
+    const spacePath =
+      inRouter && !download && typeof rebased === "string"
+        ? sameServerSpacePath(rebased, rebasePath)
+        : null;
     if (spacePath) {
       return (
         <ChatLinkPin href={rebased} conversationId={conversationId} label={children}>
-          <ServerPageLink
+          <ServerSpaceLink
+            href={rebased}
             path={spacePath}
-            state={IN_APP_SPACE_OPEN}
+            conversationId={conversationId}
             className={className}
             title={title}
             {...props}
           >
             {children}
-          </ServerPageLink>
+          </ServerSpaceLink>
         </ChatLinkPin>
       );
     }
-    const download = props.download != null && props.download !== false;
     // Streamdown renders external links with target="_blank"; those need the
     // popup fallback so a click still works where new tabs can't open.
     const blankHref =

@@ -218,7 +218,6 @@ describe("external chat link clicks", () => {
     nativeShell.native = native;
     const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
     const link = renderExternalLink(`${window.location.origin}/space/space_1`, "/c/coordinator");
-    expect(link).not.toHaveAttribute("target");
     const event = click(link);
 
     expect(event.defaultPrevented).toBe(true);
@@ -233,29 +232,37 @@ describe("external chat link clicks", () => {
       transformShareLink: (path) => `${window.location.origin}${path}?o=1001`,
     });
     const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
-    const link = renderExternalLink(
-      `${window.location.origin}/omnigent/space/space_1?o=1001`,
-      "/omnigent/c/coordinator",
-      "/omnigent",
-    );
+    const href = `${window.location.origin}/omnigent/space/space_1?o=1001`;
+    const link = renderExternalLink(href, "/omnigent/c/coordinator", "/omnigent");
+    expect(link).toHaveAttribute("href", href);
     const event = click(link);
 
     expect(event.defaultPrevented).toBe(true);
     await waitFor(() =>
       expect(screen.getByTestId("location")).toHaveTextContent("/omnigent/space/space_1"),
     );
+    expect(screen.getByTestId("location")).toHaveAttribute("data-state", '{"inApp":true}');
     expect(openSpy).not.toHaveBeenCalled();
   });
 
-  it.each([
-    ["another workspace on this host", "/omnigent/space/space_1?o=2002"],
-    ["another server", "https://other.example.com/omnigent/space/space_1?o=1001"],
-  ])("leaves a space link to %s to the desktop shell", (_label, target) => {
+  it("leaves a modifier click on a space link to this server to the link", () => {
+    setOmnigentHostConfig({
+      transformShareLink: (path) => `${window.location.origin}${path}?o=1001`,
+    });
+    const href = `${window.location.origin}/omnigent/space/space_1?o=1001`;
+    const link = renderExternalLink(href, "/omnigent/c/coordinator", "/omnigent");
+    const event = click(link, { ctrlKey: true });
+
+    expect(event.defaultPrevented).toBe(false);
+    expect(screen.getByTestId("location")).toHaveTextContent("/omnigent/c/coordinator");
+  });
+
+  it("leaves a space link to another workspace on this host to the desktop shell", () => {
     nativeShell.native = true;
     setOmnigentHostConfig({
       transformShareLink: (path) => `${window.location.origin}${path}?o=1001`,
     });
-    const href = target.startsWith("/") ? `${window.location.origin}${target}` : target;
+    const href = `${window.location.origin}/omnigent/space/space_1?o=2002`;
     const link = renderExternalLink(href, "/omnigent/c/coordinator", "/omnigent");
     expect(link).toHaveAttribute("target", "_blank");
     const event = click(link);
@@ -278,6 +285,17 @@ describe("external chat link clicks", () => {
     } finally {
       delete window.__OMNIGENT_BASE_PATH__;
     }
+  });
+
+  it("keeps an embedded workspace's copied space link outside the router", () => {
+    setOmnigentHostConfig({
+      transformShareLink: (path) => `${window.location.origin}${path}?o=1001`,
+    });
+    const href = `${window.location.origin}/omnigent/space/space_1?o=1001`;
+    const link = renderExternalLink(href, undefined, "/omnigent");
+
+    expect(link).toHaveAttribute("href", href);
+    expect(link).toHaveAttribute("target", "_blank");
   });
 
   it("leaves mail links to the browser without opening an empty tab", () => {

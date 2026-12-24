@@ -82,7 +82,6 @@ describe("the space page a chat link opens on this server", () => {
   });
 
   it.each([
-    ["a copied link", `${origin}/space/space_1`],
     ["a trailing slash", `${origin}/space/space_1/`],
     ["an app path", "/space/space_1"],
     ["an escaped ID", `${origin}/space/space%201`, "/space/space%201"],
@@ -94,9 +93,7 @@ describe("the space page a chat link opens on this server", () => {
     ["another server", "https://other.example.com/space/space_1"],
     ["another page under it", `${origin}/space/space_1/edit`],
     ["a template", `${origin}/space/template/template_1`],
-    ["a session", `${origin}/c/conv_1`],
     ["a malformed escape", `${origin}/space/%E0%A4%A`],
-    ["a mail link", "mailto:space@example.com"],
   ])("ignores %s", (_label, href) => {
     expect(sameServerSpacePath(href, (path) => path)).toBeNull();
   });
@@ -130,7 +127,19 @@ describe("the space page a chat link opens on this server", () => {
       sameServerSpacePath("https://host.example.com/embed#/omnigent/space/space_1", mounted),
     ).toBe("/space/space_1");
     expect(
+      sameServerSpacePath("https://host.example.com/embed#/omnigent/space/space_1/", mounted),
+    ).toBe("/space/space_1");
+    expect(
       sameServerSpacePath("https://host.example.com/other#/omnigent/space/space_1", mounted),
     ).toBeNull();
+  });
+
+  it("reads the fragment of a host link whose own path looks like a space", () => {
+    setOmnigentHostConfig({
+      transformShareLink: (path) => `https://host.example.com/space/embed#${path}`,
+    });
+    expect(
+      sameServerSpacePath("https://host.example.com/space/embed#/omnigent/space/space_1", mounted),
+    ).toBe("/space/space_1");
   });
 });

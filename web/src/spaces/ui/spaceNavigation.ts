@@ -99,7 +99,7 @@ export function spaceLink(spaceId: string, rebasePath: (path: string) => string)
   return transform ? transform(path) : `${window.location.origin}${withBasePath(path)}`;
 }
 
-// A space page's segment in a link's path, or in its fragment for a host that routes by hash.
+// A space page's segment in a link's fragment, for a host that routes by hash, or in its path.
 const SPACE_LINK_SEGMENT = /\/space\/([^/?#]+)\/?(?:[?#]|$)/;
 
 // The app path of the space page `href` opens when `spaceLink` wrote it for this server, else
@@ -111,12 +111,17 @@ export function sameServerSpacePath(
   try {
     const link = new URL(href, window.location.href);
     if (link.protocol !== "http:" && link.protocol !== "https:") return null;
-    const segment = SPACE_LINK_SEGMENT.exec(`${link.pathname}${link.hash}`)?.[1];
+    const segment =
+      SPACE_LINK_SEGMENT.exec(link.hash)?.[1] ?? SPACE_LINK_SEGMENT.exec(link.pathname)?.[1];
     if (!segment) return null;
     const spaceId = decodeURIComponent(segment);
     const own = new URL(spaceLink(spaceId, rebasePath), window.location.href);
-    const path = (url: URL) => url.pathname.replace(/\/+$/, "");
-    if (link.origin !== own.origin || path(link) !== path(own) || link.hash !== own.hash) {
+    const trim = (part: string) => part.replace(/\/+$/, "");
+    if (
+      link.origin !== own.origin ||
+      trim(link.pathname) !== trim(own.pathname) ||
+      trim(link.hash) !== trim(own.hash)
+    ) {
       return null;
     }
     for (const [key, value] of own.searchParams) {
