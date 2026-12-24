@@ -7131,6 +7131,41 @@ def test_settled_answer_cut_off_at_output_limit_is_not_a_completed_turn() -> Non
     assert rpc._line_queue.get_nowait() is None, "the turn read past its own frames"
 
 
+@pytest.mark.parametrize(
+    ("pi_version", "pi_ends_run"),
+    [
+        pytest.param((0, 80, 3), True, id="older-pi-agent-end"),
+        pytest.param(None, False, id="unknown-pi-exits"),
+        pytest.param(_SETTLED_PI_VERSION, False, id="settled-pi-exits"),
+    ],
+)
+def test_answer_cut_off_at_output_limit_fails_with_usage_when_pi_ends_or_exits(
+    pi_version: tuple[int, int, int] | None, pi_ends_run: bool
+) -> None:
+    truncated = {
+        **_pi_assistant_message_with_usage(text="Partial", output_tokens=16_384),
+        "stopReason": "length",
+    }
+    executor, _rpc = _session_executor(
+        [
+            _rpc_frame(type="response", success=True),
+            _rpc_frame(type="message_start", message={"role": "assistant"}),
+            _text_delta_frame("Partial"),
+            _rpc_frame(type="message_end", message=truncated),
+            *([_rpc_frame(type="agent_end", messages=[truncated])] if pi_ends_run else []),
+            None,
+        ],
+        pi_version=pi_version,
+    )
+
+    events = _run(_run_session_turn(executor, "Write scores.jsonl."))
+
+    assert not [e for e in events if isinstance(e, TurnComplete)]
+    (error,) = [e for e in events if isinstance(e, ExecutorError)]
+    assert error.code == "output_limit_exceeded"
+    assert error.usage is not None and error.usage["output_tokens"] == 16_384
+
+
 def test_settled_turn_completes_after_pi_continues_past_truncated_tool_call() -> None:
     """pi fails a tool call cut off at the output limit and asks the model again;
     the later completed reply finishes the turn."""

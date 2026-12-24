@@ -3355,26 +3355,28 @@ class PiExecutor(Executor):
                 # EOF: pi exited mid-turn.
                 stderr = "\n".join(rpc._stderr_lines) if rpc._stderr_lines else ""
                 stderr_suffix = f" Stderr: {stderr}" if stderr else ""
+                turn_usage = _aggregate_pi_turn_usage(message_usages, model)
+                usage = dict(turn_usage) if turn_usage is not None else None
                 if settled_boundary:
                     await self._evict_rpc(session_key, rpc)
                     yield ExecutorError(
                         message=pending_error
                         or f"Pi process ended before the turn settled.{stderr_suffix}",
+                        usage=usage,
                         code=pending_error_code,
                     )
                 elif pending_error is not None:
-                    yield ExecutorError(message=pending_error, code=pending_error_code)
+                    yield ExecutorError(
+                        message=pending_error, usage=usage, code=pending_error_code
+                    )
                 elif not streamed_any and not response_text:
                     yield ExecutorError(
-                        message=f"Pi process ended without response.{stderr_suffix}"
+                        message=f"Pi process ended without response.{stderr_suffix}",
+                        usage=usage,
                     )
                 else:
-                    turn_usage = _aggregate_pi_turn_usage(message_usages, model)
                     _notify_usage_from_dict(model=model, usage=turn_usage)
-                    yield TurnComplete(
-                        response=response_text,
-                        usage=dict(turn_usage) if turn_usage is not None else None,
-                    )
+                    yield TurnComplete(response=response_text, usage=usage)
                 return
 
             try:
