@@ -39,6 +39,7 @@ import type * as SessionPanelModule from "./ProjectSessionPanel";
 import {
   factoryKeys,
   factorySharesKey,
+  type ApprovalRule,
   type FactorySettings,
   type FactorySpend,
   type FactoryWorkRules,
@@ -14125,7 +14126,26 @@ describe("Config contents", () => {
     const savedRules = { ...defaults, kinds: [updated, updatedBug] };
     const regions = () => screen.getAllByRole("region", { name: "Ticket kinds" });
 
-    it("saves one approval at a time and confirms deletion without changing other rules", async () => {
+    const legalApproval: ApprovalRule = {
+      id: "legal",
+      name: "Legal",
+      approvers: { roles: ["owner", "editor"], members: ["editor@example.com"] },
+      ask_at: "start",
+      when: [
+        {
+          requester: "external",
+          risk: null,
+          stages: ["review"],
+          labels: [
+            { key: "priority", value: "high", exclude: false },
+            { key: "draft", value: null, exclude: true },
+          ],
+          kinds: ["bug", "feature"],
+        },
+      ],
+    };
+
+    it("edits one approval without changing other rules", async () => {
       const { writes, preconditions, server } = serveWorkRules(true);
       server.delegation = true;
       server.labelFilters = true;
@@ -14142,7 +14162,7 @@ describe("Config contents", () => {
           },
         ],
       };
-      const client = renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+      renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
       const section = within(await screen.findByRole("region", { name: "Approvals" }));
       expect(screen.queryByRole("region", { name: "Ticket kinds" })).toBeNull();
       fireEvent.click(section.getByRole("button", { name: "Edit Technical review" }));
@@ -14178,6 +14198,17 @@ describe("Config contents", () => {
           ],
         },
       });
+      expect(writes()).toHaveLength(1);
+      expect(writes()[0]).toMatchObject({ work_rules: { kinds: template.kinds } });
+      expect(preconditions).toEqual(['"0"']);
+    });
+
+    it("adds one approval with approvers and retries a refused save", async () => {
+      const { writes, preconditions, server } = serveWorkRules(true);
+      server.delegation = true;
+      server.labelFilters = true;
+      renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+      const section = within(await screen.findByRole("region", { name: "Approvals" }));
       fireEvent.click(section.getByText("Add approval"));
       expect(section.getByRole("heading", { name: "Approvers" })).toBeVisible();
       expect(section.getByRole("button", { name: "Remove Project owner" })).toBeVisible();
@@ -14189,12 +14220,13 @@ describe("Config contents", () => {
         pointerType: "mouse",
         ctrlKey: false,
       });
-      fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Project owner" }));
+      const approvers = within(await screen.findByRole("menu"));
+      fireEvent.click(approvers.getByRole("menuitemcheckbox", { name: "Project owner" }));
       expect(section.getByText("Save")).toBeDisabled();
-      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Project owner" }));
-      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Managers" }));
-      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Editors" }));
-      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "@editor@example.com" }));
+      fireEvent.click(approvers.getByRole("menuitemcheckbox", { name: "Project owner" }));
+      fireEvent.click(approvers.getByRole("menuitemcheckbox", { name: "Managers" }));
+      fireEvent.click(approvers.getByRole("menuitemcheckbox", { name: "Editors" }));
+      fireEvent.click(approvers.getByRole("menuitemcheckbox", { name: "@editor@example.com" }));
       fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
       fireEvent.click(section.getByRole("button", { name: "Remove Managers" }));
       expect(section.getByRole("button", { name: "Remove Editors" })).toBeVisible();
@@ -14202,8 +14234,56 @@ describe("Config contents", () => {
       const timing = section.getByRole("button", { name: "Rule" });
       expect(timing).toHaveTextContent("Ask before completing");
       fireEvent.pointerDown(timing, { button: 0, pointerType: "mouse", ctrlKey: false });
-      expect(await screen.findAllByRole("menuitemradio")).toHaveLength(2);
-      fireEvent.click(screen.getByRole("menuitemradio", { name: "Ask before starting" }));
+      const timingMenu = within(await screen.findByRole("menu"));
+      expect(timingMenu.getAllByRole("menuitemradio")).toHaveLength(2);
+      fireEvent.click(timingMenu.getByRole("menuitemradio", { name: "Ask before starting" }));
+      await waitFor(() => expect(section.getByRole("button", { name: "Rule" })).toHaveFocus());
+      expect(section.queryByText("Add approval")).toBeNull();
+      expect(writes()).toHaveLength(0);
+      server.refuse = true;
+      fireEvent.click(section.getByText("Save"));
+      expect(await section.findByRole("alert")).toHaveTextContent("Shorten the instructions");
+      expect(section.getByLabelText("Approval name")).toHaveValue("Legal");
+      server.refuse = false;
+      fireEvent.click(section.getByText("Save"));
+      await section.findByText("Legal");
+      expect(section.getByText("Ask before starting")).toBeVisible();
+      const overflow = section.getByRole("button", { name: /^\+1 approver/ });
+      fireEvent.pointerUp(overflow, { pointerType: "touch" });
+      expect(await screen.findByText("All approvers (3)")).toBeVisible();
+      expect(screen.getByText("@editor@example.com")).toBeVisible();
+      fireEvent.keyDown(overflow, { key: "Escape" });
+      expect(writes()[1]).toMatchObject({
+        work_rules: {
+          ...template,
+          approvals: [
+            template.approvals[0],
+            { ...legalApproval, id: "", when: [{ kinds: [], requester: "any", risk: null }] },
+          ],
+        },
+      });
+      expect(writes()).toHaveLength(2);
+      expect(preconditions).toEqual(['"0"', '"0"']);
+    });
+
+    it("adds approval conditions without changing its approvers or other rules", async () => {
+      const { writes, preconditions, server } = serveWorkRules(true);
+      server.delegation = true;
+      server.labelFilters = true;
+      renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+      const section = within(await screen.findByRole("region", { name: "Approvals" }));
+      fireEvent.click(section.getByText("Add approval"));
+      fireEvent.change(section.getByLabelText("Approval name"), { target: { value: "Legal" } });
+      fireEvent.pointerDown(section.getByRole("button", { name: "Add approver" }), {
+        button: 0,
+        pointerType: "mouse",
+        ctrlKey: false,
+      });
+      const approvers = within(await screen.findByRole("menu"));
+      fireEvent.click(approvers.getByRole("menuitemcheckbox", { name: "Editors" }));
+      fireEvent.click(approvers.getByRole("menuitemcheckbox", { name: "@editor@example.com" }));
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+      await chooseRule(section.getByRole("button", { name: "Rule" }), "Ask before starting");
       await waitFor(() => expect(section.getByRole("button", { name: "Rule" })).toHaveFocus());
       expect(section.getByText("All tickets")).toBeVisible();
       expect(section.queryByText("Action")).toBeNull();
@@ -14240,8 +14320,6 @@ describe("Config contents", () => {
       expect(section.getByText("OR")).toBeVisible();
       fireEvent.click(section.getByRole("button", { name: "Delete condition 2" }));
       expect(section.queryByText("OR")).toBeNull();
-      expect(section.queryByText("Add approval")).toBeNull();
-      expect(writes()).toHaveLength(1);
       server.refuse = true;
       fireEvent.click(section.getByText("Save"));
       expect(await section.findByRole("alert")).toHaveTextContent("Shorten the instructions");
@@ -14252,38 +14330,23 @@ describe("Config contents", () => {
       expect(section.getByText("Stage Review")).toBeVisible();
       expect(section.getByText("Ask before starting")).toBeVisible();
       expect(section.getByText("priority = high")).toBeVisible();
-      const overflow = section.getByRole("button", { name: /^\+1 approver/ });
-      fireEvent.pointerUp(overflow, { pointerType: "touch" });
-      expect(await screen.findByText("All approvers (3)")).toBeVisible();
-      expect(screen.getByText("@editor@example.com")).toBeVisible();
-      fireEvent.keyDown(overflow, { key: "Escape" });
-      expect(writes()[2]).toMatchObject({
+      expect(writes()).toHaveLength(2);
+      expect(writes()[1]).toMatchObject({
         work_rules: {
-          format: 3,
-          approvals: [
-            { id: "approved" },
-            {
-              id: "",
-              name: "Legal",
-              approvers: { roles: ["owner", "editor"], members: ["editor@example.com"] },
-
-              ask_at: "start",
-              when: [
-                {
-                  requester: "external",
-                  stages: ["review"],
-                  labels: [
-                    { key: "priority", value: "high", exclude: false },
-                    { key: "draft", value: null, exclude: true },
-                  ],
-                  kinds: ["bug", "feature"],
-                },
-              ],
-            },
-          ],
-          kinds: [{ id: "feature" }, { id: "bug" }],
+          ...template,
+          approvals: [template.approvals[0], { ...legalApproval, id: "" }],
         },
       });
+      expect(preconditions).toEqual(['"0"', '"0"']);
+    });
+
+    it("protects an approval draft when label filter support changes", async () => {
+      const { writes, server } = serveWorkRules(true);
+      server.delegation = true;
+      server.labelFilters = true;
+      server.saved = { ...template, approvals: [...template.approvals, legalApproval] };
+      const client = renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+      const section = within(await screen.findByRole("region", { name: "Approvals" }));
       fireEvent.click(section.getByRole("button", { name: "Edit Legal" }));
       server.labelFilters = undefined;
       await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
@@ -14294,19 +14357,30 @@ describe("Config contents", () => {
       await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
       await waitFor(() => expect(section.getByText("Save")).toBeEnabled());
       fireEvent.click(section.getByText("Cancel"));
+      expect(writes()).toEqual([]);
+    });
+
+    it("confirms approval deletion without changing other rules", async () => {
+      const { writes, preconditions, server } = serveWorkRules(true);
+      server.delegation = true;
+      server.labelFilters = true;
+      server.saved = { ...template, approvals: [...template.approvals, legalApproval] };
+      renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+      const section = within(await screen.findByRole("region", { name: "Approvals" }));
       fireEvent.click(section.getByRole("button", { name: "Delete Legal" }));
       fireEvent.click(section.getByText("Cancel"));
-      expect(writes()).toHaveLength(3);
+      expect(writes()).toEqual([]);
       fireEvent.click(section.getByRole("button", { name: "Delete Legal" }));
       fireEvent.click(section.getByText("Delete approval"));
       fireEvent.click(await section.findByRole("button", { name: "Delete Technical review" }));
-      expect(writes()[3]).toMatchObject({
-        work_rules: { approvals: [{ id: "approved" }] },
+      expect(writes()[0]).toMatchObject({
+        work_rules: { ...template, approvals: [template.approvals[0]] },
       });
       fireEvent.click(section.getByText("Delete approval"));
       expect(await section.findByText("No approvals configured.")).toBeVisible();
-      expect(preconditions).toEqual(['"0"', '"1"', '"1"', '"2"', '"3"']);
-      expect(writes()[4]).toMatchObject({ work_rules: { format: 3, approvals: [] } });
+      expect(preconditions).toEqual(['"0"', '"1"']);
+      expect(writes()[1]).toEqual({ work_rules: { ...template, approvals: [] } });
+      expect(writes()).toHaveLength(2);
     });
 
     it.each([false, true])(
