@@ -886,7 +886,8 @@ async def test_factory_project_session_cleanup_and_delete(
                 ]
                 assert len(project_reads) == 1, project_reads
                 summaries = (await client.get("/v1/sessions/projects", headers=AS_ALICE)).json()
-                assert summaries[0]["sessions_follow_project_acl"] is False
+                assert summaries[0]["factory_enabled"] is True
+                assert "sessions_follow_project_acl" not in summaries[0]
                 with recorded_statements(db_uri, own_work_only=True) as statements:
                     refused = await client.post(cleanup_url, headers=AS_ALICE)
                 assert refused.status_code == 409, refused.text
@@ -1256,8 +1257,7 @@ async def test_factory_session_refuses_route_tool_and_automation_shares(
                     ),
                 )
             )
-        assert result["error"] == "access_denied"
-        assert "project's Share" in result["detail"]
+        assert result == {"error": "access_denied", "session_id": session_id}
         task = SqlAlchemyScheduledTaskStore(db_uri).create(
             uuid.uuid4().hex, "daily", "work", "FREQ=HOURLY", None, AGENT_ID, "UTC"
         )

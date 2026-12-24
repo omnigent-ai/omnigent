@@ -8349,16 +8349,20 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     }
     assert all(row is not None and row.project_id == project_id for row in stored.values())
 
-    # The older client's project deletion request archives a role before detaching it.
+    # A legacy archive-and-unfile request cannot bypass the Factory boundary.
     writer = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
         project_id, actor_user_id=ALICE, name="Writer", agent_id=IDENTITY_AGENT_ID
     )
     leaving_role = await _filed_session(on, project_id, project_identity_id=writer.id)
     unfile = {"archived": True, "project_id": "", "labels": {"omni_project": ""}}
-    deleting = await on.patch(f"/v1/sessions/{leaving_role}", json=unfile, headers=HEADERS)
-    assert deleting.status_code == 200, deleting.text
-    left = conversations.get_conversation(leaving_role)
-    assert left is not None and left.archived and left.project_id is None
+    before = conversations.get_conversation(leaving_role)
+    assert before is not None and not before.archived
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        deleting = await on.patch(f"/v1/sessions/{leaving_role}", json=unfile, headers=HEADERS)
+    assert deleting.status_code == 403, deleting.text
+    assert deleting.json()["error"]["code"] == "forbidden"
+    assert not any(map(is_write_statement, statements)), statements
+    assert conversations.get_conversation(leaving_role) == before
     # Other combined edits still cannot unfile the representative's live role sibling.
     holding = await on.patch(
         f"/v1/sessions/{plain}", json={**unfile, "title": "Rename"}, headers=HEADERS
@@ -8374,7 +8378,7 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     # An exact real-route SQL budget: the off path reads no session owner. Five are the
     # Mac Chrome write middleware's one-time look at this session's provenance stamp on a
     # fresh app, which it then remembers.
-    assert len(statements) == 69, statements
+    assert len(statements) == 65, statements
     # Only the destination ownership check reads a project while Factory is off.
     assert sum("FROM projects" in sql for sql in statements) == 1, statements
     unfiled = await move(off, plain, "")

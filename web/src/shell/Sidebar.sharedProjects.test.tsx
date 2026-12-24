@@ -1508,7 +1508,11 @@ it.each(["rename", "delete", "delete-legacy", "delete-active", "create"] as cons
       id: "a".repeat(32),
       name: "Current",
       ...(action === "delete-active"
-        ? { factory_enabled: true, project_sessions_cleanup: true }
+        ? {
+            factory_enabled: true,
+            sessions_follow_project_acl: true,
+            project_sessions_cleanup: true,
+          }
         : {}),
       config: {
         host_id: "host_current",
@@ -1747,20 +1751,20 @@ it.each(["rename", "delete", "delete-legacy", "delete-active", "create"] as cons
     } else {
       const dialog = await screen.findByRole("dialog", { name: "Delete project?" });
       fireEvent.click(within(dialog).getByRole("button", { name: "Delete project" }));
-      if (action === "delete-legacy" || action === "delete-active") {
+      if (action === "delete-active") {
         expect(
           await within(dialog).findByTestId("delete-project-running-warning"),
-        ).toHaveTextContent(
-          action === "delete-legacy"
-            ? "Some sessions may have agents still working"
-            : "1 session in Current has an agent still working",
-        );
+        ).toHaveTextContent("1 session in Current has an agent still working");
         expect(writes).toEqual([]);
         fireEvent.click(within(dialog).getByRole("button", { name: "Delete anyway" }));
       }
       await waitFor(() => expect(projects).not.toContain(current));
-      expect(previewIds.length).toBeGreaterThan(0);
-      expect(previewIds.every((id) => id === current.id)).toBe(true);
+      if (action === "delete-active") {
+        expect(previewIds.length).toBeGreaterThan(0);
+        expect(previewIds.every((id) => id === current.id)).toBe(true);
+      } else {
+        expect(previewIds).toEqual([]);
+      }
       expect(writes).toEqual([
         action === "delete-active" ? `CLEANUP ${current.id}` : `PATCH ${sessions[0].id}`,
         `DELETE ${current.id}`,
