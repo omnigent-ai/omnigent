@@ -311,6 +311,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _NativeTerminalCheck,
     _persist_external_conversation_item,
     _persist_model_change_note,
+    _prepare_cleanup_descendant_stop,
     _publish_runner_recovered_status,
     _read_session_snapshot_inputs,
     _run_managed_launch,
@@ -5326,6 +5327,13 @@ def register_core_routes(
         cleanup_caller_id: str | None = None,
     ) -> bool:
         """Persist archive state and schedule teardown only after a successful write."""
+        cleanup_descendant_ids = (
+            await _prepare_cleanup_descendant_stop(
+                normalize_uuid(session_id) or session_id, conversation_store
+            )
+            if archived and wait_for_stop
+            else None
+        )
         if expected_runner is not None:
             if cleanup_project_id is not None and expected_runner.project_id != cleanup_project_id:
                 return False
@@ -5398,6 +5406,7 @@ def register_core_routes(
                         runner_router,
                         getattr(request.app.state, "host_registry", None),
                         require_stop_ack=True,
+                        cleanup_descendant_ids=cleanup_descendant_ids,
                         **options,
                     )
                     tasks[key] = task

@@ -496,6 +496,7 @@ async def test_cleanup_acknowledgements_preserve_default_stop_contract(
     [
         "lost_acknowledgement",
         "stop_timeout",
+        "oversized_family",
         "normal_exit",
         "expired_sharer_archive",
         "host_restarted",
@@ -705,9 +706,27 @@ async def test_cleanup_recovers_exact_session_stop_status(
             store.set_host_id(root, host_id, workspace="/tmp/demo")
             store.set_runner_id(root, runner_id)
             store.update_conversation(
-                root, archived=state not in {"lost_acknowledgement", "stop_timeout"}
+                root,
+                archived=state not in {"lost_acknowledgement", "stop_timeout", "oversized_family"},
             )
             tracking.started(root, runner_id)
+            if state == "oversized_family":
+                from omnigent.server.project_cleanup_walks import CLEANUP_WALK_MEMBER_CAP
+
+                for _ in range(CLEANUP_WALK_MEMBER_CAP + 1):
+                    store.create_conversation(agent_id=AGENT_ID, parent_conversation_id=root)
+                response = await client.post(
+                    f"/v1/projects/{project}/sessions:cleanup", headers=AS_ALICE
+                )
+                assert response.status_code == 409, response.text
+                assert response.json()["error"]["cleanup_code"] == "cleanup_collection_too_large"
+                assert response.json()["error"]["retryable"] is False
+                current = store.get_conversation(root)
+                assert current is not None and not current.archived
+                assert current.project_id == project and current.runner_id == runner_id
+                assert tracking.status(root, runner_id) == "running"
+                assert not sent
+                return
             if state == "expired_sharer_archive":
                 assert app.state.factory.enabled_for(ALICE)
                 assert not app.state.factory.enabled_for(BOB)

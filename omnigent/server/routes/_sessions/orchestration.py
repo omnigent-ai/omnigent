@@ -1063,12 +1063,29 @@ def _schedule_deferred_elicitation_clear(
     task.add_done_callback(_deferred_elicitation_clear_tasks.discard)
 
 
+async def _prepare_cleanup_descendant_stop(
+    session_id: str,
+    conversation_store: ConversationStore,
+) -> list[str]:
+    """Collect and reserve cleanup stop work before the archive write."""
+    from omnigent.server.project_cleanup_walks import current_cleanup_budget
+
+    descendant_ids = await _collect_descendant_conversation_ids(
+        conversation_store, session_id, cleanup=True
+    )
+    budget = current_cleanup_budget()
+    assert budget is not None
+    budget.reserve_consumer(len(descendant_ids) + 1)
+    return descendant_ids
+
+
 async def _best_effort_stop(
     session_id: str,
     conversation_store: ConversationStore,
     runner_router: Any,
     *,
     cleanup: bool = False,
+    cleanup_descendant_ids: list[str] | None = None,
 ) -> list[str]:
     """Stop a running session before a destructive lifecycle action.
 
@@ -1094,16 +1111,16 @@ async def _best_effort_stop(
     from omnigent.server.project_cleanup_walks import CleanupPending
 
     try:
-        options = {"cleanup": True} if cleanup else {}
-        descendant_ids = await _collect_descendant_conversation_ids(
-            conversation_store, session_id, **options
-        )
         if cleanup:
-            from omnigent.server.project_cleanup_walks import current_cleanup_budget
-
-            budget = current_cleanup_budget()
-            assert budget is not None
-            budget.reserve_consumer(len(descendant_ids) + 1)
+            descendant_ids = (
+                cleanup_descendant_ids
+                if cleanup_descendant_ids is not None
+                else await _prepare_cleanup_descendant_stop(session_id, conversation_store)
+            )
+        else:
+            descendant_ids = await _collect_descendant_conversation_ids(
+                conversation_store, session_id
+            )
         status = _session_status_with_child_rollup(session_id, descendant_ids)
         own_status = _session_status_from_cache(session_id)
     except CleanupPending:
@@ -1380,6 +1397,7 @@ async def _archive_stop(
     sandbox_config: ManagedSandboxDeployment | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
     require_stop_ack: bool = False,
+    cleanup_descendant_ids: list[str] | None = None,
     cleanup_factory: Any = None,
     cleanup_caller_id: str | None = None,
 ) -> bool:
@@ -1463,7 +1481,9 @@ async def _archive_stop(
     # stop marker below, which would exclude the session from child recovery.
     _pending_archive_stops.pop(session_id, None)
 
-    stop_options = {"cleanup": True} if require_stop_ack else {}
+    stop_options: dict[str, Any] = {"cleanup": True} if require_stop_ack else {}
+    if require_stop_ack and cleanup_descendant_ids is not None:
+        stop_options["cleanup_descendant_ids"] = cleanup_descendant_ids
     await _facade._best_effort_stop(session_id, conversation_store, runner_router, **stop_options)
     # Idle native workers retain processes too. Release only this session's
     # resources so children sharing an ancestor's runner leave the ancestor up.
@@ -1726,6 +1746,7 @@ def _spawn_archive_stop(
     host_session_recoverer: HostSessionRecoverer | None = None,
     after_turn: bool = False,
     require_stop_ack: bool = False,
+    cleanup_descendant_ids: list[str] | None = None,
     cleanup_factory: Any = None,
     cleanup_caller_id: str | None = None,
 ) -> asyncio.Task[bool]:
@@ -1779,6 +1800,8 @@ def _spawn_archive_stop(
         except asyncio.CancelledError:
             return False
         options: dict[str, Any] = {"require_stop_ack": True} if require_stop_ack else {}
+        if require_stop_ack and cleanup_descendant_ids is not None:
+            options["cleanup_descendant_ids"] = cleanup_descendant_ids
         if cleanup_factory is not None:
             options["cleanup_factory"] = cleanup_factory
             options["cleanup_caller_id"] = cleanup_caller_id
