@@ -58,6 +58,29 @@ SPACE_GRANT_LEVELS_BY_MODE: dict[str, frozenset[int]] = {
 }
 
 
+class FactorySessionPolicy(Protocol):
+    """The live, owner-specific Factory gate; policy reads never open sealed settings."""
+
+    def may_be_enabled(self) -> bool: ...
+
+    def enabled_for(self, owner_id: str | None) -> bool: ...
+
+
+_factory_policy: ContextVar[FactorySessionPolicy | None] = ContextVar(
+    "factory_session_policy", default=None
+)
+
+
+@contextmanager
+def factory_session_policy_scope(factory: FactorySessionPolicy | None) -> Iterator[None]:
+    """Supply the live gate without caching its answer across operations."""
+    token = _factory_policy.set(factory)
+    try:
+        yield
+    finally:
+        _factory_policy.reset(token)
+
+
 def is_reserved_grantee(user_id: str) -> bool:
     """Whether *user_id* names the local user or the public, ignoring case and outer space.
 

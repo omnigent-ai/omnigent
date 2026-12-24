@@ -1469,3 +1469,91 @@ def test_the_recorders_grouping_is_independent_of_the_scheduler_wake(stores: _St
         assert session_triggers.max_event_runs_per_minute(task) == 10
     finally:
         session_triggers.install_scheduler_wake(None)
+
+
+def test_cleanup_event_reads_only_matching_trigger_labels(stores: _Stores, db_uri: str) -> None:
+    import sqlalchemy as sa
+
+    from omnigent.db.utils import get_or_create_engine
+
+    matching = stores.task(events=["session.archived"], labels={"env": "prod"})
+    excluded = stores.task(events=["session.archived"], labels={"env": "staging"})
+    continued = stores.session(project_id=uuid.uuid4().hex)
+    stores.task(events=["session.archived"], session_mode="continue", session_id=continued.id)
+    conv = stores.session(labels={"env": "prod", **{f"extra.{i}": "x" for i in range(256)}})
+    engine = get_or_create_engine(db_uri)
+    reads: list[str] = []
+
+    def record(_conn, _cursor, statement, _params, _ctx, _many):
+        sql = " ".join(statement.lower().replace('"', "").split())
+        if sql.startswith("select") and "conversation_labels" in sql:
+            reads.append(sql)
+
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        _notify("session.archived", conv.id, bounded_labels=True)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+    assert stores.events(matching) == [{"type": "session.archived", "session_id": conv.id}]
+    assert stores.events(excluded) == []
+    assert reads
+    assert all(".key in (" in sql for sql in reads), reads
+
+
+def test_cleanup_event_rechecks_edited_trigger_during_hold(
+    stores: _Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    matched = stores.task(events=["session.archived"], labels={"env": "prod"})
+    excluded = stores.task(events=["session.archived"], labels={"env": "staging"})
+    conv = stores.session(labels={"env": "prod", "region": "west"})
+    monkeypatch.setattr(session_triggers, "BATCH_SECONDS", 600)
+    future = session_triggers.notify(
+        "session.archived", conv.id, occurrence=uuid.uuid4().hex, bounded_labels=True
+    )
+    assert future is not None
+    matched_barrier = session_triggers._submit(lambda: None)
+    assert matched_barrier is not None
+    matched_barrier.result(timeout=10)
+    assert not future.done()
+
+    stores.conversations.set_labels(conv.id, {"env": "changed", "region": "east"})
+    stores.tasks.update(
+        matched.id,
+        trigger_config={**matched.trigger_config, "labels": {"env": "prod", "region": "east"}},
+    )
+    stores.tasks.update(
+        excluded.id, trigger_config={**excluded.trigger_config, "labels": {"env": "changed"}}
+    )
+    session_triggers.flush(timeout=10)
+    future.result(timeout=10)
+    assert stores.events(matched) == [{"type": "session.archived", "session_id": conv.id}]
+    assert stores.events(excluded) == []
+
+
+def test_ordinary_event_does_not_copy_labels(
+    stores: _Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    task = stores.task()
+    conv = stores.session(labels={"keep": "value"})
+    copies = []
+
+    class TrackedLabels(dict):
+        def __iter__(self):
+            return super().__iter__()
+
+        def keys(self):
+            copies.append(True)
+            return super().keys()
+
+    original = stores.conversations.get_conversation
+
+    def load(*args, **kwargs):
+        row = original(*args, **kwargs)
+        return replace(row, labels=TrackedLabels(row.labels)) if row is not None else None
+
+    monkeypatch.setattr(stores.conversations, "get_conversation", load)
+    _notify("turn.completed", conv.id, occurrence="ordinary")
+    assert stores.events(task) == [{"type": "turn.completed", "session_id": conv.id}]
+    assert copies == []

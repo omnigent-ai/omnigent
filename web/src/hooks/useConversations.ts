@@ -86,6 +86,9 @@ import {
   createProject as apiCreateProject,
   deleteProject as apiDeleteProject,
   deleteProjectTickets,
+  cleanupProjectSessions,
+  ProjectDeletionAttempt,
+  ProjectCleanupPaused,
   clearProjectTickets,
   getProject as apiGetProject,
   listProjects as apiListProjects,
@@ -2778,6 +2781,8 @@ export interface ProjectSummary {
   name: string;
   /** Whether the project's config enables Factory; absent from older servers. */
   factory_enabled?: boolean;
+  /** Live server support for project-owner session cleanup. */
+  project_sessions_cleanup?: boolean;
   /** Chosen emoji icon (a unicode grapheme), or null/absent for the default
       folder glyph. Sourced from the project's `config.icon`. */
   icon?: string | null;
@@ -3342,6 +3347,18 @@ async function archiveAndUnfileConversation(id: string): Promise<Conversation> {
 
 export type DeleteProjectResult =
   | { status: "deleted"; succeeded: string[]; failed: string[] }
+  | {
+      status: "needs_cleanup_confirmation";
+      ticketCount: number | "unknown";
+      remainingMembers: number;
+    }
+  | {
+      status: "cleanup_paused";
+      remainingMembers: number;
+      ticketCount: number | "unknown";
+      requestsMade: number;
+      requestLimit: number;
+    }
   | { status: "needs_running_confirmation"; runningCount: number }
   | { status: "needs_ticket_confirmation"; ticketCount: number | "unknown" };
 
@@ -3349,18 +3366,95 @@ export type DeleteProjectResult =
  * Running agents and Factory tickets require confirmation before any writes. */
 export function useDeleteProject() {
   const queryClient = useQueryClient();
+  const cleanupAttempts = useRef(new WeakSet<object>());
+  const lastCleanup = useRef<{ id: string; attempt: ProjectDeletionAttempt } | null>(null);
   return useMutation({
-    mutationFn: async ({
-      id,
-      name,
-      stopRunning = false,
-      deleteTickets = false,
-      onTicketProgress,
-    }: Pick<ProjectSummary, "id" | "name"> & {
-      stopRunning?: boolean;
-      deleteTickets?: boolean;
-      onTicketProgress?: (remaining: number) => void;
-    }): Promise<DeleteProjectResult> => {
+    mutationFn: async (
+      variables: Pick<ProjectSummary, "id" | "name"> & {
+        stopRunning?: boolean;
+        confirmCleanup?: boolean;
+        deleteTickets?: boolean;
+        onTicketProgress?: (remaining: number) => void;
+        onSessionProgress?: (remaining: number) => void;
+      },
+    ): Promise<DeleteProjectResult> => {
+      const {
+        id,
+        name,
+        stopRunning = false,
+        confirmCleanup = false,
+        deleteTickets = false,
+        onTicketProgress,
+        onSessionProgress,
+      } = variables;
+      const advertised =
+        queryClient
+          .getQueryData<ProjectSummary[]>(["projects"])
+          ?.find((project) => project.id === id)?.project_sessions_cleanup === true;
+      if (advertised) {
+        cleanupAttempts.current.add(variables);
+        const attempt = new ProjectDeletionAttempt(onSessionProgress);
+        const paused = (): DeleteProjectResult => ({
+          status: "cleanup_paused",
+          remainingMembers: attempt.remainingMembers,
+          ticketCount: attempt.ticketsRemaining ? "unknown" : 0,
+          requestsMade: attempt.requests,
+          requestLimit: attempt.limit,
+        });
+        try {
+          const previous = lastCleanup.current;
+          if (confirmCleanup && previous?.id === id) {
+            attempt.begin({
+              remaining_members: previous.attempt.remainingMembers,
+              cleanup_batch_size: previous.attempt.batchSize,
+              tickets_remaining: previous.attempt.ticketsRemaining,
+            });
+          } else {
+            try {
+              await apiDeleteProject(id, attempt);
+              return { status: "deleted", succeeded: [], failed: [] };
+            } catch (error) {
+              if (
+                !(error instanceof ApiError) ||
+                error.status !== 409 ||
+                !["members_remaining", "tickets_remaining"].includes(
+                  String(error.errorFields.cleanup_code),
+                )
+              )
+                throw error;
+              attempt.begin(error.errorFields);
+            }
+          }
+          lastCleanup.current = { id, attempt };
+          if (!confirmCleanup)
+            return {
+              status: "needs_cleanup_confirmation",
+              ticketCount: attempt.ticketsRemaining ? "unknown" : 0,
+              remainingMembers: attempt.remainingMembers,
+            };
+          await cleanupProjectSessions(id, attempt);
+          if (attempt.ticketsRemaining) await clearProjectTickets(id, onTicketProgress, attempt);
+          try {
+            await apiDeleteProject(id, attempt);
+          } catch (error) {
+            if (
+              !(error instanceof ApiError) ||
+              error.status !== 409 ||
+              !["members_remaining", "tickets_remaining"].includes(
+                String(error.errorFields.cleanup_code),
+              )
+            )
+              throw error;
+            attempt.remaining(error.errorFields.remaining_members);
+            attempt.ticketsRemaining = error.errorFields.tickets_remaining === true;
+            return paused();
+          }
+          return { status: "deleted", succeeded: [], failed: [] };
+        } catch (error) {
+          if (error instanceof ProjectCleanupPaused) return paused();
+          throw error;
+        }
+      }
       const members = await fetchAllProjectSessions(name);
       if (!stopRunning) {
         const runningCount = members.filter(isSessionWorking).length;
@@ -3417,22 +3511,35 @@ export function useDeleteProject() {
       return { status: "deleted", succeeded, failed };
     },
     onSettled: (result, _error, variables) => {
+      const strictCleanup = cleanupAttempts.current.delete(variables);
+      const refetch = strictCleanup ? { refetchType: "none" as const } : {};
+      if (strictCleanup && result?.status === "deleted") {
+        // Let mutation callbacks finish before removing the folder that owns them.
+        setTimeout(
+          () =>
+            queryClient.setQueryData<ProjectSummary[]>(["projects"], (projects) =>
+              projects?.filter((project) => project.id !== variables.id),
+            ),
+          0,
+        );
+      }
       // Nothing was written while the caller is still confirming.
       if (
+        result?.status === "needs_cleanup_confirmation" ||
         result?.status === "needs_running_confirmation" ||
         result?.status === "needs_ticket_confirmation"
       )
         return;
       if (variables.deleteTickets) {
-        void queryClient.invalidateQueries({ queryKey: ["factory", variables.id] });
+        void queryClient.invalidateQueries({ ...refetch, queryKey: ["factory", variables.id] });
       }
       // Refresh regardless of partial failure so the sidebar reflects whatever
       // was actually archived.
-      void queryClient.invalidateQueries({ queryKey: ["conversations"] });
-      void queryClient.invalidateQueries({ queryKey: ["projects"] });
-      void queryClient.invalidateQueries({ queryKey: ["project-sessions"] });
+      void queryClient.invalidateQueries({ ...refetch, queryKey: ["conversations"] });
+      void queryClient.invalidateQueries({ ...refetch, queryKey: ["projects"] });
+      void queryClient.invalidateQueries({ ...refetch, queryKey: ["project-sessions"] });
       // Deleting a project archives its members, growing the archived set.
-      void queryClient.invalidateQueries({ queryKey: ARCHIVED_PROJECT_NAMES_KEY });
+      void queryClient.invalidateQueries({ ...refetch, queryKey: ARCHIVED_PROJECT_NAMES_KEY });
     },
   });
 }

@@ -1433,11 +1433,26 @@ same toasts. Delete project
 archives every session in the folder; when any of them has an agent working,
 awaiting approval, or running background work, the dialog says how many and
 that deleting stops them, then asks again with Delete anyway.
-For a Factory project with tickets, it also asks before permanently removing tickets
-and their activity. Both confirmations precede any session changes. After sessions
-are archived, ticket cleanup reports progress in bounded batches; an error keeps
-the dialog open for retry. Cancelling before cleanup starts leaves data unchanged;
-closing after a partial failure keeps the changes already completed.
+When the summary advertises `project_sessions_cleanup=true`, DELETE first checks
+whether cleanup is needed. One confirmation explains that deletion archives all
+sessions and stops collaborators' work, including any irreversible ticket removal.
+The client counts every deletion-flow API send, including explicit routing and
+rate-limit replays, and disables hidden retries. Cleanup reports the remaining
+member count. Three consecutive responses without a new low pause cleanup with
+backoff; the dialog shows what remains and the next click resumes. Full idle batches
+use `ceil(M/256)+1` requests on the confirmed click. Its hard send limit is
+`1+3M+10T`, where `T` indicates possible tickets; an uncached probe adds one send.
+The client then deletes the empty container. A nonempty live Factory
+project refuses DELETE with `409 members_remaining` without session writes or host
+calls. Missing or false capability keeps the ordinary per-session flow.
+A family stays filed until teardown completes on every host. Cleanup uses projected
+labels, at most 500 walk keys and 1,024 walk statements per request. An evicted or
+replaced replica restarts unfinished reads conservatively. An unreceipted normal exit or lost stop receipt can leave cleanup blocked. The
+existing host reply lacks session-scoped absence evidence, requiring operator intervention.
+The ordinary flow separately confirms permanent removal of tickets and their
+activity before session changes. Ticket cleanup reports progress in bounded batches;
+an error keeps the dialog open for retry. Cancelling before cleanup starts leaves
+data unchanged; closing after a partial failure keeps completed changes.
 With `quick_pick_palette` on, open a session filed in a project, press
 Cmd/Ctrl+K and type "rename project" to open the same dialog for its project.
 Type "move project" there for the folder menu's Move choices (greyed at the
@@ -2751,6 +2766,10 @@ its discoverability.
   `web/src/spaces/ui/SpaceToolbar.test.tsx` covers it.
 
 ## Gotchas
+
+- Project cleanup is request-driven behind the existing live Factory gate, with no
+  schema change or heartbeat work. New clients require an affirmative cleanup
+  capability; older replicas keep their existing behavior.
 
 - UI flag overrides require a known server identity and reported flags. Turning
   QuickPick off suspends the other overrides and hides the header flag. The flag

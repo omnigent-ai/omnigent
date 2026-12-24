@@ -23,13 +23,20 @@ from typing import Any
 from fastapi import APIRouter, Query, Request
 
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
-from omnigent.entities import Project
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.entities import Conversation, Project
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.project_settings import factory_enabled, project_config_view
 from omnigent.factory.session_overlay import auto_compact_window_value
 from omnigent.runner.identity import PROJECT_MOVE_TARGET_HEADER
+from omnigent.runner.routing import ROUTING_LABEL_KEYS
 from omnigent.server.agent_session_scope import agent_scope_enabled
 from omnigent.server.auth import AuthProvider
+from omnigent.server.project_session_cleanup import (
+    apply_project_family_cleanup,
+    preflight_project_family_archive,
+    project_uses_factory,
+    require_family_in_project,
+)
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._session_create_validation import (
     factory_project_runtime_target,
@@ -57,6 +64,8 @@ from omnigent.stores.project_store.factory_seal import open_factory_settings_bat
 _logger = logging.getLogger(__name__)
 _DEFAULT_PROJECT_PAGE = 50
 _MAX_PROJECT_PAGE = 200
+_PROJECT_DELETE_PAGE_SIZE = 128
+_PROJECT_DELETE_PAGES_PER_REQUEST = 2
 
 
 def _to_response(
@@ -421,21 +430,150 @@ def create_projects_router(
         open_settings = _opens_settings(request, user_id)
         return await asyncio.to_thread(_to_response_or_plain, project, open_settings)
 
+    async def cleanup_factory_project_members(
+        request: Request,
+        user_id: str | None,
+        project: Project,
+    ) -> dict[str, bool | int]:
+        if not project_uses_factory(project):
+            raise OmnigentError(
+                "Factory is off; archive and unfile sessions individually "
+                "before deleting the project.",
+                code=ErrorCode.CONFLICT,
+                fields={"cleanup_code": "factory_off"},
+            )
+        if conversation_store is None:
+            raise OmnigentError("Session cleanup unavailable", code=ErrorCode.CONFLICT)
+        after = None
+        remaining_members = _PROJECT_DELETE_PAGE_SIZE * _PROJECT_DELETE_PAGES_PER_REQUEST
+        batches: list[tuple[str, list[Conversation]]] = []
+        selected: set[str] = set()
+        for _ in range(_PROJECT_DELETE_PAGES_PER_REQUEST):
+            member_ids = await asyncio.to_thread(
+                conversation_store.list_project_conversation_ids_page,
+                project.id,
+                after=after,
+                limit=_PROJECT_DELETE_PAGE_SIZE,
+            )
+            if not member_ids:
+                break
+            for session_id in member_ids:
+                if session_id in selected:
+                    continue
+                members = await asyncio.to_thread(
+                    conversation_store.get_project_cleanup_family,
+                    session_id,
+                    label_keys=ROUTING_LABEL_KEYS,
+                )
+                placements = await asyncio.to_thread(
+                    conversation_store.get_session_family_placements, session_id
+                )
+                if not placements:
+                    continue
+                require_family_in_project(members, project.id, placements)
+                member_count = len(placements)
+                if member_count > remaining_members:
+                    break
+                batches.append((session_id, members))
+                selected.update(placements)
+                remaining_members -= member_count
+            else:
+                after = member_ids[-1]
+                continue
+            break
+        # A request only mutates members whose runner can be stopped here. A
+        # refusal names the next host only when this request made no writes.
+        local: dict[str, list[Conversation]] = {}
+        remote: dict[str, list[tuple[Conversation, WrongReplicaError]]] = {}
+        for session_id, members in batches:
+            local[session_id], remote[session_id] = await preflight_project_family_archive(
+                request, members, conversation_store, reconcile_archived=True
+            )
+        can_detach = any(
+            not local[session_id] and not remote[session_id] for session_id, _ in batches
+        )
+        first_remote = next((error for errors in remote.values() for _, error in errors), None)
+        if first_remote is not None and not any(local.values()) and not can_detach:
+            if first_remote.host_id is None:
+                raise first_remote
+            raise WrongReplicaError(
+                first_remote.message, host_id=first_remote.host_id, replay_safe=True
+            )
+        from omnigent.server.project_cleanup_walks import CleanupPending, current_cleanup_budget
+
+        async def read_remaining_members() -> int | None:
+            if not project_uses_factory(project):
+                return None
+            current = await asyncio.to_thread(project_store.get, project.id, user_id=user_id)
+            if current is None or not project_uses_factory(current):
+                return None
+            return await asyncio.to_thread(conversation_store.count_project_members, project.id)
+
+        progressed = False
+        failure: Exception | None = None
+        try:
+            for session_id, _members in batches:
+                await apply_project_family_cleanup(
+                    request,
+                    user_id,
+                    project,
+                    session_id,
+                    local[session_id],
+                    remote[session_id],
+                    conversation_store,
+                    wait_for_stop=True,
+                    defer_unfile=bool(remote[session_id]),
+                )
+                progressed = progressed or bool(local[session_id]) or not remote[session_id]
+        except CleanupPending:
+            budget = current_cleanup_budget()
+            progressed = progressed or (budget is not None and budget.progressed)
+        except Exception as error:
+            _logger.exception("Project session cleanup was interrupted")
+            failure = error
+        remaining = await read_remaining_members()
+        if failure is not None or remaining is None:
+            fields: dict[str, Any] = {"cleanup_code": "partly_completed", "retryable": True}
+            if remaining is not None:
+                fields["remaining_members"] = remaining
+            raise OmnigentError(
+                "Session cleanup may have partly run; retry cleanup to continue.",
+                code=ErrorCode.CONFLICT,
+                fields=fields,
+            ) from failure
+        return {
+            "remaining": bool(remaining),
+            "remaining_members": remaining,
+            "progressed": progressed,
+        }
+
+    @router.post("/projects/{project_id}/sessions:cleanup")
+    async def cleanup_project_sessions(request: Request, project_id: str) -> dict[str, bool | int]:
+        """Archive and unfile at most 256 Factory members, keeping families together.
+
+        ``remaining_members`` counts current metadata members, including missing history.
+        Repeat while that count decreases; paused cleanup resumes on a later request.
+        Ordinary projects use owner-checked session PATCHes instead.
+        """
+        user_id = require_user(request, auth_provider)
+        await _require_private_source(request, user_id)
+        project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
+        if project is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        from omnigent.server.project_cleanup_walks import cleanup_walk_scope
+
+        with cleanup_walk_scope():
+            return await cleanup_factory_project_members(request, user_id, project)
+
     @router.delete("/projects/{project_id}")
     async def delete_project(request: Request, project_id: str) -> dict[str, Any]:
-        """Delete one of the caller's projects.
+        """Delete an empty Factory project without changing sessions or contacting hosts.
 
-        Member sessions are not deleted; they are left for the caller to
-        unfile (clearing their ``project_id``). Factory tickets must first be
-        explicitly removed through POST ``/projects/{project_id}/tickets:delete-all``
-        until its ``remaining`` count is zero; this DELETE never removes tickets.
-
-        :param request: The incoming request, used to identify the user.
-        :param project_id: The project to delete.
-        :returns: ``{"id": ..., "object": "project.deleted", "deleted": True}``.
-        :raises OmnigentError: 401 if unauthenticated, 404 if not found / not
-            owned by the caller; 409 if tickets remain or another bounded
-            share-cleanup batch requires retrying DELETE.
+        Clients must confirm session cleanup, then repeat
+        ``POST /projects/{project_id}/sessions:cleanup`` until no members remain.
+        Older clients must upgrade before deleting a nonempty Factory project.
+        Factory tickets must first be explicitly removed through
+        ``POST /projects/{project_id}/tickets:delete-all``.
         """
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
@@ -445,7 +583,25 @@ def create_projects_router(
             cleanup_users = None
             if factory is not None:
                 project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
-                if factory.tables_ready() and project is not None and "factory" in project.config:
+                factory_data_available = (
+                    factory.tables_ready() and project is not None and "factory" in project.config
+                )
+                cleanup_fields: dict[str, Any] = {}
+                live_cleanup = project is not None and project_uses_factory(project)
+                if live_cleanup:
+                    if conversation_store is None:
+                        raise OmnigentError("Session cleanup unavailable", code=ErrorCode.CONFLICT)
+                    assert project is not None
+                    cleanup_fields = {
+                        "remaining_members": await asyncio.to_thread(
+                            conversation_store.count_project_members, project.id
+                        ),
+                        "cleanup_batch_size": _PROJECT_DELETE_PAGE_SIZE
+                        * _PROJECT_DELETE_PAGES_PER_REQUEST,
+                        "tickets_remaining": False,
+                    }
+                if factory_data_available:
+                    assert project is not None
                     remaining = await asyncio.to_thread(
                         factory.tickets.count_project_tickets, project.id, limit=1
                     )
@@ -453,7 +609,24 @@ def create_projects_router(
                         raise OmnigentError(
                             "Delete this project's tickets first",
                             code=ErrorCode.CONFLICT,
+                            fields={
+                                **cleanup_fields,
+                                "cleanup_code": "tickets_remaining",
+                                "tickets_remaining": True,
+                            }
+                            if live_cleanup
+                            else {},
                         )
+                if live_cleanup:
+                    if cleanup_fields["remaining_members"]:
+                        raise OmnigentError(
+                            "Factory project sessions remain. Upgrade your client and run "
+                            "session cleanup before deleting the project.",
+                            code=ErrorCode.CONFLICT,
+                            fields={**cleanup_fields, "cleanup_code": "members_remaining"},
+                        )
+                if factory_data_available:
+                    assert project is not None
                     cleanup_users = await asyncio.to_thread(factory.project_cleanup_users, project)
                     if not await asyncio.to_thread(factory.prepare_project_deletion, project):
                         raise OmnigentError(

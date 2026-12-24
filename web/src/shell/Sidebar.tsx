@@ -9331,6 +9331,9 @@ export function useProjectFolderMenu(
   const [menuOpen, setMenuOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   // Set once the first Delete click finds members whose agents are working.
+  const [cleanupConfirmation, setCleanupConfirmation] = useState(false);
+  const [cleanupPaused, setCleanupPaused] = useState(false);
+  const [deleteMembersRemaining, setDeleteMembersRemaining] = useState<number | null>(null);
   const [deleteRunningCount, setDeleteRunningCount] = useState<number | null>(null);
   const [deleteTicketCount, setDeleteTicketCount] = useState<number | "unknown" | null>(null);
   const [deleteTicketsRemaining, setDeleteTicketsRemaining] = useState<number | null>(null);
@@ -9403,6 +9406,9 @@ export function useProjectFolderMenu(
       },
       openDelete: () => {
         menuOpenedDialogRef.current = true;
+        setCleanupConfirmation(false);
+        setCleanupPaused(false);
+        setDeleteMembersRemaining(null);
         setDeleteRunningCount(null);
         setDeleteTicketCount(null);
         setDeleteTicketsRemaining(null);
@@ -9427,6 +9433,15 @@ export function useProjectFolderMenu(
   );
 
   function deleteDescription() {
+    if (cleanupConfirmation)
+      return (
+        <DialogDescription data-testid="delete-project-running-warning">
+          Deleting this project archives all of its sessions and stops collaborators’ work. Session
+          history is kept.
+          {deleteTicketCount !== null &&
+            " All project tickets will be permanently deleted. Ticket deletion cannot be undone."}
+        </DialogDescription>
+      );
     if (deleteTicketCount !== null)
       return (
         <DialogDescription>
@@ -9685,6 +9700,12 @@ export function useProjectFolderMenu(
                 : "Project deletion failed. Try again to continue."}
             </p>
           )}
+          {deleteMembersRemaining !== null && (
+            <p role="status">
+              {deleteMembersRemaining} sessions remaining
+              {cleanupPaused ? ". Cleanup paused. Click Delete again to continue." : ""}
+            </p>
+          )}
           {deleteTicketsRemaining !== null && (
             <p role="status">
               {deleteTicketsRemaining >= 5000 ? "5,000+" : deleteTicketsRemaining} tickets remaining
@@ -9706,10 +9727,14 @@ export function useProjectFolderMenu(
               onClick={() => {
                 if (projectId === null) return;
                 setDeleteTicketsRemaining(null);
+                setCleanupPaused(false);
                 deleteProject.mutate(
                   {
                     id: projectId,
                     name: projectName,
+                    ...(cleanupConfirmation
+                      ? { confirmCleanup: true, onSessionProgress: setDeleteMembersRemaining }
+                      : {}),
                     ...(deleteRunningCount !== null ? { stopRunning: true } : {}),
                     ...(deleteTicketCount !== null
                       ? { deleteTickets: true, onTicketProgress: setDeleteTicketsRemaining }
@@ -9717,6 +9742,21 @@ export function useProjectFolderMenu(
                   },
                   {
                     onSuccess: (result) => {
+                      if (result.status === "cleanup_paused") {
+                        setCleanupConfirmation(true);
+                        setCleanupPaused(true);
+                        setDeleteMembersRemaining(result.remainingMembers);
+                        setDeleteRunningCount(0);
+                        setDeleteTicketCount(result.ticketCount === 0 ? null : result.ticketCount);
+                        return;
+                      }
+                      if (result.status === "needs_cleanup_confirmation") {
+                        setDeleteMembersRemaining(result.remainingMembers);
+                        setCleanupConfirmation(true);
+                        setDeleteRunningCount(0);
+                        if (result.ticketCount !== 0) setDeleteTicketCount(result.ticketCount);
+                        return;
+                      }
                       if (result.status === "needs_running_confirmation") {
                         setDeleteRunningCount(result.runningCount);
                         return;

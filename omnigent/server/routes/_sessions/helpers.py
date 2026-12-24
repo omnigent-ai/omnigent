@@ -1844,6 +1844,8 @@ def _blocked_on_for(conversation_id: str, db_value: str | None) -> str | None:
 async def _collect_descendant_conversation_ids(
     conversation_store: ConversationStore,
     root_id: str,
+    *,
+    cleanup: bool = False,
 ) -> list[str]:
     """
     Return every sub-agent descendant of ``root_id``, at any depth.
@@ -1857,6 +1859,39 @@ async def _collect_descendant_conversation_ids(
     :returns: Descendant ids in breadth-first order. Empty if ``root_id``
         has no sub-agent descendants.
     """
+    if cleanup:
+        from omnigent.server.project_cleanup_walks import (
+            DescendantWalk,
+            current_cleanup_budget,
+            descendant_walks,
+        )
+
+        budget = current_cleanup_budget()
+        assert budget is not None
+        walk = descendant_walks.setdefault(root_id, DescendantWalk([(root_id, None)], {root_id}))
+        while walk.pending:
+            limit = budget.take()
+            parent_id, after = walk.pending[-1]
+            page = await asyncio.to_thread(
+                conversation_store.list_child_conversation_ids_page,
+                parent_id,
+                after=after,
+                limit=limit,
+            )
+            budget.read(len(page), limit)
+            if len(page) < limit:
+                walk.pending.pop()
+            else:
+                last_id, created_at = page[-1]
+                walk.pending[-1] = (parent_id, (created_at, last_id))
+            for child_id, _ in page:
+                if child_id not in walk.seen:
+                    walk.seen.add(child_id)
+                    walk.descendants.append(child_id)
+                    walk.pending.append((child_id, None))
+        walk.complete = True
+        return walk.descendants
+
     descendant_ids: list[str] = []
     seen = {root_id}
     frontier = [root_id]
@@ -7522,7 +7557,12 @@ def _runner_rebind_signal(session_id: str) -> Iterator[asyncio.Event]:
 _OWNERSHIP_ANCESTOR_LOOKUP_LIMIT = 16
 
 
-async def _owns_host_runner(conv: Conversation, conversation_store: ConversationStore) -> bool:
+async def _owns_host_runner(
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    *,
+    label_keys: tuple[str, ...] | None = None,
+) -> bool:
     """
     Whether ``conv`` owns the host runner it is bound to.
 
@@ -7550,7 +7590,14 @@ async def _owns_host_runner(conv: Conversation, conversation_store: Conversation
             break
         visited.add(ancestor_id)
         try:
-            ancestor = await asyncio.to_thread(conversation_store.get_conversation, ancestor_id)
+            if label_keys is None:
+                ancestor = await asyncio.to_thread(
+                    conversation_store.get_conversation, ancestor_id
+                )
+            else:
+                ancestor = await asyncio.to_thread(
+                    conversation_store.get_conversation, ancestor_id, label_keys=label_keys
+                )
         except Exception:  # noqa: BLE001
             _logger.warning(
                 "Runner ownership check for %s could not read ancestor %s; leaving the runner up",
@@ -9693,10 +9740,16 @@ async def _stop_session_via_runner_impl(
     from omnigent.runtime import get_runner_client
 
     if conversation is None:
-        runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
+        runner_client = await _get_runner_client(
+            session_id, runner_router, for_control=True, label_keys=ROUTING_LABEL_KEYS
+        )
     else:
         runner_client = await _get_runner_client(
-            session_id, runner_router, conversation=conversation, for_control=True
+            session_id,
+            runner_router,
+            conversation=conversation,
+            for_control=True,
+            label_keys=ROUTING_LABEL_KEYS,
         )
     if runner_client is None and conversation is None:
         runner_client = cast("httpx.AsyncClient | None", get_runner_client())
@@ -9738,6 +9791,7 @@ async def _stop_session_host_runner(
     host_registry: Any,
     *,
     expect_already_stopped: bool = False,
+    cleanup_ack: bool = False,
     attempt: _HostRunnerStopAttempt | None = None,
 ) -> bool:
     """
@@ -9776,10 +9830,9 @@ async def _stop_session_host_runner(
     :param host_registry: The :class:`HostRegistry` tracking live host
         tunnels on this replica, or ``None`` when host support is not wired
         (in-process / test setups without a host tunnel).
-    :param expect_already_stopped: Log a host-reported ``failed`` at debug
-        instead of warning, for callers that race another reaper for the same
-        runner (the relaunch belt: see
-        :func:`_spawn_superseded_runner_stop`). Delivery failures still warn.
+    :param expect_already_stopped: Log host-reported failures at debug. Delivery
+        failures still warn.
+    :param cleanup_ack: Require a literal stopped acknowledgement for cleanup.
     :param attempt: Optional caller-owned progress record that survives cancellation.
     :returns: ``True`` after a successful acknowledgement; ``False`` for an
         unavailable host, rejected send, timeout, or host-reported failure.
@@ -9853,7 +9906,7 @@ async def _stop_session_host_runner(
             extra={"session_id": session_id},
         )
         return False
-    return True
+    return not cleanup_ack or result.get("status") == "stopped"
 
 
 def _build_new_item(

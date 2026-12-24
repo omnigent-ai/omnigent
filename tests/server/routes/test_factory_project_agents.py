@@ -289,8 +289,8 @@ async def test_deleting_a_project_returns_its_agents_to_their_owner(
     tmp_path: Path,
 ) -> None:
     """A deleted project's agents — one forked in, one minted for a role —
-    become their owner's personal ones: listed again, usable by id, with the
-    session that ran one untouched."""
+    become their owner's personal ones: listed again, usable by id, with its
+    session history retained."""
     client = client_for("factory")
     project_id, _identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     sdk = "harness: claude-sdk\n    permission_mode: default"
@@ -319,6 +319,8 @@ async def test_deleting_a_project_returns_its_agents_to_their_owner(
         agent_id=minted, project_id=project_id
     )
 
+    cleaned = await client.post(f"/v1/projects/{project_id}/sessions:cleanup", headers=HEADERS)
+    assert cleaned.status_code == 200 and cleaned.json()["remaining"] is False, cleaned.text
     deleted = await client.delete(f"/v1/projects/{project_id}", headers=HEADERS)
     assert deleted.status_code == 200, deleted.text
 
@@ -330,11 +332,14 @@ async def test_deleting_a_project_returns_its_agents_to_their_owner(
     assert {fork_id, minted} <= listed
     project_list = await client.get(f"/v1/projects/{project_id}/agents", headers=HEADERS)
     assert project_list.status_code == 404
-    # Usable by id, with the session that ran one untouched.
+    # Usable by id, with its session history retained.
     for agent_id in (fork_id, minted):
         detail = await client.get(f"/v1/agents/{agent_id}", headers=HEADERS)
         assert detail.status_code == 200, detail.text
-    assert SqlAlchemyConversationStore(db_uri).get_conversation(session.id) is not None
+    kept = SqlAlchemyConversationStore(db_uri).get_conversation(session.id)
+    assert (
+        kept is not None and kept.agent_id == minted and kept.archived and kept.project_id is None
+    )
 
     # A project without an owner, on a single-user local server: creation
     # names the reserved local user, so deletion returns its agent there —
@@ -366,18 +371,27 @@ async def test_deleting_a_project_returns_its_agents_to_their_owner(
         agent_id=unowned_minted, project_id=unowned_id
     )
 
+    unowned_cleaned = await local_client.post(f"/v1/projects/{unowned_id}/sessions:cleanup")
+    assert unowned_cleaned.status_code == 200 and unowned_cleaned.json()["remaining"] is False, (
+        unowned_cleaned.text
+    )
     unowned_deleted = await local_client.delete(f"/v1/projects/{unowned_id}")
     assert unowned_deleted.status_code == 200, unowned_deleted.text
 
     # Detached to the same person creation named, not left on the deleted
-    # project: usable by id, in the local user's own listing, with the
-    # session that ran it untouched.
+    # project: usable by id, in the local user's own listing, with its history retained.
     returned = unowned_store.get_for_factory(unowned_minted)
     assert returned is not None and returned.project_id is None
     assert unowned_minted in {
         agent.id for agent in unowned_store.list_user_agents(RESERVED_USER_LOCAL).data
     }
-    assert SqlAlchemyConversationStore(db_uri).get_conversation(unowned_session.id) is not None
+    unowned_kept = SqlAlchemyConversationStore(db_uri).get_conversation(unowned_session.id)
+    assert (
+        unowned_kept is not None
+        and unowned_kept.agent_id == unowned_minted
+        and unowned_kept.archived
+        and unowned_kept.project_id is None
+    )
 
 
 async def test_a_reset_without_a_default_stays_plain_inheritance(

@@ -263,7 +263,13 @@ def require_archive_outside_source_lineage(
         return
     target = normalize_uuid(session_id)
     source_id = normalize_uuid(raw_source)
-    current = conversations.get_conversation(source_id) if source_id else None
+    from omnigent.runner.routing import ROUTING_LABEL_KEYS
+
+    current = (
+        conversations.get_conversation(source_id, label_keys=ROUTING_LABEL_KEYS)
+        if source_id
+        else None
+    )
     seen: set[str] = set()
     while current is not None:
         if current.id == target and current.id != source_id:
@@ -281,7 +287,11 @@ def require_archive_outside_source_lineage(
         next_id = current.parent_conversation_id
         if next_id is None and current.labels.get(SIDE_CHAT_LABEL_KEY) == "1":
             next_id = current.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
-        current = conversations.get_conversation(next_id) if next_id else None
+        current = (
+            conversations.get_conversation(next_id, label_keys=ROUTING_LABEL_KEYS)
+            if next_id
+            else None
+        )
 
 
 def require_named_source_private(

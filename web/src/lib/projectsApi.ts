@@ -12,6 +12,8 @@
 
 import { authenticatedFetch } from "./identity";
 import { ApiError } from "./apiError";
+import { routingRefusal } from "./managerRouting";
+import { SLICE_KEY_HEADER } from "./routingKey";
 import { apiErrorFromResponse } from "./sessionsApi";
 
 /**
@@ -204,12 +206,148 @@ export async function updateProjectConfig(id: string, config: ProjectConfig): Pr
  * the dual-read listing joins against the (now-absent) project, so they surface
  * as unfiled. Returns 404 if not found / not owned.
  */
-export async function deleteProject(id: string): Promise<void> {
-  const res = await authenticatedFetch(`/v1/projects/${encodeURIComponent(id)}`, {
-    method: "DELETE",
-    retryRateLimited: true,
-  });
-  if (!res.ok) throw new Error(await readError(res));
+export async function deleteProject(id: string, attempt?: ProjectDeletionAttempt): Promise<void> {
+  const path = `/v1/projects/${encodeURIComponent(id)}`;
+  const res = attempt
+    ? await attempt.request(path, { method: "DELETE" })
+    : await authenticatedFetch(path, { method: "DELETE", retryRateLimited: true });
+  if (!res.ok) throw await apiErrorFromResponse(res);
+}
+
+export class ProjectCleanupPaused extends Error {
+  readonly attempt: ProjectDeletionAttempt;
+
+  constructor(attempt: ProjectDeletionAttempt) {
+    super(
+      `Cleanup paused with ${attempt.remainingMembers} sessions remaining. Click Delete again to continue.`,
+    );
+    this.attempt = attempt;
+  }
+}
+
+/** Counts every action-owned send; partial batches can make only one member of progress. */
+export class ProjectDeletionAttempt {
+  requests = 0;
+  remainingMembers = 0;
+  batchSize = 256;
+  ticketsRemaining = false;
+  limit = 2;
+  private lowestRemaining = 0;
+  private stalled = 0;
+
+  private readonly onProgress?: (remaining: number) => void;
+
+  constructor(onProgress?: (remaining: number) => void) {
+    this.onProgress = onProgress;
+  }
+
+  begin(fields: Readonly<Record<string, unknown>>): void {
+    const members = fields.remaining_members;
+    const batch = fields.cleanup_batch_size;
+    if (
+      typeof members !== "number" ||
+      !Number.isSafeInteger(members) ||
+      members < 0 ||
+      typeof batch !== "number" ||
+      !Number.isSafeInteger(batch) ||
+      batch < 1 ||
+      batch > 256 ||
+      typeof fields.tickets_remaining !== "boolean"
+    )
+      throw new Error("Upgrade the server to use bounded project cleanup.");
+    this.remainingMembers = members;
+    this.lowestRemaining = members;
+    this.batchSize = batch;
+    this.ticketsRemaining = fields.tickets_remaining;
+    this.limit =
+      this.requests +
+      1 +
+      3 * members +
+      (this.ticketsRemaining ? TICKET_CLEANUP_REQUESTS_PER_CLICK : 0);
+    if (!Number.isSafeInteger(this.limit)) throw new Error("Invalid project member count.");
+    this.onProgress?.(members);
+  }
+
+  async request(path: string, init: RequestInit): Promise<Response> {
+    if (this.requests >= this.limit) throw new ProjectCleanupPaused(this);
+    this.requests++;
+    return authenticatedFetch(path, {
+      ...init,
+      redirect: "error",
+      retryRouting: false,
+      retryRateLimited: false,
+    });
+  }
+
+  remaining(value: unknown): number {
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
+      throw new Error("Invalid session cleanup response.");
+    this.remainingMembers = value;
+    this.onProgress?.(value);
+    return value;
+  }
+
+  async observe(value: unknown): Promise<void> {
+    const remaining = this.remaining(value);
+    if (remaining < this.lowestRemaining) {
+      this.lowestRemaining = remaining;
+      this.stalled = 0;
+    } else {
+      await this.noProgress();
+    }
+  }
+
+  async noProgress(minimumDelay = 0): Promise<void> {
+    this.stalled++;
+    if (this.stalled >= 3 || this.requests >= this.limit) throw new ProjectCleanupPaused(this);
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, Math.max(minimumDelay, 250 * 2 ** (this.stalled - 1)));
+    });
+  }
+}
+
+/** Resume member cleanup, counting certified routing and rate-limit replays explicitly. */
+export async function cleanupProjectSessions(
+  id: string,
+  attempt: ProjectDeletionAttempt,
+): Promise<void> {
+  async function cleanupNextBatch(sliceKey?: string): Promise<void> {
+    if (attempt.remainingMembers <= 0) return;
+    const res = await attempt.request(`/v1/projects/${encodeURIComponent(id)}/sessions:cleanup`, {
+      method: "POST",
+      headers: sliceKey === undefined ? undefined : { [SLICE_KEY_HEADER]: sliceKey },
+    });
+    if (!res.ok) {
+      const refusal = await routingRefusal(res, true);
+      if (refusal !== null) {
+        await attempt.noProgress();
+        return cleanupNextBatch(refusal.slice_key ?? "");
+      }
+      const error = await apiErrorFromResponse(res);
+      if (
+        error.status === 429 ||
+        (error.status === 409 &&
+          error.errorFields.cleanup_code === "partly_completed" &&
+          error.retryable)
+      ) {
+        if (error.errorFields.remaining_members !== undefined)
+          await attempt.observe(error.errorFields.remaining_members);
+        else await attempt.noProgress(error.retryAfterMs ?? 0);
+        return cleanupNextBatch(sliceKey);
+      }
+      throw error;
+    }
+    const progress = (await res.json()) as { remaining?: unknown; remaining_members?: unknown };
+    if (
+      typeof progress.remaining !== "boolean" ||
+      typeof progress.remaining_members !== "number" ||
+      progress.remaining !== progress.remaining_members > 0
+    )
+      throw new Error("Invalid session cleanup response.");
+    await attempt.observe(progress.remaining_members);
+    return cleanupNextBatch(sliceKey);
+  }
+  return cleanupNextBatch();
 }
 
 export interface TicketDeletionProgress {
@@ -222,7 +360,9 @@ export interface TicketDeletionProgress {
 export async function deleteProjectTickets(
   id: string,
   dryRun = false,
+  attempt?: ProjectDeletionAttempt,
 ): Promise<TicketDeletionProgress> {
+  if (attempt && dryRun) throw new Error("Counted cleanup does not use ticket previews.");
   if (dryRun) {
     const project = await getProject(id);
     // A disabled board can still have tickets. Only a project with no Factory config skips cleanup.
@@ -230,11 +370,10 @@ export async function deleteProjectTickets(
       return { deleted: 0, removed_rows: 0, remaining: 0 };
     }
   }
-  const res = await authenticatedFetch(
-    `/v1/projects/${encodeURIComponent(id)}/tickets:delete-all${dryRun ? "?dry_run=true" : ""}`,
-    // A refused batch wasn't taken, so sending it again can't delete twice.
-    { method: "POST", retryRateLimited: true },
-  );
+  const path = `/v1/projects/${encodeURIComponent(id)}/tickets:delete-all${dryRun ? "?dry_run=true" : ""}`;
+  const res = attempt
+    ? await attempt.request(path, { method: "POST" })
+    : await authenticatedFetch(path, { method: "POST", retryRateLimited: true });
   if (dryRun && res.status === 404) {
     // API-only and bundled-UI servers have different missing-route response bodies.
     const infoResponse = await authenticatedFetch("/v1/info");
@@ -262,26 +401,29 @@ export async function deleteProjectTickets(
 
 // Each request removes up to 5,000 rows (25 batches of 200), so one click clears up to
 // 50,000 rows. Larger boards need another click.
-const CLEANUP_REQUESTS_PER_CLICK = 10;
+const TICKET_CLEANUP_REQUESTS_PER_CLICK = 10;
 
 /** Clear tickets with bounded retries, including tickets spanning several batches. */
 export async function clearProjectTickets(
   id: string,
   onProgress?: (remaining: number) => void,
+  attempt?: ProjectDeletionAttempt,
 ): Promise<void> {
-  for (let request = 0; request < CLEANUP_REQUESTS_PER_CLICK; request++) {
+  async function clearNextBatch(requests: number): Promise<void> {
+    if (requests >= TICKET_CLEANUP_REQUESTS_PER_CLICK)
+      throw new Error(
+        "Ticket cleanup is incomplete. The project was not deleted. Click Delete again to continue.",
+      );
     // Each cleanup request must finish before the next one starts.
-    // oxlint-disable-next-line no-await-in-loop
-    const progress = await deleteProjectTickets(id);
+    const progress = await deleteProjectTickets(id, false, attempt);
     if (progress.remaining === "unknown") {
       throw new Error("Ticket cleanup is unavailable on this server.");
     }
     onProgress?.(progress.remaining);
     if (progress.remaining === 0) return;
+    return clearNextBatch(requests + 1);
   }
-  throw new Error(
-    "Ticket cleanup is incomplete. The project was not deleted. Click Delete again to continue.",
-  );
+  return clearNextBatch(0);
 }
 
 export interface ProjectOrder {

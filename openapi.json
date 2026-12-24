@@ -13600,6 +13600,12 @@
             "description": "Project display name.",
             "title": "Name",
             "type": "string"
+          },
+          "project_sessions_cleanup": {
+            "default": false,
+            "description": "Live support for explicit owner-authorized cleanup.",
+            "title": "Project Sessions Cleanup",
+            "type": "boolean"
           }
         },
         "required": [
@@ -23366,11 +23372,10 @@
     },
     "/v1/projects/{project_id}": {
       "delete": {
-        "description": "Delete one of the caller's projects.\n\nMember sessions are not deleted; they are left for the caller to\nunfile (clearing their `project_id`). Factory tickets must first be\nexplicitly removed through POST `/projects/{project_id}/tickets:delete-all`\nuntil its `remaining` count is zero; this DELETE never removes tickets.\n\n**Returns:** `{\"id\": ..., \"object\": \"project.deleted\", \"deleted\": True}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 401 if unauthenticated, 404 if not found / not owned by the caller; 409 if tickets remain or another bounded share-cleanup batch requires retrying DELETE.",
+        "description": "Delete an empty Factory project without changing sessions or contacting hosts.\n\nClients must confirm session cleanup, then repeat\n`POST /projects/{project_id}/sessions:cleanup` until no members remain.\nOlder clients must upgrade before deleting a nonempty Factory project.\nFactory tickets must first be explicitly removed through\n`POST /projects/{project_id}/tickets:delete-all`.",
         "operationId": "delete_project_v1_projects__project_id__delete",
         "parameters": [
           {
-            "description": "The project to delete.",
             "in": "path",
             "name": "project_id",
             "required": true,
@@ -23503,6 +23508,60 @@
           }
         },
         "summary": "Update Project",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/sessions:cleanup": {
+      "post": {
+        "description": "Archive and unfile at most 256 Factory members, keeping families together.\n\n`remaining_members` counts current metadata members, including missing history.\nRepeat while that count decreases; paused cleanup resumes on a later request.\nOrdinary projects use owner-checked session PATCHes instead.",
+        "operationId": "cleanup_project_sessions_v1_projects__project_id__sessions_cleanup_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer"
+                      }
+                    ]
+                  },
+                  "title": "Response Cleanup Project Sessions V1 Projects  Project Id  Sessions Cleanup Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cleanup Project Sessions",
         "tags": [
           "projects"
         ]

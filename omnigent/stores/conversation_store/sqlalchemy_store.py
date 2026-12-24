@@ -3370,6 +3370,20 @@ class SqlAlchemyConversationStore(ConversationStore):
             has_more,
         )
 
+    def count_project_members(self, project_id: str) -> int:
+        with self._session("count_project_cleanup_members") as session:
+            return (
+                session.scalar(
+                    select(func.count())
+                    .select_from(SqlConversationMetadata)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.project_id == project_id,
+                    )
+                )
+                or 0
+            )
+
     def list_project_conversation_ids_page(
         self,
         project_id: str,
@@ -4195,16 +4209,63 @@ class SqlAlchemyConversationStore(ConversationStore):
         """Return the public id of a stored session; stores that map ids override this."""
         return stored
 
-    def get_session_family(self, session_id: str) -> list[Conversation]:
-        source = self.get_conversation(session_id)
+    def get_project_cleanup_family(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> list[Conversation]:
+        """Recover bounded surviving history rows for cleanup from metadata membership."""
+        source = self.get_conversation(session_id, label_keys=label_keys)
+        if source is not None:
+            if source.family_id is None:
+                return [source]
+            return self.get_session_families([source.family_id], label_keys=label_keys)[
+                source.family_id
+            ]
+        with self._session("read_missing_project_cleanup_family") as session:
+            metadata = session.get(SqlConversationMetadata, (current_workspace_id(), session_id))
+            family_id = metadata.family_id if metadata is not None else None
+        return (
+            self.get_session_families([family_id], label_keys=label_keys)[family_id]
+            if family_id
+            else []
+        )
+
+    def get_session_family_placements(self, session_id: str) -> dict[str, str | None]:
+        """Read bounded family project membership, including sessions without history rows."""
+        with self._session("read_session_family_placements") as session:
+            metadata = session.get(SqlConversationMetadata, (current_workspace_id(), session_id))
+            if metadata is None:
+                return {}
+            if metadata.family_id is None:
+                return {metadata.id: metadata.project_id}
+            rows = list(
+                session.execute(
+                    select(SqlConversationMetadata.id, SqlConversationMetadata.project_id)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.family_id == metadata.family_id,
+                    )
+                    .order_by(SqlConversationMetadata.id)
+                    .limit(MAX_SESSION_FAMILY_MEMBERS + 1)
+                )
+            )
+        if len(rows) > MAX_SESSION_FAMILY_MEMBERS:
+            raise OmnigentError("Session family is too large", code=ErrorCode.CONFLICT)
+        return {row.id: row.project_id for row in rows}
+
+    def get_session_family(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> list[Conversation]:
+        source = self.get_conversation(session_id, label_keys=label_keys)
         if source is None:
             return []
         family_id = source.family_id
         if family_id is None:
             return [source]
-        return self.get_session_families([family_id])[family_id]
+        return self.get_session_families([family_id], label_keys=label_keys)[family_id]
 
-    def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:
+    def get_session_families(
+        self, family_ids: list[str], *, label_keys: tuple[str, ...] | None = None
+    ) -> dict[str, list[Conversation]]:
         families: dict[str, list[Conversation]] = {family_id: [] for family_id in family_ids}
         if not families:
             return families
@@ -4219,7 +4280,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     .order_by(SqlConversationMetadata.family_id, SqlConversationMetadata.id)
                     .limit(len(family_batch) * MAX_SESSION_FAMILY_MEMBERS + 1)
                 ).all()
-            members = self.get_conversations([row.id for row in rows])
+            members = self.get_conversations([row.id for row in rows], label_keys=label_keys)
             for row in rows:
                 if row.id in members:
                     families[row.family_id].append(members[row.id])
@@ -4518,6 +4579,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         self,
         conversation_id: str,
         project_id: str | None,
+        *,
+        expected_project_id: str | None = None,
+        require_archived: bool = False,
     ) -> bool:
         """
         File a conversation into a first-class project (or unfile it).
@@ -4527,46 +4591,16 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         :param conversation_id: The conversation to update, e.g. ``"conv_abc"``.
         :param project_id: The project id to file under, or ``None`` to unfile.
+        :param expected_project_id: Required source project for every updated member.
+        :param require_archived: Detach only if every member remains archived through commit.
         :returns: ``True`` if a metadata row was updated; ``False`` if the
-            conversation has no metadata row.
+            conversation has no matching metadata row. A changed family raises a conflict.
         """
 
-        source = self.get_conversation(conversation_id)
-        if source is None:
-            return False
-        if source.family_id is None:
-
-            def move_standalone(session: Session) -> bool:
-                result = session.execute(
-                    update(SqlConversationMetadata)
-                    .where(
-                        SqlConversationMetadata.workspace_id == current_workspace_id(),
-                        SqlConversationMetadata.id == conversation_id,
-                        SqlConversationMetadata.family_id.is_(None),
-                    )
-                    .values(project_id=project_id)
-                )
-                if not cast(_RowCountResult, result).rowcount:
-                    if (
-                        session.get(
-                            SqlConversationMetadata, (current_workspace_id(), conversation_id)
-                        )
-                        is None
-                    ):
-                        return False
-                    raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
-                return True
-
-            return run_write_transaction(self._session_immediate, "move_session", move_standalone)
-        family_id = source.family_id
-
-        def family_members(session: Session) -> list[str]:
-            meta = session.get(SqlConversationMetadata, (current_workspace_id(), conversation_id))
-            if meta is None or meta.family_id is None:
-                return []
-            if meta.family_id != family_id:
-                raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
-            return self._family_member_ids(session, family_id)
+        if require_archived and (expected_project_id is None or project_id is not None):
+            raise ValueError(
+                "Archived cleanup requires the source project and an empty destination"
+            )
 
         def clear_legacy_labels(labels_session: Session, ids: list[str]) -> None:
             # Clear until 0.29.0 because older servers still file sessions by this label.
@@ -4578,30 +4612,128 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             )
 
+        def finish_archived_detach(
+            metadata: Session, conversations: Session, ids: list[str]
+        ) -> None:
+            states = list(
+                conversations.execute(
+                    select(SqlConversation.id, SqlConversation.archived)
+                    .where(
+                        SqlConversation.workspace_id == current_workspace_id(),
+                        SqlConversation.id.in_(ids),
+                    )
+                    .order_by(SqlConversation.id)
+                    .with_for_update()
+                )
+            )
+            if any(not archived for _conversation_id, archived in states):
+                raise OmnigentError(
+                    "Project members must still be archived", code=ErrorCode.CONFLICT
+                )
+            clear_legacy_labels(conversations, ids)
+            if metadata is not conversations:
+                # Undo writes the conversation database. Keep its row locks through detachment.
+                metadata.commit()
+
+        source = self.get_conversation(
+            conversation_id, **({"label_keys": ()} if require_archived else {})
+        )
+        if source is None and (project_id is not None or expected_project_id is None):
+            return False
+        missing_source_family_id = None
+        if source is None:
+            with self._session("select_missing_session_family") as session:
+                metadata = session.get(
+                    SqlConversationMetadata, (current_workspace_id(), conversation_id)
+                )
+                if metadata is None:
+                    return False
+                missing_source_family_id = metadata.family_id
+            if missing_source_family_id is not None and not require_archived:
+                raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
+        family_id = source.family_id if source is not None else missing_source_family_id
+        if family_id is None:
+
+            def move_standalone(session: Session) -> bool:
+                statement = update(SqlConversationMetadata).where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.id == conversation_id,
+                )
+                statement = statement.where(SqlConversationMetadata.family_id.is_(None))
+                if expected_project_id is not None:
+                    statement = statement.where(
+                        SqlConversationMetadata.project_id == expected_project_id
+                    )
+                result = session.execute(statement.values(project_id=project_id))
+                count = cast(_RowCountResult, result).rowcount
+                if not count:
+                    meta = session.get(
+                        SqlConversationMetadata, (current_workspace_id(), conversation_id)
+                    )
+                    if meta is None or (
+                        expected_project_id is not None and meta.project_id != expected_project_id
+                    ):
+                        return False
+                    raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
+                if require_archived:
+                    with self._profile_label_session(
+                        session, operation="unfile_archived_session"
+                    ) as conversations:
+                        finish_archived_detach(session, conversations, [conversation_id])
+                return True
+
+            operation = "unfile_orphan_project_session" if source is None else "move_session"
+            return run_write_transaction(self._session_immediate, operation, move_standalone)
+
+        def family_members(session: Session) -> list[str]:
+            meta = session.get(SqlConversationMetadata, (current_workspace_id(), conversation_id))
+            if meta is None or meta.family_id is None:
+                return []
+            if meta.family_id != family_id:
+                raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
+            return self._family_member_ids(session, family_id)
+
+        def update_members(session: Session, ids: list[str]) -> bool:
+            statement = update(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id.in_(ids),
+            )
+            if expected_project_id is not None:
+                statement = statement.where(
+                    SqlConversationMetadata.family_id == family_id,
+                    SqlConversationMetadata.project_id == expected_project_id,
+                )
+            result = session.execute(statement.values(project_id=project_id))
+            count = cast(_RowCountResult, result).rowcount
+            if expected_project_id is not None and count != len(ids):
+                raise OmnigentError("Session family changed projects", code=ErrorCode.CONFLICT)
+            return count > 0
+
         def write(session: Session) -> bool:
             self._lock_session_family(session, family_id)
             ids = family_members(session)
-            with self._profile_label_session(session) as labels_session:
+            with self._profile_label_session(
+                session, operation="move_session_family"
+            ) as labels_session:
                 if ids:
-                    self._require_family_representative(
-                        labels_session, ids, conversation_id, family_id
-                    )
-                    if self._conv_engine is self._engine:
+                    if source is not None:
+                        self._require_family_representative(
+                            labels_session, ids, conversation_id, family_id
+                        )
+                    if self._conv_engine is self._engine and not require_archived:
                         clear_legacy_labels(labels_session, ids)
                 else:
+                    if expected_project_id is not None:
+                        raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
                     ids = [conversation_id]
-            result = session.execute(
-                update(SqlConversationMetadata)
-                .where(
-                    SqlConversationMetadata.workspace_id == current_workspace_id(),
-                    SqlConversationMetadata.id.in_(ids),
-                )
-                .values(project_id=project_id)
-            )
-            return cast(_RowCountResult, result).rowcount > 0
+                if require_archived:
+                    changed = update_members(session, ids)
+                    finish_archived_detach(session, labels_session, ids)
+                    return changed
+            return update_members(session, ids)
 
         changed = run_write_transaction(self._session_immediate, "move_session_family", write)
-        if changed and self._conv_engine is not self._engine:
+        if changed and self._conv_engine is not self._engine and not require_archived:
 
             def clear_labels(session: Session) -> None:
                 self._lock_session_family(session, family_id)
@@ -8474,6 +8606,46 @@ class SqlAlchemyConversationStore(ConversationStore):
             reported_model=reported_model,
         )
         return result.conversation if result is not None else None
+
+    def archive_conversation_if_project(
+        self, conversation_id: str, *, expected_project_id: str
+    ) -> bool:
+        """Hold the metadata lock until the archive commits, including on split stores."""
+        now = now_epoch()
+
+        def write(metadata_session: Session) -> bool:
+            metadata = metadata_session.get(
+                SqlConversationMetadata,
+                (current_workspace_id(), conversation_id),
+                with_for_update=True,
+            )
+            if metadata is None or metadata.project_id != expected_project_id:
+                return False
+            with self._profile_label_session(
+                metadata_session, operation="archive_project_member"
+            ) as session:
+                row = session.get(
+                    SqlConversation,
+                    (current_workspace_id(), conversation_id),
+                    with_for_update=True,
+                )
+                if row is None:
+                    return False
+                if not row.archived:
+                    _upsert_labels(
+                        session, conversation_id, {ARCHIVED_AT_LABEL_KEY: str(now)}, now
+                    )
+                    row.archived = True
+                    row.updated_at = now
+                recovery = _read_session_recovery(session, conversation_id)
+                if recovery is not None:
+                    _write_session_recovery(
+                        session, conversation_id, replace(recovery, phase="stopped")
+                    )
+                self._clear_stuck_tool_call_labels(conversation_id, session=session)
+            return True
+
+        return run_write_transaction(self._session_immediate, "archive_project_member", write)
 
     def archive_conversation_if_runner(
         self,

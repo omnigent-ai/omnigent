@@ -10,6 +10,8 @@ import {
   deleteProjectTickets,
   clearProjectTickets,
   deleteProject,
+  cleanupProjectSessions,
+  ProjectDeletionAttempt,
   getProject,
   listProjects,
   renameProject,
@@ -317,5 +319,94 @@ describe("ticket cleanup", () => {
     if (dryRun) fetchMock.mockResolvedValueOnce(mockResponse({ id: "p_1" }));
     fetchMock.mockResolvedValueOnce(mockResponse(body, { ok: false, status }));
     await expect(deleteProjectTickets("p_1", dryRun)).rejects.toThrow();
+  });
+});
+
+describe("session cleanup", () => {
+  let attempt: ProjectDeletionAttempt;
+  beforeEach(() => {
+    attempt = new ProjectDeletionAttempt();
+    attempt.begin({ remaining_members: 1, cleanup_batch_size: 256, tickets_remaining: false });
+  });
+
+  it.each(["completed", "routing-cycle", "uncertified"])(
+    "resumes cleanup at the member's host (%s)",
+    async (mode) => {
+      const refusal = (host: string, certified: boolean) =>
+        new Response(
+          JSON.stringify({
+            error: { code: "wrong_replica", slice_key: host, replay_safe: certified },
+          }),
+          { status: 400 },
+        );
+      fetchMock.mockResolvedValueOnce(refusal("host-a", mode !== "uncertified"));
+      fetchMock.mockImplementation(() =>
+        mode === "routing-cycle"
+          ? refusal("host-a", true)
+          : new Response(
+              JSON.stringify({ remaining: false, remaining_members: 0, progressed: true }),
+            ),
+      );
+      if (mode === "completed") {
+        await cleanupProjectSessions("p_1", attempt);
+        expect(
+          new Headers(fetchMock.mock.calls[1][1].headers).get("X-Databricks-Omnigent-Slice-Key"),
+        ).toBe("host-a");
+      } else {
+        await expect(cleanupProjectSessions("p_1", attempt)).rejects.toThrow();
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(
+        mode === "uncertified" ? 1 : mode === "routing-cycle" ? 3 : 2,
+      );
+    },
+  );
+
+  it("stops when a batch reports no progress", async () => {
+    fetchMock.mockImplementation(
+      () =>
+        new Response(JSON.stringify({ remaining: true, remaining_members: 1, progressed: false })),
+    );
+    await expect(cleanupProjectSessions("p_1", attempt)).rejects.toThrow("Cleanup paused");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    [404, "missing"],
+    [409, "factory_off"],
+    [409, "family_spans_projects"],
+  ] as const)("surfaces cleanup refusal %s/%s", async (status, cleanupCode) => {
+    fetchMock.mockImplementation(
+      () =>
+        new Response(
+          JSON.stringify({
+            error: { code: "conflict", cleanup_code: cleanupCode, message: "Cleanup refused" },
+          }),
+          { status },
+        ),
+    );
+    await expect(cleanupProjectSessions("p_1", attempt)).rejects.toMatchObject({
+      status,
+      errorFields: { cleanup_code: cleanupCode },
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("surfaces partial failures without an endless retry", async () => {
+    fetchMock.mockImplementation(
+      () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "conflict",
+              cleanup_code: "partly_completed",
+              retryable: true,
+              message: "Retry cleanup",
+            },
+          }),
+          { status: 409 },
+        ),
+    );
+    await expect(cleanupProjectSessions("p_1", attempt)).rejects.toThrow("Cleanup paused");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 });

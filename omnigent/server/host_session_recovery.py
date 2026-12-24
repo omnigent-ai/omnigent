@@ -177,7 +177,7 @@ def _stop_recovery(
         if current is None or current == previous:
             return
         if previous is None:
-            latest = store.get_conversation(conv.id)
+            latest = store.get_conversation(conv.id, label_keys=())
             if latest is None or latest.next_position != conv.next_position:
                 return
         elif (current.next_response_id or current.response_id) != (

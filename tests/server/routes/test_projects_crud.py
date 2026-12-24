@@ -25,8 +25,11 @@ from pathlib import Path
 import httpx
 import pytest
 import pytest_asyncio
+import sqlalchemy as sa
 from fastapi import FastAPI
 
+from omnigent.db.db_models import SqlConversationMetadata
+from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.runtime import user_session_stream
 from omnigent.runtime.agent_cache import AgentCache
@@ -404,15 +407,32 @@ async def test_patch_empty_config_clears_it(project_client: httpx.AsyncClient) -
     assert resp.json()["config"] == {}
 
 
-async def test_delete_project(project_client: httpx.AsyncClient) -> None:
-    """DELETE removes the project; a second delete 404s."""
-    created = (await project_client.post("/v1/projects", json={"name": "Doomed"})).json()
+async def test_delete_project(project_client: httpx.AsyncClient, db_uri: str) -> None:
+    """Ordinary DELETE leaves members untouched, even when a family spans projects."""
+    created = (await project_client.post("/v1/projects", json={"name": "Disposable"})).json()
+    sessions = SqlAlchemyConversationStore(db_uri)
+    member = sessions.create_conversation(
+        project_id=created["id"], labels={"omni_project": "Disposable"}
+    )
+    other = (await project_client.post("/v1/projects", json={"name": "Other"})).json()
+    peer = sessions.create_conversation(project_id=other["id"])
+    sessions.add_new_sibling(member.id, peer.id, user_id=None, move_existing=True)
+    sessions.set_labels(member.id, {"omni_project": "Disposable"})
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlConversationMetadata)
+            .where(SqlConversationMetadata.id == peer.id)
+            .values(project_id=other["id"])
+        )
+    before = {sid: sessions.get_conversation(sid) for sid in (member.id, peer.id)}
     resp = await project_client.delete(f"/v1/projects/{created['id']}")
-    assert resp.status_code == 200
-    assert resp.json()["deleted"] is True
-
-    second_delete = await project_client.delete(f"/v1/projects/{created['id']}")
-    assert second_delete.status_code == 404
+    assert resp.status_code == 200 and resp.json()["deleted"] is True
+    kept = sessions.get_conversation(member.id)
+    assert kept is not None and not kept.archived and kept.project_id == created["id"]
+    assert kept.labels["omni_project"] == "Disposable"
+    assert {sid: sessions.get_conversation(sid) for sid in before} == before
+    assert (await project_client.get(f"/v1/projects/{other['id']}")).status_code == 200
+    assert (await project_client.delete(f"/v1/projects/{created['id']}")).status_code == 404
 
 
 async def test_session_projects_ignores_retired_labels(
