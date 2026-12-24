@@ -98,3 +98,32 @@ export function spaceLink(spaceId: string, rebasePath: (path: string) => string)
   const transform = getOmnigentTransformShareLink();
   return transform ? transform(path) : `${window.location.origin}${withBasePath(path)}`;
 }
+
+// A space page's segment in a link's path, or in its fragment for a host that routes by hash.
+const SPACE_LINK_SEGMENT = /\/space\/([^/?#]+)\/?(?:[?#]|$)/;
+
+// The app path of the space page `href` opens when `spaceLink` wrote it for this server, else
+// null: a link to a space on another server or workspace stays a link.
+export function sameServerSpacePath(
+  href: string,
+  rebasePath: (path: string) => string,
+): string | null {
+  try {
+    const link = new URL(href, window.location.href);
+    if (link.protocol !== "http:" && link.protocol !== "https:") return null;
+    const segment = SPACE_LINK_SEGMENT.exec(`${link.pathname}${link.hash}`)?.[1];
+    if (!segment) return null;
+    const spaceId = decodeURIComponent(segment);
+    const own = new URL(spaceLink(spaceId, rebasePath), window.location.href);
+    const path = (url: URL) => url.pathname.replace(/\/+$/, "");
+    if (link.origin !== own.origin || path(link) !== path(own) || link.hash !== own.hash) {
+      return null;
+    }
+    for (const [key, value] of own.searchParams) {
+      if (link.searchParams.get(key) !== value) return null;
+    }
+    return spaceBoardPath(spaceId);
+  } catch {
+    return null;
+  }
+}

@@ -8,7 +8,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { setOmnigentHostConfig } from "@/lib/host";
 import type * as NativeBridge from "@/lib/nativeBridge";
+import { RoutingProvider, basenamedRouting } from "@/lib/routing";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
@@ -37,6 +39,7 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   nativeShell.native = false;
+  setOmnigentHostConfig({});
 });
 
 const FILE_VIEWER = {
@@ -48,7 +51,7 @@ const FILE_VIEWER = {
   workspaceHome: "/home/u",
 };
 
-function renderExternalLink(href = LINK_URL, routedFrom?: string): HTMLElement {
+function renderExternalLink(href = LINK_URL, routedFrom?: string, basename?: string): HTMLElement {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: 0 } },
   });
@@ -59,7 +62,7 @@ function renderExternalLink(href = LINK_URL, routedFrom?: string): HTMLElement {
       </FileViewerContext.Provider>
     </QueryClientProvider>
   );
-  render(
+  const routed =
     routedFrom === undefined ? (
       markdown
     ) : (
@@ -67,13 +70,24 @@ function renderExternalLink(href = LINK_URL, routedFrom?: string): HTMLElement {
         {markdown}
         <LocationProbe />
       </MemoryRouter>
+    );
+  render(
+    basename === undefined ? (
+      routed
+    ) : (
+      <RoutingProvider value={basenamedRouting(basename)}>{routed}</RoutingProvider>
     ),
   );
   return screen.getByText(/^docs(?: \[blocked\])?$/);
 }
 
 function LocationProbe() {
-  return <span data-testid="location">{useLocation().pathname}</span>;
+  const location = useLocation();
+  return (
+    <span data-testid="location" data-state={JSON.stringify(location.state)}>
+      {location.pathname}
+    </span>
+  );
 }
 
 function click(link: HTMLElement, init: MouseEventInit = {}): MouseEvent {
@@ -195,6 +209,59 @@ describe("external chat link clicks", () => {
     expect(event.defaultPrevented).toBe(true);
     await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent("/c/worker_1"));
     expect(openSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a browser", false],
+    ["the desktop shell", true],
+  ])("opens a space link to this server in the app in %s", async (_label, native) => {
+    nativeShell.native = native;
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+    const link = renderExternalLink(`${window.location.origin}/space/space_1`, "/c/coordinator");
+    expect(link).not.toHaveAttribute("target");
+    const event = click(link);
+
+    expect(event.defaultPrevented).toBe(true);
+    await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent("/space/space_1"));
+    expect(screen.getByTestId("location")).toHaveAttribute("data-state", '{"inApp":true}');
+    expect(openSpy).not.toHaveBeenCalled();
+  });
+
+  it("opens an embedded workspace's copied space link in the desktop shell's app", async () => {
+    nativeShell.native = true;
+    setOmnigentHostConfig({
+      transformShareLink: (path) => `${window.location.origin}${path}?o=1001`,
+    });
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+    const link = renderExternalLink(
+      `${window.location.origin}/omnigent/space/space_1?o=1001`,
+      "/omnigent/c/coordinator",
+      "/omnigent",
+    );
+    const event = click(link);
+
+    expect(event.defaultPrevented).toBe(true);
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent("/omnigent/space/space_1"),
+    );
+    expect(openSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["another workspace on this host", "/omnigent/space/space_1?o=2002"],
+    ["another server", "https://other.example.com/omnigent/space/space_1?o=1001"],
+  ])("leaves a space link to %s to the desktop shell", (_label, target) => {
+    nativeShell.native = true;
+    setOmnigentHostConfig({
+      transformShareLink: (path) => `${window.location.origin}${path}?o=1001`,
+    });
+    const href = target.startsWith("/") ? `${window.location.origin}${target}` : target;
+    const link = renderExternalLink(href, "/omnigent/c/coordinator", "/omnigent");
+    expect(link).toHaveAttribute("target", "_blank");
+    const event = click(link);
+
+    expect(event.defaultPrevented).toBe(false);
+    expect(screen.getByTestId("location")).toHaveTextContent("/omnigent/c/coordinator");
   });
 
   it("links a session link to this server under the base path outside the router", () => {
