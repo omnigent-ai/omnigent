@@ -43,6 +43,10 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import TypeAdapter, ValidationError
 
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
+from omnigent.automation_permissions import (
+    FACTORY_ROLE_AUTOMATION_HEADER,
+    FACTORY_ROLE_AUTOMATION_KEY,
+)
 from omnigent.debug_logging import (
     debug_event,
     phase_scope,
@@ -985,6 +989,7 @@ class _SessionSnapshot:
     wrapper_label: str | None = None
     harness: str | None = None
     parent_owned: bool = False
+    factory_role_automation: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3195,6 +3200,15 @@ def create_runner_app(
         _search_fs_registries.move_to_end(key)
         return registry
 
+    _turn_automation_delegation: dict[str, bool] = {}
+
+    def _factory_role_automation(session_id: str) -> bool:
+        """Prefer the current dispatch over the initialization snapshot."""
+        snapshot = _session_snapshot_cache.get(session_id)
+        return _turn_automation_delegation.get(
+            session_id, snapshot is not None and snapshot.factory_role_automation
+        )
+
     async def _session_snapshot(session_id: str, *, fresh: bool = False) -> _SessionSnapshot:
         """Return the session's server snapshot, cached after the first good read.
 
@@ -3263,6 +3277,7 @@ def create_runner_app(
                 wrapper_label=wrapper_label,
                 harness=harness,
                 parent_owned=parent_owned,
+                factory_role_automation=_factory_role_automation(session_id),
             )
             if snapshot.ok and snapshot.agent_id is not None:
                 if _session_cache_generation_is_current(session_id, generation):
@@ -3496,6 +3511,7 @@ def create_runner_app(
         *,
         session_id: str,
         agent_id: str,
+        factory_role_automation: bool = False,
     ) -> _SessionInitContext:
         from omnigent.runner.session_init_protocol import validate_runner_inference_config
 
@@ -3524,6 +3540,7 @@ def create_runner_app(
             wrapper_label=wrapper_label_from_labels(snapshot.labels),
             harness=snapshot.harness_override,
             parent_owned=is_parent_owned_subagent_labels(snapshot.labels),
+            factory_role_automation=factory_role_automation,
         )
         _session_start_cache[session_id] = float(snapshot.created_at)
         _session_workspace_cache[session_id] = snapshot.workspace
@@ -3570,6 +3587,7 @@ def create_runner_app(
         agent_id: str,
     ) -> _SessionInitContext:
         envelope = parse_runner_session_init_envelope(body)
+        _turn_automation_delegation.pop(session_id, None)
         if envelope is None:
             set_remote_child_questions_available(None)
             if os.environ.get("OMNIGENT_INFERENCE_CONFIG"):
@@ -3586,6 +3604,7 @@ def create_runner_app(
             envelope,
             session_id=session_id,
             agent_id=agent_id,
+            factory_role_automation=body.get(FACTORY_ROLE_AUTOMATION_KEY) is True,
         )
         from omnigent.runner.chrome_browser_agent_routing import (
             apply_host_chrome_answer,
@@ -5165,6 +5184,7 @@ def create_runner_app(
         _session_workspace_cache.pop(session_id, None)
         _session_genie_modes.pop(session_id, None)
         _session_snapshot_cache.pop(session_id, None)
+        _turn_automation_delegation.pop(session_id, None)
         _session_snapshot_locks.pop(session_id, None)
         _session_init_envelopes.pop(session_id, None)
         _session_reasoning_effort.pop(session_id, None)
@@ -7215,6 +7235,7 @@ def create_runner_app(
                 reattach_client_factory=mcp_reattach_client_factory,
                 compaction_admission_guard=_compaction_origin_guard(_captured_session_id),
                 turn_context=_live_mcp_turns.get(_captured_session_id),
+                factory_role_automation=_factory_role_automation(_captured_session_id),
             ).call_tool(relay_spec, name, arguments)
             try:
                 return cast(_JsonObject, _json.loads(result_str))
@@ -7720,6 +7741,7 @@ def create_runner_app(
             "type": "message",
             "role": "user",
             "model": msg_body.get("model", ""),
+            FACTORY_ROLE_AUTOMATION_KEY: msg_body.get(FACTORY_ROLE_AUTOMATION_KEY) is True,
         }
         _authorized_shell = msg_body.get("authorized_native_shell_command")
         if isinstance(_authorized_shell, str):
@@ -8055,6 +8077,8 @@ def create_runner_app(
         conv_id: str,
         dispatch: TurnDispatch | None = None,
     ) -> Response:
+        # An older server's turn cannot reuse a previous server's delegation.
+        _turn_automation_delegation[conv_id] = body.get(FACTORY_ROLE_AUTOMATION_KEY) is True
         stream_turn_epoch = _turn_bind_epoch.get(conv_id, 0)
 
         async def failed_spec_stream(error_type: str, message: str) -> AsyncIterator[bytes]:
@@ -8680,11 +8704,18 @@ def create_runner_app(
                 else None
             )
             try:
+                # Omit headers when unset so clients without that keyword keep working.
+                role_headers: dict[str, Any] = (
+                    {"headers": {FACTORY_ROLE_AUTOMATION_HEADER: "true"}}
+                    if _factory_role_automation(conv_id)
+                    else {}
+                )
                 async with client.stream(
                     "POST",
                     f"/v1/sessions/{conv_id}/events",
                     json=event_body,
                     timeout=None,
+                    **role_headers,
                 ) as harness_resp:
                     if harness_resp.status_code != 200:
                         if not _owns_live_turn():
@@ -9085,6 +9116,9 @@ def create_runner_app(
                                                 "sys_scheduled_task_update",
                                             )
                                             else None,
+                                            factory_role_automation=_factory_role_automation(
+                                                conv_id
+                                            ),
                                             turn_context=McpTurnContext.from_input(
                                                 _response_id, turn_input_identity
                                             ),
@@ -9154,6 +9188,9 @@ def create_runner_app(
                                                 evaluation_id=_eval_id,
                                                 phase=_eval_phase,
                                                 data=_eval_data,
+                                                factory_role_automation=_factory_role_automation(
+                                                    conv_id
+                                                ),
                                                 # A dead verdict-delivery channel
                                                 # parks the harness turn forever;
                                                 # route it to the recovery entry,

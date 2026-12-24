@@ -111,8 +111,11 @@ class _RecordingClient:
         self.headers.append(headers)
         return self._response
 
-    async def delete(self, url: str, *, timeout: object = None) -> _Resp:
+    async def delete(
+        self, url: str, *, headers: dict[str, str] | None = None, timeout: object = None
+    ) -> _Resp:
         self.calls.append(("DELETE", url, None))
+        self.headers.append(headers)
         return self._response
 
 
@@ -1079,8 +1082,11 @@ async def test_delete_by_id(task_id: str, path_id: str) -> None:
         "sys_scheduled_task_delete",
         json.dumps({"scheduled_task_id": task_id}),
         server_client=client,
+        conversation_id="conv_source",
     )
     assert client.calls[0] == ("DELETE", f"/v1/scheduled-tasks/{path_id}", None)
+
+    assert client.headers[-1] == {ORCHESTRATION_SOURCE_HEADER: "conv_source"}
 
 
 @pytest.mark.asyncio

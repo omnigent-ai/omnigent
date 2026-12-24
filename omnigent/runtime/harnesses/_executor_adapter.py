@@ -303,7 +303,11 @@ class ExecutorAdapter(HarnessApp):
         if conversation_id:
             extra[CONVERSATION_ID_EXTRA_KEY] = conversation_id
         # model_override is the per-request override; takes precedence over the spec default.
-        config = ExecutorConfig(model=request.model_override, extra=extra)
+        config = ExecutorConfig(
+            model=request.model_override,
+            extra=extra,
+            factory_role_automation=ctx.factory_role_automation,
+        )
         tools = _normalize_tool_schemas(request.tools or [])
         system_prompt = request.instructions or ""
         # Install stable bridges once on first use — the SDK closure-captures them from the first

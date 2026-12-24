@@ -12,6 +12,13 @@ import pytest
 from omnigent.errors import OmnigentError
 from omnigent.factory import identities, sign_off_actions, tickets
 from omnigent.factory.access import FactoryCaller
+from omnigent.factory.asks import (
+    ASK_QUESTION_MAX_CHARS,
+    QUESTION,
+    Ask,
+    is_merge_ask_for,
+    normalize_question,
+)
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
@@ -424,6 +431,88 @@ def test_reviewer_approval_retains_the_manager_authors_level_cap(
     assert observed == [(LEVEL_EDIT, LEVEL_EDIT)]
     assert factory.tickets.get_ticket(project, ticket) == before
     assert factory.tickets.list_events(project, ticket).items == events
+
+
+@pytest.mark.parametrize(
+    ("question", "cross_host", "matches"),
+    [
+        (None, False, False),
+        ("Please merge {url}", False, True),
+        ("Please merge https://g\u0131thub.com/{repository}/pull/{number}", False, False),
+        ("Please merge {url} and {other_url}?", False, False),
+        ("Please merge {url} after #{other_number}", False, False),
+        ("Please merge {url} and {other_url}:", False, False),
+        ("Please merge {url} before **{other_url}**", False, False),
+        ("Please merge {url} and close T-{number}?", False, False),
+        ("merge {url}. Then close the ticket and merge the other one too.", False, False),
+        ("merge {url}.\nAlso please approve the migration.", False, False),
+        ("merge {url}. Which option, A or B", False, False),
+        ("Can you merge PR #{number}?", False, True),
+        ("@owner@example.com Can you merge #{number} at {sha}?", False, True),
+        ("Please merge {repository}#{number}", False, True),
+        ("Please merge #{number} in {repository}", False, False),
+        ("Which release should include {url}?", False, False),
+        ("Please merge #{number} in another-owner/another-repo", False, False),
+        ("Please merge {url}0", False, False),
+        ("Please do not merge {url}", False, False),
+        ("@bob\u00a0do\u00a0not merge {url}", False, False),
+        ("{padded_merge_request} and approve the migration.", False, False),
+        ("merge {repository}#{number}", True, False),
+        ("merge #{number}", True, False),
+        ("merge {url}", True, True),
+    ],
+    ids=[
+        "no-question",
+        "merge-url",
+        "confusable-host",
+        "multiple-pull-requests",
+        "dependent-pull-request",
+        "multiple-pull-requests-colon",
+        "dependent-pull-request-markdown",
+        "pending-ticket-request",
+        "pending-actions-after-merge",
+        "pending-approval-after-merge",
+        "pending-question-after-merge",
+        "merge-number",
+        "merge-number-at-commit",
+        "merge-qualified-number",
+        "merge-number-in-repository",
+        "unrelated-question",
+        "different-repository",
+        "different-number",
+        "negated-merge",
+        "negated-merge-nbsp",
+        "truncated-question",
+        "cross-host-qualified-number",
+        "cross-host-bare-number",
+        "cross-host-full-url",
+    ],
+)
+def test_merge_ask_requires_a_complete_unambiguous_request(
+    question: str | None, cross_host: bool, matches: bool
+) -> None:
+    """Stored truncation and cross-host shorthand must not hide another pending request."""
+    number = 1
+    repository = "example/project"
+    url = f"https://github.com/{repository}/pull/{number}"
+    linked_urls = [url]
+    if cross_host:
+        linked_urls.append(f"https://gitlab.com/{repository}/-/merge_requests/{number}")
+    formatted = (
+        question.format(
+            url=url,
+            number=number,
+            repository=repository,
+            other_url=f"https://github.com/{repository}/pull/{number + 1}",
+            other_number=number + 1,
+            sha="a" * 40,
+            padded_merge_request=f"Please merge {url}".ljust(ASK_QUESTION_MAX_CHARS),
+        )
+        if question is not None
+        else None
+    )
+    ask = Ask(QUESTION, (), normalize_question(formatted))
+    assert is_merge_ask_for(ask, url, linked_urls=linked_urls) is matches
 
 
 @pytest.mark.parametrize("value", ["", " \t "])

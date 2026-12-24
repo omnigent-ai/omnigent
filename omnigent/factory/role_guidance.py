@@ -104,6 +104,9 @@ a question.
   meant for people in plain language, leaving out ids, paths and hashes they don't need.
 
 ### Asking a person
+Before raising, repeating or relaying a merge ask, check the pull request's live state.
+If it has merged and the ask only requests that merge, remove needs-human and continue the
+ticket's own steps; if the ask holds anything else, leave needs-human for the person.
 Ask right away whenever you can't go on without a person acting: a write a permission
 check refused, a sign-off or label only a person can set, a permission prompt nobody has
 answered, or a product, flag or schema decision. Name the exact action you need, such as
