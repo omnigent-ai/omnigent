@@ -22,6 +22,7 @@ from fastapi import FastAPI
 
 from omnigent.entities import ResourceEventData
 from omnigent.policies.registry import load_registry
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runtime import pending_elicitations
 from omnigent.server import activity_reporting, session_live_state
 from omnigent.server.activity_reporting import (
@@ -29,10 +30,12 @@ from omnigent.server.activity_reporting import (
     ServerActivity,
     SessionStatusReported,
 )
+from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.routes._sessions import orchestration
 from omnigent.server.scheduled import session_triggers
 from omnigent.spec.types import SkillSpec
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from omnigent.tools.builtins.load_skill import format_skill_meta_text
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
@@ -395,6 +398,34 @@ async def test_an_interrupt_or_stop_reports_accepted_with_no_policy_step(
     assert response.status_code == 202, response.text
     (reported,) = observer.activities
     _assert_input(reported, session_id, event, outcome="accepted", policy_verdict=None)
+
+
+async def test_an_input_reports_who_posted_it_not_the_actor_its_runner_names(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session_id = conversations.create_conversation().id
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    for user in ("alice@example.com", "bob@example.com"):
+        permissions.ensure_user(user)
+        permissions.grant(user, session_id, LEVEL_EDIT)
+    assert conversations.set_runner_id(session_id, token_bound_runner_id("runner-token"))
+    observer = RecordingObserver()
+    _observe(observer)
+
+    # The runner bound to the session may name the actor; the report keeps the poster.
+    response = await auth_client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={"type": "interrupt", "created_by": "bob@example.com", "data": {}},
+        headers={
+            "X-Forwarded-Email": "alice@example.com",
+            RUNNER_TUNNEL_TOKEN_HEADER: "runner-token",
+        },
+    )
+
+    assert response.status_code == 202, response.text
+    (reported,) = observer.of(InputReceived)
+    assert (reported.actor_id, reported.outcome) == ("alice@example.com", "accepted")
 
 
 async def test_a_codex_side_chat_with_no_turn_reports_each_interrupt_and_stop_accepted(
