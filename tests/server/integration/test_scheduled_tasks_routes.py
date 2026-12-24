@@ -9452,6 +9452,7 @@ async def test_role_deletes_clone_automation_through_mcp_dispatch(
         pytest.param("role", "clone", True, "safe", id="accepted-copy"),
         pytest.param("lead", "other", True, "safe", id="accepted-peer"),
         pytest.param("role", "own", True, "unsafe", id="unsafe-refused"),
+        pytest.param("role", "own", True, "unconfigured", id="unconfigured-mode"),
         pytest.param("role", "other", False, "safe", id="factory-off-safe"),
         pytest.param("lead", "other", False, "unsafe", id="factory-off-unsafe-continue"),
         pytest.param("role", "clone", False, "unsafe", id="factory-off-unsafe-copy"),
@@ -9490,8 +9491,13 @@ async def test_role_automation_authority_grid(
             db_uri, project_id=project, terminal_launch_args=["--permission-mode", "default"]
         )
     )
-    unresolved = mode_case in {"unknown", "stale_codex"}
+    unresolved = mode_case in {"unconfigured", "unknown", "stale_codex"}
     unsafe = mode_case == "unsafe"
+    if mode_case == "unconfigured":
+        conversations.update_conversation(picked, terminal_launch_args=[])
+        snapshot = await auth_client.get(f"/v1/sessions/{picked}", headers=_headers())
+        assert snapshot.status_code == 200, snapshot.text
+        assert snapshot.json()["permission_mode"] is None
     if mode_case.startswith("unknown"):
         conversations.set_labels(picked, {"omnigent.claude_native.permission_mode": "unknown"})
     if mode_case == "stale_codex":
@@ -9562,6 +9568,55 @@ async def test_role_automation_authority_grid(
         **body,
         "permission_mode": None if unresolved else "bypassPermissions" if unsafe else "default",
     }
+    if factory_on and target == "own" and not mode_case.startswith("forwarded"):
+        verdict = await asyncio.wait_for(
+            auth_client.post(
+                f"/v1/sessions/{source}/policies/evaluate",
+                headers=headers,
+                json={
+                    "event": {
+                        "type": "PHASE_TOOL_CALL",
+                        "data": {
+                            "name": "sys_scheduled_task_create",
+                            "arguments": request_body,
+                        },
+                    }
+                },
+            ),
+            timeout=5,
+        )
+        assert verdict.status_code == 200, verdict.text
+        assert verdict.json()["result"] == (
+            "POLICY_ACTION_DENY" if unsafe or unresolved else "POLICY_ACTION_ALLOW"
+        )
+    if factory_on and mode_case == "safe":
+        mcp = await auth_client.post(
+            f"/v1/sessions/{source}/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "sys_scheduled_task_create", "arguments": request_body},
+            },
+        )
+        assert mcp.status_code == 200, mcp.text
+        assert "No runner bound" in mcp.json().get("error", {}).get("message", ""), mcp.text
+        enabled_flags = auth_app.state.feature_flags
+        auth_app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "automations_v2"}
+        )
+        try:
+            off = await auth_client.post(
+                f"/v1/sessions/{source}/mcp",
+                headers=headers,
+                json=json.loads(mcp.request.content),
+            )
+            assert off.status_code == 200, off.text
+            assert off.json()["result"]["resultType"] == "input_required", off.text
+            assert off.json()["result"]["inputRequests"], off.text
+        finally:
+            auth_app.state.feature_flags = enabled_flags
     tasks = auth_app.state.scheduled_task_store
     before_create = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
     assert before_create.status_code == 200, before_create.text

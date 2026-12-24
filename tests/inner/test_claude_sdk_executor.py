@@ -5469,12 +5469,14 @@ async def test_scheduled_delete_keeps_sdk_consent(db_uri) -> None:
     executor = ClaudeSDKExecutor(permission_mode="default")
     # A stale turn signal must not waive consent after rollback or live disablement.
     executor._factory_role_automation = True
+    prompts = []
     approved = False
 
     async def policy(*_args):
-        return None
+        pytest.fail("The MCP dispatch owns policy evaluation")
 
     async def consent(name, arguments):
+        prompts.append((name, arguments))
         return approved
 
     tasks = SqlAlchemyScheduledTaskStore(db_uri)
@@ -5496,6 +5498,7 @@ async def test_scheduled_delete_keeps_sdk_consent(db_uri) -> None:
             else:
                 assert result["blocked"] is True
                 assert tasks.get(task.id) == task
+        assert prompts == [("mcp__omnigent__sys_scheduled_task_delete", arguments)] * 2
     finally:
         await executor.close()
 
