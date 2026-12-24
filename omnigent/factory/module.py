@@ -27,10 +27,10 @@ from omnigent.factory.access import (
     require_project,
 )
 from omnigent.factory.config_template import (
-    MAX_TEMPLATE_BYTES,
     ConfigTemplate,
     invalid,
     parse_template,
+    template_bytes,
     template_yaml,
 )
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
@@ -274,12 +274,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         return document
 
     async def template_body(request: Request) -> ConfigTemplate:
-        data = bytearray()
-        async for chunk in request.stream():
-            if len(data) + len(chunk) > MAX_TEMPLATE_BYTES:
-                raise invalid("Template exceeds 512 KiB.")
-            data.extend(chunk)
-        return await asyncio.to_thread(parse_template, bytes(data))
+        return await asyncio.to_thread(parse_template, await template_bytes(request))
 
     @router.post("/projects/{project_id}/factory/template/preview")
     async def preview_template(request: Request, caller: template_caller) -> dict[str, Any]:

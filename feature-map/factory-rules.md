@@ -225,6 +225,13 @@ and ownership transfer remain outside Config.
 
 ### Project templates
 
+To start a new project from an export, open **New session → Build your Agent
+Factory → Import YAML file** when the starter ideas and template flag are on.
+Review the changes and instructions. **Cancel** discards the preview.
+**Continue with YAML** opens the composer. Check the name, folder, runtime
+and brief before choosing **Create project from YAML**. A server without
+this creation route refuses the request. It never falls back to a blank project.
+
 With Factory and `factory_config_templates` enabled, the project owner can
 open **Config → Advanced → Export template** to download
 `factory-template.yaml` (version 1). Review the file for private text before sharing.

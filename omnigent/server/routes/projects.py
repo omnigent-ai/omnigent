@@ -25,16 +25,30 @@ from fastapi import APIRouter, Query, Request
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.project_settings import factory_enabled, project_config_view
+from omnigent.factory.access import factory_for, not_found
+from omnigent.factory.config_template import (
+    MAX_TEMPLATE_BYTES,
+    invalid,
+    parse_template,
+    template_bytes,
+)
+from omnigent.factory.project_settings import (
+    factory_enabled,
+    new_factory_template,
+    project_config_view,
+)
+from omnigent.factory.role_agents import mint_lead_agent
 from omnigent.factory.session_overlay import auto_compact_window_value
 from omnigent.runner.identity import PROJECT_MOVE_TARGET_HEADER
 from omnigent.server.agent_session_scope import agent_scope_enabled
 from omnigent.server.auth import AuthProvider
+from omnigent.server.feature_flags import Feature
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._session_create_validation import (
     factory_project_runtime_target,
     validate_factory_project_runtime_config,
 )
+from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.server.routes.sessions import announce_projects_changed
 from omnigent.server.schemas import (
     CreateProjectRequest,
@@ -53,6 +67,7 @@ from omnigent.stores.project_store import (
     apply_project_order,
 )
 from omnigent.stores.project_store.factory_seal import open_factory_settings_batch
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
 _logger = logging.getLogger(__name__)
 _DEFAULT_PROJECT_PAGE = 50
@@ -177,6 +192,10 @@ def _check_auto_compact_window(config: Mapping[str, Any] | None) -> None:
         auto_compact_window_value(config["auto_compact_window"])
 
 
+class _TemplateProject(CreateProjectRequest):
+    template: str
+
+
 def create_projects_router(
     project_store: ProjectStore,
     auth_provider: AuthProvider | None = None,
@@ -214,6 +233,62 @@ def create_projects_router(
             config,
             user_id=user_id,
             host_store=getattr(request.app.state, "host_store", None),
+        )
+
+    async def template_owner(request: Request) -> str | None:
+        if not request.app.state.feature_flags.enabled(Feature.FACTORY_CONFIG_TEMPLATES):
+            raise not_found()
+        user_id = require_user(request, auth_provider)
+        factory_for(request, user_id)
+        if request_from_agent(request) or PROJECT_MOVE_TARGET_HEADER in request.headers:
+            raise OmnigentError(
+                "Only a person can create from a template.", code=ErrorCode.FORBIDDEN
+            )
+        await _require_private_source(request, user_id)
+        return user_id
+
+    @router.post("/projects/from-template/preview", include_in_schema=False)
+    async def preview_new_factory(request: Request) -> dict[str, Any]:
+        await template_owner(request)
+        data = await template_bytes(request)
+
+        def preview() -> dict[str, Any]:
+            return new_factory_template(parse_template(data))[2]
+
+        return await asyncio.to_thread(preview)
+
+    @router.post("/projects/from-template", include_in_schema=False)
+    async def create_from_template(request: Request) -> dict[str, Any]:
+        # A dedicated path prevents older servers from silently creating a blank project.
+        user_id = await template_owner(request)
+        revision = request.headers.get("if-match")
+        if not revision:
+            raise invalid("Preview the template before creating.")
+        if not isinstance(project_store, SqlAlchemyProjectStore):
+            raise not_found()
+        # Allow JSON escaping and placement settings. The decoded YAML retains its own cap.
+        data = await template_bytes(request, limit=3 * MAX_TEMPLATE_BYTES)
+        try:
+            body = _TemplateProject.model_validate_json(data)
+        except ValueError as exc:
+            raise invalid("Check the project name and template.") from exc
+        incoming = await asyncio.to_thread(parse_template, body.template.encode())
+        _check_auto_compact_window(body.config)
+        await _validate_factory_runtime(request, user_id, body.config)
+        factory = factory_for(request, user_id)
+        project = await asyncio.to_thread(
+            factory.settings.create_from_template,
+            project_store,
+            body.name,
+            user_id,
+            body.config,
+            incoming,
+            revision,
+        )
+        await asyncio.to_thread(mint_lead_agent, factory, project, user_id)
+        announce_projects_changed(user_id)
+        return await asyncio.to_thread(
+            _to_response, project, open_settings=_opens_settings(request, user_id)
         )
 
     @router.post("/projects")

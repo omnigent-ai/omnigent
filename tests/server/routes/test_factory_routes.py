@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.db_models import SqlProject
 from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
 from omnigent.db.utils import get_or_create_engine
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import project_settings
 from omnigent.factory import runtime as runtime_module
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_CEILING
@@ -2358,3 +2359,82 @@ async def test_config_template_cannot_replace_a_live_workflow(server: Any, db_ur
     unchanged = (await client.get(url, headers=AS_ALICE)).json()
     assert unchanged["roles"] == []
     assert unchanged["stages"][0]["name"] == "Open"
+
+
+@pytest.mark.asyncio
+async def test_new_factory_config_template(
+    server: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _, _ = await server("factory,factory_config_templates")
+    source = await _project(client, db_uri)
+    await _set_mandate(client, source, "Review documentation.")
+    SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+        source, actor_user_id=ALICE, name="Writer", instructions="Write guides."
+    )
+    _share(db_uri, source, LEVEL_MANAGE)
+    exported = await client.get(
+        f"/v1/projects/{source}/factory/template",
+        headers={**AS_ALICE, "Accept": "application/yaml"},
+    )
+    before = _stored_text(db_uri, source)
+    path = "/v1/projects/from-template"
+    preview = await client.post(path + "/preview", content=exported.content, headers=AS_BOB)
+    assert preview.status_code == 200, preview.text
+    assert "Add role: Writer" in preview.json()["changes"]
+    data = {"name": "Imported", "template": exported.text, "config": {"host_type": "managed"}}
+    headers = {**AS_BOB, "If-Match": preview.json()["revision"]}
+    agent = _from_agent(db_uri, BOB)
+    assert (
+        await client.post(path + "/preview", content=exported.content, headers=agent)
+    ).status_code == 403
+    assert (await client.post(path, json=data, headers={**headers, **agent})).status_code == 403
+    assert (await client.post(path, json=data, headers=AS_BOB)).status_code == 400
+    assert (
+        await client.post(path, json={**data, "config": {}}, headers=headers)
+    ).status_code == 400
+    assert (
+        await client.post(
+            path, json={**data, "template": exported.text + "\naccess: owner\n"}, headers=headers
+        )
+    ).status_code == 400
+    assert (
+        await client.post(path, json=data, headers={**headers, "If-Match": "stale"})
+    ).status_code == 409
+
+    # Fail after the project and Lead inserts, then reuse the name after rollback.
+    def no_room(*args: Any) -> None:
+        raise OmnigentError("No space", code=ErrorCode.INVALID_INPUT)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("omnigent.factory.project_settings._encode_within_room", no_room)
+        assert (await client.post(path, json=data, headers=headers)).status_code == 400
+    created = await client.post(path, json=data, headers=headers)
+    assert created.status_code == 200, created.text
+    target = created.json()["id"]
+    assert target != source
+    assert (await client.post(path, json=data, headers=headers)).status_code == 409
+    assert (
+        await client.get(
+            f"/v1/projects/{target}/factory/template",
+            headers={**AS_BOB, "Accept": "application/yaml"},
+        )
+    ).text == exported.text
+    assert (await client.get(f"/v1/projects/{target}/factory", headers=AS_BOB)).json()[
+        "work_rules"
+    ]["approvals"] == []
+    assert (
+        await client.get(f"/v1/projects/{target}/factory", headers=AS_ALICE)
+    ).status_code == 404
+    assert _stored_text(db_uri, source) == before
+
+
+@pytest.mark.asyncio
+async def test_new_factory_config_template_off(server: Any, db_uri: str) -> None:
+    client, _, _ = await server("factory")
+    for suffix in ("", "/preview"):
+        with recorded_statements(db_uri) as statements:
+            response = await client.post(
+                "/v1/projects/from-template" + suffix, headers=AS_ALICE, content=b"bad"
+            )
+        assert response.status_code == 404
+        assert not _counted(statements)

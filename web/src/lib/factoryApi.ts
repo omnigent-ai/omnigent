@@ -817,15 +817,20 @@ export async function exportFactoryTemplate(projectId: string): Promise<string> 
 
 // Keep the exact YAML for the server's duplicate-key checks and the confirmed revision.
 export function previewFactoryTemplate(
-  projectId: string,
+  projectId: string | null,
   body: string,
 ): Promise<FactoryTemplatePreview> {
-  return request(projectPath(projectId, "/factory/template/preview"), {
-    method: "POST",
-    headers: { "Content-Type": "application/yaml" },
-    body,
-    retryRateLimited: true,
-  });
+  return request(
+    projectId === null
+      ? "/v1/projects/from-template/preview"
+      : projectPath(projectId, "/factory/template/preview"),
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/yaml" },
+      body,
+      retryRateLimited: true,
+    },
+  );
 }
 
 export function importFactoryTemplate(

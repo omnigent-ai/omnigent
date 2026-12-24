@@ -101,6 +101,7 @@ from omnigent.factory.work_rules import (
     KindEdit,
     NewTicketKind,
     WorkRules,
+    default_work_rules,
     project_work_rules,
     store_work_rules,
     validate_work_rules,
@@ -120,6 +121,7 @@ from omnigent.stores.project_store.factory_seal import (
 )
 from omnigent.stores.project_store.sqlalchemy_store import (
     SealedConfigTooLargeError,
+    SqlAlchemyProjectStore,
     decode_config,
     encode_config,
     project_entity,
@@ -593,6 +595,56 @@ def _template_plan(
     return plan, plan.preview(state.row.id, state.current, incoming, state.rules)
 
 
+def _apply_template(
+    session: Session,
+    row: SqlProject,
+    lead: SqlProjectIdentity,
+    config: dict[str, Any],
+    settings: dict[str, Any],
+    incoming: ConfigTemplate,
+    plan: ImportPlan,
+) -> None:
+    if not lead.instructions and incoming.lead_charter:
+        lead.instructions = incoming.lead_charter
+        lead.updated_at = now_epoch()
+    for role in plan.roles:
+        session.add(
+            SqlProjectIdentity(
+                project_id=row.id,
+                id=uuid4().hex,
+                name=role.name,
+                instructions=role.instructions,
+                created_at=now_epoch(),
+            )
+        )
+    config[FACTORY_CONFIG_KEY] = settings
+    row.config = _encode_within_room(config, "this setup", "the mandate or stages")
+    row.updated_at = now_epoch()
+    flush_envelope_rows(session)
+
+
+def _fresh_settings() -> dict[str, Any]:
+    return {REVIEWER_CHOICE_OPEN_SETTING: True}
+
+
+def new_factory_template(
+    incoming: ConfigTemplate,
+) -> tuple[dict[str, Any], ImportPlan, dict[str, Any]]:
+    """Preview against the same empty settings and Lead as a fresh opt-in."""
+    settings = {**_fresh_settings(), "enabled": True}
+    rules = default_work_rules()
+    current = ConfigTemplate(
+        version=1,
+        mandate="",
+        lead_charter="",
+        roles=[],
+        kinds=[],
+        stages=project_stages(settings).stages,
+    )
+    plan = plan_import(current, incoming, settings, rules, set(), has_tickets=False)
+    return settings, plan, plan.preview("new", current, incoming, rules)
+
+
 class SqlAlchemyFactorySettingsStore:
     """Reads and writes ``projects.config.factory`` on the shared Omnigent database.
 
@@ -683,6 +735,33 @@ class SqlAlchemyFactorySettingsStore:
                 )
             )
 
+    def create_from_template(
+        self,
+        project_store: SqlAlchemyProjectStore,
+        name: str,
+        user_id: str | None,
+        config: dict[str, Any],
+        incoming: ConfigTemplate,
+        revision: str,
+    ) -> Project:
+        """Commit the new project, Lead and team in one transaction."""
+        project_id = uuid4().hex
+        settings, plan, preview = new_factory_template(incoming)
+        if plan.conflicts or revision != preview["revision"]:
+            raise OmnigentError(
+                "Preview the template again before creating.", code=ErrorCode.CONFLICT
+            )
+
+        def write(session: Session) -> Project:
+            row = project_store.insert_project(session, project_id, name, user_id, config)
+            lead = insert_lead_if_missing(session, row.id)
+            _apply_template(
+                session, row, lead, decode_config(row.config), settings, incoming, plan
+            )
+            return project_entity(row)
+
+        return run_write_transaction(self._session, "create_from_template", write)
+
     def read_config_template(
         self,
         project_id: str,
@@ -717,23 +796,7 @@ class SqlAlchemyFactorySettingsStore:
             if not plan.changes:
                 return preview, None
 
-            if not lead.instructions and incoming.lead_charter:
-                lead.instructions = incoming.lead_charter
-                lead.updated_at = now_epoch()
-            for role in plan.roles:
-                session.add(
-                    SqlProjectIdentity(
-                        project_id=project_id,
-                        id=uuid4().hex,
-                        name=role.name,
-                        instructions=role.instructions,
-                        created_at=now_epoch(),
-                    )
-                )
-            state.config[FACTORY_CONFIG_KEY] = state.settings
-            row.config = _encode_within_room(state.config, "this setup", "the mandate or stages")
-            row.updated_at = now_epoch()
-            flush_envelope_rows(session)
+            _apply_template(session, row, lead, state.config, state.settings, incoming, plan)
             return preview, project_entity(row)
 
         result, project = run_write_transaction(self._session, "import_config_template", write)
@@ -903,8 +966,7 @@ class SqlAlchemyFactorySettingsStore:
                     )
                 # Discard keys an older server could have accepted before owner opt-in.
                 # A project set up from here may have the Lead choose its first reviewers.
-                fresh: dict[str, Any] = {REVIEWER_CHOICE_OPEN_SETTING: True}
-                settings = fresh
+                settings = _fresh_settings()
             if EXTRA_REVIEWERS_SETTING not in checked:
                 normalize_extra_reviewers(session, project_id, settings)
             for key, value in checked.items():

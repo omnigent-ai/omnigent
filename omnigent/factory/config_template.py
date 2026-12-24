@@ -8,6 +8,7 @@ from collections.abc import Hashable
 from typing import Any, Literal
 
 import yaml
+from fastapi import Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.errors import ErrorCode, OmnigentError
@@ -147,6 +148,15 @@ def template_yaml(document: dict[str, Any]) -> str:
     if len(content.encode()) > MAX_TEMPLATE_BYTES:
         raise invalid("Shorten the template to fit 512 KiB.")
     return content
+
+
+async def template_bytes(request: Request, *, limit: int = MAX_TEMPLATE_BYTES) -> bytes:
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > limit:
+            raise invalid("Template exceeds 512 KiB.")
+        data.extend(chunk)
+    return bytes(data)
 
 
 def parse_template(data: bytes) -> ConfigTemplate:

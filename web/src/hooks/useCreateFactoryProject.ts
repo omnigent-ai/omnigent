@@ -16,7 +16,7 @@ import {
   APPROVAL_SKIPPING_PERMISSION_MODES,
   canonicalNativeHarness,
 } from "@/lib/nativeHarnessModes";
-import type { Project, ProjectConfig } from "@/lib/projectsApi";
+import type { NewFactoryTemplate, Project, ProjectConfig } from "@/lib/projectsApi";
 import { identityPermissionModes } from "@/projectHome/FactoryIdentitySettings";
 import { useStartFactoryLead } from "@/projectHome/useFactoryLead";
 
@@ -39,6 +39,7 @@ export type FactoryProjectPlacement = Omit<
 
 export interface CreateFactoryProjectInput {
   name: string;
+  template?: NewFactoryTemplate;
   config?: FactoryProjectPlacement;
   launch?: FactoryProjectLaunchSettings;
   /** Server declarations used to validate harness-specific role modes. */
@@ -172,14 +173,15 @@ export function useCreateFactoryProject() {
     async (
       project: Project,
       { isCurrent: callerCurrent = always, onProgress }: FactoryProjectSteps = {},
+      alreadyEnabled = false,
     ): Promise<CreatedFactoryProject | null> => {
       if (factorySetups.current.has(project.id)) return null;
       const isCurrent = () => mounted.current && callerCurrent();
       factorySetups.current.add(project.id);
       setFactoryPending(true);
       try {
-        const confirmed = await setFactoryEnabled(project.id, true);
-        if (!confirmed.enabled) throw new Error("Factory is still off.");
+        const confirmed = alreadyEnabled ? null : await setFactoryEnabled(project.id, true);
+        if (confirmed && !confirmed.enabled) throw new Error("Factory is still off.");
         if (!isCurrent()) return null;
         let leadSessionId: string | undefined;
         if (factoryAvailable()) {
@@ -187,7 +189,7 @@ export function useCreateFactoryProject() {
           leadSessionId = await startLead.mutateAsync(project.id).catch(() => undefined);
         }
         if (!isCurrent()) return null;
-        queryClient.setQueryData(factoryKeys.optIn(project.id), confirmed);
+        if (confirmed) queryClient.setQueryData(factoryKeys.optIn(project.id), confirmed);
         void queryClient.invalidateQueries({ queryKey: ["projects"] });
         return { project, factory: factoryAvailable(), leadSessionId };
       } catch (error) {
@@ -206,6 +208,14 @@ export function useCreateFactoryProject() {
       steps: FactoryProjectSteps = {},
     ): Promise<CreatedFactoryProject | null> => {
       const factory = (input.factory ?? true) && factoryAvailable();
+      if (
+        input.template &&
+        (!factory || !isFeatureEnabled(serverInfo, "factory_config_templates"))
+      ) {
+        throw new FactoryProjectSettingsError(
+          "Template import is unavailable. No project was created.",
+        );
+      }
       const config = factoryProjectConfig(input.config ?? {}, input.launch, input.roleModes);
       if (config.permission_mode && !(factory && projectModesSupported())) {
         throw new FactoryProjectSettingsError(
@@ -226,6 +236,7 @@ export function useCreateFactoryProject() {
         createProject.mutate(
           {
             name: input.name,
+            ...(input.template ? { template: input.template } : {}),
             config: Object.keys(config).length > 0 ? config : undefined,
             ...(factory && runtimeValidation() ? { factoryEnabled: true } : {}),
           },
@@ -236,7 +247,10 @@ export function useCreateFactoryProject() {
               steps.onCreated?.(project, setUp);
               if (!setUp) return resolve({ project, factory: false });
               // Starts the opt-in request before returning, as the save settles.
-              enableFactory(project, { ...steps, isCurrent }).then(resolve, reject);
+              enableFactory(project, { ...steps, isCurrent }, !!input.template).then(
+                resolve,
+                reject,
+              );
             },
             onError: (error) => (isCurrent() ? reject(error) : resolve(null)),
           },

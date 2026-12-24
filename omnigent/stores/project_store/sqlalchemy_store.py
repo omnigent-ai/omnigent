@@ -731,6 +731,33 @@ class SqlAlchemyProjectStore(ProjectStore):
             stmt = stmt.where(SqlProject.id != exclude_id)
         return session.execute(stmt.limit(1)).first() is not None
 
+    def insert_project(
+        self,
+        session: Session,
+        project_id: str,
+        name: str,
+        user_id: str | None,
+        config: dict[str, Any] | None,
+    ) -> SqlProject:
+        """Insert a new owner-private project in the caller’s transaction."""
+        require_active_account(session, user_id)
+        if self._name_taken(session, user_id=user_id, name=name, exclude_id=None):
+            raise OmnigentError(
+                f"A project named {name!r} already exists",
+                code=ErrorCode.ALREADY_EXISTS,
+            )
+        row = SqlProject(
+            id=project_id,
+            name=name,
+            user_id=user_id,
+            created_at=now_epoch(),
+            updated_at=None,
+            config=encode_config(_without_factory(config)),
+        )
+        session.add(row)
+        session.flush()
+        return row
+
     def create(
         self,
         project_id: str,
@@ -745,27 +772,9 @@ class SqlAlchemyProjectStore(ProjectStore):
         concurrent create of the same name can slip through; see
         ``SqlProject.__table_args__`` for why that is acceptable.
         """
-        created_at = now_epoch()
-        encoded_config = encode_config(_without_factory(config))
 
         def write(session: Session) -> Project:
-            require_active_account(session, user_id)
-            if self._name_taken(session, user_id=user_id, name=name, exclude_id=None):
-                raise OmnigentError(
-                    f"A project named {name!r} already exists",
-                    code=ErrorCode.ALREADY_EXISTS,
-                )
-            row = SqlProject(
-                id=project_id,
-                name=name,
-                user_id=user_id,
-                created_at=created_at,
-                updated_at=None,
-                config=encoded_config,
-            )
-            session.add(row)
-            session.flush()
-            return project_entity(row)
+            return project_entity(self.insert_project(session, project_id, name, user_id, config))
 
         return run_write_transaction(self._session_immediate, "insert_project", write)
 

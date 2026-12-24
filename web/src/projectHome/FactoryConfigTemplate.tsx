@@ -11,9 +11,15 @@ import {
   type FactoryTemplatePreview,
 } from "@/lib/factoryApi";
 
+import type { NewFactoryTemplate } from "@/lib/projectsApi";
+
 type Preview = FactoryTemplatePreview & { body: string };
 
-export function FactoryConfigTemplate({ projectId }: { projectId: string }) {
+type TemplateDestination =
+  | { projectId: string; onChoose?: never; disabled?: never }
+  | { projectId: null; onChoose: (template: NewFactoryTemplate) => void; disabled?: boolean };
+
+export function FactoryConfigTemplate({ projectId, onChoose, disabled }: TemplateDestination) {
   const info = useServerInfo();
   const client = useQueryClient();
   const picker = useRef<HTMLInputElement>(null);
@@ -37,6 +43,7 @@ export function FactoryConfigTemplate({ projectId }: { projectId: string }) {
   }
 
   async function download() {
+    if (projectId === null) return;
     const documentData = await exportFactoryTemplate(projectId);
     const blob = new Blob([documentData], { type: "application/yaml" });
     const url = URL.createObjectURL(blob);
@@ -59,6 +66,11 @@ export function FactoryConfigTemplate({ projectId }: { projectId: string }) {
   }
 
   async function apply(selected: Preview) {
+    if (projectId === null) {
+      onChoose({ body: selected.body, revision: selected.revision });
+      setPreview(null);
+      return;
+    }
     await importFactoryTemplate(projectId, selected.body, selected.revision);
     setPreview(null);
     setSaved(true);
@@ -66,13 +78,27 @@ export function FactoryConfigTemplate({ projectId }: { projectId: string }) {
   }
 
   return (
-    <section aria-label="Project template" className="space-y-2">
-      <h4 className="font-medium">Project template</h4>
-      <p className="text-muted-foreground">
-        Use a YAML file to copy the mandate, Lead charter, active role names and instructions,
-        ticket kinds and stages. Access, approvals, routing, credentials, session settings, sessions
-        and tickets stay in their projects. Check instructions for sensitive text before sharing.
-      </p>
+    <section
+      aria-label="Project template"
+      className={onChoose ? "my-3 space-y-2 text-sm" : "space-y-2"}
+    >
+      {projectId !== null && <h4 className="font-medium">Project template</h4>}
+      {(projectId !== null || preview) && (
+        <>
+          <p className="text-muted-foreground">
+            Use a YAML file to copy the mandate, Lead charter, active role names and instructions,
+            ticket kinds and stages. Access, approvals, routing, credentials, session settings,
+            sessions and tickets stay in their projects. Check instructions for sensitive text
+            before sharing.
+          </p>
+          {onChoose && (
+            <p>
+              Continue to choose a name and runtime. Only Create project from YAML saves the new
+              Factory.
+            </p>
+          )}
+        </>
+      )}
       {preview ? (
         <div className="space-y-2 rounded-md border p-3">
           <h5 className="font-medium">Import preview</h5>
@@ -88,7 +114,13 @@ export function FactoryConfigTemplate({ projectId }: { projectId: string }) {
               ))}
             </ul>
           ) : (
-            !preview.conflicts.length && <p>This setup already matches. Nothing to import.</p>
+            !preview.conflicts.length && (
+              <p>
+                {onChoose
+                  ? "Use the default Factory setup."
+                  : "This setup already matches. Nothing to import."}
+              </p>
+            )
           )}
           <p>Review all instructions before importing. They can change how agents work.</p>
           <pre
@@ -99,6 +131,7 @@ export function FactoryConfigTemplate({ projectId }: { projectId: string }) {
           </pre>
           <div className="flex flex-wrap gap-2">
             <Button
+              type="button"
               variant="outline"
               disabled={busy}
               onClick={() => {
@@ -109,20 +142,38 @@ export function FactoryConfigTemplate({ projectId }: { projectId: string }) {
               Cancel
             </Button>
             <Button
-              disabled={busy || !!preview.conflicts.length || !preview.changes.length}
+              type="button"
+              disabled={
+                busy ||
+                disabled ||
+                !!preview.conflicts.length ||
+                (!onChoose && !preview.changes.length)
+              }
               onClick={() => void perform(() => apply(preview))}
             >
-              Confirm import
+              {onChoose ? "Continue with YAML" : "Confirm import"}
             </Button>
           </div>
         </div>
       ) : (
         <div className="flex flex-wrap gap-2">
-          <Button variant="outline" disabled={busy} onClick={() => void perform(download)}>
-            Export template
-          </Button>
-          <Button variant="outline" disabled={busy} onClick={() => picker.current?.click()}>
-            Import template
+          {!onChoose && (
+            <Button
+              type="button"
+              variant="outline"
+              disabled={busy}
+              onClick={() => void perform(download)}
+            >
+              Export template
+            </Button>
+          )}
+          <Button
+            type="button"
+            variant="outline"
+            disabled={busy || disabled}
+            onClick={() => picker.current?.click()}
+          >
+            {onChoose ? "Import YAML file" : "Import template"}
           </Button>
           <input
             hidden
