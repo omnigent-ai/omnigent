@@ -1,0 +1,229 @@
+"""Stored connection-rule watcher health, evaluated without any store reads."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, replace
+from typing import Any
+
+import pytest
+
+from omnigent.entities import Conversation, ScheduledTask
+from omnigent.factory.beta.connection_rules import ConnectionRule
+from omnigent.factory.beta.watcher_health import GrantObservation, WatcherHealth, watcher_health
+from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
+from tests.server.test_factory_connection_rule_ownership import _rule
+
+REPAIR = WatcherHealth("needs_repair", "repair_watcher")
+
+
+def watcher_prompt(rule: ConnectionRule) -> str:
+    """A prompt whose trigger header names *rule*, as a Connections watcher's does."""
+    target = {"projectId": rule.project_id, "ruleId": rule.id, "generation": 1}
+    config = {"source": rule.provider, "factoryTarget": target}
+    return f"<!-- omnigent-trigger v1 {json.dumps(config)} -->\nWatch"
+
+
+@pytest.fixture
+def provider() -> str:
+    return "jira"
+
+
+@pytest.fixture
+def watcher(provider: str) -> tuple[ConnectionRule, ScheduledTask, Conversation]:
+    task = ScheduledTask(
+        id="example-watcher",
+        name="Rule watcher",
+        prompt="",
+        rrule="FREQ=HOURLY",
+        user_id="owner@example.test",
+        agent_id="example-agent",
+        timezone="UTC",
+        created_at=1,
+    )
+    rule = _rule("a" * 32, task, provider, "current")
+    task = replace(
+        task, prompt=watcher_prompt(rule), session_mode="continue", session_id="example-session"
+    )
+    session = Conversation(
+        id="example-session",
+        created_at=1,
+        updated_at=1,
+        root_conversation_id="example-session",
+        agent_id=task.agent_id,
+        host_id="example-host",
+        labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: task.id},
+    )
+    return rule, task, session
+
+
+def _health(
+    rule: ConnectionRule,
+    task: ScheduledTask | None,
+    session: Conversation | None,
+    *,
+    project_agent_id: str | None = "example-agent",
+    lead_started: bool = True,
+    grant: GrantObservation = "ok",
+    can_manage: bool = True,
+    task_owned: bool = True,
+    task_has_grants: bool = False,
+    session_usable: bool = True,
+) -> WatcherHealth:
+    return watcher_health(
+        rule,
+        task,
+        session,
+        project_agent_id=project_agent_id,
+        lead_started=lead_started,
+        grant=grant,
+        can_manage=can_manage,
+        task_owned=task_owned,
+        task_has_grants=task_has_grants,
+        session_usable=session_usable,
+    )
+
+
+@pytest.mark.parametrize("provider", ["jira", "linear", "github", "pagerduty"])
+def test_healthy_is_pure_and_ignores_unknown_grant(watcher: Any) -> None:
+    rule, task, session = watcher
+    before = [asdict(value) for value in watcher]
+    assert _health(rule, task, session) == WatcherHealth("healthy")
+    assert _health(rule, task, session, grant="unknown") == WatcherHealth("healthy")
+    assert [asdict(value) for value in watcher] == before
+
+
+@pytest.mark.parametrize("lead_started", [False, True])
+def test_missing_task_always_needs_repair(watcher: Any, lead_started: bool) -> None:
+    rule, _, _ = watcher
+    assert _health(rule, None, None, lead_started=lead_started) == REPAIR
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"id": "displaced-watcher"},
+        {"user_id": "other@example.test"},
+        {"prompt": "edited"},
+        {"state": "deleted"},
+        {"state": "completed"},
+        {"agent_id": "previous-project-agent"},
+        {"session_id": None},
+    ],
+)
+def test_invalid_task_needs_repair(watcher: Any, changes: dict[str, Any]) -> None:
+    rule, task, session = watcher
+    assert _health(rule, replace(task, **changes), session) == REPAIR
+
+
+def test_header_must_name_this_rule(watcher: Any) -> None:
+    rule, task, session = watcher
+    other = replace(rule, id="b" * 32)
+    assert _health(rule, replace(task, prompt=watcher_prompt(other)), session) == REPAIR
+
+
+@pytest.mark.parametrize(
+    "observations",
+    [
+        {"task_owned": False},
+        {"task_has_grants": True},
+        {"session_usable": False},
+        {"project_agent_id": None},
+    ],
+)
+def test_external_safety_observations_need_repair(
+    watcher: Any, observations: dict[str, Any]
+) -> None:
+    rule, task, session = watcher
+    assert _health(rule, task, session, **observations) == REPAIR
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"id": "different-session"},
+        {"archived": True},
+        {"project_id": "different-project"},
+        {"parent_conversation_id": "parent-session"},
+        {"agent_id": "different-agent"},
+        {"labels": {}},
+        {"labels": {SCHEDULED_TASK_ORIGIN_LABEL_KEY: "different-watcher"}},
+        {"host_id": None},
+    ],
+)
+def test_unusable_session_needs_repair(watcher: Any, changes: dict[str, Any]) -> None:
+    rule, task, session = watcher
+    assert _health(rule, task, replace(session, **changes)) == REPAIR
+
+
+def test_missing_session_needs_repair(watcher: Any) -> None:
+    rule, task, _ = watcher
+    assert _health(rule, task, None) == REPAIR
+
+
+def test_session_target_label(watcher: Any) -> None:
+    rule, task, session = watcher
+    for target, expected in (
+        (f"{rule.project_id}:{rule.id}", WatcherHealth("healthy")),
+        ("wrong-target", REPAIR),
+    ):
+        labeled = replace(session, labels={**session.labels, MANAGER_TARGET_LABEL: target})
+        assert _health(rule, task, labeled) == expected
+
+
+@pytest.mark.parametrize("desired_state,task_state", [("active", "paused"), ("paused", "active")])
+def test_state_mismatch_needs_repair(watcher: Any, desired_state: str, task_state: str) -> None:
+    rule, task, session = watcher
+    rule = replace(rule, desired_state=desired_state)
+    assert _health(rule, replace(task, state=task_state), session) == REPAIR
+
+
+def test_paused_precedes_lead_recovery(watcher: Any) -> None:
+    rule, task, session = watcher
+    assert _health(
+        replace(rule, desired_state="paused"),
+        replace(task, state="paused"),
+        session,
+        lead_started=False,
+    ) == WatcherHealth("paused")
+
+
+@pytest.mark.parametrize("broken", [False, True])
+@pytest.mark.parametrize("can_manage", [False, True])
+def test_revoked_grant_takes_action_priority(watcher: Any, broken: bool, can_manage: bool) -> None:
+    rule, task, session = watcher
+    health = _health(
+        rule,
+        None if broken else task,
+        session,
+        lead_started=False,
+        grant="revoked",
+        can_manage=can_manage,
+    )
+    assert health == WatcherHealth("needs_repair", "reconnect_account" if can_manage else None)
+
+
+@pytest.mark.parametrize("can_manage", [False, True])
+def test_lead_recovery_does_not_rebuild_watcher(watcher: Any, can_manage: bool) -> None:
+    rule, task, session = watcher
+    assert _health(rule, task, session, lead_started=False, can_manage=can_manage) == (
+        WatcherHealth("lead_not_started", "delivery_recovery" if can_manage else None)
+    )
+
+
+@pytest.mark.parametrize("mode", ["healthy", "broken", "paused", "revoked"])
+def test_read_only_view_has_no_actions_or_identities(watcher: Any, mode: str) -> None:
+    rule, task, session = watcher
+    if mode == "paused":
+        rule, task = replace(rule, desired_state="paused"), replace(task, state="paused")
+    grant: GrantObservation = "revoked" if mode == "revoked" else "ok"
+    manager = _health(rule, None if mode == "broken" else task, session, grant=grant)
+    reader = _health(
+        rule, None if mode == "broken" else task, session, can_manage=False, grant=grant
+    )
+    assert reader == replace(manager, action=None)
+    assert set(asdict(reader)) == {"state", "action", "reason"}
+    for identity in (task.id, task.session_id, rule.account_ref.principal_user_id):
+        if identity is not None:
+            assert identity not in repr(reader)

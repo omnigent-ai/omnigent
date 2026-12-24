@@ -2114,8 +2114,12 @@ def check_continued_session(
     permission_store: Any | None,
     agents_by_id: Mapping[str, Agent] | None = None,
     liveness_lookup: Callable[[list[str]], dict[str, Any]] | None = None,
+    hosts_by_id: Mapping[str, Host] | None = None,
 ) -> tuple[str, str] | None:
-    """Check a stored continuation from a worker, shared by firing and manager health."""
+    """Check a stored continuation from a worker, shared by firing and manager health.
+
+    :param hosts_by_id: Prefetched hosts to read instead of *host_store*.
+    """
     if conv is None:
         return "the session no longer exists", "continued_session_missing"
     # Ownership first: nothing else about a session the owner cannot see is told.
@@ -2148,7 +2152,9 @@ def check_continued_session(
             "to a mode that asks for approval, or clear the automation's mode",
             UNATTENDED_PERMISSION_ERROR_CODE,
         )
-    problem = continued_session_placement_problem(task, conv, host_store=host_store)
+    problem = continued_session_placement_problem(
+        task, conv, host_store=host_store, hosts_by_id=hosts_by_id
+    )
     if problem is not None:
         return problem
     from omnigent.server.routes._sessions.helpers import _last_task_error_from_labels
@@ -2166,7 +2172,11 @@ def check_continued_session(
 
 
 def continued_session_placement_problem(
-    task: ScheduledTask, conv: Conversation, *, host_store: Any | None
+    task: ScheduledTask,
+    conv: Conversation,
+    *,
+    host_store: Any | None,
+    hosts_by_id: Mapping[str, Host] | None = None,
 ) -> tuple[str, str] | None:
     """Share continuation placement checks, including the task's own worktree exception."""
     # A pin the task changed since would otherwise be ignored silently: the
@@ -2220,11 +2230,12 @@ def continued_session_placement_problem(
                 "the session runs in a sandbox this automation did not start",
                 "continued_session_incompatible",
             )
-    host = (
-        host_store.get_host(conv.host_id)
-        if host_store is not None and conv.host_id is not None
-        else None
-    )
+    if conv.host_id is None:
+        host = None
+    elif hosts_by_id is not None:
+        host = hosts_by_id.get(conv.host_id)
+    else:
+        host = host_store.get_host(conv.host_id) if host_store is not None else None
     if host is not None:
         if task.execution_target == "managed_sandbox" and not _task_owns_host(task, host):
             return (

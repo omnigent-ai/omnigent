@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Literal
 
 from omnigent.factory.beta.store import (
+    PAGE_MAX,
     BetaUnreadableDocumentError,
     Page,
     SqlAlchemyBetaFactoryStore,
@@ -66,6 +67,8 @@ class ConnectionRule:
     manager_task_id: str | None = None
     retiring_manager_task_id: str | None = None
     manager_operation: dict[str, Any] | None = None
+    # Post a link to the Factory ticket on the source item; off unless stored as JSON true.
+    post_ticket_link: bool = False
     extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
@@ -74,6 +77,7 @@ class ConnectionRule:
             raise ValueError("Unsupported connection rule version")
         values = _fields_with_extensions(cls, payload)
         values["extra"].pop("v", None)
+        values["post_ticket_link"] = values.get("post_ticket_link") is True
         values["account_ref"] = ConnectionAccountRef(
             **_fields_with_extensions(ConnectionAccountRef, values["account_ref"])
         )
@@ -119,16 +123,48 @@ class ConnectionRuleStore:
         )
 
     def list_by_project(
-        self, project_id: str, *, after: str | None = None, limit: int = 50
+        self,
+        project_id: str,
+        *,
+        provider: str | None = None,
+        after: str | None = None,
+        limit: int = 50,
     ) -> Page[ConnectionRule]:
-        page = self._store.list_docs(project_id, "connection_rule", after=after, limit=limit)
-        rules = []
+        """One page of rules in id order, keeping only *provider*'s when given.
+
+        Payloads are encrypted, so the provider filter reads further store pages until
+        *limit* rules match or the rules run out. A short page is always the last.
+        Rules that can't be decrypted or parsed are skipped.
+        """
+        rules: list[ConnectionRule] = []
+        last_key = ""
         skipped = 0
-        for doc in page.items:
-            try:
-                rules.append(ConnectionRule.from_payload(doc.payload))
-            except (KeyError, TypeError, ValueError):
-                skipped += 1
+        cursor = after
+        while True:
+            page = self._store.list_docs(
+                project_id, "connection_rule", after=cursor, limit=PAGE_MAX
+            )
+            skipped += page.unreadable
+            for doc in page.items:
+                try:
+                    rule = ConnectionRule.from_payload(doc.payload)
+                except (KeyError, TypeError, ValueError):
+                    skipped += 1
+                    continue
+                if provider is not None and rule.provider != provider:
+                    continue
+                if len(rules) == limit:
+                    # A further match exists, so the page ends after the last returned rule.
+                    self._log_skipped(skipped)
+                    return Page(rules, last_key.encode().hex())
+                rules.append(rule)
+                last_key = doc.key
+            if page.next_cursor is None:
+                self._log_skipped(skipped)
+                return Page(rules, None)
+            cursor = page.next_cursor
+
+    @staticmethod
+    def _log_skipped(skipped: int) -> None:
         if skipped:
             _logger.warning("Skipped %d unreadable connection rules on a page", skipped)
-        return Page(rules, page.next_cursor)

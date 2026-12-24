@@ -6,7 +6,7 @@ import collections
 import os
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import TypeVar, cast
@@ -1559,6 +1559,25 @@ class SqlAlchemyPermissionStore(PermissionStore):
                 _to_scheduled_task_permission,
                 limit=limit,
                 after_user_id=after_user_id,
+            )
+
+    def scheduled_task_ids_with_grants(
+        self, scheduled_task_ids: Collection[str]
+    ) -> frozenset[str]:
+        """Return the requested task ids with grants in one primary-key-prefix query."""
+        ids = tuple(dict.fromkeys(scheduled_task_ids))
+        if not ids:
+            return frozenset()
+        with self._session("find_shared_scheduled_tasks") as session:
+            return frozenset(
+                session.scalars(
+                    select(SqlScheduledTaskShare.scheduled_task_id)
+                    .distinct()
+                    .where(
+                        SqlScheduledTaskShare.workspace_id == current_workspace_id(),
+                        SqlScheduledTaskShare.scheduled_task_id.in_(ids),
+                    )
+                )
             )
 
     def resolve_scheduled_task_access(
