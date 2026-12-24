@@ -1646,6 +1646,10 @@ async def _continue_session(
     MANAGER_RECOVERY.set(None)
     start_fire_stage("session_validation", session_id=session_id)
     conv = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
+    if conv is not None and conv.agent_id == _task_credential_free_copy_id(task):
+        # The first run's session runs the task's credential-free copy while the task keeps
+        # naming the source agent, so this run continues that copy.
+        task = replace(task, agent_id=conv.agent_id)
     agent = (
         await asyncio.to_thread(deps.agent_store.get, task.agent_id)
         if conv is not None and conv.agent_id == task.agent_id
@@ -2802,6 +2806,13 @@ async def _own_task_agent(
     return run_task, agent
 
 
+def _task_credential_free_copy_id(task: ScheduledTask) -> str:
+    """The id of the one credential-free copy of the task's agent that its fires share."""
+    return uuid.uuid5(
+        uuid.NAMESPACE_URL, f"omnigent-redacted-agent-copy:{task.id}:{task.agent_id}"
+    ).hex
+
+
 async def _own_task_agent_binding(
     deps: FireDeps, task: ScheduledTask
 ) -> tuple[ScheduledTask, Agent | None, str]:
@@ -2838,9 +2849,7 @@ async def _own_task_agent_binding(
         caller_owns_source=caller_owns_source,
         # A credential-free copy serves every fire of this task, so fires reuse it rather
         # than add an agent.
-        redacted_copy_id=uuid.uuid5(
-            uuid.NAMESPACE_URL, f"omnigent-redacted-agent-copy:{task.id}:{agent.id}"
-        ).hex,
+        redacted_copy_id=_task_credential_free_copy_id(task),
     )
     if bound.id == agent.id:
         return task, bound, task.agent_id

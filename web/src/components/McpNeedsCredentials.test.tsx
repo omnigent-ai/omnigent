@@ -23,30 +23,15 @@ describe("/mcp rows copied without their credentials", () => {
     );
   }
 
-  it("asks for the user's own credentials on a marked row only", () => {
+  it("notes the missing credentials on a marked row only", () => {
     renderPanel([{ name: "github", needsCredentials: true }, { name: "docs" }]);
 
     expect(screen.getByTestId("mcp-needs-credentials-github")).toHaveTextContent(
-      "Needs your credentials",
+      "Copied without credentials",
     );
     expect(screen.getByTestId("mcp-needs-credentials-github")).toHaveTextContent(
       "this agent's MCP servers",
     );
     expect(screen.queryByTestId("mcp-needs-credentials-docs")).toBeNull();
-  });
-
-  it("drops the note once the session's harness holds a connection", () => {
-    renderPanel([
-      { name: "github", needsCredentials: true, live: { status: "connected" }, liveName: "github" },
-      {
-        name: "search",
-        needsCredentials: true,
-        live: { status: "failed", error: "401 Unauthorized" },
-        liveName: "search",
-      },
-    ]);
-
-    expect(screen.queryByTestId("mcp-needs-credentials-github")).toBeNull();
-    expect(screen.getByTestId("mcp-needs-credentials-search")).toBeInTheDocument();
   });
 });

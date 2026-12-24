@@ -502,3 +502,58 @@ def test_racing_first_fires_bind_the_one_copy(stores, monkeypatch: pytest.Monkey
     )
 
     assert redacted and bound.id == winner.id
+
+
+def test_a_continuing_task_keeps_firing_into_the_session_its_copy_started(
+    stores, tmp_path: Path
+) -> None:
+    from omnigent.server.scheduled.fire import build_on_fire
+    from tests.server.scheduled.test_fire import (
+        FakeHostRegistry,
+        FakeHostStore,
+        _drain,
+        _FakeHost,
+    )
+
+    # A collaborator with EDIT on OWNER's session binds its agent into an automation.
+    source_session, _, agent_id = _owned_session(stores)
+    stores["permissions"].grant(COLLABORATOR, source_session, LEVEL_EDIT)
+    tasks = SqlAlchemyScheduledTaskStore(f"sqlite:///{tmp_path / 'tasks.db'}")
+    task_id, host_id = uuid.uuid4().hex, uuid.uuid4().hex
+    tasks.create(
+        task_id,
+        "nightly",
+        "Summarize",
+        "FREQ=DAILY",
+        COLLABORATOR,
+        agent_id,
+        "UTC",
+        session_mode="continue",
+        workspace="/repo",
+        host_id=host_id,
+    )
+    stores["permissions"].ensure_user(COLLABORATOR)
+    hosts = FakeHostStore({host_id: _FakeHost(host_id, COLLABORATOR)})
+    registry = FakeHostRegistry(online={host_id})
+    registry.hosts = hosts.hosts
+    deps = replace(_task_deps(stores, tasks), host_store=hosts, host_registry=registry)
+    sent: list[tuple[str, str]] = []
+
+    async def dispatch(conv, task) -> None:  # type: ignore[no-untyped-def]
+        sent.append((conv.id, conv.agent_id))
+
+    async def fire_twice() -> None:
+        on_fire = build_on_fire(deps, launch_dispatch=dispatch)
+        for _ in range(2):
+            await on_fire(0, task_id)
+            await _drain()
+
+    asyncio.run(fire_twice())
+
+    # Both fires reach the one session, which runs the credential-free copy, and the task
+    # still names OWNER's agent.
+    assert len(sent) == 2 and sent[0] == sent[1]
+    session_id, copy_id = sent[0]
+    assert tasks.get(task_id).session_id == session_id
+    assert tasks.get(task_id).agent_id == agent_id != copy_id
+    assert not _holds_secret(stores, copy_id)
