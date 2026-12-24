@@ -398,11 +398,15 @@ jobs:
           retention-days: 14
 
   stores-postgres:
-    name: Pytest (stores-postgres)
+    name: Pytest (stores-postgres-${{ matrix.shard_id }})
     needs: scope
     if: ${{ !github.event.pull_request.draft && (needs.scope.outputs.database == 'true' || needs.scope.outputs.beta_database == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard_id: [0, 1]
     services:
       postgres:
         image: postgres:16
@@ -434,19 +438,21 @@ jobs:
             -m "not databricks" \
             -n 4 \
             --dist=loadfile \
+            --shard-id=${{ matrix.shard_id }} \
+            --num-shards=2 \
             --timeout=300 \
-            --junitxml=artifacts/pytest-stores-postgres.xml
+            --junitxml=artifacts/pytest-stores-postgres-${{ matrix.shard_id }}.xml
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: pytest-stores-postgres-${{ github.run_id }}
+          name: pytest-stores-postgres-${{ matrix.shard_id }}-${{ github.run_id }}
           path: artifacts/
           retention-days: 14
 
   # Cover the minimum supported version and the recommended v25.2 release.
   # The full version matrix runs locally via `just crdb-test`.
   stores-cockroachdb:
-    name: Pytest (stores-crdb-${{ matrix.crdb_version }}${{ matrix.suffix }})
+    name: Pytest (stores-crdb-${{ matrix.crdb_version }}${{ matrix.suffix }}${{ matrix.shard_suffix }})
     needs: scope
     if: ${{ !github.event.pull_request.draft && needs.scope.outputs.database == 'true' }}
     runs-on: ubuntu-24.04
@@ -458,16 +464,65 @@ jobs:
           - crdb_version: "23.2.28"
             crdb_service: crdb-23-2-28
             crdb_port: 26323
+            shard_suffix: "-0"
+            shard_id: 0
+            num_shards: 2
+          - crdb_version: "23.2.28"
+            crdb_service: crdb-23-2-28
+            crdb_port: 26323
+            shard_suffix: "-1"
+            shard_id: 1
+            num_shards: 2
           - crdb_version: "25.2.10"
             crdb_service: crdb-25-2-10
             crdb_port: 26325
             markexpr: "not databricks and not crdb_schema_ddl"
+            shard_suffix: "-0"
+            shard_id: 0
+            num_shards: 2
           - crdb_version: "25.2.10"
             crdb_service: crdb-25-2-10
             crdb_port: 26325
-            suffix: "-ddl"
+            markexpr: "not databricks and not crdb_schema_ddl"
+            shard_suffix: "-1"
+            shard_id: 1
+            num_shards: 2
+          - crdb_version: "25.2.10"
+            crdb_service: crdb-25-2-10
+            crdb_port: 26325
             markexpr: "not databricks and crdb_schema_ddl"
             workers: "0"
+            suffix: "-ddl"
+            shard_suffix: "-0"
+            shard_id: 0
+            num_shards: 4
+          - crdb_version: "25.2.10"
+            crdb_service: crdb-25-2-10
+            crdb_port: 26325
+            markexpr: "not databricks and crdb_schema_ddl"
+            workers: "0"
+            suffix: "-ddl"
+            shard_suffix: "-1"
+            shard_id: 1
+            num_shards: 4
+          - crdb_version: "25.2.10"
+            crdb_service: crdb-25-2-10
+            crdb_port: 26325
+            markexpr: "not databricks and crdb_schema_ddl"
+            workers: "0"
+            suffix: "-ddl"
+            shard_suffix: "-2"
+            shard_id: 2
+            num_shards: 4
+          - crdb_version: "25.2.10"
+            crdb_service: crdb-25-2-10
+            crdb_port: 26325
+            markexpr: "not databricks and crdb_schema_ddl"
+            workers: "0"
+            suffix: "-ddl"
+            shard_suffix: "-3"
+            shard_id: 3
+            num_shards: 4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
@@ -496,22 +551,28 @@ jobs:
             -m "${{ matrix.markexpr || 'not databricks' }}" \
             -n ${{ matrix.workers || '4' }} \
             --dist=loadfile \
+            --shard-id=${{ matrix.shard_id }} \
+            --num-shards=${{ matrix.num_shards }} \
             --timeout=300 \
             --durations=30 \
-            --junitxml=artifacts/pytest-stores-crdb-${{ matrix.crdb_version }}${{ matrix.suffix }}.xml
+            --junitxml=artifacts/pytest-stores-crdb-${{ matrix.crdb_version }}${{ matrix.suffix }}${{ matrix.shard_suffix }}.xml
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: pytest-stores-crdb-${{ matrix.crdb_version }}${{ matrix.suffix }}-${{ github.run_id }}
+          name: pytest-stores-crdb-${{ matrix.crdb_version }}${{ matrix.suffix }}${{ matrix.shard_suffix }}-${{ github.run_id }}
           path: artifacts/
           retention-days: 14
 
   stores-mysql:
-    name: Pytest (stores-mysql)
+    name: Pytest (stores-mysql-${{ matrix.shard_id }})
     needs: scope
     if: ${{ !github.event.pull_request.draft && (needs.scope.outputs.database == 'true' || needs.scope.outputs.beta_database == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard_id: [0, 1, 2]
     services:
       mysql:
         image: mysql:8.0
@@ -545,12 +606,14 @@ jobs:
             -m "not databricks" \
             -n 4 \
             --dist=loadfile \
+            --shard-id=${{ matrix.shard_id }} \
+            --num-shards=3 \
             --timeout=300 \
-            --junitxml=artifacts/pytest-stores-mysql.xml
+            --junitxml=artifacts/pytest-stores-mysql-${{ matrix.shard_id }}.xml
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: pytest-stores-mysql-${{ github.run_id }}
+          name: pytest-stores-mysql-${{ matrix.shard_id }}-${{ github.run_id }}
           path: artifacts/
           retention-days: 14
 
