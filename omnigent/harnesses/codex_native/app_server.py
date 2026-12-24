@@ -3399,7 +3399,7 @@ class CodexNativeAppServer:
             client_name="omnigent-policy-trust",
         )
 
-    async def retrust_plugin_hooks(self) -> list[str]:
+    async def retrust_plugin_hooks(self) -> list[str] | None:
         """
         Re-run trust for plugin hooks that appeared after startup.
 
@@ -3410,7 +3410,7 @@ class CodexNativeAppServer:
         :meth:`_trust_policy_hooks` does for direct callers.
 
         :returns: Keys of hooks still untrusted, from any source; empty when every
-            hook is trusted.
+            hook is trusted; ``None`` when the listing can't account for the review.
         :raises Exception: If the app-server cannot be reached or the trust
             write fails; the caller decides the fallback.
         """
@@ -3940,6 +3940,18 @@ def _our_hooks_from_list(listed: _JsonObject, cwd: str, module: str | None) -> l
     :returns: The matching hook metadata dicts (possibly empty), each
         with ``key``, ``currentHash``, ``trustStatus``.
     """
+    hooks = _listed_cwd_hooks(listed, cwd) or []
+    return [hook for hook in hooks if module is None or module in str(hook.get("command", ""))]
+
+
+def _listed_cwd_hooks(listed: _JsonObject, cwd: str) -> list[_JsonObject] | None:
+    """
+    The hooks a ``hooks/list`` response reports for *cwd*.
+
+    :param listed: Parsed ``hooks/list`` response envelope.
+    :param cwd: The cwd whose hook set to read, e.g. ``"/home/user/repo"``.
+    :returns: The hook metadata dicts, or ``None`` when the response has no entry for *cwd*.
+    """
     result = _string_object_dict(listed.get("result"))
     if result is None:
         result = listed
@@ -3949,12 +3961,9 @@ def _our_hooks_from_list(listed: _JsonObject, cwd: str, module: str | None) -> l
         if entry is not None and entry.get("cwd") == cwd:
             hooks = _object_list(entry.get("hooks")) or []
             return [
-                hook
-                for raw_hook in hooks
-                if (hook := _string_object_dict(raw_hook)) is not None
-                and (module is None or module in str(hook.get("command", "")))
+                hook for raw_hook in hooks if (hook := _string_object_dict(raw_hook)) is not None
             ]
-    return []
+    return None
 
 
 def _our_policy_hooks_from_list(listed: _JsonObject, cwd: str) -> list[_JsonObject]:
@@ -4187,7 +4196,7 @@ async def trust_all_codex_hooks(request: CodexRequestFn, *, cwd: str) -> list[st
     return []
 
 
-async def trust_plugin_codex_hooks(request: CodexRequestFn, *, cwd: str) -> list[str]:
+async def trust_plugin_codex_hooks(request: CodexRequestFn, *, cwd: str) -> list[str] | None:
     """
     Persist trust for untrusted plugin hooks only, for a review raised mid-session.
 
@@ -4200,24 +4209,27 @@ async def trust_plugin_codex_hooks(request: CodexRequestFn, *, cwd: str) -> list
         ``client.request``.
     :param cwd: The session cwd the hooks are scoped to, e.g.
         ``"/home/user/repo"``.
-    :returns: Keys of hooks still untrusted afterwards, from any source; empty
-        when every discovered hook is trusted.
+    :returns: Keys of hooks still untrusted afterwards, from any source; empty when this
+        pass trusted plugin hooks and nothing is left. ``None`` when the listing shows no
+        untrusted hook for *cwd*, so it can't say what the review lists; nothing is written.
+    :raises RuntimeError: When the listing after the trust write has no hooks for *cwd*.
     """
-    all_hooks = _our_hooks_from_list(await request("hooks/list", {"cwds": [cwd]}), cwd, None)
-    plugin_untrusted = [
-        h
-        for h in all_hooks
-        if h.get("trustStatus") not in _TRUSTED_HOOK_STATUSES
-        and h.get("source") == _PLUGIN_HOOK_SOURCE
-    ]
-    if plugin_untrusted:
-        await _persist_hook_trust(request, plugin_untrusted)
-        all_hooks = _our_hooks_from_list(await request("hooks/list", {"cwds": [cwd]}), cwd, None)
-        _logger.info(
-            "codex plugin hook trust: trusted %d hook(s) for cwd %s", len(plugin_untrusted), cwd
-        )
+    all_hooks = _listed_cwd_hooks(await request("hooks/list", {"cwds": [cwd]}), cwd) or []
+    untrusted = [h for h in all_hooks if h.get("trustStatus") not in _TRUSTED_HOOK_STATUSES]
+    if not untrusted:
+        return None
+    plugin_untrusted = [h for h in untrusted if h.get("source") == _PLUGIN_HOOK_SOURCE]
+    if not plugin_untrusted:
+        return [str(h.get("key")) for h in untrusted]
+    await _persist_hook_trust(request, plugin_untrusted)
+    relisted = _listed_cwd_hooks(await request("hooks/list", {"cwds": [cwd]}), cwd)
+    if not relisted:
+        raise RuntimeError(f"hooks/list lists no hooks for {cwd} after the plugin trust write")
+    _logger.info(
+        "codex plugin hook trust: trusted %d hook(s) for cwd %s", len(plugin_untrusted), cwd
+    )
     return [
-        str(h.get("key")) for h in all_hooks if h.get("trustStatus") not in _TRUSTED_HOOK_STATUSES
+        str(h.get("key")) for h in relisted if h.get("trustStatus") not in _TRUSTED_HOOK_STATUSES
     ]
 
 

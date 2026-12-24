@@ -144,6 +144,8 @@ class _FakeCodexClient:
         write lands only once this event is set, as a slow app-server does.
     :param late_hooks: Hook metadata that is not listed until
         :meth:`reveal_late_hooks`, e.g. a plugin hook that lands after startup.
+    :param list_overrides: Responses for the next ``hooks/list`` calls, in order;
+        ``None`` lists the current hooks.
     """
 
     hooks: list[dict[str, Any]]
@@ -151,6 +153,7 @@ class _FakeCodexClient:
     stall_on_trust: bool = False
     land_trust_after: asyncio.Event | None = None
     late_hooks: list[dict[str, Any]] = field(default_factory=list)
+    list_overrides: list[dict[str, Any] | None] = field(default_factory=list)
     requests: list[_Req] = field(default_factory=list)
 
     _landings: list[asyncio.Task[None]] = field(default_factory=list)
@@ -182,6 +185,9 @@ class _FakeCodexClient:
         """
         self.requests.append(_Req(method=method, params=params))
         if method == "hooks/list":
+            override = self.list_overrides.pop(0) if self.list_overrides else None
+            if override is not None:
+                return override
             # A snapshot: a caller that kept an earlier response must not see later writes.
             return {"result": {"data": [{"cwd": _CWD, "hooks": copy.deepcopy(self.hooks)}]}}
         if method == "config/batchWrite":

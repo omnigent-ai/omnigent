@@ -295,6 +295,62 @@ async def test_mid_session_review_trusts_plugin_hooks_and_cards_project_hooks() 
     assert terminal.sent == ["Down", "Enter"]
 
 
+@pytest.mark.parametrize(
+    ("listings", "trust_writes"),
+    [
+        pytest.param([{"result": {"data": []}}], 0, id="empty-discovery"),
+        pytest.param(
+            [{"result": {"data": [{"cwd": "/elsewhere", "hooks": []}]}}],
+            0,
+            id="missing-cwd-entry",
+        ),
+        pytest.param([{"result": {"data": [{"cwd": _CWD, "hooks": []}]}}], 0, id="no-hooks"),
+        pytest.param([None, {"result": {"data": []}}], 1, id="missing-verification"),
+    ],
+)
+async def test_review_the_listing_cannot_account_for_gets_a_card_not_trust_all(
+    listings: list[dict[str, Any] | None], trust_writes: int
+) -> None:
+    """
+    A review whose hooks the listing can't show gets a card, never an automatic Trust all.
+
+    Trust all would also trust the project hook in Codex's menu, so the review
+    stays with the person, who declines it here.
+    """
+    codex = _FakeCodexClient(
+        hooks=[
+            _hook("plugin", _PLUGIN_COMMAND, "untrusted", "sha256:plugin", source="plugin"),
+            _hook("project", _PROJECT_COMMAND, "untrusted", "sha256:project", source="project"),
+        ],
+        list_overrides=listings,
+    )
+    terminal = HookReviewTerminal(HOOK_REVIEW_SCREEN)
+    cards: list[str] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/native-permission-request"):
+            cards.append(request.url.path)
+        return httpx.Response(200, json={"action": "decline"})
+
+    async with httpx.AsyncClient(
+        base_url="https://example.test", transport=httpx.MockTransport(respond)
+    ) as http:
+        await run_hook_review_mirror_until(
+            terminal.answered.is_set,
+            client=http,
+            session_id="conv_test",
+            terminal=terminal,  # type: ignore[arg-type]
+            poll_interval_s=0.01,
+            retrust=lambda: trust_plugin_codex_hooks(codex.request, cwd=_CWD),
+        )
+
+    assert len(cards) == 1
+    # Down, Down picks "Continue without trusting"; Trust all would be Down, Enter.
+    assert terminal.sent == ["Down", "Down", "Enter"]
+    assert len(_batchwrite_calls(codex)) == trust_writes
+    assert {hook["key"]: hook["trustStatus"] for hook in codex.hooks}["project"] == "untrusted"
+
+
 async def test_trust_step_trusts_user_hooks_only_when_trust_all_enabled(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

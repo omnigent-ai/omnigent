@@ -373,23 +373,29 @@ async def _select_hook_review_action(
     return True
 
 
-async def _retrust_for_review(
-    retrust: Callable[[], Awaitable[list[str]]], session_id: str
-) -> list[str] | None:
-    """
-    Re-run trust for plugin hooks added after startup.
+class _RetrustGap(Enum):
+    """A re-trust that leaves the review's hooks unverified."""
 
-    ``None`` when it failed or timed out. Its trust write may still have committed.
-    """
+    #: It failed or timed out; its trust write may still have committed.
+    FAILED = "failed"
+    #: The listing showed no untrusted hook, so it can't say what the review lists.
+    INCONCLUSIVE = "inconclusive"
+
+
+async def _retrust_for_review(
+    retrust: Callable[[], Awaitable[list[str] | None]], session_id: str
+) -> list[str] | _RetrustGap:
+    """Re-run trust for plugin hooks added after startup; the keys still untrusted."""
     try:
-        return await asyncio.wait_for(retrust(), timeout=_RETRUST_TIMEOUT_S)
+        keys = await asyncio.wait_for(retrust(), timeout=_RETRUST_TIMEOUT_S)
+        return _RetrustGap.INCONCLUSIVE if keys is None else keys
     except Exception:
         _logger.warning(
             "codex hook re-trust before the review card failed or timed out; session=%s",
             session_id,
             exc_info=True,
         )
-        return None
+        return _RetrustGap.FAILED
 
 
 async def supervise_codex_hook_review_mirror(
@@ -398,7 +404,7 @@ async def supervise_codex_hook_review_mirror(
     session_id: str,
     terminal: TerminalInstance,
     poll_interval_s: float = _POLL_INTERVAL_S,
-    retrust: Callable[[], Awaitable[list[str]]] | None = None,
+    retrust: Callable[[], Awaitable[list[str] | None]] | None = None,
 ) -> None:
     """
     Mirror each live hook-review prompt and keep the terminal the source of truth.
@@ -463,7 +469,7 @@ async def supervise_codex_hook_review_mirror(
                 card = hook_review_card(prompt.hook_count, HookTrustStatus.COMMITTED)
             elif retrust is not None:
                 still_untrusted = await _retrust_for_review(retrust, session_id)
-                if still_untrusted is not None and not still_untrusted:
+                if isinstance(still_untrusted, list) and not still_untrusted:
                     # Nothing is left to trust, so answer in the terminal. Whatever
                     # the key press did, the next pass re-reads the screen and decides;
                     # a review still showing then gets its card without another re-trust.
@@ -471,10 +477,12 @@ async def supervise_codex_hook_review_mirror(
                     await _select_hook_review_action(terminal, prompt, "accept", session_id)
                     await asyncio.sleep(poll_interval_s)
                     continue
-                if still_untrusted is None:
+                if still_untrusted is _RetrustGap.FAILED:
                     trust_indeterminate = True
-                elif still_untrusted:
-                    untrusted_count = len(still_untrusted)
+                else:
+                    # An inconclusive listing keeps the review's own count of hooks.
+                    if isinstance(still_untrusted, list):
+                        untrusted_count = len(still_untrusted)
                     if not trust_indeterminate:
                         card = hook_review_card(untrusted_count)
             if card is None and trust_indeterminate:
