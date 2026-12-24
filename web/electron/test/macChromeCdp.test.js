@@ -115,6 +115,21 @@ describe("macChromeCdp — commands", () => {
     connection.close();
   });
 
+  it("tells every listener of an event, though one of them throws", async () => {
+    const { connection, chrome } = pipePair();
+    const heard = [];
+    connection.on("event", () => {
+      throw new Error("a listener's bug");
+    });
+    connection.on("event", (method) => heard.push(`on ${method}`));
+    connection.once("event", (method) => heard.push(`once ${method}`));
+    chrome.send({ method: "Page.one", params: {} });
+    chrome.send({ method: "Page.two", params: {} });
+    await tick();
+    assert.deepEqual(heard, ["on Page.one", "once Page.one", "on Page.two"]);
+    connection.close();
+  });
+
   it("rejects a protocol error as a CdpError carrying its code and message", async () => {
     const { connection, chrome } = pipePair();
     const pending = connection.send("Nope.method");
