@@ -27,6 +27,8 @@ from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import factory_enabled, project_config_view
 from omnigent.factory.session_overlay import auto_compact_window_value
+from omnigent.runner.identity import PROJECT_MOVE_TARGET_HEADER
+from omnigent.server.agent_session_scope import agent_scope_enabled
 from omnigent.server.auth import AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._session_create_validation import (
@@ -229,6 +231,14 @@ def create_projects_router(
         """
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
+        move_session_id = request.headers.get(PROJECT_MOVE_TARGET_HEADER)
+        if move_session_id is not None and agent_scope_enabled(request):
+            await asyncio.to_thread(
+                request.app.state.agent_session_scope._require_patch_scope,
+                request,
+                move_session_id,
+                {"project_id": ""},
+            )
         _check_auto_compact_window(body.config)
         if body.factory_enabled:
             await _validate_factory_runtime(request, user_id, body.config)
