@@ -13,6 +13,7 @@
 
 import { FitAddon } from "@xterm/addon-fit";
 import { type ISearchOptions, SearchAddon } from "@xterm/addon-search";
+import { UnicodeGraphemesAddon } from "@xterm/addon-unicode-graphemes";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { type FontWeight, type IBufferCell, type ITheme, Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
@@ -792,6 +793,9 @@ export class TerminalSession implements DraftTerminal {
     this.term.loadAddon(this.fit);
     this.search = new SearchAddon({ highlightLimit: TERMINAL_FIND_LIMIT });
     this.term.loadAddon(this.search);
+    // xterm's default Unicode 6 table makes most emoji one column. tmux and the TUIs
+    // count them, with VS16 and ZWJ sequences, as two, and redraw by those widths.
+    this.term.loadAddon(new UnicodeGraphemesAddon());
     // Turn bare URLs in terminal output into clickable links; xterm alone
     // renders them as plain text.
     this.term.registerLinkProvider(new TerminalLinkProvider(this.term, activateLink));
