@@ -1405,20 +1405,29 @@ export function ticketMentionMatcher(forms: readonly TicketMentionForm[]) {
     mention,
     pattern: new RegExp(`^${escapeRegExp(mention.form)}$`, "iu"),
   }));
+  const invalidPrefix = /[\p{L}\p{N}_@]/iu;
   const pattern = new RegExp(
-    `(?<![\\p{L}\\p{N}_@])@(${orderedForms
+    `@(${orderedForms
       .map(({ form }) => escapeRegExp(form))
       .join("|")})(?![\\p{L}\\p{N}_]|[.+@-]+[\\p{L}\\p{N}_])`,
     "giu",
   );
   return (value: string) => {
     const result: { start: number; end: number; mention: TicketMentionForm }[] = [];
-    for (const match of value.matchAll(pattern)) {
+    pattern.lastIndex = 0;
+    for (let match = pattern.exec(value); match; match = pattern.exec(value)) {
       const index = match.index;
+      // Two code units keep a preceding Unicode pair intact.
+      const precedingCharacter = [...value.slice(Math.max(0, index - 2), index)].pop() ?? "";
+      if (invalidPrefix.test(precedingCharacter)) {
+        // A rejected longer form can contain another mention with a valid boundary.
+        pattern.lastIndex = index + 1;
+        continue;
+      }
       const form = match[1];
       const candidates = form ? labels.filter((candidate) => candidate.pattern.test(form)) : [];
       const roles = candidates.filter(({ mention }) => mention.roleId !== undefined);
-      if (index === undefined || roles.length > 1) continue;
+      if (roles.length > 1) continue;
       const mention = (roles[0] ?? candidates[0])?.mention;
       if (!mention) continue;
       if (mention.roleId === null) continue;
