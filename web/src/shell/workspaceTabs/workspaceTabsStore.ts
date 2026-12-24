@@ -316,7 +316,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     tabs,
     selectedTabId,
     revision,
-    canReopen: closed.some((entry) => closedEntryRefusal(entry, () => true) === null),
+    canReopen: canReopen(),
   });
   let snapshot = makeSnapshot();
 
@@ -1038,6 +1038,11 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     return tab.id;
   }
 
+  /** Whether Reopen has a closed tab to bring back, of those `showsNow` lets show. */
+  function canReopen(showsNow: (binding: TabBinding) => boolean = () => true): boolean {
+    return closed.some((entry) => closedEntryRefusal(entry, showsNow) === null);
+  }
+
   /**
    * Bring back the last closed tab at its position; shells, gone resources and those
    * `showsNow` refuses are skipped.
@@ -1527,6 +1532,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     askToLeave,
     setSessionState: (childSessionId: string, state: ResourceState) =>
       transact(() => setSessionState(childSessionId, state)),
+    canReopen,
     reopenClosed,
     recentPlaces,
     openRecent,

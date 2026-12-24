@@ -3,7 +3,7 @@
 // the sidebar after a keyboard close. A host adds only what its tabs need, such as the
 // session's shells closing as one split.
 
-import { type KeyboardEvent, useRef } from "react";
+import { type KeyboardEvent, useLayoutEffect, useRef } from "react";
 
 import type { DesktopCommandEvent } from "@/lib/desktopCommands";
 import { matchesShortcut, type ShortcutId } from "@/lib/shortcuts/registry";
@@ -169,10 +169,13 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     isHidden = () => false,
   } = options;
   const snapshot = store.snapshot();
-  const { canReopen } = snapshot;
+  // Offered only while Reopen would bring a tab back here.
+  const canReopen = store.canReopen(canShowClosed);
   // The entry the strip shows selected as it last rendered, which a keyboard close focuses.
   const shownEntryId = useRef(selectedEntryId);
-  shownEntryId.current = selectedEntryId;
+  useLayoutEffect(() => {
+    shownEntryId.current = selectedEntryId;
+  });
   const tabs = snapshot.tabs.filter((tab) => !isHidden(tab.id));
   const selectedTabId =
     snapshot.selectedTabId !== null && !isHidden(snapshot.selectedTabId)

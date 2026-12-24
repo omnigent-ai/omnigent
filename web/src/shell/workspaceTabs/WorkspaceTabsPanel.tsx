@@ -520,7 +520,7 @@ function WorkspaceTabsPanelImpl({
   // surface: the strip, All tabs, ⌘K's tab rows and commands, and the selection.
   const isShownAsPane = (tabId: TabId): boolean =>
     appPaneHosts.has(tabId) || isShellInMainSplit(tabId);
-  // So does the Chrome browser's tab without access.
+  // Hidden the same way: a pane's tab, or the Chrome browser's tab while access is lost.
   const isHiddenHere = (tabId: TabId): boolean =>
     isShownAsPane(tabId) || (chromeHidden && tabId === chromeRecord?.id);
   const sidebarTabs = tabs.filter((tab) => !isHiddenHere(tab.id));
@@ -589,11 +589,15 @@ function WorkspaceTabsPanelImpl({
       ? { key: `group:${entry.group.id}`, tabIds: entry.memberIds }
       : { key: entry.id, tabIds: [entry.id] },
   );
-  const stripValue = selectedGroup
-    ? representativeOf(selectedGroup)
-    : sidebarSelectedTabId !== null && sidebarSelectedTabId === chromeRecord?.id
-      ? (shownChromeEntry?.id ?? "")
-      : (sidebarSelectedTabId ?? "");
+  // The strip entry shown selected: a split's, the Chrome tab on screen, or the selected tab's.
+  const stripValueOf = (): string => {
+    if (selectedGroup) return representativeOf(selectedGroup);
+    if (sidebarSelectedTabId !== null && sidebarSelectedTabId === chromeRecord?.id) {
+      return shownChromeEntry?.id ?? "";
+    }
+    return sidebarSelectedTabId ?? "";
+  };
+  const stripValue = stripValueOf();
   // Draw holds the Chrome tab on screen: the others can't be shown, closed or stepped to.
   const heldChromeEntry = (entryId: string) =>
     chromeDrawing && entryId !== stripValue && chromeEntryOf(entryId) !== undefined;
@@ -974,9 +978,7 @@ function WorkspaceTabsPanelImpl({
       return true;
     });
   }, [conversationId, takesChromeLinks]);
-  // The tab shows the controller's Chrome browser. One that just appeared, as Reopen brings one
-  // back, opens it; one whose browser closed, by its last tab or in the classic sidebar, goes
-  // before paint, with nothing to reopen. Neither while access loads or is lost.
+  // A Chrome record that just appeared (Reopen) opens the browser; one whose browser closed goes.
   const chromeSeen = useRef<{ store: typeof store; recordId: TabId | undefined } | null>(null);
   useLayoutEffect(() => {
     if (pending || !chromeAllowed) return;
@@ -1299,12 +1301,11 @@ function WorkspaceTabsPanelImpl({
         : {}),
     },
     pinning: {
-      refusalFor: (tabId) =>
-        groupEntryOf.has(tabId)
-          ? SPLIT_PIN_REASON
-          : tabId === chromeRecord?.id
-            ? CHROME_PIN_REASON
-            : undefined,
+      refusalFor: (tabId) => {
+        if (groupEntryOf.has(tabId)) return SPLIT_PIN_REASON;
+        if (tabId === chromeRecord?.id) return CHROME_PIN_REASON;
+        return undefined;
+      },
     },
     settingsPins: { pinned: tabSettings.pinned },
     // The desktop app's ⌘W closes the tab while the sidebar, or a web page it shows, has focus.
@@ -1432,10 +1433,10 @@ function WorkspaceTabsPanelImpl({
       },
     ];
   });
-  // Each heading's buttons run the group's ⌘K commands, named and offered as those are.
   // A Chrome entry closes its host tab, as its × does.
   const closeListedTab = (tabId: TabId) =>
     chromeEntryOf(tabId) ? actions.closeVisibleTab(tabId) : closeTab(tabId);
+  // Each heading's buttons run the group's ⌘K commands, named and offered as those are.
   const tabSearchClosing: TabSearchClosing = {
     closeTab: closeListedTab,
     groupActions: (group) => {
@@ -1543,8 +1544,8 @@ function WorkspaceTabsPanelImpl({
   // The sidebar's own place for tab content; a tab shown as a pane moves to its pane's host.
   const [railSlot, setRailSlot] = useState<HTMLElement | null>(null);
 
-  // A tab that became a pane leaves the strip, so the strip shows another tab.
-  // So does the Chrome browser's tab once access is lost.
+  // A tab that became a pane, or the Chrome browser's tab once access is lost, leaves the
+  // strip, so the strip shows another tab.
   const selectedChromeHidden = chromeHidden && selectedTabId === chromeRecord?.id;
   const selectedInPane =
     selectedTabId !== null &&

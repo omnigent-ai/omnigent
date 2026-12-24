@@ -4029,10 +4029,18 @@ describe("the Chrome browser tab", () => {
     await closeOthersFromFiles();
     await waitFor(() => expect(chromeRecords()).toEqual([]));
 
+    const reopenAvailable = () =>
+      isCommandAvailable(
+        registeredPaletteCommands().find(
+          (command) => command.label === "Reopen closed workspace tab",
+        )?.availability,
+      );
     view.rerender([{ conversationId: sessionId, showChromeBrowser: false }]);
+    expect(reopenAvailable()).toBe(false);
     reopenClosedTab();
     expect(chromeRecords()).toEqual([]);
     view.rerender([{ conversationId: sessionId, showChromeBrowser: true }]);
+    expect(reopenAvailable()).toBe(true);
     reopenClosedTab();
     await connectNext([ONE]);
     isSelected("First page");
