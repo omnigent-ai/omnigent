@@ -1,0 +1,145 @@
+import { useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { Button } from "@/components/ui/button";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isFeatureEnabled } from "@/lib/capabilities";
+import {
+  exportFactoryTemplate,
+  importFactoryTemplate,
+  previewFactoryTemplate,
+  writeErrorMessage,
+  type FactoryTemplatePreview,
+} from "@/lib/factoryApi";
+
+type Preview = FactoryTemplatePreview & { body: string };
+
+export function FactoryConfigTemplate({ projectId }: { projectId: string }) {
+  const info = useServerInfo();
+  const client = useQueryClient();
+  const picker = useRef<HTMLInputElement>(null);
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState(false);
+  if (!isFeatureEnabled(info, "factory_config_templates")) return null;
+
+  async function perform(action: () => Promise<void>) {
+    setBusy(true);
+    setError("");
+    setSaved(false);
+    try {
+      await action();
+    } catch (reason) {
+      setError(writeErrorMessage(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function download() {
+    const documentData = await exportFactoryTemplate(projectId);
+    const blob = new Blob([JSON.stringify(documentData, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    try {
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "factory-template.json";
+      link.click();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  async function read(file: File) {
+    if (file.size > 512 * 1024) throw new Error("Choose a JSON file up to 512 KiB.");
+    const body = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
+    const result = await previewFactoryTemplate(projectId, body);
+    setPreview({ ...result, body });
+  }
+
+  async function apply(selected: Preview) {
+    await importFactoryTemplate(projectId, selected.body, selected.revision);
+    setPreview(null);
+    setSaved(true);
+    await client.invalidateQueries({ queryKey: ["factory", projectId] });
+  }
+
+  return (
+    <section aria-label="Project template" className="space-y-2">
+      <h4 className="font-medium">Project template</h4>
+      <p className="text-muted-foreground">
+        Copy the mandate, Lead charter, active role names and instructions, ticket kinds and stages.
+        Access, approvals, routing, credentials, session settings, sessions and tickets stay in
+        their projects. Check instructions for sensitive text before sharing.
+      </p>
+      {preview ? (
+        <div className="space-y-2 rounded-md border p-3">
+          <h5 className="font-medium">Import preview</h5>
+          {preview.conflicts.map((message) => (
+            <p role="alert" key={message}>
+              Conflict — {message}
+            </p>
+          ))}
+          {preview.changes.length > 0 ? (
+            <ul className="list-disc pl-5">
+              {preview.changes.map((change) => (
+                <li key={change}>{change}</li>
+              ))}
+            </ul>
+          ) : (
+            !preview.conflicts.length && <p>This setup already matches. Nothing to import.</p>
+          )}
+          <p>Review all instructions before importing. They can change how agents work.</p>
+          <pre
+            dir="ltr"
+            className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded bg-muted p-2 text-xs"
+          >
+            {JSON.stringify(JSON.parse(preview.body), null, 2)}
+          </pre>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              variant="outline"
+              disabled={busy}
+              onClick={() => {
+                setPreview(null);
+                setError("");
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              disabled={busy || !!preview.conflicts.length || !preview.changes.length}
+              onClick={() => void perform(() => apply(preview))}
+            >
+              Confirm import
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <div className="flex flex-wrap gap-2">
+          <Button variant="outline" disabled={busy} onClick={() => void perform(download)}>
+            Export template
+          </Button>
+          <Button variant="outline" disabled={busy} onClick={() => picker.current?.click()}>
+            Import template
+          </Button>
+          <input
+            hidden
+            ref={picker}
+            type="file"
+            accept=".json,application/json"
+            aria-label="Template file"
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              event.target.value = "";
+              if (file) void perform(() => read(file));
+            }}
+          />
+        </div>
+      )}
+      {busy && <p role="status">Processing template…</p>}
+      {saved && <p role="status">Template imported. Check roles and routing in Agent teams.</p>}
+      {error && <p role="alert">{error}</p>}
+    </section>
+  );
+}
