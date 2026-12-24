@@ -13569,10 +13569,12 @@ it("describes the owner and linked agent avatars without fetching tooltip-only n
     "title",
     "Owner: Lee Park\nAgents (6): Builder, Pat Lee, Untitled session and 3 more",
   );
-  await userEvent.setup().hover(card);
+  // The stack's styled tooltip reuses the listed names rather than fetching its own.
+  await userEvent.setup().hover(chips.parentElement!);
+  expect((await screen.findByRole("tooltip")).textContent).toBe(
+    "Agents (6): Builder, Pat Lee, Untitled session and 3 more",
+  );
   expect(recorded.some(({ path }) => path.includes("names=true"))).toBe(false);
-  expect(card.parentElement!.querySelector('[data-slot="tooltip-trigger"]')).toBeNull();
-  expect(screen.queryByRole("tooltip")).toBeNull();
   const people = within(card.parentElement!)
     .getAllByTestId("factory-avatar")
     .filter((avatar) => !chips.contains(avatar));

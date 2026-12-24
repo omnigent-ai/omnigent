@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ComponentProps,
   type ReactNode,
 } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -14,6 +15,8 @@ import { AvatarStack } from "@/components/PresenceAvatars";
 import { RunningDot } from "@/components/RunningDot";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { Link } from "@/lib/routing";
 import {
   commentOnTicket,
   factoryKeys,
@@ -473,6 +476,20 @@ function activityLabel(activity: CardActivity | null): string | undefined {
     .join(". ");
 }
 
+/** A bounded list of readable linked sessions, shared by card metadata and tooltips. */
+function cardAgentsText(status: TicketCardStatus | null | undefined): string | null {
+  const readableNames = status?.agents?.flatMap((agent) => sessionName(agent) ?? []);
+  const names = readableNames?.slice(0, 3);
+  const total = status?.agents_total ?? readableNames?.length ?? 0;
+  const capped = status?.agents_total_capped === true;
+  const remaining = Math.max(0, total - (names?.length ?? 0));
+  const more =
+    remaining > 0 ? ` and ${remaining}${capped ? "+" : ""} more` : capped ? " and more" : "";
+  return total > 0
+    ? `Agents (${total}${capped ? "+" : ""})${names?.length ? `: ${names.join(", ")}${more}` : ""}`
+    : null;
+}
+
 /** The link's hover summary and rendered status descriptions, aged by the board's clock. */
 export function useCardLinkMetadata(
   ownerId: string | null | undefined,
@@ -484,19 +501,7 @@ export function useCardLinkMetadata(
   const now = useContext(CardStatusClock);
   const activity =
     enabled && status && activityMark ? activityLabel(cardActivity(status, now)) : null;
-  const readableNames = enabled
-    ? status?.agents?.flatMap((agent) => sessionName(agent) ?? [])
-    : undefined;
-  const names = readableNames?.slice(0, 3);
-  const total = status?.agents_total ?? readableNames?.length ?? 0;
-  const capped = status?.agents_total_capped === true;
-  const remaining = Math.max(0, total - (names?.length ?? 0));
-  const more =
-    remaining > 0 ? ` and ${remaining}${capped ? "+" : ""} more` : capped ? " and more" : "";
-  const agents =
-    enabled && total > 0
-      ? `Agents (${total}${capped ? "+" : ""})${names?.length ? `: ${names.join(", ")}${more}` : ""}`
-      : null;
+  const agents = enabled ? cardAgentsText(status) : null;
   const wait =
     enabled && status?.wait
       ? waitText(
@@ -546,11 +551,13 @@ export function TicketCardActivity({ status }: { status: TicketCardStatus | null
   );
 }
 
-/** The footer's linked agents, with names in the card link's title and description. */
+/** The footer's linked agents, with a hover summary and the card's description. */
 export function TicketCardAgents({
   status,
   activityMark = true,
+  linkProps,
 }: {
+  linkProps?: Omit<ComponentProps<typeof Link>, "ref" | "title">;
   status: TicketCardStatus | null | undefined;
   /** The card shows its activity mark, whose label names each working session. */
   activityMark?: boolean;
@@ -589,18 +596,38 @@ export function TicketCardAgents({
           <FactoryCachedHarnessLabel sessionId={working.session_id} working />
         </span>
       )}
-      <span className="inline-flex shrink-0 items-center">
-        <AvatarStack
-          overlap
-          aria-hidden
-          data-testid="factory-card-agents"
-          overflowTestId="factory-card-agents-more"
-          countClassName="size-5 w-auto min-w-5 px-0.5 text-[0.5625rem] font-semibold"
-          items={avatars}
-          more={Math.max(0, total - avatars.length)}
-          tooltip={false}
-        />
-      </span>
+      <TooltipProvider delayDuration={0}>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span className="pointer-events-auto relative z-10 inline-flex shrink-0 items-center">
+              <AvatarStack
+                overlap
+                aria-hidden
+                data-testid="factory-card-agents"
+                overflowTestId="factory-card-agents-more"
+                countClassName="size-5 w-auto min-w-5 px-0.5 text-[0.5625rem] font-semibold"
+                items={avatars}
+                more={Math.max(0, total - avatars.length)}
+                tooltip={false}
+              />
+              {linkProps && (
+                <Link
+                  {...linkProps}
+                  aria-hidden
+                  tabIndex={-1}
+                  className="pointer-events-auto absolute inset-0 z-10"
+                />
+              )}
+            </span>
+          </TooltipTrigger>
+          <TooltipContent
+            {...CARD_TOOLTIP_GUARDS}
+            className="max-w-72 whitespace-pre-wrap wrap-anywhere"
+          >
+            {cardAgentsText(status)}
+          </TooltipContent>
+        </Tooltip>
+      </TooltipProvider>
       <span className="sr-only">
         {`${count}. `}
         {agents?.map((agent) => {
