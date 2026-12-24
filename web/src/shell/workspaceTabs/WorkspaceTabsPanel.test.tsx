@@ -4119,6 +4119,58 @@ describe("Chrome browser tabs", () => {
     expect(await go("back")).toEqual({ kind: "chrome", tab: "three-again" });
   });
 
+  it("brings back a pinned last Chrome tab the host keeps in a full strip, in place, with its visits", async () => {
+    const one = {
+      id: "saved-one",
+      place: { kind: "chrome" as const, tab: "one" },
+      binding: { kind: "chrome" as const },
+      openedBy: "user" as const,
+      pinned: true as const,
+    };
+    const others = Array.from({ length: MAX_WORKSPACE_TABS - 1 }, (_, index) => ({
+      id: `saved-files-${index}`,
+      place: { kind: "files" as const, path: `src/file-${index}.ts` },
+      openedBy: "user" as const,
+    }));
+    const timeline = [
+      { tabId: others[0].id, place: others[0].place },
+      { tabId: one.id, place: one.place },
+    ];
+    saveWorkspaceTabsSession(sessionId, {
+      tabs: [one, ...others],
+      selectedTabId: one.id,
+      timeline,
+      cursor: 1,
+      closed: [],
+    });
+    writeSessionWorkspaceState(sessionId, {
+      chromeBrowserOpen: true,
+      chromeBrowserTabs: [ONE],
+      shownChromeBrowserTab: "one",
+    });
+    renderChrome();
+    await connectNext([ONE]);
+    const before = store().tabs();
+    expect(before).toHaveLength(MAX_WORKSPACE_TABS);
+
+    // Closing the last Chrome tab shows the Chrome browser until the host answers.
+    await act(async () => void (await store().close(one.id)));
+    expect(sent("close_tab")).toEqual([{ type: "close_tab", id: "one" }]);
+    expect(store().selectedTab()?.place).toEqual({ kind: "chrome" });
+    await act(async () =>
+      socket().receiveJson({
+        type: "notice",
+        message: "Couldn't close the tab.",
+        failed_tab_action: "close_tab",
+        tab_id: "one",
+      }),
+    );
+    expect(store().tabs()).toEqual(before);
+    expect(store().selectedTabId()).toBe(one.id);
+    expect(store().history.serialize()).toEqual({ visits: timeline, cursor: 1 });
+    expect(store().snapshot().canReopen).toBe(false);
+  });
+
   it("reopens two closed tabs without a saved address as two tabs", async () => {
     // An address that may carry a credential isn't saved, so these reopen blank.
     const [two, three] = [TWO, THREE].map((tab) => ({ ...tab, url: `${tab.url}?token=private` }));
@@ -4205,9 +4257,16 @@ describe("Chrome browser tabs", () => {
     await connect(hostState([ONE]), false);
     expect(chromePlaces()).toEqual([{ kind: "chrome" }]);
     expect(screen.getByRole("tab", { name: "Chrome browser" })).toBeInTheDocument();
+    // Choosing Chrome browser again shows that tab, asking the host for nothing.
+    const error = vi.spyOn(toast, "error").mockReturnValue("error");
+    act(() => void openWorkspaceNewTab(sessionId));
+    await chooseChrome();
+    expect(chromePlaces()).toEqual([{ kind: "chrome" }]);
+    isSelected("Chrome browser");
+    expect(error).not.toHaveBeenCalled();
 
     reload(view);
-    await waitFor(() => expect(sockets()).toBe(2));
+    await waitFor(() => expect(sockets()).toBeGreaterThan(answered));
     await connect(hostState([ONE]), false);
     expect(chromePlaces()).toEqual([{ kind: "chrome" }]);
     expect(sent("new_tab")).toEqual([]);

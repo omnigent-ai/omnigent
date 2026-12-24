@@ -816,18 +816,21 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       !isUnknownTab(removed) && removed.place.kind === "chrome" ? removed.place : null;
     if (reopenable && chromePlace && chromeActions?.drawing()) return;
     const whileShown = findTab(selectedTabId ?? "")?.place.kind === "chrome";
+    // Shows the Chrome browser while the host closes its last tab.
+    let standIn: WorkspaceTab | undefined;
     if (reopenable && chromePlace && removed.id === selectedTabId) {
       const isChrome = (tab: WorkspaceTabRecord): tab is WorkspaceTab =>
         !isUnknownTab(tab) && tab.place.kind === "chrome";
       let next = tabs.slice(0, index).findLast(isChrome) ?? tabs.slice(index + 1).find(isChrome);
       if (!next && chromePlace.tab !== undefined) {
-        next = {
+        standIn = {
           id: newTabId(),
           place: { kind: "chrome" },
           binding: { kind: "chrome" },
           openedBy: "restore",
         };
-        tabs = [...tabs, next];
+        next = standIn;
+        tabs = [...tabs, standIn];
       }
       // Picked before the close, so the host shows the same neighbor the strip does.
       if (next) {
@@ -867,10 +870,18 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
             tab.id === removed.id ||
             (tab.place.kind === "chrome" && tab.place.tab === chromePlace.tab),
         );
-        if (!back && tabs.length < MAX_WORKSPACE_TABS) {
+        // This close's stand-in, still standing in, gives way to the tab: its slot included.
+        const giving = standIn && tabs.includes(standIn) ? standIn : undefined;
+        if (!back && tabs.length - (giving ? 1 : 0) < MAX_WORKSPACE_TABS) {
           const at = Math.min(index, tabs.length);
           tabs = [...tabs.slice(0, at), removed, ...tabs.slice(at)];
           history.undoRemoveTab(historyBefore, historyAfter, removed.id);
+          if (giving) {
+            tabs = tabs.filter((tab) => tab !== giving);
+            recentlySelected = recentlySelected.filter((id) => id !== giving.id);
+            if (selectedTabId === giving.id) markSelected(removed.id);
+            history.replaceNewTab(giving.id, { tabId: removed.id, place: chromePlace });
+          }
         }
         commit();
       });

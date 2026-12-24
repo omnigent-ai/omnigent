@@ -525,7 +525,9 @@ function WorkspaceTabsPanelImpl({
   const openNewChrome = (fromNewTab?: TabId) => {
     if (!chromeAllowed || isChromeBrowserDrawing(conversationId)) return;
     const current = chromeRef.current;
-    if (!current.open) {
+    const rail = current.latest();
+    // A host that can't open tabs has its one Chrome browser tab: that shows instead.
+    if (!current.open || (rail.reported && rail.tabs === undefined)) {
       if (showChrome(fromNewTab)) setChromeAddressFocus(true);
       return;
     }
@@ -543,7 +545,8 @@ function WorkspaceTabsPanelImpl({
     let opening = "";
     opening = current.openTab({}, (result) => {
       if (result.ok) store.settleChromeOpening(opening, result.tabId);
-      else if (result.reason !== "cancelled") {
+      // A host that turns out unable to open tabs still shows its one tab, as in classic.
+      else if (result.reason === "failed") {
         toast.error("Couldn't open the Chrome browser tab.", {
           id: `chrome-open:${conversationId}`,
         });
