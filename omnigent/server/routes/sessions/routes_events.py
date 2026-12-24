@@ -1197,6 +1197,14 @@ _TURN_STARTING_EVENT_TYPES = frozenset({"message", "session_message", _SLASH_COM
 _IN_FLIGHT_EVENT_TYPES = _TURN_STARTING_EVENT_TYPES | {_COMPACT_TYPE}
 
 
+def _has_attachment_block(content: object) -> bool:
+    """Return whether message *content* carries an image or file block."""
+    return isinstance(content, list) and any(
+        isinstance(block, dict) and block.get("type") in ("input_image", "input_file")
+        for block in content
+    )
+
+
 def _legacy_side_chat_attachment(
     content: object,
     session_id: str,
@@ -1959,6 +1967,10 @@ def register_events_routes(
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
+        if body.question_wake is not None:
+            from omnigent.server.child_questions import require_child_question_wake
+
+            require_child_question_wake(session_id, body.question_wake)
         # Read once per request, off the loop, and shared by the checks below.
         message_agent = (
             await asyncio.to_thread(agent_store.get, conv.agent_id)
@@ -2301,6 +2313,16 @@ def register_events_routes(
                 resolve_harness=lambda: _resolve_harness(
                     conv, agent_store=agent_store, agent_cache=agent_cache
                 ),
+            )
+        if (
+            body.type == "message"
+            and _has_attachment_block(body.data.get("content"))
+            and _codex_side_chat_thread_id(conv) is not None
+        ):
+            # Refuse before persisting, resuming or forwarding: Codex side chats send text only.
+            raise OmnigentError(
+                "Codex side chats take text only. Remove the attachment and try again.",
+                code=ErrorCode.INVALID_INPUT,
             )
         # For item types, validate the data payload shape against
         # the item-type's discriminator class. The control types
@@ -2750,6 +2772,11 @@ def register_events_routes(
             # persist or relay to the harness (which rejects
             # ``function_call`` as an unknown inbound event type).
             return {"verdict": "allow"}
+
+        if body.question_wake is not None:
+            from omnigent.server.child_questions import require_child_question_wake
+
+            require_child_question_wake(session_id, body.question_wake)
 
         async def _wake_bound_runner_for_control(
             wake_conv: Any,
@@ -5245,6 +5272,10 @@ def register_events_routes(
             else None
         )
         factory_live = None if runner_created_by else factory_project is not None
+        if body.question_wake is not None:
+            from omnigent.server.child_questions import require_child_question_wake
+
+            require_child_question_wake(session_id, body.question_wake)
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,
