@@ -120,8 +120,6 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 - [Factory Config navigation](./factory-rules.md) covers the Factory-only Config shell,
   stable views, the access list with permission levels, and the Share action. **Config → Ticket kinds → Edit**
   is owner-only. Once saved, tighter rules cannot be undone.
-- [Factory project Summary](./factory-summary.md) covers spend allocations, activity
-  insights and recorded PR metrics under one project view.
 
 - [Automation failure visibility](./automation-failures.md) covers failed-run card
   warnings, Inbox surfacing, session deduplication and browser-local dismissal.

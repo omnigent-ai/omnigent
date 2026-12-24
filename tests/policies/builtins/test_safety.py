@@ -1,6 +1,4 @@
-"""
-Tests for the built-in safety policies
-(:mod:`omnigent.policies.builtins.safety`).
+"""Safety policies guard tool approval and skill access.
 
 Covers:
 
@@ -17,11 +15,17 @@ Covers:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
-from omnigent.policies.builtins.safety import ask_on_os_tools, block_skills
+from omnigent.policies.builtins.safety import (
+    ask_before_pi_bridged_changes,
+    ask_before_pi_changes,
+    ask_on_os_tools,
+    block_skills,
+)
 from omnigent.policies.schema import PolicyEvent
 from tests.policies.builtins.helpers import tool_call_event as tc
 
@@ -144,6 +148,88 @@ def test_ask_on_os_tools_asks_for_pi_native_tools(
     assert result["result"] == "ASK"
     assert tool in result["reason"]
     assert expected_preview in result["reason"]
+
+
+# ── Pi's ask-mode guards ─────────────────────────────────────────────────────
+
+# Longer than a card quotes: it shows the first and last 500 characters.
+_OVERSIZED_ARGUMENT = "a" * 600 + "b" * 5000 + "c" * 600
+_OVERSIZED_ARGUMENT_SHOWN = "a" * 500 + "..." + "c" * 500
+
+
+@pytest.mark.parametrize(
+    ("guard", "tool", "args", "reason"),
+    [
+        # Every shell command asks, a read-only one too, like Claude Code's default mode.
+        (ask_before_pi_changes, "bash", {"command": "ls"}, "Pi wants to run bash('ls'). Approve?"),
+        (ask_before_pi_changes, "web_fetch", {}, "Pi wants to run web_fetch(''). Approve?"),
+        # A huge or malformed argument is cut or named by its type before the card quotes it.
+        (
+            ask_before_pi_changes,
+            "bash",
+            {"command": _OVERSIZED_ARGUMENT},
+            f"Pi wants to run bash('{_OVERSIZED_ARGUMENT_SHOWN}'). Approve?",
+        ),
+        (
+            ask_before_pi_changes,
+            "bash",
+            {"command": {"script": ["x"] * 10_000}},
+            "Pi wants to run bash('<dict>'). Approve?",
+        ),
+        (ask_before_pi_changes, "read", {"path": "."}, None),
+        (ask_before_pi_changes, "manage_todo_list", {}, None),
+        (
+            ask_before_pi_bridged_changes,
+            "_omnigent_factory__project_ticket_file",
+            {"project_id": "p2", "title": "Fix"},
+            "Pi wants to file a ticket on another board, project 'p2'. Approve?",
+        ),
+        # Terminal commands ask like Pi's own bash, with the OS-tool card's preview.
+        (
+            ask_before_pi_bridged_changes,
+            "sys_terminal_launch",
+            {"terminal": "bash", "session": "s1"},
+            "Pi wants to run sys_terminal_launch('bash/s1'). Approve?",
+        ),
+        (
+            ask_before_pi_bridged_changes,
+            "sys_terminal_send",
+            {"terminal": "bash", "session": "s1", "text": "make"},
+            "Pi wants to run sys_terminal_send(\"bash/s1 text='make' keys='Enter'\"). Approve?",
+        ),
+        (
+            ask_before_pi_bridged_changes,
+            "sys_terminal_send",
+            {"terminal": "bash", "session": "s1", "text": _OVERSIZED_ARGUMENT},
+            "Pi wants to run sys_terminal_send("
+            f"\"bash/s1 text='{_OVERSIZED_ARGUMENT_SHOWN}' keys='Enter'\"). Approve?",
+        ),
+        # A new session doesn't take Pi's mode, so it would run unasked.
+        (
+            ask_before_pi_bridged_changes,
+            "sys_session_create",
+            {"agent_id": "pi"},
+            "Pi wants to start a session of 'pi'. Approve?",
+        ),
+        (
+            ask_before_pi_bridged_changes,
+            "sys_session_create",
+            {},
+            "Pi wants to start a session of the default agent. Approve?",
+        ),
+        # Board work, a foreign read and a terminal read follow Omnigent policy only, and
+        # a watcher gets the scheduled-task review alone.
+        (ask_before_pi_bridged_changes, "_omnigent_factory__ticket_comment", {}, None),
+        (ask_before_pi_bridged_changes, "_omnigent_factory__project_board_read", {}, None),
+        (ask_before_pi_bridged_changes, "sys_terminal_read", {}, None),
+        (ask_before_pi_bridged_changes, "sys_watch_set", {"command": "git status"}, None),
+    ],
+)
+def test_pi_ask_guards_ask_before_changes_and_let_the_rest_follow_policy(
+    guard: Callable[[PolicyEvent], object], tool: str, args: dict[str, str], reason: str | None
+) -> None:
+    expected = {"result": "ASK", "reason": reason} if reason else {"result": "ALLOW"}
+    assert guard(tc(tool, args)) == expected
 
 
 # ── ask_on_os_tools: Goose native tools (developer__ namespace) ───────────────
@@ -1316,13 +1402,20 @@ def test_ask_on_scheduled_task_change_asks_for_update_naming_fields() -> None:
 
 
 @pytest.mark.parametrize(
-    "tool", ["sys_scheduled_task_list", "sys_scheduled_task_delete", "web_search"]
+    "policy,tool",
+    [
+        ("ask_on_scheduled_task_change", "sys_scheduled_task_list"),
+        ("ask_on_scheduled_task_change", "sys_scheduled_task_delete"),
+        ("ask_on_scheduled_task_change", "web_search"),
+        ("check_scheduled_task_change", "sys_scheduled_task_delete"),
+        ("ask_on_scheduled_task_change_except_reminders", "sys_scheduled_task_delete"),
+    ],
 )
-def test_ask_on_scheduled_task_change_allows_other_tools(tool: str) -> None:
+def test_ask_on_scheduled_task_change_allows_other_tools(tool: str, policy: str) -> None:
     """Reads, deletes and unrelated tools pass through."""
-    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+    from omnigent.policies.builtins import safety
 
-    result = ask_on_scheduled_task_change(
+    result = getattr(safety, policy)(
         {"type": "tool_call", "target": tool, "data": {"name": tool, "arguments": {}}}
     )
     assert result["result"] == "ALLOW"

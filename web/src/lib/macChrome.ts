@@ -252,8 +252,19 @@ export interface MacChromeViewerBridge extends MacChromeBridge {
   signIn: (startUrl?: string, options?: MacChromeUser) => Promise<MacChromeRouteReply>;
   cancelSignIn: (options?: MacChromeUser) => Promise<MacChromeRouteReply>;
   previewCopySignIns: (domains: string[], options?: MacChromeUser) => Promise<MacChromeRouteReply>;
-  copySignIns: (domains: string[], options?: MacChromeUser) => Promise<MacChromeRouteReply>;
+  /** Whether `copySignIns` takes `all`; absent from shells that predate it. */
+  copyAllSites?: boolean;
+  /** `all`: every site in the user's Chrome; `domains` is then ignored. */
+  copySignIns: (
+    domains: string[],
+    options?: MacChromeUser & { all?: boolean },
+  ) => Promise<MacChromeRouteReply>;
   resetBrowser: (options?: MacChromeUser) => Promise<MacChromeRouteReply>;
+  /**
+   * Open a host Chrome's Okta Verify link on this Mac: main takes that scheme alone, at most
+   * every few seconds. Absent from shells that predate it.
+   */
+  openOktaVerify?: (url: string) => Promise<{ status: string }>;
 }
 
 /** The bridge with its Chrome browser tab part, or null where the shell has none. */

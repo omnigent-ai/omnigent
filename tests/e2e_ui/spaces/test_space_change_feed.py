@@ -11,8 +11,10 @@ from playwright.sync_api import Page, expect
 _UI_MS = 20_000
 # An idle page checks every 30 s, with up to 10% jitter; the budget leaves room for a round trip.
 _IDLE_CHANGE_BUDGET_S = 40.0
-# After a change the page checks every 3 s for two minutes, so a second write arrives quickly.
-_FAST_CHANGE_BUDGET_S = 5.0
+# After a change the page checks every 3 s, but a watch re-reads at least 5 s after its last
+# read started, so a second write lands about 5 s after the first is shown; the budget also
+# covers one slow read, and stays under the page's 15 s poll-only interval.
+_FAST_CHANGE_BUDGET_S = 12.0
 _NOTES_PAGE = """<!doctype html>
 <html><body>
 <p id="status">Connecting</p>

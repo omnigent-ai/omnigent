@@ -64,6 +64,58 @@ def test_requires_title_and_both_choices() -> None:
     assert parse_hermes_approval_prompt("") is None
 
 
+def test_ignores_panel_text_outside_a_framed_panel() -> None:
+    quoted = "Please explain this approval menu:\nDangerous Command\n1. Allow once\n4. Deny\n"
+    assert parse_hermes_approval_prompt(quoted) is None
+    # A framed title whose choices sit outside the box is not the live panel either.
+    unframed_choices = "│ ⚠️  Dangerous Command │\n1. Allow once\n4. Deny\n"
+    assert parse_hermes_approval_prompt(unframed_choices) is None
+    # The live panel is still found below quoted text.
+    prompt = parse_hermes_approval_prompt(quoted + _PANEL_4)
+    assert prompt is not None
+    assert prompt.decline_key == "4"
+    assert "rm -rf /tmp/x" in prompt.preview
+
+
+def _hermes_panel(rows: list[str | None], width: int = 44) -> str:
+    """Render rows the way Hermes's approval panel draws them; ``None`` is a blank row."""
+    lines = ["╭" + "─" * width + "╮"]
+    for row in rows:
+        body = " " * width if row is None else " " + row.ljust(width - 2) + " "
+        lines.append("│" + body + "│")
+    lines.append("╰" + "─" * width + "╯")
+    return "\n".join(lines) + "\n"
+
+
+_CHOICES = ["❯ 1. Allow once", "  2. Allow for this session", "  3. Add to permanent allowlist"]
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        # Full layout: title, blank, command, blank, choices, blank, description.
+        [
+            "⚠️  Dangerous Command",
+            None,
+            "rm -rf /tmp/x",
+            None,
+            *_CHOICES,
+            "  4. Deny",
+            None,
+            "Recursive force remove",
+        ],
+        # Compact layout drops the blank separators.
+        ["⚠️  Dangerous Command", "rm -rf /tmp/x", *_CHOICES, "  4. Deny"],
+    ],
+)
+def test_parses_the_panel_as_hermes_renders_it(rows: list[str | None]) -> None:
+    pane = "hermes ❯ earlier turn\n" + _hermes_panel(rows) + "hermes ❯ \n"
+    prompt = parse_hermes_approval_prompt(pane)
+    assert prompt is not None
+    assert (prompt.accept_key, prompt.decline_key) == ("1", "4")
+    assert "rm -rf /tmp/x" in prompt.preview
+
+
 def test_elicitation_id_is_per_episode_token() -> None:
     eid = hermes_permission_elicitation_id("conv_1", "7")
     assert eid == "elicit_hermes_conv_1_7"
