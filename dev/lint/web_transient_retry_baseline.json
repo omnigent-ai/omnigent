@@ -91,7 +91,6 @@
   "web/src/projectHome/FactorySessionDefaults.tsx": 1,
   "web/src/projectHome/FactoryShareDialog.tsx": 1,
   "web/src/projectHome/FactorySlackLinksSettings.tsx": 2,
-  "web/src/projectHome/FactoryTicketAttachments.tsx": 1,
   "web/src/projectHome/FactoryTicketBoard.tsx": 1,
   "web/src/projectHome/FactoryTicketFilterMenu.tsx": 1,
   "web/src/projectHome/FactoryTicketFinalResult.tsx": 1,

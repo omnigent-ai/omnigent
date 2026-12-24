@@ -87,6 +87,7 @@ import {
   type TicketReadPages,
 } from "@/lib/factoryApi";
 import { isSupersededWrite } from "@/lib/supersededWrite";
+import { rateLimitRemainingMs } from "@/lib/throttleWindow";
 import { createStoredPreference } from "@/lib/storedChoicePreference";
 import { ApiError } from "@/lib/sessionsApi";
 import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
@@ -2246,17 +2247,22 @@ function TicketLane({
     gcTime: 0,
     queryFn: async ({ pageParam, signal }): Promise<LanePage> => {
       // Both read the same page of the stage, so each card gets its read marker.
+      // While the page is rate limited, the markers already read stay and no read is sent.
+      const cachedReads =
+        queryClient.getQueryData<TicketReadPages>(readKey)?.[JSON.stringify(pageParam)];
       const [tickets, reads] = await Promise.all([
         listTickets(projectId, stage.id, pageParam, actions, signal),
         actions.needs || actions.owner !== undefined
           ? Promise.resolve({ data: [], next_cursor: null })
-          : getReadState(projectId, stage.id, pageParam).catch(() => ({
-              data: [],
-              next_cursor: null,
-            })),
+          : rateLimitRemainingMs() > 0
+            ? Promise.resolve({ data: cachedReads ?? [], next_cursor: null })
+            : getReadState(projectId, stage.id, pageParam).catch(() => ({
+                data: [],
+                next_cursor: null,
+              })),
       ]);
       signal.throwIfAborted();
-      if (reads.data.length > 0) {
+      if (reads.data.length > 0 && reads.data !== cachedReads) {
         queryClient.setQueryData<TicketReadPages>(readKey, (previous) => ({
           ...previous,
           [JSON.stringify(pageParam)]: reads.data,

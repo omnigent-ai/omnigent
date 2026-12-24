@@ -37,6 +37,7 @@ import {
   closeReasonRetryAfterMs,
   noteRateLimited,
   rateLimitRefusalCount,
+  rateLimitRemainingMs,
   rateLimitWaitMs,
 } from "@/lib/throttleWindow";
 import { updatesRoutingKey } from "@/lib/sessionHost";
@@ -168,6 +169,8 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   private unsubscribeRecovered: (() => void) | null = null;
   // When the current socket opened; null until its handshake completes.
   private openedAt: number | null = null;
+  // The page's 429 count when the current dial started, to see a refusal during its handshake.
+  private refusalsAtDial = 0;
   // Set when the pending reconnect timer was scheduled on the hidden cadence.
   private hiddenRetryPending = false;
   // Set once the pending reconnect has waited for a rate-limit window that
@@ -358,6 +361,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
 
   private connect(): void {
     this.openedAt = null;
+    this.refusalsAtDial = rateLimitRefusalCount();
     const projectId = this.routedProjectId;
     let ws: WebSocket;
     try {
@@ -525,7 +529,14 @@ export class SessionUpdatesSocket implements UpdatesTransport {
    */
   private scheduleReconnect(afterHealthyConnection = false): void {
     if (!this.started || this.reconnectTimer !== null) return;
-    if (this.routedProjectId !== null && this.openedAt === null) this.failedProjectOpens += 1;
+    // The browser hides a refused upgrade's 429, so a handshake that fails while the
+    // page is rate limited is taken as one. It keeps the project route, and its wait
+    // (in nextReconnectDelay) is the rate-limit window.
+    const refusedByLimit =
+      this.openedAt === null &&
+      (rateLimitRemainingMs() > 0 || rateLimitRefusalCount() !== this.refusalsAtDial);
+    if (this.routedProjectId !== null && this.openedAt === null && !refusedByLimit)
+      this.failedProjectOpens += 1;
     this.failedAttempts += 1;
     const hidden = !afterHealthyConnection && isPageHidden();
     this.hiddenRetryPending = hidden;

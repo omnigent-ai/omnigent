@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { factoryFilesUnsupported, factoryKeys, listTicketAttachments } from "@/lib/factoryApi";
+import { isRetryableRequestError } from "@/lib/queryRetry";
 import { LEVEL_EDIT, LEVEL_READ } from "@/lib/permissionsApi";
 import {
   FilePages,
@@ -33,7 +34,7 @@ export function FactoryTicketAttachments({
     queryFn: ({ pageParam }) => listTicketAttachments(projectId, ticketId, pageParam),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
-    retry: false,
+    retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
   });
   const accessLost = fileReadDenied(attachments.error);
   const entries = accessLost

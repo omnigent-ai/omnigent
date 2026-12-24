@@ -29,6 +29,7 @@ import type * as NewChatDialogModule from "@/shell/NewChatDialog";
 import * as imageSource from "@/lib/imageSource";
 import { ticketMediaMarkdown } from "./factoryTicketMediaFormat";
 import { stripBasePath } from "@/lib/basePath";
+import { resetRateLimitWindowForTests } from "@/lib/throttleWindow";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { userColor } from "@/lib/userBadge";
@@ -699,6 +700,8 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+  // A test's 429 must not hold the next test's requests back.
+  resetRateLimitWindowForTests();
   useProjectBoardSearchStore.setState({ query: "" });
   // Ticket drafts outlive a render, so each test starts without another's.
   sessionStorage.clear();
@@ -8700,6 +8703,86 @@ describe("Factory board background refresh", () => {
     expect(draftsFor("other-project")).toHaveLength(1);
     if (status === 404) expect(screen.getByTestId("sessions-board")).toBeInTheDocument();
     else expect(screen.getByRole("alert")).toBeInTheDocument();
+  });
+});
+
+describe("Factory board under a rate limit", () => {
+  const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+  const refused = { error: { message: "Too many requests. Please wait a moment and try again." } };
+  const attachment = {
+    event_id: "original-output",
+    position: 1,
+    output: { type: "file", file_id: "original-file", title: "Original attachment" },
+    file: {
+      id: "original-file",
+      filename: "notes.txt",
+      title: "Original attachment",
+      description: "",
+      kind: "artifact",
+      content_type: "text/plain",
+      bytes: 12,
+      created_at: 0,
+      ticket_id: TICKET_ID,
+      folder: "",
+      user_id: null,
+      session_id: "lead-1",
+      url: `/v1/projects/${PROJECT_ID}/files/original-file/content`,
+    },
+  };
+
+  it("retries a refused attachments read after its Retry-After and then lists them", async () => {
+    let attachmentReads = 0;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) => {
+        if (path !== `${ticketPath}/attachments`) return undefined;
+        attachmentReads += 1;
+        if (attachmentReads === 1) return [429, refused, { "Retry-After": "1" }];
+        return [200, { object: "list", data: [attachment], next_cursor: null }];
+      },
+    });
+    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`);
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    expect(
+      await within(panel).findByText("Original attachment", {}, { timeout: 5_000 }),
+    ).toBeInTheDocument();
+    expect(within(panel).queryByText(/Too many requests/)).toBeNull();
+    expect(attachmentReads).toBe(2);
+  });
+
+  it("leaves a stage's read-state request out while the page's rate-limit window is open", async () => {
+    let summaryReads = 0;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) => {
+        // The first summary read is refused, which opens the page's window for 30 s.
+        if (path !== `/v1/projects/${PROJECT_ID}/tickets/summary`) return undefined;
+        summaryReads += 1;
+        return summaryReads === 1 ? [429, refused, { "Retry-After": "30" }] : undefined;
+      },
+    });
+    const client = renderHome(true);
+    const lane = await screen.findByRole("region", { name: "Open" });
+    await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    await waitFor(() => expect(summaryReads).toBeGreaterThanOrEqual(1));
+    const readStateReads = () =>
+      recorded.filter((request) => request.path.includes("/read-state")).length;
+    const readsBefore = readStateReads();
+    expect(readsBefore).toBeGreaterThan(0);
+
+    // The lanes reload while the window is open: their tickets still load, but no read-state is sent.
+    await act(async () => {
+      await client.invalidateQueries({ predicate: (query) => query.queryKey.includes("lane") });
+    });
+    await waitFor(() =>
+      expect(
+        recorded.filter((request) => request.path.includes("/tickets?")).length,
+      ).toBeGreaterThan(1),
+    );
+    expect(readStateReads()).toBe(readsBefore);
+    expect(within(lane).getByRole("link", { name: /Fix the login redirect/ })).toBeInTheDocument();
   });
 });
 
