@@ -4493,12 +4493,18 @@ class SqlAlchemyConversationStore(ConversationStore):
         query, which the index can't filter, and a grantee with no user row is an
         external identity.
 
-        One statement first reads each level's first grant, one index seek per
-        level. A level without one has no grants and isn't paged. A level with
-        one counts it as the first grant read there and pages on after it, so no
-        grant is read twice. That one statement settles the usual lookup, where
-        no level has a grant or the highest-ranked level with one starts with a
-        live grantee.
+        One statement first takes two one-row index seeks: the owner level's
+        first grant, and the session's first grant in index order, which is its
+        lowest stored level's first. That one statement settles the usual
+        lookups: a session whose first owner grant is live, and a session with no
+        grants, such as a single-user server's or a sub-agent's without its own.
+        Otherwise the owner level pages on after its first grant. Only if it has
+        no live grantee does one more statement read the first grant of each
+        lower level that may have one: no level below the lowest stored level
+        does, and that level's first grant is already read. A level without a
+        first grant has no grants and isn't paged. A level with one counts it as
+        the first grant read there and pages on after it, so no grant is read
+        twice.
 
         :raises SessionOwnerScanExhausted: If ``_SESSION_OWNER_SCAN_BUDGET``
             grants were taken in rank order without settling the owner, instead
@@ -4507,11 +4513,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         from omnigent.server.auth import LEVEL_OWNER, LEVEL_RANKS, RESERVED_USER_PUBLIC, level_rank
 
         workspace_id = current_workspace_id()
-        levels = [LEVEL_OWNER] if owner_only else sorted(LEVEL_RANKS, key=level_rank, reverse=True)
 
-        def grants_at(level: int) -> Select[Any]:
-            """One level's grants with their grantees' user rows, in user id order."""
-            return (
+        def grants_at(level: int | None) -> Select[Any]:
+            """One level's grants with their grantees' user rows, in user id order.
+
+            With no level, the session's grants in index order: by stored level,
+            then user id.
+            """
+            query = (
                 select(
                     SqlSessionPermission.level,
                     SqlSessionPermission.user_id,
@@ -4527,29 +4536,25 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 .where(SqlSessionPermission.workspace_id == workspace_id)
                 .where(SqlSessionPermission.conversation_id == conversation_id)
-                .where(SqlSessionPermission.level == level)
-                .order_by(SqlSessionPermission.user_id)
+            )
+            if level is None:
+                return query.order_by(SqlSessionPermission.level, SqlSessionPermission.user_id)
+            return query.where(SqlSessionPermission.level == level).order_by(
+                SqlSessionPermission.user_id
             )
 
         with self._session("select_session_owner") as session:
-            # The levels to read in rank order, each with its first grant once
-            # the first read has taken it.
-            starts: list[tuple[int, Row[Any] | None]] = [(level, None) for level in levels]
-            if len(levels) > 1:
+            budget = _SESSION_OWNER_SCAN_BUDGET
+
+            def firsts(*selects: Select[Any]) -> list[Row[Any]]:
+                """Run one-row reads as one statement."""
                 # Each LIMIT sits in a subquery: SQLite rejects one on a bare
                 # compound member, and MySQL would need it parenthesized.
-                firsts = {
-                    row.level: row
-                    for row in session.execute(
-                        union_all(
-                            *(select(grants_at(level).limit(1).subquery()) for level in levels)
-                        )
-                    ).all()
-                }
-                # A level with no first grant has no grants to read.
-                starts = [(level, firsts[level]) for level in levels if level in firsts]
-            budget = _SESSION_OWNER_SCAN_BUDGET
-            for level, first in starts:
+                return list(session.execute(union_all(*selects)).all())
+
+            def take(level: int, first: Row[Any] | None) -> AccountAuthority | None:
+                """Page one level, after its first grant if one is read, to a live grantee."""
+                nonlocal budget
                 after: str | None = None
                 if first is not None:
                     # The first grant counts against the budget like a paged
@@ -4587,8 +4592,54 @@ class SqlAlchemyConversationStore(ConversationStore):
                                 row.user_id, row.account_generation, workspace_id
                             )
                     if len(rows) < page_size:
-                        break
+                        return None
                     after = rows[-1].user_id
+
+            if owner_only:
+                return take(LEVEL_OWNER, None)
+            owner_first: Row[Any] | None = None
+            lowest_first: Row[Any] | None = None
+            for row in firsts(
+                select(
+                    grants_at(LEVEL_OWNER).limit(1).subquery(), literal_column("0").label("lowest")
+                ),
+                select(grants_at(None).limit(1).subquery(), literal_column("1").label("lowest")),
+            ):
+                if row.lowest:
+                    lowest_first = row
+                else:
+                    owner_first = row
+            if lowest_first is None:
+                return None
+            if owner_first is not None:
+                owner = take(LEVEL_OWNER, owner_first)
+                if owner is not None:
+                    return owner
+            # No live owner: the lower levels in rank order, without those below
+            # the lowest stored level, which have no grants.
+            lower = sorted(
+                (
+                    level
+                    for level in LEVEL_RANKS
+                    if level != LEVEL_OWNER and level >= lowest_first.level
+                ),
+                key=level_rank,
+                reverse=True,
+            )
+            starts = {lowest_first.level: lowest_first}
+            unread = [level for level in lower if level not in starts]
+            if unread:
+                starts.update(
+                    (row.level, row)
+                    for row in firsts(
+                        *(select(grants_at(level).limit(1).subquery()) for level in unread)
+                    )
+                )
+            for level in lower:
+                if level in starts:
+                    owner = take(level, starts[level])
+                    if owner is not None:
+                        return owner
         return None
 
     def search(

@@ -2,7 +2,8 @@
 
 The reference ranks every live, non-public grant by level rank, the lowest user id
 breaking a tie. The lookup must agree for every mix of levels and account states,
-read every level's first grant and then the later pages of levels that have one from
+settle a live owner or a session with no grants in one read, read the lower levels'
+first grants and then the later pages of levels that have one from
 ``ix_session_permissions_conversation_level`` without sorting, and fail rather than
 answer from a lower level once it has spent its grant budget skipping deleted and
 public grantees.
@@ -384,7 +385,8 @@ def test_each_owner_read_seeks_the_level_index(
         for i in range(50)
     }
     conversations, ownerless, ids = _seed(db_uri, grants)
-    _seed(db_uri, {**grants, "z000": (LEVEL_OWNER, EXTERNAL)})
+    _, owned, owned_ids = _seed(db_uri, {**grants, "z000": (LEVEL_OWNER, EXTERNAL)})
+    ungranted = conversations.create_conversation().id
     engine = get_or_create_engine(db_uri)
     if engine.dialect.name != "sqlite":
         # Shared test databases empty the table between tests, so its statistics
@@ -396,34 +398,62 @@ def test_each_owner_read_seeks_the_level_index(
                 else "ANALYZE session_permissions"
             )
 
-    reads: list[tuple[str, Any]] = []
+    def owner_reads(conv_id: str) -> tuple[str | None, list[tuple[str, Any]]]:
+        reads: list[tuple[str, Any]] = []
 
-    def record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
-        if statement.lstrip().upper().startswith("SELECT") and "session_permissions" in statement:
-            reads.append((statement, parameters))
+        def record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
+            if (
+                statement.lstrip().upper().startswith("SELECT")
+                and "session_permissions" in statement
+            ):
+                reads.append((statement, parameters))
+
+        sa.event.listen(engine, "before_cursor_execute", record)
+        try:
+            return conversations.get_session_owner(conv_id), reads
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", record)
+
+    # A live first owner grant, and a session with no grants, are settled by the
+    # first read alone, whatever other grants the session has.
+    owner, owned_reads = owner_reads(owned)
+    assert owner == owned_ids["z000"]
+    assert len(owned_reads) == 1, owned_reads
+    no_owner, ungranted_reads = owner_reads(ungranted)
+    assert no_owner is None
+    assert len(ungranted_reads) == 1, ungranted_reads
 
     manager = next(f"a{i:03d}" for i in range(50) if grants[f"a{i:03d}"][1] != DELETED)
-    sa.event.listen(engine, "before_cursor_execute", record)
-    try:
-        assert conversations.get_session_owner(ownerless) == ids[manager]
-    finally:
-        sa.event.remove(engine, "before_cursor_execute", record)
-
-    # The first read takes every level's first grant and finds no owner and a
-    # deleted first manager. So only the manager level is paged, from after
-    # that grant: a full page of deleted managers, then the page with the answer.
-    assert len(reads) == 3, reads
+    answer, reads = owner_reads(ownerless)
+    assert answer == ids[manager]
+    # The first read finds no owner grant, and the session's first grant: a
+    # reader's, the lowest stored level. The second read takes the manager, editor
+    # and commenter levels' first grants and finds a deleted first manager. So only
+    # the manager level is paged, from after that grant: a full page of deleted
+    # managers, then the page with the answer.
+    assert len(reads) == 4, reads
     # keyset_after writes the cursor as `(session_permissions.user_id) > (?)`, bare on MySQL.
     cursor = re.compile(r"\(?session_permissions\.user_id\)? >")
-    assert [bool(cursor.search(statement)) for statement, _ in reads] == [False, True, True], reads
-    # The first page starts after the first read's manager.
-    first_page = reads[1][1]
+    assert [bool(cursor.search(statement)) for statement, _ in reads] == [
+        False,
+        False,
+        True,
+        True,
+    ], reads
+    # The first page starts after the second read's manager.
+    first_page = reads[2][1]
     cursors = first_page.values() if isinstance(first_page, dict) else first_page
     assert ids["a000"] in cursors, reads
+    # The session with no grants has an empty range on either index, so its plan
+    # isn't checked: MySQL may then seek its owner level on the conversation index.
+    every_read = [*owned_reads, *reads]
     with engine.connect() as connection:
-        plans = [_explain(connection, statement, parameters) for statement, parameters in reads]
-    # One seek per level in the first read, then one per page.
-    for plan, seeks in zip(plans, [len(LEVEL_RANKS), 1, 1], strict=True):
+        plans = [
+            _explain(connection, statement, parameters) for statement, parameters in every_read
+        ]
+    # Two seeks in each first read, one per lower level still unread in the
+    # second, then one per page.
+    for plan, seeks in zip(plans, [2, 2, 3, 1, 1], strict=True):
         assert plan.count(_INDEX) == seeks, plan
         # Each seek's equality prefix leaves user_id in index order: nothing sorts.
         assert "TEMP B-TREE" not in plan, plan
