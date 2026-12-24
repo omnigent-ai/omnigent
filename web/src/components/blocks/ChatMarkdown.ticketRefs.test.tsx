@@ -20,6 +20,7 @@ const MESSAGE = "Check T-5 and T-6.";
 let client: QueryClient;
 let requests: string[];
 let numberStatus: number;
+let readFailure: { path: string; network?: boolean } | null;
 const numberGates = new Map<string, Promise<void>>();
 const initialStoreState = useChatStore.getState();
 
@@ -68,12 +69,17 @@ beforeEach(() => {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   requests = [];
   numberStatus = 200;
+  readFailure = null;
   numberGates.clear();
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
     const path = new URL(input instanceof Request ? input.url : String(input), "http://localhost")
       .pathname;
     requests.push(path);
     if (!onlineManager.isOnline()) throw new TypeError("Failed to fetch");
+    if (readFailure?.path === path) {
+      if (readFailure.network) throw new TypeError("Failed to fetch");
+      return Response.json({ error: { message: "Ticket unavailable" } }, { status: 500 });
+    }
     if (path.startsWith(`${PROJECT}/tickets/numbers/`)) {
       await numberGates.get(path.split("/").at(-1)!);
       return numberStatus === 200
@@ -117,6 +123,8 @@ function renderChat({
   shared = false,
   sideChat = false,
   separatePanes = false,
+  legacyProject = false,
+  settingsEnabled = undefined as boolean | undefined,
 } = {}) {
   client.setQueryData(["session", "chat-a"], { projectId });
   if (separatePanes) client.setQueryData(["session", "chat-b"], { projectId });
@@ -125,11 +133,16 @@ function renderChat({
     shared
       ? []
       : [
-          { id: "project-a", name: "Project", factory_enabled: enabled },
+          {
+            id: "project-a",
+            name: "Project",
+            factory_enabled: legacyProject ? undefined : enabled,
+          },
           ...(sideChat ? [{ id: "project-b", name: "Child project", factory_enabled: true }] : []),
         ],
   );
-  if (shared) client.setQueryData(factoryKeys.settings("project-a"), { enabled });
+  if (shared || settingsEnabled !== undefined)
+    client.setQueryData(factoryKeys.settings("project-a"), { enabled: settingsEnabled ?? enabled });
   const content = (shown: boolean, available = factoryAvailable) => (
     <QueryClientProvider client={client}>
       <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: available }}>
@@ -191,6 +204,41 @@ it.each([
   renderChat({ text });
   expect(screen.queryAllByRole("link", { name: "T-5" })).toHaveLength(count);
   expect(requests).toEqual([]);
+});
+
+it.each([
+  { enabled: false, shared: false, legacyProject: false, linked: false },
+  { enabled: true, shared: true, legacyProject: false, linked: true },
+  { enabled: true, shared: false, legacyProject: true, linked: true },
+])("uses the Factory cache fallback for %j", ({ linked, ...options }) => {
+  renderChat({ ...options, settingsEnabled: true });
+  expect(screen.queryAllByRole("link", { name: "T-5" })).toHaveLength(linked ? 1 : 0);
+  expect(requests).toEqual([]);
+});
+
+it("refreshes a cached missing ticket when its tooltip reopens", async () => {
+  numberStatus = 404;
+  renderChat();
+  const link = screen.getByRole("link", { name: "T-5" });
+  fireEvent.pointerMove(link, { pointerType: "mouse" });
+  await screen.findByRole("tooltip", { name: "No ticket T-5 in this project" });
+  expect(fireEvent.click(link)).toBe(false);
+  expect(screen.getByTestId("location")).toHaveTextContent("/c/chat-a");
+  fireEvent.pointerLeave(link, { pointerType: "mouse" });
+  fireEvent.keyDown(link, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+  numberStatus = 200;
+  fireEvent.pointerMove(link, { pointerType: "mouse" });
+  await screen.findByRole("tooltip", { name: "Ship the page · In review · Designer" });
+  fireEvent.click(link);
+  expect(screen.getByTestId("location")).toHaveTextContent("/projects/project-a/T-5");
+  await act(async () => {});
+  expect(requests).toEqual([
+    `${PROJECT}/tickets/numbers/T-5`,
+    `${PROJECT}/tickets/numbers/T-5`,
+    `${PROJECT}/tickets/ticket-a`,
+    `${PROJECT}/factory`,
+  ]);
 });
 
 it.each([false, true])(
@@ -566,11 +614,12 @@ it.each([
   },
 );
 
-it.each(["server", "offline"])(
+it.each(["server", "offline", "settings"])(
   "keeps navigation available after %s errors and retries on the next tooltip open",
   async (fault) => {
     // The unmounted summaries client cannot resume paused offline lookups.
     if (fault === "offline") onlineManager.setOnline(false);
+    else if (fault === "settings") readFailure = { path: `${PROJECT}/factory` };
     else numberStatus = 500;
     renderChat();
     const link = screen.getByRole("link", { name: "T-5" });
@@ -582,19 +631,24 @@ it.each(["server", "offline"])(
       expect(screen.getByTestId("location")).toHaveTextContent("/projects/project-a/T-5"),
     );
     await act(async () => {});
-    expect(requests).toEqual([`${PROJECT}/tickets/numbers/T-5`]);
+    const firstRequests =
+      fault === "settings"
+        ? [`${PROJECT}/tickets/numbers/T-5`, `${PROJECT}/tickets/ticket-a`, `${PROJECT}/factory`]
+        : [`${PROJECT}/tickets/numbers/T-5`];
+    expect(requests).toEqual(firstRequests);
     act(() => link.blur());
     await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
     numberStatus = 200;
+    readFailure = null;
     await act(async () => {
       onlineManager.setOnline(true);
     });
-    expect(requests).toEqual([`${PROJECT}/tickets/numbers/T-5`]);
+    expect(requests).toEqual(firstRequests);
     act(() => link.focus());
     await screen.findByRole("tooltip", { name: "Ship the page · In review · Designer" });
     await act(async () => {});
     expect(requests).toEqual([
-      `${PROJECT}/tickets/numbers/T-5`,
+      ...firstRequests,
       `${PROJECT}/tickets/numbers/T-5`,
       `${PROJECT}/tickets/ticket-a`,
       `${PROJECT}/factory`,
