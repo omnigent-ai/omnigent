@@ -870,6 +870,52 @@ async def test_with_factory_off_an_agent_reaches_what_its_person_does_and_no_sco
         assert {alice["other_session"], alice["other_child"]} <= seen
 
 
+async def test_agent_list_workspace_factory_off_matches_main_statement_count(
+    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    import sqlalchemy as sa
+
+    from omnigent.db.db_models import SqlConversation
+    from omnigent.db.utils import get_or_create_engine
+
+    _set_factory(multi_user_app, True)
+    alice = await _alice_with_two_projects(multi_user_client, db_uri, factory_source=True)
+    multi_user_app.state.feature_flags = _CallerFactoryOffFlags(
+        enabled_features=multi_user_app.state.feature_flags.enabled_features
+    )
+    flags = multi_user_app.state.feature_flags
+    assert Feature.FACTORY in flags.enabled_features
+    assert flags.may_be_enabled(Feature.FACTORY) and not flags.enabled(Feature.FACTORY)
+    denied = alice["other_session"]
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(sa.update(SqlConversation).values(created_at=2, updated_at=2))
+        connection.execute(
+            sa.update(SqlConversation)
+            .where(SqlConversation.id == denied)
+            .values(created_at=1, updated_at=1)
+        )
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        response = await multi_user_client.get(
+            "/v1/sessions",
+            params={"order": "asc", "sort_by": "created_at", "limit": 1},
+            headers=alice["agent"],
+        )
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "object": "list",
+        "data": [],
+        "first_id": denied,
+        "last_id": denied,
+        "has_more": True,
+        "page_boundary": {"id": denied, "created_at": 1, "updated_at": 1},
+    }
+    assert len(statements) == 26, statements
+    assert not any(
+        "FROM (SELECT session_permissions.user_id AS user_id" in statement
+        for statement in statements
+    )
+
+
 def test_every_route_naming_a_session_carries_the_scope(multi_user_app: FastAPI) -> None:
     """Session routes on any router, websockets included, get the scope dependency."""
     from fastapi.routing import APIWebSocketRoute

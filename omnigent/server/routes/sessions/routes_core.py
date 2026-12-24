@@ -142,7 +142,7 @@ from omnigent.server.bundles import (
 )
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import bound_runner_connection
-from omnigent.server.feature_flags import Feature
+from omnigent.server.feature_flags import Feature, factory_enabled
 from omnigent.server.host_registry import HostLaunchResult, HostRegistry, RunnerExitReports
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.openapi_request_bodies import SESSION_CREATE_OPENAPI_EXTRA
@@ -3974,7 +3974,10 @@ def register_core_routes(
 
         factory = getattr(request.app.state, "factory", None)
         scope_can_filter = (
-            agent_scope_enabled(request) and factory is not None and cursor_store is not None
+            agent_scope_enabled(request)
+            and factory_enabled(request.app.state.feature_flags)
+            and factory is not None
+            and cursor_store is not None
         )
         policy_can_filter = False
         backwards = False
