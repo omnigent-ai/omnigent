@@ -13,13 +13,13 @@ cap; project session access stays capped either way.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any
 
 from sqlalchemy.orm import Session
 
-from omnigent.entities import Project
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import session_sharing
 from omnigent.server.auth import LEVEL_READ, SharingMode, workspace_sharing_blocked
@@ -179,7 +179,7 @@ class SharingPolicyProvider:
     def grants(self, project: Project, *, after: str | None, limit: int) -> Page[Grant]:
         return self.inner.grants(project, after=after, limit=limit)
 
-    def grant(self, project: Project, user_id: str, level: int, *, actor: str) -> None:
+    def _require_grant_allowed(self, project: Project, level: int, *, actor: str | None) -> None:
         if level != LEVEL_READ:
             require_factory_sharing_allowed(self._state, project.user_id, actor=actor)
         mode = factory_sharing_mode(self._state)
@@ -190,12 +190,34 @@ class SharingPolicyProvider:
                 level=level,
                 load_workspace=lambda: None,
             )
+
+    def grantable_levels(self, project: Project, *, actor: str | None) -> tuple[int, ...]:
+        """Levels the live deployment policy permits, lowest first, without writing."""
+        allowed = []
+        for level in GRANTABLE_LEVELS:
+            try:
+                self._require_grant_allowed(project, level, actor=actor)
+            except OmnigentError as exc:
+                if exc.code != ErrorCode.FORBIDDEN:
+                    raise
+            else:
+                allowed.append(level)
+        return tuple(allowed)
+
+    def grant(self, project: Project, user_id: str, level: int, *, actor: str) -> None:
+        self._require_grant_allowed(project, level, actor=actor)
         self.inner.grant(project, user_id, level, actor=actor)
 
     def revoke(self, project: Project, user_id: str, *, actor: str) -> None:
         self.inner.revoke(project, user_id, actor=actor)
 
-    def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
+    def session_levels(
+        self,
+        user_id: str,
+        session_ids: Sequence[str],
+        *,
+        sessions: Mapping[str, Conversation] | None = None,
+    ) -> dict[str, int]:
         """The inner levels, READ at most under the read-only modes, and none under
         ``restricted_read_only`` for a session in a home, root or unknown directory."""
         mode = factory_sharing_mode(self._state)
@@ -210,11 +232,10 @@ class SharingPolicyProvider:
             if level in GRANTABLE_LEVELS
         }
         if mode == SharingMode.RESTRICTED_READ_ONLY and levels:
-            found = (
-                self._conversations.get_conversations(list(levels), label_keys=())
-                if self._conversations is not None
-                else {}
-            )
+            found = dict(sessions) if sessions is not None else {}
+            missing = [session_id for session_id in levels if session_id not in found]
+            if missing and self._conversations is not None:
+                found.update(self._conversations.get_conversations(missing, label_keys=()))
             levels = {
                 session_id: level
                 for session_id, level in levels.items()

@@ -20,6 +20,7 @@ import { StageIcon } from "./FactoryStageAppearance";
 import { useLocation, useRebasePath } from "@/lib/routing";
 import { getShareableAppLink } from "@/lib/shareLink";
 import { FactoryBoardReadersField } from "./FactoryBoardReadersField";
+import { FactoryAccessRow } from "./FactoryAccessRow";
 import { FactoryApprovalRules } from "./FactoryApprovalRules";
 import { FactoryWorkRulesEditor } from "./FactoryWorkRulesEditor";
 import { FactoryHelperLimitField } from "./FactoryHelperLimitField";
@@ -150,7 +151,8 @@ export function FactoryRulesOverview({
       <p role="status">Config is unavailable. Reload the page to check access again.</p>
     ) : null;
   const sharedPeople = shares.data?.pages.flatMap((page) => page.data) ?? [];
-  const work = settings.work_rules?.format === 2 ? settings.work_rules : undefined;
+  // Deprecated format-2 response support; remove in 0.30.0.
+  const work = [2, 3].includes(settings.work_rules?.format ?? 0) ? settings.work_rules : undefined;
   const approvals = work?.approvals;
   function copyProjectUrl() {
     const url = getShareableAppLink(
@@ -275,10 +277,12 @@ export function FactoryRulesOverview({
         <Section title="Approvals">
           {work && approvals ? (
             <FactoryApprovalRules
+              stages={settings.stages.stages}
               key={projectId + String(owner)}
               projectId={projectId}
               work={work}
               rules={approvals}
+              labelFilters={settings.approval_label_filters === true}
               people={{
                 supported: settings.approval_delegation === true,
                 members:
@@ -305,7 +309,7 @@ export function FactoryRulesOverview({
             />
           ) : (
             <p className="text-muted-foreground">
-              Effective sign-off policy: Not available yet. Check the ticket for current
+              Effective approval policy: Not available yet. Check the ticket for current
               requirements.
             </p>
           )}
@@ -357,14 +361,15 @@ export function FactoryRulesOverview({
                   className="flex max-h-48 flex-col gap-2 overflow-y-auto rounded-lg border border-border/60 p-3"
                 >
                   {sharedPeople.map((share) => (
-                    <li
-                      key={share.user_id}
-                      className="flex items-center justify-between gap-2 text-sm"
-                    >
-                      <span className="truncate">{share.user_id}</span>
-                      <span className="shrink-0 text-muted-foreground">
-                        {FACTORY_SHARE_LEVEL_LABELS[share.level]}
-                      </span>
+                    <li key={share.user_id}>
+                      <FactoryAccessRow
+                        id={share.user_id}
+                        trailing={
+                          <span className="shrink-0 text-muted-foreground">
+                            {FACTORY_SHARE_LEVEL_LABELS[share.level]}
+                          </span>
+                        }
+                      />
                     </li>
                   ))}
                 </ul>

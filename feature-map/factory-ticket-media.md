@@ -56,6 +56,8 @@ a file ID, URL and image Markdown for a description or comment. Uploading alone
 records the image as a ticket output.
 An agent's non-image file output or saved link shows in the ticket's activity as a
 row named by its title, or its filename, that opens the file in the shared viewer.
+In ticket activity, a comment's ordinary Markdown link to one of the project's files
+opens the same viewer. Modified and middle clicks keep the browser default; links in descriptions are unchanged.
 
 ### Completed-ticket final update
 

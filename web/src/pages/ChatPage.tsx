@@ -15,6 +15,7 @@ import { MAIN_CANVAS_ID } from "@/canvas/canvasLayout";
 import { CANVAS_QUERY_PARAM, canvasLocation, isCanvasPathname } from "@/canvas/canvasNavigation";
 import { useSkills } from "@/hooks/useSkills";
 import { useStableCallback } from "@/hooks/useStableCallback";
+import { useShallow } from "zustand/react/shallow";
 import { useDismissOnEscape } from "@/hooks/useDismissOnEscape";
 import {
   type ForwardedRef,
@@ -54,11 +55,14 @@ import {
   ComposerSendButton,
 } from "@/components/composer/ChatComposer";
 import {
+  COMPOSER_ACCENT_RING_CLASS,
+  COMPOSER_SUGGESTION_TEXT_CLASS,
   nativeShellHarness,
   ownerOnlyShellHarness,
   useComposerHighlight,
   usePublishComposerCommands,
 } from "@/components/composer/composerHighlight";
+import { ComposerTray, FactoryQuestionTray } from "@/components/composer/ComposerTray";
 import {
   COMPOSER_TAIL_INPUT_ID,
   composerTargetElement,
@@ -79,8 +83,12 @@ import {
   ComposerPermissionPicker,
 } from "@/components/composer/ComposerControls";
 import { useDocumentTitle, useTabAppName } from "@/lib/documentTitle";
-import { useFactoryRoleTabTitle } from "@/projectHome/useFactorySessionRole";
+import {
+  useFactoryRoleTabTitle,
+  useIsFactoryLeadSession,
+} from "@/projectHome/useFactorySessionRole";
 import { hasPendingOwnElicitation, isPendingBlockingElicitation } from "@/lib/blocks";
+import { openFactoryQuestionOf, useFactoryQuestionComposer } from "@/lib/factoryQuestionAnswer";
 import { cn } from "@/lib/utils";
 import { isInlineRenameFocused } from "@/lib/inlineRename";
 import { QueuedMessagesStrip } from "@/pages/QueuedMessagesStrip";
@@ -2591,23 +2599,15 @@ function ComposerStatusLine() {
   );
 }
 
-/**
- * Sub-agent shelf tucked behind the workspace bar's rounded top.
- * Bottom padding keeps the label above the overlap; opaque surfaces prevent
- * the pink tint from bleeding through the bar.
- */
+/** Sub-agent shelf tucked behind the workspace bar's rounded top. */
 function SubagentComposerTray({ label }: { label: string }) {
   return (
-    <div
+    <ComposerTray
       data-testid="composer-subagent-tray"
-      className="composer-subagent-surface mx-3 -mb-4 flex items-center gap-1.5 rounded-t-2xl px-4 pb-5.5 pt-1.5 text-sm text-brand-accent"
+      icon={<BotIcon className="size-3.5 shrink-0" aria-hidden="true" />}
     >
-      <BotIcon className="size-3.5 shrink-0" aria-hidden="true" />
-      {/* truncate so a long sub-agent name never wraps the tray to two rows */}
-      <span className="min-w-0 truncate">
-        Chatting with sub-agent <strong className="font-semibold">{label}</strong>
-      </span>
-    </div>
+      Chatting with sub-agent <strong className="font-semibold">{label}</strong>
+    </ComposerTray>
   );
 }
 
@@ -2953,6 +2953,20 @@ function ComposerImpl(
   // A send held while the host was offline goes out once the host is back.
   useReleaseHostHeldSends(composerSessionId);
   const { session: composerSession } = useSession(composerSessionId);
+  // The question the Lead's newest reply ends on, as plain values so streaming text doesn't
+  // re-render the composer. A queued answer counts as sent. None under the sub-agent tray.
+  const leadSession = useIsFactoryLeadSession(composerSession);
+  const openQuestion = useChatStore(
+    useShallow((s) =>
+      leadSession && !subAgentLabel
+        ? openFactoryQuestionOf(
+            s.blocks,
+            s.pendingUserMessages.length +
+              Number(s.queuedMessages.some((queued) => queued.conversationId === s.conversationId)),
+          )
+        : null,
+    ),
+  );
   const mcpPanelRequested = composerSessionId !== null && value.trim() === "/mcp";
   const inheritedHostId = useSyncExternalStore(subscribeSessionHostChanges, () =>
     composerSessionId === null ? null : getSessionHost(composerSessionId),
@@ -4676,10 +4690,18 @@ function ComposerImpl(
     textareaRef.current = tailTextareaRef.current;
   };
 
+  // A side chat ignores a focus request while another text field has focus, so
+  // the composer that opened it lets go first.
+  const handFocusToSideChat = (childId: string) => {
+    const textarea = textareaRef.current;
+    if (textarea !== null && isComposerTargetFocused(textarea)) textarea.blur();
+    useChatStore.getState().requestSideChatFocus(childId);
+  };
+
   const openPendingSideChat = (sourceId: string) => {
     const store = useChatStore.getState();
     const pendingId = newPendingSideChatId();
-    store.requestSideChatFocus(pendingId);
+    handFocusToSideChat(pendingId);
     store.openSideChatWithDraft(pendingId, "", sourceId);
   };
 
@@ -4780,6 +4802,7 @@ function ComposerImpl(
             if (valueRef.current === submitted) {
               dirtyRef.current = true;
               replaceText("");
+              handFocusToSideChat(childSessionId);
             }
             useChatStore.getState().openSideChatWithDraft(childSessionId, question, sourceId);
           },
@@ -4972,6 +4995,47 @@ function ComposerImpl(
           : (sendDisabledReason ??
             (disabled ? "This session can't take messages right now." : null));
   const workflowBlockedReason = blockedReasonFor("run a workflow");
+  // "Use this" in the question's tray sends its suggestion and leaves the draft alone.
+  const answerFactoryQuestion = (answer: string) => {
+    const reason = blockedReasonFor("answer the Lead");
+    if (reason) {
+      toast.error(reason);
+      return false;
+    }
+    setCommandError(null);
+    appendEntry(answer);
+    onSend(answer);
+    return true;
+  };
+  // A pre-fill isn't the owner's text, so it isn't saved as a draft until they edit it. Taking it
+  // back from a draft saved since (with an attachment, say) saves that draft without it.
+  const fillSuggestion = useCallback(
+    (suggestion: string) => {
+      const savedSinceFill = dirtyRef.current;
+      replaceText(suggestion);
+      dirtyRef.current = suggestion === "" && savedSinceFill;
+    },
+    [replaceText],
+  );
+  const suggested = useFactoryQuestionComposer({
+    conversationId: conversationId ?? null,
+    // The session composer's text is its saved draft, so an equal draft is the owner's own.
+    composerKey: null,
+    open: openQuestion,
+    text: fullText,
+    canFill:
+      !inputDisabled &&
+      settledConversationId === conversationId &&
+      // A failed send's text, waiting to come back, goes back before any pre-fill.
+      failedSendDraft?.conversationId !== conversationId &&
+      files.length === 0 &&
+      draft.quotes.length === 0 &&
+      !hasMentions &&
+      localReviewComments.length === 0,
+    canAnswer: !isReadOnly,
+    fill: fillSuggestion,
+    send: answerFactoryQuestion,
+  });
   taskActionRef.current = (action, taskName) => {
     const reason = blockedReasonFor(`${action === "proceed" ? "continue" : action} the task`);
     if (reason) toast.error(reason);
@@ -5422,6 +5486,13 @@ function ComposerImpl(
             SubagentComposerTray). Truthy (not just non-null) so an empty
             label never peeks a nameless tray. */}
         {subAgentLabel ? <SubagentComposerTray label={subAgentLabel} /> : null}
+        {openQuestion !== null && (
+          <FactoryQuestionTray
+            conversationId={conversationId ?? null}
+            question={openQuestion.question}
+            suggested={suggested}
+          />
+        )}
         {/* Mounted on mobile too, where the bar is hidden, so the session's PR reads don't depend on layout. */}
         <ComposerGitStatusSource {...composerGitArgs}>
           {(composerGit) =>
@@ -5493,6 +5564,8 @@ function ComposerImpl(
           COMPOSER_COLUMN_WIDTH,
           isDragActive && "ring-2 ring-ring ring-inset",
           highlight.cardClassName,
+          openQuestion !== null && COMPOSER_ACCENT_RING_CLASS,
+          suggested && COMPOSER_SUGGESTION_TEXT_CLASS,
         )}
         data-suggestions-open={
           slashCompletion.open || mentionOpen || modelStage.open ? "true" : undefined
