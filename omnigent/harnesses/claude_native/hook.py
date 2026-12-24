@@ -44,6 +44,7 @@ from omnigent.native.elicitation_reattach import (
     HELD_POLL_READ_TIMEOUT_S,
     PRE_RESOLVED_ELICITATION_TTL_S,
 )
+from omnigent.util.json_serialization import json_value_is_unencodable
 
 # The observer path (the default, most frequent invocation — Claude blocks
 # on it per Stop/UserPromptSubmit/TaskCreated/...) must not pay the
@@ -1126,11 +1127,8 @@ def _payload_is_unencodable(payload: object) -> bool:
     :returns: ``True`` for a lone surrogate such as ``"\\ud800"`` or a
         non-finite number such as ``NaN`` anywhere in it.
     """
-    try:
-        json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
-    except (UnicodeEncodeError, ValueError):
-        return True
-    return False
+    # Shared with the relay, so both routes refuse the same pre-execution input.
+    return json_value_is_unencodable(payload)
 
 
 def _main_permission_request(argv: list[str]) -> int:
@@ -1354,7 +1352,11 @@ def _main_evaluate_policy(argv: list[str]) -> int:
             sys.stdout.write(json.dumps(out))
         return 0
 
-    if _payload_is_unencodable(payload):
+    # Result-phase events go on to post_evaluate_with_retry, which replaces lone surrogates,
+    # so tool_result policies and state updates still see the result. Pre-execution input
+    # that cannot be sent faithfully is denied here. Judged on the request, not the hook
+    # payload: string arguments are decoded into it, and it drops fields such as transcript_path.
+    if hook_event in ("PreToolUse", "UserPromptSubmit") and _payload_is_unencodable(eval_request):
         # Deny rather than ask: asking falls back to Claude Code's terminal prompt.
         out = fail_closed_hook_output(hook_event, "tool input cannot be encoded")
         if out is not None:

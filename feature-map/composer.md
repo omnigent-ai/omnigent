@@ -762,7 +762,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   tools**; on a React page, **Parent component** in Annotate steps the pick out
   to the component around the element. Where they're unavailable (older shells),
   enable Design mode instead, click an element, type an instruction in the
-  floating popup, and use Send or Enter.
+  floating popup, and use Send or Enter. In a read-only sub-agent session (a
+  Claude Code sub-agent, or a closed sub-agent other than a Codex side chat) the
+  send is refused with "This session is read-only."
 - With the `chrome_browser` feature on, the session's **Chrome browser** tab has
   the same Draw (no Annotate) over a still of its page, sent through the same
   outbox; see `chrome-browser-draw` in [the Chrome browser map](chrome-browser.md).
@@ -791,10 +793,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   automatic-review mode (Auto on Claude, Approve for me on Codex), or its default
   where Factory offers none, and the note says so. An agent whose Lead can't
   start (Pi on a server that declares no Pi role mode, or Cursor without Ask,
-  Plan or Auto-review) gets a note and a disabled Create. In a sandbox, the profile picker shows and keeps the
-  provider's default profile, which the project's sandboxes use; a provider
-  without a default, or whose default it no longer lists, is refused the same
-  way; if it lists profiles, the picker reads **No default profile**. File tags
+  Plan or Auto-review) gets a note and a disabled Create. In a sandbox, the profile picker is hidden,
+  because the project's sandboxes use the provider's default profile; ✕ brings
+  it back with the composer's pick. A provider without a default, or whose
+  default it no longer lists, is refused the same way. File tags
   work only when the project uses the current folder. Create makes the folder
   and project, then
   opens its Lead with the prompt and tags. A failed create keeps the prompt and
