@@ -224,8 +224,19 @@ def test_upgrade_rejects_wrong_existing_index(
         ),
     ) as error:
         _migrate(engine, "upgrade", _REVISION)
-    if semantics == "non-btree":
-        assert "access_method='brin'" in str(error.value)
+    message = str(error.value)
+    if semantics == "partial":
+        assert "partial=True" in message
+    elif semantics == "descending":
+        if dialect_name == "postgresql":
+            assert "indoption=[0, 0, 0, 0, 0, 3]" in message
+        else:
+            assert "column_sorting=" in message
+            assert "'desc'" in message
+    elif semantics == "include":
+        assert "include_columns=True" in message
+    elif semantics == "non-btree":
+        assert "access_method='brin'" in message
 
 
 def test_upgrade_completes_after_column_creation(column_only_engine: sa.Engine) -> None:

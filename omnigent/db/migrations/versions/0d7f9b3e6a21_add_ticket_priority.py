@@ -66,9 +66,14 @@ def _is_default_index_option(name: str, value: Any, *, dialect_name: str | None)
 
 def _raise_index_definition_error(definition: Mapping[str, Any]) -> None:
     details = ", ".join(f"{name}={value!r}" for name, value in definition.items())
+    postgres_fields = (
+        "access_method='btree', expressions=False, "
+        if op.get_bind().dialect.name == "postgresql"
+        else ""
+    )
     raise RuntimeError(
         f"{_INDEX} exists with {details}; expected columns {_INDEX_COLUMNS!r}, "
-        "unique=False, partial=False, access_method='btree', expressions=False, "
+        f"unique=False, partial=False, {postgres_fields}"
         "include_columns=False, default sort direction and dialect options; "
         "drop it and rerun the migration."
     )
@@ -177,8 +182,8 @@ def _index() -> ReflectedIndex | None:
         (i for i in sa.inspect(bind).get_indexes(_TABLE) if i["name"] == _INDEX),
         None,
     )
-    if index is not None and bind.dialect.name in _SQLITE_FAMILY:
-        # SQLite's inspector omits sort direction.
+    # D1 PRAGMA support is unconfirmed; sort inspection only follows a lost stamp.
+    if index is not None and bind.dialect.name == "sqlite":
         index["column_sorting"] = {
             row["name"]: ("desc",)
             for row in bind.execute(sa.text(f"PRAGMA index_xinfo('{_INDEX}')")).mappings()
@@ -186,10 +191,11 @@ def _index() -> ReflectedIndex | None:
         }
     elif index is not None and bind.dialect.name == "mysql":
         # MySQL's inspector also omits sort direction.
+        table = bind.dialect.identifier_preparer.quote(_TABLE)
         index["column_sorting"] = {
             row["Column_name"]: ("desc",)
             for row in bind.execute(
-                sa.text(f"SHOW INDEX FROM {_TABLE} WHERE Key_name = :name"), {"name": _INDEX}
+                sa.text(f"SHOW INDEX FROM {table} WHERE Key_name = :name"), {"name": _INDEX}
             ).mappings()
             if row["Collation"] == "D"
         }
