@@ -227,7 +227,7 @@ describe("Sidebar open session reveal", () => {
     },
   );
 
-  it("keeps an archived filed session in its folder until a clicked row's navigation lands", async () => {
+  it("keeps an archived filed session in its expanded folder until a clicked row's navigation lands", async () => {
     mocks.projects = [{ id: "proj_1", name: "Customer X" }];
     localStorage.setItem(EXPANDED_PROJECT_SECTIONS_STORAGE_KEY, JSON.stringify(["Customer X"]));
     const archived = conversation("conv_archived", {
