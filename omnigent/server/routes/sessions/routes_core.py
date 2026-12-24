@@ -104,7 +104,7 @@ from omnigent.runtime import (
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
-from omnigent.server import session_live_state
+from omnigent.server import session_live_state, session_status_watch
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -4449,6 +4449,14 @@ def register_core_routes(
         # reader (snapshot on watch) and the ticker (interval deltas) so
         # they never interleave updates to ``last_sent``.
         emit_lock = asyncio.Lock()
+        status_watch = session_status_watch.SessionStatusWatch()
+
+        def _status_push_enabled() -> bool:
+            feature_flags = getattr(websocket.app.state, "feature_flags", None)
+            return feature_flags is not None and feature_flags.enabled(Feature.SIDEBAR_STATUS_PUSH)
+
+        def _sync_status_watch() -> None:
+            status_watch.watch(watched if _status_push_enabled() else ())
 
         async def _send(frame: dict[str, Any]) -> None:
             """
@@ -4594,6 +4602,7 @@ def register_core_routes(
                         # can't surface as spurious "removed" later.
                         for stale in [cid for cid in last_sent if cid not in watched_set]:
                             del last_sent[stale]
+                        _sync_status_watch()
                         await _emit_snapshot()
                         if extension is None and extension_factory is not None:
                             try:
@@ -4614,6 +4623,7 @@ def register_core_routes(
 
                 await asyncio.sleep(_sf._SESSION_UPDATES_RESCAN_INTERVAL_S)
                 async with emit_lock:
+                    _sync_status_watch()
                     try:
                         await _emit_deltas()
                     except WebSocketDisconnect:
@@ -4634,6 +4644,29 @@ def register_core_routes(
                             exc_info=True,
                         )
                     await _emit_extension()
+
+        async def _status_pushes() -> None:
+            while True:
+                changed_ids = await status_watch.changed()
+                async with emit_lock:
+                    _sync_status_watch()
+                    changed_ids = [cid for cid in changed_ids if cid in status_watch.ids]
+                    if not changed_ids:
+                        continue
+                    try:
+                        items = await _fetch_watched_items(changed_ids, user_id, websocket)
+                        changed = [item for item in items if last_sent.get(item["id"]) != item]
+                        for item in changed:
+                            last_sent[item["id"]] = item
+                        if changed:
+                            await _send({"type": "changed", "items": changed})
+                    except WebSocketDisconnect:
+                        raise
+                    except Exception:
+                        _logger.warning(
+                            "session-updates status push failed; the next rescan retries",
+                            exc_info=True,
+                        )
 
         async def _discovery() -> None:
             """Push sessions newly made accessible to this user — created,
@@ -4708,7 +4741,8 @@ def register_core_routes(
         ticker_task = asyncio.create_task(_ticker(), name="session-updates-ticker")
         discovery_task = asyncio.create_task(_discovery(), name="session-updates-discovery")
         extension_task = asyncio.create_task(_extension_wakes(), name="session-updates-extension")
-        tasks = {reader_task, ticker_task, discovery_task, extension_task}
+        status_task = asyncio.create_task(_status_pushes(), name="session-updates-status")
+        tasks = {reader_task, ticker_task, discovery_task, extension_task, status_task}
         try:
             done, pending = await asyncio.wait(
                 tasks,
@@ -4732,6 +4766,7 @@ def register_core_routes(
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            status_watch.close()
             if extension is not None:
                 extension.close()
             _logger.info(
