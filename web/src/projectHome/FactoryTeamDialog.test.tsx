@@ -434,7 +434,7 @@ afterEach(() => {
 
 /** A settings select once it can be used: owner selects wait for the project's config. */
 async function enabledSelect(dialog: HTMLElement, label: string): Promise<HTMLElement> {
-  const select = within(dialog).getByRole("combobox", { name: label });
+  const select = within(dialog).getByLabelText(label, { selector: "button" });
   await waitFor(() => expect(select).toBeEnabled());
   return select;
 }
@@ -444,7 +444,8 @@ async function pickOption(dialog: HTMLElement, label: string, option: string) {
     button: 0,
     pointerType: "mouse",
   });
-  fireEvent.click(await screen.findByRole("option", { name: option }));
+  const listbox = await screen.findByRole("listbox");
+  fireEvent.click(within(listbox).getByRole("option", { name: option }));
 }
 
 async function optionsOf(dialog: HTMLElement, label: string): Promise<string[]> {
@@ -452,9 +453,11 @@ async function optionsOf(dialog: HTMLElement, label: string): Promise<string[]> 
     button: 0,
     pointerType: "mouse",
   });
-  const options = (await screen.findAllByRole("option")).map((option) => option.textContent);
-  fireEvent.keyDown(screen.getAllByRole("option")[0], { key: "Escape" });
-  return options;
+  const listbox = await screen.findByRole("listbox");
+  const options = within(listbox).getAllByRole("option");
+  const labels = options.map((option) => option.textContent);
+  fireEvent.keyDown(options[0], { key: "Escape" });
+  return labels;
 }
 
 /** A role the owner gave its own agent and placement. */
@@ -1509,10 +1512,16 @@ describe("the Factory Team", () => {
   });
 
   // Guard lazy choices and stale-save recovery through the real Team controls.
-  it.each([200, 403, 404])(
-    "repairs placement with paged choices and stale reload, server status %s",
-    async (status) => {
-      const identityId = status === 200 ? "orchestrator" : REVIEWER_ID;
+  it.each([
+    ["stale reload", 200],
+    ["paged choices and save", 200],
+    ["paged choices and stale reload", 403],
+    ["paged choices and stale reload", 404],
+  ] as const)(
+    "repairs placement with %s, server status %s",
+    async (placementScenario, serverStatus) => {
+      const pagingOnly = placementScenario === "paged choices and save";
+      const identityId = serverStatus === 200 ? "orchestrator" : REVIEWER_ID;
       const path = `${PROJECT}/factory/identities/${identityId}/placement`;
       const expected = {
         host_id: "lost",
@@ -1522,10 +1531,10 @@ describe("the Factory Team", () => {
         agent_id: null,
       };
       const current = { ...expected, workspace: "/new" };
-      let stale = true;
+      let stale = !pagingOnly;
       let saved = false;
-      let loadFailed = false;
-      let reloadFailed = false;
+      let loadFailed = pagingOnly;
+      let reloadFailed = pagingOnly;
       let permissionRejected = false;
       const permissionError =
         "This role's permission mode isn't available for the new agent; the owner must choose a mode first.";
@@ -1542,7 +1551,7 @@ describe("the Factory Team", () => {
         workspace: "/old",
         use_worktree: null,
         base_branch: null,
-        agent_name: status === 200 ? "claude-native-ui" : "custom_agent",
+        agent_name: serverStatus === 200 ? "claude-native-ui" : "custom_agent",
         agent_next_after: "page-one",
         identity_next_after: "role-page-one",
         expected,
@@ -1572,12 +1581,12 @@ describe("the Factory Team", () => {
         override(method, url, body, _headers, search) {
           if (url !== path) return;
           if (method === "GET") {
-            if (status === 404) return [404, { detail: "Not Found" }];
-            if (status === 200 && !loadFailed) {
+            if (serverStatus === 404) return [404, { detail: "Not Found" }];
+            if (serverStatus === 200 && !loadFailed) {
               loadFailed = true;
               return [503, { detail: "Temporary failure" }];
             }
-            if (status === 200 && !stale && !reloadFailed) {
+            if (serverStatus === 200 && !stale && !reloadFailed) {
               reloadFailed = true;
               return [503, { detail: "Temporary reload failure" }];
             }
@@ -1622,7 +1631,7 @@ describe("the Factory Team", () => {
             }
             if (search.has("agent_after")) {
               expect(search.get("agent_after")).toBe("page-one");
-              if (status === 403) return [403, { detail: "Forbidden" }];
+              if (serverStatus === 403) return [403, { detail: "Forbidden" }];
               return [
                 200,
                 {
@@ -1644,14 +1653,15 @@ describe("the Factory Team", () => {
           }
           if (method === "PUT") {
             expect(body).toEqual({
-              placement: stale
-                ? { from: "project" }
-                : { from: "identity", identity_id: "source-role" },
-              ...(!stale && { agent: { from: "server", agent_id: "later-agent" } }),
+              placement:
+                stale || !pagingOnly
+                  ? { from: "project" }
+                  : { from: "identity", identity_id: "source-role" },
+              ...(!stale && pagingOnly && { agent: { from: "server", agent_id: "later-agent" } }),
               expected: stale ? expected : current,
             });
             if (stale) return [409, { current }];
-            if (!permissionRejected) {
+            if (pagingOnly && !permissionRejected) {
               permissionRejected = true;
               return [422, { detail: permissionError }];
             }
@@ -1664,8 +1674,8 @@ describe("the Factory Team", () => {
       renderHome();
       const dialog = await openTeam({ unfold: false });
       expect(recorded.some((call) => call.path.endsWith("/placement"))).toBe(false);
-      pick(dialog, status === 200 ? "Lead" : "Reviewer");
-      if (status === 404) {
+      pick(dialog, serverStatus === 200 ? "Lead" : "Reviewer");
+      if (serverStatus === 404) {
         expect(
           await within(dialog).findByText(/This server doesn't support role placement editing yet/),
         ).toBeInTheDocument();
@@ -1674,70 +1684,91 @@ describe("the Factory Team", () => {
         ).toBeNull();
         return;
       }
-      if (status === 200) {
+      if (serverStatus === 200 && !pagingOnly) {
         expect(await within(dialog).findByText("Couldn't load placement.")).toBeInTheDocument();
         fireEvent.click(within(dialog).getByRole("button", { name: "Retry" }));
       }
       expect(await within(dialog).findByText(view.unavailable.host)).toBeInTheDocument();
-      const agentField = within(dialog)
-        .getByText(status === 200 ? "Claude Code" : "custom_agent", { selector: "dd span" })
+      const placement = within(dialog).getByRole("region", { name: "Role placement" });
+      const agentField = within(placement)
+        .getByText(serverStatus === 200 ? "Claude Code" : "custom_agent", { selector: "dd span" })
         .closest("dd")!;
       expect(agentField.querySelector("[data-harness-icon='claude']") !== null).toBe(
-        status === 200,
+        serverStatus === 200,
       );
       expect(agentField).not.toHaveTextContent("claude-native-ui");
-      fireEvent.pointerDown(await enabledSelect(dialog, "Role agent"), {
-        button: 0,
-        pointerType: "mouse",
-      });
-      const builtinOption = await screen.findByRole("option", { name: "Claude Code" });
-      expect(builtinOption.closest('[data-slot="select-viewport"]')).toHaveAttribute(
-        "data-position",
-        "popper",
-      );
-      expect(screen.getByRole("listbox")).toHaveAttribute("data-side", "bottom");
-      expect(builtinOption.querySelector("[data-harness-icon='claude']")).not.toBeNull();
-      expect(builtinOption).not.toHaveTextContent("fork");
-      fireEvent.keyDown(builtinOption, { key: "Escape" });
-      const select = await within(dialog).findByRole("combobox", { name: "Role placement" });
-      expect(
-        within(select).getByRole("option", { name: /Project computer.*offline/ }),
-      ).toBeInTheDocument();
-      fireEvent.change(select, { target: { value: "0" } });
-      const start =
-        status === 200 ? within(dialog).getByRole("button", { name: "Start session" }) : null;
-      if (start) expect(start).toBeDisabled();
-      fireEvent.click(within(dialog).getByRole("button", { name: "Save placement and agent" }));
-      expect(
-        await within(dialog).findByText(/Reload the current values before saving again/),
-      ).toBeInTheDocument();
-      expect(
-        within(dialog).getByRole("button", { name: "Save placement and agent" }),
-      ).toBeDisabled();
-      stale = false;
-      fireEvent.click(within(dialog).getByRole("button", { name: "Reload role placement" }));
-      if (start) {
-        await within(dialog).findByText("Couldn't load placement.");
-        expect(select).toBeInTheDocument();
-        expect(select).toHaveValue("0");
-        expect(start).toBeDisabled();
+      if (!pagingOnly) {
+        fireEvent.pointerDown(await enabledSelect(placement, "Role agent"), {
+          button: 0,
+          pointerType: "mouse",
+        });
+        const builtinOption = await screen.findByRole("option", { name: "Claude Code" });
+        expect(builtinOption.closest('[data-slot="select-viewport"]')).toHaveAttribute(
+          "data-position",
+          "popper",
+        );
+        expect(screen.getByRole("listbox")).toHaveAttribute("data-side", "bottom");
+        expect(builtinOption.querySelector("[data-harness-icon='claude']")).not.toBeNull();
+        expect(builtinOption).not.toHaveTextContent("fork");
+        fireEvent.keyDown(builtinOption, { key: "Escape" });
+        const select = await within(placement).findByRole("combobox", { name: "Role placement" });
         expect(
-          within(dialog).getByRole("button", { name: "Reload role placement" }),
+          within(select).getByRole("option", { name: /Project computer.*offline/ }),
         ).toBeInTheDocument();
-        fireEvent.click(within(dialog).getByRole("button", { name: "Retry" }));
-        expect(start).toBeDisabled();
+        fireEvent.change(select, { target: { value: "0" } });
+        const start =
+          serverStatus === 200
+            ? within(dialog).getByRole("button", { name: "Start session" })
+            : null;
+        if (start) expect(start).toBeDisabled();
+        fireEvent.click(
+          within(placement).getByRole("button", { name: "Save placement and agent" }),
+        );
+        expect(
+          await within(placement).findByText(/Reload the current values before saving again/),
+        ).toBeInTheDocument();
+        expect(
+          within(placement).getByRole("button", { name: "Save placement and agent" }),
+        ).toBeDisabled();
+        stale = false;
+        fireEvent.click(within(placement).getByRole("button", { name: "Reload role placement" }));
+        if (start) {
+          await within(placement).findByText("Couldn't load placement.");
+          expect(select).toBeInTheDocument();
+          expect(select).toHaveValue("0");
+          expect(start).toBeDisabled();
+          expect(
+            within(placement).getByRole("button", { name: "Reload role placement" }),
+          ).toBeInTheDocument();
+          fireEvent.click(within(placement).getByRole("button", { name: "Retry" }));
+          expect(start).toBeDisabled();
+        }
+        await waitFor(() =>
+          expect(
+            within(placement).queryByRole("button", { name: "Reload role placement" }),
+          ).toBeNull(),
+        );
+        if (start) {
+          expect(within(placement).queryByText("Couldn't load placement.")).toBeNull();
+          await waitFor(() => expect(start).toBeEnabled());
+        }
       }
-      await waitFor(() =>
-        expect(within(dialog).queryByRole("button", { name: "Reload role placement" })).toBeNull(),
-      );
-      if (start) {
-        expect(within(dialog).queryByText("Couldn't load placement.")).toBeNull();
-        await waitFor(() => expect(start).toBeEnabled());
+      expect(within(placement).getByText("/new")).toBeInTheDocument();
+      expect(await optionsOf(placement, "Role agent")).not.toContain("Later agent");
+      if (serverStatus === 200 && !pagingOnly) {
+        fireEvent.change(within(placement).getByRole("combobox", { name: "Role placement" }), {
+          target: { value: "0" },
+        });
+        fireEvent.click(
+          within(placement).getByRole("button", { name: "Save placement and agent" }),
+        );
+        expect(
+          await within(dialog).findByText(/new placement and agent apply at the next start/),
+        ).toBeInTheDocument();
+        return;
       }
-      expect(within(dialog).getByText("/new")).toBeInTheDocument();
-      expect(await optionsOf(dialog, "Role agent")).not.toContain("Later agent");
-      fireEvent.click(within(dialog).getByRole("button", { name: "Load more agents" }));
-      if (status === 403) {
+      fireEvent.click(within(placement).getByRole("button", { name: "Load more agents" }));
+      if (serverStatus === 403) {
         expect(
           await within(dialog).findByText(/Manager access is required to change this role/),
         ).toBeInTheDocument();
@@ -1748,39 +1779,40 @@ describe("the Factory Team", () => {
         return;
       }
       await waitFor(() =>
-        expect(within(dialog).queryByRole("button", { name: "Load more agents" })).toBeNull(),
+        expect(within(placement).queryByRole("button", { name: "Load more agents" })).toBeNull(),
       );
-      expect(await optionsOf(dialog, "Role agent")).toContain("Later agent");
-      expect(within(dialog).queryByRole("button", { name: "Load more agents" })).toBeNull();
-      fireEvent.click(within(dialog).getByRole("button", { name: "Load more role choices" }));
+      expect(await optionsOf(placement, "Role agent")).toContain("Later agent");
+      expect(within(placement).queryByRole("button", { name: "Load more agents" })).toBeNull();
+      fireEvent.click(within(placement).getByRole("button", { name: "Load more role choices" }));
       expect(
-        await within(dialog).findByRole("option", { name: /Same as Engineer/ }),
+        await within(placement).findByRole("option", { name: /Same as Engineer/ }),
       ).toBeInTheDocument();
-      expect(await optionsOf(dialog, "Role agent")).toContain("The Engineer's agent");
-      expect(within(dialog).queryByRole("button", { name: "Load more role choices" })).toBeNull();
-      await pickOption(dialog, "Role agent", "Later agent");
-      expect(within(dialog).getByRole("combobox", { name: "Role agent" })).toHaveTextContent(
+      expect(await optionsOf(placement, "Role agent")).toContain("The Engineer's agent");
+      expect(
+        within(placement).queryByRole("button", { name: "Load more role choices" }),
+      ).toBeNull();
+      await pickOption(placement, "Role agent", "Later agent");
+      expect(within(placement).getByRole("combobox", { name: "Role agent" })).toHaveTextContent(
         "Later agent",
       );
-      fireEvent.change(within(dialog).getByRole("combobox", { name: "Role placement" }), {
+      fireEvent.change(within(placement).getByRole("combobox", { name: "Role placement" }), {
         target: { value: "1" },
       });
-      fireEvent.click(within(dialog).getByRole("button", { name: "Save placement and agent" }));
-      expect(await within(dialog).findByText(permissionError)).toBeInTheDocument();
-      expect(within(dialog).getByRole("combobox", { name: "Role placement" })).toBeEnabled();
-      expect(within(dialog).getByRole("combobox", { name: "Role agent" })).toBeEnabled();
+      fireEvent.click(within(placement).getByRole("button", { name: "Save placement and agent" }));
+      expect(await within(placement).findByText(permissionError)).toBeInTheDocument();
+      expect(within(placement).getByRole("combobox", { name: "Role placement" })).toBeEnabled();
+      expect(within(placement).getByRole("combobox", { name: "Role agent" })).toBeEnabled();
       expect(
-        within(dialog).getByRole("button", { name: "Save placement and agent" }),
+        within(placement).getByRole("button", { name: "Save placement and agent" }),
       ).toBeEnabled();
-      expect(within(dialog).queryByRole("button", { name: "Reload role placement" })).toBeNull();
+      expect(within(placement).queryByRole("button", { name: "Reload role placement" })).toBeNull();
       expect(
-        within(dialog).queryByText(/Reload the current values before saving again/),
+        within(placement).queryByText(/Reload the current values before saving again/),
       ).toBeNull();
-      fireEvent.click(within(dialog).getByRole("button", { name: "Save placement and agent" }));
+      fireEvent.click(within(placement).getByRole("button", { name: "Save placement and agent" }));
       expect(
         await within(dialog).findByText(/new placement and agent apply at the next start/),
       ).toBeInTheDocument();
-      const placement = within(dialog).getByRole("region", { name: "Role placement" });
       expect(within(placement).getByText("Source computer")).toBeInTheDocument();
       expect(within(placement).getByText("/source")).toBeInTheDocument();
       expect(
@@ -2929,7 +2961,7 @@ describe("Factory routing and opt-in", () => {
         betaAvailable: true,
         reviewerIds: [],
         reviewStage,
-        workRules: { format: 2, kinds: [], approvals: [] },
+        workRules: { format: 3, kinds: [], approvals: [] },
       });
       renderHome();
       const section = await openReviewerSection(
@@ -3316,7 +3348,6 @@ describe("Factory routing and opt-in", () => {
     });
   });
 
-  // The server permits agent-created first reviewers, but only person-created extras.
   it("keeps selections on a pending or rejected write and filters eligible extras", async () => {
     let rejectWrite: ((reply: Reply) => void) | undefined;
     const agentRole = identity({
@@ -3348,8 +3379,9 @@ describe("Factory routing and opt-in", () => {
       "Choose a role…",
       "Lead",
       "Designer",
+      "Agent role",
     ]);
-    await pickOption(reviewers, "Add reviewer", "Designer");
+    await pickOption(reviewers, "Add reviewer", "Agent role");
     await waitFor(() => expect(within(reviewers).getByRole("combobox")).toBeDisabled());
     expect(within(reviewers).getByRole("status")).toHaveTextContent("Saving reviewers…");
     expect(within(reviewers).getAllByRole("listitem")).toHaveLength(1);
@@ -3362,6 +3394,9 @@ describe("Factory routing and opt-in", () => {
       expect(screen.queryByRole("listbox")).toBeNull();
     });
     expect(writes(recorded)).toHaveLength(1);
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+      identity_ids: [REVIEWER_ID, "agent-role"],
+    });
     await act(async () =>
       rejectWrite!([400, { error: { message: "Reviewer is no longer eligible" } }]),
     );
@@ -3410,7 +3445,6 @@ describe("Factory routing and opt-in", () => {
     await waitFor(() => expect(within(reviewers).getByRole("combobox")).not.toBeDisabled());
   });
 
-  // Agent-created roles are eligible as the first reviewer, unlike additional reviewers.
   it("offers an agent-created role as the first reviewer", async () => {
     const recorded = serve({
       owned: true,
@@ -3771,11 +3805,6 @@ describe("the Team's layout", () => {
         expect(
           within(dialog).getByRole("combobox", { name: "Subagent routing" }),
         ).toHaveTextContent("Off");
-        await pickOption(dialog, "Subagent routing", "Project default");
-        expect(within(dialog).queryByRole("combobox", { name: "Subagent routing" })).toBeNull();
-        await pickOption(dialog, "Cost control", "On");
-        await pickOption(dialog, "Subagent routing", "Off");
-        await pickOption(dialog, "Cost control", "Project default");
       }
       fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
       await waitFor(() => expect(writes(recorded)).toHaveLength(1));
@@ -3788,6 +3817,28 @@ describe("the Team's layout", () => {
       if (!owner) expect(recorded.some((call) => call.path.startsWith("/v1/agents"))).toBe(false);
     },
   );
+
+  it("clears draft routing while Cost control inherits a hidden project default", async () => {
+    const recorded = serve({
+      owned: false,
+      level: MANAGER,
+      projectConfig: { harness: "claude-native", cost_control: "on" },
+      identities: [{ ...DESIGNER, effective_harness: "claude-native" }],
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    await pickOption(dialog, "Cost control", "On");
+    await pickOption(dialog, "Subagent routing", "Off");
+    await pickOption(dialog, "Cost control", "Project default");
+    expect(within(dialog).getByRole("combobox", { name: "Subagent routing" })).toHaveTextContent(
+      "Off",
+    );
+    await pickOption(dialog, "Subagent routing", "Project default");
+    expect(within(dialog).queryByRole("combobox", { name: "Subagent routing" })).toBeNull();
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(writes(recorded)).toEqual([]);
+  });
 
   it.each([
     { enabled: false, harness: "claude-native", shown: false },
@@ -4050,7 +4101,7 @@ describe("the Team's layout", () => {
     },
   );
 
-  it("creates a member from a template, renames it in place, retires and restores it, and routes to it", async () => {
+  it("creates a member from a template with custom settings", async () => {
     const recorded = serve({ owned: true });
     renderHome();
     const dialog = await openTeam({ unfold: false });
@@ -4113,14 +4164,41 @@ describe("the Team's layout", () => {
       session_overrides: { model: "local-model" },
     });
 
-    // The new member opens with its name editable in its header.
+    const name = await within(dialog).findByRole("textbox", { name: "Name" });
+    expect(name).toHaveValue("Builder");
+    expect(within(dialog).getByText("Team member")).toBeInTheDocument();
+    expect(within(nav).getByRole("button", { name: "Builder" })).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+  });
+
+  it("renames a member in place", async () => {
+    const recorded = serve({
+      owned: true,
+      identities: [
+        LEAD,
+        REVIEWER,
+        DESIGNER,
+        identity({
+          id: CREATED_ID,
+          name: "Builder",
+          instructions: ENGINEER.instructions,
+          session_overrides: { model: "local-model" },
+        }),
+      ],
+    });
+    renderHome();
+    const dialog = await openTeam({ unfold: false });
+    const nav = within(dialog).getByRole("navigation", { name: "Team" });
+    fireEvent.click(within(nav).getByRole("button", { name: "Builder" }));
     const name = await within(dialog).findByRole("textbox", { name: "Name" });
     expect(name).toHaveValue("Builder");
     expect(within(dialog).getByText("Team member")).toBeInTheDocument();
     fireEvent.change(name, { target: { value: "Build engineer" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(writes(recorded)).toHaveLength(2));
-    expect(writes(recorded)[1]).toEqual({
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(writes(recorded)[0]).toEqual({
       method: "PATCH",
       path: `${PROJECT}/identities/${CREATED_ID}`,
       body: JSON.stringify({ name: "Build engineer" }),
@@ -4130,8 +4208,27 @@ describe("the Team's layout", () => {
       "aria-current",
       "true",
     );
+  });
 
-    // Retiring moves it to the Retired group, which restores it in place.
+  it("retires and restores a member in place and routes to it", async () => {
+    const recorded = serve({
+      owned: true,
+      identities: [
+        LEAD,
+        REVIEWER,
+        DESIGNER,
+        identity({
+          id: CREATED_ID,
+          name: "Build engineer",
+          instructions: ENGINEER.instructions,
+          session_overrides: { model: "local-model" },
+        }),
+      ],
+    });
+    renderHome();
+    const dialog = await openTeam({ unfold: false });
+    const nav = within(dialog).getByRole("navigation", { name: "Team" });
+    fireEvent.click(within(nav).getByRole("button", { name: "Build engineer" }));
     fireEvent.click(within(dialog).getByRole("button", { name: "Retire" }));
     fireEvent.change(within(dialog).getByRole("textbox", { name: "Why retire this role" }), {
       target: { value: "Paused" },
@@ -4144,7 +4241,7 @@ describe("the Team's layout", () => {
     expect(within(dialog).getAllByRole("button", { name: /^Restore/ })).toHaveLength(1);
     fireEvent.click(within(retired).getByRole("button", { name: "Restore Build engineer" }));
     await waitFor(() => expect(within(nav).queryByRole("group", { name: "Retired" })).toBeNull());
-    expect(writes(recorded).slice(2)).toEqual([
+    expect(writes(recorded)).toEqual([
       {
         method: "POST",
         path: `${PROJECT}/identities/${CREATED_ID}/retire`,
