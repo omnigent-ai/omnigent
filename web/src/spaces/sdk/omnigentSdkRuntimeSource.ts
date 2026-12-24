@@ -715,6 +715,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var CHANGE_CHECK_IDLE_MS = 30000;
   var CHANGE_FAST_WINDOW_MS = 120000;
   var CHANGE_SAFETY_MS = 300000;
+  // A watch re-reads for a change at most once per RELIST_MIN_INTERVAL_MS, and after a slow read waits
+  // as long as it took (up to RELIST_MAX_SPACING_MS), so busy collections aren't re-listed back to back.
+  var RELIST_MIN_INTERVAL_MS = 5000;
+  var RELIST_MAX_SPACING_MS = 30000;
   var CADENCE_JITTER = 0.1;
   var changeFeed = { state: 'idle', cursor: null, timer: null, dueAt: 0, controller: null, failures: 0, generation: 0, periodic: true };
   var changeFastUntil = 0;
@@ -1041,6 +1045,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         // When the pending timer fires, and when the last successful read finished.
         var dueAt = null;
         var lastReadAt = null;
+        // When the latest read started and settled, successful or not, for spacing change-driven reads.
+        var readStartedAt = null;
+        var readSettledAt = null;
+        // Whether the pending timer is a change-driven read held back by that spacing.
+        var spacedReadDue = false;
         var controller = null;
         var inFlight = false;
         var dirty = false;
@@ -1101,6 +1110,43 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             armAt(safetyAt);
           }
         }
+        // The earliest a change-driven read may start, counted from the latest read.
+        function spacedReadAt() {
+          if (readStartedAt === null) {
+            return 0;
+          }
+          var earliest = readStartedAt + RELIST_MIN_INTERVAL_MS;
+          if (readSettledAt === null) {
+            return earliest;
+          }
+          var tookMs = Math.min(readSettledAt - readStartedAt, RELIST_MAX_SPACING_MS);
+          return Math.max(earliest, readSettledAt + tookMs);
+        }
+        // A read for a change: now if the last read was long enough ago, otherwise once it was.
+        // Changes that arrive meanwhile are covered by that one read.
+        function pollSpaced() {
+          if (!active || stopped) {
+            return;
+          }
+          if (inFlight) {
+            dirty = true;
+            return;
+          }
+          var due = spacedReadAt();
+          if (due <= Date.now()) {
+            clearTimeout(timer);
+            poll();
+            return;
+          }
+          if (pageHidden()) {
+            pendingWhileHidden = true;
+            return;
+          }
+          if (timer === null || dueAt > due) {
+            armAt(due);
+          }
+          spacedReadDue = true;
+        }
         function poll() {
           timer = null;
           if (!active || stopped) {
@@ -1115,8 +1161,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             return;
           }
           pendingWhileHidden = false;
+          spacedReadDue = false;
           dirty = false;
           inFlight = true;
+          readStartedAt = Date.now();
+          readSettledAt = null;
           controller = new AbortController();
           pollCall('data.v1.list', { collection: name, limit: limit }, { signal: controller.signal }, true).then(
             function (page) {
@@ -1124,6 +1173,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               if (!active) {
                 return;
               }
+              readSettledAt = Date.now();
               failures = 0;
               lastReadAt = Date.now();
               // Under live push the stream reconciles the watch, so it sets no safety read.
@@ -1139,7 +1189,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               emit();
               if (dirty) {
                 dirty = false;
-                poll();
+                pollSpaced();
               } else if (changeFeed.state === 'unsupported' && !pushLive) {
                 // A peer without the feed polls at the watch's own interval.
                 schedule(intervalMs);
@@ -1153,6 +1203,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               if (!active || (error && (error.code === 'DISPOSED' || error.code === 'CANCELLED'))) {
                 return;
               }
+              readSettledAt = Date.now();
               failures += 1;
               var terminal = !error || TERMINAL_WATCH_CODES.indexOf(error.code) !== -1;
               if (snapshot.cached) {
@@ -1171,8 +1222,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               if (terminal) {
                 stopAfterTerminalError();
               } else {
-                // A change that arrived meanwhile is read at the retry, not before it.
-                schedule(Math.min(intervalMs * Math.pow(2, failures), LIMITS.maxWatchBackoffMs));
+                // A change that arrived meanwhile is read at the retry, not before it. A read that
+                // failed slowly, such as a timeout, waits at least as long as it took before retrying.
+                var backoffMs = Math.max(intervalMs * Math.pow(2, failures), readSettledAt - readStartedAt);
+                schedule(Math.min(backoffMs, LIMITS.maxWatchBackoffMs));
               }
             }
           );
@@ -1215,9 +1268,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               return entry.deleted ? held !== undefined : held === undefined || held.version !== entry.version;
             });
           },
-          // Push is live: periodic reads stop. A read already retrying keeps its backoff.
+          // Push is live: periodic reads stop. A read already retrying keeps its backoff, and a
+          // held-back read for a change still runs.
           pauseSafety: function () {
-            if (timer !== null && failures === 0) {
+            if (timer !== null && failures === 0 && !spacedReadDue) {
               clearTimeout(timer);
               timer = null;
               dueAt = null;
@@ -1247,8 +1301,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               dirty = true;
               return;
             }
-            clearTimeout(timer);
-            poll();
+            pollSpaced();
           },
           // The page shows again: a watch that cannot trust its last read reads now, and any other
           // waits for its safety read. A read already under way is the one that waited.
@@ -1281,6 +1334,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             clearTimeout(timer);
             timer = null;
             dueAt = null;
+            // A held-back read for a change runs once the page shows again.
+            if (spacedReadDue) {
+              spacedReadDue = false;
+              pendingWhileHidden = true;
+            }
           },
           // The watch's own interval, counted from its last read, once the feed stops answering.
           rearm: function () {

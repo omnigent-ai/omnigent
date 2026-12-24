@@ -234,6 +234,9 @@ interface ChangeAnswer {
   resync: boolean;
   more: boolean;
 }
+/** How long a watch holds back a change's read after its previous read started. */
+const RELIST_SPACING_MS = 5_000;
+
 const RESYNC_ANSWER: ChangeAnswer = {
   cursor: "c1.app-1.0.0.0",
   changed: [],
@@ -987,6 +990,8 @@ describe("omnigent SDK runtime", () => {
       const notesBefore = notesReads();
       const cardsReads = () => listsOf("cards").length;
       const cardsBefore = cardsReads();
+      // Past the spacing that holds a change's read back after the first read.
+      await vi.advanceTimersByTimeAsync(RELIST_SPACING_MS);
 
       // A full snapshot: cards differs and is read again, keeping its records meanwhile; notes
       // matches and is left alone.
@@ -999,6 +1004,7 @@ describe("omnigent SDK runtime", () => {
       expect(notesReads()).toBe(notesBefore);
 
       // A partial snapshot reconciles only cards, which overflowed: notes is unchanged by it.
+      await vi.advanceTimersByTimeAsync(RELIST_SPACING_MS);
       await pushEvent({
         event: "space.snapshot",
         collections: { cards: [{ id: "a", version: "3" }] },
@@ -1012,6 +1018,7 @@ describe("omnigent SDK runtime", () => {
       expect(versions(notesSeen)).toEqual(["1"]);
 
       // A full snapshot that leaves notes out still marks its watch out of date.
+      await vi.advanceTimersByTimeAsync(RELIST_SPACING_MS);
       await snapshotOf({ cards: [{ id: "a", version: "3" }] });
       expect(notesReads()).toBe(notesBefore + 1);
       expect(cardsReads()).toBe(cardsBefore + 2); // cards matches: no read
@@ -1030,6 +1037,7 @@ describe("omnigent SDK runtime", () => {
       await pushEvent({ event: "space.push", live: false });
       await pushEvent({ event: "space.push", live: true });
       const readsBefore = listsOf("cards").length;
+      await vi.advanceTimersByTimeAsync(RELIST_SPACING_MS);
 
       await snapshotOf({ cards: [{ id: "a", version: "2" }] });
       expect(listsOf("cards")).toHaveLength(readsBefore + 1);
@@ -1075,9 +1083,9 @@ describe("omnigent SDK runtime", () => {
       await pushEvent({ event: "space.push", live: true });
       answerEveryList([{ id: "a", value: {}, version: "1" }]);
       await snapshotOf({ cards: [{ id: "a", version: "1" }] });
-      // The snapshot marks the first read dirty, so the read it leads to is answered too.
+      // The snapshot marks the first read dirty, so the read it leads to, after the spacing, is answered too.
       answerEveryList([{ id: "a", value: {}, version: "1" }]);
-      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(RELIST_SPACING_MS);
       answerEveryList([{ id: "a", value: {}, version: "1" }]);
       await vi.advanceTimersByTimeAsync(0);
       const readsWhileLive = listsOf("cards").length;
@@ -1172,7 +1180,7 @@ describe("omnigent SDK runtime", () => {
       await pushEvent({ event: "space.push", live: true });
       client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
       answerLatestList([{ id: "a", value: {}, version: "1" }]);
-      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(RELIST_SPACING_MS);
       const reads = listsOf("cards").length;
 
       await pushEvent({
@@ -1198,6 +1206,59 @@ describe("omnigent SDK runtime", () => {
         entries: { cards: [{ id: "never-held", version: "1", deleted: true }] },
       });
       expect(listsOf("cards")).toHaveLength(reads + 1);
+    });
+
+    it("re-reads a collection that changes every second at most once per spacing, ending on its latest records", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerEveryList([{ id: "a", value: {}, version: "0" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      const readsBefore = listsOf("cards").length;
+
+      // Another client writes the record every second for 20 s; each read answers at once.
+      for (let second = 1; second <= 20; second += 1) {
+        // oxlint-disable-next-line no-await-in-loop -- each second passes on the fake clock in turn
+        await vi.advanceTimersByTimeAsync(1_000);
+        // oxlint-disable-next-line no-await-in-loop -- the notice settles before the next one
+        await pushEvent({
+          event: "space.changes",
+          changed: ["cards"],
+          resync: false,
+          entries: { cards: [{ id: "a", version: String(second), deleted: false }] },
+        });
+        answerEveryList([{ id: "a", value: {}, version: String(second) }]);
+        // oxlint-disable-next-line no-await-in-loop -- the answer settles before the next second
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      // Reads at 5, 10, 15 and 20 s, not one per change.
+      expect(listsOf("cards").length - readsBefore).toBe(4);
+      expect(snapshots.at(-1)?.items.map((item) => item.version)).toEqual(["20"]);
+    });
+
+    it("holds a change's spaced read while the page is hidden, and reads it once the page shows", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerEveryList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      const readsBefore = listsOf("cards").length;
+
+      // A change right after the first read is held back by the spacing, then the page hides.
+      await pushEvent({
+        event: "space.changes",
+        changed: ["cards"],
+        resync: false,
+        entries: { cards: [{ id: "a", version: "2", deleted: false }] },
+      });
+      expect(listsOf("cards")).toHaveLength(readsBefore);
+      await pushEvent({ event: "ui.visibility", hidden: true });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(listsOf("cards")).toHaveLength(readsBefore);
+
+      await pushEvent({ event: "ui.visibility", hidden: false });
+      expect(listsOf("cards")).toHaveLength(readsBefore + 1);
+      answerEveryList([{ id: "a", value: {}, version: "2" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots.at(-1)?.items.map((item) => item.version)).toEqual(["2"]);
     });
 
     it("compares a snapshot only over the prefix each watch's own limit covers", async () => {
@@ -1503,6 +1564,7 @@ describe("omnigent SDK runtime", () => {
       it("sends the cursor of the last answer with the next check", async () => {
         client.data.collection("cards").watch(() => undefined);
         await answerChangeCheck(hostPort, { ...RESYNC_ANSWER, cursor: "c1.app-1.4.0" });
+        await answerListReads(hostPort);
 
         await vi.advanceTimersByTimeAsync(30_000);
 
@@ -1628,6 +1690,7 @@ describe("omnigent SDK runtime", () => {
       it("keeps a failing watch's retry backoff while changes and resyncs keep arriving", async () => {
         client.data.collection("cards").watch(() => undefined, { intervalMs: 1_000 });
         await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
         // One change at 30 s opens the fast window, so checks keep coming every 3 s for two minutes.
         await vi.advanceTimersByTimeAsync(30_000);
         await answerChangeCheck(hostPort, {
@@ -1691,7 +1754,11 @@ describe("omnigent SDK runtime", () => {
         });
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(first + 1);
 
+        // The read took 6 s (30 to 36 s), so the follow-up waits as long again after it.
         await answerListReads(hostPort);
+        await vi.advanceTimersByTimeAsync(6_000 - 1);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(first + 1);
+        await vi.advanceTimersByTimeAsync(1);
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(first + 2);
         const followUp = requestsWithMethod(hostPort, "data.v1.list").at(-1);
         respond(hostPort, {
@@ -1703,6 +1770,18 @@ describe("omnigent SDK runtime", () => {
         expect(cardSnapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-9"]);
         await answerListReads(hostPort);
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(first + 2);
+      });
+
+      it("waits as long as a timed-out read took before it retries", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(1);
+
+        // The read gets no answer and times out at 15 s, so its retry waits 15 s more.
+        await vi.advanceTimersByTimeAsync(30_000 - 1);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
       });
 
       it("keeps a failing watch's retry backoff while change checks answer healthily", async () => {
