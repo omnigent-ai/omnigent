@@ -41,7 +41,11 @@ from omnigent.native.elicitation_reattach import PRE_RESOLVED_ELICITATION_TTL_S
 from omnigent.server_rejection import BAN_DETAIL
 from omnigent.telemetry.request_headers import client_user_agent
 from tests._helpers.child_questions import question_family
-from tests.native_hook_helpers import make_failing_client, make_verdict_client
+from tests.native_hook_helpers import (
+    make_failing_client,
+    make_verdict_client,
+    route_policy_client_to,
+)
 
 # Hook commands run with a pinned PATH export whose directories may contain
 # "python" in their names; interpreter checks apply to the command body.
@@ -1347,11 +1351,13 @@ def test_permission_request_hook_leaves_a_question_settled_in_the_terminal_to_cl
     """
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
+    sent: list[str] = []
 
-    def _settled_in_terminal(*_args: object, **_kwargs: object) -> httpx.Response:
+    def _settled_in_terminal(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
         return httpx.Response(200, headers={"X-Omnigent-Elicitation-Resolved-Elsewhere": "1"})
 
-    monkeypatch.setattr(claude_native_hook, "_post_hook_with_reattach", _settled_in_terminal)
+    route_policy_client_to(monkeypatch, _settled_in_terminal)
     bridge_dir = _prepare_permission_bridge(tmp_path, "conv_ask_terminal")
     payload = {
         "hook_event_name": "PermissionRequest",
@@ -1364,6 +1370,7 @@ def test_permission_request_hook_leaves_a_question_settled_in_the_terminal_to_cl
 
     assert exit_code == 0
     assert capsys.readouterr().out == ""
+    assert sent == ["/v1/sessions/conv_ask_terminal/hooks/permission-request"]
 
 
 @pytest.mark.parametrize("empty_response", [False, True], ids=["transport-failed", "timed-out"])

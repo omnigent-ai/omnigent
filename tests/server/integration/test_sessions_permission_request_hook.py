@@ -55,6 +55,7 @@ from omnigent.server.routes import sessions as sessions_route
 from tests.budgets import budget
 from tests.server.helpers import create_session_for_agent as _create_session
 from tests.server.helpers import create_test_agent, start_session_stream_collector
+from tests.server.helpers import policy_tool_call_request as _policy_tool_call_request
 
 pytestmark = pytest.mark.asyncio
 
@@ -4268,24 +4269,25 @@ async def test_re_mirrored_earlier_question_result_does_not_end_a_new_wait(
     client: httpx.AsyncClient,
 ) -> None:
     """
-    An earlier identical question's result, mirrored again, must not end a new wait.
+    An earlier identical question's call and result, mirrored again, must not end a new wait.
 
-    The earlier question was answered before the new one parked, so its
-    result was already mirrored. Mirroring it again is a re-delivery, and it
-    must not settle the prompt parked afterwards.
+    The earlier question was answered before the new one parked, so its call
+    and result were already mirrored. Mirroring them again is a re-delivery,
+    and it must not settle the prompt parked afterwards.
     """
     agent = await create_test_agent(client, "test-re-mirrored-question-result")
     session_id = await _create_session(client, agent["id"])
+    earlier_call = {
+        "agent": "Claude",
+        "name": "AskUserQuestion",
+        "arguments": json.dumps(_IDENTICAL_QUESTION, separators=(",", ":")),
+        "call_id": "toolu_question_earlier",
+    }
     await _post_external_conversation_item(
         client,
         session_id,
         "function_call",
-        {
-            "agent": "Claude",
-            "name": "AskUserQuestion",
-            "arguments": json.dumps(_IDENTICAL_QUESTION, separators=(",", ":")),
-            "call_id": "toolu_question_earlier",
-        },
+        earlier_call,
         source_id="src_fc_earlier",
         response_id="resp_earlier",
     )
@@ -4318,6 +4320,14 @@ async def test_re_mirrored_earlier_question_result_does_not_end_a_new_wait(
     await _post_external_conversation_item(
         client,
         session_id,
+        "function_call",
+        earlier_call,
+        source_id="src_fc_earlier_again",
+        response_id="resp_earlier",
+    )
+    await _post_external_conversation_item(
+        client,
+        session_id,
         "function_call_output",
         earlier_output,
         source_id="src_fco_earlier_again",
@@ -4325,7 +4335,7 @@ async def test_re_mirrored_earlier_question_result_does_not_end_a_new_wait(
     )
     # The hook must stay parked through this window; there is no condition to poll for.
     await asyncio.sleep(0.3)  # custom-lint: disable=sleep-then-assert -- negative wait window
-    assert not hook.done(), "a re-mirrored earlier result ended the new question's wait"
+    assert not hook.done(), "a re-mirrored earlier call and result ended the new question's wait"
 
     verdict = await _post_approval(client, session_id, elicitation_id, "accept")
     assert verdict.status_code == 202, verdict.text
@@ -4425,6 +4435,167 @@ async def test_web_answer_to_one_identical_question_does_not_clear_its_twin(
     response = await asyncio.wait_for(hook_two, timeout=budget(5.0))
     assert response.status_code == 200
     assert response.headers.get("X-Omnigent-Elicitation-Resolved-Elsewhere") == "1"
+    capture_task.cancel()
+
+
+async def test_policy_approval_does_not_absorb_the_terminal_answer_to_claudes_own_prompt(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A web-approved policy ASK must not keep Claude's own prompt for the same call parked.
+
+    A policy ALLOW leaves Claude's own permission gate to ask, so the same Bash
+    call then parks a PermissionRequest. Answered in the terminal, its result
+    clears that card; the earlier policy approval settled a different gate.
+    """
+    from tests.server.integration.test_sessions_policy_evaluate import (
+        _patch_default_policies,
+    )
+
+    _patch_default_policies(
+        monkeypatch, "tests.server.integration.test_sessions_policy_evaluate._ask_for_bash"
+    )
+    agent = await create_test_agent(client, "test-policy-then-permission")
+    session_id = await _create_session(client, agent["id"])
+    captured: list[dict[str, Any]] = []
+    capture_task = asyncio.create_task(_subscribe_into(session_id, captured))
+    await asyncio.sleep(0.05)
+    payload = await _claude_permission_payload("Bash")
+
+    evaluate = asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{session_id}/policies/evaluate",
+            json=_policy_tool_call_request("Bash", payload["tool_input"]),
+        )
+    )
+    policy_elicitation = (
+        await _wait_for_event(
+            captured,
+            lambda e: e.get("type") == "response.elicitation_request",
+        )
+    )["elicitation_id"]
+    verdict = await _post_approval(client, session_id, policy_elicitation, "accept")
+    assert verdict.status_code == 202, verdict.text
+    policy_response = await asyncio.wait_for(evaluate, timeout=budget(5.0))
+    assert policy_response.json()["result"] == "POLICY_ACTION_ALLOW"
+
+    hook = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    await _wait_for_event(
+        captured,
+        lambda e: (
+            e.get("type") == "response.elicitation_request"
+            and e.get("elicitation_id") != policy_elicitation
+        ),
+    )
+    for item_type, item_data in (
+        (
+            "function_call",
+            {
+                "agent": "Claude",
+                "name": "Bash",
+                "arguments": json.dumps(payload["tool_input"], separators=(",", ":")),
+                "call_id": "toolu_policy_bash",
+            },
+        ),
+        ("function_call_output", {"call_id": "toolu_policy_bash", "output": "listed"}),
+    ):
+        await _post_external_conversation_item(
+            client,
+            session_id,
+            item_type,
+            item_data,
+            source_id=f"src_{item_type}_policy_bash",
+            response_id="resp_policy_bash",
+        )
+    done, _pending = await asyncio.wait({hook}, timeout=budget(5.0))
+    if hook not in done:
+        hook.cancel()
+        raise AssertionError("the policy approval kept Claude's own prompt parked")
+    response = hook.result()
+    assert response.status_code == 200
+    assert response.headers.get("X-Omnigent-Elicitation-Resolved-Elsewhere") == "1"
+    capture_task.cancel()
+
+
+@pytest.mark.parametrize(
+    ("command_length", "twin_cleared"),
+    [(16, False), (70 * 1024, True)],
+    ids=["small-input-keeps-twin", "oversized-input-records-no-credit"],
+)
+async def test_web_answer_credit_covers_only_inputs_within_the_size_cap(
+    client: httpx.AsyncClient, command_length: int, twin_cleared: bool
+) -> None:
+    """
+    Only a prompt within the size cap gets a web-answer credit.
+
+    With two identical Bash prompts parked, the web-answered one's result is
+    absorbed by its credit, so the twin stays parked. An oversized input gets
+    no credit and falls back to identity matching, which clears the twin.
+    """
+    agent = await create_test_agent(client, "test-web-answer-credit-size-cap")
+    session_id = await _create_session(client, agent["id"])
+    captured: list[dict[str, Any]] = []
+    capture_task = asyncio.create_task(_subscribe_into(session_id, captured))
+    await asyncio.sleep(0.05)
+    tool_input = {"command": "echo " + "x" * command_length}
+    payload = {**await _claude_permission_payload("Bash"), "tool_input": tool_input}
+    hook_one = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    elicitation_one = (
+        await _wait_for_event(
+            captured,
+            lambda e: e.get("type") == "response.elicitation_request",
+        )
+    )["elicitation_id"]
+    hook_two = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    elicitation_two = (
+        await _wait_for_event(
+            captured,
+            lambda e: (
+                e.get("type") == "response.elicitation_request"
+                and e.get("elicitation_id") != elicitation_one
+            ),
+        )
+    )["elicitation_id"]
+    verdict = await _post_approval(client, session_id, elicitation_one, "accept")
+    assert verdict.status_code == 202, verdict.text
+    await asyncio.wait_for(hook_one, timeout=budget(5.0))
+
+    for item_type, item_data in (
+        (
+            "function_call",
+            {
+                "agent": "Claude",
+                "name": "Bash",
+                "arguments": json.dumps(tool_input, separators=(",", ":")),
+                "call_id": "toolu_answered_bash",
+            },
+        ),
+        ("function_call_output", {"call_id": "toolu_answered_bash", "output": "done"}),
+    ):
+        await _post_external_conversation_item(
+            client,
+            session_id,
+            item_type,
+            item_data,
+            source_id=f"src_{item_type}_answered_bash",
+            response_id="resp_answered_bash",
+        )
+    if twin_cleared:
+        response = await asyncio.wait_for(hook_two, timeout=budget(5.0))
+        assert response.headers.get("X-Omnigent-Elicitation-Resolved-Elsewhere") == "1"
+    else:
+        # The twin must stay parked through this window; there is no condition to poll for.
+        await asyncio.sleep(0.3)  # custom-lint: disable=sleep-then-assert -- negative wait window
+        assert not hook_two.done(), "the web-answered prompt's result cleared its twin"
+        verdict = await _post_approval(client, session_id, elicitation_two, "accept")
+        assert verdict.status_code == 202, verdict.text
+        await asyncio.wait_for(hook_two, timeout=budget(5.0))
     capture_task.cancel()
 
 

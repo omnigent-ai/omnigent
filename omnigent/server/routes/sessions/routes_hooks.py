@@ -883,6 +883,8 @@ def register_hooks_routes(
             question_source="claude-native"
             if is_claude and tool_name == "AskUserQuestion"
             else None,
+            # This settles the agent's own permission gate; ``json()`` cached the body.
+            permission_gate_body_bytes=len(await request.body()),
         )
         if config_edit and result is not None and elicitation_id is not None:
             _forget_config_edit_card_deadline(session_id, elicitation_id)

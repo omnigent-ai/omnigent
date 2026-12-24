@@ -910,12 +910,15 @@ class _MirroredToolCall:
         ``"conv_abc123"``.
     :param answered: ``True`` once the call's ``function_call_output`` has
         been seen, so a repeated result cannot resolve a prompt again.
+    :param arguments_length: Length of the call's JSON ``arguments`` string, e.g.
+        ``18``, so a large input is recognised without encoding it again.
     """
 
     tool_name: str
     tool_input: dict[str, Any]
     session_id: str = ""
     answered: bool = False
+    arguments_length: int = 0
 
 
 # Workspace-scoped: a native call_id can be derived from the conversation id
@@ -933,6 +936,13 @@ _WEB_ANSWER_CREDIT_TTL_S = 600.0
 
 # Most credits kept per session and tool; the oldest is dropped first.
 _WEB_ANSWER_CREDITS_PER_TOOL = 16
+
+# Largest permission hook body whose web verdict records a credit, so digests stay
+# small on the event loop. Larger prompts keep plain identity matching only.
+_WEB_ANSWER_CREDIT_MAX_INPUT_BYTES = 64 * 1024
+
+# Mirrored arguments are ASCII-escaped JSON: up to 3 characters per UTF-8 byte.
+_ESCAPED_ARGUMENTS_GROWTH = 3
 
 
 @dataclass(frozen=True)

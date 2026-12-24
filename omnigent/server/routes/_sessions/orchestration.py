@@ -265,6 +265,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _CLAUDE_NATIVE_WRAPPER_LABEL_VALUE,
     _CODEX_NATIVE_MODEL,
     _CURSOR_NATIVE_WRAPPER_LABEL_VALUE,
+    _ESCAPED_ARGUMENTS_GROWTH,
     _EXTERNAL_SESSION_STATUS_TYPE,
     _FENCE_EXEMPT_EVENT_TYPES,
     _LAST_CONTEXT_TOKENS_LABEL_KEY,
@@ -280,6 +281,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _TERMINAL_RESPONSE_EVENT_TYPES,
     _TURN_ACTOR_LABEL,
     _TURN_LEVEL_CAP_LABEL,
+    _WEB_ANSWER_CREDIT_MAX_INPUT_BYTES,
     _WEB_ANSWER_CREDIT_TTL_S,
     _WEB_ANSWER_CREDITS_PER_TOOL,
     _deferred_elicitation_clear_tasks,
@@ -642,6 +644,7 @@ async def _publish_and_wait_for_harness_elicitation(
     tool_input: dict[str, Any] | None = None,
     effects: _HarnessElicitationEffects | None = None,
     question_source: str | None = None,
+    permission_gate_body_bytes: int | None = None,
 ) -> ElicitationResult | None:
     """
     Publish one harness-originated elicitation and wait for web verdict.
@@ -688,6 +691,12 @@ async def _publish_and_wait_for_harness_elicitation(
     :param effects: Where the caller records how it handled the verdict, so a
         joined retry answers only after that. ``None`` lets joined retries
         answer when the wait ends.
+    :param permission_gate_body_bytes: Byte length of the hook body, e.g.
+        ``412``, passed only by the route settling the native agent's own
+        permission or question gate. Its web verdict then records a
+        web-answer credit (see :func:`_record_web_answer_credit`). ``None``,
+        as from a policy ASK gate that leaves the agent's own gate to ask,
+        records none.
     :returns: Web verdict, or ``None`` on terminal-side resolution,
         timeout, or disconnect.
     """
@@ -785,8 +794,10 @@ async def _publish_and_wait_for_harness_elicitation(
             verdict = future.result()
             settled_action = getattr(verdict, "action", None)
             parked.verdict = verdict
-            if tool_name is not None:
-                _record_web_answer_credit(session_id, tool_name, tool_input)
+            if tool_name is not None and permission_gate_body_bytes is not None:
+                _record_web_answer_credit(
+                    session_id, tool_name, tool_input, permission_gate_body_bytes
+                )
             return verdict
         settled = parked.resolved_elsewhere.is_set()
         if settled:
@@ -5736,15 +5747,21 @@ def _tool_input_digest(tool_input: dict[str, Any] | None) -> str:
 
 
 def _record_web_answer_credit(
-    session_id: str, tool_name: str, tool_input: dict[str, Any] | None
+    session_id: str, tool_name: str, tool_input: dict[str, Any] | None, body_bytes: int
 ) -> None:
     """
     Record that a web verdict settled a prompt whose tool result is still to come.
 
+    A body over ``_WEB_ANSWER_CREDIT_MAX_INPUT_BYTES`` records nothing, so its
+    input is never encoded here.
+
     :param session_id: Session the prompt belongs to, e.g. ``"conv_abc123"``.
     :param tool_name: Gated tool name, e.g. ``"Bash"``.
     :param tool_input: Gated tool input, or ``None`` when the prompt had none.
+    :param body_bytes: Byte length of the hook body carrying the input, e.g. ``412``.
     """
+    if body_bytes > _WEB_ANSWER_CREDIT_MAX_INPUT_BYTES:
+        return
     live = _unexpired_web_answer_credits(session_id, tool_name)
     credit = _WebAnswerCredit(
         tool_input_digest=_tool_input_digest(tool_input), recorded_at=_web_answer_clock()
@@ -5762,6 +5779,12 @@ def _consume_web_answer_credit(session_id: str, identity: _MirroredToolCall) -> 
     :returns: ``True`` when a credit was spent, so the result clears nothing.
     """
     live = _unexpired_web_answer_credits(session_id, identity.tool_name)
+    if not live:
+        return False
+    # Too large to have recorded a credit, so skip encoding it.
+    max_arguments_length = _WEB_ANSWER_CREDIT_MAX_INPUT_BYTES * _ESCAPED_ARGUMENTS_GROWTH
+    if identity.arguments_length > max_arguments_length:
+        return False
     digest = _tool_input_digest(identity.tool_input)
     for index, credit in enumerate(live):
         if credit.tool_input_digest == digest:
@@ -5793,6 +5816,7 @@ def _mirrored_tool_call(data: FunctionCallData, session_id: str) -> _MirroredToo
         tool_name=data.name,
         tool_input=parsed if isinstance(parsed, dict) else {},
         session_id=session_id,
+        arguments_length=len(data.arguments) if data.arguments else 0,
     )
 
 

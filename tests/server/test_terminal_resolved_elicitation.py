@@ -478,7 +478,9 @@ def test_web_answer_credits_are_capped_per_tool_dropping_the_oldest() -> None:
     """
     session = "conv_credit_cap"
     for index in range(17):
-        orchestration._record_web_answer_credit(session, "Bash", {"command": f"cmd {index}"})
+        orchestration._record_web_answer_credit(
+            session, "Bash", {"command": f"cmd {index}"}, body_bytes=64
+        )
 
     oldest = _MirroredToolCall(
         tool_name="Bash", tool_input={"command": "cmd 0"}, session_id=session
