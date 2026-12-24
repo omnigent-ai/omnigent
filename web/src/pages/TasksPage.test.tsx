@@ -1,6 +1,7 @@
 // Tests for /tasks: lists, filters, gallery tabs, and row actions.
 // Scheduled-task hooks are mocked; the creation dialog exposes its seed props and close action.
 
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -223,25 +224,29 @@ function renderPage(
   info: typeof SERVER_INFO_OFFLINE_FALLBACK = TRIGGER_INFO,
 ) {
   return render(
-    <CapabilitiesProvider info={info}>
-      <TooltipProvider>
-        <MemoryRouter initialEntries={[`${basename}${path}`]}>
-          <RoutingProvider value={basenamedRouting(basename)}>
-            <Routes>
-              <Route path={`${basename}/tasks`} element={<TasksPage />} />
-              <Route
-                path={`${basename}/tasks/templates`}
-                element={<TasksPage key="templates" templatesOnly />}
-              />
-              <Route
-                path={`${basename}/tasks/:taskId`}
-                element={<div data-testid="task-detail-route" />}
-              />
-            </Routes>
-          </RoutingProvider>
-        </MemoryRouter>
-      </TooltipProvider>
-    </CapabilitiesProvider>,
+    <QueryClientProvider
+      client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+    >
+      <CapabilitiesProvider info={info}>
+        <TooltipProvider>
+          <MemoryRouter initialEntries={[`${basename}${path}`]}>
+            <RoutingProvider value={basenamedRouting(basename)}>
+              <Routes>
+                <Route path={`${basename}/tasks`} element={<TasksPage />} />
+                <Route
+                  path={`${basename}/tasks/templates`}
+                  element={<TasksPage key="templates" templatesOnly />}
+                />
+                <Route
+                  path={`${basename}/tasks/:taskId`}
+                  element={<div data-testid="task-detail-route" />}
+                />
+              </Routes>
+            </RoutingProvider>
+          </MemoryRouter>
+        </TooltipProvider>
+      </CapabilitiesProvider>
+    </QueryClientProvider>,
   );
 }
 
@@ -254,11 +259,15 @@ describe("TasksPage list", () => {
     vi.mocked(useViewerId).mockReturnValue("alice");
     setTasks([]);
     render(
-      <MemoryRouter>
-        <CapabilitiesProvider info={SERVER_INFO_OFFLINE_FALLBACK}>
-          <TasksPage />
-        </CapabilitiesProvider>
-      </MemoryRouter>,
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <MemoryRouter>
+          <CapabilitiesProvider info={SERVER_INFO_OFFLINE_FALLBACK}>
+            <TasksPage />
+          </CapabilitiesProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
     );
     fireEvent.click(screen.getByRole("button", { name: "Maybe later" }));
     await waitFor(() => expect(screen.getByTestId("new-task-button")).toHaveFocus());
@@ -276,12 +285,15 @@ describe("TasksPage list", () => {
 
   it("waits for the first task load and keeps the guide's step through a failed refetch", () => {
     vi.mocked(useViewerId).mockReturnValue("alice");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const content = () => (
-      <MemoryRouter>
-        <CapabilitiesProvider info={SERVER_INFO_OFFLINE_FALLBACK}>
-          <TasksPage />
-        </CapabilitiesProvider>
-      </MemoryRouter>
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <CapabilitiesProvider info={SERVER_INFO_OFFLINE_FALLBACK}>
+            <TasksPage />
+          </CapabilitiesProvider>
+        </MemoryRouter>
+      </QueryClientProvider>
     );
     setTasks(undefined, { isLoading: true });
     const view = render(content());

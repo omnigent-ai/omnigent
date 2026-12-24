@@ -4418,7 +4418,7 @@ it.each(WATCHER_PROVIDERS)(
       ),
     ).toBeVisible();
     expect(screen.queryByRole("dialog", { name: "Connections · Slack channels" })).toBeNull();
-    expect(screen.getByLabelText("Connection route").textContent).toBe("");
+    await waitFor(() => expect(screen.getByLabelText("Connection route").textContent).toBe(""));
   },
 );
 
