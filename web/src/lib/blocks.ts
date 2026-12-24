@@ -277,6 +277,7 @@ export interface ToolResultBlock {
   callId: string;
   agentName: string;
   output: string;
+  cancelled?: boolean;
 }
 
 /** A provider-native tool output (web_search, mcp, etc.). */

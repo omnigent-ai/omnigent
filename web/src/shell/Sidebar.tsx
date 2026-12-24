@@ -7,6 +7,7 @@ import {
 } from "@/lib/nestedSessionDrafts";
 import {
   EVERY_SESSION_FAMILY_COLLAPSED,
+  continuesSessionFamily,
   heldFolderRows,
   orderSessionFamilies,
   isIndentedSibling,
@@ -599,6 +600,7 @@ const EnclosingProjectFolderContext = createContext<{
   id: string | null;
   name: string;
   factory: boolean;
+  shared: boolean;
   rolesBySessionId: ReadonlyMap<string, ProjectIdentity>;
 } | null>(null);
 // Row-invariant values resolved once at the list owner and shared, so a row
@@ -2514,6 +2516,8 @@ function ProjectFolder({
     query.fetchNextPage,
     expanded ? conversations.findIndex((c) => c.id === activeConversationId) : -1,
     isListed,
+    query.data?.pages.length,
+    continuesSessionFamily,
   );
   const visibleCount = display.rows.length;
   // The project-scoped composer lists a ghost row at the top of the folder, as a
@@ -2546,11 +2550,13 @@ function ProjectFolder({
   const growFrom = useRef<{ height: number; count: number } | null>(null);
   useLayoutEffect(() => {
     const from = growFrom.current;
-    growFrom.current = null;
     if (from && listRef.current && listRef.current.childElementCount > from.count) {
+      growFrom.current = null;
       slideOpenAppendedRows(listRef.current, from.height, from.count);
+    } else if (!display.isLoadingMore) {
+      growFrom.current = null;
     }
-  }, [visibleCount]);
+  }, [visibleCount, display.isLoadingMore]);
   const showMore = () => {
     growFrom.current = {
       height: listRef.current?.offsetHeight ?? 0,
@@ -2678,6 +2684,7 @@ function ProjectFolder({
       id: projectId,
       name,
       factory: factoryFolder,
+      shared: !!shared,
       rolesBySessionId: new Map(
         canShowRoles
           ? (roster?.data ?? []).flatMap((role) =>
@@ -2688,7 +2695,7 @@ function ProjectFolder({
           : [],
       ),
     }),
-    [projectId, name, roster, canShowRoles, factoryFolder],
+    [projectId, name, roster, canShowRoles, factoryFolder, shared],
   );
   const sessionError = shared ? sharedRows.isError : query.isError;
   const sessionFetching = shared ? sharedRows.isFetching : query.isFetching;
@@ -2737,7 +2744,7 @@ function ProjectFolder({
   } else if (display.hasMore) {
     footer = (
       <ProjectShowMoreRow
-        loading={!shared && query.isFetchingNextPage}
+        loading={display.isLoadingMore || (!shared && query.isFetchingNextPage)}
         marker={hiddenMarker}
         onShowMore={showMore}
         alignTitleWithFamilies={collapsedFamilies !== EVERY_SESSION_FAMILY_COLLAPSED}
@@ -3589,14 +3596,18 @@ function ConversationList({
     // by the `omnigent.pinned` label value (pin time, or a dragged position;
     // newest pin at the bottom), NOT by `updated_at`, so a
     // pinned session holds its slot when a new message bumps its `updated_at`.
+    // A family's members still follow the selected ordering.
     // Pins are ownership-agnostic, so the Pinned section always shows every
     // non-archived pin regardless of the My/Shared/All/Archived filter — it's
     // scoped to notArchived (not tabScoped), so an owned pin stays visible on
     // the Shared tab, a shared pin stays visible on My sessions, and the pins
     // don't vanish on the Archived tab either. (An archived session is never
     // pinned into the live sections — hence notArchived, not allWithPinned.)
+    const pinnedRows = notArchived.filter((c) => isSessionPinned(c, pinnedSet));
     const pinned = orderSessionFamilies(
-      orderByPinnedTimestamp(notArchived.filter((c) => isSessionPinned(c, pinnedSet))),
+      orderByPinnedTimestamp(pinnedRows),
+      undefined,
+      sortConversations(pinnedRows, activeOverride, frozenKeys, sortBy, customOrder),
     );
     const pinnedIdSet = new Set(pinned.map((c) => c.id));
 
@@ -3781,6 +3792,9 @@ function ConversationList({
     conversationsQuery.hasNextPage,
     conversationsQuery.fetchNextPage,
     listRows.findIndex((c) => c.id === resolvedActiveId),
+    undefined,
+    undefined,
+    continuesSessionFamily,
   );
   const sections = useMemo(() => {
     const sharedCount = Math.min(loadedSections.shared.length, displayPagination.rows.length);
@@ -7935,16 +7949,16 @@ function ConversationRowImpl({
   const trailingLayout =
     TRAILING_SLOT_LAYOUT[trailingSlotKind(sessionState, hasSessionIndicator, showUpdated)];
   const showHarness = show.includes("harness");
+  const enclosingFolder = useContext(EnclosingProjectFolderContext);
   const resolvedFactoryRole = useFactorySessionRole({
     sidebar: true,
-    cacheOnly: isFactorySessionSummary(conversation),
+    cacheOnly: isFactorySessionSummary(conversation) || enclosingFolder?.shared === true,
     sessionId: conversation.id,
     projectId: !isOwner || isFeatureEnabled(serverInfo, "factory") ? conversation.project_id : null,
     labels: conversation.labels,
   });
   // A row in its own project's folder already sits under that name; pins, other
   // groupings and runs placed in the automation folder don't.
-  const enclosingFolder = useContext(EnclosingProjectFolderContext);
   const factoryRole =
     resolvedFactoryRole ??
     (conversation.project_id === enclosingFolder?.id

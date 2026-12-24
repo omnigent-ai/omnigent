@@ -9428,7 +9428,7 @@ describe("Composer side-chat entry points", () => {
         />,
       );
 
-      fireEvent.focus(textarea());
+      act(() => textarea().focus());
       fireEvent.change(textarea(), { target: { value: "/side" } });
       expect(screen.getByTestId("slash-menu-item-side")).toBeInTheDocument();
       fireEvent.keyDown(textarea(), { key: "Enter" });
@@ -9442,6 +9442,7 @@ describe("Composer side-chat entry points", () => {
         parentId: "conv_test",
       });
       expect(sideChatComposers[sideChatToOpen!.childId]).toMatchObject({ autoFocus: true });
+      expect(textarea()).not.toHaveFocus();
       expect(textarea()).toHaveValue("");
       expect(onSend).not.toHaveBeenCalled();
       expect(createSideChat).not.toHaveBeenCalled();
@@ -9467,6 +9468,46 @@ describe("Composer side-chat entry points", () => {
     expect(textarea()).toHaveValue("");
     expect(onSend).not.toHaveBeenCalled();
     expect(createSideChat).not.toHaveBeenCalled();
+  });
+
+  it("moves focus from the composer to the side chat a /side question opens", async () => {
+    composerSessionSnapshot.sideChatAllowed = true;
+    vi.spyOn(sessionsApi, "createSideChat").mockResolvedValue({ childSessionId: "conv_side" });
+    renderWithTooltips(<Composer {...composerProps({ permissionLevel: 4 })} />);
+    act(() => textarea().focus());
+
+    fireEvent.change(textarea(), { target: { value: "/side why this one?" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    await waitFor(() => expect(useChatStore.getState().sideChatToOpen).not.toBeNull());
+
+    expect(useChatStore.getState().sideChatComposers.conv_side).toMatchObject({ autoFocus: true });
+    expect(textarea()).not.toHaveFocus();
+    expect(textarea()).toHaveValue("");
+  });
+
+  it("keeps focus in the composer when the user types while a /side question opens", async () => {
+    composerSessionSnapshot.sideChatAllowed = true;
+    let finishCreate = () => {};
+    vi.spyOn(sessionsApi, "createSideChat").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finishCreate = () => resolve({ childSessionId: "conv_side" });
+        }),
+    );
+    renderWithTooltips(<Composer {...composerProps({ permissionLevel: 4 })} />);
+    act(() => textarea().focus());
+
+    fireEvent.change(textarea(), { target: { value: "/side why this one?" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    fireEvent.change(textarea(), { target: { value: "A new thought" } });
+    await act(async () => finishCreate());
+
+    expect(useChatStore.getState().sideChatToOpen).toEqual({
+      childId: "conv_side",
+      parentId: "conv_test",
+    });
+    expect(useChatStore.getState().sideChatComposers.conv_side).toBeUndefined();
+    expect(textarea()).toHaveFocus();
   });
 
   it.each(["slash menu", "add menu"])(
@@ -10601,11 +10642,13 @@ describe("Composer Factory question tray", () => {
     expect(screen.getByTestId("composer-subagent-tray").querySelector(".truncate")).not.toBeNull();
   });
 
-  it("pre-fills the suggested answer, marked, without saving it as a draft", () => {
+  it("pre-fills the suggested answer as normal editable text without saving it as a draft", () => {
     const props = renderLead();
     expect(textarea()).toHaveValue("Billing");
     expect(suggestionNote()).toBeVisible();
-    expect(composerCard()).toHaveClass(COMPOSER_SUGGESTION_TEXT_CLASS);
+    expect(composerCard()).toHaveClass("[&_.composer-input-text]:text-foreground");
+    expect(textarea()).toBeEnabled();
+    expect(textarea()).not.toHaveAttribute("readonly");
     expect(getSessionDraft("conv_test")).toBeUndefined();
 
     // Enter sends it as it is.

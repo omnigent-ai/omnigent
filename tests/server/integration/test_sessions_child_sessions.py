@@ -2098,6 +2098,7 @@ async def test_native_subagent_message_uses_native_terminal_forward(
                 "content": [{"type": "input_text", "text": "build the patch"}],
                 "model": expected_model,
                 "harness": harness,
+                "factory_role_automation": False,
                 "agent_id": parent["agent_id"],
                 "agent_revision": parent_agent.bundle_location,
                 # The server's live host-Chrome and chrome_browser answers (off here).
@@ -2521,6 +2522,60 @@ async def test_fork_of_a_closed_codex_side_chat_accepts_messages(
     assert sent.json()["error"]["code"] == "runner_unavailable"
     child_after = (await client.get(f"/v1/sessions/{child_id}")).json()
     assert child_after["labels"][CLOSED_LABEL_KEY] == CLOSED_LABEL_VALUE
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        [{"type": "input_image", "image_url": "data:image/png;base64,AAAA"}],
+        [
+            {"type": "input_text", "text": "Look at this"},
+            {"type": "input_file", "file_id": "file_missing"},
+        ],
+    ],
+    ids=["image-only", "text-and-file"],
+)
+async def test_codex_side_chat_refuses_attachments_before_any_side_effect(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    content: list[dict[str, Any]],
+) -> None:
+    """A Codex side chat takes text only, so an attachment is refused untouched."""
+    parent = await _create_parent_session(client, agent_name="side-attachment")
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(parent["id"], {"omnigent.wrapper": "codex-native-ui"})
+    store.set_runner_id(parent["id"], "runner_parent")
+    created = await client.post(
+        f"/v1/sessions/{parent['id']}/events",
+        json={
+            "type": "external_codex_subagent_start",
+            "data": {"thread_id": "thread-side", "agent_nickname": "Side chat"},
+        },
+    )
+    assert created.status_code == 202, created.text
+    child_id = created.json()["child_session_id"]
+    items_before = store.list_items(child_id).data
+    runner_lookup = AsyncMock(return_value=None)
+    monkeypatch.setattr(sessions_module, "_get_runner_client", runner_lookup)
+    monkeypatch.setattr(routes_events_module, "_get_runner_client", runner_lookup)
+    resume = AsyncMock()
+    monkeypatch.setattr(routes_events_module, "_resume_codex_side_chat", resume)
+
+    sent = await client.post(
+        f"/v1/sessions/{child_id}/events",
+        json={"type": "message", "data": {"role": "user", "content": content}},
+    )
+
+    assert sent.status_code == 400, sent.text
+    error = sent.json()["error"]
+    assert error["code"] == "invalid_input"
+    assert (
+        error["message"] == "Codex side chats take text only. Remove the attachment and try again."
+    )
+    assert store.list_items(child_id).data == items_before
+    resume.assert_not_awaited()
+    runner_lookup.assert_not_awaited()
 
 
 async def test_subagent_idle_forward_recovers_via_parent_when_child_runner_stale(
