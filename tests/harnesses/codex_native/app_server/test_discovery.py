@@ -21,7 +21,6 @@ from omnigent.harnesses.codex_native.app_server import (
     _model_discovery_cache,
     discover_codex_model_options,
 )
-from omnigent.process_logging import data_dir
 from tests.harnesses.codex_native.app_server._support import (
     _disable_codex_startup_rpc,
     _test_app_server,
@@ -214,6 +213,7 @@ async def test_probe_codex_model_options_uses_launch_config_and_marks_default(
     """
     from omnigent.harnesses.codex_native import app_server as codex_native_app_server
 
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
     monkeypatch.setattr(
         codex_native_app_server,
@@ -323,7 +323,7 @@ async def test_probe_codex_model_options_uses_launch_config_and_marks_default(
     env = captured["env"]
     assert isinstance(env, dict)
     assert env["DATABRICKS_HOST"] == "https://ws.example"
-    assert str(data_dir() / "cache" / "codex-model-probe") in env["CODEX_HOME"]
+    assert Path(env["CODEX_HOME"]).parent == tmp_path / "data" / "cache" / "codex-model-probe"
     assert Path(env["CODEX_HOME"]).is_dir()
 
 

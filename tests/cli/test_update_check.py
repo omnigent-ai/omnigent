@@ -144,7 +144,7 @@ def test_read_cache_returns_none_when_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``_read_cache`` returns None when the cache file does not exist."""
-    monkeypatch.setattr("omnigent.update_check._cache_file", lambda: tmp_path / "nope.json")
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
     assert _read_cache() is None
 
 
@@ -152,9 +152,9 @@ def test_read_cache_returns_none_on_corrupt_json(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``_read_cache`` returns None when the cache file is not valid JSON."""
-    cache_file = tmp_path / "bad.json"
+    cache_file = tmp_path / ".update_check.json"
     cache_file.write_text("not json at all")
-    monkeypatch.setattr("omnigent.update_check._cache_file", lambda: cache_file)
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
     assert _read_cache() is None
 
 
@@ -162,20 +162,20 @@ def test_read_cache_returns_none_on_missing_keys(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``_read_cache`` returns None when required keys are absent."""
-    cache_file = tmp_path / "partial.json"
+    cache_file = tmp_path / ".update_check.json"
     cache_file.write_text(json.dumps({"last_check_epoch": 1.0}))
-    monkeypatch.setattr("omnigent.update_check._cache_file", lambda: cache_file)
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
     assert _read_cache() is None
 
 
 def test_write_then_read_cache_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Write + read roundtrip preserves values."""
     cache_file = tmp_path / ".update_check.json"
-    monkeypatch.setattr("omnigent.update_check._cache_dir", lambda: tmp_path)
-    monkeypatch.setattr("omnigent.update_check._cache_file", lambda: cache_file)
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
 
     entry = _CacheEntry(last_check_epoch=1716100000.0, commits_behind=5, head_sha="abc123")
     _write_cache(entry)
+    assert cache_file.is_file()
 
     result = _read_cache()
     assert result is not None
@@ -346,9 +346,7 @@ def test_fresh_cache_shows_notice(
 ) -> None:
     """Prints notice when cache is fresh and ``commits_behind > 0``."""
     monkeypatch.delenv("OMNIGENT_NO_UPDATE_CHECK", raising=False)
-    cache_file = tmp_path / ".update_check.json"
-    monkeypatch.setattr("omnigent.update_check._cache_dir", lambda: tmp_path)
-    monkeypatch.setattr("omnigent.update_check._cache_file", lambda: cache_file)
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
 
     # Write a fresh cache entry with commits_behind=3.
     entry = _CacheEntry(last_check_epoch=time.time(), commits_behind=3)
@@ -369,9 +367,7 @@ def test_fresh_cache_clears_after_pull(
 ) -> None:
     """Notice disappears when HEAD moves (user ran ``git pull``)."""
     monkeypatch.delenv("OMNIGENT_NO_UPDATE_CHECK", raising=False)
-    cache_file = tmp_path / ".update_check.json"
-    monkeypatch.setattr("omnigent.update_check._cache_dir", lambda: tmp_path)
-    monkeypatch.setattr("omnigent.update_check._cache_file", lambda: cache_file)
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
 
     # Cache says 3 behind, recorded at old HEAD sha.
     entry = _CacheEntry(
@@ -406,9 +402,7 @@ def test_fresh_cache_no_notice_when_up_to_date(
 ) -> None:
     """No notice when cache is fresh and ``commits_behind == 0``."""
     monkeypatch.delenv("OMNIGENT_NO_UPDATE_CHECK", raising=False)
-    cache_file = tmp_path / ".update_check.json"
-    monkeypatch.setattr("omnigent.update_check._cache_dir", lambda: tmp_path)
-    monkeypatch.setattr("omnigent.update_check._cache_file", lambda: cache_file)
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
 
     entry = _CacheEntry(last_check_epoch=time.time(), commits_behind=0)
     _write_cache(entry)
@@ -426,9 +420,7 @@ def test_stale_cache_triggers_check(
 ) -> None:
     """Stale cache triggers a fresh check; notice printed if behind."""
     monkeypatch.delenv("OMNIGENT_NO_UPDATE_CHECK", raising=False)
-    cache_file = tmp_path / ".update_check.json"
-    monkeypatch.setattr("omnigent.update_check._cache_dir", lambda: tmp_path)
-    monkeypatch.setattr("omnigent.update_check._cache_file", lambda: cache_file)
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
 
     # Write a stale cache.
     old_entry = _CacheEntry(
@@ -468,9 +460,7 @@ def test_check_failure_caches_zero(
 ) -> None:
     """When git check fails, caches ``commits_behind=0`` to avoid retry storm."""
     monkeypatch.delenv("OMNIGENT_NO_UPDATE_CHECK", raising=False)
-    cache_file = tmp_path / ".update_check.json"
-    monkeypatch.setattr("omnigent.update_check._cache_dir", lambda: tmp_path)
-    monkeypatch.setattr("omnigent.update_check._cache_file", lambda: cache_file)
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
 
     with (
         patch("omnigent.update_check._find_repo_root", return_value=tmp_path),
@@ -983,10 +973,7 @@ def test_pip_upgrade_suggestions_use_running_interpreter(
 
 def _point_cache_at(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Redirect the update-check cache at the per-test tmp dir."""
-    monkeypatch.setattr("omnigent.update_check._cache_dir", lambda: tmp_path)
-    monkeypatch.setattr(
-        "omnigent.update_check._cache_file", lambda: tmp_path / ".update_check.json"
-    )
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
 
 
 def test_wheel_check_no_nag_when_up_to_date(
@@ -2154,7 +2141,7 @@ def test_legacy_cache_without_kind_field_defaults_to_clone(
             }
         )
     )
-    monkeypatch.setattr("omnigent.update_check._cache_file", lambda: cache_file)
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
 
     entry = _read_cache()
     assert entry is not None
