@@ -11,6 +11,7 @@ from sqlalchemy import event, select
 
 from omnigent.db.db_models import SqlConversation, SqlConversationMetadata
 from omnigent.entities import Conversation
+from omnigent.runtime.policies import builder
 from omnigent.stores.conversation_store import SpawnTreeUsage
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests._helpers.statements import recorded_statements
@@ -27,12 +28,12 @@ def _store(tmp_path: Path, split: bool) -> SqlAlchemyConversationStore:
 _SPLIT = pytest.mark.parametrize("split", [False, True], ids=["one-database", "split-database"])
 
 
-def test_split_usage_page_reads_at_most_500_metadata_keys_per_query(tmp_path: Path) -> None:
+def test_split_usage_page_statement_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store = _store(tmp_path, split=True)
     root = store.create_conversation()
     child = store.create_conversation(kind="sub_agent", parent_conversation_id=root.id)
     store.set_session_usage(child.id, {"total_cost_usd": 1})
-    extra_ids = [f"{index:032x}" for index in range(1, 501)]
+    extra_ids = [f"{index:032x}" for index in range(1, 2000)]
     for engine, table in (
         (store._conv_engine, SqlConversation.__table__),
         (store._engine, SqlConversationMetadata.__table__),
@@ -43,15 +44,23 @@ def test_split_usage_page_reads_at_most_500_metadata_keys_per_query(tmp_path: Pa
             )
             connection.execute(table.insert(), [dict(member, id=cid) for cid in extra_ids])
 
-    with recorded_statements(engines=[store._engine]) as statements:
-        page = store.list_spawn_tree_usage_page(root.id, limit=2001)
+    class FullRowsStore(SqlAlchemyConversationStore):
+        pass
 
-    assert page is not None and not page.has_more
-    assert {row.id for row in page.data} == {root.id, child.id, *extra_ids}
-    assert sum(row.session_usage.get("total_cost_usd", 0) for row in page.data) == 501
+    full_rows = FullRowsStore(
+        f"sqlite:///{tmp_path / 'metadata.db'}", f"sqlite:///{tmp_path / 'conversations.db'}"
+    )
+    monkeypatch.setattr(builder, "_SUBTREE_USAGE_PAGE_SIZE", 2001)
+    counts = []
+    for reader in (full_rows, store):
+        with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+            usage = builder.load_session_usage(root.id, reader, root_conversation_id=root.id)
+        assert usage["total_cost_usd"] == 2000
+        counts.append(len([sql for sql in statements if not sql.startswith("PRAGMA")]))
+    assert counts == [3, 2]
     metadata_reads = [sql for sql in statements if "conversation_metadata.id IN (" in sql]
-    # The first parameter scopes each lookup to the workspace.
-    assert [sql.count("?") - 1 for sql in metadata_reads] == [500, 2]
+    # The first parameter scopes the lookup to the workspace.
+    assert [sql.count("?") - 1 for sql in metadata_reads] == [2001]
 
 
 def _tree(store: SqlAlchemyConversationStore) -> dict[str, Any]:

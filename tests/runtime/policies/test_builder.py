@@ -2567,11 +2567,11 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
         def __getattr__(self, name: str):
             return getattr(self._inner, name)
 
-    # A switch is caught by the paged-tree guard. A delete restarts the walk
-    # when it invalidates the cursor; otherwise the confirming read catches it.
+    # The light policy read confirms a missing child after the walk ("moved").
+    # The full-row read restarts on a deleted cursor and observes it "disappeared".
     expected = (
         "moved while its spawn tree"
-        if mutation == "switch" or (read == "light" and id_order == "child-last")
+        if mutation == "switch" or read == "light"
         else "disappeared while building its policy engine"
     )
     original_page_size = builder_mod._SUBTREE_USAGE_PAGE_SIZE
