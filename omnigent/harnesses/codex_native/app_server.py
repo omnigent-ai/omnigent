@@ -2548,6 +2548,11 @@ class ProfileListingOutcome:
     fallback_ids: tuple[str, ...] = ()
 
 
+#: The last failed listing per profile store key, so a launch that joined another
+#: launch's probe learns of the failure. A probe clears it when it starts.
+_failed_profile_listings: dict[str, DatabricksCodexModelListing] = {}
+
+
 def _fallback_launch_models(model_ids: tuple[str, ...]) -> CodexLaunchModels | None:
     """Models served from a cached copy after a failed listing, or ``None`` when it has none."""
     if not model_ids:
@@ -2584,9 +2589,11 @@ async def _profile_codex_launch_models(
     def _probe_for(carry_fallback: bool) -> Callable[[], Awaitable[list[_JsonObject] | None]]:
         # Only a miss can carry the fallback; a refresh or reload keeps the stored list.
         async def _probe() -> list[_JsonObject] | None:
+            _failed_profile_listings.pop(fingerprint, None)
             listing = await asyncio.to_thread(_databricks_servable_codex_models, host, profile)
             outcome.listed = True
             if listing.failed:
+                _failed_profile_listings[fingerprint] = listing
                 outcome.failed = True
                 outcome.fallback_ids = listing.ids
                 if carry_fallback:
@@ -2602,6 +2609,12 @@ async def _profile_codex_launch_models(
         )
         if rows is not None:
             return CodexLaunchModels(rows=rows, stale=False)
+        joined_failure = _failed_profile_listings.get(fingerprint)
+        if not outcome.listed and joined_failure is not None:
+            # This launch joined another launch's probe; its failure stands for both.
+            outcome.listed = True
+            outcome.failed = True
+            outcome.fallback_ids = joined_failure.ids
         return _fallback_launch_models(outcome.fallback_ids) if outcome.failed else None
     # Read staleness and presence before ensure_catalog can start a background refresh.
     stale = await asyncio.to_thread(

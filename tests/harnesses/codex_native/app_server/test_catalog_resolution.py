@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -14,6 +16,7 @@ import pytest
 from omnigent.harnesses.codex_native.app_server import (
     CodexLaunchModels,
     NativeCodexLaunch,
+    ProfileListingOutcome,
     build_codex_native_server,
     codex_launch_models,
     codex_profile_servable_models,
@@ -115,10 +118,14 @@ class _Workspace:
         self.served: tuple[str, ...] = ("system.ai.gpt-5-6-sol", "system.ai.gpt-5-5")
         self.failing = False
         self.requests: list[httpx.Request] = []
+        # When set, each listing waits for it, holding the probe in flight.
+        self.release: threading.Event | None = None
 
     def answer(self, request: httpx.Request) -> httpx.Response:
         """Record one listing request and answer it with ``served`` or a server error."""
         self.requests.append(request)
+        if self.release is not None:
+            self.release.wait(timeout=5)
         if self.failing:
             return httpx.Response(500, json={"error_code": "INTERNAL_ERROR"})
         services = [
@@ -298,6 +305,40 @@ async def test_failed_profile_listing_is_not_stored_so_the_next_launch_lists_aga
     assert live is not None
     assert (live.rows, live.cached_fallback) == (_LIVE_ROWS, False)
     assert len(workspace.requests) == 2
+
+
+async def test_launch_that_joins_a_failed_stale_refresh_gets_its_failure(
+    workspace: _Workspace,
+) -> None:
+    """A launch that joins a failed refresh gets its failure instead of listing again."""
+    fingerprint = _profile_fingerprint()
+    model_catalog_store.write_catalog(_PROFILE_STORE_HARNESS, fingerprint, _GPT_5_ROWS)
+    _age_store_entry()
+    workspace.failing = True
+    workspace.release = threading.Event()
+    launch = NativeCodexLaunch([], None, _PROFILE)
+    refreshing, joining = ProfileListingOutcome(), ProfileListingOutcome()
+
+    # The stale list serves at once and starts the refresh, held at the workspace.
+    served = await codex_launch_models(launch=launch, outcome=refreshing, host=_PROFILE_HOST)
+    assert served is not None and served.stale
+    await poll_until_async(lambda: len(workspace.requests) == 1)
+    joined = asyncio.create_task(
+        codex_launch_models(launch=launch, reload=True, outcome=joining, host=_PROFILE_HOST)
+    )
+    # With the host given, the joining launch reaches the in-flight probe in one step.
+    await asyncio.sleep(0)
+    assert not joined.done() and not refreshing.listed
+    workspace.release.set()
+    models = await joined
+
+    # No cached copy exists, so both launches learn the listing failed with nothing to pin.
+    expected = ProfileListingOutcome(listed=True, failed=True, fallback_ids=())
+    assert refreshing == expected
+    assert joining == expected
+    assert models is None
+    assert len(workspace.requests) == 1
+    assert model_catalog_store.read_catalog(_PROFILE_STORE_HARNESS, fingerprint) == _GPT_5_ROWS
 
 
 async def test_profile_reload_relists_the_workspace_and_replaces_the_stored_list(
