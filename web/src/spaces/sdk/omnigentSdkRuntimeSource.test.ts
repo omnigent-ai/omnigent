@@ -1108,15 +1108,18 @@ describe("omnigent SDK runtime", () => {
       client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
       answerEveryList([]);
       await vi.advanceTimersByTimeAsync(0);
+      const readsBefore = listsOf("cards").length;
 
-      // A create notice starts a read, which is still in flight when the record is deleted.
+      // A create notice starts a read once the spacing allows, still in flight when the record is deleted.
       await pushEvent({
         event: "space.changes",
         changed: ["cards"],
         resync: false,
         entries: { cards: [{ id: "a", version: "1", deleted: false }] },
       });
+      await vi.advanceTimersByTimeAsync(RELIST_SPACING_MS);
       const inFlight = listsOf("cards").length;
+      expect(inFlight).toBe(readsBefore + 1);
       await pushEvent({
         event: "space.changes",
         changed: ["cards"],
@@ -1125,9 +1128,12 @@ describe("omnigent SDK runtime", () => {
       });
       expect(listsOf("cards")).toHaveLength(inFlight);
 
-      // The stale read lands with the record; the deletion must still be read back.
+      // The stale read lands with the record; the deletion must still be read back, after the spacing.
       answerEveryList([{ id: "a", value: {}, version: "1" }]);
       await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots.at(-1)?.items.map((item) => item.id)).toEqual(["a"]);
+      await vi.advanceTimersByTimeAsync(RELIST_SPACING_MS);
+      expect(listsOf("cards")).toHaveLength(inFlight + 1);
       answerEveryList([]);
       await vi.advanceTimersByTimeAsync(0);
       expect(snapshots.at(-1)?.items).toEqual([]);
@@ -1261,6 +1267,82 @@ describe("omnigent SDK runtime", () => {
       expect(snapshots.at(-1)?.items.map((item) => item.version)).toEqual(["2"]);
     });
 
+    it("keeps a change's held-back read when push goes live during the spacing", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerEveryList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      const readsBefore = listsOf("cards").length;
+
+      // Push drops; the periodic check that takes over reports a change right after the read.
+      await pushEvent({ event: "space.push", live: false });
+      await answerChangeCheck(hostPort, {
+        ...RESYNC_ANSWER,
+        resync: false,
+        cursor: "c1.app-1.1.0",
+        changed: ["cards"],
+      });
+      expect(listsOf("cards")).toHaveLength(readsBefore);
+
+      // Push comes back before the held read is due; that read still runs at the deadline.
+      await pushEvent({ event: "space.push", live: true });
+      await vi.advanceTimersByTimeAsync(RELIST_SPACING_MS);
+      expect(listsOf("cards")).toHaveLength(readsBefore + 1);
+    });
+
+    it("keeps a held-back read's spacing when the page hides and shows again quickly", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerEveryList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const readsBefore = listsOf("cards").length;
+
+      // A change at 1 s is held back; the page hides at 1.5 s and shows at 2 s.
+      await pushEvent({
+        event: "space.changes",
+        changed: ["cards"],
+        resync: false,
+        entries: { cards: [{ id: "a", version: "2", deleted: false }] },
+      });
+      await vi.advanceTimersByTimeAsync(500);
+      await pushEvent({ event: "ui.visibility", hidden: true });
+      await vi.advanceTimersByTimeAsync(500);
+      await pushEvent({ event: "ui.visibility", hidden: false });
+      expect(listsOf("cards")).toHaveLength(readsBefore);
+
+      // It reads at 5 s, the spacing after the first read.
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(listsOf("cards")).toHaveLength(readsBefore + 1);
+    });
+
+    it("spaces reads from when a read was sent, not from its wait for the page to show", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      const firstRead = listsOf("cards").at(-1);
+      // The page hides, and the host turns the read away until it shows again at 60 s.
+      await pushEvent({ event: "ui.visibility", hidden: true });
+      respond(hostPort, {
+        id: firstRead?.id,
+        ok: false,
+        error: { code: "UNAVAILABLE", message: "hidden" },
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      await pushEvent({ event: "ui.visibility", hidden: false });
+      answerEveryList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const readsBefore = listsOf("cards").length;
+
+      // The resent read took no time, so a change at 61 s reads 5 s after it, not 30 s.
+      await pushEvent({
+        event: "space.changes",
+        changed: ["cards"],
+        resync: false,
+        entries: { cards: [{ id: "a", version: "2", deleted: false }] },
+      });
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(listsOf("cards")).toHaveLength(readsBefore + 1);
+    });
+
     it("compares a snapshot only over the prefix each watch's own limit covers", async () => {
       await pushEvent({ event: "space.push", live: true });
       const small = [] as number[];
@@ -1286,6 +1368,8 @@ describe("omnigent SDK runtime", () => {
       await snapshotOf({
         cards: records.map((record) => ({ id: record.id, version: record.version })),
       });
+      // Past the spacing too, so a read the snapshot wrongly held back would show.
+      await vi.advanceTimersByTimeAsync(RELIST_SPACING_MS * 2);
       expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(readsBefore);
     });
   });
@@ -1773,7 +1857,8 @@ describe("omnigent SDK runtime", () => {
       });
 
       it("waits as long as a timed-out read took before it retries", async () => {
-        client.data.collection("cards").watch(() => undefined);
+        const seen: OmnigentWatchSnapshot[] = [];
+        client.data.collection("cards").watch((snapshot) => seen.push(snapshot));
         await answerChangeCheck(hostPort);
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(1);
 
@@ -1782,6 +1867,13 @@ describe("omnigent SDK runtime", () => {
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(1);
         await vi.advanceTimersByTimeAsync(1);
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "data.v1.list"),
+          ok: true,
+          result: { items: [{ id: "card-1", version: "1", value: {} }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(seen.at(-1)).toMatchObject({ status: "live", items: [{ id: "card-1" }] });
       });
 
       it("keeps a failing watch's retry backoff while change checks answer healthily", async () => {
@@ -2350,6 +2442,42 @@ describe("omnigent SDK runtime", () => {
         // That follow-up was the write's one read: no spaced read follows it.
         await vi.advanceTimersByTimeAsync(RELIST_SPACING_MS * 2);
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
+      });
+
+      it("reads an own write that lands during a read that fails at that read's retry", async () => {
+        const cardSnapshots: { items: { id: string }[] }[] = [];
+        client.data.collection("cards").watch((snapshot) => cardSnapshots.push(snapshot));
+        await answerChangeCheck(hostPort);
+        const firstRead = requestIdOf(hostPort, "data.v1.list");
+
+        const write = client.data.collection("cards").create({ title: "Written during a read" });
+        respond(hostPort, {
+          id: lastRequestId(hostPort),
+          ok: true,
+          result: { id: "card-8", version: "1" },
+        });
+        await write;
+        await vi.advanceTimersByTimeAsync(500);
+
+        // The read fails: no follow-up at once; the retry comes after the 4 s backoff.
+        respond(hostPort, {
+          id: firstRead,
+          ok: false,
+          error: { code: "UNAVAILABLE", message: "down" },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(4_000 - 1);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "data.v1.list"),
+          ok: true,
+          result: { items: [{ id: "card-8", version: "1", value: {} }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(cardSnapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-8"]);
       });
 
       it("reads an own write at once for a watch that is backing off a failed read", async () => {

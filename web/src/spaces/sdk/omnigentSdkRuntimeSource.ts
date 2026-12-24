@@ -503,11 +503,15 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   }
   // A poll's call: sent now, or once the page shows again. One sent as the page left the screen
   // is turned away by Omnigent, which is no failure: it is asked again once the page shows.
-  function pollCall(method, params, options, watchRead) {
+  // onSend, when given, runs each time the call actually goes out, after any wait for the page.
+  function pollCall(method, params, options, watchRead, onSend) {
     if (!pageHidden()) {
+      if (onSend) {
+        onSend();
+      }
       return call(method, params, options, undefined, watchRead).then(null, function (error) {
         if (pageHidden() && error && error.code === 'UNAVAILABLE') {
-          return pollCall(method, params, options, watchRead);
+          return pollCall(method, params, options, watchRead, onSend);
         }
         throw error;
       });
@@ -538,7 +542,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         signal.addEventListener('abort', cancelled);
       }
     }).then(function () {
-      return pollCall(method, params, options, watchRead);
+      return pollCall(method, params, options, watchRead, onSend);
     });
   }
 
@@ -1171,7 +1175,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           readStartedAt = Date.now();
           readSettledAt = null;
           controller = new AbortController();
-          pollCall('data.v1.list', { collection: name, limit: limit }, { signal: controller.signal }, true).then(
+          // A read's spacing counts from when it was sent, not from any wait for the page to show.
+          var sent = function () {
+            readStartedAt = Date.now();
+          };
+          pollCall('data.v1.list', { collection: name, limit: limit }, { signal: controller.signal }, true, sent).then(
             function (page) {
               inFlight = false;
               if (!active) {
@@ -1319,10 +1327,15 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               return;
             }
             // Under live push the stream covers the watch, so only a read that is actually pending or retrying polls.
-            if (pendingWhileHidden || failures > 0 || (!pushLive && (changeFeed.state === 'unsupported' || changeFeed.state === 'failing'))) {
+            if (failures > 0 || (!pushLive && (changeFeed.state === 'unsupported' || changeFeed.state === 'failing'))) {
               clearTimeout(timer);
               timer = null;
               poll();
+              return;
+            }
+            // A read held while hidden still keeps its spacing, so switching tabs doesn't re-list early.
+            if (pendingWhileHidden) {
+              pollSpaced();
               return;
             }
             if (safetyAt !== null) {
