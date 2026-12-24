@@ -369,6 +369,24 @@ def _explain(connection: sa.Connection, statement: str, parameters: Any) -> str:
                 connection.exec_driver_sql(f"RESET {setting}")
 
 
+def _owner_reads(
+    db_uri: str, conversations: SqlAlchemyConversationStore, conv_id: str
+) -> tuple[str | None, list[tuple[str, Any]]]:
+    """The session's owner, with the grant reads that found it."""
+    engine = get_or_create_engine(db_uri)
+    reads: list[tuple[str, Any]] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
+        if statement.lstrip().upper().startswith("SELECT") and "session_permissions" in statement:
+            reads.append((statement, parameters))
+
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        return conversations.get_session_owner(conv_id), reads
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+
+
 def test_each_owner_read_seeks_the_level_index(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -398,33 +416,17 @@ def test_each_owner_read_seeks_the_level_index(
                 else "ANALYZE session_permissions"
             )
 
-    def owner_reads(conv_id: str) -> tuple[str | None, list[tuple[str, Any]]]:
-        reads: list[tuple[str, Any]] = []
-
-        def record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
-            if (
-                statement.lstrip().upper().startswith("SELECT")
-                and "session_permissions" in statement
-            ):
-                reads.append((statement, parameters))
-
-        sa.event.listen(engine, "before_cursor_execute", record)
-        try:
-            return conversations.get_session_owner(conv_id), reads
-        finally:
-            sa.event.remove(engine, "before_cursor_execute", record)
-
     # A live first owner grant, and a session with no grants, are settled by the
     # first read alone, whatever other grants the session has.
-    owner, owned_reads = owner_reads(owned)
+    owner, owned_reads = _owner_reads(db_uri, conversations, owned)
     assert owner == owned_ids["z000"]
     assert len(owned_reads) == 1, owned_reads
-    no_owner, ungranted_reads = owner_reads(ungranted)
+    no_owner, ungranted_reads = _owner_reads(db_uri, conversations, ungranted)
     assert no_owner is None
     assert len(ungranted_reads) == 1, ungranted_reads
 
     manager = next(f"a{i:03d}" for i in range(50) if grants[f"a{i:03d}"][1] != DELETED)
-    answer, reads = owner_reads(ownerless)
+    answer, reads = _owner_reads(db_uri, conversations, ownerless)
     assert answer == ids[manager]
     # The first read finds no owner grant, and the session's first grant: a
     # reader's, the lowest stored level. The second read takes the manager, editor
@@ -458,3 +460,26 @@ def test_each_owner_read_seeks_the_level_index(
         # Each seek's equality prefix leaves user_id in index order: nothing sorts.
         assert "TEMP B-TREE" not in plan, plan
         assert "sort" not in plan.lower() and "top-k" not in plan.lower(), plan
+
+
+def test_owner_lookup_reads_no_level_below_the_lowest_stored(db_uri: str) -> None:
+    """A level stored below the session's lowest grant has none, so it isn't read.
+
+    Stored levels don't follow rank: a commenter's is stored above every other.
+    """
+    # The first read's lowest grant is a live commenter's. No other level below
+    # owner is stored at or above it, so nothing more is read.
+    conversations, commented, ids = _seed(db_uri, {"c000": (LEVEL_COMMENT, LIVE)})
+    owner, reads = _owner_reads(db_uri, conversations, commented)
+    assert owner == ids["c000"]
+    assert len(reads) == 1, reads
+    # A deleted editor's is the lowest grant, so the second read takes only the
+    # manager and commenter levels' first grants, not the reader level's. The
+    # editor level is then paged after its deleted grant, and the commenter answers.
+    conversations, edited, ids = _seed(
+        db_uri, {"e000": (LEVEL_EDIT, DELETED), "c000": (LEVEL_COMMENT, LIVE)}
+    )
+    owner, reads = _owner_reads(db_uri, conversations, edited)
+    assert owner == ids["c000"]
+    assert len(reads) == 3, reads
+    assert reads[1][0].upper().count("UNION ALL") == 1, reads
