@@ -163,7 +163,7 @@ def _postgres_index() -> dict[str, Any] | None:
                 "i.indnkeyatts = i.indnatts AS has_only_key_columns, "
                 "i.indoption::int2[] AS indoption, "
                 "bool_and(opc.opcdefault) AS default_opclasses, "
-                "bool_and(ic.collation = a.attcollation) AS default_collations, "
+                "bool_and(ic.collid = a.attcollation) AS default_collations, "
                 "array_agg(a.attname ORDER BY k.ordinality) AS columns "
                 "FROM pg_index i "
                 "JOIN pg_class c ON c.oid = i.indexrelid "
@@ -174,7 +174,7 @@ def _postgres_index() -> dict[str, Any] | None:
                 "JOIN LATERAL unnest(i.indclass) WITH ORDINALITY oc(opclass, ordinality) "
                 "ON oc.ordinality = k.ordinality "
                 "JOIN pg_opclass opc ON opc.oid = oc.opclass "
-                "JOIN LATERAL unnest(i.indcollation) WITH ORDINALITY ic(collation, ordinality) "
+                "JOIN LATERAL unnest(i.indcollation) WITH ORDINALITY ic(collid, ordinality) "
                 "ON ic.ordinality = k.ordinality "
                 "LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum "
                 "WHERE i.indrelid = to_regclass(:table) AND c.relname = :name "
@@ -196,7 +196,7 @@ def _index() -> dict[str, Any] | None:
         (dict(i) for i in sa.inspect(bind).get_indexes(_TABLE) if i["name"] == _INDEX),
         None,
     )
-    # D1 PRAGMA support is unconfirmed; sort inspection only follows a lost stamp.
+    # D1 PRAGMA support is unconfirmed; sort direction and collation reads follow a lost stamp.
     if index is not None and bind.dialect.name == "sqlite":
         keys = list(bind.execute(sa.text(f"PRAGMA index_xinfo('{_INDEX}')")).mappings())
         index["column_sorting"] = {
@@ -215,7 +215,8 @@ def _index() -> dict[str, Any] | None:
             ).mappings()
             if row["Collation"] == "D"
         }
-    # MySQL follows column collation; CockroachDB uses its reflected index options.
+    # MySQL and CockroachDB collation/operator classes are not checked here:
+    # MySQL follows column collation; CockroachDB reflection exposes neither.
     return index
 
 
