@@ -264,8 +264,9 @@ def test_json_decompression_honors_a_smaller_limit() -> None:
     assert isinstance(opened, envelope.EnvelopeDecodeError)
     assert str(opened.__cause__) == "Decoded text exceeds size limit"
     column = envelope.EnvelopedJSON(16_383, max_decoded_bytes=64 * 1024)
-    with pytest.raises(envelope.EnvelopeDecodeError):
+    with pytest.raises(envelope.EnvelopeDecodeError) as processed:
         column.process_result_value(stored, sqlite.dialect())
+    assert str(processed.value.__cause__) == "Decoded text exceeds size limit"
 
 
 @pytest.mark.parametrize(

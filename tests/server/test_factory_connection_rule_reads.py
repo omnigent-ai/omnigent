@@ -12,21 +12,20 @@ from uuid import uuid4
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import LargeBinary, literal, select, type_coerce, update
+from sqlalchemy import LargeBinary, insert, literal, select, type_coerce, update
 
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.db.db_models import SqlScheduledTask, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
-from omnigent.factory.beta import connection_rules
 from omnigent.factory.beta.connection_rule_reads import (
     batch_session_permissions,
     rule_view,
     session_usable,
 )
-from omnigent.factory.beta.connection_rules import ConnectionRule, ConnectionRuleStore
+from omnigent.factory.beta.connection_rules import RULE_CAP, ConnectionRule, ConnectionRuleStore
 from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES, DOC_KINDS
 from omnigent.factory.beta.slack_manager import _usable_manager_session
-from omnigent.factory.beta.store import PAGE_MAX, BetaStoreError, SqlAlchemyBetaFactoryStore
+from omnigent.factory.beta.store import BetaStoreError, SqlAlchemyBetaFactoryStore
 from omnigent.factory.beta.watcher_health import WatcherHealth
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -189,6 +188,14 @@ def _seed(server: Any, provider: str = "jira", *, state: str = "missing") -> Con
     app.state.rule_read_clock.now += 1
     assert ConnectionRuleStore(app.state.factory.beta).put(rule, expected_revision=None)
     return rule
+
+
+def _nested(depth: int) -> dict[str, Any]:
+    """An object nested *depth* levels deep."""
+    value: dict[str, Any] = {}
+    for _ in range(depth):
+        value = {"n": value}
+    return value
 
 
 def _url(project: Any, rule: Any = None) -> str:
@@ -402,6 +409,8 @@ def test_post_ticket_link_codec_keeps_unknown_keys(connections: Any) -> None:
     oversized = replace(rule, revision=2, filters={"padding": "x" * CONNECTION_RULE_MAX_BYTES})
     with pytest.raises(BetaStoreError, match="at most"):
         store.put(oversized, expected_revision=1)
+    with pytest.raises(ValueError, match="unexpected type"):
+        store.put(replace(rule, revision=2, filters=_nested(300)), expected_revision=1)
     assert store.get(project, rule.id) == rule
 
 
@@ -425,12 +434,8 @@ async def _walk(server: Any, user: str, *, provider: str | None, limit: int) -> 
             return seen
 
 
-@pytest.mark.parametrize("store_page", [2, PAGE_MAX])
-async def test_provider_filter_pages_mixed_rules(
-    rule_server: Any, monkeypatch: pytest.MonkeyPatch, store_page: int
-) -> None:
+async def test_provider_filter_pages_mixed_rules(rule_server: Any) -> None:
     """Filtering happens before paging, so one provider's page reads past the others."""
-    monkeypatch.setattr(connection_rules, "PAGE_MAX", store_page)
     seeded = [_seed(rule_server, PROVIDERS[index % 3]) for index in range(9)]
     for provider in (*PROVIDERS, None):
         expected = sorted(
@@ -440,9 +445,38 @@ async def test_provider_filter_pages_mixed_rules(
             assert await _walk(rule_server, VIEWER, provider=provider, limit=limit) == expected
 
 
+async def test_rules_past_the_cap_fail_the_list(rule_server: Any, db_uri: str) -> None:
+    """Rows beyond the cap mean the cap broke, so the list fails rather than truncate."""
+    app, _, project, _, _, _ = rule_server
+    rule = _seed(rule_server)
+    stored = app.state.factory.beta.get_doc_after_gate(project.id, "connection_rule", rule.id)
+    # The store refuses a rule past the cap, so the extra rows go in directly.
+    copies = [uuid4().hex for _ in range(RULE_CAP)]
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            insert(SqlBetaFactoryDoc),
+            [
+                {
+                    "workspace_id": current_workspace_id(),
+                    "project_id": project.id,
+                    "kind": DOC_KINDS["connection_rule"].code,
+                    "doc_key": copy.encode(),
+                    "payload": {**stored.payload, "id": copy},
+                    "updated_at": 1,
+                }
+                for copy in copies
+            ],
+        )
+    for query in ("", "?provider=jira"):
+        response = await _get(rule_server, _url(project) + query, OWNER)
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "invalid_input"
+    assert (await _get(rule_server, _url(project, rule), OWNER)).status_code == 200
+
+
 async def test_unreadable_rules_are_skipped(rule_server: Any, db_uri: str) -> None:
     app, _, project, _, _, _ = rule_server
-    rules = [_seed(rule_server, PROVIDERS[index % 4]) for index in range(8)]
+    rules = [_seed(rule_server, PROVIDERS[index % 4]) for index in range(9)]
     _damage(db_uri, project.id, rules[0].id)
     beta = app.state.factory.beta
     changes = (
@@ -452,11 +486,13 @@ async def test_unreadable_rules_are_skipped(rule_server: Any, db_uri: str) -> No
         {"manager_task_id": "not-a-task-id"},
         # Compresses below the stored bound but decodes past the rule limit.
         {"filters": {"padding": "x" * CONNECTION_RULE_MAX_BYTES}},
+        # Small, but nested deeper than responses can encode.
+        {"filters": _nested(300)},
     )
-    for rule, change in zip(rules[1:6], changes, strict=True):
+    for rule, change in zip(rules[1:7], changes, strict=True):
         document = beta.get_doc_after_gate(project.id, "connection_rule", rule.id)
         assert beta.put_doc(project.id, "connection_rule", rule.id, {**document.payload, **change})
-    readable = rules[6:]
+    readable = rules[7:]
     for user in (OWNER, VIEWER):
         page = (await _get(rule_server, _url(project), user)).json()
         assert [item["id"] for item in page["data"]] == sorted(rule.id for rule in readable)
@@ -464,7 +500,7 @@ async def test_unreadable_rules_are_skipped(rule_server: Any, db_uri: str) -> No
         assert await _walk(rule_server, user, provider=None, limit=1) == sorted(
             rule.id for rule in readable
         )
-        for skipped in rules[:6]:
+        for skipped in rules[:7]:
             filtered = (
                 await _get(rule_server, _url(project) + f"?provider={skipped.provider}", user)
             ).json()

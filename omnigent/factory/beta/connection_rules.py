@@ -7,9 +7,8 @@ import logging
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Literal
 
-from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES
+from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES, DOC_KINDS
 from omnigent.factory.beta.store import (
-    PAGE_MAX,
     BetaStoreError,
     BetaUnreadableDocumentError,
     Page,
@@ -18,6 +17,11 @@ from omnigent.factory.beta.store import (
 from omnigent.util.uuid import parse_uuid
 
 _logger = logging.getLogger(__name__)
+
+#: Deepest a rule's scope and filters may nest, well within what responses can encode.
+RULE_MAX_DEPTH = 16
+#: Most rules a project holds; the store refuses a new rule past it.
+RULE_CAP = DOC_KINDS["connection_rule"].cap
 
 
 class ConnectionRuleUnreadableError(BetaUnreadableDocumentError):
@@ -93,6 +97,15 @@ class ConnectionRule:
         return rule
 
 
+def _within_depth(value: Any, depth: int = RULE_MAX_DEPTH) -> bool:
+    """Whether *value*'s objects and lists nest at most *depth* levels, checked to that depth."""
+    if isinstance(value, dict):
+        value = list(value.values())
+    elif not isinstance(value, list):
+        return True
+    return depth > 0 and all(_within_depth(item, depth - 1) for item in value)
+
+
 def _require_field_types(rule: ConnectionRule) -> None:
     """Refuse a stored rule whose read and watcher fields have unexpected types."""
     texts = (
@@ -112,6 +125,8 @@ def _require_field_types(rule: ConnectionRule) -> None:
         and (rule.destination.stage_id is None or isinstance(rule.destination.stage_id, str))
         and isinstance(rule.source_scope, dict)
         and isinstance(rule.filters, dict)
+        and _within_depth(rule.source_scope)
+        and _within_depth(rule.filters)
         and isinstance(rule.events, list)
         and all(isinstance(event, str) for event in rule.events)
         and type(rule.revision) is int
@@ -145,6 +160,7 @@ class ConnectionRuleStore:
 
     def put(self, rule: ConnectionRule, *, expected_revision: int | None) -> bool:
         """Insert with no expected revision, or replace exactly the revision read."""
+        _require_field_types(rule)
         payload = asdict(rule)
         extra = payload.pop("extra")
         extra.pop("extra", None)
@@ -178,39 +194,24 @@ class ConnectionRuleStore:
     ) -> Page[ConnectionRule]:
         """One page of rules in id order, keeping only *provider*'s when given.
 
-        Payloads are encrypted, so the provider filter reads further store pages until
-        *limit* rules match or the rules run out. A short page is always the last.
-        Rules that can't be decrypted or parsed are skipped.
+        Payloads are encrypted, so the provider filter runs here over the whole capped set,
+        read at once; more rows than the cap fail the read. Unreadable rules are skipped.
         """
-        rules: list[ConnectionRule] = []
-        last_key = ""
-        skipped = 0
-        cursor = after
-        while True:
-            page = self._store.list_docs(
-                project_id, "connection_rule", after=cursor, limit=PAGE_MAX
-            )
-            skipped += page.unreadable
-            for doc in page.items:
-                try:
-                    rule = ConnectionRule.from_payload(doc.payload)
-                except (KeyError, TypeError, ValueError):
-                    skipped += 1
-                    continue
-                if provider is not None and rule.provider != provider:
-                    continue
-                if len(rules) == limit:
-                    # A further match exists, so the page ends after the last returned rule.
-                    self._log_skipped(skipped)
-                    return Page(rules, last_key.encode().hex())
-                rules.append(rule)
-                last_key = doc.key
-            if page.next_cursor is None:
-                self._log_skipped(skipped)
-                return Page(rules, None)
-            cursor = page.next_cursor
-
-    @staticmethod
-    def _log_skipped(skipped: int) -> None:
+        page = self._store.list_docs(project_id, "connection_rule", after=after, limit=RULE_CAP)
+        if page.next_cursor is not None:
+            raise BetaStoreError("The project holds more connection rules than its cap")
+        matches: list[tuple[str, ConnectionRule]] = []
+        skipped = page.unreadable
+        for doc in page.items:
+            try:
+                rule = ConnectionRule.from_payload(doc.payload)
+            except (KeyError, TypeError, ValueError):
+                skipped += 1
+                continue
+            if provider is None or rule.provider == provider:
+                matches.append((doc.key, rule))
         if skipped:
             _logger.warning("Skipped %d unreadable connection rules on a page", skipped)
+        returned = matches[:limit]
+        cursor = returned[-1][0].encode().hex() if len(matches) > limit else None
+        return Page([rule for _, rule in returned], cursor)
