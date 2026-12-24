@@ -117,23 +117,15 @@ _HARNESS_LOGIN_TERMINAL_GRACE_S = 5 * 60
 _runner_launch_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
     weakref.WeakValueDictionary()
 )
-# custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
-_runner_launch_cleanup_tasks: set[asyncio.Task[None]] = set()
 
 
 def _track_runner_launch_cleanup(task: asyncio.Task[None]) -> None:
     """Keep detached launch cleanup alive and report failures."""
-    _runner_launch_cleanup_tasks.add(task)
+    from omnigent.inner.async_utils import track_background_task
 
-    def _done(completed: asyncio.Task[None]) -> None:
-        _runner_launch_cleanup_tasks.discard(completed)
-        if not completed.cancelled() and (error := completed.exception()) is not None:
-            _logger.warning(
-                "Detached runner launch cleanup failed",
-                exc_info=(type(error), error, error.__traceback__),
-            )
-
-    task.add_done_callback(_done)
+    track_background_task(
+        task, logger=_logger, failure_message="Detached runner launch cleanup failed"
+    )
 
 
 # Per-call timeout for host.list_dir round-trips. Listing is a single
