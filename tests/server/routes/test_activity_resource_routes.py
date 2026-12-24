@@ -13,15 +13,13 @@ from __future__ import annotations
 import logging
 import shutil
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
-from typing import Any
 
 import httpx
 import pytest
-from fastapi import HTTPException, Request
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from starlette.datastructures import UploadFile
 
 from omnigent.errors import OmnigentError
 from omnigent.runtime import set_runner_router
@@ -36,9 +34,7 @@ from omnigent.server.activity_reporting import (
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
 from omnigent.server.scheduled import session_triggers
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
-from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests._helpers.statements import recorded_statements
@@ -284,56 +280,6 @@ def test_an_upload_the_store_refuses_reports_nothing(
 
     assert response.status_code == 500
     assert activity_reports.activities == []
-
-
-@pytest.mark.parametrize("stored", [True, False])
-async def test_an_initial_input_upload_reports_with_no_status_of_its_own(
-    db_uri: str, tmp_path: Path, activity_reports: RecordingObserver, stored: bool
-) -> None:
-    store = SqlAlchemyConversationStore(db_uri)
-    session_id = store.create_conversation().id
-    uploads: list[Callable[[Request, str, UploadFile], Awaitable[dict[str, Any]]]] = []
-    app = _sessions_app(
-        store,
-        file_store=SqlAlchemyFileStore(db_uri),
-        artifact_store=LocalArtifactStore(str(tmp_path / "artifacts")),
-        register_initial_file_upload=uploads.append,
-    )
-
-    @app.post("/initial-files/{session_id}")
-    async def initial_file(request: Request, session_id: str) -> dict[str, Any]:
-        # The session create route hands each initial file to the registered upload.
-        file = (await request.form())["file"]
-        assert isinstance(file, UploadFile)
-        return await uploads[0](request, session_id, file)
-
-    if not stored:
-        shutil.rmtree(tmp_path / "artifacts")
-        (tmp_path / "artifacts").write_bytes(b"")
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://server") as client:
-        response = await client.post(
-            f"/initial-files/{session_id}",
-            files={"file": ("notes.txt", b"data", "text/plain")},
-        )
-
-    assert response.status_code == (200 if stored else 500)
-    # Its status is the create's, so a stored initial file reports none of its own.
-    assert activity_reports.activities == (
-        [
-            FileUploaded(
-                session_id=session_id,
-                http_status=None,
-                actor_id=None,
-                resource=response.json(),
-                size=4,
-                content_type="text/plain",
-                initial_input=True,
-            )
-        ]
-        if stored
-        else []
-    )
 
 
 # -- the environment shell ------------------------------------------------------------

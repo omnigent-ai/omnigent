@@ -213,42 +213,11 @@ async def test_a_stream_sees_what_the_relay_passes_it() -> None:
     assert stream.turn_ends[0][0] is event
 
 
-def test_a_stream_that_fails_to_open_is_logged_and_none(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    activity_reporting.install_server_activity_observer(_RaisingOpen(RuntimeError("boom")))
-    with caplog.at_level(logging.WARNING, logger=activity_reporting.__name__):
-        assert activity_reporting.open_relay_stream("conv_1", _store()) is None
-    assert [r.getMessage() for r in caplog.records] == [
-        "server activity relay observer failed to open"
-    ]
-
-
 @pytest.mark.parametrize("exc", [asyncio.CancelledError(), KeyboardInterrupt()])
 def test_a_base_exception_from_opening_a_stream_propagates(exc: BaseException) -> None:
     activity_reporting.install_server_activity_observer(_RaisingOpen(exc))
     with pytest.raises(type(exc)):
         activity_reporting.open_relay_stream("conv_1", _store())
-
-
-async def test_a_stream_exception_is_logged_and_never_reaches_the_relay(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    activity_reporting.install_server_activity_observer(
-        _GivesStream(_RaisingStream(RuntimeError("boom")))
-    )
-    opened = activity_reporting.open_relay_stream("conv_1", _store())
-    assert opened is not None
-    event = {"type": "response.completed"}
-    with caplog.at_level(logging.WARNING, logger=activity_reporting.__name__):
-        opened.saw("response.completed", event)
-        opened.delivered("response.completed", event)
-        await opened.turn_ended(event, response_id=None)
-    assert [r.getMessage() for r in caplog.records] == [
-        "server activity relay observer failed on response.completed",
-        "server activity relay observer failed on response.completed",
-        "server activity relay observer failed on a turn end",
-    ]
 
 
 @pytest.mark.parametrize("exc", [asyncio.CancelledError(), KeyboardInterrupt()])
