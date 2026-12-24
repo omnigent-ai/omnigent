@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
+from fastapi import FastAPI
 from pydantic import BaseModel, ValidationError
 
 from omnigent.db.db_models import (
@@ -18,8 +19,9 @@ from omnigent.db.db_models import (
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import agent_caller
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
-from omnigent.factory.intake import read_audit
+from omnigent.factory.intake import FileTicket, file_ticket, read_audit
 from omnigent.factory.runtime import TicketActivityChange, collect_ticket_writes
+from omnigent.factory.ticket_routes import CommentCreate, TicketCreate, TicketEdit
 from omnigent.factory.ticket_store import EventActor
 from omnigent.factory.tickets import get_ticket
 from omnigent.factory.tools import _write_receipt
@@ -74,10 +76,14 @@ async def test_ticket_write_contract(
     board = _Board(
         db_uri,
         session_owner=partial(session_owner_id, SqlAlchemyConversationStore(db_uri), permissions),
+        permission_store=permissions,
         ticket_numbers_ready=lambda: numbers_ready,
     )
     factory = board.factory
-    receiver: TicketWrites = InProcessTicketWrites(factory)
+    app = FastAPI()
+    app.state.factory = factory
+    app.state.factory_forwarded_caps_enabled = lambda: True
+    receiver: TicketWrites = InProcessTicketWrites(factory, app=app)
     try:
         own = board.project()
         target = board.project()
@@ -99,6 +105,14 @@ async def test_ticket_write_contract(
         receipt_keys = {"id", "number", "title", "stage_id", "labels", "last_position"}
 
         if turn_user is None and numbers_ready:
+            for arguments, wire, sample in (
+                (TicketCreate, TicketCreateRequest, {"title": "Check"}),
+                (TicketEdit, TicketUpdateRequest, {"ticket_id": "f" * 32}),
+                (CommentCreate, TicketCommentRequest, {"ticket_id": "f" * 32, "text": "Check"}),
+                (FileTicket, TicketIntakeRequest, {"source_project_id": own.id, "title": "Check"}),
+            ):
+                assert set(arguments.model_fields) <= set(wire.model_fields)
+                assert "unknown" not in wire(**scope, **sample, unknown=True).model_dump()
             for missing in ("session_id", "user_id", "agent_identity_id"):
                 values = actor.model_dump()
                 del values[missing]
@@ -163,7 +177,7 @@ async def test_ticket_write_contract(
         assert _json(update.model_copy(update={"related_ids": []})).related_ids == []
         updated = _json(await receiver.update(update))
         assert isinstance(updated, TicketReceipt), updated
-        assert set(updated.model_dump()) == receipt_keys
+        assert set(updated.model_dump()) == {*receipt_keys, "ask"} and updated.ask is None
         assert updated.id == created.id and updated.title == "Investigated"
         assert updated.last_position == 1
         persisted = factory.tickets.get_ticket(own.id, created.id)
@@ -211,6 +225,8 @@ async def test_ticket_write_contract(
                 )
             )
         assert isinstance(filed, IntakeReceipt), filed
+        # Two core reads, plus the target locks for admission and ticket creation.
+        assert sum("FROM projects" in query for query in statements) == 4
         label_reads = [query for query in statements if "FROM conversation_labels" in query]
         assert label_reads and all(
             "conversation_labels.key IN" in query.replace('"', "").replace("`", "")
@@ -233,6 +249,32 @@ async def test_ticket_write_contract(
 
         if turn_user is not None or not numbers_ready:
             return
+
+        board.conversations.set_labels(session_id, {TURN_LEVEL_CAP_LABEL: str(LEVEL_READ)})
+        for enabled in (False, True):
+            factory.settings.update(target.id, actor_user_id=OWNER, changes={"enabled": enabled})
+            if enabled:
+                factory.identities.delete_project_identities(target.id)
+            refused_intake = await receiver.intake(
+                TicketIntakeRequest(
+                    **{**scope, "project_id": target.id},
+                    source_project_id=own.id,
+                    title="Refused",
+                )
+            )
+            with pytest.raises(OmnigentError) as local:
+                file_ticket(
+                    factory,
+                    unprojected,
+                    {"run_as": OWNER, "level_cap": str(LEVEL_READ)},
+                    FileTicket(project_id=target.id, title="Refused"),
+                )
+            assert isinstance(refused_intake, TicketWriteError)
+            assert (refused_intake.status_code, refused_intake.message) == (
+                local.value.http_status,
+                local.value.message,
+            )
+        board.conversations.delete_label(session_id, TURN_LEVEL_CAP_LABEL)
 
         missing = _json(
             await receiver.update(

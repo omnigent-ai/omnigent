@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -487,8 +488,12 @@ async def test_turn_end_usage_follows_the_background_gate_after_startup(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lead", [False, True], ids=["role", "lead"])
-async def test_role_working_state_survives_a_session_replacement(make: Any, lead: bool) -> None:
+@pytest.mark.parametrize("operation", ["write", "delete"])
+async def test_role_working_state_survives_a_session_replacement(
+    make: Any, lead: bool, operation: str
+) -> None:
     # A real tool write and session-init envelope guard against losing work across role sessions.
+    from omnigent.factory.beta.memory import ProjectMemory
     from omnigent.factory.beta.tools import BetaToolProvider
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
     from omnigent.factory.instructions import FactoryInstructionsProvider
@@ -514,11 +519,47 @@ async def test_role_working_state_survives_a_session_replacement(make: Any, lead
     sessions.set_labels(old_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
     assert factory.identities.set_active_session(project_id, role.id, old_id, expected=None)
     old = sessions.get_conversation(old_id)
+    tools = BetaToolProvider(factory)
+    memory = ProjectMemory(factory.beta, project_id)
+    memory_role = "orchestrator" if lead else role.id
+    for path in (
+        "/project/notes",
+        "project/notes",
+        "/project/gotchas/api",
+        "/project/gotchas-old/api",
+        f"/identities/{memory_role}/notes",
+    ):
+        resolved_path = "/" + path.lstrip("/")
+        if operation == "delete":
+            memory.write(resolved_path, "Keep this entry.")
+        before = memory.read(resolved_path)
+        arguments = {"path": path, **({"text": "Updated notes."} if operation == "write" else {})}
+        result = await tools.call(old, f"memory_{operation}", arguments, None)
+        if not lead and resolved_path.startswith("/project/"):
+            assert result.get("isError"), result
+            assert result["result"]["output"] == (
+                "Refused: Only the Lead writes shared memory; send it a suggestion."
+            )
+            assert memory.read(resolved_path) == before
+        else:
+            assert not result.get("isError"), result
+            assert memory.read(resolved_path) == (
+                {"path": resolved_path, "text": "Updated notes."} if operation == "write" else None
+            )
+            if operation == "write":
+                expected = "Memory saved."
+                if resolved_path.startswith("/project/") and path != "/project/gotchas/api":
+                    expected += (
+                        "\nSuggested /project/ folders: key_design_docs, "
+                        "team_architecture_principles, code_preferences, product_priorities, "
+                        "human_area_experts, decisions, gotchas, workflows, resources, glossary. "
+                        "Consider moving this entry to one of them."
+                    )
+                assert result["result"]["output"] == expected
     text = "The release is waiting for approval; keep the current review open."
-    result = await BetaToolProvider(factory).call(
-        old, "memory_write", {"path": "working-state", "text": text}, None
-    )
+    result = await tools.call(old, "memory_write", {"path": "working-state", "text": text}, None)
     assert not result.get("isError"), result
+    assert result["result"]["output"] == "Memory saved."
     replacement = sessions.create_conversation(
         project_id=project_id,
         agent_id=old.agent_id,
@@ -527,7 +568,6 @@ async def test_role_working_state_survives_a_session_replacement(make: Any, lead
     assert factory.identities.set_active_session(
         project_id, role.id, replacement.id, expected=old_id
     )
-    tools = BetaToolProvider(factory)
     ordinary = sessions.create_conversation(project_id=project_id, agent_id=old.agent_id)
     other = factory.identities.create_identity(project_id, actor_user_id=None, name="Other")
     for author, path in (
@@ -714,3 +754,57 @@ async def test_merged_pr_rebuild_flags_an_unbuilt_list_and_a_busy_refresh(make: 
     building = await client.get(path)
     assert building.status_code == 409
     assert building.json()["error"]["building"] is True
+
+
+@pytest.mark.asyncio
+async def test_ticket_activity_reaches_project_telemetry(make: Any) -> None:
+    """Successful HTTP writes are countable without exposing ticket or comment text."""
+    from omnigent.factory.beta import usage
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    root = f"/v1/projects/{project}"
+    filed = await client.post(
+        root + "/tickets",
+        json={"title": "Private title", "description": "Private description"},
+    )
+    assert filed.status_code == 200, filed.text
+    path = root + "/tickets/" + filed.json()["id"]
+    updated = await client.patch(
+        path,
+        json={
+            "stage_id": "in_progress",
+            "add_labels": [{"key": "needs-human", "value": "Private question"}],
+            "comment": "Private update comment",
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    commented = await client.post(
+        path + "/comments", json={"text": "Private reply", "audience": "human"}
+    )
+    assert commented.status_code == 200, commented.text
+    assert await asyncio.to_thread(app.state.factory._stores["usage_delivery"].flush)
+    before = await client.get(root + "/telemetry?days=1")
+    assert before.status_code == 200, before.text
+    usage.count_dropped("busy_lock")
+    response = await client.get(root + "/telemetry?days=1")
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["counts"] == {
+        "ticket.filed": 1,
+        "ticket.updated": 1,
+        "ticket.asked": 1,
+        "ticket.commented": 2,
+    }
+    assert result["by_day"] == [
+        {
+            "day": result["last_day"],
+            "counts": result["counts"],
+            "ticket_changes": {"labels": 1, "stage": 1},
+        }
+    ]
+    assert result["dropped"]["count"] == before.json()["dropped"]["count"] + 1
+    assert (
+        result["dropped"].items()
+        >= {"scope": "server", "since": "startup", "approximate": True}.items()
+    )
+    assert "Private" not in response.text

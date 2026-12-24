@@ -22,6 +22,7 @@ package.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import signal
@@ -253,6 +254,58 @@ def _walk_descendants(pid: int) -> list[psutil.Process]:
     with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
         procs.extend(root.children(recursive=True))
     return procs
+
+
+def direct_child_pids() -> list[int]:
+    """PIDs of this process's direct children, live or exited and unreaped.
+
+    ``psutil.Process.children`` reads every ``/proc/<pid>/stat`` on the
+    machine. On Linux the kernel's per-thread children lists name only this
+    process's children; elsewhere, or without them, psutil answers.
+
+    :raises psutil.Error: When the psutil fallback cannot list children.
+    """
+    procfs = _proc_children_root()
+    if procfs is not None:
+        child_pids = _proc_child_pids(procfs, os.getpid())
+        if child_pids is not None:
+            return child_pids
+    return [child.pid for child in psutil.Process().children()]
+
+
+@functools.cache
+def _proc_children_root() -> str | None:
+    """The procfs mount when it has per-thread children lists, else ``None``."""
+    if not IS_LINUX:
+        return None
+    procfs = getattr(psutil, "PROCFS_PATH", "/proc")
+    own_pid = os.getpid()
+    if not os.path.exists(f"{procfs}/{own_pid}/task/{own_pid}/children"):
+        return None
+    return procfs
+
+
+def _proc_child_pids(procfs: str, pid: int) -> list[int] | None:
+    """Direct children of every thread of ``pid``: ``[]`` once it has exited.
+
+    ``None`` means a children list could not be read for another reason.
+    """
+    try:
+        thread_ids = os.listdir(f"{procfs}/{pid}/task")
+    except (FileNotFoundError, ProcessLookupError):
+        return []
+    except OSError:
+        return None
+    child_pids: list[int] = []
+    for thread_id in thread_ids:
+        try:
+            with open(f"{procfs}/{pid}/task/{thread_id}/children", "rb") as children_file:
+                child_pids.extend(int(field) for field in children_file.read().split())
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # The thread exited after it was listed.
+        except (OSError, ValueError):
+            return None
+    return child_pids
 
 
 def process_age_ms() -> int | None:
@@ -546,8 +599,9 @@ def run_isolated(
     if conflicts:
         raise ValueError(f"run_isolated manages process isolation; remove {sorted(conflicts)}")
     with subprocess.Popen(args, **popen_kwargs, **isolation) as process:
-        remember_process_group(process)
         try:
+            # Inside the try: a Ctrl-C while the group is recorded must still kill the child.
+            remember_process_group(process)
             stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             try:

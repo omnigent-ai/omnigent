@@ -28,7 +28,7 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.db.utils import now_epoch
-from omnigent.entities import Agent, Project
+from omnigent.entities import Agent, Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import LEVEL_NAMES, FactoryCaller, agent_caller, not_found
 from omnigent.factory.agent_rules import (
@@ -71,7 +71,11 @@ from omnigent.factory.role_launch import (
     role_permission_args,
 )
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.session_overlay import uses_sandbox_placement, with_project_defaults
+from omnigent.factory.session_overlay import (
+    SANDBOX_HOST_CHOICE,
+    uses_sandbox_placement,
+    with_project_defaults,
+)
 from omnigent.factory.ticket_store import parse_id
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -100,12 +104,20 @@ def _identity_not_found() -> OmnigentError:
 class _RoleAgents:
     """One request's agent rows, including misses and host-specific default choices."""
 
-    def __init__(self, factory: FactoryRuntime, project: Project, request: Request | None):
+    def __init__(
+        self,
+        factory: FactoryRuntime,
+        project: Project,
+        request: Request | None,
+        *,
+        router_session: Conversation | None = None,
+    ):
         self.factory = factory
         self.project = project
         self.host_store = getattr(request.app.state, "host_store", None) if request else None
         self.hosts: dict[str, Host] | None = None
         self.request = request
+        self.router_session = router_session
         self.agents: dict[str, Agent | None] = {}
         self.by_name: dict[str, Agent | None] = {}
         self.defaults: dict[str | None, Agent | None] = {}
@@ -145,11 +157,11 @@ class _RoleAgents:
             self.hosts = self.host_store.get_hosts(host_ids)
 
     def _launch_settings(self, overrides: Mapping[str, Any]) -> dict[str, Any]:
-        return with_project_defaults(
-            overrides,
-            self.project.config,
-            managed=uses_sandbox_placement(overrides, self.project.config),
-        )
+        managed = uses_sandbox_placement(overrides, self.project.config)
+        settings = with_project_defaults(overrides, self.project.config, managed=managed)
+        if managed or overrides.get("host_id") == SANDBOX_HOST_CHOICE:
+            settings["host_id"] = SANDBOX_HOST_CHOICE
+        return settings
 
     def get(self, agent_id: str) -> Agent | None:
         if agent_id not in self.agents:
@@ -200,7 +212,7 @@ class _RoleAgents:
             return None
         if host_id not in self.defaults:
             host = None
-            if self.host_store is not None and host_id:
+            if self.host_store is not None and host_id and host_id != SANDBOX_HOST_CHOICE:
                 from omnigent.server.routes._host_launch import require_host_owner
 
                 try:
@@ -217,8 +229,10 @@ class _RoleAgents:
                 self.request,
                 self.factory,
                 host_id,
+                project=self.project,
                 configured_harnesses=host.configured_harnesses if host else None,
                 by_name=self.by_name,
+                router_session=self.router_session,
             )
             self.defaults[host_id] = agent
             if agent:
@@ -771,6 +785,13 @@ def create_identity(
         identity_id=identity_id,
         minted_agent=minted,
     )
+    factory.queue_usage(
+        "role.created",
+        project_id=caller.project.id,
+        user_id=None if caller.source_session_id else caller.user_id,
+        session_id=caller.source_session_id,
+        subject_id=identity.id,
+    )
     return _view(factory, caller, identity, agents=agents)
 
 
@@ -860,6 +881,28 @@ def update_identity(
         agents.validate(current.name, agent_id, session_overrides, current)
         if isinstance(agent_id, str):
             _refuse_automatic_copy(factory, caller.project, agent_id, current.agent_id, current.id)
+
+    def record_update(before: ProjectIdentity, after: ProjectIdentity) -> None:
+        fields = [
+            field
+            for field in ("name", "instructions", "agent_id")
+            if getattr(before, field) != getattr(after, field)
+        ]
+        fields.extend(
+            field
+            for field in ("model", "effort", "scope")
+            if before.session_overrides.get(field) != after.session_overrides.get(field)
+        )
+        if fields:
+            factory.queue_usage(
+                "role.updated",
+                project_id=caller.project.id,
+                user_id=None if caller.source_session_id else caller.user_id,
+                session_id=caller.source_session_id,
+                subject_id=after.id,
+                props={"fields": fields},
+            )
+
     identity = factory.identities.update_identity(
         caller.project.id,
         identity_id,
@@ -870,6 +913,7 @@ def update_identity(
         name=name,
         instructions=instructions,
         session_overrides=session_overrides,
+        on_updated=record_update,
     )
     if identity is None:
         raise _identity_not_found()
@@ -890,6 +934,13 @@ def delete_identity(
         by_agent=caller.source_session_id is not None,
     ):
         raise _identity_not_found()
+    factory.queue_usage(
+        "role.deleted",
+        project_id=caller.project.id,
+        user_id=None if caller.source_session_id else caller.user_id,
+        session_id=caller.source_session_id,
+        subject_id=key,
+    )
     return {"object": "project.identity.deleted", "id": api_identity_id(key), "deleted": True}
 
 

@@ -1,7 +1,7 @@
 // The sidebar's session list windowed by the real virtualizer, which the shared
 // test setup replaces with a pass-through that mounts every row.
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   projects: [] as string[],
@@ -51,18 +51,17 @@ const scrollToRow = (index: number) =>
     scroller().dispatchEvent(new Event("scroll"));
   });
 
-let restoreLayout: () => void;
-beforeAll(() => {
-  restoreLayout = stubVirtualListLayout({
+function stubLayout(viewportHeight: number) {
+  return stubVirtualListLayout({
     isScroller: (element) =>
       element.tagName === "NAV" && element.classList.contains("overflow-y-auto"),
-    viewportHeight: VIEWPORT_HEIGHT,
+    viewportHeight,
     rowHeight: ROW_HEIGHT,
     scrollIntoView,
   });
-});
+}
 
-afterAll(() => restoreLayout());
+beforeAll(() => stubLayout(VIEWPORT_HEIGHT));
 
 beforeEach(() => {
   mocks.projects = [];
@@ -91,9 +90,12 @@ describe("Sidebar windowed session rows", () => {
   });
 
   it("mounts every row with the flag off", () => {
+    // More rows than fit in the viewport plus overscan.
+    const rows = sessions(40);
+    vi.mocked(useConversations).mockReturnValue(conversationPage(rows));
     renderSidebar({ features: {} });
 
-    expect(mountedRows()).toHaveLength(SESSION_COUNT);
+    expect(mountedRows()).toHaveLength(rows.length);
   });
 
   it("scrolls to the open session's row far down the list", async () => {
@@ -148,8 +150,14 @@ describe("Sidebar windowed session rows", () => {
   });
 
   it("keeps a dragged row mounted while the list scrolls to a far drop target", async () => {
+    // Drag between the first and last screens so each window has overscan on only one side.
+    const visibleRows = 4;
+    onTestFinished(stubLayout((visibleRows - 1) * ROW_PITCH + ROW_HEIGHT));
+    const targetIndex = SESSION_COUNT - visibleRows;
+    const targetId = `conv_${targetIndex}`;
     renderSidebar({ features: { ...WINDOWED, sidebar_grouping_ui: true } });
     const source = row("conv_2")!;
+    expect(row(targetId)).toBeNull();
     const start = { clientX: 50, clientY: 2 * ROW_PITCH + ROW_HEIGHT / 2 };
 
     // A browser presses the pointer before the mouse sensor's mousedown.
@@ -159,10 +167,10 @@ describe("Sidebar windowed session rows", () => {
       fireEvent.mouseMove(document, { clientX: start.clientX, clientY: start.clientY + 10 });
     });
     expect(source).toHaveClass("opacity-40");
-    scrollToRow(250);
+    scrollToRow(targetIndex);
 
     expect(row("conv_0")).toBeNull();
-    expect(row("conv_250")).not.toBeNull();
+    expect(row(targetId)).not.toBeNull();
     expect(row("conv_2")).toBe(source);
     expect(source).toHaveClass("opacity-40");
     const target = { clientX: start.clientX, clientY: ROW_HEIGHT / 2 };
@@ -175,7 +183,7 @@ describe("Sidebar windowed session rows", () => {
 
     // A row dragged down lands below its target.
     const { ids } = JSON.parse(localStorage.getItem("omnigent:sidebar-view")!).custom;
-    expect(ids.indexOf("conv_2")).toBe(ids.indexOf("conv_250") + 1);
+    expect(ids.indexOf("conv_2")).toBe(ids.indexOf(targetId) + 1);
   });
 
   it("places and reveals rows in a windowed list below another windowed list", async () => {
@@ -184,7 +192,8 @@ describe("Sidebar windowed session rows", () => {
     mocks.projectRows = Array.from({ length: 60 }, (_, index) =>
       conversation(`proj_${index}`, {
         updated_at: 2_000 - index,
-        labels: { omni_project: "Example project" },
+        project_id: "p_Example project",
+        labels: {},
       }),
     );
     vi.mocked(useConversations).mockImplementation(() =>
@@ -230,7 +239,8 @@ describe("Sidebar windowed session rows", () => {
     mocks.projectRows = Array.from({ length: 60 }, (_, index) =>
       conversation(`proj_${index}`, {
         updated_at: 2_000 - index,
-        labels: { omni_project: "Example project" },
+        project_id: "p_Example project",
+        labels: {},
       }),
     );
     vi.mocked(useConversations).mockImplementation(() =>
@@ -305,7 +315,8 @@ describe("Sidebar windowed session rows", () => {
       mocks.projects = ["Example project"];
       mocks.projectRows = sessions(SESSION_COUNT).map((session) => ({
         ...session,
-        labels: { omni_project: "Example project" },
+        project_id: "p_Example project",
+        labels: {},
       }));
       vi.mocked(useConversations).mockImplementation(() => conversationPage(mocks.projectRows));
       localStorage.setItem(

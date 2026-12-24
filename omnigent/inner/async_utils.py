@@ -12,6 +12,24 @@ from collections.abc import Callable
 from typing import Any
 
 _logger = logging.getLogger(__name__)
+_background_tasks: set[asyncio.Task[None]] = set()
+
+
+def track_background_task(
+    task: asyncio.Task[None], *, logger: logging.Logger, failure_message: str
+) -> None:
+    """Keep detached work alive until completion and report unexpected failures."""
+    _background_tasks.add(task)
+
+    def finished(completed: asyncio.Task[None]) -> None:
+        _background_tasks.discard(completed)
+        if not completed.cancelled() and (error := completed.exception()) is not None:
+            logger.warning(
+                failure_message,
+                exc_info=(type(error), error, error.__traceback__),
+            )
+
+    task.add_done_callback(finished)
 
 
 async def run_sync_on_thread(  # type: ignore[explicit-any]

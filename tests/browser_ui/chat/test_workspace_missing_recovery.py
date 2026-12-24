@@ -264,7 +264,9 @@ def test_continue_missing_workspace_in_another_directory(
                 "data-state", "open"
             )
         else:
-            panel_toggle = page.get_by_role("button", name=re.compile("right panel", re.I))
+            panel_toggle = page.locator("header.chat-header").get_by_role(
+                "button", name=re.compile(r"^(Expand|Collapse) right panel$")
+            )
             if panel_toggle.get_attribute("aria-label") == "Expand right panel":
                 activate(panel_toggle)
             activate(page.get_by_role("tab", name="Side chat 1", exact=True))
