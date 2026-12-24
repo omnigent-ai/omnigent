@@ -1,9 +1,33 @@
 import { useEffect, useLayoutEffect, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
-import { factoryKeys } from "@/lib/factoryApi";
+import { useQueryClient, type QueryClient, type QueryFilters } from "@tanstack/react-query";
+import { factoryKeys, type TicketSignOffs } from "@/lib/factoryApi";
 import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { showFactoryProject, watchTicketActivity } from "@/lib/ticketActivityUpdates";
+import {
+  showFactoryProject,
+  watchProjectSettings,
+  watchTicketActivity,
+} from "@/lib/ticketActivityUpdates";
+
+/** A membership change can invalidate a decision without advancing the ticket. */
+export function refreshApprovalDecisions(
+  client: QueryClient,
+  projectId: string,
+  membership?: string | null,
+) {
+  const filter: QueryFilters = {
+    queryKey: ["factory", projectId, "ticket"],
+    predicate: (query) => {
+      if (query.queryKey[4] !== "sign-offs") return false;
+      const current = (query.state.data as TicketSignOffs | undefined)?.membership;
+      return membership === undefined
+        ? current != null || !query.state.data
+        : membership !== current;
+    },
+  };
+  // An initial request with no cached data would otherwise be reused on invalidation.
+  void client.cancelQueries(filter).then(() => client.invalidateQueries(filter));
+}
 
 /** Set the board route before its ticket effects subscribe. */
 export function useFactoryUpdatesProject(projectId: string | null) {
@@ -53,6 +77,8 @@ export function useTicketActivityPush(projectId: string, ticketId: string, enabl
             client.removeQueries({ queryKey: factoryKeys.ticket(projectId, ticketId) });
             setState((current) => ({ ...current, live: false, removed: true }));
           } else if (Number.isSafeInteger(frame.position) && frame.position >= 0) {
+            if (frame.approval_membership !== undefined)
+              refreshApprovalDecisions(client, projectId, frame.approval_membership);
             setState((current) => ({
               ...current,
               position: Math.max(current.position ?? -1, frame.position),
@@ -69,4 +95,28 @@ export function useTicketActivityPush(projectId: string, ticketId: string, enabl
     };
   }, [projectId, ticketId, enabled, client]);
   return state.key === key ? state : { key, position: null, live: false, removed: false };
+}
+
+/**
+ * An owner's displayed board keeps its settings connection open, and re-reads the project's
+ * settings when the server pushes a change made on this server. A write made on another server
+ * is picked up by the board's timed re-read only while no Home space is linked;
+ * otherwise it shows on the board's next settings read, such as a reopen or a reload.
+ */
+export function useOwnerSettingsPush(projectId: string, enabled: boolean): void {
+  const client = useQueryClient();
+  const info = useServerInfo();
+  const capable = info !== "loading" && info.factory_project_settings_changes === true;
+  const watching = enabled && capable;
+  useEffect(() => {
+    if (!watching) return;
+    return watchProjectSettings((frame) => {
+      // A snapshot is the acknowledgment of each (re)opened connection: re-read once, so a change
+      // missed while a 1011 reconnect was in flight is picked up.
+      const relevant =
+        (frame.type === "settings_changed" && frame.project_id === projectId) ||
+        frame.type === "snapshot";
+      if (relevant) void client.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
+    });
+  }, [client, projectId, watching]);
 }
