@@ -122,6 +122,32 @@ describe("fetchFileContent", () => {
     expect(await fetchFileContent("sess_abc", "src/main.py", undefined, {})).toBe(content);
     expect(authenticatedFetch).not.toHaveBeenCalled();
   });
+
+  it("reads a family path through REST, which must acknowledge the family scope", async () => {
+    readFileViaWorkspaceApi.mockClear();
+    readFileViaWorkspaceApi.mockResolvedValue({ path: "shots/shot.png", content: "own" });
+    const familyRead = (scope: string) =>
+      new Response(JSON.stringify({ path: "shots/shot.png", content: "family" }), {
+        status: 200,
+        headers: { "X-Omnigent-File-Scope": scope },
+      });
+    authenticatedFetch
+      .mockResolvedValueOnce(familyRead("family"))
+      .mockResolvedValueOnce(familyRead("workspace"));
+
+    try {
+      const read = () =>
+        fetchFileContent("sess_abc", "shots/shot.png", undefined, { scope: "family" });
+      expect(await read()).toMatchObject({ content: "family" });
+      await expect(read()).rejects.toThrow("Workspace-constrained file reads are unavailable");
+      expect(readFileViaWorkspaceApi).not.toHaveBeenCalled();
+      expect(authenticatedFetch).toHaveBeenCalledWith(
+        "/v1/sessions/sess_abc/resources/environments/default/filesystem/shots/shot.png?scope=family",
+      );
+    } finally {
+      readFileViaWorkspaceApi.mockResolvedValue(null);
+    }
+  });
 });
 
 describe("fetchFileContentViaRest", () => {

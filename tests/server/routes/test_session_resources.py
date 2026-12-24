@@ -5469,13 +5469,17 @@ class _FamilyConversationStore(_ConversationStore):
             workspace="/workspace/project-worktrees/inherited",
         )
 
-    def get_session_family(self, session_id: str) -> list[Conversation]:
+    def get_session_family(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> list[Conversation]:
         """
         Return the session's family members, or just the session when it has none.
 
         :param session_id: Session to look up.
+        :param label_keys: Ignored; the canned members carry no unrelated labels.
         :returns: Family members, empty for an unknown session.
         """
+        del label_keys
         source = self._conversations.get(session_id)
         if source is None:
             return []
@@ -5911,6 +5915,58 @@ async def test_filesystem_family_scope_reads_no_relative_path_past_the_member_li
 
     assert response.status_code == 404, response.text
     assert fake_runner.calls == []
+
+
+_STORED_HOST_ID = "ab" * 16
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("holders", "status"), [(("first",), 200), (("first", "second"), 404)])
+async def test_filesystem_family_scope_reads_a_relative_path_from_a_stored_family(
+    runner_globals_reset: None,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    holders: tuple[str, ...],
+    status: int,
+) -> None:
+    """A stored family serves the single copy, loading only its members' routing labels."""
+    del runner_globals_reset
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    store = SqlAlchemyConversationStore(db_uri)
+    unrelated = {f"example.note.{index}": "x" for index in range(40)}
+    source = store.create_conversation(
+        host_id=_STORED_HOST_ID, workspace="/workspace/project/app", labels=unrelated
+    )
+    workers: dict[str, str] = {}
+    for name in ("first", "second"):
+        worker = store.create_conversation(
+            host_id=_STORED_HOST_ID,
+            workspace=f"/workspace/project-worktrees/{name}",
+            labels=unrelated,
+        )
+        store.add_new_sibling(source.id, worker.id, user_id=None)
+        workers[name] = worker.id
+    member_label_keys: list[tuple[str, ...] | None] = []
+    fetch_labels_bulk = sqlalchemy_store._fetch_labels_bulk
+
+    def record_label_keys(session, conversation_ids, *, keys=None):
+        member_label_keys.append(keys)
+        return fetch_labels_bulk(session, conversation_ids, keys=keys)
+
+    monkeypatch.setattr(sqlalchemy_store, "_fetch_labels_bulk", record_label_keys)
+    fake_runner = _family_relative_runner(*(workers[name] for name in holders))
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    transport = httpx.ASGITransport(app=_sessions_app(store))  # type: ignore[arg-type]
+    async with httpx.AsyncClient(transport=transport, base_url="http://server") as client:
+        response = await client.get(
+            f"/v1/sessions/{source.id}/resources/environments/default/filesystem/shot.png",
+            params={"scope": "family"},
+        )
+
+    assert response.status_code == status, response.text
+    assert sorted(_probed_session_ids(fake_runner)) == sorted(workers.values())
+    assert member_label_keys and None not in member_label_keys
 
 
 @contextlib.asynccontextmanager

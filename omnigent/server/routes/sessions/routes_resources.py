@@ -57,7 +57,12 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_terminal_name,
 )
 from omnigent.planes.image_admission import image_admission_gate
-from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
+from omnigent.runner.routing import (
+    ROUTING_LABEL_KEYS,
+    RunnerRouter,
+    routing_host_id,
+    routing_host_session,
+)
 from omnigent.runner.session_init_protocol import LaunchWindowState
 from omnigent.runner.session_prs import ASSOCIATION_REPLY
 from omnigent.runner.transports.ws_tunnel.frames import (
@@ -1739,10 +1744,15 @@ def register_resources_routes(
             pairs, in family order; empty when no other member qualifies.
         """
         try:
-            family = conversation_store.get_session_family(source.id)
+            family = conversation_store.get_session_family(
+                source.id, label_keys=ROUTING_LABEL_KEYS
+            )
         except NotImplementedError:
             return []
-        host_owner = routing_host_session(source, conversation_store)
+        loaded: dict[str, Conversation | None] = {member.id: member for member in family}
+        host_owner = routing_host_session(
+            source, conversation_store, label_keys=ROUTING_LABEL_KEYS, ancestry=loaded
+        )
         # Without a known host nothing shows that a member's files share this
         # session's filesystem, and without a known workspace the own-workspace
         # exclusion below cannot be applied.
@@ -1750,7 +1760,7 @@ def register_resources_routes(
         if host_owner is None or host_owner.host_id is None or not source_workspace:
             return []
         source_host_id = host_owner.host_id
-        # A "/" workspace holds every path, so nothing is outside it.
+        # A "/" or relative workspace leaves no bounded outside to read from.
         source_root = source_workspace.rstrip("/")
         if not source_root.startswith("/"):
             return []
@@ -1761,7 +1771,6 @@ def register_resources_routes(
             if member.id != source.id
             and (root := (member.workspace or "").rstrip("/")).startswith("/")
         ]
-        loaded: dict[str, Conversation | None] = {member.id: member for member in family}
         same_host: dict[str, bool] = {}
 
         def deepest_member(absolute_path: str) -> tuple[str, str] | None:
@@ -1783,7 +1792,9 @@ def register_resources_routes(
                 # another host may record the same path for different files, and its
                 # reads route through another host's tunnel.
                 if member.id not in same_host:
-                    owner = routing_host_session(member, conversation_store, ancestry=loaded)
+                    owner = routing_host_session(
+                        member, conversation_store, label_keys=ROUTING_LABEL_KEYS, ancestry=loaded
+                    )
                     same_host[member.id] = owner is not None and owner.host_id == source_host_id
                 if same_host[member.id]:
                     return member.id, absolute_path[len(root) + 1 :]
@@ -4469,10 +4480,9 @@ def register_resources_routes(
         absolute, relative_path = _resolve_browse_path(request, relative_path)
         family_scope = scope == "family"
         if family_scope:
-            # An absolute path is ``base=host`` with its leading slash dropped, as the
-            # client sends it; checked before browse normalization collapses extra
-            # leading slashes. Matching uses recorded workspaces, which root the
-            # primary environment; a terminal environment may be rooted elsewhere.
+            # Absolute paths arrive as ``base=host`` minus their leading slash, so a raw
+            # leading slash is refused before normalization collapses it. Recorded
+            # workspaces root only the primary environment.
             if (
                 download
                 or requested_path.startswith("/")

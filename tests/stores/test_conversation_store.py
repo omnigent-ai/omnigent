@@ -12401,6 +12401,27 @@ def test_sibling_room_check_refuses_only_what_admission_refuses(conversation_sto
     assert len(store.get_session_family(source.id)) == MAX_SESSION_FAMILY_MEMBERS
 
 
+def test_session_family_loads_only_the_requested_labels(conversation_store):
+    store = conversation_store
+    unrelated = {f"example.note.{index}": "x" for index in range(40)}
+    source = store.create_conversation(labels=unrelated)
+    worker = store.create_conversation(labels={**unrelated, "example.kept": "1"})
+    store.add_new_sibling(source.id, worker.id, user_id="alice")
+
+    for family in (
+        store.get_session_family(worker.id, label_keys=("example.kept",)),
+        store.get_session_families([source.id], label_keys=("example.kept",))[source.id],
+    ):
+        assert [(member.id, member.labels) for member in family] == [
+            (source.id, {}),
+            (worker.id, {"example.kept": "1"}),
+        ]
+    assert all(
+        unrelated.items() <= member.labels.items()
+        for member in store.get_session_family(source.id)
+    )
+
+
 @pytest.mark.parametrize("split", [False, True], ids=["one-database", "split-databases"])
 def test_sibling_room_check_follows_a_store_that_maps_ids_and_leaves_out_members(
     db_uri, tmp_path, split
