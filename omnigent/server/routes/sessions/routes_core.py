@@ -2228,10 +2228,13 @@ def register_core_routes(
         # the request ends, before an outliving create can finish reading them.
         form = await request.form(max_files=21) if content_type == "multipart/form-data" else None
         if form is not None and (form.get("bundle") is not None or "initial_files" not in form):
+            reported_failures: list[Exception] = []
             try:
-                result = await _create_bundled_session_from_multipart(request, user_id)
+                result = await _create_bundled_session_from_multipart(
+                    request, user_id, reported_failures
+                )
             except Exception as exc:
-                if activity_reporting.server_activity_observed():
+                if exc not in reported_failures and activity_reporting.server_activity_observed():
                     await activity_reporting.report_server_activity(
                         activity_reporting.BundledSessionCreated(
                             session_id=None,
@@ -2242,16 +2245,6 @@ def register_core_routes(
                         )
                     )
                 raise
-            if activity_reporting.server_activity_observed():
-                await activity_reporting.report_server_activity(
-                    activity_reporting.BundledSessionCreated(
-                        session_id=result.session_id,
-                        http_status=201,
-                        actor_id=user_id,
-                        request=request,
-                        result=result,
-                    )
-                )
             # Surface the freshly-minted session id (the request path has no
             # {session_id} on create); the middleware promotes a bag session_id
             # to the audit row's session_id column.
@@ -3014,6 +3007,7 @@ def register_core_routes(
     async def _create_bundled_session_from_multipart(
         request: Request,
         user_id: str | None,
+        reported_failures: list[Exception],
     ) -> CreatedSessionResponse:
         """
         Handle multipart ``POST /v1/sessions`` with inline agent upload.
@@ -3024,6 +3018,8 @@ def register_core_routes(
             ``"alice@example.com"``. Used to authorize
             ``metadata.parent_session_id`` and enforce
             runner ownership on parent inheritance.
+        :param reported_failures: Gets each failure the create step
+            has reported itself.
         :returns: :class:`CreatedSessionResponse` with the new
             session id.
         :raises HTTPException: 422 when a required multipart part is
@@ -3323,7 +3319,9 @@ def register_core_routes(
             ):
                 parsed_metadata.labels = {**(parsed_metadata.labels or {}), **foreign}
 
-        async def create(parsed_metadata: SessionCreateMetadata) -> CreatedSessionResponse:
+        async def create_unreported(
+            parsed_metadata: SessionCreateMetadata,
+        ) -> CreatedSessionResponse:
             git_branch: str | None = None
             created_worktree_path: str | None = None
             if git_options is not None:
@@ -3520,6 +3518,36 @@ def register_core_routes(
                     managed=parsed_metadata.host_type == "managed",
                     workspace=parsed_metadata.workspace,
                     host_id=parsed_metadata.host_id,
+                )
+            return result
+
+        async def create(parsed_metadata: SessionCreateMetadata) -> CreatedSessionResponse:
+            # Reported from the work itself, which a top-level create finishes even
+            # after its client gives up.
+            try:
+                result = await create_unreported(parsed_metadata)
+            except Exception as exc:
+                reported_failures.append(exc)
+                if activity_reporting.server_activity_observed():
+                    await activity_reporting.report_server_activity(
+                        activity_reporting.BundledSessionCreated(
+                            session_id=None,
+                            http_status=None,
+                            actor_id=user_id,
+                            request=request,
+                            error=exc,
+                        )
+                    )
+                raise
+            if activity_reporting.server_activity_observed():
+                await activity_reporting.report_server_activity(
+                    activity_reporting.BundledSessionCreated(
+                        session_id=result.session_id,
+                        http_status=201,
+                        actor_id=user_id,
+                        request=request,
+                        result=result,
+                    )
                 )
             return result
 

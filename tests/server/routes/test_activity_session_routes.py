@@ -23,7 +23,7 @@ import sqlalchemy as sa
 from fastapi import FastAPI
 
 from omnigent.db.utils import now_epoch
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import activity_reporting
 from omnigent.server.activity_reporting import (
     BundledSessionCreated,
@@ -33,8 +33,10 @@ from omnigent.server.activity_reporting import (
     SessionForked,
 )
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
+from omnigent.server.routes.sessions import routes_core
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.session_journal_store import SessionJournalStore
+from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.server._activity_capture import RecordingObserver
 from tests.server.helpers import build_agent_bundle, create_test_agent
@@ -231,6 +233,52 @@ async def test_a_failed_bundled_create_reports_the_error_it_raised(
     assert (failed.session_id, failed.http_status, failed.actor_id) == (None, None, None)
     assert failed.result is None
     assert isinstance(failed.error, Exception)
+
+
+@pytest.mark.parametrize("client_gives_up", [False, True])
+async def test_a_bundled_create_that_fails_once_stored_is_reported_once(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    reports: RecordingObserver,
+    monkeypatch: pytest.MonkeyPatch,
+    client_gives_up: bool,
+) -> None:
+    """The create reports its own failure, which it reaches even after its client gives up."""
+    stored: list[str] = []
+    release = asyncio.Event()
+    fault = OmnigentError("profile store unavailable", code=ErrorCode.INTERNAL_ERROR)
+
+    async def failing_record_profile(_request: Any, session_id: str, *args: Any) -> None:
+        # The session's row is in; recording its profile is a step after.
+        stored.append(session_id)
+        await release.wait()
+        raise fault
+
+    monkeypatch.setattr(routes_core, "record_profile", failing_record_profile)
+    create = asyncio.create_task(
+        _bundled_create(client, build_agent_bundle("activity-agent", executor=_CLAUDE_SDK))
+    )
+    try:
+        await poll_until_async(lambda: stored, timeout_s=5)
+        if client_gives_up:
+            create.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await create
+            release.set()
+            await poll_until_async(lambda: reports.activities, timeout_s=5)
+        else:
+            release.set()
+            assert (await create).status_code >= 400
+    finally:
+        release.set()
+        create.cancel()
+        await asyncio.gather(create, return_exceptions=True)
+
+    (failed,) = reports.activities
+    assert isinstance(failed, BundledSessionCreated)
+    assert (failed.session_id, failed.http_status, failed.error) == (None, None, fault)
+    [session_id] = stored
+    assert SqlAlchemyConversationStore(db_uri).get_conversation(session_id) is None
 
 
 # -- forks and continuations ----------------------------------------------------------

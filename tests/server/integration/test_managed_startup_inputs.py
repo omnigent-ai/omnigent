@@ -1311,18 +1311,18 @@ async def test_multipart_input_keeps_attachment_in_session_namespace(
     assert blocks[0]["type"] == "input_file" and blocks[0]["filename"] == "context.txt"
     stored = SqlAlchemyFileStore(db_uri).get(blocks[0]["file_id"], session_id=session_id)
     assert stored is not None and stored.session_id == session_id
-    if not cancelled:
-        # The create reports itself, and its initial file reports no status of its own.
-        [created] = observer.of(BundledSessionCreated if bundled else SessionCreated)
-        assert (created.session_id, created.http_status) == (session_id, 201)
-        [uploaded] = observer.of(FileUploaded)
-        assert (uploaded.session_id, uploaded.http_status, uploaded.initial_input) == (
-            session_id,
-            None,
-            True,
-        )
-        assert uploaded.resource["id"] == stored.id
-        assert (uploaded.size, uploaded.content_type) == (29, "text/plain")
+    # The create reports itself, even once its client gave up, and its initial file
+    # reports no status of its own.
+    [created] = observer.of(BundledSessionCreated if bundled else SessionCreated)
+    assert (created.session_id, created.http_status) == (session_id, 201)
+    [uploaded] = observer.of(FileUploaded)
+    assert (uploaded.session_id, uploaded.http_status, uploaded.initial_input) == (
+        session_id,
+        None,
+        True,
+    )
+    assert uploaded.resource["id"] == stored.id
+    assert (uploaded.size, uploaded.content_type) == (29, "text/plain")
     downloaded = await env.client.get(
         f"/v1/sessions/{session_id}/resources/files/{stored.id}/content"
     )
