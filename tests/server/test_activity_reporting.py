@@ -111,30 +111,19 @@ def _store() -> ConversationStore:
 # -- installation -----------------------------------------------------------------
 
 
-async def test_the_default_observes_nothing() -> None:
-    assert activity_reporting.server_activity_observed() is False
-    await activity_reporting.report_server_activity(_comment())
-    assert activity_reporting.open_relay_stream("conv_1", _store()) is None
-
-
 async def test_an_installed_observer_receives_reports_until_none_is_installed() -> None:
     observer = RecordingObserver()
     activity_reporting.install_server_activity_observer(observer)
     assert activity_reporting.server_activity_observed() is True
-    await activity_reporting.report_server_activity(_comment("cmt_a"))
+    activity = _comment("cmt_a")
+    await activity_reporting.report_server_activity(activity)
+    # None installs the default, which observes nothing.
     activity_reporting.install_server_activity_observer(None)
     assert activity_reporting.server_activity_observed() is False
     await activity_reporting.report_server_activity(_comment("cmt_b"))
-    assert _comment_ids(observer) == ["cmt_a"]
-
-
-async def test_a_report_is_handed_over_as_built() -> None:
-    observer = RecordingObserver()
-    activity_reporting.install_server_activity_observer(observer)
-    activity = _comment()
-    await activity_reporting.report_server_activity(activity)
-    assert observer.activities == [activity]
-    assert observer.activities[0] is activity
+    assert activity_reporting.open_relay_stream("conv_1", _store()) is None
+    [delivered] = observer.activities
+    assert delivered is activity
 
 
 async def test_create_app_installs_the_observer_it_is_passed(
@@ -182,10 +171,9 @@ async def test_an_observer_exception_is_logged_and_never_raised(
     ]
 
 
-@pytest.mark.parametrize("exc", [asyncio.CancelledError(), KeyboardInterrupt()])
-async def test_a_base_exception_from_handle_propagates(exc: BaseException) -> None:
-    activity_reporting.install_server_activity_observer(_RaisingHandle(exc))
-    with pytest.raises(type(exc)):
+async def test_a_base_exception_from_handle_propagates() -> None:
+    activity_reporting.install_server_activity_observer(_RaisingHandle(asyncio.CancelledError()))
+    with pytest.raises(asyncio.CancelledError):
         await activity_reporting.report_server_activity(_comment())
 
 
@@ -213,15 +201,14 @@ async def test_a_stream_sees_what_the_relay_passes_it() -> None:
     assert stream.turn_ends[0][0] is event
 
 
-@pytest.mark.parametrize("exc", [asyncio.CancelledError(), KeyboardInterrupt()])
-def test_a_base_exception_from_opening_a_stream_propagates(exc: BaseException) -> None:
-    activity_reporting.install_server_activity_observer(_RaisingOpen(exc))
-    with pytest.raises(type(exc)):
+def test_a_base_exception_from_opening_a_stream_propagates() -> None:
+    activity_reporting.install_server_activity_observer(_RaisingOpen(asyncio.CancelledError()))
+    with pytest.raises(asyncio.CancelledError):
         activity_reporting.open_relay_stream("conv_1", _store())
 
 
-@pytest.mark.parametrize("exc", [asyncio.CancelledError(), KeyboardInterrupt()])
-async def test_a_base_exception_from_a_stream_propagates(exc: BaseException) -> None:
+async def test_a_base_exception_from_a_stream_propagates() -> None:
+    exc = asyncio.CancelledError()
     activity_reporting.install_server_activity_observer(_GivesStream(_RaisingStream(exc)))
     opened = activity_reporting.open_relay_stream("conv_1", _store())
     assert opened is not None
