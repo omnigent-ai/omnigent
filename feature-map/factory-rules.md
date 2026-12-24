@@ -223,7 +223,7 @@ configured from the owner's ⋯ menu **Home space** dialog when both `factory` a
 when searching tickets; the global shell, the right rail, a new editor,
 and ownership transfer remain outside Config.
 
-## Project templates
+### Project templates
 
 With Factory and `factory_config_templates` enabled, the project owner can
 open **Config → Advanced → Export template** to download
