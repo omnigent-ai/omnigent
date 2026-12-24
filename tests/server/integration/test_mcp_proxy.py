@@ -1,7 +1,8 @@
 """Integration tests for the MCP proxy endpoint ``POST /v1/sessions/{id}/mcp``.
 
 Covers JSON-RPC validation, method routing, and error paths that do
-not require a live runner connection.  The MCP endpoint proxies
+not require a live runner connection, and when a watcher's ``sys_watch_set``
+skips its approval card.  The MCP endpoint proxies
 JSON-RPC requests to the runner's MCP servers; these tests exercise
 the validation layer and error handling on the AP server side.
 
@@ -15,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import traceback
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -37,6 +37,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
 )
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import create_test_session
 
 pytestmark = pytest.mark.asyncio
@@ -507,7 +508,8 @@ def _configure_claude_session(
     permissions.grant(owner, session_id, LEVEL_OWNER)
 
 
-# A worker mode naming a Codex worker with no launch args and an approve-for-me label.
+# Worker modes naming a Codex worker: one launched approve-for-me, one with only its label.
+_CODEX_LAUNCHED_WORKER = "codex-approve-for-me"
 _CODEX_LABEL_ONLY_WORKER = "codex-label-only"
 
 
@@ -548,8 +550,15 @@ def _build_person_chain(
     worker = store.create_conversation(agent_id=root.agent_id, parent_conversation_id=parent_id)
     if worker_owner is not None:
         permissions.ensure_user(worker_owner)
-    if worker_mode == _CODEX_LABEL_ONLY_WORKER:
-        store.update_conversation(worker.id, harness_override="codex-native")
+    if worker_mode in (_CODEX_LAUNCHED_WORKER, _CODEX_LABEL_ONLY_WORKER):
+        codex_args = (
+            PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
+            if worker_mode == _CODEX_LAUNCHED_WORKER
+            else []
+        )
+        store.update_conversation(
+            worker.id, harness_override="codex-native", terminal_launch_args=codex_args
+        )
         store.set_labels(worker.id, {_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY: "approve-for-me"})
         permissions.grant(worker_owner or owner, worker.id, LEVEL_OWNER)
         return worker.id
@@ -611,6 +620,15 @@ async def _call_guarded_tool(
             id="agent-started-root",
         ),
         pytest.param("default", {}, None, "default", None, False, id="manual-root"),
+        pytest.param(
+            "dontAsk",
+            {},
+            None,
+            _CODEX_LAUNCHED_WORKER,
+            None,
+            False,
+            id="deny-root-codex-approve-for-me-child",
+        ),
         pytest.param("auto", {}, None, "auto", _OTHER_OWNER, False, id="different-owner"),
         pytest.param("auto", {}, None, "bypassPermissions", None, False, id="looser-child"),
         pytest.param(
@@ -686,7 +704,7 @@ async def test_a_watcher_from_a_person_started_chain_runs_without_its_card(
             assert execution["params"]["watchApprovalChecked"] is True
             executions.clear()
         else:
-            assert watch["result"]["resultType"] == "input_required", watch
+            assert watch["result"].get("resultType") == "input_required", watch
             [(elicitation_id, card)] = watch["result"]["inputRequests"].items()
             assert _WATCH_CARD in card["params"]["message"], card
             _pending_policy_ask_writes.pop(elicitation_id, None)
@@ -806,17 +824,19 @@ async def test_a_watcher_keeps_its_card_when_the_chain_owner_scan_is_cut_short(
         assert executions == []
 
 
-def _read_by_watcher_check() -> bool:
-    """Whether the store read on this stack happens inside the watcher's chain walk."""
-    return any(frame.name == "_chain_allows_watcher_skip" for frame in traceback.extract_stack())
+# The statements of one watch hop, PRAGMA checkouts excluded; the root is read once.
+_WATCH_HOP_QUERIES = 18
 
 
-async def test_a_watcher_check_reads_only_the_parents_of_its_worker(
+async def test_a_watch_hop_reads_the_chain_root_once(
     client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The watcher check reuses the worker the policy build loaded and reads only its parent."""
+    """The watcher check reuses the root the policy build loaded, so the hop reads it once.
+
+    Counts every statement of the watch request, construction and evaluation both.
+    """
     root_id = (await create_test_session(client, name="reload-watch-root"))["id"]
     worker_id = await asyncio.to_thread(
         _build_person_chain,
@@ -828,27 +848,20 @@ async def test_a_watcher_check_reads_only_the_parents_of_its_worker(
         worker_mode="auto",
         worker_owner=None,
     )
-    store_type = type(get_conversation_store())
-    chain_reads: list[str] = []
-    real_get_conversation = store_type.get_conversation
-
-    def counting_get_conversation(self: Any, conversation_id: str, **kwargs: Any) -> Any:
-        if _read_by_watcher_check():
-            chain_reads.append(conversation_id)
-        return real_get_conversation(self, conversation_id, **kwargs)
-
-    monkeypatch.setattr(store_type, "get_conversation", counting_get_conversation)
     executions: list[dict[str, Any]] = []
 
     def runner(request: httpx.Request) -> httpx.Response:
         executions.append(json.loads(request.content))
         return httpx.Response(200, json={"result": {"output": "ran"}})
 
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(runner), base_url="http://runner.test"
-    ) as runner_client:
-        watch = await _call_guarded_tool(
-            client, worker_id, runner_client, monkeypatch, _WATCH_CALL
-        )
+    with recorded_statements(db_uri) as statements:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(runner), base_url="http://runner.test"
+        ) as runner_client:
+            watch = await _call_guarded_tool(
+                client, worker_id, runner_client, monkeypatch, _WATCH_CALL
+            )
     assert watch["result"].get("resultType") != "input_required", watch
-    assert chain_reads == [root_id], chain_reads
+    # Connection checkouts emit PRAGMAs, which vary with the pool and are not counted.
+    queries = [sql for sql in statements if not sql.startswith("PRAGMA")]
+    assert len(queries) == _WATCH_HOP_QUERIES, queries

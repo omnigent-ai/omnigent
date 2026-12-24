@@ -506,7 +506,7 @@ def _confirmed_chain_mode(session: Conversation, harness: str) -> str | None:
 
 
 def _permission_looseness(session: Conversation, harness: str) -> int | None:
-    """How loose *session*'s confirmed mode is, or ``None`` when its mode cannot be told.
+    """How loose *session*'s confirmed mode is, or ``None`` when it cannot be told or denies.
 
     Only harnesses with named mode concepts qualify, so SDK and ACP sessions always ask.
     """
@@ -516,17 +516,24 @@ def _permission_looseness(session: Conversation, harness: str) -> int | None:
     mode = _confirmed_chain_mode(session, harness)
     if mode is None:
         return None
+    concept = concepts.get(mode, "")
+    # dontAsk is in the approval-skipping set but denies, so a chain holding it asks.
+    if concept == "deny":
+        return None
     if mode in APPROVAL_SKIPPING_PERMISSION_MODES:
         return _APPROVAL_SKIPPING_LOOSENESS
-    return _LOOSENESS_BY_CONCEPT.get(concepts.get(mode, ""))
+    return _LOOSENESS_BY_CONCEPT.get(concept)
 
 
 def _chain_allows_watcher_skip(
-    worker: Conversation, worker_harness: str | None, conversation_store: ConversationStore
+    worker: Conversation,
+    worker_harness: str | None,
+    conversation_store: ConversationStore,
+    loaded_rows: Mapping[str, Conversation],
 ) -> bool:
     """Walk the parents of *worker* and report whether its watchers may skip the card.
 
-    Only the ancestors are read; *worker* carries :data:`WATCH_CHAIN_LABEL_KEYS`.
+    An ancestor in *loaded_rows* is not read again; the others are read from the store.
     """
     chain: list[tuple[Conversation, str | None]] = [(worker, canonicalize_harness(worker_harness))]
     while (member_id := chain[-1][0].parent_conversation_id) is not None:
@@ -534,7 +541,11 @@ def _chain_allows_watcher_skip(
             member.id == member_id for member, _ in chain
         ):
             return False
-        member = conversation_store.get_conversation(member_id, label_keys=WATCH_CHAIN_LABEL_KEYS)
+        member = loaded_rows.get(member_id)
+        if member is None:
+            member = conversation_store.get_conversation(
+                member_id, label_keys=WATCH_CHAIN_LABEL_KEYS
+            )
         if member is None:
             return False
         chain.append((member, _chain_member_harness(member)))
@@ -568,7 +579,10 @@ def _chain_allows_watcher_skip(
 
 
 def watcher_approval_skip_allowed(
-    worker: Conversation, worker_harness: str | None, conversation_store: ConversationStore
+    worker: Conversation,
+    worker_harness: str | None,
+    conversation_store: ConversationStore,
+    loaded_rows: Mapping[str, Conversation] | None = None,
 ) -> bool:
     """Whether a worker's ``sys_watch_set`` may run without its approval card.
 
@@ -577,13 +591,17 @@ def watcher_approval_skip_allowed(
     error answers ``False``, so the card stays.
 
     :param worker: The worker session the caller already loaded, labelled with
-        :data:`WATCH_CHAIN_LABEL_KEYS`; its ancestors are read from the store.
+        :data:`WATCH_CHAIN_LABEL_KEYS`.
     :param worker_harness: The harness the worker runs, from its spec, or ``None``.
-    :param conversation_store: The store the ancestors are read from.
+    :param conversation_store: The store the other ancestors are read from.
+    :param loaded_rows: Ancestors the caller already read with every
+        :data:`WATCH_CHAIN_LABEL_KEYS` label, by id, e.g. the spawn tree's root.
     :returns: Whether the watcher skips the card.
     """
     try:
-        return _chain_allows_watcher_skip(worker, worker_harness, conversation_store)
+        return _chain_allows_watcher_skip(
+            worker, worker_harness, conversation_store, loaded_rows or {}
+        )
     except Exception:
         _logger.warning("Could not check the session chain for a watcher; asking", exc_info=True)
         return False

@@ -20,7 +20,7 @@ from __future__ import annotations
 import enum
 import logging
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC
 from functools import partial
@@ -749,6 +749,7 @@ def _worker_watch_skip_review(
     conversation: Conversation | None,
     harness: str | None,
     conversation_store: ConversationStore,
+    loaded_rows: Mapping[str, Conversation] | None = None,
 ) -> Callable[[PolicyEvent], PolicyResponse] | None:
     """The scheduled-task review for a worker's ask spec, letting its watchers skip the card.
 
@@ -761,6 +762,8 @@ def _worker_watch_skip_review(
         or ``None``.
     :param harness: The harness the conversation runs, e.g. ``"claude-native"``.
     :param conversation_store: The store the chain is read from.
+    :param loaded_rows: Ancestors the build already loaded with every watch-chain label,
+        by id, so the check does not read them again.
     :returns: A policy callable, or ``None`` when the ordinary review applies.
     """
     from omnigent.server.scheduled.harness_settings import (
@@ -778,7 +781,9 @@ def _worker_watch_skip_review(
     assert fallback is not None
     return watcher_approval_skip(
         fallback,
-        partial(watcher_approval_skip_allowed, conversation, harness, conversation_store),
+        partial(
+            watcher_approval_skip_allowed, conversation, harness, conversation_store, loaded_rows
+        ),
     )
 
 
@@ -1218,6 +1223,8 @@ def build_policy_engine(
         # is genuinely gone (deleted mid-request). Read once to confirm before
         # deciding — never silently proceed on an absent root.
         root_conv = conversation_store.get_conversation(root_conversation_id)
+    # The root row carries every label, so a watcher check reuses it instead of re-reading it.
+    loaded_root = {root_conv.id: root_conv} if root_conv is not None else None
     initial_labels = _seed_and_load_labels(
         conversation_id=conversation_id,
         label_defs=label_defs,
@@ -1360,6 +1367,7 @@ def build_policy_engine(
             conversation=conv,
             harness=_session_harness(conv, child_spec or spec),
             conversation_store=conversation_store,
+            loaded_rows=loaded_root,
         )
         if worker_review is not None:
             fallback = worker_review
