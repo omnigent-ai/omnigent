@@ -218,7 +218,8 @@ _ENVELOPE_KEYS: Final = frozenset(
 )
 # Optional: the operations of the revisions before this one, newest first, as
 # ``{"complete": bool, "operations": [[operation_id, digest], ...]}``. Complete means it
-# lists every revision of the writer's window, so a retry check can trust it alone.
+# lists every revision of the writer's window, so a retry check can trust it alone. A
+# malformed one is read as no list.
 _RECENT_OPERATIONS: Final = "recent_operations"
 
 
@@ -380,6 +381,8 @@ class _Revision:
     # The (operation_id, digest) of the revisions before this one, newest first.
     recent_operations: tuple[tuple[str, str], ...] | None = None
     operations_complete: bool = False
+    # A list was stored but is malformed; reads ignore it and verify_record reports it.
+    operations_malformed: bool = False
 
 
 @dataclass(frozen=True)
@@ -764,9 +767,13 @@ class ImmutableDocumentStore:
         successor = head.latest
         # Newer revisions whose operation lists may still name the ones read next.
         listing: list[_Revision] = [head.latest]
+        if head.latest.operations_malformed:
+            raise self._corrupt(ref, f"revision {head.count} has an invalid operation list")
         for number in range(head.count - 1, 0, -1):
             revision = self._read_revision(ref, number)
             self._check_link(ref, revision, successor)
+            if revision.operations_malformed:
+                raise self._corrupt(ref, f"revision {number} has an invalid operation list")
             for newer in listing:
                 listed = newer.recent_operations or ()
                 offset = newer.revision - 1 - number
@@ -1783,11 +1790,9 @@ class ImmutableDocumentStore:
                 value = self._validate_value(raw["value"])
             except InvalidInput as error:
                 raise bad(f"stored value is invalid: {error}") from None
-        recent, complete = None, False
+        listed = None
         if _RECENT_OPERATIONS in raw:
-            recent, complete = self._parse_recent_operations(
-                raw[_RECENT_OPERATIONS], number, prev_digest, bad
-            )
+            listed = self._parse_recent_operations(raw[_RECENT_OPERATIONS], number, prev_digest)
         if (
             _HEX64_RE.fullmatch(text("digest")) is None
             or compute_envelope_digest(raw) != raw["digest"]
@@ -1806,29 +1811,28 @@ class ImmutableDocumentStore:
             operation_id=raw["operation_id"],
             request_digest=raw["request_digest"],
             digest=raw["digest"],
-            recent_operations=recent,
-            operations_complete=complete,
+            recent_operations=None if listed is None else listed[0],
+            operations_complete=listed is not None and listed[1],
+            operations_malformed=_RECENT_OPERATIONS in raw and listed is None,
         )
 
     def _parse_recent_operations(
-        self,
-        found: Any,
-        number: int,
-        prev_digest: str | None,
-        bad: Callable[[str], CorruptData],
-    ) -> tuple[tuple[tuple[str, str], ...], bool]:
-        """A revision's operation list, checked strictly: at most the window and no more
-        than its predecessors, newest first, and an incomplete one never reaches revision 1."""
+        self, found: Any, number: int, prev_digest: str | None
+    ) -> tuple[tuple[tuple[str, str], ...], bool] | None:
+        """A revision's operation list, or ``None`` when it is malformed: longer than the
+        writer's window or the revision's predecessors, not starting at the predecessor, or
+        incomplete yet reaching revision 1. A malformed list is ignored, so the retry check
+        walks; only :meth:`verify_record` reports it."""
         if not isinstance(found, dict) or set(found) != {"complete", "operations"}:
-            raise bad("invalid recent operations")
+            return None
         complete, operations = found["complete"], found["operations"]
         if (
             type(complete) is not bool
             or not isinstance(operations, list)
-            or len(operations) > min(self._limits.idempotency_window, number - 1)
+            or len(operations) > min(self._limits.idempotency_window - 1, number - 1)
             or (not complete and not 0 < len(operations) < number - 1)
         ):
-            raise bad("invalid recent operations")
+            return None
         entries: list[tuple[str, str]] = []
         for entry in operations:
             if (
@@ -1839,10 +1843,10 @@ class ImmutableDocumentStore:
                 or not isinstance(entry[1], str)
                 or _HEX64_RE.fullmatch(entry[1]) is None
             ):
-                raise bad("invalid recent operation")
+                return None
             entries.append((entry[0], entry[1]))
         if entries and entries[0][1] != prev_digest:
-            raise bad("recent operations do not start at the predecessor")
+            return None
         return tuple(entries), complete
 
     def _check_link(self, ref: _Ref, previous: _Revision, current: _Revision) -> None:
