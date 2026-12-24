@@ -132,6 +132,12 @@ describe("FactorySlackLinksSettings", () => {
     expect(Boolean(screen.queryByRole("button", { name: "Repair #starting" }))).toBe(
       state === "needs_repair",
     );
+    if (state === "needs_repair") {
+      expect(screen.getByRole("button", { name: "Repair #starting" })).toHaveAttribute(
+        "data-variant",
+        "default",
+      );
+    }
     const calls = list.mock.calls.length;
     await act(async () => {
       await vi.advanceTimersByTimeAsync(30000);

@@ -3410,7 +3410,7 @@ export function useDeleteProject() {
           total: ids.length,
         });
       }
-      if (deleteTickets && preview.remaining !== "unknown") {
+      if (deleteTickets && preview.remaining !== "unknown" && preview.remaining > 0) {
         await clearProjectTickets(id, onTicketProgress);
       }
       await apiDeleteProject(id);
