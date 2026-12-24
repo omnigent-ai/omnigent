@@ -181,6 +181,18 @@ function renderChat({
   };
 }
 
+it.each([
+  ['<code data-note="</code>">T-5</code>', 0],
+  ["see <!-- <code> --> T-5", 1],
+  ["<!-- note --> T-5", 0],
+  ['<div>\n<a href="x"\n\nsee T-5', 0],
+  ["<!--> <a href=x>\n\nsee T-5", 0],
+] as const)("respects authored HTML boundaries in %s", (text, count) => {
+  renderChat({ text });
+  expect(screen.queryAllByRole("link", { name: "T-5" })).toHaveLength(count);
+  expect(requests).toEqual([]);
+});
+
 it.each([false, true])(
   "links an assistant reply on the correct Factory board (shared: %s)",
   (shared) => {
