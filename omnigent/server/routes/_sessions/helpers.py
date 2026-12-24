@@ -152,6 +152,7 @@ from omnigent.server import (
     presence,
     session_live_state,
     session_pull_requests,
+    session_status_watch,
     shutdown_state,
 )
 from omnigent.server._elicitation_registry import (
@@ -6174,6 +6175,7 @@ def _publish_status(
         _session_last_applied_intake[session_id] = max(
             _session_last_applied_intake.get(session_id, 0), status_intake
         )
+        session_status_watch.publish(session_id)
     if status not in ("running", "waiting"):
         session_live_state.record_child_status(
             session_id, None, status, handoffs=session_live_state.handoff_count(session_id)
