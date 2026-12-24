@@ -32,6 +32,12 @@ from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runtime import pending_inputs
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server import activity_reporting
+from omnigent.server.activity_reporting import (
+    BundledSessionCreated,
+    FileUploaded,
+    SessionCreated,
+)
 from omnigent.server.app import create_app
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import new_move_claim, parse_sandbox_config
@@ -59,6 +65,7 @@ from tests._helpers.polling import poll_until_async
 from tests._helpers.saved_inputs import seed_saved_inputs
 from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
+from tests.server._activity_capture import RecordingObserver
 from tests.server.helpers import (
     RecordingRunner,
     build_agent_bundle,
@@ -1254,6 +1261,8 @@ async def test_multipart_input_keeps_attachment_in_session_namespace(
         )
     else:
         metadata["agent_id"] = agent["id"]
+    observer = RecordingObserver()
+    activity_reporting.install_server_activity_observer(observer)
     create = env.client.post(
         "/v1/sessions",
         data={"metadata": json.dumps(metadata)},
@@ -1302,6 +1311,18 @@ async def test_multipart_input_keeps_attachment_in_session_namespace(
     assert blocks[0]["type"] == "input_file" and blocks[0]["filename"] == "context.txt"
     stored = SqlAlchemyFileStore(db_uri).get(blocks[0]["file_id"], session_id=session_id)
     assert stored is not None and stored.session_id == session_id
+    if not cancelled:
+        # The create reports itself, and its initial file reports no status of its own.
+        [created] = observer.of(BundledSessionCreated if bundled else SessionCreated)
+        assert (created.session_id, created.http_status) == (session_id, 201)
+        [uploaded] = observer.of(FileUploaded)
+        assert (uploaded.session_id, uploaded.http_status, uploaded.initial_input) == (
+            session_id,
+            None,
+            True,
+        )
+        assert uploaded.resource["id"] == stored.id
+        assert (uploaded.size, uploaded.content_type) == (29, "text/plain")
     downloaded = await env.client.get(
         f"/v1/sessions/{session_id}/resources/files/{stored.id}/content"
     )
