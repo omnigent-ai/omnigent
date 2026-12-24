@@ -74,7 +74,17 @@ vi.mock("@/store/chatStore", async (importOriginal) => ({
   ensureConversationStreamed: vi.fn().mockResolvedValue(undefined),
 }));
 
-vi.mock("@/components/composer/ComposerAddMenu", () => ({ ComposerAddMenu: () => null }));
+// The menu is stubbed to a bare trigger that calls its attach handler; the menu itself is not under test here.
+vi.mock("@/components/composer/ComposerAddMenu", () => ({
+  ComposerAddMenu: ({ testIdPrefix, onAttach }: { testIdPrefix: string; onAttach: () => void }) => (
+    <button
+      type="button"
+      aria-label="Add"
+      data-testid={`${testIdPrefix}-attach`}
+      onClick={onAttach}
+    />
+  ),
+}));
 const mic = vi.hoisted(() => ({ current: null as ComposerMicButtonProps | null }));
 vi.mock("@/components/ComposerMicButton", () => ({
   ComposerMicButton: (props: ComposerMicButtonProps) => {
@@ -829,6 +839,26 @@ describe("side chat opened from a + button", () => {
     expect(screen.getByTestId("side-chat-input")).not.toHaveFocus();
     expect(screen.getByTestId("main-composer")).toHaveFocus();
     expect(useChatStore.getState().sideChatComposers[childId]?.autoFocus).toBe(false);
+  });
+});
+
+describe("side chat attach picker", () => {
+  it("keeps the file input laid out inside the + trigger's wrapper, invisible and out of the way", () => {
+    const { container } = renderPane(<SideChatPane childId={childId} />);
+    const trigger = screen.getByTestId("side-chat-attach");
+    const input = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    expect(input).not.toHaveClass("hidden");
+    expect(input).not.toHaveAttribute("hidden");
+    expect(input).toHaveClass("absolute", "inset-0", "opacity-0", "pointer-events-none");
+    expect(input).toHaveAttribute("tabindex", "-1");
+    expect(input).toHaveAttribute("aria-hidden", "true");
+    expect(input.parentElement).toHaveClass("relative");
+    expect(input.parentElement).toContainElement(trigger);
+
+    const clicked = vi.fn();
+    input.addEventListener("click", clicked);
+    fireEvent.click(trigger);
+    expect(clicked).toHaveBeenCalledTimes(1);
   });
 });
 
