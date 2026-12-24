@@ -4834,6 +4834,49 @@ it.each(["unavailable", "network", "malformed", "unclassified404", "detail404"] 
   },
 );
 
+it("keeps a dismissed failed connection link closed across phone parent rerenders", async () => {
+  const server = serve();
+  server.ruleFailure = "unavailable";
+  function PhoneConnections() {
+    const [open, setOpen] = useState(false);
+    const [revision, setRevision] = useState(0);
+    return (
+      <>
+        <button type="button" onClick={() => setOpen(true)}>
+          Connections
+        </button>
+        <button type="button" onClick={() => setRevision(revision + 1)}>
+          Rerender {revision}
+        </button>
+        <FactoryConnectionsMenu
+          projectId={PROJECT_ID}
+          projectName="Payments"
+          initialStage={STAGES[0]}
+          owner={false}
+          slackAvailable
+          panel={{
+            open,
+            onOpenChange: (next) => setOpen(next),
+            onCloseAutoFocus: (event) => event.preventDefault(),
+          }}
+        />
+      </>
+    );
+  }
+  mount(
+    <PhoneConnections />,
+    "/projects/Payments?connections=jira&connection=connection-1",
+    CONNECTIONS_INFO,
+  );
+  expect(await screen.findByText("Couldn't load connection details. Please retry.")).toBeVisible();
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  fireEvent.click(screen.getByRole("button", { name: "Rerender 0" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+  expect(await screen.findByRole("button", { name: "Retry" })).toBeVisible();
+});
+
 it("honors Retry-After without retrying a throttled rule automatically", async () => {
   const server = serve();
   server.ruleFailure = "throttled";

@@ -86,6 +86,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
   const rebasePath = useRebasePath();
   const titleId = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const openedLink = useRef<string | null>(null);
   const [localOpen, setLocalOpen] = useState(false);
   const open = props.panel?.open ?? localOpen;
   const setOpen = props.panel?.onOpenChange ?? setLocalOpen;
@@ -105,7 +106,15 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
   useEffect(() => {
     const provider = searchParams.get(PROJECT_CONNECTIONS_PARAM);
     const id = searchParams.get(PROJECT_CONNECTION_PARAM);
-    if (!available || !provider || !id) return;
+    if (!provider || !id) {
+      openedLink.current = null;
+      return;
+    }
+    if (!available) return;
+    // Open once per deep link; retained params and parent rerenders must not reopen a dismissed panel.
+    const link = `${provider}:${id}`;
+    if (openedLink.current === link) return;
+    openedLink.current = link;
     setRequestedConnection({ provider, id });
     setConnectionUnavailable(false);
     setOpen(true);
