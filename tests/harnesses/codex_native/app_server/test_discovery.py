@@ -226,7 +226,7 @@ async def test_probe_codex_model_options_uses_launch_config_and_marks_default(
     monkeypatch.setattr(
         codex_native_app_server,
         "_databricks_launch_materialization",
-        lambda *, model, profile, servable_models=None: (
+        lambda *, model, profile, servable_models=None, servable_host=None: (
             codex_native_app_server._DatabricksLaunchMaterialization(
                 config_overrides=[
                     'model="databricks-gpt-5-4"',

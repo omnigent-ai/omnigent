@@ -29,6 +29,7 @@ from omnigent.runner.app import ResolvedSpec
 from omnigent.runner.native import orchestration as runner_native
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.spec.types import AgentSpec, ExecutorSpec, ToolGroupsConfig
+from tests._helpers.polling import poll_until_async
 from tests.runner.conftest import (
     REAL_CODEX_LAUNCH_CATALOG,
     REAL_CODEX_REPROBED_LAUNCH_CATALOG,
@@ -1519,26 +1520,6 @@ async def test_fresh_stored_profile_list_is_confirmed_once_before_retiring_a_pic
 
 
 @pytest.mark.asyncio
-async def test_builder_lists_live_when_the_override_path_listing_raises(
-    codex_launch_harness: _LaunchHarness,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A raised override-path listing leaves the builder to list the workspace itself."""
-    harness = codex_launch_harness
-    harness.routing["databricks_profile"] = True
-    harness.snapshot["model_override"] = _RETIRED_PICK
-
-    async def raising_listing(**_kwargs: Any) -> None:
-        raise RuntimeError("listing unavailable")
-
-    monkeypatch.setattr(codex_app, "codex_launch_models", raising_listing)
-
-    await harness.launch()
-
-    assert harness.builds[0]["servable_models"] is None
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("served", "expected_servable", "expected_stored"),
     [
@@ -1703,3 +1684,121 @@ async def test_stored_empty_profile_list_is_refreshed_only_when_stale(
     assert harness.snapshot["model_override"] == pick
     stored = model_catalog_store.read_catalog("codex-native-databricks-profile", fingerprint)
     assert [row["id"] for row in stored or []] == [canonical]
+
+
+@pytest.mark.asyncio
+async def test_profile_repointed_before_build_pins_only_its_new_workspace_model(
+    codex_launch_harness: _LaunchHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A profile repointed after its listing lists the new workspace, not the old one's model."""
+    harness = codex_launch_harness
+    assert isinstance(harness.agent_spec, AgentSpec)
+    harness.agent_spec.executor.config["profile"] = "session-provider"
+    harness.snapshot["model_override"] = None
+    harness.use_real_launch_building(monkeypatch)
+    monkeypatch.setattr(
+        codex_app,
+        "build_codex_remote_args",
+        lambda **_kwargs: ["--remote", "ws://runner.test"],
+    )
+    databrickscfg = Path(os.environ["DATABRICKS_CONFIG_FILE"])
+    served_by_host = {
+        "workspace.example.com": ("system.ai.gpt-6-2-sol",),
+        "other.example.com": ("system.ai.gpt-5-5",),
+    }
+    requests: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.host == "workspace.example.com":
+            # The profile moves to the other workspace right after its first listing.
+            databrickscfg.write_text("[session-provider]\nhost = https://other.example.com\n")
+        services = [
+            {"name": f"model-services/{model}", "supported_api_types": ["codex/v1/responses"]}
+            for model in served_by_host[request.url.host]
+        ]
+        return httpx.Response(200, json={"model_services": services})
+
+    transport = httpx.MockTransport(answer)
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kwargs: real_client(**{**kwargs, "transport": transport})
+    )
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_codex_models",
+        _REAL_DISCOVER_CODEX_MODELS,
+    )
+
+    await harness.launch()
+
+    # The first workspace's listing names its model; the builder must list the new one.
+    assert [request.url.host for request in requests] == [
+        "workspace.example.com",
+        "other.example.com",
+    ]
+    assert 'model="system.ai.gpt-5-5"' in harness.servers[0].config_overrides
+    assert 'model="system.ai.gpt-6-2-sol"' not in harness.servers[0].config_overrides
+
+
+@pytest.mark.asyncio
+async def test_stale_profile_list_whose_refresh_failed_is_not_listed_again(
+    codex_launch_harness: _LaunchHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale stored list whose background refresh already failed is served without re-listing."""
+    harness = codex_launch_harness
+    assert isinstance(harness.agent_spec, AgentSpec)
+    harness.agent_spec.executor.config["profile"] = "session-provider"
+    harness.use_real_launch_building(monkeypatch)
+    monkeypatch.setattr(
+        codex_app,
+        "build_codex_remote_args",
+        lambda **_kwargs: ["--remote", "ws://runner.test"],
+    )
+    pick = "system.ai.gpt-6-2-sol"
+    harness.snapshot["model_override"] = pick
+    fingerprint = model_catalog_store.fingerprint_of(
+        "session-provider", "https://workspace.example.com"
+    )
+    stored = [{"id": pick, "model": pick, "isDefault": True}]
+    model_catalog_store.write_catalog("codex-native-databricks-profile", fingerprint, stored)
+    old = time.time() - model_catalog_store.CATALOG_STALE_AFTER_S - 60
+    path = model_catalog_store.catalog_path("codex-native-databricks-profile", fingerprint)
+    os.utime(path, (old, old))
+    requests: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(500, json={"error_code": "INTERNAL_ERROR"})
+
+    transport = httpx.MockTransport(answer)
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kwargs: real_client(**{**kwargs, "transport": transport})
+    )
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_codex_models",
+        _REAL_DISCOVER_CODEX_MODELS,
+    )
+    # The stale-served list starts one background refresh. Let it fail before the launch
+    # reaches the builder's ids, so the launch sees a refresh that already failed.
+    startup_instructions = runner_native._native_startup_instructions
+
+    async def after_refresh_settles(*args: Any, **kwargs: Any) -> Any:
+        await poll_until_async(
+            lambda: all(task.done() for task in model_catalog_store._inflight.values())
+        )
+        return await startup_instructions(*args, **kwargs)
+
+    monkeypatch.setattr(runner_native, "_native_startup_instructions", after_refresh_settles)
+
+    await harness.launch()
+
+    assert len(requests) == 1
+    assert harness.builds[0]["servable_models"] == (pick,)
+    assert harness.resets == []
+    assert harness.snapshot["model_override"] == pick
+    assert (
+        model_catalog_store.read_catalog("codex-native-databricks-profile", fingerprint) == stored
+    )

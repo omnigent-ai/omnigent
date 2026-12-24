@@ -2482,6 +2482,7 @@ async def codex_launch_models(
     launch: NativeCodexLaunch,
     reload: bool = False,
     outcome: ProfileListingOutcome | None = None,
+    host: str | None = None,
 ) -> CodexLaunchModels | None:
     """
     Resolve the models one launch shape can run.
@@ -2495,11 +2496,14 @@ async def codex_launch_models(
     :param launch: An already-resolved ``model=None`` launch shape.
     :param reload: Await a fresh list instead of reading the store.
     :param outcome: Records how a profile launch's listing went, for its builder.
+    :param host: The profile's workspace origin, when the caller already resolved
+        it; ``None`` resolves it here.
     :returns: The shape's models, or ``None`` when the list is unknown. A
         profile whose workspace answered with no models returns empty rows.
     """
     if launch.profile is not None:
-        host = await asyncio.to_thread(_profile_gateway_host, launch.profile)
+        if host is None:
+            host = await asyncio.to_thread(_profile_gateway_host, launch.profile)
         if host is None:
             return None
         return await _profile_codex_launch_models(
@@ -2622,7 +2626,9 @@ async def _profile_codex_launch_models(
     return CodexLaunchModels(rows=rows, stale=stale, from_store=from_store)
 
 
-async def codex_profile_servable_models(profile: str) -> tuple[str, ...] | None:
+async def codex_profile_servable_models(
+    profile: str, *, host: str | None = None
+) -> tuple[str, ...] | None:
     """
     List the ids a profile launch's builder may pin, from the shared store.
 
@@ -2633,13 +2639,16 @@ async def codex_profile_servable_models(profile: str) -> tuple[str, ...] | None:
     that re-listing fails, the stored list stands in.
 
     :param profile: ``~/.databrickscfg`` profile name, e.g. ``"oss"``.
+    :param host: The workspace origin the caller resolved for this launch; the
+        ids are listed from it. ``None`` resolves it here.
     :returns: Servable ids in launch preference order; ``None`` when the profile
         resolves no workspace host, or when no listing ran and its outcome is
         unknown, so the builder lists live.
     """
     from omnigent.models import model_catalog_store
 
-    host = await asyncio.to_thread(_profile_gateway_host, profile)
+    if host is None:
+        host = await asyncio.to_thread(_profile_gateway_host, profile)
     if host is None:
         return None
     fingerprint = model_catalog_store.fingerprint_of(profile, host)
@@ -4480,6 +4489,7 @@ def _databricks_launch_materialization(
     model: str | None,
     profile: str,
     servable_models: Sequence[str] | None = None,
+    servable_host: str | None = None,
 ) -> _DatabricksLaunchMaterialization:
     """
     Resolve the Databricks-profile routing pieces of a Codex launch.
@@ -4495,6 +4505,8 @@ def _databricks_launch_materialization(
         catalog default.
     :param profile: ``~/.databrickscfg`` profile name, e.g. ``"oss"``.
     :param servable_models: Ids the caller already listed, or ``None`` to list here.
+    :param servable_host: The workspace origin ``servable_models`` were listed from.
+        Ids for any other host are ignored, so the workspace is listed here.
     :returns: The materialized overrides, pinned model, and host.
     :raises CodexDatabricksProfileMissingError: When the profile resolves no
         workspace host.
@@ -4503,9 +4515,8 @@ def _databricks_launch_materialization(
     if not host:
         raise CodexDatabricksProfileMissingError(profile)
     host = host.rstrip("/")
-    resolved_model = _resolve_databricks_codex_model(
-        host, profile, model, servable_models=servable_models
-    )
+    listed = servable_models if servable_host == host else None
+    resolved_model = _resolve_databricks_codex_model(host, profile, model, servable_models=listed)
     base_url, auth_command, auth_refresh_interval_ms, auth_config = _databricks_codex_gateway(
         host, profile
     )
@@ -4717,6 +4728,7 @@ def build_codex_native_server(
     model: str | None,
     profile: str | None,
     servable_models: Sequence[str] | None = None,
+    servable_host: str | None = None,
     bridge_dir: Path,
     session_id: str | None = None,
     ap_server_url: str | None = None,
@@ -4745,6 +4757,9 @@ def build_codex_native_server(
         ``"<your-profile>"``.
     :param servable_models: The profile workspace's servable ids, already
         listed by the caller; ``None`` lists the workspace here.
+    :param servable_host: The workspace origin ``servable_models`` were listed
+        from. The ids are used only when the profile resolves to this host;
+        otherwise the workspace is listed here.
     :param bridge_dir: Native Codex bridge directory; the policy hook is
         pointed at it and reads the session id + Omnigent coordinates from it.
     :param session_id: Owning session for diagnostics before bridge state exists.
@@ -4812,7 +4827,10 @@ def build_codex_native_server(
     pinned_model = model
     if profile is not None:
         databricks = _databricks_launch_materialization(
-            model=model, profile=profile, servable_models=servable_models
+            model=model,
+            profile=profile,
+            servable_models=servable_models,
+            servable_host=servable_host,
         )
         config_overrides.extend(databricks.config_overrides)
         env["DATABRICKS_HOST"] = databricks.host

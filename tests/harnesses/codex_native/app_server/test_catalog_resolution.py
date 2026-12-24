@@ -165,6 +165,7 @@ def test_build_codex_native_server_pins_the_listed_models_without_listing(
         model=None,
         profile=_PROFILE,
         servable_models=("system.ai.gpt-5-6-sol", "system.ai.gpt-5-5"),
+        servable_host=_PROFILE_HOST,
         bridge_dir=tmp_path / "bridge",
         codex_path=sys.executable,
     )
