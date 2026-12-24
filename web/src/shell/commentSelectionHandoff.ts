@@ -1,6 +1,9 @@
 // A selection to comment on, handed from a view that can't host comments (the Changes review) to
 // the file's viewer, which applies it once its text has loaded.
 
+import { useEffect, useRef } from "react";
+import { toast } from "sonner";
+
 import type { ActiveSelection } from "./codeViewerHelpers";
 import { anchorStartIn } from "./commentAnchoring";
 import type { FilePosition } from "./FileViewerContext";
@@ -49,10 +52,39 @@ export function resolveCommentSelection(
 /** The lines a request selects, cited so the viewer opens the file's source on them. */
 export function commentSelectionLines(request: CommentSelectionRequest): FilePosition | undefined {
   // Lines keep their line breaks, as the review's current-version lines do.
-  const lines = request.text.split(/(?<=\n)/);
+  const lines = request.text.match(/[^\n]*\n|[^\n]+/g) ?? [""];
   const range = selectedLineRange(lines, request.start_index, request.end_index);
   if (!range) return undefined;
   return range.end > range.start
     ? { line: range.start, endLine: range.end }
     : { line: range.start };
+}
+
+export const COMMENT_SELECTION_MOVED =
+  "The selected text has changed since; select it again to comment.";
+
+/** Why a new selection didn't replace the comment being written. */
+export const FINISH_COMMENT_FIRST = "Post or clear the comment you're writing first.";
+
+// Taken requests, so a view that remounts, or the next one to show the file, never reapplies one.
+const takenRequests = new WeakSet<CommentSelectionRequest>();
+
+/** Applies `request` once to `path`'s view, when `content`, its settled text, is known. */
+export function useCommentSelectionRequest(
+  request: CommentSelectionRequest | undefined,
+  path: string,
+  content: string | null,
+  apply: (selection: ActiveSelection) => void,
+): void {
+  const applyRef = useRef(apply);
+  useEffect(() => {
+    applyRef.current = apply;
+  });
+  useEffect(() => {
+    if (!request || request.path !== path || content === null || takenRequests.has(request)) return;
+    takenRequests.add(request);
+    const outcome = resolveCommentSelection(request, content);
+    if (outcome.kind === "moved") toast.error(COMMENT_SELECTION_MOVED);
+    else applyRef.current(outcome.selection);
+  }, [request, path, content]);
 }

@@ -29,6 +29,7 @@ from omnigent.errors import ElicitationDeclinedError, ErrorPhase
 from omnigent.harnesses.codex_native.shell_input import native_shell_authorization
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.inner.executor import (
+    CONVERSATION_ID_EXTRA_KEY,
     CompactionComplete,
     CompactionStarted,
     Executor,
@@ -37,6 +38,7 @@ from omnigent.inner.executor import (
     ExecutorEvent,
     ExecutorWait,
     InjectionDeliveryAmbiguous,
+    InterruptOutcome,
     LiveMcpHarnessNotRunning,
     LiveMcpServerStatus,
     Message,
@@ -59,7 +61,7 @@ from omnigent.native.input_diagnostics import (
     input_delivery_scope,
     log_input_event,
 )
-from omnigent.policies.types import FAIL_CLOSED_PHASES
+from omnigent.policies.types import FAIL_CLOSED_PHASES, fails_closed
 from omnigent.runtime.harnesses._scaffold import HarnessApp, PolicyVerdictPayload, TurnContext
 from omnigent.runtime.prompt import dedupe_tool_output_images
 from omnigent.runtime.tool_output import cap_tool_output
@@ -294,8 +296,19 @@ class ExecutorAdapter(HarnessApp):
                 extra["reasoning_effort"] = effort
         if request.max_output_tokens is not None:
             extra["max_tokens"] = int(request.max_output_tokens)
+        # The server conversation id (unlike session_key, stable across runner restarts) lets
+        # executors that spawn a child process, such as Pi, expose it to that process.
+        from omnigent.runtime.telemetry import current_session_id as bound_session_id
+
+        conversation_id = ctx.session_id or bound_session_id()
+        if conversation_id:
+            extra[CONVERSATION_ID_EXTRA_KEY] = conversation_id
         # model_override is the per-request override; takes precedence over the spec default.
-        config = ExecutorConfig(model=request.model_override, extra=extra)
+        config = ExecutorConfig(
+            model=request.model_override,
+            extra=extra,
+            factory_role_automation=ctx.factory_role_automation,
+        )
         tools = _normalize_tool_schemas(request.tools or [])
         system_prompt = request.instructions or ""
         # Install stable bridges once on first use — the SDK closure-captures them from the first
@@ -537,6 +550,7 @@ class ExecutorAdapter(HarnessApp):
                         clean_exit = True
                         return
                     if isinstance(event, ExecutorError):
+                        ctx.framework_context_injected = event.framework_context_injected
                         _turn_outcome = "error"
                         log_input_event(
                             _logger,
@@ -661,7 +675,8 @@ class ExecutorAdapter(HarnessApp):
             if self._current_ctx is ctx:
                 self._current_ctx = None
                 self._current_agent = None
-            if not clean_exit:
+            # A newer turn already running on this executor owns it; reaping would end that turn.
+            if not clean_exit and self._current_ctx is None:
                 self._abandon_executor(executor)
             turn_finished.set()
 
@@ -724,8 +739,25 @@ class ExecutorAdapter(HarnessApp):
         reach a session that is still running; an unconfirmed stop drops the executor at once
         and reaps it in the background, so the response stays within the runner's deadline.
         """
-        response = await super()._handle_interrupt_event()
         executor = self._executor
+        if executor is not None and executor.interrupt_requires_confirmation():
+            try:
+                async with asyncio.timeout(2.8):
+                    outcome = await executor.interrupt_session_outcome(self._session_key)
+            except Exception:
+                _logger.warning(
+                    "inner session %s interrupt failed", self._session_key, exc_info=True
+                )
+                return Response(status_code=503)
+            if outcome is InterruptOutcome.FAILED:
+                return Response(status_code=503)
+            if outcome is InterruptOutcome.ALREADY_FINISHED:
+                return Response(status_code=200)
+            if not self._in_flight:
+                return Response(status_code=204)
+            return await super()._handle_interrupt_event()
+
+        response = await super()._handle_interrupt_event()
         if executor is None:
             return response
         if not executor.resumes_after_interrupt():
@@ -888,6 +920,8 @@ class ExecutorAdapter(HarnessApp):
                 continue
             if ctx.cancelled.is_set():
                 return
+            # Set when the harness may hold the message without confirming it.
+            unconfirmed = False
             try:
                 with (
                     input_delivery_scope(
@@ -904,9 +938,15 @@ class ExecutorAdapter(HarnessApp):
                             self._session_key, content
                         )
                         outcome = "executor_accepted" if accepted else "executor_refused"
-                    except InjectionDeliveryAmbiguous:
+                    except InjectionDeliveryAmbiguous as exc:
                         # The harness may already hold the message; resending could duplicate it.
-                        accepted, outcome = True, "executor_ambiguous"
+                        # Its text can quote the harness's screen, so only its type is logged.
+                        _logger.warning(
+                            "Live message delivery is ambiguous (%s); not resending: %s",
+                            type(exc).__name__,
+                            "executor_ambiguous",
+                        )
+                        accepted, outcome, unconfirmed = True, "executor_ambiguous", True
                     except BaseException as exc:
                         log_input_event(
                             _logger,
@@ -943,6 +983,7 @@ class ExecutorAdapter(HarnessApp):
                     InjectionConsumedEvent(
                         type="injection.consumed",
                         injection_id=injection_id,
+                        delivery_unconfirmed=unconfirmed,
                     )
                 )
 
@@ -1052,7 +1093,9 @@ class ExecutorAdapter(HarnessApp):
         label = self._harness_label
         # Extra field, stamped only when present so other cards serialize unchanged.
         extras: dict[str, Any] = (
-            {"ask_user_question": ask_user_question} if ask_user_question else {}
+            {"ask_user_question": ask_user_question, "tool_name": tool_name}
+            if ask_user_question
+            else {}
         )
         return ElicitationRequestParams(
             mode="form",
@@ -1214,7 +1257,7 @@ class ExecutorAdapter(HarnessApp):
         ctx = self._current_ctx
         if ctx is None:
             # Orphaned callback — fail closed for tool-call phases; ALLOW for advisory ones.
-            fail_closed = phase in FAIL_CLOSED_PHASES
+            fail_closed = fails_closed(phase, data, FAIL_CLOSED_PHASES)
             action = "POLICY_ACTION_DENY" if fail_closed else "POLICY_ACTION_ALLOW"
             self._orphan_callback_count += 1
             _logger.error(
@@ -1449,6 +1492,8 @@ class ExecutorAdapter(HarnessApp):
             # Capture provider-reported usage for the response.completed payload.
             _keep_turn_usage(event, ctx)
             ctx.native_acceptance = event.native_acceptance
+            ctx.framework_context_injected = event.framework_context_injected
+            ctx.framework_context_ids = event.framework_context_ids
         elif isinstance(event, CompactionStarted):
             from omnigent.server.schemas import CompactionInProgressEvent
 

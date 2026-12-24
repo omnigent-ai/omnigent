@@ -405,7 +405,7 @@ def distinct_store_clock(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _seed_sessions_behind_side_chats(
-    db_uri: str, *, visible_count: int, side_chat_count: int, labels: dict[str, str] | None = None
+    db_uri: str, *, visible_count: int, side_chat_count: int, project: str | None = None
 ) -> set[str]:
     """Create visible sessions, then newer side chats; return the visible ids."""
     agent_id = generate_agent_id()
@@ -413,13 +413,18 @@ def _seed_sessions_behind_side_chats(
         agent_id, name=f"side-chat-agent-{agent_id}", bundle_location="test:///bundle"
     )
     conv_store = SqlAlchemyConversationStore(db_uri)
+    project_id = None
+    if project:
+        from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+        project_id = SqlAlchemyProjectStore(db_uri).create("a" * 32, project, None).id
     visible = {
-        conv_store.create_conversation(agent_id=agent_id, labels=labels).id
+        conv_store.create_conversation(agent_id=agent_id, project_id=project_id).id
         for _ in range(visible_count)
     }
     for _ in range(side_chat_count):
         conv_store.create_conversation(
-            agent_id=agent_id, labels={**(labels or {}), SIDE_CHAT_LABEL_KEY: "1"}
+            agent_id=agent_id, project_id=project_id, labels={SIDE_CHAT_LABEL_KEY: "1"}
         )
     return visible
 
@@ -451,7 +456,7 @@ async def test_list_sessions_side_chats_do_not_take_page_slots(
         db_uri,
         visible_count=visible_count,
         side_chat_count=side_chat_count,
-        labels={"omni_project": project} if project else None,
+        project=project,
     )
     if project:
         # A newer session outside the folder must stay out of the folder's page.
@@ -1557,30 +1562,10 @@ async def test_patch_session_not_found(client: httpx.AsyncClient) -> None:
 
 
 async def test_list_projects_empty(client: httpx.AsyncClient) -> None:
-    """No project labels anywhere → empty project list."""
+    """No project store is configured, so the project list is empty."""
     resp = await client.get("/v1/sessions/projects")
     assert resp.status_code == 200
     assert resp.json() == []
-
-
-async def test_list_projects_returns_names_sorted(
-    client: httpx.AsyncClient,
-    db_uri: str,
-) -> None:
-    """Projects surface as a sorted list of names."""
-    conv_store = SqlAlchemyConversationStore(db_uri)
-    a = conv_store.create_conversation()
-    b = conv_store.create_conversation()
-    conv_store.set_labels(a.id, {"omni_project": "Sprint 42"})
-    conv_store.set_labels(b.id, {"omni_project": "Customer X"})
-
-    resp = await client.get("/v1/sessions/projects")
-    assert resp.status_code == 200
-    # Label-only projects (no first-class row) list with id=None, sorted by name.
-    assert resp.json() == [
-        {"id": None, "name": "Customer X", "icon": None, "muted": False},
-        {"id": None, "name": "Sprint 42", "icon": None, "muted": False},
-    ]
 
 
 # ── GET /v1/sessions?project= (filter) ───────────────────────────────
@@ -1599,7 +1584,10 @@ async def test_list_sessions_filtered_by_project(
     agent_store.create(agent_id, name="project-agent", bundle_location="test:///bundle")
     filed = conv_store.create_conversation(agent_id=agent_id)
     conv_store.create_conversation(agent_id=agent_id)  # unfiled
-    conv_store.set_labels(filed.id, {"omni_project": "X"})
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    project = SqlAlchemyProjectStore(db_uri).create("a" * 32, "X", None)
+    conv_store.set_conversation_project(filed.id, project.id)
 
     resp = await client.get("/v1/sessions?project=X")
     assert resp.status_code == 200
@@ -1611,14 +1599,17 @@ async def test_list_sessions_empty_project_returns_unfiled(
     client: httpx.AsyncClient,
     db_uri: str,
 ) -> None:
-    """``?project=`` (empty) returns only sessions with no project label."""
+    """``?project=`` (empty) returns only sessions with no project id."""
     agent_store = SqlAlchemyAgentStore(db_uri)
     conv_store = SqlAlchemyConversationStore(db_uri)
     agent_id = generate_agent_id()
     agent_store.create(agent_id, name="project-agent", bundle_location="test:///bundle")
     filed = conv_store.create_conversation(agent_id=agent_id)
     unfiled = conv_store.create_conversation(agent_id=agent_id)
-    conv_store.set_labels(filed.id, {"omni_project": "X"})
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    project = SqlAlchemyProjectStore(db_uri).create("a" * 32, "X", None)
+    conv_store.set_conversation_project(filed.id, project.id)
 
     resp = await client.get("/v1/sessions?project=")
     assert resp.status_code == 200
