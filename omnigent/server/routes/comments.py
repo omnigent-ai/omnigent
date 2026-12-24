@@ -232,13 +232,15 @@ def create_comments_router(
         _require_persisted_session_id(session_id)
         # A comment's keys are uuids. A read by an id that isn't one would fail ahead
         # of the access check, which answers it as it does any missing comment.
+        ids_are_uuids = parse_uuid(session_id) is not None and parse_uuid(comment_id) is not None
         comment = (
-            await asyncio.to_thread(store.get, comment_id, session_id)
-            if parse_uuid(session_id) and parse_uuid(comment_id)
-            else None
+            await asyncio.to_thread(store.get, comment_id, session_id) if ids_are_uuids else None
         )
         unattributed = comment is not None and comment.created_by is None
         await _require_session_access(user_id, session_id, LEVEL_EDIT if unattributed else level)
+        if not ids_are_uuids:
+            # The answer the store's uuid bind gives such an id.
+            raise OmnigentError("Not found.", code=ErrorCode.NOT_FOUND)
         if comment is None:
             raise OmnigentError("Comment not found", code=ErrorCode.NOT_FOUND)
         if comment.created_by is not None and comment.created_by != user_id:

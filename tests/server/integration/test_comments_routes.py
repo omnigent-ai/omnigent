@@ -769,10 +769,10 @@ async def test_malformed_comment_ids_get_the_access_checks_answer(
     auth_client: httpx.AsyncClient,
     db_uri: str,
 ) -> None:
-    """A body edit or delete by an id that isn't a uuid is answered like a missing comment.
+    """A body edit or delete by an id that isn't a uuid gets the access check's answer first.
 
-    The access check answers first: an unauthenticated caller gets 401 and a reader
-    403. Only a caller who passes it learns that the comment isn't there.
+    An unauthenticated caller gets 401 and a reader 403. Only a caller who passes the
+    check learns that there is no such comment, with the 404 ``main`` gives it.
     """
     session_id = _seed_session_with_grants(
         db_uri, {"alice@example.com": LEVEL_EDIT, "bob@example.com": LEVEL_READ}
@@ -791,6 +791,20 @@ async def test_malformed_comment_ids_get_the_access_checks_answer(
         assert edited.status_code == expected, (url, headers, edited.text)
         deleted = await auth_client.delete(url, headers=headers)
         assert deleted.status_code == expected, (url, headers, deleted.text)
+    # Past the check, an id that isn't a uuid gets the answer the store's uuid bind
+    # gives it, and a uuid that names no comment gets the comment routes' own.
+    missing_comment = f"/v1/sessions/{session_id}/comments/{'0' * 32}"
+    for url, message in (
+        (malformed_comment, "Not found."),
+        (missing_comment, "Comment not found"),
+    ):
+        edited = await auth_client.patch(url, json={"body": "Edited"}, headers=alice)
+        deleted = await auth_client.delete(url, headers=alice)
+        for response in (edited, deleted):
+            assert (response.status_code, response.json()["error"]["message"]) == (404, message), (
+                url,
+                response.text,
+            )
 
 
 async def test_commenter_can_write_own_comments_but_not_drive_the_agent(
