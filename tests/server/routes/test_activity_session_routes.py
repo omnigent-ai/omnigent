@@ -49,6 +49,8 @@ from tests.server.integration._session_continuation import (
     live_runner as live_runner,
 )
 from tests.server.routes.test_factory_identity_sessions import (
+    HEADERS,
+    PROJECT_AGENT_ID,
     _project_with_identity,
     _start,
 )
@@ -425,6 +427,42 @@ async def test_a_role_start_undone_by_a_later_step_reports_nothing(
 
     assert started.status_code == 500, started.text
     assert len(granted) == 1
+    assert observer.of(SessionCreated) == []
+
+
+async def test_a_role_start_whose_sandbox_launch_fails_reports_nothing(
+    client_for: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A role's session is undone when its sandbox launch can't be scheduled.
+    from omnigent.server.managed_hosts import parse_sandbox_config
+
+    client = client_for("factory")
+    client._transport.app.state.sandbox_config = parse_sandbox_config(
+        {"server_url": "https://managed-test.example.com", "providers": [{"provider": "daytona"}]}
+    )
+    launched: list[str] = []
+
+    def unavailable(session_id: str, *_: Any, **__: Any) -> None:
+        launched.append(session_id)
+        raise OmnigentError("launch unavailable", code=ErrorCode.INTERNAL_ERROR)
+
+    monkeypatch.setattr(routes_core, "_start_managed_launch_task", unavailable)
+    repository = {"url": "https://git.example.com/team/app.git", "branch": "main"}
+    config = {"agent_id": PROJECT_AGENT_ID, "repository": repository, "host_id": "__sandbox__"}
+    created = await client.post(
+        "/v1/projects", json={"name": "P", "config": config}, headers=HEADERS
+    )
+    project_id = created.json()["id"]
+    enabled = await client.put(
+        f"/v1/projects/{project_id}/factory", json={"enabled": True}, headers=HEADERS
+    )
+    assert enabled.status_code == 200, enabled.text
+    observer = _observe(RecordingObserver())
+
+    started = await _start(client, project_id, "orchestrator")
+
+    assert started.status_code == 500, started.text
+    assert len(launched) == 1
     assert observer.of(SessionCreated) == []
 
 
