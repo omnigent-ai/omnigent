@@ -9,6 +9,9 @@ _NAME_SPLIT = re.compile(r"[._\-+]+")
 _LEGACY_CODE = re.compile(r"```[\s\S]*?```|`[^`\n]*`")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _BACKTICK_RUN = re.compile(r"(?<!`)`+(?!`)")
+_AGENT_NON_MENTIONS = re.compile(
+    r"^(?: {4}| {0,3}\t).*|https?://[^\s`]+|@[\w.+-]+@[\w.-]+", re.MULTILINE | re.IGNORECASE
+)
 _PYTHON_IGNORECASE_I = str.maketrans({"ı": "i", "İ": "i"})
 
 
@@ -122,16 +125,18 @@ def mentioned_people(text: str, people: Iterable[str], *, roles: Iterable[str] =
     return _first_mentions(text, _aliases(people, {role.casefold() for role in roles}))
 
 
-def mentioned_roles(text: str, roles: Mapping[str, str]) -> list[str]:
+def mentioned_roles(text: str, roles: Mapping[str, str], *, strict: bool = False) -> list[str]:
     """The roles ``@``-mentioned by name in *text*, outside code, in order of first mention.
 
     *roles* maps each role's id to its name; names match as people's forms do.
+    Strict routing ignores Markdown code, URLs and email-like tokens in agent comments.
     """
     if "@" not in text:
         return []
-    return _first_mentions(
-        outside_code(text), {name.casefold(): role_id for role_id, name in roles.items()}
+    visible = (
+        outside_markdown_code(_AGENT_NON_MENTIONS.sub(" ", text)) if strict else outside_code(text)
     )
+    return _first_mentions(visible, {name.casefold(): role_id for role_id, name in roles.items()})
 
 
 def resolved_person_mentions(

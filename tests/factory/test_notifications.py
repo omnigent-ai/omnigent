@@ -190,9 +190,6 @@ class _Board:
             self.sent,
             elect_scanner=lambda: True,
             batch_writes_enabled=lambda: self.flags.enabled(Feature.FACTORY_DIGEST_WRITES),
-            agent_role_mentions_enabled=lambda: self.flags.enabled(
-                Feature.FACTORY_AGENT_ROLE_MENTIONS
-            ),
         )
 
     def _enabled(self, owner: str | None) -> bool:
@@ -2624,10 +2621,27 @@ _INFO = "It's for your information. No reply is needed."
 _WORKER = "the ticket's worker"
 
 
+@pytest.fixture
+def enable_agent_mentions(board: _Board) -> None:
+    board.worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        batch_writes_enabled=lambda: True,
+        agent_role_mentions_enabled=lambda: True,
+    )
+
+
 @pytest.mark.parametrize(
     ("author", "text", "relayed"),
     [
         ("worker", "CI is green at abc1234.", None),
+        ("worker", "@Lead check the logs.", None),
+        ("worker", "@Lead pushed 4f9c2ab.", ("reviewer", _WORKER, _RE_REVIEW)),
+        (
+            "worker",
+            "@Lead @Reliability Reviewer check the logs.",
+            ("reliability", _WORKER, _RE_REVIEW),
+        ),
         ("worker", "Pushed 4f9c2ab with the fix.", ("reviewer", _WORKER, _RE_REVIEW)),
         ("worker", "@Reviewer the log is attached.", ("reviewer", _WORKER, _RE_REVIEW)),
         (
@@ -2652,9 +2666,12 @@ _WORKER = "the ticket's worker"
     ],
     ids=[
         "status",
+        "router-mention",
+        "router-mention-new-head",
+        "router-and-second-reviewer",
         "new-head-past-gate-ok",
         "mention",
-        "second-listed-reviewer",
+        "second-listed-reviewer-only",
         "preview-engineer",
         "mention-of-worker",
         "co-reviewer",
@@ -2663,6 +2680,7 @@ _WORKER = "the ticket's worker"
         "non-listed-reviewer-mention",
     ],
 )
+@pytest.mark.usefixtures("enable_agent_mentions")
 @pytest.mark.asyncio
 async def test_review_relays_ask_for_action_only_when_there_is_some(
     board: _Board, author: str, text: str, relayed: tuple[str, str, str] | None
@@ -2711,6 +2729,8 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
     ]
     if relayed is None:
         assert relays == []
+        if "@Lead" in text:
+            assert board.states(project, ticket) == [NOTIFICATION_DIGEST_PENDING]
         return
     recipient, role_name, then = relayed
     [relay] = relays
@@ -2723,11 +2743,32 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
 @pytest.mark.parametrize(
     ("text", "availability", "expected"),
     [
-        ("@Reviewer and @Reliability Reviewer", "live", ["Reviewer", "Reliability Reviewer"]),
-        ("@Reliability Reviewer", "offline", ["Reviewer"]),
-        ("@Reliability Reviewer", "refused", ["Reviewer"]),
-        ("@Reliability Reviewer pushed 4f9c2ab", "disabled", ["Reviewer"]),
-        ("@Reliability Reviewer", "disabled", []),
+        pytest.param(
+            "@Reviewer and @Reliability Reviewer",
+            "live",
+            ["Reviewer", "Reliability Reviewer"],
+            id="both-listed-reviewers",
+        ),
+        pytest.param(
+            "@Reliability Reviewer pushed 4f9c2ab",
+            "live",
+            ["Reviewer", "Reliability Reviewer"],
+            id="second-listed-reviewer",
+        ),
+        pytest.param("@QA the log is attached.", "live", ["QA"], id="fyi-non-reviewer"),
+        ("@Reliability Reviewer", "offline", []),
+        ("@Reliability Reviewer pushed 4f9c2ab", "offline", ["Reviewer"]),
+        ("@Reliability Reviewer pushed 4f9c2ab", "refused", ["Reviewer"]),
+        ("@Reliability Reviewer", "refused", []),
+        ("@QA pushed 4f9c2ab", "live", ["Reviewer", "QA"]),
+        ("@QA @Design @Docs pushed 4f9c2ab", "live", ["Reviewer", "QA", "Design"]),
+        ("@Reliability Reviewer @QA @Design @Docs", "offline", ["QA", "Design"]),
+        ("See ``@Reviewer``", "live", []),
+        ("Example:\n\n    @Reviewer", "live", []),
+        ("Example:\n```text\n@Reviewer", "live", []),
+        ("See https://x/@Reviewer", "live", []),
+        ("See @Reviewer@example.com", "live", []),
+        ("``@Reviewer`` @QA check the logs.", "live", ["QA"]),
         (
             "@Engineer @QA @qa @Design @Docs @Reliability Reviewer",
             "live",
@@ -2735,11 +2776,12 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
         ),
     ],
 )
+@pytest.mark.usefixtures("enable_agent_mentions")
 @pytest.mark.asyncio
 async def test_worker_mentions_in_review(
     board: _Board, text: str, availability: str, expected: list[str]
 ) -> None:
-    """Explicit gates share a bounded tier and only fall back when none accepts."""
+    """Explicit roles share the Reviewer's tier without changing who needs to review."""
     project = board.project()
     roles = {
         name: board.role(project, name)
@@ -2753,33 +2795,48 @@ async def test_worker_mentions_in_review(
     author = roles["Engineer"].active_session_id
     assert author is not None
     ticket = board.ticket(project, author)
-    tickets.update_ticket(board.factory, board.person(project), ticket, stage_id="review")
+    tickets.update_ticket(
+        board.factory,
+        board.person(project),
+        ticket,
+        stage_id="review",
+        add_labels=[{"key": "gate-ok", "value": "4f9c2ab" + "0" * 33}],
+    )
     await board.worker.run_pass()
     board.sent.turns.clear()
     if availability == "refused":
         assert gate.active_session_id is not None
         board.sent.refused.add(gate.active_session_id)
-    if availability == "disabled":
-        board.flags = resolve_feature_flags(
-            {FEATURES_ENV_VAR: "factory,-factory_agent_role_mentions"}
-        )
     board.comment(project, ticket, text, by=author)
     await board.worker.run_pass()
+    stored = board.factory.tickets.get_ticket(project.id, ticket)
+    assert stored is not None
     assert board.sent.to() == [roles[name].active_session_id for name in expected]
+    for name, turn in zip(expected, board.sent.turns, strict=True):
+        assert turn.text == relay_turn(
+            stored,
+            author,
+            text,
+            author="worker",
+            ask="review" if name in ("Reviewer", "Reliability Reviewer") else "read",
+        )
     assert board.states(project, ticket) == [
         NOTIFICATION_QUEUED if expected else NOTIFICATION_SKIPPED
     ]
+    assert len(board.worker._relays.get((0, project.id, ticket), ())) == len(expected)
 
 
+@pytest.mark.usefixtures("enable_agent_mentions")
 @pytest.mark.asyncio
 async def test_agent_mentions_outside_review(board: _Board) -> None:
-    """Routine mentions reach live roles and are skipped when refused or disabled."""
+    """Routine mentions reach live roles and are skipped when refused."""
     project = board.project()
     board.lead(project)
     author = board.role(project, "Engineer").active_session_id
     target = board.role(project, "Tester").active_session_id
     assert author is not None and target is not None
     ticket = board.ticket(project, author)
+    board.comment(project, ticket, "See ``@Tester`` and https://x/@Tester", by=author)
     text = "@Engineer @Tester check the logs."
     board.comment(project, ticket, text, by=author)
     await board.worker.run_pass()
@@ -2788,19 +2845,84 @@ async def test_agent_mentions_outside_review(board: _Board) -> None:
     board.sent.refused.add(target)
     board.comment(project, ticket, text, by=author)
     await board.worker.run_pass()
-    board.sent.refused.clear()
-    board.flags = resolve_feature_flags({FEATURES_ENV_VAR: "factory,-factory_agent_role_mentions"})
-    board.comment(project, ticket, text, by=author)
-    await board.worker.run_pass()
     assert board.sent.to() == [target]
     assert board.states(project, ticket) == [
-        NOTIFICATION_QUEUED,
         NOTIFICATION_SKIPPED,
+        NOTIFICATION_QUEUED,
         NOTIFICATION_SKIPPED,
     ]
 
 
+@pytest.mark.parametrize("in_review", [False, True])
+def test_agent_mentions_disabled_read_only_existing_roles(board: _Board, in_review: bool) -> None:
+    """The disabled path reads only the router listing and, in review, the Reviewer session."""
+    project = board.project()
+    author = board.session(project)
+    reviewer = board.role(project, "Reviewer")
+    board.role(project, "Tester")
+    project = board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+    )
+    assert project is not None
+    ticket = board.ticket(project, author)
+    if in_review:
+        tickets.update_ticket(board.factory, board.person(project), ticket, stage_id="review")
+    [change] = _written(
+        lambda: board.comment(project, ticket, "@Tester check the logs.", by=author)
+    )
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        assert board.worker._plan(project, change.events[0]) == NOTIFICATION_SKIPPED
+    assert sum("FROM project_identities" in sql for sql in statements) == 1
+    assert sum("FROM conversations" in sql for sql in statements) == int(in_review)
+    assert sum("FROM conversation_labels" in sql for sql in statements) == int(in_review)
+    assert not board.worker._relays.get((0, project.id, ticket))
+
+
+@pytest.mark.parametrize(
+    ("in_review", "text", "state"),
+    [
+        (False, "@Tester check the logs.", NOTIFICATION_SKIPPED),
+        (False, "@Lead @Tester check the logs.", NOTIFICATION_DIGEST_PENDING),
+        (True, "@Tester check the logs.", NOTIFICATION_SKIPPED),
+        (True, "@Tester pushed 4f9c2ab.", NOTIFICATION_QUEUED),
+        (True, "See https://x/@Reviewer", NOTIFICATION_QUEUED),
+        (True, "See @Reviewer@example.com", NOTIFICATION_QUEUED),
+        (True, "See ``@Reviewer``", NOTIFICATION_QUEUED),
+    ],
+)
+@pytest.mark.asyncio
+async def test_agent_mentions_disabled_keep_legacy_relays(
+    board: _Board, in_review: bool, text: str, state: int
+) -> None:
+    """An omitted gate preserves the original recipient, review instructions and relay cost."""
+    project = board.project()
+    board.lead(project)
+    author = board.session(project)
+    reviewer = board.role(project, "Reviewer")
+    board.role(project, "Tester")
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+    )
+    ticket = board.ticket(project, author)
+    if in_review:
+        tickets.update_ticket(board.factory, board.person(project), ticket, stage_id="review")
+        await board.worker.run_pass()
+        board.sent.turns.clear()
+    board.comment(project, ticket, text, by=author)
+    await board.worker.run_pass()
+    assert board.states(project, ticket) == [state]
+    expected = []
+    if state == NOTIFICATION_QUEUED:
+        stored = board.factory.tickets.get_ticket(project.id, ticket)
+        assert stored is not None
+        turn = relay_turn(stored, author, text, author="worker", ask="review")
+        expected = [(reviewer.active_session_id, turn)]
+    assert [(turn.session_id, turn.text) for turn in board.sent.turns] == expected
+    assert len(board.worker._relays.get((0, project.id, ticket), ())) == len(expected)
+
+
 @pytest.mark.parametrize("escalation", ["ask", "router"])
+@pytest.mark.usefixtures("enable_agent_mentions")
 @pytest.mark.asyncio
 async def test_agent_mentions_preserve_router_digest(board: _Board, escalation: str) -> None:
     """A live role must not take an escalation away from the router outside review."""
@@ -2824,23 +2946,29 @@ async def test_agent_mentions_preserve_router_digest(board: _Board, escalation: 
     assert board.states(project, ticket) == [NOTIFICATION_DIGEST_PENDING]
 
 
+@pytest.mark.usefixtures("enable_agent_mentions")
 @pytest.mark.asyncio
 async def test_agent_mentions_share_review_relay_limit(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Fan-out charges one accepted comment against the same budget across stage changes."""
-    monkeypatch.setattr(notifications, "RELAY_LIMIT", 2)
+    """Three recipients leave one turn for review under a four-turn ticket budget."""
+    monkeypatch.setattr(notifications, "RELAY_LIMIT", 4)
     project = board.project()
     author = board.session(project)
     reviewer = board.role(project, "Reviewer")
     tester = board.role(project, "Tester")
+    designer = board.role(project, "Designer")
     board.factory.settings.update(
         project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
     )
     ticket = board.ticket(project, author)
-    board.comment(project, ticket, "@Tester @Reviewer please check.", by=author)
+    board.comment(project, ticket, "@Tester @Reviewer @Designer please check.", by=author)
     await board.worker.run_pass()
-    assert board.sent.to() == [tester.active_session_id, reviewer.active_session_id]
+    assert board.sent.to() == [
+        tester.active_session_id,
+        reviewer.active_session_id,
+        designer.active_session_id,
+    ]
     tickets.update_ticket(board.factory, board.person(project), ticket, stage_id="review")
     await board.worker.run_pass()
     board.sent.turns.clear()
@@ -2854,6 +2982,58 @@ async def test_agent_mentions_share_review_relay_limit(
         NOTIFICATION_QUEUED,
         NOTIFICATION_SKIPPED,
         NOTIFICATION_SKIPPED,
+    ]
+
+
+@pytest.mark.usefixtures("enable_agent_mentions")
+@pytest.mark.asyncio
+async def test_agent_mentions_stop_ping_pong(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two roles cannot reset the ticket budget by alternating the author and recipient."""
+    monkeypatch.setattr(notifications, "RELAY_LIMIT", 3)
+    project = board.project()
+    engineer = board.role(project, "Engineer").active_session_id
+    tester = board.role(project, "Tester").active_session_id
+    assert engineer is not None and tester is not None
+    ticket = board.ticket(project, engineer, tester)
+    for _ in range(3):
+        board.comment(project, ticket, "@Tester please check.", by=engineer)
+        await board.worker.run_pass()
+        board.comment(project, ticket, "@Engineer please check.", by=tester)
+        await board.worker.run_pass()
+    assert board.sent.to() == [tester, engineer, tester]
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED] * 3 + [NOTIFICATION_SKIPPED] * 3
+
+
+@pytest.mark.asyncio
+async def test_agent_fanout_retry_charges_each_recipient_once(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A partially accepted fan-out can finish over budget without charging retries twice."""
+    monkeypatch.setattr(notifications, "RELAY_LIMIT", 1)
+    project = board.project()
+    author = board.session(project)
+    first = board.role(project, "Tester").active_session_id
+    last = board.role(project, "Designer").active_session_id
+    assert first is not None and last is not None
+    ticket = board.ticket(project, author)
+    # Without a durable reservation the entire tier is retried.
+    worker = FactoryNotifications(
+        board.factory, board.sent, agent_role_mentions_enabled=lambda: True
+    )
+    board.sent.deferred.add(last)
+    board.comment(project, ticket, "@Tester @Designer please check.", by=author)
+    await worker.run_pass()
+    assert board.states(project, ticket) == [NOTIFICATION_PENDING]
+    board.sent.deferred.clear()
+    await worker.run_pass()
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+    assert board.sent.to() == [first, first, last]
+    assert board.sent.turns[0].stable_id == board.sent.turns[1].stable_id
+    assert [recipient for _, recipient, _ in worker._relays[(0, project.id, ticket)]] == [
+        first,
+        last,
     ]
 
 
@@ -3770,9 +3950,9 @@ async def test_project_owners_split_delivery(board: _Board, monkeypatch, mode: s
     )
     expired = (0, first.id, "expired")
     fresh = (0, first.id, ticket)
-    worker._relays[expired] = deque([("old", now)])
+    worker._relays[expired] = deque([("old", first_lead, now)])
     now += notifications.RELAY_WINDOW_SECONDS + 1
-    worker._relays[fresh] = deque([("recent", now)])
+    worker._relays[fresh] = deque([("recent", first_lead, now)])
     retry = (0, first.id, "input")
     worker._defer_batch(retry)
     second_retry = (0, second.id, "input")
@@ -3794,7 +3974,7 @@ async def test_project_owners_split_delivery(board: _Board, monkeypatch, mode: s
             assert delivery not in worker._poll_delivery_tasks
             assert delivery.cancelled()
         else:
-            assert worker._relays[fresh] == deque([("recent", now)])
+            assert worker._relays[fresh] == deque([("recent", first_lead, now)])
             assert worker._retry_at[retry] == backoff
             assert worker._poll_delivery_tasks[delivery] == first.id
             assert not delivery.done()
@@ -7638,8 +7818,8 @@ async def test_losing_poll_ownership_preserves_push_and_owned_work(board: _Board
     worker = FactoryNotifications(
         board.factory, deliver, owned_projects=AsyncMock(return_value={lost.id, kept.id})
     )
-    for change in [*changes, *owned]:
-        worker._record_relay(change.events[0])
+    worker._record_relay(changes[0].events[0], pushed_lead)
+    worker._record_relay(owned[0].events[0], owned_lead)
     poll = asyncio.create_task(worker.run_pass())
     try:
         await poll_until_async(lambda: len(attempts) == 1, timeout_s=budget(10))
