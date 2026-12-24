@@ -60,6 +60,8 @@ from omnigent.runner.identity import token_bound_runner_id
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.scheduled_context import scheduled_run_scope
+from omnigent.server import activity_reporting
+from omnigent.server.activity_reporting import InputReceived
 from omnigent.server.app import create_app
 from omnigent.server.host_registry import HostConnection
 from omnigent.server.routes._host_launch import (
@@ -77,6 +79,7 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.budgets import Deadline, budget
 from tests.debug_log_helpers import capture_debug_rows
+from tests.server._activity_capture import RecordingObserver
 from tests.server.helpers import create_test_agent
 from tests.server.helpers import websocket_scope as _websocket_scope
 
@@ -88,6 +91,19 @@ _RUNNER_NOT_AVAILABLE = (
     "The runner for this session is not available — it may have failed to start. "
     "See the host logs."
 )
+
+
+def _assert_persisted_as_failure(observer: RecordingObserver, session_id: str) -> None:
+    """Check the send's one report is its input, consumed as a failed turn."""
+    (reported,) = observer.activities
+    assert isinstance(reported, InputReceived)
+    assert (reported.session_id, reported.http_status, reported.outcome) == (
+        session_id,
+        202,
+        "persisted_as_failure",
+    )
+    assert reported.policy_verdict == "allow"
+    assert reported.body.type == "message"
 
 
 def _host_offline_message() -> str:
@@ -4292,6 +4308,8 @@ async def test_message_relaunch_workspace_missing_persists_error_turn(
     await create_responder
     assert create_resp.status_code == 201, create_resp.text
     session_id = create_resp.json()["id"]
+    observer = RecordingObserver()
+    activity_reporting.install_server_activity_observer(observer)
 
     set_runner_client(None)
     relaunch_responder = asyncio.create_task(
@@ -4317,6 +4335,8 @@ async def test_message_relaunch_workspace_missing_persists_error_turn(
     assert msg_resp.status_code == 202, (
         f"expected 202, got {msg_resp.status_code}: {msg_resp.text}"
     )
+    assert msg_resp.json()["rejected"] is True
+    _assert_persisted_as_failure(observer, session_id)
 
     items = await client.get(f"/v1/sessions/{session_id}/items")
     assert items.status_code == 200, items.text
@@ -5790,6 +5810,8 @@ async def test_side_chat_message_source_refusal_persists_error_turn(
     comm, runners, source, side_chat_id = await _side_chat_with_exited_source_runner(
         client, app, db_uri, monkeypatch, "claude-native"
     )
+    observer = RecordingObserver()
+    activity_reporting.install_server_activity_observer(observer)
     responder = asyncio.create_task(
         _serve_one_launch(
             comm,
@@ -5809,6 +5831,7 @@ async def test_side_chat_message_source_refusal_persists_error_turn(
         f"expected the message to be consumed, got {response.status_code}: {response.text}"
     )
     assert response.json()["rejected"] is True
+    _assert_persisted_as_failure(observer, side_chat_id)
     assert response.json()["reason"] == expected_message
     items = await client.get(f"/v1/sessions/{side_chat_id}/items")
     assert items.status_code == 200, items.text

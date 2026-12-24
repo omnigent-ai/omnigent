@@ -2643,7 +2643,7 @@ def register_core_routes(
                                 session_id=None,
                                 http_status=None,
                                 actor_id=user_id,
-                                request=request,
+                                request=request if role_session is None else None,
                                 body=body,
                                 error=exc,
                             )
@@ -2948,14 +2948,15 @@ def register_core_routes(
                 # Undo failed internal creates before a retry can make another session.
                 await _finish_undo(unreturned)
             raise
-        # Reported once the create stands, after a role start is ready.
+        # Reported once the create stands, after a role start is ready. A role start
+        # has no HTTP request or response of its own.
         if activity_reporting.server_activity_observed():
             await activity_reporting.report_server_activity(
                 activity_reporting.SessionCreated(
                     session_id=resp.id,
-                    http_status=201,
+                    http_status=201 if role_session is None else None,
                     actor_id=user_id,
-                    request=request,
+                    request=request if role_session is None else None,
                     body=body,
                     response=resp,
                     conversation=conv,

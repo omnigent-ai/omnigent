@@ -60,10 +60,12 @@ class SessionCreated(ServerActivity):
     """A JSON ``POST /v1/sessions`` create stands, or it raised *error*.
 
     A create that returns an existing session it lost a race to isn't reported, and
-    neither is a create that is undone after it was stored.
+    neither is a create that is undone after it was stored. The server's own start
+    of a project role's session runs this create with no HTTP request or response,
+    so it has no *request* and an ``http_status`` of ``None``.
 
     :param actor_id: The authenticated user, or ``None`` with auth off.
-    :param request: The create request.
+    :param request: The create request; ``None`` for a role session's start.
     :param body: The create request's body.
     :param response: The new session, when the create stands.
     :param conversation: The new session's stored row, when the create stands.
@@ -71,7 +73,7 @@ class SessionCreated(ServerActivity):
     """
 
     actor_id: str | None
-    request: Request
+    request: Request | None
     body: SessionCreateInput
     response: SessionResponse | None = None
     conversation: Conversation | None = None

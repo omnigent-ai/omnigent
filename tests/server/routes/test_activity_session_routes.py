@@ -45,6 +45,10 @@ from tests.server.integration._session_continuation import (
     live_runner as live_runner,
 )
 from tests.server.routes.test_factory_identity_sessions import (
+    _project_with_identity,
+    _start,
+)
+from tests.server.routes.test_factory_identity_sessions import (
     client_for as client_for,
 )
 from tests.server.test_factory_tools import restart_case as restart_case
@@ -255,6 +259,25 @@ async def test_a_role_restart_reports_its_one_new_session(restart_case: Any) -> 
         assert continued.reason == "role_restart"
         assert continued.response.id == new_id
         assert continued.actor_id is not None
+
+
+async def test_a_role_start_reports_its_session_with_no_http_request(
+    client_for: Any, db_uri: str
+) -> None:
+    # The server starts a role's first session in process, on a request with no route.
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    observer = _observe(RecordingObserver())
+
+    started = await _start(client, project_id, identity_id)
+
+    assert started.status_code == 200, started.text
+    session_id = started.json()["session_id"]
+    (created,) = observer.of(SessionCreated)
+    assert (created.session_id, created.http_status, created.request) == (session_id, None, None)
+    assert created.response is not None and created.response.id == session_id
+    assert created.conversation is not None and created.conversation.id == session_id
+    assert created.error is None
 
 
 # -- model changes --------------------------------------------------------------------
