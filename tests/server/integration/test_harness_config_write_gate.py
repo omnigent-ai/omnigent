@@ -304,8 +304,8 @@ async def test_gate_refuses_a_commenter_who_edits_through_the_project(
     """A Comment grant's raw level (5) is above Owner's, yet a commenter who may edit
     through the session's project is no owner, so the gate refuses their write.
 
-    Defence in depth: the caller's combined level is a ranked max (Edit here), so main's
-    raw gate alone refuses this too. The test fails only when the gate and that
+    Defence in depth: the caller's combined level is a ranked max (Edit here), so the
+    owner-only gate alone refuses this too. The test fails only when the gate and that
     combination both compare raw levels."""
     from omnigent.server.auth import LEVEL_COMMENT
     from omnigent.server.permissions import project_session_access_scope

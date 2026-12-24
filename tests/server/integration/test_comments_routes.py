@@ -772,7 +772,7 @@ async def test_malformed_comment_ids_get_the_access_checks_answer(
     """A body edit or delete by an id that isn't a uuid gets the access check's answer first.
 
     An unauthenticated caller gets 401 and a reader 403. Only a caller who passes the
-    check learns that there is no such comment, with the 404 ``main`` gives it.
+    check learns that there is no such comment, from a 404 "Not found.".
     """
     session_id = _seed_session_with_grants(
         db_uri, {"alice@example.com": LEVEL_EDIT, "bob@example.com": LEVEL_READ}
