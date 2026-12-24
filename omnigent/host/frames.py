@@ -131,6 +131,10 @@ CAP_CHROME_PROFILE_SETUP_CONFIG = "chrome_profile_setup_config"
 # The host copies the owner's cookies for chosen sites from their everyday
 # Google Chrome into its running host-owned Chrome (``host.chrome_copy_sign_ins``):
 CAP_CHROME_COPY_SIGN_INS = "chrome_copy_sign_ins"
+# The copy also takes ``all_sites``: every site in the owner's everyday Chrome.
+CAP_CHROME_COPY_ALL_SIGN_INS = "chrome_copy_all_sign_ins"
+# A copy result names at most this many sites per list; one of every site gives totals too.
+MAX_REPORTED_COPY_SITES = 50
 # The host turns its host-owned Chrome on or off without a restart and saves it as
 # ``host.chrome_browser`` (``host.chrome_browser_config``):
 CAP_CHROME_BROWSER_CONFIG = "chrome_browser_config"
@@ -173,7 +177,7 @@ HOST_CAPABILITIES: list[str] = [
 ]
 # The copy reads Chrome's key from the macOS Keychain, so only Macs offer it.
 if sys.platform == "darwin":
-    HOST_CAPABILITIES.append(CAP_CHROME_COPY_SIGN_INS)
+    HOST_CAPABILITIES.extend([CAP_CHROME_COPY_SIGN_INS, CAP_CHROME_COPY_ALL_SIGN_INS])
 # The workspace API needs the optional `omnigent[workspace-api]` extra.
 if importlib.util.find_spec("connectrpc") is not None:
     HOST_CAPABILITIES.append(CAP_WORKSPACE_API)
@@ -1954,7 +1958,7 @@ class HostChromeProfileSetupCompletedFrame:
     """Host → server, unsolicited: how a setup ended.
 
     :param reason: A fixed failure code when *success* is false, e.g.
-        ``"abandoned"`` or ``"window_closed"``; never a page URL.
+        ``"window_closed"`` or ``"cancelled"``; never a page URL.
     :param message: The user-facing text for *reason*.
     """
 
@@ -2084,12 +2088,15 @@ class HostChromeCopySignInsFrame:
         domains) or why it can't run; nothing is read beyond Chrome's ``Local State``.
     :param domains: Bare domains to copy, e.g. ``["example.com"]``; the host's
         setting's ``copy_sign_in_domains`` when ``None``.
+    :param all_sites: Copy every site the everyday Chrome has; ``domains`` is then
+        ignored. Sent only to a host with :data:`CAP_CHROME_COPY_ALL_SIGN_INS`.
     """
 
     request_id: str
     session_id: str
     preview: bool = False
     domains: list[str] | None = None
+    all_sites: bool = False
 
 
 @dataclass
@@ -2106,6 +2113,9 @@ class HostChromeCopySignInsResultFrame:
     :param domains_rejected: Listed domains with a cookie the host's Chrome didn't keep.
     :param skipped: Cookies that couldn't be decrypted.
     :param source_profile: The everyday Chrome profile's name, as Chrome shows it.
+    :param sites_total: For a copy of every site, how many sites it had; each list
+        names at most :data:`MAX_REPORTED_COPY_SITES`.
+    :param sites_copied_total: For a copy of every site, how many have a cookie kept.
     """
 
     request_id: str
@@ -2119,6 +2129,8 @@ class HostChromeCopySignInsResultFrame:
     domains_rejected: list[str] = field(default_factory=list)
     skipped: int = 0
     source_profile: str | None = None
+    sites_total: int | None = None
+    sites_copied_total: int | None = None
 
 
 HostFrame = (
@@ -3213,6 +3225,8 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "session_id": frame.session_id,
                 "preview": frame.preview,
                 "domains": frame.domains,
+                # Absent when off, so the frame stays as an older host knows it.
+                **({"all_sites": True} if frame.all_sites else {}),
             }
         )
     if isinstance(frame, HostChromeCopySignInsResultFrame):
@@ -3230,6 +3244,15 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "domains_rejected": frame.domains_rejected,
                 "skipped": frame.skipped,
                 "source_profile": frame.source_profile,
+                # Only a copy of every site has totals; absent, the frame is as before.
+                **(
+                    {
+                        "sites_total": frame.sites_total,
+                        "sites_copied_total": frame.sites_copied_total,
+                    }
+                    if frame.sites_total is not None
+                    else {}
+                ),
             }
         )
     raise TypeError(f"unknown host frame type: {type(frame).__name__}")
@@ -3873,6 +3896,7 @@ def _decode_known_host_frame(
                 domains=(
                     None if msg.get("domains") is None else _optional_str_list(msg, "domains")
                 ),
+                all_sites=_optional_bool(msg, "all_sites"),
             )
         case HostFrameKind.CHROME_COPY_SIGN_INS_RESULT:
             copied = _optional_nullable_int(msg, "copied")
@@ -3883,12 +3907,14 @@ def _decode_known_host_frame(
                 error=_optional_nullable_str(msg, "error"),
                 reason=_optional_nullable_str(msg, "reason"),
                 copied=copied if copied is not None else 0,
-                domains=_optional_str_list(msg, "domains"),
-                domains_copied=_optional_str_list(msg, "domains_copied"),
-                domains_without_cookies=_optional_str_list(msg, "domains_without_cookies"),
-                domains_rejected=_optional_str_list(msg, "domains_rejected"),
+                domains=_reported_sites(msg, "domains"),
+                domains_copied=_reported_sites(msg, "domains_copied"),
+                domains_without_cookies=_reported_sites(msg, "domains_without_cookies"),
+                domains_rejected=_reported_sites(msg, "domains_rejected"),
                 skipped=skipped if skipped is not None else 0,
                 source_profile=_optional_nullable_str(msg, "source_profile"),
+                sites_total=_optional_nullable_int(msg, "sites_total"),
+                sites_copied_total=_optional_nullable_int(msg, "sites_copied_total"),
             )
     raise ValueError(f"unhandled host frame kind: {kind.value!r}")  # pragma: no cover
 
@@ -4934,6 +4960,18 @@ def _optional_profile_setup(msg: _JsonObject, key: str = "profile_setup") -> _Js
     if value is not None and not isinstance(value, dict):
         raise ValueError(f"{key!r} must be an object")
     return value
+
+
+def _reported_sites(msg: _JsonObject, key: str) -> list[str]:
+    """A copy result's site list, cut to :data:`MAX_REPORTED_COPY_SITES` before it's checked.
+
+    The receiver's own bound: what follows (validation, copies, the route's JSON) stays small
+    whatever a host sends.
+    """
+    val = msg.get(key, [])
+    if isinstance(val, list):
+        val = val[:MAX_REPORTED_COPY_SITES]
+    return _optional_str_list({key: val}, key)
 
 
 def _optional_str_list(msg: _JsonObject, key: str) -> list[str]:

@@ -21,9 +21,11 @@ in the tab is not enough. :class:`ChromeProfileSetup` runs the one-time sign-in:
    ``--profile-directory`` on the same port, and reopen each session's pages
    in place of Chrome's startup tab.
 
-Setup with no page change for 10 minutes, or whose window closes without an account,
-relaunches Chrome as it was and reports a fixed reason. Outcomes are logged as
-those reasons, never as page URLs.
+The window may stay open as long as the user needs: an identity provider's sign-in,
+MFA and Chrome's work-profile prompt can take a while without a page changing. Setup
+whose window closes without an account relaunches Chrome as it was and reports a fixed
+reason; however it ends, the profile Chrome ended signed in on is recorded, so the next
+launch uses it. Outcomes are logged as those reasons, never as page URLs.
 """
 
 from __future__ import annotations
@@ -71,7 +73,6 @@ from omnigent.runner.chrome_browser_state import (
 
 _logger = logging.getLogger(__name__)
 
-_ABANDON_AFTER_S: Final[float] = 600.0
 _RATE_LIMIT_STARTS: Final[int] = 3
 _RATE_LIMIT_WINDOW_S: Final[float] = 600.0
 # A sign-in that moves into a new profile closes the first tab before the new
@@ -100,7 +101,6 @@ _PIPE_TRAMPOLINE: Final[str] = (
 )
 
 # Fixed failure reasons: code -> what the tab shows.
-REASON_ABANDONED: Final[str] = "abandoned"
 REASON_WINDOW_CLOSED: Final[str] = "window_closed"
 REASON_CHROME_EXITED: Final[str] = "chrome_exited"
 REASON_LAUNCH_FAILED: Final[str] = "launch_failed"
@@ -110,7 +110,6 @@ REASON_NOT_SIGNED_IN: Final[str] = "not_signed_in"
 REASON_FAILED: Final[str] = "failed"
 REASON_TABS_UNREADABLE: Final[str] = "tabs_unreadable"
 FAILURE_MESSAGES: Final[Mapping[str, str]] = {
-    REASON_ABANDONED: "Browser setup stopped: the Chrome window sat unused for 10 minutes.",
     REASON_WINDOW_CLOSED: "Browser setup stopped: the Chrome window closed before sign-in ended.",
     REASON_CHROME_EXITED: "Browser setup stopped: Chrome quit before sign-in finished.",
     REASON_LAUNCH_FAILED: "Browser setup couldn't open a Chrome window on this host.",
@@ -254,6 +253,23 @@ def signed_in_profile(profile_dir: Path) -> str | None:
     return None
 
 
+def ended_on_profile(profile_dir: Path) -> str | None:
+    """The profile folder Chrome last used, when it's signed in to an account; else None.
+
+    Unlike :func:`signed_in_profile`, never another signed-in profile: what a window ended
+    on, not any account the profile folder holds.
+    """
+    profiles = _local_state_profiles(profile_dir)
+    if profiles is None:
+        return None
+    profile, info_cache = profiles
+    name = profile.get("last_used")
+    if isinstance(name, str) and name in info_cache:
+        if _signed_in(profile_dir, name, info_cache[name]):
+            return name
+    return None
+
+
 class _PipeTransport:
     """DevTools over ``--remote-debugging-pipe``: NUL-terminated JSON messages."""
 
@@ -347,7 +363,6 @@ class ChromeProfileSetup:
         binary: str | None = None,
         command_builder: Callable[..., Sequence[str]] = setup_chrome_command,
         can_show_window: Callable[[], bool] = host_can_show_window,
-        abandon_after_s: float = _ABANDON_AFTER_S,
         last_tab_grace_s: float = _LAST_TAB_GRACE_S,
         relaunch_timeout_s: float = _RELAUNCH_TIMEOUT_S,
         clock: Callable[[], float] = time.monotonic,
@@ -360,10 +375,9 @@ class ChromeProfileSetup:
         :param binary: Chrome to run; found with :func:`find_chrome_binary` when None.
         :param command_builder: Builds the setup command line; tests swap in a fake.
         :param can_show_window: Whether this host can show the setup window.
-        :param abandon_after_s: Idle time in the setup window before it is given up.
         :param last_tab_grace_s: How long a closed last tab waits for a new profile's tab.
         :param relaunch_timeout_s: How long to wait for headless Chrome after setup.
-        :param clock: Monotonic clock for the rate limit and the idle timer.
+        :param clock: Monotonic clock for the rate limit and the last-tab grace.
         :param copying: Whether cookies are being copied into Chrome now; setup and
             a reset wait for that, as a copy waits for them.
         """
@@ -373,7 +387,6 @@ class ChromeProfileSetup:
         self._binary = binary
         self._command_builder = command_builder
         self._can_show_window = can_show_window
-        self._abandon_after_s = abandon_after_s
         self._last_tab_grace_s = last_tab_grace_s
         self._relaunch_timeout_s = relaunch_timeout_s
         self._clock = clock
@@ -619,29 +632,38 @@ class ChromeProfileSetup:
             # Before the await: a hold that fails part-way still leaves Chrome held.
             held = True
             await self._chrome.hold_for_setup()
-            # Read before the setup window runs: Chrome rewrites Local State as it exits.
-            already_set_up = (
-                previous.setup_completed_at is not None
-                and previous.profile_directory is not None
-                and await asyncio.to_thread(
-                    profile_signed_in, self._chrome.profile_dir, previous.profile_directory
-                )
+            # Read before the setup window runs: Chrome rewrites Local State as it exits. Only
+            # setup records a profile, including one it ended on without finishing, so a
+            # signed-in recorded profile counts whether or not that setup completed.
+            already_set_up = previous.profile_directory is not None and await asyncio.to_thread(
+                profile_signed_in, self._chrome.profile_dir, previous.profile_directory
             )
-            reason = await self._sign_in(
-                setting,
-                previous.profile_directory,
-                already_set_up,
-                close_ends_setup=close_when_done or setting.setup_done_pattern is None,
+            try:
+                reason = await self._sign_in(
+                    setting,
+                    previous.profile_directory,
+                    already_set_up,
+                    close_ends_setup=close_when_done or setting.setup_done_pattern is None,
+                )
+            except Exception:
+                # The window is stopped by now; what it signed in is still kept below.
+                _logger.exception("Chrome browser setup %s window failed", setup_id)
+                reason = REASON_FAILED
+            # The profile Chrome ended signed in on, however the window ended: a work-account
+            # sign-in moves to a new, managed one, which the next launch must use. Short of
+            # success, only the one the window ended on: another signed-in profile isn't it.
+            profile_directory = await asyncio.to_thread(
+                signed_in_profile if reason is None else ended_on_profile,
+                self._chrome.profile_dir,
             )
             if reason is None:
-                profile_directory = await asyncio.to_thread(
-                    signed_in_profile, self._chrome.profile_dir
-                )
                 if profile_directory is None:
                     reason = REASON_NOT_SIGNED_IN
                 else:
                     await self._record_completed(profile_directory)
                     recorded = True
+            elif profile_directory is not None and profile_directory != previous.profile_directory:
+                await self._record_profile(profile_directory)
             if not self._stopping:
                 await self._chrome.release_from_setup()
                 held = False
@@ -729,26 +751,24 @@ class ChromeProfileSetup:
                 for url, profile in pages.values()
             )
 
+        # A window already gone before discovery gets the same brief wait as one that closes.
+        if not pages and not await self._adopt_new_window(cdp, pages):
+            return REASON_CANCELLED if self._cancel.is_set() else REASON_WINDOW_CLOSED
         if is_done():
             return None
-        last_progress = self._clock()
+        # No time limit while the window has a page: the user may take long over a sign-in, and
+        # can Cancel from the tab. Only a window whose last page closed is waited on briefly.
         while True:
-            remaining = last_progress + self._abandon_after_s - self._clock()
-            if remaining <= 0:
-                return REASON_ABANDONED
-            event = await self._next_event(cdp, remaining)
+            event = await self._next_event(cdp, None)
             if self._cancel.is_set():
                 return REASON_CANCELLED
             if event is _TIMED_OUT:
                 continue
             if event is None:
                 return REASON_CHROME_EXITED
-            if self._apply_event(pages, event):
-                last_progress = self._clock()
-            if not pages:
-                if not await self._adopt_new_window(cdp, pages):
-                    return REASON_CANCELLED if self._cancel.is_set() else REASON_WINDOW_CLOSED
-                last_progress = self._clock()
+            self._apply_event(pages, event)
+            if not pages and not await self._adopt_new_window(cdp, pages):
+                return REASON_CANCELLED if self._cancel.is_set() else REASON_WINDOW_CLOSED
             # After adoption too: the adopted page may already be the done page.
             if is_done():
                 return None
@@ -773,11 +793,7 @@ class ChromeProfileSetup:
 
     @staticmethod
     def _apply_event(pages: dict[str, tuple[str, str]], event: Mapping[str, Any]) -> bool:
-        """Update *pages* from one DevTools event; True when a page opened, moved or closed.
-
-        Title changes don't count, so a page that keeps retitling itself doesn't
-        keep a forgotten window open.
-        """
+        """Update *pages* from one DevTools event; True when a page opened, moved or closed."""
         method = event.get("method")
         params = event.get("params") or {}
         if method in {"Target.targetCreated", "Target.targetInfoChanged"}:
@@ -789,7 +805,7 @@ class ChromeProfileSetup:
             return pages.pop(str(params.get("targetId", "")), None) is not None
         return False
 
-    async def _next_event(self, cdp: CdpConnection, timeout: float) -> Any:
+    async def _next_event(self, cdp: CdpConnection, timeout: float | None) -> Any:
         """The next DevTools event, None when the connection closed, or _TIMED_OUT."""
         get = asyncio.ensure_future(cdp.events.get())
         cancelled = asyncio.ensure_future(self._cancel.wait())
@@ -925,6 +941,14 @@ class ChromeProfileSetup:
                 "Chrome browser did not restart within %.0fs", self._relaunch_timeout_s
             )
         return False
+
+    async def _record_profile(self, profile_directory: str) -> None:
+        """Record the profile the next launch opens, without counting the setup as done."""
+
+        def change(state: ChromeBrowserState) -> None:
+            state.profile_directory = profile_directory
+
+        await asyncio.to_thread(update_state, self._chrome.state_file, change)
 
     async def _record_completed(self, profile_directory: str | None) -> None:
         def change(state: ChromeBrowserState) -> None:

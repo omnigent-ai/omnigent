@@ -18,6 +18,7 @@ import pytest
 from omnigent.harnesses.antigravity_native.credentials import databricks_token_source
 from omnigent.harnesses.antigravity_native.gateway import (
     GeminiDatabricksGateway,
+    agy_model_names,
     resolve_model,
     run,
     wrap_agy_gateway_launch,
@@ -60,6 +61,20 @@ def test_model_translation_keeps_version_and_role() -> None:
         resolve_model("gemini-2.5-pro", models)
     with pytest.raises(ValueError, match="unambiguous"):
         resolve_model("gemini-3.1-pro-preview", (*models, "databricks-gemini-3-1-pro"))
+
+
+def test_agy_model_names_use_google_ids_that_resolve_back() -> None:
+    models = (
+        "system.ai.gemini-3-1-pro",
+        "system.ai.gemini-3-8-flash",
+        "databricks-gemini-3-1-flash-lite",
+        "system.ai.gemini-3-pro-image",
+        "system.ai.google-model-1-5",
+    )
+    names = agy_model_names(models)
+    # agy runs its tool loop only for model ids it knows; image models are not chat models.
+    assert names == ["gemini-3.1-pro-preview", "gemini-3.8-flash", "gemini-3.1-flash-lite-preview"]
+    assert [resolve_model(name, models) for name in names] == list(models[:3])
 
 
 def test_wrapper_is_scoped_to_resolved_launch() -> None:
@@ -326,11 +341,17 @@ async def test_supervisor_closes_gateway_when_real_child_exits(monkeypatch, tmp_
     monkeypatch.setattr(
         gateway_module,
         "discover_databricks_gemini_models",
-        lambda *args, **kwargs: discovery_kwargs.update(kwargs) or ("model",),
+        lambda *args, **kwargs: (
+            discovery_kwargs.update(kwargs)
+            or ("system.ai.gemini-3-1-pro", "system.ai.gemini-3-8-flash")
+        ),
     )
     monkeypatch.setenv("DATABRICKS_TOKEN", "private-ambient-token")
     monkeypatch.setenv("DATABRICKS_CLIENT_SECRET", "private-ambient-secret")
     monkeypatch.setenv("OMNIGENT_DATABRICKS_TOKEN", "private-ambient-omni-token")
+    # Inherited gateway settings would send agy elsewhere or leak headers.
+    monkeypatch.setenv("AGY_LLM_GATEWAY_PROXY_URL", "http://proxy.example:3128")
+    monkeypatch.setenv("AGY_LLM_GATEWAY_HEADERS", '{"x-private": "value"}')
     endpoint_file = tmp_path / "endpoint"
     child_code = """
 import os, sys, urllib.request, urllib.error
@@ -338,15 +359,25 @@ from pathlib import Path
 assert not any(key.startswith(('DATABRICKS_', 'OMNIGENT_DATABRICKS_')) for key in os.environ)
 url = os.environ['GOOGLE_GEMINI_BASE_URL']
 Path(sys.argv[1]).write_text(url)
-request = urllib.request.Request(url + '/unsupported', data=b'{}', headers={
-    'x-goog-api-key': os.environ['GEMINI_API_KEY'],
-})
-try:
-    urllib.request.urlopen(request, timeout=5)
-except urllib.error.HTTPError as exc:
-    assert exc.code == 404
-else:
-    raise AssertionError('gateway should reject this operation')
+key = os.environ['GEMINI_API_KEY']
+gateway_env = {
+    name: value for name, value in os.environ.items() if name.startswith('AGY_LLM_GATEWAY_')
+}
+assert gateway_env == {
+    'AGY_LLM_GATEWAY_URL': url,
+    'AGY_LLM_GATEWAY_API_KEY': key,
+    'AGY_LLM_GATEWAY_WIRE_PROTOCOL': 'genai',
+    'AGY_LLM_GATEWAY_MODELS': 'gemini-3.1-pro-preview,gemini-3.8-flash',
+}
+# Older agy sends x-goog-api-key; its Enterprise Gateway mode sends a Bearer key.
+for headers in ({'x-goog-api-key': key}, {'Authorization': 'Bearer ' + key}):
+    request = urllib.request.Request(url + '/unsupported', data=b'{}', headers=headers)
+    try:
+        urllib.request.urlopen(request, timeout=5)
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 404
+    else:
+        raise AssertionError('gateway should reject this operation')
 sys.exit(7)
 """
     assert await run("test", [sys.executable, "-c", child_code, str(endpoint_file)]) == 7
@@ -426,17 +457,30 @@ async def test_proxy_preserves_tool_payload_stream_and_refreshes_token(
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=gateway.app), base_url="http://gateway"
         ) as client:
-            for tick in (0.0, 11.0):
+            for tick, auth in (
+                (0.0, {"x-goog-api-key": gateway.key}),
+                (11.0, {"Authorization": f"Bearer {gateway.key}"}),
+            ):
                 now[0] = tick
                 response = await client.post(
                     "/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse&key=local-secret",
-                    headers={"x-goog-api-key": gateway.key},
+                    headers=auth,
                     content=payload,
                 )
                 assert response.status_code == upstream_status
                 assert response.content == stream
             for path, headers, status in [
                 ("/v1beta/models/gemini-3.1-pro-preview:generateContent", {}, 401),
+                (
+                    "/v1beta/models/gemini-3.1-pro-preview:generateContent",
+                    {"Authorization": "Bearer wrong-key"},
+                    401,
+                ),
+                (
+                    "/v1beta/models/gemini-3.1-pro-preview:generateContent",
+                    [(b"x-goog-api-key", b"\xff")],
+                    401,
+                ),
                 ("/v1beta/models/missing:generateContent", {"x-goog-api-key": gateway.key}, 404),
                 ("/api/2.0/token/create", {"x-goog-api-key": gateway.key}, 404),
             ]:

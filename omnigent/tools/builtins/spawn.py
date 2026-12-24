@@ -27,6 +27,7 @@ from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_VALUE,
     CLOSED_TITLE_INFIX,
     is_session_closed,
+    title_without_closed_marker,
 )
 
 # Maximum number of recent conversation items to include in
@@ -683,7 +684,7 @@ class SysSessionListTool(Tool):
             # never re-surface to the LLM.
             if child.title is None or ":" not in child.title:
                 continue
-            if is_session_closed(child.labels, child.title):
+            if is_session_closed(child.labels, child.title, conversation_id=child.id):
                 continue
             sa_agent, _, sa_title = child.title.partition(":")
             result.append(
@@ -1193,13 +1194,13 @@ class SysSessionCreateTool(Tool):
                                 "harness's vocabulary, e.g. Claude Code 'auto' or Codex "
                                 "'approve-for-me' (agent_id only). Modes that skip "
                                 "approval, such as 'bypassPermissions' or 'full-access', "
-                                "are refused. Omit it and a child of a Claude Code "
-                                "session starts in the closest match to that session's "
-                                "current mode, if the agent sets none; another session "
-                                "starts in your current mode when both run Claude Code or "
-                                "Codex and its agent sets none (a mode that skips approval "
-                                "only on your own host), else in "
-                                "the agent's default."
+                                "are refused. Omit it and a child of a Claude Code or "
+                                "Codex session starts in the closest match to that "
+                                "session's current mode, if the agent sets none; another "
+                                "session starts in your current mode when both run Claude "
+                                "Code or Codex and its agent sets none (a mode that skips "
+                                "approval only on your own host), else in the agent's "
+                                "default."
                             ),
                         },
                         "workflow_id": {
@@ -1353,7 +1354,11 @@ def _find_open_child_by_title(
         limit=1,
     )
     return next(
-        (c for c in children.data if not is_session_closed(c.labels, c.title)),
+        (
+            c
+            for c in children.data
+            if not is_session_closed(c.labels, c.title, conversation_id=c.id)
+        ),
         None,
     )
 
@@ -1443,8 +1448,8 @@ def _agent_title_from_conversation(child: Conversation) -> _AgentTitle:
             f"sub-agent conversation {child.id!r} has malformed title "
             f"{child.title!r} — expected '<agent>:<title>' format"
         )
-    sa_agent, _, remainder = child.title.partition(":")
-    sa_title, _, _closed_marker = remainder.partition(_CLOSED_TITLE_INFIX)
+    visible = title_without_closed_marker(child.title, conversation_id=child.id) or ""
+    sa_agent, _, sa_title = visible.partition(":")
     return _AgentTitle(agent=sa_agent, title=sa_title)
 
 
@@ -1872,6 +1877,76 @@ class SysSessionGetHistoryTool(Tool):
                 "title": labelled.title,
                 "items": items,
             }
+        )
+
+
+class SysSessionAnswerQuestionTool(Tool):
+    """Answer an informational question from a direct child, or pass it to the human."""
+
+    @classmethod
+    def name(cls) -> str:
+        return "sys_session_answer_question"
+
+    @classmethod
+    def description(cls) -> str:
+        return (
+            "Answer a direct child's pending question using the elicitation_id and generation "
+            "from its child_question inbox item. Pass action=answer and content keyed by question "
+            "id (Codex) or question text (Claude), or action=pass_up and a reason to leave it for "
+            "the human. Only informational questions are eligible, for 60 seconds. Permission "
+            "and safety approvals always require the human."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name(),
+                "description": self.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "conversation_id": {"type": "string"},
+                        "elicitation_id": {"type": "string"},
+                        "generation": {
+                            "type": "string",
+                            "description": "Copy from child_question to identify this question.",
+                        },
+                        "action": {"type": "string", "enum": ["answer", "pass_up"]},
+                        "content": {"type": "object", "additionalProperties": True},
+                        "reason": {"type": "string", "maxLength": 2000},
+                    },
+                    "required": ["conversation_id", "elicitation_id", "generation", "action"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+    def is_async(self, arguments: str | None = None) -> bool:
+        return True
+
+    async def dispatch_async(
+        self,
+        *,
+        parent_task_id: str,
+        parent_conversation_id: str,
+        agent_id: str,
+        agent_name: str,
+        arguments: str,
+        workspace_path: str | None,
+    ) -> str:
+        from omnigent.runtime import get_conversation_store
+        from omnigent.server.child_questions import answer_child_question
+
+        args = _parse_session_args(
+            arguments,
+            required=("conversation_id", "elicitation_id", "action"),
+            tool_name=self.name(),
+        )
+        if isinstance(args, str):
+            return args
+        return json.dumps(
+            await answer_child_question(parent_conversation_id, args, get_conversation_store())
         )
 
 

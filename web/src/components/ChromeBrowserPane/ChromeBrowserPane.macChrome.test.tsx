@@ -19,6 +19,7 @@ import {
   notifyMacChromeAction,
 } from "@/lib/macChrome";
 import { forgetAgentUsesThisMacChrome } from "./macChromeAgentSessions";
+import { setSessionHost } from "@/lib/sessionHost";
 
 /** The server's attach WebSocket: what the pane sent, and what it hears. */
 const { FakeSocket } = vi.hoisted(() => {
@@ -65,6 +66,9 @@ vi.mock("@/lib/CapabilitiesContext", () => ({
 }));
 vi.mock("@/hooks/useSessionLabel", () => ({ useSessionLabel: () => null }));
 vi.mock("@/lib/openLinkInApp", () => ({ openLinkOutsideChromeBrowser: () => true }));
+// This computer's host, as the desktop shell names it.
+let desktopHost: string | null = null;
+vi.mock("@/lib/desktopHostId", () => ({ useDesktopHostId: () => desktopHost }));
 vi.mock("./chromeBrowserSetupApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SetupApiModule>()),
   resetChromeBrowser: vi.fn(),
@@ -209,6 +213,8 @@ async function openMenu() {
 beforeEach(() => {
   forgetAgentUsesThisMacChrome("conv_1");
   noteMacChromeRevoked("conv_1", false);
+  desktopHost = null;
+  setSessionHost("conv_1", null);
   FakeSocket.server = [];
   viewers = [];
   attachCount = 0;
@@ -243,6 +249,8 @@ beforeEach(() => {
     })),
     copySignIns: reply({ status: "ok" }),
     resetBrowser: reply({ status: "ok" }),
+    openOktaVerify: vi.fn(async () => ({ status: "opened" })),
+    copyAllSites: true,
   } as MacChromeViewerBridge;
   // The agent part of the bridge beside the viewer part, as the preload exposes them.
   vi.stubGlobal("omnigentDesktop", { kind: "electron", macChrome: bridge });
@@ -536,6 +544,86 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
     );
   });
 
+  it("opens the host Chrome's Okta Verify link on this Mac when the session runs here", async () => {
+    desktopHost = "host-this-mac";
+    setSessionHost("conv_1", "host-this-mac");
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive(FakeSocket.server[0]);
+    const link = "com-okta-authenticator:/deviceChallenge?challengeRequest=abc";
+    await act(async () => FakeSocket.server[0].json({ type: "okta_verify", url: link }));
+    await vi.waitFor(() => expect(bridge.openOktaVerify).toHaveBeenCalledWith(link));
+    expect(await screen.findByText("Opening Okta Verify on this Mac…")).toBeVisible();
+    // Another app's link isn't Okta Verify's: the pane drops it.
+    await act(async () =>
+      FakeSocket.server[0].json({ type: "okta_verify", url: "zoommtg://zoom.us/join" }),
+    );
+    expect(bridge.openOktaVerify).toHaveBeenCalledOnce();
+  });
+
+  it("offers the sign-in window when Okta Verify is on another machine, opening nothing", async () => {
+    desktopHost = "host-this-mac";
+    setSessionHost("conv_1", "host-remote");
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive(FakeSocket.server[0]);
+    await act(async () =>
+      FakeSocket.server[0].json({
+        type: "okta_verify",
+        url: "com-okta-authenticator:/deviceChallenge?challengeRequest=abc",
+      }),
+    );
+    expect(
+      await screen.findByText("This sign-in wants Okta Verify, which can't open from here."),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeVisible();
+    expect(bridge.openOktaVerify).not.toHaveBeenCalled();
+  });
+
+  it("offers a single Sign in when a page refuses this Chrome profile, until it stops", async () => {
+    server.device = THIS_MAC;
+    await hostHasNoChrome();
+    await viewerCount(1);
+    await goLive(viewers[0], { ...STATE, url: "https://example.okta.com/oauth2/v1/authorize?x=1" });
+    await act(async () => viewers[0].json({ type: "sign_in_wall", reason: "managed_profile" }));
+    expect(await screen.findByText("This site needs a managed work profile.")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    // The window opens at Chrome's account sign-in, where a work account makes a work profile.
+    await vi.waitFor(() =>
+      expect(bridge.signIn).toHaveBeenCalledWith("https://accounts.google.com/", expect.anything()),
+    );
+  });
+
+  it("puts the wall card away once the page stops refusing", async () => {
+    server.device = THIS_MAC;
+    await hostHasNoChrome();
+    await viewerCount(1);
+    await goLive(viewers[0], { ...STATE, url: "https://example.okta.com/oauth2/v1/authorize?x=1" });
+    await act(async () => viewers[0].json({ type: "sign_in_wall", reason: "managed_profile" }));
+    expect(await screen.findByText("This site needs a managed work profile.")).toBeVisible();
+    await act(async () => viewers[0].json({ type: "sign_in_wall", reason: null }));
+    await vi.waitFor(() =>
+      expect(screen.queryByText("This site needs a managed work profile.")).not.toBeInTheDocument(),
+    );
+  });
+
+  it("forgets the last view's wall card when the next view comes back on the same page", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    server.device = THIS_MAC;
+    await hostHasNoChrome();
+    await viewerCount(1);
+    const okta = { ...STATE, url: "https://example.okta.com/oauth2/v1/authorize?x=1" };
+    await goLive(viewers[0], okta);
+    await act(async () => viewers[0].json({ type: "sign_in_wall", reason: "managed_profile" }));
+    expect(await screen.findByText("This site needs a managed work profile.")).toBeVisible();
+    // Signed in meanwhile: the next view starts with no wall, so it tells none.
+    await act(async () => viewers[0].close(4409, "Signing in"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_500);
+    });
+    await viewerCount(2);
+    await goLive(viewers[1], okta);
+    expect(screen.queryByText("This site needs a managed work profile.")).not.toBeInTheDocument();
+  });
+
   it("resets the Mac's Chrome from the ⋯ menu, not the host's", async () => {
     server.device = THIS_MAC;
     await hostHasNoChrome();
@@ -610,6 +698,9 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
         expect.objectContaining({ userId: expect.any(String) }),
       ),
     );
+    // Every site by default; the server's own list once the user picks sites.
+    expect(await screen.findByRole("radio", { name: "All sites" })).toBeChecked();
+    await user.click(screen.getByRole("radio", { name: "Only the sites I choose" }));
     expect(await screen.findByText(/Filled in from this server's sign-in setting/)).toBeVisible();
   });
 

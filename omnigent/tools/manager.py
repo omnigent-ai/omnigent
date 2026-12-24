@@ -13,6 +13,7 @@ from typing import Any
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner.os_env import OSEnvironment
+from omnigent.server.feature_flags import host_tools_isolated_for_spec
 from omnigent.spec import AgentSpec
 from omnigent.spec.types import SharePolicy, ToolRuntime
 from omnigent.tools._srt import is_srt_available
@@ -41,6 +42,7 @@ from omnigent.tools.builtins import (
     SysScheduledTaskDeleteTool,
     SysScheduledTaskListTool,
     SysScheduledTaskUpdateTool,
+    SysSessionAnswerQuestionTool,
     SysSessionCloseTool,
     SysSessionCompactTool,
     SysSessionCreateTool,
@@ -539,6 +541,7 @@ class ToolManager:
 
         if peer_session_messaging_enabled():
             self._tools[SysSessionMessageTool.name()] = SysSessionMessageTool()
+        self._tools[SysSessionAnswerQuestionTool.name()] = SysSessionAnswerQuestionTool()
         # Read-only discovery tools: always available.
         self._tools[SysSessionListTool.name()] = SysSessionListTool()
         self._tools[SysSessionGetHistoryTool.name()] = SysSessionGetHistoryTool()
@@ -955,6 +958,7 @@ class ToolManager:
                 # at this point) so the loader can detect collisions
                 # at G27 strictness — fail loud, not silent shadowing.
                 builtin_tool_names=frozenset(self._tools.keys()),
+                isolate_from_workspace=host_tools_isolated_for_spec(self._spec),
             ):
                 if not is_valid_tool_name(tool.name()):
                     _logger.warning(
@@ -1058,7 +1062,7 @@ class ToolManager:
         :returns: Tool names, e.g. ``["sys_session_send",
             "load_skill", "web_search"]``.
         """
-        return list(self._tools.keys())
+        return [name for name in self._tools if self.get_tool(name) is not None]
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
         """
@@ -1078,6 +1082,8 @@ class ToolManager:
         """
         schemas: list[dict[str, Any]] = []
         for name, tool in self._tools.items():
+            if self.get_tool(name) is None:
+                continue
             try:
                 schemas.append(tool.get_schema())
             except Exception:
@@ -1096,6 +1102,11 @@ class ToolManager:
         :returns: The :class:`Tool` instance, or ``None`` if not
             registered.
         """
+        if name == SysSessionAnswerQuestionTool.name():
+            from omnigent.runtime import child_questions_stamp
+
+            if not child_questions_stamp():
+                return None
         return self._tools.get(name)
 
     def call_tool(
@@ -1116,9 +1127,9 @@ class ToolManager:
         :returns: The tool's string result, or an error
             message if the tool is not registered.
         """
-        tool = self._tools.get(name)
+        tool = self.get_tool(name)
         if tool is None:
-            return f"Error: tool {name!r} not found. Registered tools: {list(self._tools.keys())}"
+            return f"Error: tool {name!r} not found. Registered tools: {self.get_tool_names()}"
         return tool.invoke(arguments, ctx)
 
     def get_client_tool_schemas(self) -> list[dict[str, Any]]:

@@ -15,7 +15,7 @@ from typing import Any, Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
-from sqlalchemy import event, text
+from sqlalchemy import bindparam, event, text
 from sqlalchemy.dialects import mysql, postgresql, sqlite
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session
@@ -32,8 +32,9 @@ from omnigent.entities import (
     ReasoningData,
     ResourceEventData,
 )
-from omnigent.errors import StaleCursorError
+from omnigent.errors import OmnigentError, StaleCursorError
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.session_import import (
     IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY,
     IMPORT_SOURCE_LABEL_KEY,
@@ -41,8 +42,10 @@ from omnigent.session_import import (
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, record_expired_automatic
 from omnigent.stores.conversation_store import (
+    MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
     PROJECT_IDENTITY_LABEL_KEY,
+    RETIRED_PROJECT_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
@@ -242,6 +245,116 @@ def test_replace_label_if_can_require_the_label_to_be_absent(
     assert conversation_store.get_conversation(source.id).labels["k"] == "first"
     with pytest.raises(ValueError, match="expected value or a new value"):
         conversation_store.replace_label_if(source.id, "other", expected=None, value=None)
+
+
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+@pytest.mark.parametrize("legacy_bytes", [False, True], ids=["legacy-text", "legacy-bytes"])
+def test_role_init_compares_decoded_legacy_launch_args(
+    request: pytest.FixtureRequest, store_fixture: str, legacy_bytes: bool
+) -> None:
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+
+    store = request.getfixturevalue(store_fixture)
+    original_args = ["--permission-mode", "auto"]
+    narrowed_args = ["--permission-mode", "plan"]
+    source = store.create_conversation(labels={"mode": "old"})
+    legacy = json.dumps(original_args, separators=(",", ":"))
+    # Untyped SQL preserves the historical value without CompressedText framing.
+    with store._engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE omnigent_conversation_metadata SET terminal_launch_args = :args "
+                "WHERE workspace_id = :workspace AND id = :id"
+            ).bindparams(bindparam("id", type_=SqlConversationMetadata.id.type)),
+            {
+                "args": legacy.encode("utf-8") if legacy_bytes else legacy,
+                "workspace": current_workspace_id(),
+                "id": source.id,
+            },
+        )
+
+    assert not store.set_labels_if_match(
+        source.id,
+        {"mode": "old"},
+        {"mode": "init"},
+        terminal_launch_args=narrowed_args,
+        expected_terminal_launch_args=narrowed_args,
+    )
+    unchanged = store.get_conversation(source.id)
+    assert unchanged is not None
+    assert unchanged.terminal_launch_args == original_args
+    assert unchanged.labels["mode"] == "old"
+    assert store.set_labels_if_match(
+        source.id,
+        {"mode": "old"},
+        {"mode": "init"},
+        terminal_launch_args=narrowed_args,
+        expected_terminal_launch_args=original_args,
+    )
+    saved = store.get_conversation(source.id)
+    assert saved is not None
+    assert saved.terminal_launch_args == narrowed_args
+    assert saved.labels["mode"] == "init"
+
+
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+@pytest.mark.parametrize("failure", ["metadata-commit", "label-commit", "label-conflict"])
+def test_role_init_launch_args_commit_before_labels(
+    request: pytest.FixtureRequest,
+    store_fixture: str,
+    failure: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.factory.role_launch import role_permission_args
+
+    store = request.getfixturevalue(store_fixture)
+    original_args = role_permission_args("claude-native", "auto")
+    narrowed_args = role_permission_args("claude-native", "plan")
+    source = store.create_conversation(labels={"mode": "old"}, terminal_launch_args=original_args)
+    if failure == "label-conflict":
+        store.set_labels(source.id, {"mode": "newer"})
+    else:
+        maker_name = (
+            "_session_immediate" if failure == "metadata-commit" else "_conv_session_immediate"
+        )
+        original = getattr(store, maker_name)
+
+        @contextmanager
+        def fail_commit(operation: str) -> Iterator[Session]:
+            with original(operation) as session:
+                yield session
+                raise RuntimeError("commit failed")
+
+        monkeypatch.setattr(
+            store,
+            maker_name,
+            MagicMock(
+                side_effect=fail_commit,
+                engine=original.engine,
+                query_name_prefix=original.query_name_prefix,
+            ),
+        )
+
+    def initialize() -> bool:
+        return store.set_labels_if_match(
+            source.id,
+            {"mode": "old"},
+            {"mode": "init"},
+            terminal_launch_args=narrowed_args,
+            expected_terminal_launch_args=original_args,
+        )
+
+    if failure == "label-conflict":
+        assert not initialize()
+    else:
+        with pytest.raises(RuntimeError, match="commit failed"):
+            initialize()
+    saved = store.get_conversation(source.id)
+    assert saved is not None
+    assert saved.terminal_launch_args == (
+        original_args if failure == "metadata-commit" else narrowed_args
+    )
+    assert saved.labels["mode"] == ("newer" if failure == "label-conflict" else "old")
 
 
 def test_swap_label_returns_the_value_it_replaced(
@@ -559,10 +672,12 @@ def test_fork_of_a_closed_child_is_open(
     fork = conversation_store.fork_conversation(child.id)
 
     assert fork.labels["kept"] == "yes"
-    assert not is_session_closed(fork.labels, fork.title)
+    assert not is_session_closed(fork.labels, fork.title, conversation_id=fork.id)
     assert fork.title == "Fork of researcher:auth"
     saved = conversation_store.get_conversation(child.id)
-    assert saved is not None and is_session_closed(saved.labels, saved.title)
+    assert saved is not None and is_session_closed(
+        saved.labels, saved.title, conversation_id=saved.id
+    )
 
 
 def test_fork_drops_per_repo_sandbox_labels(
@@ -4594,9 +4709,8 @@ def test_list_conversations_agent_name_holds_one_connection_at_a_time(
     db_uri: str,
 ) -> None:
     """
-    Filtering by agent name resolves the agent ids in their own session before
-    the listing session opens. Holding both at once would take two pooled
-    connections per request and can exhaust the pool under concurrency.
+    Filtering by agent name must not hold two pooled connections at once,
+    which can exhaust the pool under concurrency.
 
     :param conversation_store: The conversation store fixture.
     :param agent_store: The agent store fixture.
@@ -4624,6 +4738,40 @@ def test_list_conversations_agent_name_holds_one_connection_at_a_time(
     assert {c.id for c in page.data} == {conv.id}
     assert peak_checked_out, "the listing must check out a connection"
     assert max(peak_checked_out) == 1
+
+
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+def test_list_conversations_pages_same_name_agents_in_workspace(
+    request: pytest.FixtureRequest, store_fixture: str
+) -> None:
+    from omnigent.db.db_models import workspace_scope
+
+    store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
+
+    def create(name: str, agent_id: str) -> Conversation:
+        return store.create_session_with_agent(
+            agent_id=agent_id,
+            agent_name=name,
+            agent_bundle_location="bundle",
+            agent_description=None,
+        ).conversation
+
+    copies = [create("worker", uuid.uuid4().hex) for _ in range(2)]
+    other_id = uuid.uuid4().hex
+    create("other", other_id)
+    with workspace_scope(17):
+        create("worker", other_id)
+
+    with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+        first = store.list_conversations(agent_name="worker", limit=1)
+    second = store.list_conversations(agent_name="worker", limit=1, after=first.last_id)
+    assert first.has_more and not second.has_more
+    assert {c.id for c in first.data + second.data} == {c.id for c in copies}
+    assert not store.list_conversations(agent_name="missing").data
+
+    # A shared database should not send every same-named agent id to the client.
+    reads = [s for s in statements if re.search(r"\b(?:agents|conversations)\b", s)]
+    assert len(reads) == (1 if store._engine is store._conv_engine else 2), reads
 
 
 def test_list_conversations_agent_id_none_disables_filter(
@@ -9246,96 +9394,13 @@ def test_append_many_batches_stay_contiguous(
     assert len(listed.data) == total
 
 
-# ── Projects (conversation_labels key="omni_project") ───────
-
-
-def test_list_projects_returns_distinct_names_sorted(
-    conversation_store: SqlAlchemyConversationStore,
-) -> None:
-    """``list_projects`` returns each distinct project name once, ordered
-    alphabetically. Sessions with no project label don't create phantom
-    projects, and a project shared by two sessions appears a single time."""
-    a1 = conversation_store.create_conversation()
-    a2 = conversation_store.create_conversation()
-    b1 = conversation_store.create_conversation()
-    conversation_store.create_conversation()  # unfiled — must not appear
-
-    conversation_store.set_labels(a1.id, {"omni_project": "Sprint 42"})
-    conversation_store.set_labels(a2.id, {"omni_project": "Sprint 42"})
-    conversation_store.set_labels(b1.id, {"omni_project": "Customer X"})
-
-    # Alphabetical, de-duplicated. A missing DISTINCT would list "Sprint 42"
-    # twice.
-    assert conversation_store.list_projects() == ["Customer X", "Sprint 42"]
-
-
-def test_list_projects_empty_when_no_project_labels(
-    conversation_store: SqlAlchemyConversationStore,
-) -> None:
-    """Non-project labels (e.g. guardrail keys) never surface as projects."""
-    conv = conversation_store.create_conversation()
-    conversation_store.set_labels(conv.id, {"integrity": "1", "sensitivity": "public"})
-    assert conversation_store.list_projects() == []
-
-
-def test_list_projects_excludes_all_archived_projects(
-    conversation_store: SqlAlchemyConversationStore,
-) -> None:
-    """A project whose every member is archived drops out of the list (this is
-    what makes "Delete project" — which archives all members — remove the
-    folder), while the label is preserved so unarchiving restores it.
-
-    A project with a mix of archived and active members still appears."""
-    solo = conversation_store.create_conversation()
-    mix_archived = conversation_store.create_conversation()
-    mix_active = conversation_store.create_conversation()
-
-    conversation_store.set_labels(solo.id, {"omni_project": "Gone"})
-    conversation_store.set_labels(mix_archived.id, {"omni_project": "Mixed"})
-    conversation_store.set_labels(mix_active.id, {"omni_project": "Mixed"})
-
-    # "Gone" has one member; archiving it empties the project. "Mixed" keeps a
-    # live member, so it stays.
-    conversation_store.update_conversation(solo.id, archived=True)
-    conversation_store.update_conversation(mix_archived.id, archived=True)
-
-    assert conversation_store.list_projects() == ["Mixed"]
-
-    # Unarchiving the lone member brings its project back — the label was kept.
-    conversation_store.update_conversation(solo.id, archived=False)
-    assert conversation_store.list_projects() == ["Gone", "Mixed"]
-
-
-def test_list_projects_scoped_by_accessible_by(
-    conversation_store: SqlAlchemyConversationStore,
-    db_uri: str,
-) -> None:
-    """When ``accessible_by`` is set, only projects on sessions the user has a
-    permission row for are returned — mirroring the list_conversations ACL."""
-    from omnigent.stores.permission_store.sqlalchemy_store import (
-        SqlAlchemyPermissionStore,
-    )
-
-    mine = conversation_store.create_conversation()
-    theirs = conversation_store.create_conversation()
-    conversation_store.set_labels(mine.id, {"omni_project": "Mine"})
-    conversation_store.set_labels(theirs.id, {"omni_project": "Theirs"})
-
-    perms = SqlAlchemyPermissionStore(db_uri)
-    for user in ("alice@example.com", "bob@example.com"):
-        perms.ensure_user(user)
-    perms.grant("alice@example.com", mine.id, 4)
-    perms.grant("bob@example.com", theirs.id, 4)
-
-    # Alice only sees her project; Theirs is invisible to her.
-    assert conversation_store.list_projects(accessible_by="alice@example.com") == ["Mine"]
+# ── Project membership and label deletion ────────────────
 
 
 def test_delete_label_removes_only_target_key(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
-    """``delete_label`` drops the named key and leaves siblings intact — so
-    removing a session from its project doesn't wipe guardrail labels."""
+    """Deleting the retired project label leaves other labels intact."""
     conv = conversation_store.create_conversation()
     conversation_store.set_labels(conv.id, {"omni_project": "X", "integrity": "1"})
 
@@ -9359,14 +9424,18 @@ def test_delete_label_is_noop_when_absent(
 
 def test_list_conversations_filters_by_project(
     conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
 ) -> None:
-    """``project="X"`` returns only sessions carrying that exact project label."""
+    """Project names match first-class membership only."""
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    SqlAlchemyProjectStore(db_uri).create("a" * 32, "X", None)
     filed = conversation_store.create_conversation()
     other = conversation_store.create_conversation()
     conversation_store.create_conversation()  # unfiled
 
-    conversation_store.set_labels(filed.id, {"omni_project": "X"})
-    conversation_store.set_labels(other.id, {"omni_project": "Y"})
+    conversation_store.set_conversation_project(filed.id, "a" * 32)
+    conversation_store.set_conversation_project(other.id, "b" * 32)
 
     ids = {c.id for c in conversation_store.list_conversations(project="X").data}
     assert ids == {filed.id}
@@ -9375,10 +9444,10 @@ def test_list_conversations_filters_by_project(
 def test_list_conversations_empty_project_returns_unfiled(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
-    """``project=""`` returns only sessions with NO project label (Unfiled)."""
+    """``project=""`` returns only sessions with no project id (Unfiled)."""
     filed = conversation_store.create_conversation()
     unfiled = conversation_store.create_conversation()
-    conversation_store.set_labels(filed.id, {"omni_project": "X"})
+    conversation_store.set_conversation_project(filed.id, "a" * 32)
 
     ids = {c.id for c in conversation_store.list_conversations(project="").data}
     assert unfiled.id in ids
@@ -9391,7 +9460,7 @@ def test_list_conversations_project_none_disables_filter(
     """``project=None`` (the default) returns filed and unfiled alike."""
     filed = conversation_store.create_conversation()
     unfiled = conversation_store.create_conversation()
-    conversation_store.set_labels(filed.id, {"omni_project": "X"})
+    conversation_store.set_conversation_project(filed.id, "a" * 32)
 
     ids = {c.id for c in conversation_store.list_conversations().data}
     assert ids >= {filed.id, unfiled.id}
@@ -9454,15 +9523,11 @@ def test_set_conversation_project_unknown_session_returns_false(
     assert result is False
 
 
-def test_list_conversations_filters_by_project_name_dual_read(
+def test_list_conversations_project_name_ignores_labels(
     conversation_store: SqlAlchemyConversationStore,
     db_uri: str,
 ) -> None:
-    """``list_conversations(project="Name")`` dual-reads by project NAME:
-    a session matches if it has EITHER the first-class membership (its
-    ``metadata.project_id`` points at the owner's project of that name) OR the
-    legacy ``omni_project`` label with that value. ``""`` returns sessions in
-    NEITHER (unfiled)."""
+    """Project labels do not file sessions or exclude them from unfiled."""
     from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
     project_store = SqlAlchemyProjectStore(db_uri)
@@ -9472,19 +9537,18 @@ def test_list_conversations_filters_by_project_name_dual_read(
     first_class = conversation_store.create_conversation(title="first-class")
     labelled = conversation_store.create_conversation(title="labelled")
     unfiled = conversation_store.create_conversation(title="unfiled")
-    # One member via the first-class entity, one via the legacy label — both
-    # under the same name "Work".
+    # The stale label shares the project name but conveys no membership.
     conversation_store.set_conversation_project(first_class.id, project.id)
     conversation_store.set_labels(labelled.id, {"omni_project": "Work"})
 
     members = conversation_store.list_conversations(project="Work", owned_by=None)
-    assert {c.id for c in members.data} == {first_class.id, labelled.id}
+    assert {c.id for c in members.data} == {first_class.id}
 
     unfiled_page = conversation_store.list_conversations(project="", owned_by=None)
     unfiled_ids = {c.id for c in unfiled_page.data}
     assert unfiled.id in unfiled_ids
     assert first_class.id not in unfiled_ids
-    assert labelled.id not in unfiled_ids
+    assert labelled.id in unfiled_ids
 
 
 def test_unfiled_page_probes_project_membership_by_session(
@@ -9493,9 +9557,8 @@ def test_unfiled_page_probes_project_membership_by_session(
     """Unfiled should not enumerate the whole workspace's project memberships."""
     store = conversation_store
     filed = store.create_conversation(project_id="a" * 32)
-    labelled = store.create_conversation(labels={"omni_project": "Work"})
-    loose = [store.create_conversation() for _ in range(2)]
-    _grant_search_access(db_uri, filed.id, labelled.id, *(c.id for c in loose))
+    loose = [store.create_conversation(labels={"omni_project": "Work"}) for _ in range(2)]
+    _grant_search_access(db_uri, filed.id, *(c.id for c in loose))
     first = store.list_conversations(accessible_by=_SEARCHER, project="", limit=1)
     assert first.has_more
     with _capture_driver_sql(conversation_store) as queries:
@@ -9509,9 +9572,8 @@ def test_unfiled_page_probes_project_membership_by_session(
         [(statement, parameters)] = [(s, p) for s, p in queries if "ORDER BY" in s]
         plan = _explain_driver(store, statement, parameters)
         steps = plan.split(" | ")
-        [labels] = [step for step in steps if "conversation_labels" in step]
         [metadata] = [step for step in steps if "omnigent_conversation_metadata" in step]
-        assert all(key in labels for key in ("workspace_id=?", "conversation_id=?", "key=?")), plan
+        assert not any("conversation_labels" in step for step in steps), plan
         assert "workspace_id=? AND id=?" in metadata, plan
 
 
@@ -9570,39 +9632,6 @@ def test_pinned_label_key_fits_column_for_long_user_ids(length, family) -> None:
     assert key != key_for("v" * length)
 
 
-def test_list_projects_owned_by_excludes_shared_only_projects(
-    conversation_store: SqlAlchemyConversationStore,
-    db_uri: str,
-) -> None:
-    """``owned_by`` restricts to projects the user OWNS, not ones merely shared
-    with them — so a project whose sessions are only shared to the user (owned
-    by someone else) does not surface as one of their own sidebar folders."""
-    from omnigent.stores.permission_store.sqlalchemy_store import (
-        SqlAlchemyPermissionStore,
-    )
-
-    mine = conversation_store.create_conversation()
-    shared = conversation_store.create_conversation()
-    conversation_store.set_labels(mine.id, {"omni_project": "Mine"})
-    conversation_store.set_labels(shared.id, {"omni_project": "Shared"})
-
-    perms = SqlAlchemyPermissionStore(db_uri)
-    for user in ("alice@example.com", "bob@example.com"):
-        perms.ensure_user(user)
-    # Bob owns both; Alice only gets a read (level 1) grant on the shared one.
-    perms.grant("bob@example.com", mine.id, 4)
-    perms.grant("alice@example.com", mine.id, 4)
-    perms.grant("bob@example.com", shared.id, 4)
-    perms.grant("alice@example.com", shared.id, 1)
-
-    # accessible_by would leak "Shared" — Alice can access it. owned_by must not.
-    assert conversation_store.list_projects(accessible_by="alice@example.com") == [
-        "Mine",
-        "Shared",
-    ]
-    assert conversation_store.list_projects(owned_by="alice@example.com") == ["Mine"]
-
-
 def test_list_conversations_owned_by_excludes_shared_sessions(
     conversation_store: SqlAlchemyConversationStore,
     db_uri: str,
@@ -9616,8 +9645,11 @@ def test_list_conversations_owned_by_excludes_shared_sessions(
 
     mine = conversation_store.create_conversation()
     shared = conversation_store.create_conversation()
-    conversation_store.set_labels(mine.id, {"omni_project": "X"})
-    conversation_store.set_labels(shared.id, {"omni_project": "X"})
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    project = SqlAlchemyProjectStore(db_uri).create("a" * 32, "X", "alice@example.com")
+    conversation_store.set_conversation_project(mine.id, project.id)
+    conversation_store.set_conversation_project(shared.id, project.id)
 
     perms = SqlAlchemyPermissionStore(db_uri)
     for user in ("alice@example.com", "bob@example.com"):
@@ -10685,41 +10717,6 @@ def test_list_cursor_on_ungranted_session_reveals_nothing(
         assert _page(before=second) == [first]
 
 
-def test_list_projects_single_db_uses_exists_pushdown(
-    conversation_store: SqlAlchemyConversationStore, db_uri: str
-) -> None:
-    """Single-DB list_projects pushes ACL as EXISTS — no standalone
-    session_permissions prefetch — and still scopes correctly."""
-    from sqlalchemy import event
-
-    assert conversation_store._conv_engine is conversation_store._engine
-    mine = conversation_store.create_conversation(title="mine")
-    other = conversation_store.create_conversation(title="other")
-    conversation_store.set_labels(mine.id, {"omni_project": "Mine"})
-    conversation_store.set_labels(other.id, {"omni_project": "Other"})
-    perms = _acl_perms(db_uri)
-    perms.grant("alice@example.com", mine.id, 4)
-    perms.grant("bob@example.com", other.id, 4)
-
-    statements: list[str] = []
-
-    def _capture(conn, cursor, statement, parameters, context, executemany):
-        statements.append(statement)
-
-    event.listen(conversation_store._engine, "before_cursor_execute", _capture)
-    try:
-        projects = conversation_store.list_projects(accessible_by="alice@example.com")
-    finally:
-        event.remove(conversation_store._engine, "before_cursor_execute", _capture)
-
-    assert projects == ["Mine"]
-    perm_stmts = [s for s in statements if "session_permissions" in s]
-    assert perm_stmts, "expected the labels query to reference session_permissions"
-    for stmt in perm_stmts:
-        assert "conversation_labels" in stmt
-        assert "EXISTS" in stmt
-
-
 _PLAN_SEED_ROWS = 5_000
 """Rows seeded for the plan tests.
 
@@ -11181,6 +11178,28 @@ def test_same_stable_id_twice_in_one_batch_inserts_once(
     assert a.deduplicated is False
     assert b.deduplicated is True
     assert len(conversation_store.list_items(conv.id).data) == 1
+
+    # Differing duplicate statuses can make admission disagree with the inserted row.
+    features = resolve_feature_flags({"OMNIGENT_FEATURES": "saved_message_delivery"})
+    conversation_store.saved_message_delivery_enabled = lambda: features.enabled(
+        Feature.SAVED_MESSAGE_DELIVERY
+    )
+    waiting = item.model_copy(
+        update={"response_id": PENDING_INPUT_RESPONSE_ID, "status": "in_progress"}
+    )
+    conversation_store.append(
+        conv.id,
+        [
+            waiting.model_copy(update={"stable_id": uuid.uuid4().hex})
+            for _ in range(MAX_PENDING_INPUTS)
+        ],
+    )
+    twin = waiting.model_copy(update={"stable_id": uuid.uuid4().hex})
+    with pytest.raises(OmnigentError, match="Undelivered messages are piling up"):
+        conversation_store.append(conv.id, [twin, twin.model_copy(update={"status": "failed"})])
+    assert len(conversation_store.list_pending_inputs(conv.id)) == MAX_PENDING_INPUTS
+    assert conversation_store.get_item(conv.id, twin.stable_id) is None
+    assert conversation_store.settle_pending_inputs(conv.id, cancel=True) == []
 
 
 def test_repeated_persisted_twin_batch_leaves_conversation_metadata_alone(
@@ -12158,14 +12177,16 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     )
     source = store.create_conversation(conversation_id="1" * 32, title="Coordinator")
     first = store.create_conversation(
-        conversation_id="2" * 32, title="Research", labels={"omni_project": "Other project"}
+        conversation_id="2" * 32,
+        title="Research",
+        labels={RETIRED_PROJECT_LABEL_KEY: "Other project"},
     )
     second = store.create_conversation(conversation_id="3" * 32, title="Implementation")
     store.set_labels(
         source.id,
         {
             pinned_label_key(user_id): "123",
-            "omni_project": "Family project",
+            RETIRED_PROJECT_LABEL_KEY: "Family project",
             "unrelated": "keep private",
         },
     )
@@ -12191,8 +12212,8 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     assert (
         sum(
             ".key IN (" in statement.replace('"', "")
-            and set(parameters[-3:])
-            == {"omni_project", pinned_label_key(user_id), family_pinned_label_key(user_id)}
+            and set(parameters[-2:])
+            == {pinned_label_key(user_id), family_pinned_label_key(user_id)}
             for statement, parameters in label_copy_queries
         )
         >= 2
@@ -12200,7 +12221,8 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     family = store.get_session_family(first.id)
     assert [member.id for member in family] == [source.id, first.id, second.id]
     assert all(member.family_id == source.id for member in family)
-    assert all(member.labels.get("omni_project") == "Family project" for member in family)
+    # Joining a family clears the retired project label, filed or not.
+    assert [member.labels.get(RETIRED_PROJECT_LABEL_KEY) for member in family] == [None] * 3
     assert all("unrelated" not in member.labels for member in family[1:])
     assert {
         row.id for row in store.list_conversations(pinned=True, pinned_owner=user_id).data
@@ -12250,12 +12272,14 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     assert [member.id for member in store.get_session_family(second.id)] == [first.id, second.id]
     assert store.get_conversation(second.id).labels[family_pinned_label_key(user_id)] == "345"
     later = store.create_conversation(
-        conversation_id="5" * 32, title="Follow-up", labels={"omni_project": "Other project"}
+        conversation_id="5" * 32,
+        title="Follow-up",
+        labels={RETIRED_PROJECT_LABEL_KEY: "Other project"},
     )
     store.add_new_sibling(second.id, later.id, user_id=user_id)
     assert store.get_conversation(later.id).family_id == source.id
     assert store.get_conversation(later.id).project_id == project_id
-    assert "omni_project" not in store.get_conversation(later.id).labels
+    assert RETIRED_PROJECT_LABEL_KEY not in store.get_conversation(later.id).labels
     assert store.get_conversation(later.id).labels[family_pinned_label_key(user_id)] == "345"
     reopened = SqlAlchemyConversationStore(
         f"sqlite:///{tmp_path / 'metadata.db'}",
@@ -12280,10 +12304,12 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     assert store.get_conversation(candidate.id).family_id != source.id
 
     another = store.create_conversation()
-    another_sibling = store.create_conversation(labels={"omni_project": "Other project"})
+    another_sibling = store.create_conversation(
+        labels={RETIRED_PROJECT_LABEL_KEY: "Other project"}
+    )
     store.add_new_sibling(another.id, another_sibling.id, user_id=user_id)
     assert store.get_conversation(another_sibling.id).project_id is None
-    assert "omni_project" not in store.get_conversation(another_sibling.id).labels
+    assert RETIRED_PROJECT_LABEL_KEY not in store.get_conversation(another_sibling.id).labels
     monkeypatch.setattr(
         "omnigent.stores.conversation_store.sqlalchemy_store._FAMILY_READ_BATCH_SIZE", 1
     )
@@ -12778,55 +12804,28 @@ def test_move_one_session_between_nests(request, store_name, monkeypatch):
 
 
 @pytest.mark.parametrize("split_database", [False, True])
-def test_failed_family_project_move_preserves_legacy_membership(
-    tmp_path, monkeypatch, split_database
-):
+def test_family_project_move_preserves_ordinary_labels(tmp_path, split_database):
+    """Filing and unfiling clear retired labels on every member, preserving ordinary labels."""
     store = SqlAlchemyConversationStore(
         f"sqlite:///{tmp_path / 'metadata.db'}",
         f"sqlite:///{tmp_path / 'messages.db'}" if split_database else None,
     )
-    source = store.create_conversation(labels={"omni_project": "Original"})
-    sibling = store.create_conversation()
+    source = store.create_conversation(
+        labels={RETIRED_PROJECT_LABEL_KEY: "Original", "note": "Source note"}
+    )
+    sibling = store.create_conversation(
+        labels={RETIRED_PROJECT_LABEL_KEY: "Other", "note": "Sibling note"}
+    )
     store.add_new_sibling(source.id, sibling.id, user_id="alice")
-    original = store._session_immediate
-
-    @contextmanager
-    def fail_project_commit(operation):
-        with original(operation) as session:
-            yield session
-            if operation == "move_session_family":
-                raise RuntimeError("metadata commit failed")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            store,
-            "_session_immediate",
-            MagicMock(side_effect=fail_project_commit, engine=original.engine),
-        )
-        with pytest.raises(RuntimeError, match="metadata commit failed"):
-            store.set_conversation_project(source.id, "a" * 32)
-    for member in store.get_session_family(source.id):
-        assert member.project_id is None
-        assert member.labels["omni_project"] == "Original"
-    if split_database:
-
-        def fail_cleanup(_connection, _cursor, statement, _parameters, _context, _many):
-            if statement.startswith("DELETE FROM conversation_labels"):
-                raise RuntimeError("label cleanup failed")
-
-        event.listen(store._conv_engine, "before_cursor_execute", fail_cleanup)
-        try:
-            with pytest.raises(RuntimeError, match="label cleanup failed"):
-                store.set_conversation_project(source.id, "a" * 32)
-        finally:
-            event.remove(store._conv_engine, "before_cursor_execute", fail_cleanup)
-        for member in store.get_session_family(source.id):
-            assert member.project_id == "a" * 32
-            assert member.labels["omni_project"] == "Original"
-    assert store.set_conversation_project(source.id, "a" * 32)
-    for member in store.get_session_family(source.id):
-        assert member.project_id == "a" * 32
-        assert "omni_project" not in member.labels
+    for project_id in ("a" * 32, None):
+        store.set_labels(source.id, {RETIRED_PROJECT_LABEL_KEY: "Original"})
+        store.set_labels(sibling.id, {RETIRED_PROJECT_LABEL_KEY: "Other"})
+        assert store.set_conversation_project(source.id, project_id)
+        family = store.get_session_family(source.id)
+        assert all(member.project_id == project_id for member in family)
+        assert all(RETIRED_PROJECT_LABEL_KEY not in member.labels for member in family)
+        assert store.get_conversation(source.id).labels["note"] == "Source note"
+        assert store.get_conversation(sibling.id).labels["note"] == "Sibling note"
 
 
 def test_generic_label_writes_cannot_change_family_pins(conversation_store) -> None:

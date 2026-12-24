@@ -19,10 +19,11 @@ import os
 import re
 import stat
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
+from functools import cached_property
 from pathlib import Path
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import yaml
 
@@ -38,6 +39,10 @@ from omnigent.spec.parser import (
 )
 from omnigent.spec.repo_scope import repo_scope_dirs
 from omnigent.spec.types import AgentSpec, SkillSpec
+
+if TYPE_CHECKING:
+    from omnigent.inner.datamodel import OSEnvSpec
+    from omnigent.inner.sandbox import SandboxPolicy
 
 _log = logging.getLogger(__name__)
 
@@ -124,6 +129,7 @@ class SkillSourceContext:
     is_native: bool = False
     warnings: list[str] | None = None
     pi_agent_dir: Path | None = None
+    os_env: OSEnvSpec | None = None
 
 
 SkillSource = Callable[[SkillSourceContext], list[SkillSpec]]
@@ -136,6 +142,7 @@ def skill_source_context_from_env(
     skills_filter: str | list[str] = "all",
     bundle_dir: Path | None = None,
     warnings: list[str] | None = None,
+    os_env: OSEnvSpec | None = None,
 ) -> SkillSourceContext:
     """Use the same ambient harness configuration for host and runner discovery."""
     configured_claude_dir = os.environ.get("CLAUDE_CONFIG_DIR")
@@ -162,6 +169,7 @@ def skill_source_context_from_env(
         codex_home=codex_home,
         pi_agent_dir=pi_agent_dir,
         warnings=warnings,
+        os_env=os_env,
     )
 
 
@@ -392,6 +400,7 @@ def resolve_session_skills(
         skills_filter=spec.skills_filter,
         bundle_dir=bundle_dir,
         warnings=warnings,
+        os_env=spec.os_env,
     )
     for skill in resolve_harness_skills(ctx, harness):
         if skill.name in seen:
@@ -653,7 +662,12 @@ def _command_summary(body: str) -> str:
 
 
 def _parse_command(
-    command_md: Path, segments: tuple[str, ...], *, name_from_frontmatter: bool
+    command_md: Path,
+    segments: tuple[str, ...],
+    *,
+    name_from_frontmatter: bool,
+    confine_to: Path | None = None,
+    expected: os.stat_result | None = None,
 ) -> SkillSpec | None:
     """Parse one command file the way Claude Code names and labels it.
 
@@ -665,14 +679,58 @@ def _parse_command(
     line. Commands carry no ``skill_dir`` because sibling command files are not
     skill resources.
 
+    With *confine_to*, the file is read beneath that directory without
+    following any symlink, so a link created after discovery is refused rather
+    than read. Where that read can't run, *expected* (the entry the walk saw)
+    must match the file opened.
+
     :returns: The command, or ``None`` for an unreadable or oversized file.
     """
     try:
-        if command_md.stat().st_size > _MAX_COMMAND_BYTES:
-            _log.warning("Skipping oversized command %s", command_md)
-            return None
-        text = command_md.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
+        confined_reader = None
+        if confine_to is not None:
+            # Lazy import, only for project commands: omnigent.inner imports this module.
+            from omnigent.runner import environment_filesystem
+
+            # Without directory-relative opens (Windows) the confined read can't run, so the
+            # plain read stays; the walk has already skipped linked entries there.
+            if environment_filesystem._BENEATH_SUPPORTED:
+                confined_reader = environment_filesystem.read_regular_file_beneath
+        if confine_to is not None and confined_reader is not None:
+            data = confined_reader(
+                confine_to, command_md.relative_to(confine_to).as_posix(), _MAX_COMMAND_BYTES
+            )
+            if data is None:
+                _log.warning("Skipping unreadable or linked command %s", command_md)
+                return None
+            if len(data) > _MAX_COMMAND_BYTES:
+                _log.warning("Skipping oversized command %s", command_md)
+                return None
+            # Universal newlines, as the read_text below applies, so CRLF
+            # frontmatter still parses.
+            text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        else:
+            with open(command_md, "rb") as handle:
+                opened = os.fstat(handle.fileno())
+                if expected is not None and (opened.st_dev, opened.st_ino) != (
+                    expected.st_dev,
+                    expected.st_ino,
+                ):
+                    # A file saved by rename after the walk is still fine when the path
+                    # now names, without a link, the very file that was opened.
+                    current = os.lstat(command_md)
+                    if not stat.S_ISREG(current.st_mode) or (current.st_dev, current.st_ino) != (
+                        opened.st_dev,
+                        opened.st_ino,
+                    ):
+                        _log.warning("Skipping command %s: it changed after discovery", command_md)
+                        return None
+                if opened.st_size > _MAX_COMMAND_BYTES:
+                    _log.warning("Skipping oversized command %s", command_md)
+                    return None
+                data = handle.read(_MAX_COMMAND_BYTES + 1)
+            text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except (ImportError, OSError, UnicodeDecodeError, ValueError) as exc:
         _log.warning("Skipping unreadable command %s: %s", command_md, exc)
         return None
     *parents, name = segments
@@ -820,23 +878,241 @@ def _discover_plugin_commands(
     return out
 
 
-def _claude_command_roots(ctx: SkillSourceContext) -> list[Path]:
+def _claude_command_roots(
+    ctx: SkillSourceContext,
+) -> list[tuple[Path, Path | None, Path | None]]:
     """
     The ``commands`` directories Claude Code reads, in its load order.
 
     The user tier comes first, then the workspace and its ancestors up to the
     repository root, stopping short of the home directory as Claude Code does.
     Claude Code walks ``.claude/skills`` differently, so the two walks differ too.
+
+    :returns: ``(commands_dir, project, containment)`` triples, where *project*
+        is the directory holding a project tier's ``.claude`` and *containment*
+        the repository root its links and reads stay within (the tier's own
+        directory outside a repository); both ``None`` for the user tier.
     """
-    roots = [_claude_user_dir(ctx) / "commands"]
+    roots: list[tuple[Path, Path | None, Path | None]] = [
+        (_claude_user_dir(ctx) / "commands", None, None)
+    ]
     if not ctx.roots:
         return roots
     project = repo_scope_dirs(ctx.roots[0], home=ctx.home, outside_repo="ancestors")
-    return roots + [directory / ".claude" / "commands" for directory in project]
+    repo_root = project[-1] if project and (project[-1] / ".git").exists() else None
+    return roots + [
+        (directory / ".claude" / "commands", directory, repo_root or directory)
+        for directory in project
+    ]
+
+
+# Each linked project-tier entry is logged once per process; catalog scans repeat every minute.
+_logged_skipped_links: set[str] = set()
+_MAX_LOGGED_SKIPPED_LINKS = 1000
+
+
+def _warn_once(key: str, message: str, *args: object) -> None:
+    """Log *message* once per *key*.
+
+    Not through ``ctx.warnings``, which would shorten the catalog cache.
+    """
+    if key in _logged_skipped_links or len(_logged_skipped_links) >= _MAX_LOGGED_SKIPPED_LINKS:
+        return
+    _logged_skipped_links.add(key)
+    _log.warning(message, *args)
+
+
+def _log_skipped_link(path: Path) -> None:
+    """Log a linked project-tier command or folder the walk skips, once per path."""
+    try:
+        if not stat.S_ISLNK(os.lstat(path).st_mode):
+            return
+    except OSError:  # An unsearchable parent: the walk skips it with a warning of its own.
+        return
+    _warn_once(str(path), "Skipping linked project command path %s", path)
+
+
+# Backends that confine no files: a session under one reads whatever the user can.
+_FILE_UNCONFINED_SANDBOXES = frozenset({"none", "windows_jobobject"})
+
+
+@dataclass(frozen=True)
+class _SandboxView:
+    """The real paths one resolved sandbox policy lets the session write into and read."""
+
+    writable: tuple[Path, ...]
+    readable: tuple[Path, ...]
+    readable_files: tuple[Path, ...]
+    masks: tuple[Path, ...]
+    allow_hidden: frozenset[str]
+    recursive: bool
+
+    def writes(self, directory: Path) -> bool:
+        return any(directory.is_relative_to(root) for root in self.writable)
+
+    def shows(self, path: Path) -> bool:
+        """Whether the sandbox shows *path*, as the backends' dotfile and ``mask_paths`` masks do.
+
+        Hidden names are checked against every readable root holding *path*, a grant
+        nested in cwd included, which can only refuse more than the backend masks.
+        """
+        if any(path.is_relative_to(mask) for mask in self.masks):
+            return False
+        holders = [root for root in self.readable if path.is_relative_to(root)]
+        if not holders:
+            return path in self.readable_files
+        for holder in holders:
+            parts = path.relative_to(holder).parts
+            if any(self._masked_name(part) for part in (parts if self.recursive else parts[:1])):
+                return False
+        return True
+
+    def _masked_name(self, name: str) -> bool:
+        return (
+            name.startswith(".") and "*" not in self.allow_hidden and name not in self.allow_hidden
+        )
+
+
+# Fail closed: every directory counts as writable and nothing as shown.
+_UNKNOWN_SANDBOX_VIEW = _SandboxView((Path(os.sep),), (), (), (), frozenset(), True)
+
+
+class _SandboxLinkPolicy:
+    """Decides which project-tier links a filesystem sandbox lets the session read.
+
+    A link in a directory the session can write is followed only to a path the
+    sandbox shows, and everything read beneath such a link is held to the same
+    rule. The policy is the backend's own resolution, for both the workspace and
+    the spec's declared ``cwd``: a link is followed only if both resolutions show
+    its target. A policy that cannot be resolved refuses every project link.
+    Nothing is resolved until a link is met.
+    """
+
+    def __init__(self, os_env: OSEnvSpec, workspace: Path, home: Path) -> None:
+        self._os_env = os_env
+        self._workspace = Path(os.path.realpath(workspace))
+        self._home = home
+
+    @cached_property
+    def _views(self) -> tuple[_SandboxView, ...]:
+        try:
+            # Lazy, like the confined reader: omnigent.inner imports this module.
+            from omnigent.inner import sandbox as sandboxing
+
+            sandbox = self._os_env.sandbox or sandboxing._default_sandbox_for_platform()
+            if sandbox.type in _FILE_UNCONFINED_SANDBOXES:
+                return ()
+            cwds = {self._workspace}
+            if self._os_env.cwd:
+                declared = self._workspace / os.path.expanduser(self._os_env.cwd)
+                cwds.add(Path(os.path.realpath(declared)))
+            return tuple(
+                self._view(sandboxing.resolve_sandbox(self._os_env, cwd), cwd, sandbox.type)
+                for cwd in sorted(cwds)
+            )
+        except (ImportError, NotImplementedError, OSError, ValueError) as exc:
+            _warn_once(
+                f"sandbox:{exc}",
+                "Skipping linked project commands: the session's sandbox policy "
+                "could not be resolved: %s",
+                exc,
+            )
+            return (_UNKNOWN_SANDBOX_VIEW,)
+
+    def _view(self, policy: SandboxPolicy, cwd: Path, backend_type: str) -> _SandboxView:
+        def real(paths: Iterable[Path] | None) -> tuple[Path, ...]:
+            return tuple(Path(os.path.realpath(path)) for path in paths or ())
+
+        masks = real(policy.mask_paths)
+        if backend_type == "darwin_seatbelt":
+            # Seatbelt denies ~/Library unless a grant names it; refusing it always is stricter.
+            masks += real([self._home / "Library"])
+        return _SandboxView(
+            writable=(self._workspace, cwd, *real(policy.write_roots)),
+            readable=(cwd, *real(policy.write_roots), *real(policy.read_roots)),
+            readable_files=real(policy.write_files),
+            masks=masks,
+            allow_hidden=frozenset(policy.cwd_allow_hidden or ()),
+            recursive=policy.cwd_hidden_scan_recursive,
+        )
+
+    def session_writable(self, directory: Path) -> bool:
+        """Whether the session could have created a link in *directory*."""
+        if not self._views:
+            return False
+        real = Path(os.path.realpath(directory))
+        return any(view.writes(real) for view in self._views)
+
+    def shows(self, path: Path) -> bool:
+        return all(view.shows(path) for view in self._views)
+
+
+@dataclass(frozen=True)
+class _ProjectLinks:
+    """How one project tier follows links.
+
+    :param containment: The resolved repository root every followed link and read stays within.
+    :param policy: The session's sandbox policy, or ``None`` outside a session.
+    :param commands_root: The tier's own real ``commands`` tree when it was not
+        reached through a link the session can write. Its ``.md`` files load as commands
+        anyway, so an alias to one exposes nothing new.
+    """
+
+    containment: Path
+    policy: _SandboxLinkPolicy | None
+    commands_root: Path | None
+
+    def follow(self, link: Path, *, directory: bool, sandboxed: bool) -> tuple[Path | None, bool]:
+        """The real path *link* may be followed to (or ``None``), and whether the policy
+        applies beneath it.
+
+        In a sandboxed walk, every link counts as writable by the session.
+        """
+        target = _in_repo_link_target(link, self.containment, directory=directory)
+        if target is None or self.policy is None:
+            return target, False
+        session_writable = sandboxed or self.policy.session_writable(link.parent)
+        if not session_writable or self._already_listed(target, directory=directory):
+            return target, False
+        return (target, True) if self.policy.shows(target) else (None, False)
+
+    def _already_listed(self, target: Path, *, directory: bool) -> bool:
+        return (
+            self.commands_root is not None
+            and target.is_relative_to(self.commands_root)
+            and (directory or target.name.endswith(".md"))
+        )
+
+
+def _in_repo_link_target(link: Path, containment: Path, *, directory: bool) -> Path | None:
+    """The real path a project-tier link points at, if the walk may follow it, else ``None``.
+
+    A link is followed only to a path inside *containment* (the resolved repository
+    root) and outside its ``.git``: a directory when *directory*, else a non-hidden
+    ``.md`` or ``.markdown`` file (any case). The path returned has no links left in
+    it; files beneath it are read without following links.
+    """
+    target = Path(os.path.realpath(link))
+    if target == containment or not target.is_relative_to(containment):
+        return None
+    if target.relative_to(containment).parts[0] == ".git":
+        return None
+    if directory:
+        return target if target.is_dir() else None
+    # Case-insensitive, and .markdown too, as a regular in-repo file would be read.
+    if target.suffix.lower() not in (".md", ".markdown"):
+        return None
+    if target.name.startswith(".") or not target.is_file():
+        return None
+    return target
 
 
 def _discover_claude_commands(
-    commands_dir: Path, seen_files: set[tuple[int, int]]
+    commands_dir: Path,
+    seen_files: set[tuple[int, int]],
+    project: Path | None = None,
+    containment: Path | None = None,
+    policy: _SandboxLinkPolicy | None = None,
 ) -> list[SkillSpec]:
     """
     Read one ``.claude/commands`` root the way Claude Code's loader names it.
@@ -844,21 +1120,111 @@ def _discover_claude_commands(
     Each ``*.md`` file is the command named by its path joined with ``:``
     (``ops/deploy.md`` is ``ops:deploy``). A directory holding a ``skill.md`` is
     the one command named by that directory, though its subdirectories still
-    load. Symlinks are followed, and a file already in *seen_files* (device,
-    inode) is skipped so a file reached twice loads once.
+    load. A file already in *seen_files* (device, inode) is skipped so a file
+    reached twice loads once.
+
+    The user tier follows symlinks, as Claude Code does. A project tier
+    (*project* set) follows a link (a command file, a folder, or the tier's
+    ``.claude`` or ``commands``) only to a path in the same repository
+    (*containment*) outside ``.git``, and a linked file only to a non-hidden
+    ``.md``. Under a filesystem sandbox (*policy* set), a link in a directory
+    the session can write is followed only to a path the sandbox shows, and
+    everything read beneath such a link is held to the same rule. Other links
+    are skipped. Files are read beneath the repository root without following
+    links.
     """
-    if not commands_dir.is_dir():
+    links: _ProjectLinks | None = None
+    start = commands_dir
+    sandboxed = False
+    if project is not None:
+        try:
+            # Resolved once per tier; every link and read below is checked against it.
+            root = Path(os.path.realpath(containment or project))
+        except OSError:
+            return []
+        claude_dir = project / ".claude"
+        # The directories holding the tier's linked .claude or commands.
+        link_parents = [
+            parent
+            for link, parent in ((claude_dir, project), (commands_dir, claude_dir))
+            if os.path.islink(link)
+        ]
+        if link_parents:
+            target = _in_repo_link_target(commands_dir, root, directory=True)
+            if (
+                target is not None
+                and policy is not None
+                and any(map(policy.session_writable, link_parents))
+            ):
+                sandboxed = True
+                target = target if policy.shows(target) else None
+            if target is None:
+                _log_skipped_link(claude_dir if os.path.islink(claude_dir) else commands_dir)
+                return []
+            start = target
+        links = _ProjectLinks(root, policy, None if sandboxed else Path(os.path.realpath(start)))
+    if not start.is_dir():
         return []
     out: list[SkillSpec] = []
     visited: set[tuple[int, int]] = set()
-    bounded = False
 
     def _report(exc: OSError) -> None:
         _log.warning("Skipping unreadable commands dir: %s", exc)
 
-    for current, dirnames, filenames in os.walk(commands_dir, onerror=_report, followlinks=True):
+    # Real folders to walk, with the command-name segments of where each was
+    # linked in, and whether everything under it must be shown by the sandbox.
+    pending: list[tuple[Path, tuple[str, ...], bool]] = [(start, (), sandboxed)]
+    while pending:
+        walk_root, prefix, walk_screened = pending.pop(0)
+        out.extend(
+            _walk_claude_commands(
+                walk_root,
+                prefix,
+                walk_screened,
+                commands_dir,
+                seen_files,
+                visited,
+                pending,
+                links,
+                _report,
+            )
+        )
+        if len(visited) > _MAX_COMMAND_DIRS:
+            break
+    return out
+
+
+def _walk_claude_commands(
+    walk_root: Path,
+    prefix: tuple[str, ...],
+    sandboxed: bool,
+    commands_dir: Path,
+    seen_files: set[tuple[int, int]],
+    visited: set[tuple[int, int]],
+    pending: list[tuple[Path, tuple[str, ...], bool]],
+    links: _ProjectLinks | None,
+    report: Callable[[OSError], None],
+) -> list[SkillSpec]:
+    """One ``os.walk`` of :func:`_discover_claude_commands`; queues followed folder links.
+
+    In a *sandboxed* walk (one under a link the session can write), a folder or file the
+    session's sandbox hides is skipped.
+    """
+    out: list[SkillSpec] = []
+    bounded = False
+    follow = links is None
+    policy = links.policy if links is not None and sandboxed else None
+    for current, dirnames, filenames in os.walk(walk_root, onerror=report, followlinks=follow):
         directory = Path(current)
-        relative = directory.relative_to(commands_dir).parts
+        relative = (*prefix, *directory.relative_to(walk_root).parts)
+        if policy is not None and not policy.shows(directory):
+            _warn_once(
+                str(directory),
+                "Skipping project commands the session's sandbox hides: %s",
+                directory,
+            )
+            dirnames.clear()
+            continue
         try:
             info = directory.stat()
         except OSError:
@@ -875,32 +1241,68 @@ def _discover_claude_commands(
             bounded = True
             dirnames.clear()
             continue
+        if links is not None:
+            # os.walk lists linked subfolders but does not descend into them without
+            # followlinks; an in-repo one is walked from its real path instead.
+            for name in sorted(dirnames):
+                if not os.path.islink(directory / name):
+                    continue
+                target, sandboxed_target = links.follow(
+                    directory / name, directory=True, sandboxed=sandboxed
+                )
+                if target is None:
+                    _log_skipped_link(directory / name)
+                else:
+                    pending.append((target, (*relative, name), sandboxed_target))
         dirnames.sort()
-        markdown: list[tuple[str, os.stat_result]] = []
+        markdown: list[tuple[str, os.stat_result, Path]] = []
         for name in sorted(filenames):
             if not name.endswith(".md"):
                 continue
+            read_path = directory / name
             try:
-                file_info = (directory / name).stat()
+                file_info = read_path.stat(follow_symlinks=follow)
+                if stat.S_ISLNK(file_info.st_mode) and links is not None:
+                    linked, _ = links.follow(read_path, directory=False, sandboxed=sandboxed)
+                    if linked is None:
+                        _log_skipped_link(read_path)
+                        continue
+                    read_path = linked
+                    file_info = read_path.stat(follow_symlinks=False)
+                elif policy is not None and not policy.shows(read_path):
+                    _warn_once(
+                        str(read_path),
+                        "Skipping a project command the session's sandbox hides: %s",
+                        read_path,
+                    )
+                    continue
             except OSError:  # a dangling symlink
                 continue
             if stat.S_ISREG(file_info.st_mode):
-                markdown.append((name, file_info))
+                markdown.append((name, file_info, read_path))
         skill_md = next((entry for entry in markdown if entry[0].lower() == "skill.md"), None)
         if skill_md is not None:
             # As in Claude Code, a skill.md at the root names the root itself (``/commands``).
-            name, file_info = skill_md
-            entries = [(name, file_info, relative or (commands_dir.name,))]
+            name, file_info, read_path = skill_md
+            entries = [(file_info, read_path, relative or (commands_dir.name,))]
         else:
             entries = [
-                (name, file_info, (*relative, name.removesuffix(".md")))
-                for name, file_info in markdown
+                (file_info, read_path, (*relative, name.removesuffix(".md")))
+                for name, file_info, read_path in markdown
             ]
-        for name, file_info, segments in entries:
+        for file_info, read_path, segments in entries:
             if (file_info.st_dev, file_info.st_ino) in seen_files:
                 continue
             seen_files.add((file_info.st_dev, file_info.st_ino))
-            spec = _parse_command(directory / name, segments, name_from_frontmatter=False)
+            spec = _parse_command(
+                read_path,
+                segments,
+                name_from_frontmatter=False,
+                confine_to=links.containment if links is not None else None,
+                # Only project commands are checked against the walk's entry; a personal
+                # command saved by rename mid-scan must not drop for the catalog's cache lifetime.
+                expected=file_info if links is not None else None,
+            )
             if spec is not None:
                 out.append(spec)
     return out
@@ -918,10 +1320,17 @@ def _claude_code_commands(ctx: SkillSourceContext) -> list[SkillSpec]:
     if ctx.skills_filter == "none":
         return []
     filter_names = set(ctx.skills_filter) if isinstance(ctx.skills_filter, list) else None
+    policy = (
+        _SandboxLinkPolicy(ctx.os_env, ctx.roots[0], ctx.home)
+        if ctx.os_env is not None and ctx.roots
+        else None
+    )
     seen_files: set[tuple[int, int]] = set()
     out: list[SkillSpec] = []
-    for commands_dir in _claude_command_roots(ctx):
-        for spec in _discover_claude_commands(commands_dir, seen_files):
+    for commands_dir, project, containment in _claude_command_roots(ctx):
+        for spec in _discover_claude_commands(
+            commands_dir, seen_files, project, containment, policy
+        ):
             if filter_names is None or skill_matches_names(spec, filter_names):
                 out.append(spec)
     return out
