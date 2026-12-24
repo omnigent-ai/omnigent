@@ -454,10 +454,10 @@ def _publish_native_status(
 
 
 @contextlib.asynccontextmanager
-async def _claude_native_pane_app(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, conv_id: str
+async def _native_pane_app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, conv_id: str, terminal: str = "claude"
 ) -> AsyncIterator[tuple[FastAPI, Any]]:
-    """Serve a runner app whose session has a claude-native pane and no turn.
+    """Serve a runner app whose session has a native pane and no turn.
 
     The pane shows no recent output or input until a test sets its mocks, and
     approval-wait markers live under ``tmp_path / "approval-waits"``.
@@ -465,18 +465,18 @@ async def _claude_native_pane_app(
     :param tmp_path: Pytest temp dir for the pane and the marker root.
     :param monkeypatch: Pytest monkeypatch fixture.
     :param conv_id: Session id, e.g. ``"conv_native"``.
+    :param terminal: Native terminal name, e.g. ``"codex"``.
     :returns: The app and the pane's terminal instance.
     """
     from omnigent.harnesses.claude_native import bridge
     from omnigent.runner.native import NativeLaunchContext
-    from omnigent.runner.resource_registry import CLAUDE_NATIVE_TERMINAL_ROLE
     from omnigent.spec.types import AgentSpec, ExecutorSpec
     from omnigent.terminals import TerminalRegistry
     from tests.runner.conftest import _runner_client, _spec_resolver_returning
     from tests.runner.helpers import make_test_terminal_instance
 
     terminals = TerminalRegistry()
-    instance = make_test_terminal_instance("claude", "main", tmp_path)
+    instance = make_test_terminal_instance(terminal, "main", tmp_path)
     monkeypatch.setattr(instance, "start_idle_watcher_thread", Mock())
     monkeypatch.setattr(instance, "close", AsyncMock())
     monkeypatch.setattr(instance, "screen_changed_within", Mock(return_value=False))
@@ -486,17 +486,17 @@ async def _claude_native_pane_app(
     monkeypatch.setattr(bridge, "_APPROVAL_WAIT_ROOT", approval_root)
     spec = AgentSpec(
         spec_version=1,
-        name="claude-native-ui",
-        executor=ExecutorSpec(type="omnigent", config={"harness": "claude-native"}),
+        name=f"{terminal}-native-ui",
+        executor=ExecutorSpec(type="omnigent", config={"harness": f"{terminal}-native"}),
     )
 
     async def launch(ctx: NativeLaunchContext):
-        terminals._by_conversation.setdefault(conv_id, {})[("claude", "main")] = instance
+        terminals._by_conversation.setdefault(conv_id, {})[(terminal, "main")] = instance
         return await ctx.resource_registry.observe_required_terminal(
-            conv_id, "claude", "main", instance, resource_role=CLAUDE_NATIVE_TERMINAL_ROLE
+            conv_id, terminal, "main", instance, resource_role=f"{terminal}-native"
         )
 
-    monkeypatch.setattr("omnigent.runner.native._launch_claude", launch)
+    monkeypatch.setattr(f"omnigent.runner.native._launch_{terminal}", launch)
     transport = httpx.MockTransport(
         lambda request: httpx.Response(200, json={"id": conv_id, "agent_id": "ag"})
     )
@@ -509,7 +509,7 @@ async def _claude_native_pane_app(
         async with _runner_client(app) as client:
             ensured = await client.post(
                 f"/v1/sessions/{conv_id}/resources/terminals",
-                json={"terminal": "claude", "session_key": "main", "ensure_native_terminal": True},
+                json={"terminal": terminal, "session_key": "main", "ensure_native_terminal": True},
             )
             assert ensured.status_code == 200, ensured.text
             yield app, instance
@@ -605,7 +605,7 @@ async def test_permission_hook_wait_is_bounded_per_hook(
     clock = _AdvanceableClock()
     monkeypatch.setattr("omnigent.runner.app.time", clock)
     conv_id = "conv_parked_permission_hook"
-    async with _claude_native_pane_app(tmp_path, monkeypatch, conv_id) as (app, _instance):
+    async with _native_pane_app(tmp_path, monkeypatch, conv_id) as (app, _instance):
         first_hook = bridge.approval_wait_marker_path(conv_id)
         assert first_hook.parent == tmp_path / "approval-waits"
         second_hook = first_hook.with_name(f"{first_hook.name.split('.')[0]}.999999.wait")
@@ -1313,7 +1313,7 @@ async def test_native_pane_with_live_work_holds_watchdog_despite_idle_edge(
     from omnigent.harnesses.claude_native import bridge
 
     conv_id = "conv_idle_edge_live_pane"
-    async with _claude_native_pane_app(tmp_path, monkeypatch, conv_id) as (app, instance):
+    async with _native_pane_app(tmp_path, monkeypatch, conv_id) as (app, instance):
         instance.screen_changed_within.return_value = evidence == "pane_output"
         instance.client_interaction_within.return_value = evidence == "pane_input"
         if evidence == "permission_prompt":
@@ -1343,3 +1343,52 @@ async def test_native_pane_with_live_work_holds_watchdog_despite_idle_edge(
             background(conv_id, False)
             assert app.state.has_active_work() is False
             assert app.state.has_sandbox_work() is False
+
+
+@pytest.mark.asyncio
+async def test_codex_subagent_outliving_parent_turn_holds_watchdog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Codex parent whose turn settled keeps its runner and pane while a sub-agent runs.
+
+    The sub-agent's status edges go to its own child session, which this runner
+    does not track, so the parent's live forwarder is what reports it.
+
+    :param tmp_path: Pytest temp dir for the pane and the bridge dir.
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :returns: None.
+    """
+    from omnigent.entities.session_resources import terminal_resource_id
+    from omnigent.harnesses.codex_native import side_chat
+    from omnigent.harnesses.codex_native.forwarder import _CodexForwarderState
+    from omnigent.terminals.pane_reaper import PaneRef
+
+    conv_id = "conv_codex_parent_with_subagent"
+    pane = PaneRef(conv_id, terminal_resource_id("codex", "main"), "codex", tmp_path / "tmux.sock")
+    bridge_dir = tmp_path / "codex-bridge"
+    codex_client = Mock()
+    state = _CodexForwarderState(parent_session_id=conv_id)
+    async with _native_pane_app(tmp_path, monkeypatch, conv_id, terminal="codex") as (app, _):
+        publish = app.state.session_resource_registry._session_status_publisher
+        side_chat.register_side_chat_forwarder(
+            bridge_dir, codex_client=codex_client, ap_client=Mock(), forwarder_state=state
+        )
+        try:
+            publish(conv_id, "running", None)
+            state.note_child_turn_status("thread_child", "running")
+            publish(conv_id, "idle", None)
+            assert app.state.has_active_work() is True
+            assert app.state.has_sandbox_work() is True
+            assert await app.state.native_pane_reaper._is_busy(pane)
+
+            state.note_child_turn_status("thread_child", "idle")
+            assert app.state.has_active_work() is False
+            assert app.state.has_sandbox_work() is False
+
+            state.note_child_turn_status("thread_child", "running")
+            assert app.state.has_sandbox_work() is True
+        finally:
+            side_chat.unregister_side_chat_forwarder(bridge_dir, codex_client)
+        # A stopped forwarder hosts no sub-agent, so its last child status no longer counts.
+        assert app.state.has_active_work() is False
+        assert app.state.has_sandbox_work() is False
