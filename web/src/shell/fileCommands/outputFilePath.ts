@@ -1,6 +1,30 @@
 import { splitWorkspaceFileCitation } from "@/components/ai-elements/streamdown-security";
 import { looksLikeWorkspaceFilePath } from "@/hooks/useWorkspaceChangedFiles";
 
+// A backtick-, double- or single-quoted value, which may hold spaces and colons.
+const QUOTED_VALUE = /`[^`\n]+`|"[^"\n]+"|'[^'\n]+'/g;
+// The characters that end an unquoted path token.
+const TOKEN_BOUNDARY_CHARS = "\\s`\"'<>()[\\]{},;";
+const TOKEN_BOUNDARY = new RegExp(`[${TOKEN_BOUNDARY_CHARS}]`);
+const UNQUOTED_TOKEN = new RegExp(`[^${TOKEN_BOUNDARY_CHARS}]+`, "g");
+
+/**
+ * The quoted values in ``line`` that ``accept`` takes, with the offset of each opening quote.
+ * A rejected opening quote, such as a contraction's apostrophe, doesn't pair with the next one.
+ */
+function* acceptedQuotedValues(
+  line: string,
+  accept: (value: string) => boolean,
+): Generator<{ index: number; value: string }> {
+  const pattern = new RegExp(QUOTED_VALUE);
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(line))) {
+    const value = match[0].slice(1, -1);
+    if (accept(value)) yield { index: match.index, value };
+    else pattern.lastIndex = match.index + 1;
+  }
+}
+
 /** A path under the pointer in plain output; links and inline code carry their own paths. */
 export function outputFilePathAtOffset(text: string, offset: number): string | null {
   if (offset < 0 || offset > text.length) return null;
@@ -11,20 +35,16 @@ export function outputFilePathAtOffset(text: string, offset: number): string | n
   const line = text.slice(lineStart, lineEnd === -1 ? text.length : lineEnd);
 
   // Try quoted values first so spaces and embedded colons stay intact.
-  for (const match of line.matchAll(/`[^`\n]+`|"[^"\n]+"|'[^'\n]+'/g)) {
-    const start = lineStart + match.index;
-    if (offset > start && offset < start + match[0].length) {
-      const quoted = match[0].slice(1, -1);
-      if (isOutputFilePath(quoted)) return quoted;
-    }
+  for (const { index, value } of acceptedQuotedValues(line, isOutputFilePath)) {
+    const start = lineStart + index;
+    if (offset > start && offset < start + value.length + 2) return value;
   }
 
   // Expand around the pointer to find an unquoted token, then trim trailing sentence punctuation.
-  const boundary = /[\s`"'<>()[\]{},;]/;
   let start = offset;
   let end = offset;
-  while (start > 0 && !boundary.test(text[start - 1])) start--;
-  while (end < text.length && !boundary.test(text[end])) end++;
+  while (start > 0 && !TOKEN_BOUNDARY.test(text[start - 1])) start--;
+  while (end < text.length && !TOKEN_BOUNDARY.test(text[end])) end++;
   const candidate = citationInToken(text.slice(start, end));
 
   // A pointer on the removed diagnostic message should keep the native context menu.
@@ -64,10 +84,8 @@ const TRACEBACK_LINE = /^, line (\d+)/;
 export function outputFilePathsInLine(line: string): OutputFilePathMatch[] {
   const matches: OutputFilePathMatch[] = [];
   const quotedSpans: [number, number][] = [];
-  for (const match of line.matchAll(/`[^`\n]+`|"[^"\n]+"|'[^'\n]+'/g)) {
-    const quoted = match[0].slice(1, -1);
-    if (!isOutputFilePathCitation(quoted)) continue;
-    const start = match.index + 1;
+  for (const { index, value: quoted } of acceptedQuotedValues(line, isOutputFilePathCitation)) {
+    const start = index + 1;
     const end = start + quoted.length;
     const tracebackLine = line.slice(end + 1).match(TRACEBACK_LINE);
     const citation =
@@ -75,9 +93,9 @@ export function outputFilePathsInLine(line: string): OutputFilePathMatch[] {
         ? `${quoted}:${tracebackLine[1]}`
         : quoted;
     matches.push({ start, end, citation });
-    quotedSpans.push([match.index, match.index + match[0].length]);
+    quotedSpans.push([index, end + 1]);
   }
-  for (const token of line.matchAll(/[^\s`"'<>()[\]{},;]+/g)) {
+  for (const token of line.matchAll(UNQUOTED_TOKEN)) {
     const start = token.index;
     if (quotedSpans.some(([spanStart, spanEnd]) => start >= spanStart && start < spanEnd)) continue;
     const citation = citationInToken(token[0]);

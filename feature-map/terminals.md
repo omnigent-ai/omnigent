@@ -33,6 +33,12 @@ reattach when the session moves to another host.
   directly, and falls back to the relay when the direct route is unreachable.
 - `tmux-outage`: terminals stay usable through temporary tmux health-check
   failures and still notice a real exit afterwards.
+- `file-path-links`: in the agent terminal and user shells, a printed path to a
+  workspace file (`src/app.ts:12:5`, a grep hit, a traceback's `"lib/run.py",
+  line 7`) becomes a link on hover once the workspace listing confirms the file.
+  Clicking it opens the Files viewer at the cited line. Relative paths are read
+  against the workspace root, not the shell's cwd. Missing files and paths
+  outside the workspace stay plain text.
 - `hidden-terminal`: in chat view, the background terminal never draws over the
   chat or composer.
 - `dialog-routing`: when the harness is waiting on a dialog in its terminal, chat

@@ -1229,10 +1229,17 @@ export async function fetchWorkspaceFileExists(
   conversationId: string,
   path: string,
 ): Promise<boolean> {
-  const listing = await queryClient.fetchQuery({
-    ...existenceListingQuery(queryClient, conversationId, existenceParentDir(path)),
-    staleTime: EXISTENCE_LISTING_STALE_MS,
-  });
+  let listing: DirListingPage | null;
+  try {
+    listing = await queryClient.fetchQuery({
+      ...existenceListingQuery(queryClient, conversationId, existenceParentDir(path)),
+      // No listing yet, or one kept while the runner was away, is checked again next time.
+      staleTime: (query) =>
+        !query.state.data || query.state.data.fromCache ? 0 : EXISTENCE_LISTING_STALE_MS,
+    });
+  } catch {
+    return false;
+  }
   return listing?.files.some((entry) => entry.path === path && entry.type === "file") ?? false;
 }
 

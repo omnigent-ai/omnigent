@@ -13,6 +13,8 @@ describe("outputFilePathAtOffset", () => {
     ["Set .gitignore", ".gitignore"],
     ['Wrote "/tmp/Design Notes.md" successfully', "/tmp/Design Notes.md"],
     ["Read 'docs/Design Notes.md:12'", "docs/Design Notes.md:12"],
+    // An apostrophe earlier in the line doesn't pair with the path's opening quote.
+    ["It's in 'docs/Design Notes.md' now", "docs/Design Notes.md"],
     // A sentence's closing mark isn't part of an unquoted path.
     ["Can you check /var/log/app.log?", "/var/log/app.log"],
     ["Saved to /tmp/report.pdf!", "/tmp/report.pdf"],
@@ -144,6 +146,7 @@ describe("outputFilePathsInLine", () => {
     ["  ./scripts/check.sh:3 failed", ["./scripts/check.sh:3"]],
     ["Wrote /home/u/ws/out/report.md.", ["/home/u/ws/out/report.md"]],
     ['  File "/home/u/ws/My Tools/run.py", line 7, in main', ["/home/u/ws/My Tools/run.py:7"]],
+    ["can't open 'docs/Design Notes.md': not found", ["docs/Design Notes.md"]],
     ["see https://example.com/docs/a.md and/or 1/2", []],
     ["$ npm test", []],
   ])("finds the paths in %j", (line, expected) => {

@@ -2147,6 +2147,21 @@ describe("fetchWorkspaceFileExists", () => {
     expect(await fetchWorkspaceFileExists(client, "conv_1", "docs/gone.md")).toBe(false);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it("checks again after the runner was away, and reads a failed listing as missing", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ error: { code: "runner_unavailable" } }, 503))
+      .mockResolvedValueOnce(
+        jsonResponse({ object: "list", data: [dirEntry("docs/a.md")], has_more: false }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ error: {} }, 500));
+
+    expect(await fetchWorkspaceFileExists(client, "conv_1", "docs/a.md")).toBe(false);
+    expect(await fetchWorkspaceFileExists(client, "conv_1", "docs/a.md")).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await expect(fetchWorkspaceFileExists(client, "conv_1", "lib/b.md")).resolves.toBe(false);
+  });
 });
 
 describe("useWorkspaceFileExists", () => {
