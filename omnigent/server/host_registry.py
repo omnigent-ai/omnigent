@@ -633,6 +633,9 @@ class HostConnection:
     pending_stops: dict[str, asyncio.Future[dict[str, str | None]]] = field(
         default_factory=dict,
     )
+    pending_session_stop_status: dict[str, asyncio.Future[dict[str, str | None]]] = field(
+        default_factory=dict,
+    )
     pending_runner_status: dict[str, asyncio.Future[dict[str, str | None]]] = field(
         default_factory=dict,
     )

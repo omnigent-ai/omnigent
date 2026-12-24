@@ -1467,9 +1467,13 @@ async def _archive_stop(
             extra={"session_id": session_id},
         )
     from omnigent.server.project_cleanup_walks import CleanupPending
+    from omnigent.server.project_session_cleanup import (
+        HostUpgradeRequired,
+        query_session_stop_status,
+    )
 
     receipt_host = None
-    if require_stop_ack and not runner_teardown_ok and runner_client is None and conv.runner_id:
+    if require_stop_ack and conv.runner_id:
         from omnigent.server.project_session_cleanup import runner_stop_receipt_host
 
         receipt_host = await asyncio.to_thread(runner_stop_receipt_host, conv, conversation_store)
@@ -1487,18 +1491,22 @@ async def _archive_stop(
     if teardown_host_id and conv.runner_id:
         try:
             owns_runner = await _owns_host_runner(conv, conversation_store, label_keys=())
-            if require_stop_ack and not runner_teardown_ok and runner_client is None:
+            if require_stop_ack and (not owns_runner or not runner_teardown_ok):
                 receipt = receipt_host == teardown_host_id
                 host_conn = (
                     host_registry.get(teardown_host_id) if host_registry is not None else None
                 )
-                if host_conn is not None and (receipt or not owns_runner):
+                if host_conn is not None and receipt:
                     status = await _query_host_runner_status(
                         host_conn, host_registry, conv.runner_id
                     )
-                    runner_teardown_ok = status == "dead" or (status == "unknown" and receipt)
-                else:
-                    runner_teardown_ok = receipt and host_conn is None
+                    runner_teardown_ok = status in ("dead", "unknown")
+                elif receipt:
+                    runner_teardown_ok = True
+                elif not owns_runner:
+                    runner_teardown_ok = (
+                        await query_session_stop_status(conv, conversation_store, host_registry)
+                    ) == "stopped"
             if owns_runner:
                 options = (
                     {"expect_already_stopped": True, "cleanup_ack": True}
@@ -1515,14 +1523,19 @@ async def _archive_stop(
                         host_session_recoverer=host_session_recoverer,
                         **options,
                     )
-                if require_stop_ack and not runner_teardown_ok and host_registry is not None:
+                if (
+                    require_stop_ack
+                    and not runner_teardown_ok
+                    and receipt_host is None
+                    and host_registry is not None
+                ):
                     host_conn = host_registry.get(teardown_host_id)
                     if host_conn is not None:
                         runner_teardown_ok = (
-                            await _query_host_runner_status(
-                                host_conn, host_registry, conv.runner_id
+                            await query_session_stop_status(
+                                conv, conversation_store, host_registry
                             )
-                        ) == "dead"
+                        ) == "stopped"
                 record_stop = require_stop_ack
                 if (
                     not record_stop
@@ -1532,15 +1545,13 @@ async def _archive_stop(
                     and cleanup_factory.may_be_enabled()
                 ):
                     from omnigent.server.project_session_cleanup import project_uses_factory
-                    from omnigent.server.session_sharing import (
-                        factory_session_policy_scope,
-                    )
 
                     project = await asyncio.to_thread(
                         cleanup_factory.project, conv.project_id, refresh_gate=False
                     )
-                    with factory_session_policy_scope(cleanup_factory):
-                        record_stop = project is not None and project_uses_factory(project)
+                    record_stop = project is not None and project_uses_factory(
+                        project, cleanup_factory
+                    )
                 if record_stop and runner_teardown_ok:
                     from omnigent.server.project_session_cleanup import (
                         _STOP_RECEIPT_LABEL,
@@ -1556,7 +1567,7 @@ async def _archive_stop(
                             )
                         },
                     )
-        except CleanupPending:
+        except (CleanupPending, HostUpgradeRequired):
             raise
         except Exception:  # noqa: BLE001
             runner_teardown_ok = False
@@ -1566,6 +1577,8 @@ async def _archive_stop(
                 exc_info=True,
                 extra={"session_id": session_id},
             )
+    if require_stop_ack and conv.runner_id and teardown_host_id is None:
+        runner_teardown_ok = False
     # Runs after the runner teardown so the agent isn't left in a deleted cwd.
     if delete_worktree and conv.git_branch and conv.workspace and conv.host_id:
         from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY

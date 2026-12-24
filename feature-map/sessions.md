@@ -1447,8 +1447,16 @@ project refuses DELETE with `409 members_remaining` without session writes or ho
 calls. Missing or false capability keeps the ordinary per-session flow.
 A family stays filed until teardown completes on every host. Cleanup uses projected
 labels, at most 500 walk keys and 1,024 walk statements per request. An evicted or
-replaced replica restarts unfinished reads conservatively. An unreceipted normal exit or lost stop receipt can leave cleanup blocked. The
-existing host reply lacks session-scoped absence evidence, requiring operator intervention.
+replaced replica restarts unfinished reads conservatively. For an unreceipted runner,
+cleanup asks its connected owner host for the exact session and runner generation.
+Only a completed stop permits detachment; running, pending teardown, unknown,
+mismatched replies, disconnection, or timeout keep the member filed. Hosts retain
+up to 1,024 completed stops for one hour, including normal exits and lost stop
+acknowledgements. Forgotten generations remain unknown. An older host without
+this capability produces an upgrade-and-retry message naming that host in the
+deletion dialog. Older servers never send the new request. The initial member count
+includes archived sessions with unknown runner activity, so they receive the same
+confirmation before cleanup can stop them.
 The ordinary flow separately confirms permanent removal of tickets and their
 activity before session changes. Ticket cleanup reports progress in bounded batches;
 an error keeps the dialog open for retry. Cancelling before cleanup starts leaves

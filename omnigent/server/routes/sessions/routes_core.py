@@ -3592,7 +3592,9 @@ def register_core_routes(
                             icon=icon if isinstance(icon, str) else None,
                             muted=proj.config.get("muted") is True,
                             factory_enabled=factory_config_enabled(proj.config),
-                            project_sessions_cleanup=project_uses_factory(proj),
+                            project_sessions_cleanup=project_uses_factory(
+                                proj, getattr(request.app.state, "factory", None)
+                            ),
                         )
                     )
             from omnigent.stores.project_store import apply_project_order
@@ -5445,7 +5447,9 @@ def register_core_routes(
                 if project_store is not None
                 else None
             )
-            if current_project is None or not project_uses_factory(current_project):
+            if current_project is None or not project_uses_factory(
+                current_project, getattr(request.app.state, "factory", None)
+            ):
                 raise OmnigentError(
                     "Factory is off; archive and unfile sessions individually.",
                     code=ErrorCode.CONFLICT,

@@ -4582,6 +4582,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         expected_project_id: str | None = None,
         require_archived: bool = False,
+        expected_runner_bindings: Mapping[str, tuple[str | None, str | None]] | None = None,
     ) -> bool:
         """
         File a conversation into a first-class project (or unfile it).
@@ -4593,6 +4594,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param project_id: The project id to file under, or ``None`` to unfile.
         :param expected_project_id: Required source project for every updated member.
         :param require_archived: Detach only if every member remains archived through commit.
+        :param expected_runner_bindings: Runner and host generations whose stops were verified.
         :returns: ``True`` if a metadata row was updated; ``False`` if the
             conversation has no matching metadata row. A changed family raises a conflict.
         """
@@ -4615,6 +4617,27 @@ class SqlAlchemyConversationStore(ConversationStore):
         def finish_archived_detach(
             metadata: Session, conversations: Session, ids: list[str]
         ) -> None:
+            if expected_runner_bindings is not None:
+                bindings = metadata.execute(
+                    select(
+                        SqlConversationMetadata.id,
+                        SqlConversationMetadata.runner_id,
+                        SqlConversationMetadata.host_id,
+                    )
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id.in_(ids),
+                    )
+                    .order_by(SqlConversationMetadata.id)
+                    .with_for_update()
+                ).all()
+                if any(
+                    (runner_id, host_id) != expected_runner_bindings.get(member_id, (None, None))
+                    for member_id, runner_id, host_id in bindings
+                ) or not expected_runner_bindings.keys() <= {row.id for row in bindings}:
+                    raise OmnigentError(
+                        "Project member runner changed; retry cleanup", code=ErrorCode.CONFLICT
+                    )
             states = list(
                 conversations.execute(
                     select(SqlConversation.id, SqlConversation.archived)

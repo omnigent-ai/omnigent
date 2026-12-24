@@ -399,3 +399,285 @@ async def test_cleanup_acknowledgements_preserve_default_stop_contract(
         )
         is expected
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state",
+    [
+        "lost_acknowledgement",
+        "normal_exit",
+        "teardown_in_progress",
+        "generation_mismatch",
+        "generation_changed",
+        "generation_changed_before_detach",
+        "session_mismatch",
+        "running",
+        "unknown",
+        "disconnected",
+        "timeout",
+        "non_owner",
+        "upgrade",
+        "missing_runner",
+    ],
+)
+async def test_cleanup_recovers_exact_session_stop_status(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from omnigent.db.db_models import SqlConversationMetadata
+    from omnigent.host.frames import (
+        CAP_SESSION_STOP_STATUS,
+        HostSessionStopStatusFrame,
+        HostSessionStopStatusResultFrame,
+        decode_host_frame,
+        encode_host_frame,
+    )
+    from omnigent.host.session_stop_tracking import SessionStopTracking
+    from omnigent.server.project_cleanup_walks import current_cleanup_budget
+    from omnigent.server.routes import _host_launch
+    from omnigent.server.routes._sessions import helpers
+    from omnigent.stores.host_store import HostStore
+
+    class FactoryOn(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return feature is Feature.FACTORY and user_id == ALICE
+
+    app, _ = _app(db_uri, tmp_path, FactoryOn())
+    store = SqlAlchemyConversationStore(db_uri)
+    hosts = HostStore(db_uri)
+    host_id, runner_id = "a" * 32, "b" * 32
+    hosts.upsert_on_connect(host_id, "local", ALICE)
+    app.state.host_store = hosts
+    connection = SimpleNamespace(
+        host_id=host_id,
+        hello=SimpleNamespace(
+            name="local", version="test", capabilities=[CAP_SESSION_STOP_STATUS]
+        ),
+        pending_stops={},
+        pending_runner_status={},
+        pending_session_stop_status={},
+    )
+    tracking = SessionStopTracking()
+    recovered = False
+    reply_sent = False
+    sent: list[str] = []
+
+    def send(conn, text):
+        nonlocal reply_sent
+        raw = json.loads(text)
+        sent.append(raw["kind"])
+        frame = decode_host_frame(text)
+        if isinstance(frame, HostSessionStopStatusFrame):
+            budget = current_cleanup_budget()
+            assert budget is not None and budget.keys_left < 500
+            if state == "timeout" and not recovered:
+                return
+            result = HostSessionStopStatusResultFrame(
+                request_id=frame.request_id,
+                session_id="c" * 32
+                if state == "session_mismatch" and not recovered
+                else frame.session_id,
+                runner_id="d" * 32
+                if state == "generation_mismatch" and not recovered
+                else frame.runner_id,
+                status=tracking.status(frame.session_id, frame.runner_id),
+            )
+            if state == "generation_changed" and not recovered:
+                store.replace_runner_id(root, "f" * 32)
+            reply_sent = True
+            decoded = decode_host_frame(encode_host_frame(result))
+            assert isinstance(decoded, HostSessionStopStatusResultFrame)
+            conn.pending_session_stop_status[frame.request_id].set_result(vars(decoded))
+        elif raw["kind"] == "host.runner_status":
+            conn.pending_runner_status[raw["request_id"]].set_result({"status": "unknown"})
+        elif state == "lost_acknowledgement":
+            tracking.stopping(root, runner_id)
+            tracking.completed(root, runner_id)
+        else:
+            conn.pending_stops[raw["request_id"]].set_result({"status": "failed"})
+
+    monkeypatch.setattr(_host_launch, "_host_sharded", True)
+    monkeypatch.setattr(sessions_facade, "_HOST_RUNNER_STATUS_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(helpers, "_STOP_RUNNER_RESULT_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(app.state.host_registry, "send_text", send)
+    monkeypatch.setattr(
+        app.state.host_registry,
+        "get",
+        lambda candidate: (
+            connection if candidate == host_id and (state != "disconnected" or recovered) else None
+        ),
+    )
+    engine = get_or_create_engine(db_uri)
+    probe = sa.create_engine(db_uri)
+
+    def replace_before_detach(_conn, _cursor, statement, _params, _ctx, _many):
+        from omnigent.db import current_query_name
+
+        if (
+            state == "generation_changed_before_detach"
+            and reply_sent
+            and not recovered
+            and statement.upper() == "BEGIN IMMEDIATE"
+            and (current_query_name() or "").endswith("move_session")
+        ):
+            with probe.begin() as transaction:
+                transaction.execute(
+                    sa.update(SqlConversationMetadata)
+                    .where(SqlConversationMetadata.id == root)
+                    .values(runner_id="f" * 32)
+                )
+
+    sa.event.listen(engine, "before_cursor_execute", replace_before_detach)
+    try:
+        async with _client(app) as client:
+            root, project = await _seed(db_uri, client, opted_in=True, level=None)
+            store.set_host_id(root, host_id, workspace="/tmp/demo")
+            store.set_runner_id(root, runner_id)
+            store.update_conversation(root, archived=state != "lost_acknowledgement")
+            tracking.started(root, runner_id)
+            if state in {
+                "normal_exit",
+                "generation_mismatch",
+                "session_mismatch",
+                "generation_changed",
+                "generation_changed_before_detach",
+            }:
+                tracking.completed(root, runner_id)
+            elif state == "teardown_in_progress":
+                tracking.stopping(root, runner_id)
+            elif state == "unknown":
+                tracking = SessionStopTracking()
+            elif state == "upgrade":
+                connection.hello.capabilities = []
+            elif state == "non_owner":
+                connection.host_id = "e" * 32
+            elif state == "missing_runner":
+                with store._engine.begin() as db:
+                    db.execute(
+                        sa.update(SqlConversationMetadata)
+                        .where(SqlConversationMetadata.id == root)
+                        .values(runner_id=None)
+                    )
+            url = f"/v1/projects/{project}/sessions:cleanup"
+            response = await client.post(url, headers=AS_ALICE)
+            if state in {"normal_exit", "lost_acknowledgement"}:
+                assert response.status_code == 200 and response.json()["remaining"] is False, (
+                    response.text
+                )
+                current = store.get_conversation(root)
+                assert current is not None and current.project_id is None
+                assert sent.count("host.stop_runner") == (state == "lost_acknowledgement")
+                assert sent.count("host.session_stop_status") == 1
+            else:
+                current = store.get_conversation(root)
+                assert current is not None and current.project_id == project
+                if state == "upgrade":
+                    assert response.status_code == 409
+                    assert response.json()["error"]["cleanup_code"] == "host_upgrade_required"
+                    assert "Upgrade host 'local'" in response.json()["error"]["message"]
+                    assert sent == []
+                recovered = True
+                connection.host_id = host_id
+                connection.hello.capabilities = [CAP_SESSION_STOP_STATUS]
+                store.replace_runner_id(root, runner_id)
+                tracking.started(root, runner_id)
+                tracking.completed(root, runner_id)
+                response = await client.post(url, headers=AS_ALICE)
+                assert response.status_code == 200 and response.json()["remaining"] is False, (
+                    response.text
+                )
+                current = store.get_conversation(root)
+                assert current is not None and current.project_id is None
+            assert not connection.pending_session_stop_status
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", replace_before_detach)
+        probe.dispose()
+        app.state.factory.close()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_preview_counts_collaborator_activity_across_pages(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from omnigent.server.routes._sessions import common
+    from omnigent.stores.host_store import HostStore
+    from tests.server.test_factory_access import BOB, _seed_session
+
+    class FactoryOn(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return feature is Feature.FACTORY and user_id == ALICE
+
+    app, _ = _app(db_uri, tmp_path, FactoryOn())
+    store = SqlAlchemyConversationStore(db_uri)
+    host_id, runner_id = "a" * 32, "b" * 32
+    hosts = HostStore(db_uri)
+    hosts.upsert_on_connect(host_id, "local", BOB)
+    app.state.host_store = hosts
+    connection = SimpleNamespace(
+        host_id=host_id,
+        hello=SimpleNamespace(capabilities=["session_stop_status"]),
+        pending_session_stop_status={},
+        pending_stops={},
+        pending_runner_status={},
+    )
+    status = "unknown"
+    frames: list[str] = []
+
+    def send(conn, text):
+        frame = json.loads(text)
+        frames.append(frame["kind"])
+        if frame["kind"] == "host.session_stop_status":
+            conn.pending_session_stop_status[frame["request_id"]].set_result(
+                {**frame, "status": status}
+            )
+        elif frame["kind"] == "host.runner_status":
+            conn.pending_runner_status[frame["request_id"]].set_result({"status": "unknown"})
+        else:
+            conn.pending_stops[frame["request_id"]].set_result({"status": "failed"})
+
+    monkeypatch.setattr(app.state.host_registry, "get", lambda _: connection)
+    monkeypatch.setattr(app.state.host_registry, "send_text", send)
+    try:
+        async with _client(app) as client:
+            root, project = await _seed(db_uri, client, opted_in=True, level=None)
+            store.update_conversation(root, archived=True)
+            for _ in range(128):
+                idle = store.create_conversation(agent_id=AGENT_ID, project_id=project)
+                store.update_conversation(idle.id, archived=True)
+            collaborator = _seed_session(db_uri, BOB)
+            assert store.set_conversation_project(collaborator, project)
+            store.set_host_id(collaborator, host_id, workspace="/tmp/demo")
+            store.set_runner_id(collaborator, runner_id)
+            store.update_conversation(collaborator, archived=True)
+            assert collaborator not in common._session_status_cache
+            # DELETE supplies the one confirmation; archived unknown work still counts.
+            preview = await client.delete(f"/v1/projects/{project}", headers=AS_ALICE)
+            assert preview.status_code == 409
+            assert preview.json()["error"]["cleanup_code"] == "members_remaining"
+            assert preview.json()["error"]["remaining_members"] == 130
+            assert frames == []
+            cleanup = f"/v1/projects/{project}/sessions:cleanup"
+            await client.post(cleanup, headers=AS_ALICE)
+            current = store.get_conversation(collaborator)
+            assert current is not None and current.project_id == project
+            status = "stopped"
+            response = await client.post(cleanup, headers=AS_ALICE)
+            assert response.status_code == 200 and response.json()["remaining"] is False, (
+                response.text
+            )
+            current = store.get_conversation(collaborator)
+            assert current is not None and current.project_id is None
+            deleted = await client.delete(f"/v1/projects/{project}", headers=AS_ALICE)
+            assert deleted.status_code == 200
+    finally:
+        app.state.factory.close()

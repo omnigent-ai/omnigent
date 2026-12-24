@@ -972,13 +972,25 @@ async def test_project_cleanup_routes_each_family_member_to_its_host(
     hosts.upsert_on_connect(host_b, "second", ALICE)
     first.state.host_store = second.state.host_store = hosts
     tunnel = SimpleNamespace(
-        hello=SimpleNamespace(version="test"), pending_stops={}, pending_runner_status={}
+        hello=SimpleNamespace(version="test", name="local", capabilities=["session_stop_status"]),
+        host_id=host_a,
+        pending_session_stop_status={},
+        pending_stops={},
+        pending_runner_status={},
     )
     stopped: set[str] = set()
 
     def send(connection: Any, text: str) -> None:
         frame = json.loads(text)
-        if frame["kind"] == "host.runner_status":
+        if frame["kind"] == "host.session_stop_status":
+            connection.pending_session_stop_status[frame["request_id"]].set_result(
+                {
+                    "session_id": frame["session_id"],
+                    "runner_id": frame["runner_id"],
+                    "status": "unknown",
+                }
+            )
+        elif frame["kind"] == "host.runner_status":
             connection.pending_runner_status[frame["request_id"]].set_result({"status": "unknown"})
         else:
             stopped.add(frame["runner_id"])
@@ -1066,7 +1078,11 @@ async def test_cancelled_cleanup_joins_archive_write_and_host_stop(
     hosts.upsert_on_connect(host_id, "test", ALICE)
     app.state.host_store = hosts
     connection = SimpleNamespace(
-        hello=SimpleNamespace(version="test"), pending_stops={}, pending_runner_status={}
+        hello=SimpleNamespace(version="test", name="local", capabilities=["session_stop_status"]),
+        host_id=host_id,
+        pending_session_stop_status={},
+        pending_stops={},
+        pending_runner_status={},
     )
     monkeypatch.setattr(
         app.state.host_registry, "get", lambda host: connection if host == host_id else None
@@ -1078,7 +1094,15 @@ async def test_cancelled_cleanup_joins_archive_write_and_host_stop(
 
     def send_text(conn: Any, text: str) -> None:
         frame = json.loads(text)
-        if frame["kind"] == "host.runner_status":
+        if frame["kind"] == "host.session_stop_status":
+            conn.pending_session_stop_status[frame["request_id"]].set_result(
+                {
+                    "session_id": frame["session_id"],
+                    "runner_id": frame["runner_id"],
+                    "status": "unknown",
+                }
+            )
+        elif frame["kind"] == "host.runner_status":
             conn.pending_runner_status[frame["request_id"]].set_result({"status": "unknown"})
         else:
             frames.append(frame)
@@ -1171,7 +1195,13 @@ async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
     sent: list[tuple[str, dict[str, Any]]] = []
     connections = {
         host: SimpleNamespace(
-            hello=SimpleNamespace(version="test"), pending_stops={}, pending_runner_status={}
+            hello=SimpleNamespace(
+                version="test", name="local", capabilities=["session_stop_status"]
+            ),
+            host_id=host,
+            pending_session_stop_status={},
+            pending_stops={},
+            pending_runner_status={},
         )
         for host in (host_a, host_b)
     }
@@ -1187,6 +1217,15 @@ async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
 
         def send(connection: Any, text: str) -> None:
             frame = json.loads(text)
+            if frame["kind"] == "host.session_stop_status":
+                connection.pending_session_stop_status[frame["request_id"]].set_result(
+                    {
+                        "session_id": frame["session_id"],
+                        "runner_id": frame["runner_id"],
+                        "status": "unknown",
+                    }
+                )
+                return
             if frame["kind"] == "host.runner_status":
                 connection.pending_runner_status[frame["request_id"]].set_result(
                     {"status": "unknown"}
@@ -1272,7 +1311,11 @@ async def test_cleanup_shared_runner_uses_owner_stop_receipt(
     hosts.upsert_on_connect(host_id, "test", ALICE)
     app.state.host_store = other.state.host_store = hosts
     connection = SimpleNamespace(
-        hello=SimpleNamespace(version="test"), pending_stops={}, pending_runner_status={}
+        hello=SimpleNamespace(version="test", name="local", capabilities=["session_stop_status"]),
+        host_id=host_id,
+        pending_session_stop_status={},
+        pending_stops={},
+        pending_runner_status={},
     )
     for replica in (app, other):
         monkeypatch.setattr(
@@ -1288,7 +1331,17 @@ async def test_cleanup_shared_runner_uses_owner_stop_receipt(
 
     def send(conn: Any, text: str) -> None:
         frame = json.loads(text)
-        if frame["kind"] == "host.runner_status":
+        if frame["kind"] == "host.session_stop_status":
+            conn.pending_session_stop_status[frame["request_id"]].set_result(
+                {
+                    "session_id": frame["session_id"],
+                    "runner_id": frame["runner_id"],
+                    "status": "stopped"
+                    if archive_mode == "host_dead" and status[0] == "dead"
+                    else "running",
+                }
+            )
+        elif frame["kind"] == "host.runner_status":
             conn.pending_runner_status[frame["request_id"]].set_result({"status": status[0]})
         else:
             stops.append(frame["runner_id"])
@@ -1352,22 +1405,19 @@ async def test_cleanup_shared_runner_uses_owner_stop_receipt(
             )
             from starlette.requests import Request
 
-            from omnigent.server.session_sharing import factory_session_policy_scope
-
             project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
             request = Request({"type": "http", "headers": [], "app": app})
-            with factory_session_policy_scope(app.state.factory):
-                with pytest.raises(OmnigentError):
-                    await archive_project_member(
-                        request, ALICE, project, child, stores, wait_for_stop=True
-                    )
-                assert stores.get_conversation(child.id).project_id == project_id
-                assert stops == []
-                status[0] = "unknown"
-                with pytest.raises(OmnigentError):
-                    await archive_project_member(
-                        request, ALICE, project, child, stores, wait_for_stop=True
-                    )
+            with pytest.raises(OmnigentError):
+                await archive_project_member(
+                    request, ALICE, project, child, stores, wait_for_stop=True
+                )
+            assert stores.get_conversation(child.id).project_id == project_id
+            assert stops == []
+            status[0] = "unknown"
+            with pytest.raises(OmnigentError):
+                await archive_project_member(
+                    request, ALICE, project, child, stores, wait_for_stop=True
+                )
             assert stops == []
             if archive_mode == "host_dead":
                 status[0] = "dead"
@@ -1381,15 +1431,14 @@ async def test_cleanup_shared_runner_uses_owner_stop_receipt(
                 assert archived.status_code == 200, archived.text
                 await asyncio.gather(*list(orchestration._detached_stop_tasks))
                 assert _STOP_RECEIPT_LABEL in stores.get_conversation(root).labels
-            with factory_session_policy_scope(app.state.factory):
-                await archive_project_member(
-                    request,
-                    ALICE,
-                    project,
-                    stores.get_conversation(root),
-                    stores,
-                    wait_for_stop=True,
-                )
+            await archive_project_member(
+                request,
+                ALICE,
+                project,
+                stores.get_conversation(root),
+                stores,
+                wait_for_stop=True,
+            )
             parent = stores.get_conversation(root)
             assert parent.archived and parent.project_id == project_id
             assert _STOP_RECEIPT_LABEL in parent.labels
@@ -1478,7 +1527,7 @@ def test_cleanup_stop_receipt_binds_owning_ancestor_and_runner(
 
 
 @pytest.mark.asyncio
-async def test_cleanup_shared_runner_accepts_host_dead_without_receipt(
+async def test_cleanup_shared_runner_accepts_owner_stopped_without_receipt(
     runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import json
@@ -1496,15 +1545,22 @@ async def test_cleanup_shared_runner_accepts_host_dead_without_receipt(
         agent_id=AGENT_ID, parent_conversation_id=parent, kind="sub_agent", runner_id=runner_id
     )
     stores.update_conversation(child.id, archived=True)
-    connection = SimpleNamespace(pending_runner_status={})
+    connection = SimpleNamespace(
+        host_id=host_id,
+        hello=SimpleNamespace(capabilities=["session_stop_status"]),
+        pending_session_stop_status={},
+    )
     monkeypatch.setattr(app.state.host_registry, "get", lambda host: connection)
     frames = []
 
     def send(conn: Any, text: str) -> None:
         frame = json.loads(text)
         frames.append(frame)
-        assert frame["kind"] == "host.runner_status"
-        conn.pending_runner_status[frame["request_id"]].set_result({"status": "dead"})
+        assert frame["kind"] == "host.session_stop_status"
+        assert frame["session_id"] == parent
+        conn.pending_session_stop_status[frame["request_id"]].set_result(
+            {**frame, "status": "stopped"}
+        )
 
     monkeypatch.setattr(app.state.host_registry, "send_text", send)
     try:

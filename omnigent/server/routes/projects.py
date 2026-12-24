@@ -32,6 +32,7 @@ from omnigent.runner.routing import ROUTING_LABEL_KEYS
 from omnigent.server.agent_session_scope import agent_scope_enabled
 from omnigent.server.auth import AuthProvider
 from omnigent.server.project_session_cleanup import (
+    HostUpgradeRequired,
     apply_project_family_cleanup,
     preflight_project_family_archive,
     project_uses_factory,
@@ -435,7 +436,7 @@ def create_projects_router(
         user_id: str | None,
         project: Project,
     ) -> dict[str, bool | int]:
-        if not project_uses_factory(project):
+        if not project_uses_factory(project, getattr(request.app.state, "factory", None)):
             raise OmnigentError(
                 "Factory is off; archive and unfile sessions individually "
                 "before deleting the project.",
@@ -502,10 +503,12 @@ def create_projects_router(
         from omnigent.server.project_cleanup_walks import CleanupPending, current_cleanup_budget
 
         async def read_remaining_members() -> int | None:
-            if not project_uses_factory(project):
+            if not project_uses_factory(project, getattr(request.app.state, "factory", None)):
                 return None
             current = await asyncio.to_thread(project_store.get, project.id, user_id=user_id)
-            if current is None or not project_uses_factory(current):
+            if current is None or not project_uses_factory(
+                current, getattr(request.app.state, "factory", None)
+            ):
                 return None
             return await asyncio.to_thread(conversation_store.count_project_members, project.id)
 
@@ -523,6 +526,7 @@ def create_projects_router(
                     conversation_store,
                     wait_for_stop=True,
                     defer_unfile=bool(remote[session_id]),
+                    expected_members=_members,
                 )
                 progressed = progressed or bool(local[session_id]) or not remote[session_id]
         except CleanupPending:
@@ -532,6 +536,8 @@ def create_projects_router(
             _logger.exception("Project session cleanup was interrupted")
             failure = error
         remaining = await read_remaining_members()
+        if isinstance(failure, HostUpgradeRequired):
+            raise failure
         if failure is not None or remaining is None:
             fields: dict[str, Any] = {"cleanup_code": "partly_completed", "retryable": True}
             if remaining is not None:
@@ -587,7 +593,9 @@ def create_projects_router(
                     factory.tables_ready() and project is not None and "factory" in project.config
                 )
                 cleanup_fields: dict[str, Any] = {}
-                live_cleanup = project is not None and project_uses_factory(project)
+                live_cleanup = project is not None and project_uses_factory(
+                    project, getattr(request.app.state, "factory", None)
+                )
                 if live_cleanup:
                     if conversation_store is None:
                         raise OmnigentError("Session cleanup unavailable", code=ErrorCode.CONFLICT)

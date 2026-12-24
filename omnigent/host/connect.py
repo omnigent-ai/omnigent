@@ -159,6 +159,8 @@ from omnigent.host.frames import (
     HostRunnerExitedFrame,
     HostRunnerStatusFrame,
     HostRunnerStatusResultFrame,
+    HostSessionStopStatusFrame,
+    HostSessionStopStatusResultFrame,
     HostSetMcpServerEnabledFrame,
     HostSetMcpServerEnabledResultFrame,
     HostSkillContentFrame,
@@ -192,6 +194,7 @@ from omnigent.host.identity import HostIdentity, load_or_create_host_identity
 from omnigent.host.maintenance import HostMaintenanceJanitor
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
 from omnigent.host.session_env import consume_session_env_handoff
+from omnigent.host.session_stop_tracking import SessionStopTracking
 from omnigent.inner import _proc
 from omnigent.onboarding.harness_accounts import (
     HARNESS_ACCOUNT_KEYS,
@@ -1453,6 +1456,7 @@ class _RunnerHandle:
     session_id: str | None = None
     connect_marker: Path | None = None
     stop_requested: bool = False
+    stop_in_progress: bool = False
     create_time: float | None = None
     launch_order: int = dataclass_field(default_factory=lambda: next(_RUNNER_LAUNCH_ORDER))
 
@@ -1625,6 +1629,7 @@ class HostProcess:
             self._interactive_shells = ["bash"]
         self._harness_tmp_parent = resolve_harness_tmp_parent()
         self._runners: dict[str, _RunnerHandle] = {}
+        self._session_stops = SessionStopTracking()
         self._disk_paths: set[Path] = set()
         # The server's Chrome browser profile setup (JSON) for this connection;
         # it replaces the host's own values for new runners.
@@ -2659,27 +2664,30 @@ class HostProcess:
         # spawn must not trade a working runner for nothing). Left alive
         # it would idle forever: tunnel still authenticating, transcript
         # forwarder still posting — one leaked generation per relaunch.
-        # The pops run under the _runner_lifecycle_lock the frame
-        # dispatcher holds (mirroring _handle_stop, so the watcher reads
-        # the exit as intentional); the SIGTERM/SIGKILL round itself is
+        # Mark stops under the lifecycle lock; termination itself is
         # detached so a stop that waits out its 5s grace cannot
         # head-of-line block other sessions' launches on this host.
         # A server that names the superseded runners is authoritative: after
         # /clear or /switch the session's old runner serves another session.
         if frame.superseded_runner_ids is not None:
             named = set(frame.superseded_runner_ids)
-            superseded = [(rid, handle) for rid, handle in self._runners.items() if rid in named]
+            superseded = [
+                (rid, handle)
+                for rid, handle in self._runners.items()
+                if rid in named and not handle.stop_in_progress
+            ]
         elif frame.session_id:
             superseded = [
                 (rid, handle)
                 for rid, handle in self._runners.items()
-                if handle.session_id == frame.session_id
+                if handle.session_id == frame.session_id and not handle.stop_in_progress
             ]
         else:
             superseded = []
         for rid, handle in superseded:
-            self._runners.pop(rid, None)
             handle.stop_requested = True
+            handle.stop_in_progress = True
+            self._session_stops.stopping(handle.session_id or "", rid)
             self._spawn_superseded_stop(rid, handle, frame.session_id or "")
         self._runners[runner_id] = _RunnerHandle(
             proc=proc,
@@ -2688,6 +2696,7 @@ class HostProcess:
             connect_marker=_connect_marker_path(log_path),
             create_time=_proc.process_create_time(proc.pid),
         )
+        self._session_stops.started(frame.session_id or "", runner_id)
         launch_context = current_scheduled_run()
         with scheduled_run_scope(None, session_id=frame.session_id):
             watcher = asyncio.create_task(
@@ -2913,7 +2922,7 @@ class HostProcess:
         return await self._finish_stop(frame, self._claim_runner_for_stop(frame))
 
     def _claim_runner_for_stop(self, frame: HostStopRunnerFrame) -> _RunnerHandle | None:
-        """Untrack the runner a stop names, marking its exit as intentional.
+        """Retain the runner through teardown, marking its exit as intentional.
 
         This is the only part of a stop that must keep arrival order with
         launches, so the frame dispatcher runs it under the lifecycle lock.
@@ -2921,9 +2930,13 @@ class HostProcess:
         :param frame: The stop request frame.
         :returns: The claimed handle, or ``None`` for an unknown runner.
         """
-        handle = self._runners.pop(frame.runner_id, None)
+        handle = self._runners.get(frame.runner_id)
         if handle is not None:
+            if handle.stop_in_progress:
+                return None
             handle.stop_requested = True
+            handle.stop_in_progress = True
+            self._session_stops.stopping(handle.session_id or "", frame.runner_id)
         return handle
 
     async def _finish_stop(
@@ -2947,6 +2960,16 @@ class HostProcess:
                 status="failed",
                 error=f"unknown runner: {frame.runner_id}",
             )
+        try:
+            return await self._session_stops.finish(
+                handle.session_id or "", frame.runner_id, self._finish_claimed_stop(frame, handle)
+            )
+        finally:
+            handle.stop_in_progress = False
+
+    async def _finish_claimed_stop(
+        self, frame: HostStopRunnerFrame, handle: _RunnerHandle
+    ) -> HostStopRunnerResultFrame:
         # The poll/terminate/wait round-trips are lock-free waitpid calls for a
         # direct-Popen runner, but blocking control-socket exchanges for a
         # zygote-forked one — run them off the loop so a wedged zygote can't
@@ -2957,7 +2980,7 @@ class HostProcess:
             # Sessions whose current runner this was end; their tabs go with them. A
             # session's latest launch decides, so a relaunch keeps its session's tabs.
             launches = sorted(
-                [*self._runners.items(), (frame.runner_id, handle)],
+                self._runners.items(),
                 key=lambda item: item[1].launch_order,
             )
             latest_launches = {
@@ -2969,6 +2992,8 @@ class HostProcess:
                 await self._chrome_browser.close_runner_tabs(frame.runner_id, latest_launches)
             except Exception:
                 _logger.warning("Could not close the session's Chrome tabs", exc_info=True)
+        if self._runners.get(frame.runner_id) is handle:
+            self._runners.pop(frame.runner_id)
         _print_host_status(
             f"  ↓ Runner stopped: {frame.runner_id}",
             runner_id=frame.runner_id,
@@ -2985,21 +3010,17 @@ class HostProcess:
         """
         Terminate a superseded runner as a retained background task.
 
-        The handle is already popped from ``self._runners`` (so its watcher
-        reads the exit as intentional); only the SIGTERM/SIGKILL round runs
-        detached, keeping the frame dispatcher's lifecycle lock free while
-        a stubborn runner waits out its termination grace. A failure here
-        is logged loudly — the process would otherwise linger untracked
-        until the orphan reaper collects it post-exit.
-
-        :param runner_id: The superseded runner's id (for logging).
-        :param handle: Its popped :class:`_RunnerHandle`.
-        :param session_id: The session being relaunched (for logging).
+        The handle stays tracked until termination completes.
         """
 
         async def _stop_and_log() -> None:
             try:
-                await self._stop_runner_and_trigger(handle.proc, "runner_superseded")
+                await self._session_stops.finish(
+                    handle.session_id or "",
+                    runner_id,
+                    self._stop_runner_and_trigger(handle.proc, "runner_superseded"),
+                )
+                self._complete_runner_stop(runner_id, handle)
                 _logger.info(
                     "Stopped superseded runner %s for session %s",
                     runner_id,
@@ -3008,15 +3029,22 @@ class HostProcess:
             except Exception:  # must never die unobserved
                 _logger.warning(
                     "Failed to stop superseded runner %s for session %s; "
-                    "the process may linger until it exits on its own",
+                    "teardown remains incomplete",
                     runner_id,
                     session_id,
                     exc_info=True,
                 )
+            finally:
+                handle.stop_in_progress = False
 
         task = asyncio.create_task(_stop_and_log())
         self._runner_stop_tasks.add(task)
         task.add_done_callback(self._runner_stop_tasks.discard)
+
+    def _complete_runner_stop(self, runner_id: str, handle: _RunnerHandle) -> None:
+        self._session_stops.completed(handle.session_id or "", runner_id)
+        if self._runners.get(runner_id) is handle:
+            self._runners.pop(runner_id)
 
     async def _stop_runner_and_trigger(
         self,
@@ -3046,6 +3074,8 @@ class HostProcess:
         """
         if isinstance(proc, ZygoteRunnerProc):
             proc.stop()
+            if _proc.process_alive(proc.pid):
+                raise subprocess.TimeoutExpired(cmd="runner stop", timeout=10.0)
             return
         if proc.poll() is not None:
             return
@@ -3058,8 +3088,7 @@ class HostProcess:
             # exit (e.g. a zygote-forked runner whose zygote died and whose pid
             # probe is the only signal). The kill has been sent; give it a short
             # window, then move on.
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=5.0)
+            proc.wait(timeout=5.0)
 
     def _track_pending_runner_launch(
         self, runner_id: str, completion: asyncio.Future[None]
@@ -3129,8 +3158,7 @@ class HostProcess:
         """Watch a spawned runner and report an unexpected exit.
 
         Polls the runner subprocess until it exits. An exit while the
-        runner is still tracked in ``self._runners`` is unexpected (a
-        ``host.stop_runner`` pops the entry *before* terminating), so
+        runner has no intentional stop pending is unexpected, so
         the watcher composes the exit error — code plus log tail — and
         reports it to the server via ``host.runner_exited``. Without
         this, a runner that crashes before connecting its tunnel
@@ -3154,10 +3182,12 @@ class HostProcess:
         while await asyncio.to_thread(handle.proc.poll) is None:
             await asyncio.sleep(_RUNNER_WATCH_INTERVAL_S)
         if self._runners.get(runner_id) is not handle:
-            # _handle_stop (or _cleanup_runners) removed it first —
+            # Completed teardown or shutdown removed it first —
             # an intentional termination, not a crash to report.
             return
-        self._runners.pop(runner_id)
+        if handle.stop_requested:
+            return
+        self._complete_runner_stop(runner_id, handle)
         self._trigger_maintenance("runner_exited")
         had_connected = None
         if handle.connect_marker is not None:
@@ -7552,6 +7582,14 @@ class HostProcess:
                 stopping_handle = self._claim_runner_for_stop(frame)
             stop_result = await self._finish_stop(frame, stopping_handle)
             await self._send_text(ws, self._encode_frame(stop_result))
+        elif isinstance(frame, HostSessionStopStatusFrame):
+            result = HostSessionStopStatusResultFrame(
+                request_id=frame.request_id,
+                session_id=frame.session_id,
+                runner_id=frame.runner_id,
+                status=self._session_stops.status(frame.session_id, frame.runner_id),
+            )
+            await self._send_text(ws, self._encode_frame(result))
         elif isinstance(frame, HostRunnerStatusFrame):
             await self._send_text(ws, self._encode_frame(await self._handle_runner_status(frame)))
         elif isinstance(frame, HostStatFrame):

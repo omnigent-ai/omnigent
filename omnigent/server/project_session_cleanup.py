@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import secrets
 from collections.abc import Mapping
 from contextlib import nullcontext
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import Request
 
@@ -17,9 +18,12 @@ from omnigent.inner._subprocess_lifecycle import await_joined
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.routing import ROUTING_LABEL_KEYS, routing_host_session
 from omnigent.server.session_orchestration import require_archive_outside_source_lineage
-from omnigent.server.session_sharing import _factory_policy
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.project_store import factory_config_enabled
+
+if TYPE_CHECKING:
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.server.host_registry import HostRegistry
 
 _ARCHIVE_CONCURRENCY = 32
 
@@ -67,6 +71,84 @@ def runner_stop_receipt_host(
         and _stop_receipt_value(owner.id, parts[1], member.runner_id) == value
     ):
         return parts[1]
+    return None
+
+
+class HostUpgradeRequired(OmnigentError):
+    """The owner host cannot supply session-scoped teardown evidence."""
+
+
+async def query_session_stop_status(
+    member: Conversation,
+    conversation_store: ConversationStore,
+    registry: HostRegistry | None,
+) -> str | None:
+    """Ask only the connected owner about this exact session generation."""
+    from omnigent.host.frames import (
+        CAP_SESSION_STOP_STATUS,
+        HostSessionStopStatusFrame,
+        encode_host_frame,
+    )
+    from omnigent.server.project_cleanup_walks import current_cleanup_budget
+    from omnigent.server.routes import sessions as facade
+
+    if not member.runner_id or registry is None:
+        return None
+    owner = await asyncio.to_thread(
+        routing_host_session, member, conversation_store, label_keys=ROUTING_LABEL_KEYS
+    )
+    if owner is None or owner.runner_id != member.runner_id or owner.host_id is None:
+        return None
+    connection = registry.get(owner.host_id)
+    if connection is None or connection.host_id != owner.host_id:
+        return None
+    if CAP_SESSION_STOP_STATUS not in connection.hello.capabilities:
+        raise HostUpgradeRequired(
+            f"Upgrade host '{connection.hello.name}' and retry project cleanup.",
+            code=ErrorCode.CONFLICT,
+            fields={"cleanup_code": "host_upgrade_required", "host_id": owner.host_id},
+        )
+    budget = current_cleanup_budget()
+    if budget is not None:
+        budget.take(1)
+    request_id = secrets.token_hex(8)
+    future: asyncio.Future[dict[str, str | None]] = asyncio.get_running_loop().create_future()
+    connection.pending_session_stop_status[request_id] = future
+    try:
+        registry.send_text(
+            connection,
+            encode_host_frame(
+                HostSessionStopStatusFrame(
+                    request_id=request_id, session_id=owner.id, runner_id=member.runner_id
+                )
+            ),
+        )
+        result = await asyncio.wait_for(future, timeout=facade._HOST_RUNNER_STATUS_TIMEOUT_S)
+        current = await asyncio.to_thread(
+            conversation_store.get_conversation, member.id, label_keys=ROUTING_LABEL_KEYS
+        )
+        current_owner = (
+            await asyncio.to_thread(
+                routing_host_session, current, conversation_store, label_keys=ROUTING_LABEL_KEYS
+            )
+            if current is not None
+            else None
+        )
+        if (
+            registry.get(owner.host_id) is connection
+            and current is not None
+            and current.runner_id == member.runner_id
+            and current_owner is not None
+            and (current_owner.id, current_owner.host_id, current_owner.runner_id)
+            == (owner.id, owner.host_id, member.runner_id)
+            and result.get("session_id") == owner.id
+            and result.get("runner_id") == member.runner_id
+        ):
+            return result.get("status")
+    except (TimeoutError, ConnectionError):
+        return None
+    finally:
+        connection.pending_session_stop_status.pop(request_id, None)
     return None
 
 
@@ -125,13 +207,19 @@ async def unfile_archived_project_family(
     session_id: str,
     members: list[Conversation],
     conversation_store: ConversationStore,
+    *,
+    expected_members: list[Conversation] | None = None,
 ) -> None:
+    snapshots = members if expected_members is None else expected_members
     if not await asyncio.to_thread(
         conversation_store.set_conversation_project,
         members[0].id if members else session_id,
         None,
         expected_project_id=project.id,
         require_archived=True,
+        expected_runner_bindings={
+            member.id: (member.runner_id, member.host_id) for member in snapshots
+        },
     ):
         raise OmnigentError("Session unfile failed", code=ErrorCode.CONFLICT)
 
@@ -152,6 +240,12 @@ async def preflight_project_family_archive(
     local = []
     remote: list[tuple[Conversation, WrongReplicaError]] = []
     for member in members:
+        if reconcile_archived and member.host_id is not None and member.runner_id is None:
+            raise OmnigentError(
+                "Session runner generation is missing; retry after its host reconnects.",
+                code=ErrorCode.CONFLICT,
+                fields={"cleanup_code": "runner_generation_missing"},
+            )
         if member.archived:
             if not reconcile_archived:
                 continue
@@ -189,6 +283,13 @@ async def preflight_project_family_archive(
                     in ("dead", "unknown")
                 ):
                     continue
+            if receipt_host is None and member.runner_id is not None:
+                registry = getattr(request.app.state, "host_registry", None)
+                if (
+                    await query_session_stop_status(member, conversation_store, registry)
+                    == "stopped"
+                ):
+                    continue
         if request.headers.get(ORCHESTRATION_SOURCE_HEADER):
             await asyncio.to_thread(
                 require_archive_outside_source_lineage, request, member.id, conversation_store
@@ -214,6 +315,7 @@ async def apply_project_family_cleanup(
     *,
     wait_for_stop: bool = False,
     defer_unfile: bool = False,
+    expected_members: list[Conversation] | None = None,
 ) -> set[str]:
     """Stop local members, then detach only families whose teardown is complete."""
     remote_host_ids: set[str] = set()
@@ -251,13 +353,14 @@ async def apply_project_family_cleanup(
         return remote_host_ids
     require_family_in_project(current, project.id, placements)
     if not defer_unfile and (not current or all(member.archived for member in current)):
-        await unfile_archived_project_family(project, session_id, current, conversation_store)
+        await unfile_archived_project_family(
+            project, session_id, current, conversation_store, expected_members=expected_members
+        )
     return remote_host_ids
 
 
-def project_uses_factory(project: Project) -> bool:
+def project_uses_factory(project: Project, factory: FactoryRuntime | None) -> bool:
     """Honor the owner's live flag and the project's plain Factory setting."""
-    factory = _factory_policy.get()
     return (
         factory is not None
         and factory.may_be_enabled()
