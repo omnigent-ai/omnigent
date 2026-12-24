@@ -56,6 +56,26 @@ def previous_revision_engine(tmp_path: Path) -> Iterator[sa.Engine]:
         yield engine
 
 
+@pytest.fixture
+def column_only_engine(previous_revision_engine: sa.Engine) -> sa.Engine:
+    engine = previous_revision_engine
+    _migrate(engine, "upgrade", _REVISION)
+    tickets = sa.Table(_TABLE, sa.MetaData(), autoload_with=engine)
+    index = next(index for index in tickets.indexes if index.name == _INDEX)
+    with migration_connection(engine) as connection:
+        index.drop(connection)
+    _migrate(engine, "stamp", _PREVIOUS)
+    return engine
+
+
+@pytest.fixture
+def postgres_column_only_engine(request: pytest.FixtureRequest) -> sa.Engine:
+    root_uri = os.environ.get("OMNIGENT_TEST_DB_URI")
+    if sa.engine.make_url(root_uri or "sqlite://").get_backend_name() != "postgresql":
+        pytest.skip("requires configured PostgreSQL")
+    return request.getfixturevalue("column_only_engine")
+
+
 def _insert_legacy_ticket(engine: sa.Engine, number: int) -> None:
     # Reflection keeps the ORM's defaults out of the older writer's insert.
     tickets = sa.Table(_TABLE, sa.MetaData(), autoload_with=engine)
@@ -139,15 +159,76 @@ def test_upgrade_and_compatibility_rollback_preserve_schema_and_values(
         ).all() == [(1, 4), (2, 0)]
 
 
-def test_index_supports_stage_priority_ranges(previous_revision_engine: sa.Engine) -> None:
-    engine = previous_revision_engine
-    _migrate(engine, "upgrade", _REVISION)
+def _assert_priority_index(engine: sa.Engine) -> None:
     index = next(
         index for index in sa.inspect(engine).get_indexes(_TABLE) if index["name"] == _INDEX
     )
     assert index["column_names"] == _INDEX_COLUMNS
     assert not index["unique"]
     assert all(direction == ("asc",) for direction in index.get("column_sorting", {}).values())
+
+
+def test_index_supports_stage_priority_ranges(previous_revision_engine: sa.Engine) -> None:
+    _migrate(previous_revision_engine, "upgrade", _REVISION)
+    _assert_priority_index(previous_revision_engine)
+
+
+@pytest.mark.parametrize(
+    ("columns", "unique"),
+    [
+        pytest.param(_INDEX_COLUMNS[:-1], False, id="missing-id"),
+        pytest.param([*_INDEX_COLUMNS[:3], "created_at", "priority", "id"], False, id="reordered"),
+        pytest.param(_INDEX_COLUMNS, True, id="unique"),
+    ],
+)
+def test_upgrade_rejects_wrong_existing_index(
+    column_only_engine: sa.Engine, columns: list[str], unique: bool
+) -> None:
+    engine = column_only_engine
+    tickets = sa.Table(_TABLE, sa.MetaData(), autoload_with=engine)
+    with migration_connection(engine) as connection:
+        sa.Index(_INDEX, *(tickets.c[name] for name in columns), unique=unique).create(connection)
+
+    with pytest.raises(RuntimeError, match=rf"{_INDEX} has definition .*; expected"):
+        _migrate(engine, "upgrade", _REVISION)
+
+
+def test_upgrade_completes_after_column_creation(column_only_engine: sa.Engine) -> None:
+    engine = column_only_engine
+    assert "priority" in {column["name"] for column in sa.inspect(engine).get_columns(_TABLE)}
+    assert not sa.inspect(engine).has_index(_TABLE, _INDEX)
+    _insert_legacy_ticket(engine, 1)
+    _migrate(engine, "upgrade", _REVISION)
+    _assert_priority_index(engine)
+    with engine.connect() as connection:
+        assert (
+            connection.execute(sa.text("SELECT priority FROM project_tickets")).scalar_one() == 0
+        )
+
+
+def test_postgres_rebuilds_invalid_index(postgres_column_only_engine: sa.Engine) -> None:
+    engine = postgres_column_only_engine
+    _insert_legacy_ticket(engine, 1)
+    _insert_legacy_ticket(engine, 2)
+    valid_index = sa.text(
+        "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+        "WHERE i.indrelid = to_regclass(:table) AND c.relname = :name"
+    )
+    parameters = {"table": _TABLE, "name": _INDEX}
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+        with pytest.raises(sa.exc.IntegrityError):
+            connection.execute(
+                sa.text(
+                    f"CREATE UNIQUE INDEX CONCURRENTLY {_INDEX} ON {_TABLE} "
+                    "(workspace_id, project_id, stage_id)"
+                )
+            )
+        assert connection.execute(valid_index, parameters).scalar_one() is False
+
+    _migrate(engine, "upgrade", _REVISION)
+    _assert_priority_index(engine)
+    with engine.connect() as connection:
+        assert connection.execute(valid_index, parameters).scalar_one() is True
 
 
 def test_priority_reads_are_deferred_before_and_after_upgrade(
