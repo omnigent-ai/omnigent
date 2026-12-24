@@ -60,8 +60,9 @@ class SessionStatusWatch:
             self._pending.add(session_id)
             self._wake.set()
 
-    async def changed(self) -> list[str]:
-        await self._wake.wait()
+    async def changed(self, timeout: float) -> list[str]:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._wake.wait(), max(timeout, 0))
         self._wake.clear()
         changed = list(self._pending)
         self._pending.clear()

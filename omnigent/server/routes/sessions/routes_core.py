@@ -4616,12 +4616,37 @@ def register_core_routes(
                         if extension is not None and extension.watch(msg):
                             await _emit_extension(snapshot=True)
 
+        async def _push_status_changes(changed_ids: list[str]) -> None:
+            async with emit_lock:
+                _sync_status_watch()
+                changed_ids = [cid for cid in changed_ids if cid in status_watch.ids]
+                if changed_ids:
+                    try:
+                        items = await _fetch_watched_items(changed_ids, user_id, websocket)
+                        changed = [item for item in items if last_sent.get(item["id"]) != item]
+                        for item in changed:
+                            last_sent[item["id"]] = item
+                        if changed:
+                            await _send({"type": "changed", "items": changed})
+                    except WebSocketDisconnect:
+                        raise
+                    except Exception:
+                        _logger.warning(
+                            "session-updates status push failed; the next rescan retries",
+                            exc_info=True,
+                        )
+
         async def _ticker() -> None:
             """Emit deltas / heartbeats on a fixed interval."""
-            while True:
-                from omnigent.server.routes import sessions as _sf
+            from omnigent.server.routes import sessions as _sf
 
-                await asyncio.sleep(_sf._SESSION_UPDATES_RESCAN_INTERVAL_S)
+            rescan_at = time.monotonic() + _sf._SESSION_UPDATES_RESCAN_INTERVAL_S
+            while True:
+                changed_ids = await status_watch.changed(rescan_at - time.monotonic())
+                if changed_ids:
+                    await _push_status_changes(changed_ids)
+                    continue
+                rescan_at = time.monotonic() + _sf._SESSION_UPDATES_RESCAN_INTERVAL_S
                 async with emit_lock:
                     _sync_status_watch()
                     try:
@@ -4644,29 +4669,6 @@ def register_core_routes(
                             exc_info=True,
                         )
                     await _emit_extension()
-
-        async def _status_pushes() -> None:
-            while True:
-                changed_ids = await status_watch.changed()
-                async with emit_lock:
-                    _sync_status_watch()
-                    changed_ids = [cid for cid in changed_ids if cid in status_watch.ids]
-                    if not changed_ids:
-                        continue
-                    try:
-                        items = await _fetch_watched_items(changed_ids, user_id, websocket)
-                        changed = [item for item in items if last_sent.get(item["id"]) != item]
-                        for item in changed:
-                            last_sent[item["id"]] = item
-                        if changed:
-                            await _send({"type": "changed", "items": changed})
-                    except WebSocketDisconnect:
-                        raise
-                    except Exception:
-                        _logger.warning(
-                            "session-updates status push failed; the next rescan retries",
-                            exc_info=True,
-                        )
 
         async def _discovery() -> None:
             """Push sessions newly made accessible to this user — created,
@@ -4741,8 +4743,7 @@ def register_core_routes(
         ticker_task = asyncio.create_task(_ticker(), name="session-updates-ticker")
         discovery_task = asyncio.create_task(_discovery(), name="session-updates-discovery")
         extension_task = asyncio.create_task(_extension_wakes(), name="session-updates-extension")
-        status_task = asyncio.create_task(_status_pushes(), name="session-updates-status")
-        tasks = {reader_task, ticker_task, discovery_task, extension_task, status_task}
+        tasks = {reader_task, ticker_task, discovery_task, extension_task}
         try:
             done, pending = await asyncio.wait(
                 tasks,
