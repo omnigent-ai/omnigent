@@ -9,7 +9,7 @@
 import type * as TerminalSessionModule from "./TerminalSession";
 import type * as TerminalsModule from "@/lib/terminals";
 
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode, act, useMemo, useState, type ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -34,6 +34,7 @@ import {
   writeTerminalClipboardPreference,
 } from "@/lib/terminalClipboardPreferences";
 import type { ConnectionState } from "./TerminalSession";
+import type { TerminalFilePathLinks } from "./TerminalLinkProvider";
 import {
   TerminalView,
   RECONNECT_BACKOFF_MS,
@@ -94,6 +95,7 @@ const terminalSessionMock = vi.hoisted(() => ({
     adaptCodexPalette: boolean;
     onClipboardRequest?: (text: string, copyEvent?: ClipboardEvent) => void;
     onFileLink?: (uri: string) => boolean;
+    filePathLinks?: TerminalFilePathLinks;
     onState: (state: ConnectionState) => void;
     onActivity?: () => void;
     onInput?: () => void;
@@ -143,6 +145,8 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
       focusOnConnect = true,
       adaptCodexPalette = false,
       onFileLink?: (uri: string) => boolean,
+      _surfaceColors?: unknown,
+      filePathLinks?: TerminalFilePathLinks,
     ) {
       terminalSessionMock.instances.push({
         url,
@@ -152,6 +156,7 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
         adaptCodexPalette,
         onClipboardRequest,
         onFileLink,
+        filePathLinks,
         onState,
         onActivity,
         onInput,
@@ -473,6 +478,41 @@ describe("control-mode terminal", () => {
       terminalSessionMock.instances[0].onFileLink?.("file:///home/u/ws/src/app.ts#L42-L50"),
     ).toBe(true);
     expect(openFile).toHaveBeenCalledWith("src/app.ts", { line: 42, endLine: 50 });
+  });
+
+  it("links a printed path once the session's files confirm it, and opens it", async () => {
+    const client = new QueryClient();
+    client.setQueryData(["workspace-dir-listing", "conv_abc", "src"], {
+      files: [
+        { path: "src/app.ts", type: "file" },
+        { path: "src/lib", type: "directory" },
+      ],
+      truncated: false,
+    });
+    const openFile = vi.fn();
+    render(
+      <QueryClientProvider client={client}>
+        <FileViewerHarness openFile={openFile} />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
+    const links = terminalSessionMock.instances[0].filePathLinks!;
+
+    const target = await links.resolve("/home/u/ws/src/app.ts:42");
+    expect(target).toEqual({ path: "src/app.ts", line: 42 });
+    expect(await links.resolve("src/missing.ts")).toBeNull();
+    expect(await links.resolve("src/lib")).toBeNull();
+    expect(await links.resolve("/etc/hosts")).toBeNull();
+
+    links.open(target!);
+    expect(openFile).toHaveBeenCalledWith("src/app.ts", { line: 42 });
+  });
+
+  it("leaves printed paths plain without a query client", async () => {
+    render(<FileViewerHarness openFile={vi.fn()} />);
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
+
+    expect(await terminalSessionMock.instances[0].filePathLinks!.resolve("src/app.ts")).toBeNull();
   });
 });
 

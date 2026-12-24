@@ -54,6 +54,7 @@ import {
   useWorkspaceFileExists,
   useWorkspaceFileSearch,
   useWorkspaceServeable,
+  fetchWorkspaceFileExists,
   fetchWorkspaceFolderListing,
   IgnoredFilesSearchError,
   listingIgnoredFiles,
@@ -2121,6 +2122,32 @@ function FileExistenceProbe({
   }, [result, onResult]);
   return null;
 }
+
+describe("fetchWorkspaceFileExists", () => {
+  it("answers from the listing a chat check already made, and only for files", async () => {
+    onlineMock.mockReturnValue(true);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        object: "list",
+        data: [dirEntry("docs/a.md"), dirEntry("docs/drafts", "directory")],
+        has_more: false,
+      }),
+    );
+    const { result } = renderHook(() => useWorkspaceFileExists("conv_1", "docs/a.md"), {
+      wrapper,
+    });
+    await waitFor(() => expect(result.current.settled).toBe(true));
+
+    expect(await fetchWorkspaceFileExists(client, "conv_1", "docs/a.md")).toBe(true);
+    expect(await fetchWorkspaceFileExists(client, "conv_1", "docs/drafts")).toBe(false);
+    expect(await fetchWorkspaceFileExists(client, "conv_1", "docs/gone.md")).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("useWorkspaceFileExists", () => {
   beforeEach(() => {

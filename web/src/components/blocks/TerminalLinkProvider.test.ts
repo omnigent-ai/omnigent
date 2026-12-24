@@ -4,7 +4,12 @@
 
 import { type ILink, Terminal } from "@xterm/xterm";
 import { describe, expect, it, vi } from "vitest";
-import { TerminalLinkProvider } from "./TerminalLinkProvider";
+import {
+  TerminalFilePathLinkProvider,
+  type TerminalFilePathLinks,
+  TerminalLinkProvider,
+  type TerminalWorkspaceFileTarget,
+} from "./TerminalLinkProvider";
 
 const COLS = 40;
 // Longer than the pane, so it needs a second row.
@@ -191,5 +196,95 @@ describe("TerminalLinkProvider", () => {
     links?.[0].activate(event, links[0].text);
 
     expect(activate).toHaveBeenCalledWith(event, URL);
+  });
+});
+
+/** Links the file path provider reports for the 1-based buffer row, once resolved. */
+async function filePathLinksOnRow(
+  term: Terminal,
+  row: number,
+  links: TerminalFilePathLinks,
+): Promise<ILink[]> {
+  const result = await new Promise<ILink[] | undefined>((resolve) => {
+    new TerminalFilePathLinkProvider(term, links).provideLinks(row, resolve);
+  });
+  return result ?? [];
+}
+
+/** File links that confirm exactly ``existing`` workspace paths, resolving each citation as-is. */
+function filePathLinksFor(existing: string[]) {
+  const open = vi.fn<(target: TerminalWorkspaceFileTarget) => void>();
+  const resolve = vi.fn(async (citation: string): Promise<TerminalWorkspaceFileTarget | null> => {
+    const [path, line] = citation.split(":");
+    return existing.includes(path) ? { path, line: line ? Number(line) : null } : null;
+  });
+  return { open, resolve };
+}
+
+describe("TerminalFilePathLinkProvider", () => {
+  it("links a compiler diagnostic's path and position, not its message", async () => {
+    const term = await terminalShowing("src/app.ts:12:5: error TS2304\r\n");
+    const links = filePathLinksFor(["src/app.ts"]);
+
+    const [link, ...rest] = await filePathLinksOnRow(term, 1, links);
+
+    expect(rest).toEqual([]);
+    expect(link.text).toBe("src/app.ts:12:5");
+    expect(link.range).toEqual({ start: { x: 1, y: 1 }, end: { x: 15, y: 1 } });
+    expect(links.resolve).toHaveBeenCalledWith("src/app.ts:12:5");
+  });
+
+  it("links a traceback's quoted path at the line it names", async () => {
+    const term = await terminalShowing('  File "lib/run.py", line 7, in main\r\n');
+    const links = filePathLinksFor(["lib/run.py"]);
+
+    const [link] = await filePathLinksOnRow(term, 1, links);
+
+    expect(link.text).toBe("lib/run.py:7");
+    expect(link.range).toEqual({ start: { x: 9, y: 1 }, end: { x: 18, y: 1 } });
+    link.activate(new MouseEvent("mouseup"), link.text);
+    expect(links.open).toHaveBeenCalledWith({ path: "lib/run.py", line: 7 });
+  });
+
+  it("joins the rows of a path the terminal soft-wrapped", async () => {
+    const path = "packages/very-long-directory-name/src/component.tsx";
+    const term = await terminalShowing(`${path}\r\n`);
+    const links = filePathLinksFor([path]);
+
+    const rows = await Promise.all([1, 2].map((row) => filePathLinksOnRow(term, row, links)));
+    for (const [link] of rows) {
+      expect(link.text).toBe(path);
+      expect(link.range).toEqual({ start: { x: 1, y: 1 }, end: { x: 11, y: 2 } });
+    }
+  });
+
+  it("leaves paths the workspace doesn't confirm and prose as plain text", async () => {
+    const term = await terminalShowing("M  src/gone.ts and/or docs/notes.md\r\n");
+    const links = filePathLinksFor(["docs/notes.md"]);
+
+    const found = await filePathLinksOnRow(term, 1, links);
+
+    expect(texts(found)).toEqual(["docs/notes.md"]);
+    expect(links.resolve.mock.calls.map(([citation]) => citation)).toEqual([
+      "src/gone.ts",
+      "docs/notes.md",
+    ]);
+  });
+
+  it("reports nothing when resolving fails", async () => {
+    const term = await terminalShowing("src/app.ts:3\r\n");
+    const resolve = vi.fn(async () => {
+      throw new Error("runner offline");
+    });
+
+    expect(await filePathLinksOnRow(term, 1, { resolve, open: vi.fn() })).toEqual([]);
+  });
+
+  it("checks nothing for a row without a path", async () => {
+    const term = await terminalShowing("$ npm test\r\n");
+    const links = filePathLinksFor([]);
+
+    expect(await filePathLinksOnRow(term, 1, links)).toEqual([]);
+    expect(links.resolve).not.toHaveBeenCalled();
   });
 });

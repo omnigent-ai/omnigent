@@ -25,22 +25,72 @@ export function outputFilePathAtOffset(text: string, offset: number): string | n
   let end = offset;
   while (start > 0 && !boundary.test(text[start - 1])) start--;
   while (end < text.length && !boundary.test(text[end])) end++;
-  let candidate = text.slice(start, end).replace(/[.:?!]+$/, "");
-
-  // Separate grep/compiler messages from path:line[:column]:message or line-range citations.
-  const diagnostic = candidate.match(/^(.+?:\d+(?::\d+|-\d+)?):(.+)$/);
-  if (diagnostic) {
-    const prefix = diagnostic[1];
-    const positionSuffix = prefix.slice(splitWorkspaceFileCitation(prefix).path.length);
-    // The final numeric field of a line/column citation stays part of the target.
-    const hasTerminalColumn = /^:\d+$/.test(positionSuffix) && /^\d+$/.test(diagnostic[2]);
-    if (!hasTerminalColumn) candidate = prefix;
-  }
+  const candidate = citationInToken(text.slice(start, end));
 
   // A pointer on the removed diagnostic message should keep the native context menu.
   if (offset > start + candidate.length) return null;
 
   return isOutputFilePath(candidate) ? candidate : null;
+}
+
+/** A token's leading path citation, without sentence punctuation or a grep/compiler message. */
+function citationInToken(token: string): string {
+  const candidate = token.replace(/[.:?!]+$/, "");
+  // Separate grep/compiler messages from path:line[:column]:message or line-range citations.
+  const diagnostic = candidate.match(/^(.+?:\d+(?::\d+|-\d+)?):(.+)$/);
+  if (!diagnostic) return candidate;
+  const prefix = diagnostic[1];
+  const positionSuffix = prefix.slice(splitWorkspaceFileCitation(prefix).path.length);
+  // The final numeric field of a line/column citation stays part of the target.
+  const hasTerminalColumn = /^:\d+$/.test(positionSuffix) && /^\d+$/.test(diagnostic[2]);
+  return hasTerminalColumn ? candidate : prefix;
+}
+
+/** A file path cited in one line of output: its `[start, end)` offsets and its citation text. */
+export interface OutputFilePathMatch {
+  start: number;
+  end: number;
+  /** The path with any cited position, e.g. `src/app.ts:12:5`. */
+  citation: string;
+}
+
+// The line a Python traceback names after a quoted path: `File "/ws/app.py", line 12`.
+const TRACEBACK_LINE = /^, line (\d+)/;
+
+/**
+ * Every file path cited in one line of plain output, such as a terminal row, in order.
+ * Quoted paths may contain spaces; a leading `./` is accepted (`./src/app.ts:3`).
+ */
+export function outputFilePathsInLine(line: string): OutputFilePathMatch[] {
+  const matches: OutputFilePathMatch[] = [];
+  const quotedSpans: [number, number][] = [];
+  for (const match of line.matchAll(/`[^`\n]+`|"[^"\n]+"|'[^'\n]+'/g)) {
+    const quoted = match[0].slice(1, -1);
+    if (!isOutputFilePathCitation(quoted)) continue;
+    const start = match.index + 1;
+    const end = start + quoted.length;
+    const tracebackLine = line.slice(end + 1).match(TRACEBACK_LINE);
+    const citation =
+      tracebackLine && !splitWorkspaceFileCitation(quoted).hasPosition
+        ? `${quoted}:${tracebackLine[1]}`
+        : quoted;
+    matches.push({ start, end, citation });
+    quotedSpans.push([match.index, match.index + match[0].length]);
+  }
+  for (const token of line.matchAll(/[^\s`"'<>()[\]{},;]+/g)) {
+    const start = token.index;
+    if (quotedSpans.some(([spanStart, spanEnd]) => start >= spanStart && start < spanEnd)) continue;
+    const citation = citationInToken(token[0]);
+    if (isOutputFilePathCitation(citation)) {
+      matches.push({ start, end: start + citation.length, citation });
+    }
+  }
+  return matches.sort((left, right) => left.start - right.start);
+}
+
+/** {@link isOutputFilePath}, also accepting the `./` prefix tools print before relative paths. */
+function isOutputFilePathCitation(text: string): boolean {
+  return isOutputFilePath(text.replace(/^(?:\.\/)+/, ""));
 }
 
 /**

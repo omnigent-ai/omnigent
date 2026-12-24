@@ -34,6 +34,7 @@ import { terminalSurfaceColors } from "@/lib/terminalPalette";
 import { PALETTES } from "@/lib/themePalette";
 import { DEFAULT_FIND_OPTIONS } from "@/components/FindBar";
 import { terminalFindColors, terminalSearchOptions } from "./terminalFind";
+import { TerminalFilePathLinkProvider } from "./TerminalLinkProvider";
 
 describe("openTerminalLink", () => {
   afterEach(() => {
@@ -909,6 +910,42 @@ describe("TerminalSession", () => {
     expect(term.options.linkHandler?.allowNonHttpProtocols).toBe(true);
     expect(term.options.linkHandler?.activate).toBeTypeOf("function");
     session.dispose();
+  });
+
+  it("links printed file paths only when given a way to check and open them", () => {
+    const register = vi.spyOn(Terminal.prototype, "registerLinkProvider");
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const filePathLinks = { resolve: vi.fn(async () => null), open: vi.fn() };
+    const plain = makeSession().session;
+    const linksPathsWithout = register.mock.calls.some(
+      ([provider]) => provider instanceof TerminalFilePathLinkProvider,
+    );
+    register.mockClear();
+    const withPaths = new TerminalSession(
+      container,
+      "ws://localhost/attach",
+      () => {},
+      false,
+      undefined,
+      undefined,
+      true,
+      undefined,
+      true,
+      false,
+      undefined,
+      undefined,
+      filePathLinks,
+    );
+    const pathProviders = register.mock.calls.filter(
+      ([provider]) => provider instanceof TerminalFilePathLinkProvider,
+    );
+
+    expect(linksPathsWithout).toBe(false);
+    expect(pathProviders).toHaveLength(1);
+    plain.dispose();
+    withPaths.dispose();
+    register.mockRestore();
   });
 
   it("reads screen rows with faint text blanked and stamps input and output", async () => {

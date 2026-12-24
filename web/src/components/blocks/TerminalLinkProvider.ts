@@ -1,8 +1,10 @@
-// Clickable http(s) URLs in terminal output. Ported from @xterm/addon-web-links,
-// copyright (c) 2017-2019 The xterm.js authors, MIT license (see NOTICE), and
-// extended to follow a URL across the hard rows a program leaves at the pane width.
+// Clickable http(s) URLs and workspace file paths in terminal output. The URL
+// provider is ported from @xterm/addon-web-links, copyright (c) 2017-2019 The
+// xterm.js authors, MIT license (see NOTICE), and extended to follow a URL across
+// the hard rows a program leaves at the pane width.
 
-import type { IBufferLine, ILink, ILinkProvider, Terminal } from "@xterm/xterm";
+import type { IBufferLine, IBufferRange, ILink, ILinkProvider, Terminal } from "@xterm/xterm";
+import { outputFilePathsInLine } from "@/shell/fileCommands/outputFilePath";
 
 // Everything from http:// or https:// up to the first whitespace or quote,
 // excluding RFC 3986/1738 unsafe characters, and ending before trailing
@@ -37,19 +39,89 @@ function computeLinks(term: Terminal, lineIndex: number, activate: TerminalLinkA
   while ((match = pattern.exec(text))) {
     const uri = match[0];
     if (!isUrl(uri)) continue;
-    const [startY, startX] = bufferPosition(term, startLineIndex, 0, match.index);
-    if (startY === -1 || startX === -1) continue;
-    const [endY, endX] = bufferPosition(term, startY, startX, uri.length);
-    if (endY === -1 || endX === -1) continue;
-    // Ranges are 1-based with an inclusive end, so only endX keeps its
-    // 0-based exclusive value.
-    links.push({
-      range: { start: { x: startX + 1, y: startY + 1 }, end: { x: endX, y: endY + 1 } },
-      text: uri,
-      activate,
-    });
+    const range = textRange(term, startLineIndex, match.index, uri.length);
+    if (range) links.push({ range, text: uri, activate });
   }
   return links;
+}
+
+/** A workspace file a terminal link names, and the line it cites. */
+export interface TerminalWorkspaceFileTarget {
+  path: string;
+  line: number | null;
+  endLine?: number;
+}
+
+/** How the terminal checks and opens the file paths its output prints. */
+export interface TerminalFilePathLinks {
+  /** The existing workspace file a printed citation names, or null to leave it plain text. */
+  resolve: (citation: string) => Promise<TerminalWorkspaceFileTarget | null>;
+  open: (target: TerminalWorkspaceFileTarget) => void;
+}
+
+/**
+ * Clickable workspace file paths in terminal output, such as `src/app.ts:12:5` from a
+ * compiler or `"/ws/app.py", line 3` from a traceback. A path becomes a link only once
+ * {@link TerminalFilePathLinks.resolve} confirms the file, so prose and missing files
+ * stay plain. xterm asks only for the hovered row, so nothing is checked until then.
+ */
+export class TerminalFilePathLinkProvider implements ILinkProvider {
+  private readonly term: Terminal;
+  private readonly links: TerminalFilePathLinks;
+
+  constructor(term: Terminal, links: TerminalFilePathLinks) {
+    this.term = term;
+    this.links = links;
+  }
+
+  provideLinks(bufferLineNumber: number, callback: (links: ILink[] | undefined) => void): void {
+    void computeFilePathLinks(this.term, bufferLineNumber - 1, this.links).then(
+      (links) => callback(links.length ? links : undefined),
+      () => callback(undefined),
+    );
+  }
+}
+
+async function computeFilePathLinks(
+  term: Terminal,
+  lineIndex: number,
+  filePathLinks: TerminalFilePathLinks,
+): Promise<ILink[]> {
+  const [lines, startLineIndex] = logicalLine(term, lineIndex);
+  const candidates = outputFilePathsInLine(lines.join("")).flatMap((match) => {
+    const range = textRange(term, startLineIndex, match.start, match.end - match.start);
+    return range ? [{ range, citation: match.citation }] : [];
+  });
+  const targets = await Promise.all(
+    candidates.map(({ citation }) => filePathLinks.resolve(citation).catch(() => null)),
+  );
+  return candidates.flatMap(({ range, citation }, index) => {
+    const target = targets[index];
+    if (!target) return [];
+    const activate = (event: MouseEvent) => {
+      event.preventDefault();
+      filePathLinks.open(target);
+    };
+    return [{ range, text: citation, activate }];
+  });
+}
+
+/**
+ * The 1-based, end-inclusive buffer range of ``length`` characters at ``offset`` into the
+ * logical line starting at ``startLineIndex``, or null when it leaves the buffer.
+ */
+function textRange(
+  term: Terminal,
+  startLineIndex: number,
+  offset: number,
+  length: number,
+): IBufferRange | null {
+  const [startY, startX] = bufferPosition(term, startLineIndex, 0, offset);
+  if (startY === -1 || startX === -1) return null;
+  const [endY, endX] = bufferPosition(term, startY, startX, length);
+  if (endY === -1 || endX === -1) return null;
+  // Only endX keeps its 0-based exclusive value.
+  return { start: { x: startX + 1, y: startY + 1 }, end: { x: endX, y: endY + 1 } };
 }
 
 /**

@@ -6,12 +6,14 @@
 // layout effect disposes it on unmount (React 18 never calls a ref's
 // returned cleanup).
 
+import { QueryClientContext } from "@tanstack/react-query";
 import { Loader2Icon } from "lucide-react";
 import {
   useCallback,
   useContext,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -53,7 +55,12 @@ import { hasTerminalLocalPathsBridge } from "@/lib/nativeBridge";
 import { terminalLocalPathsAvailable } from "@/lib/terminalLocalPaths";
 import { type TerminalDropTarget, useTerminalFileInput } from "./useTerminalFileInput";
 import { useTerminalFind } from "./useTerminalFind";
-import { useFileViewer, useWorkspacePaths } from "@/shell/FileViewerContext";
+import { fetchWorkspaceFileExists } from "@/hooks/useWorkspaceChangedFiles";
+import {
+  useFileViewer,
+  useFileViewerConversationId,
+  useWorkspacePaths,
+} from "@/shell/FileViewerContext";
 import { CLAUDE_TERMINAL_ID, registerClaudeDraftTerminal } from "@/lib/claudeTerminalDraft";
 import { ShellCommandDraftContext } from "@/shell/ShellCommandContext";
 import {
@@ -77,10 +84,13 @@ import {
   type TerminalInputListener,
   applyTerminalCopy,
   isUnexpectedTerminalClose,
+  resolveTerminalWorkspaceFileCitation,
   resolveTerminalWorkspaceFileLink,
   TerminalSession,
+  type TerminalWorkspaceFileTarget,
   WS_CLOSE_WRONG_REPLICA,
 } from "./TerminalSession";
+import type { TerminalFilePathLinks } from "./TerminalLinkProvider";
 
 /**
  * Backoff schedule for automatic re-attach after a transport-level
@@ -239,20 +249,61 @@ export function TerminalView({
 }: TerminalViewProps) {
   const openFile = useFileViewer();
   const workspacePaths = useWorkspacePaths();
-  const fileLinkRef = useRef({ openFile, ...workspacePaths });
-  fileLinkRef.current = { openFile, ...workspacePaths };
-  const notifyFileLink = useCallback((uri: string): boolean => {
+  const fileViewerConversationId = useFileViewerConversationId();
+  const queryClient = useContext(QueryClientContext);
+  const fileLinkRef = useRef({
+    openFile,
+    queryClient,
+    conversationId: fileViewerConversationId,
+    ...workspacePaths,
+  });
+  fileLinkRef.current = {
+    openFile,
+    queryClient,
+    conversationId: fileViewerConversationId,
+    ...workspacePaths,
+  };
+  const openFileTarget = useCallback((target: TerminalWorkspaceFileTarget) => {
     const current = fileLinkRef.current;
-    if (current.openFile === null) return false;
-    const target = resolveTerminalWorkspaceFileLink(uri, current.root, current.home);
-    if (target === null) return false;
+    if (current.openFile === null) return;
     if (target.line === null) current.openFile(target.path);
     else {
       const { line, endLine } = target;
       current.openFile(target.path, { line, ...(endLine ? { endLine } : {}) });
     }
-    return true;
   }, []);
+  const notifyFileLink = useCallback(
+    (uri: string): boolean => {
+      const current = fileLinkRef.current;
+      if (current.openFile === null) return false;
+      const target = resolveTerminalWorkspaceFileLink(uri, current.root, current.home);
+      if (target === null) return false;
+      openFileTarget(target);
+      return true;
+    },
+    [openFileTarget],
+  );
+  // A printed path links only once the session's files confirm it, as chat's paths do.
+  const filePathLinks = useMemo<TerminalFilePathLinks>(
+    () => ({
+      resolve: async (citation) => {
+        const current = fileLinkRef.current;
+        if (current.openFile === null || !current.queryClient || !current.conversationId) {
+          return null;
+        }
+        const target = resolveTerminalWorkspaceFileCitation(citation, current.root, current.home);
+        if (target === null) return null;
+        const exists = await fetchWorkspaceFileExists(
+          current.queryClient,
+          current.conversationId,
+          target.path,
+        );
+        return exists ? target : null;
+      },
+      open: openFileTarget,
+    }),
+    [openFileTarget],
+  );
   const [state, setState] = useState<ConnectionState>({ kind: "connecting" });
   const commandDrafts = useContext(ShellCommandDraftContext);
   const draftKey = `${sessionId}:${terminalId}`;
@@ -748,6 +799,7 @@ export function TerminalView({
           terminalId === "terminal_codex_main",
           notifyFileLink,
           terminalColorsRef.current,
+          filePathLinks,
         );
         sessionRef.current = terminalSession;
         // Relay-connected with a direct URL on offer: negotiate the
@@ -781,6 +833,7 @@ export function TerminalView({
       notifyInput,
       notifyClipboardRequest,
       notifyFileLink,
+      filePathLinks,
       disposeActiveSession,
       waitingForCreate,
     ],
