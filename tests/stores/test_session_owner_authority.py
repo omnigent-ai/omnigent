@@ -579,3 +579,75 @@ def test_owner_read_with_comment_sharing_off_has_no_grant_budget(db_uri: str) ->
     conversations.comment_sharing_enabled = lambda: True
     with pytest.raises(ValueError, match="budget"):
         conversations.get_session_owner(conv_id)
+
+
+def _stored_level_owner(
+    db_uri: str, conv_id: str, *, owner_only: bool
+) -> tuple[str, int, str | None] | None:
+    """The owner by stored level alone, highest first, with no rank table."""
+    query = (
+        sa.select(
+            SqlSessionPermission.user_id, SqlSessionPermission.level, SqlUser.account_generation
+        )
+        .outerjoin(
+            SqlUser,
+            sa.and_(
+                SqlUser.workspace_id == SqlSessionPermission.workspace_id,
+                SqlUser.id == SqlSessionPermission.user_id,
+            ),
+        )
+        .where(SqlSessionPermission.workspace_id == current_workspace_id())
+        .where(SqlSessionPermission.conversation_id == conv_id)
+        .where(SqlSessionPermission.user_id != RESERVED_USER_PUBLIC)
+        .where(SqlUser.deleted_at.is_(None))
+        .order_by(SqlSessionPermission.level.desc())
+        .limit(1)
+    )
+    if owner_only:
+        query = query.where(SqlSessionPermission.level >= LEVEL_OWNER)
+    with get_or_create_engine(db_uri).connect() as connection:
+        row = connection.execute(query).one_or_none()
+    return None if row is None else (row.user_id, row.level, row.account_generation)
+
+
+def test_owner_read_with_comment_sharing_off_orders_by_stored_level_without_comment_grants(
+    db_uri: str,
+) -> None:
+    """Without a comment grant, ranks order grants as their stored levels do.
+
+    So with comment sharing off, the one-statement read picks what a stored-level order
+    picks, or a grantee tied with it on that level, since both leave a tie to the database.
+    """
+    rng = random.Random(20261224)
+    names = [f"{letter}{digit}" for letter in "abcdef" for digit in "12"]
+    levels = [level for level in LEVEL_RANKS if level != LEVEL_COMMENT]
+    for _ in range(40):
+        chosen = rng.sample([*names, RESERVED_USER_PUBLIC], rng.randint(1, 7))
+        grants: Grants = {
+            name: (
+                rng.choice(levels),
+                EXTERNAL
+                if name == RESERVED_USER_PUBLIC
+                else rng.choice((LIVE, DELETED, EXTERNAL)),
+            )
+            for name in chosen
+        }
+        conversations, conv_id, ids = _seed(db_uri, grants, comment_sharing=False)
+        for owner_only in (False, True):
+            stored = _stored_level_owner(db_uri, conv_id, owner_only=owner_only)
+            found = conversations.get_session_owner_authority(conv_id, owner_only=owner_only)
+            context = f"grants={grants} owner_only={owner_only}"
+            if stored is None:
+                assert found is None, context
+                continue
+            assert found is not None, context
+            stored_user, stored_level, stored_generation = stored
+            tied = {
+                ids[name]
+                for name, (level, state) in grants.items()
+                if level == stored_level and name != RESERVED_USER_PUBLIC and state != DELETED
+            }
+            assert stored_user in tied, context
+            assert found.user_id in tied, context
+            if found.user_id == stored_user:
+                assert found.generation == stored_generation, context
