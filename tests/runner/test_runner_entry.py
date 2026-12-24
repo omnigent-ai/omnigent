@@ -4526,6 +4526,91 @@ def test_main_reports_tunnel_rejection_without_traceback(
     assert "Traceback" not in stderr
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="runner lifetime evidence uses flock")
+@pytest.mark.parametrize("lock_failure", [False, True], ids=["retained", "creation_failures"])
+def test_main_retains_lifetime_lock_until_process_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lock_failure: bool
+) -> None:
+    from textwrap import indent
+
+    from omnigent.runner.lifetime_lock import (
+        runner_lifetime_lock_path,
+        runner_lifetime_lock_proves_exit,
+    )
+    from tests._helpers.runner_lifetime import runner_lifetime_process
+
+    monkeypatch.setenv("RUNNER_SERVER_URL", "")
+    monkeypatch.setenv("OMNIGENT_RUNNER_LAUNCH_HARNESS", "")
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    log_directory = tmp_path / "logs"
+    log_directory.mkdir()
+    runner_id = "a" * 32
+    lock_path = runner_lifetime_lock_path(log_directory, runner_id)
+    (log_directory / f"runner-{runner_id}.locking").touch()
+    assert not runner_lifetime_lock_proves_exit(log_directory, runner_id)
+    with pytest.raises(ValueError, match="invalid runner id"):
+        runner_lifetime_lock_path(log_directory, "../outside")
+    bootstrap = (
+        "from omnigent.runner._entry import main\n"
+        "try:\n"
+        "    main()\n"
+        "except RuntimeError as error:\n"
+        "    if str(error) != "
+        "'RUNNER_SERVER_URL is required for the runner WebSocket tunnel':\n"
+        "        raise\n"
+        "else:\n"
+        "    raise AssertionError('missing server URL must stop startup')\n"
+    )
+    if lock_failure:
+        if os.geteuid() == 0:
+            pytest.skip("root can write to directories without write permission")
+        bootstrap = (
+            "import io, logging, os\n"
+            "from pathlib import Path\n"
+            "from omnigent.runner.lifetime_lock import acquire_runner_lifetime_lock\n"
+            "marker = Path(os.environ['OMNIGENT_RUNNER_CONNECT_MARKER'])\n"
+            "temporary = marker.with_suffix(f'.{os.getpid()}.locking')\n"
+            "warnings = io.StringIO()\n"
+            "handler = logging.StreamHandler(warnings)\n"
+            "logging.getLogger('omnigent.runner.lifetime_lock').addHandler(handler)\n"
+            "for failure in ('temporary_exists', 'unwritable_directory'):\n"
+            "    try:\n"
+            "        if failure == 'temporary_exists':\n"
+            "            temporary.touch()\n"
+            "        else:\n"
+            "            marker.parent.chmod(0o500)\n"
+            "        warnings.seek(0)\n"
+            "        warnings.truncate()\n"
+            "        assert acquire_runner_lifetime_lock() is None\n"
+            "        assert warnings.getvalue().count('Runner lifetime lock unavailable') == 1\n"
+            + indent(bootstrap, "        ")
+            + "        assert warnings.getvalue().count('Runner lifetime lock unavailable') == 2\n"
+            "    finally:\n"
+            "        marker.parent.chmod(0o700)\n"
+            "        temporary.unlink(missing_ok=True)\n"
+        )
+    with runner_lifetime_process(
+        log_directory,
+        runner_id,
+        bootstrap=bootstrap,
+    ) as process:
+        assert lock_path.exists() is not lock_failure
+        assert not runner_lifetime_lock_proves_exit(log_directory, runner_id)
+        process.kill()
+        process.wait(timeout=5)
+    if lock_failure:
+        assert not runner_lifetime_lock_proves_exit(log_directory, runner_id)
+        assert not lock_path.exists()
+        return
+    assert runner_lifetime_lock_proves_exit(log_directory, runner_id)
+    assert runner_lifetime_lock_proves_exit(log_directory, runner_id)
+    assert lock_path.exists()
+    lock_path.unlink()
+    assert not runner_lifetime_lock_proves_exit(log_directory, runner_id)
+    assert not lock_path.exists()
+
+
 def test_main_configures_runner_process_logging(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

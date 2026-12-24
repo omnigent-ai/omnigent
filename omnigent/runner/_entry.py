@@ -3020,6 +3020,10 @@ def main() -> None:
     # Set the boot-time disposition before the slow imports below, so an early
     # hangup cannot kill the runner while they run.
     _ignore_finish_work_signal_until_handled()
+    from omnigent.runner.lifetime_lock import acquire_runner_lifetime_lock
+
+    # The raw descriptor remains open until this runner process exits.
+    acquire_runner_lifetime_lock()
     from omnigent.process_logging import configure_process_logging
     from omnigent.telemetry.request_headers import set_client_component
 

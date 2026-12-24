@@ -20,11 +20,15 @@ class SessionStopTracking:
             maxsize=1024, ttl=3600, timer=timer
         )
         self._confirmed_exits: LRUCache[tuple[str, str], bool] = LRUCache(maxsize=1024)
+        self._unconfirmed: TTLCache[tuple[str, str], bool] = TTLCache(
+            maxsize=1024, ttl=3600, timer=timer
+        )
 
     def started(self, session_id: str, runner_id: str) -> None:
         key = (session_id, runner_id)
         self._stopped.pop(key, None)
         self._confirmed_exits.pop(key, None)
+        self._unconfirmed.pop(key, None)
         self._active[key] = "running"
         self._active_sessions_by_runner.setdefault(runner_id, set()).add(session_id)
 
@@ -33,13 +37,21 @@ class SessionStopTracking:
         if key in self._active:
             self._active[key] = "teardown_in_progress"
 
-    def completed(self, session_id: str, runner_id: str) -> None:
+    def _remove_active(self, session_id: str, runner_id: str) -> bool:
         key = (session_id, runner_id)
         if self._active.pop(key, None) is not None:
             sessions = self._active_sessions_by_runner[runner_id]
             sessions.remove(session_id)
             if not sessions:
                 self._active_sessions_by_runner.pop(runner_id)
+            return True
+        return False
+
+    def completed(self, session_id: str, runner_id: str) -> None:
+        key = (session_id, runner_id)
+        was_active = self._remove_active(session_id, runner_id)
+        was_unconfirmed = self._unconfirmed.pop(key, False)
+        if was_active or was_unconfirmed:
             self._stopped[key] = True
             self._confirmed_exits[key] = True
 
@@ -61,8 +73,8 @@ class SessionStopTracking:
                 return result
             finally:
                 key = (session_id, runner_id)
-                if key in self._active:
-                    self._active[key] = "unknown"
+                if self._remove_active(session_id, runner_id):
+                    self._unconfirmed[key] = True
 
         return await await_joined(complete())
 
@@ -72,7 +84,9 @@ class SessionStopTracking:
 
     def runner_may_be_running(self, runner_id: str) -> bool:
         """Include failed teardowns whose process exit was never confirmed."""
-        return runner_id in self._active_sessions_by_runner
+        return runner_id in self._active_sessions_by_runner or any(
+            candidate == runner_id for _, candidate in self._unconfirmed
+        )
 
     def has_confirmed_exit(self, session_id: str, runner_id: str) -> bool:
         """Retain only this host process's witnessed exits beyond the status TTL."""

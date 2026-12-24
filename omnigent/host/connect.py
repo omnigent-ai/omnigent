@@ -3122,8 +3122,8 @@ class HostProcess:
 
         completion.add_done_callback(_finished)
 
-    def _session_stop_status(self, session_id: str, runner_id: str) -> str:
-        """Reuse this host process's confirmed exit after the status cache expires."""
+    async def _session_stop_status(self, session_id: str, runner_id: str) -> str:
+        """Recover exact-generation exit evidence, including across host restarts."""
         status = self._session_stops.status(session_id, runner_id)
         if status != "unknown":
             return status
@@ -3131,15 +3131,19 @@ class HostProcess:
             runner_id in self._runners
             or runner_id in self._pending_runner_launches
             or self._runner_stop_tasks
-            or self._session_stops.runner_may_be_running(runner_id)
         ):
             return "unknown"
-        # A fresh host can have live predecessor runners; require a witnessed exit.
-        return (
-            "stopped"
-            if self._session_stops.has_confirmed_exit(session_id, runner_id)
-            else "unknown"
+        if self._session_stops.has_confirmed_exit(
+            session_id, runner_id
+        ) and not self._session_stops.runner_may_be_running(runner_id):
+            return "stopped"
+        from omnigent.runner.lifetime_lock import runner_lifetime_lock_proves_exit
+
+        # Filesystem access can block; only explicit cleanup status asks probe it.
+        exited = await asyncio.to_thread(
+            runner_lifetime_lock_proves_exit, _runner_log_dir(), runner_id
         )
+        return "stopped" if exited else "unknown"
 
     async def _handle_runner_status(
         self,
@@ -7624,7 +7628,7 @@ class HostProcess:
                 request_id=frame.request_id,
                 session_id=frame.session_id,
                 runner_id=frame.runner_id,
-                status=self._session_stop_status(frame.session_id, frame.runner_id),
+                status=await self._session_stop_status(frame.session_id, frame.runner_id),
             )
             await self._send_text(ws, self._encode_frame(result))
         elif isinstance(frame, HostRunnerStatusFrame):

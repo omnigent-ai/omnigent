@@ -409,6 +409,9 @@ async def test_cleanup_acknowledgements_preserve_default_stop_contract(
         "normal_exit",
         "expired_sharer_archive",
         "host_restarted",
+        "host_restarted_exited",
+        "host_restarted_live_lock",
+        "host_restarted_lost_reply",
         "teardown_in_progress",
         "generation_mismatch",
         "generation_changed",
@@ -431,6 +434,7 @@ async def test_cleanup_recovers_exact_session_stop_status(
     state: str,
 ) -> None:
     import json
+    from contextlib import ExitStack
     from types import SimpleNamespace
 
     from omnigent.db.db_models import SqlConversationMetadata
@@ -443,11 +447,14 @@ async def test_cleanup_recovers_exact_session_stop_status(
         encode_host_frame,
     )
     from omnigent.host.session_stop_tracking import SessionStopTracking
+    from omnigent.process_logging import process_log_dir
+    from omnigent.runner.lifetime_lock import runner_lifetime_lock_path
     from omnigent.server.project_cleanup_walks import current_cleanup_budget
     from omnigent.server.project_session_cleanup import _STOP_RECEIPT_LABEL, _stop_receipt_value
     from omnigent.server.routes import _host_launch
     from omnigent.server.routes._sessions import helpers
     from omnigent.stores.host_store import HostStore
+    from tests._helpers.runner_lifetime import runner_lifetime_process
     from tests._helpers.statements import recorded_statements
     from tests.server.test_factory_access import BOB
 
@@ -456,6 +463,7 @@ async def test_cleanup_recovers_exact_session_stop_status(
             return feature is Feature.FACTORY and user_id == ALICE
 
     app, _ = _app(db_uri, tmp_path, FactoryOn())
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "runner-state"))
     store = SqlAlchemyConversationStore(db_uri)
     hosts = HostStore(db_uri)
     host_id, runner_id = "a" * 32, "b" * 32
@@ -481,9 +489,40 @@ async def test_cleanup_recovers_exact_session_stop_status(
     recovered = False
     reply_sent = False
     sent: list[str] = []
+    replies: set[asyncio.Task[None]] = set()
+    processes = ExitStack()
+    lock_process = None
+    lock_states = {
+        "host_restarted_exited",
+        "host_restarted_live_lock",
+        "host_restarted_lost_reply",
+    }
+
+    async def answer_status(conn, frame):
+        nonlocal reply_sent
+        result = HostSessionStopStatusResultFrame(
+            request_id=frame.request_id,
+            session_id="c" * 32
+            if state == "session_mismatch" and not recovered
+            else frame.session_id,
+            runner_id="d" * 32
+            if state == "generation_mismatch" and not recovered
+            else frame.runner_id,
+            status=await host._session_stop_status(frame.session_id, frame.runner_id)
+            if state in {"expired_sharer_archive", "host_restarted"} | lock_states
+            else tracking.status(frame.session_id, frame.runner_id),
+        )
+        if state == "host_restarted_lost_reply" and not recovered:
+            assert result.status == "stopped"
+            return
+        if state == "generation_changed" and not recovered:
+            store.replace_runner_id(root, "f" * 32)
+        reply_sent = True
+        decoded = decode_host_frame(encode_host_frame(result))
+        assert isinstance(decoded, HostSessionStopStatusResultFrame)
+        conn.pending_session_stop_status[frame.request_id].set_result(vars(decoded))
 
     def send(conn, text):
-        nonlocal reply_sent
         raw = json.loads(text)
         sent.append(raw["kind"])
         frame = decode_host_frame(text)
@@ -492,24 +531,7 @@ async def test_cleanup_recovers_exact_session_stop_status(
             assert budget is not None and budget.keys_left < 500
             if state == "timeout" and not recovered:
                 return
-            result = HostSessionStopStatusResultFrame(
-                request_id=frame.request_id,
-                session_id="c" * 32
-                if state == "session_mismatch" and not recovered
-                else frame.session_id,
-                runner_id="d" * 32
-                if state == "generation_mismatch" and not recovered
-                else frame.runner_id,
-                status=host._session_stop_status(frame.session_id, frame.runner_id)
-                if state in {"expired_sharer_archive", "host_restarted"}
-                else tracking.status(frame.session_id, frame.runner_id),
-            )
-            if state == "generation_changed" and not recovered:
-                store.replace_runner_id(root, "f" * 32)
-            reply_sent = True
-            decoded = decode_host_frame(encode_host_frame(result))
-            assert isinstance(decoded, HostSessionStopStatusResultFrame)
-            conn.pending_session_stop_status[frame.request_id].set_result(vars(decoded))
+            replies.add(asyncio.create_task(answer_status(conn, frame)))
         elif raw["kind"] == "host.runner_status":
             conn.pending_runner_status[raw["request_id"]].set_result({"status": "unknown"})
         elif state == "lost_acknowledgement":
@@ -523,7 +545,9 @@ async def test_cleanup_recovers_exact_session_stop_status(
             conn.pending_stops[raw["request_id"]].set_result({"status": "failed"})
 
     monkeypatch.setattr(_host_launch, "_host_sharded", True)
-    monkeypatch.setattr(sessions_facade, "_HOST_RUNNER_STATUS_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(
+        sessions_facade, "_HOST_RUNNER_STATUS_TIMEOUT_S", 0.25 if state in lock_states else 0.01
+    )
     monkeypatch.setattr(helpers, "_STOP_RUNNER_RESULT_TIMEOUT_S", 0.01)
     monkeypatch.setattr(app.state.host_registry, "send_text", send)
     monkeypatch.setattr(
@@ -599,6 +623,23 @@ async def test_cleanup_recovers_exact_session_stop_status(
                 tracking = SessionStopTracking(timer=lambda: now[0])
                 host._session_stops = tracking
                 assert previous_tracking.status(root, runner_id) == "running"
+            elif state in lock_states:
+                lock_process = processes.enter_context(
+                    runner_lifetime_process(
+                        process_log_dir("runner"),
+                        runner_id,
+                        bootstrap=(
+                            "from omnigent.runner.lifetime_lock import "
+                            "acquire_runner_lifetime_lock\n"
+                            "acquire_runner_lifetime_lock()\n"
+                        ),
+                    )
+                )
+                if state != "host_restarted_live_lock":
+                    lock_process.kill()
+                    lock_process.wait(timeout=5)
+                tracking = SessionStopTracking(timer=lambda: now[0])
+                host._session_stops = tracking
             elif state == "upgrade":
                 connection.hello.capabilities = []
             elif state == "non_owner":
@@ -612,20 +653,25 @@ async def test_cleanup_recovers_exact_session_stop_status(
                     )
             url = f"/v1/projects/{project}/sessions:cleanup"
             response = await client.post(url, headers=AS_ALICE)
-            if state in {"normal_exit", "lost_acknowledgement", "expired_sharer_archive"}:
+            if state in {
+                "normal_exit",
+                "lost_acknowledgement",
+                "expired_sharer_archive",
+                "host_restarted_exited",
+            }:
                 assert response.status_code == 200 and response.json()["remaining"] is False, (
                     response.text
                 )
                 current = store.get_conversation(root)
                 assert current is not None and current.project_id is None
-                if state == "expired_sharer_archive":
+                if state in {"expired_sharer_archive", "host_restarted_exited"}:
                     assert current.labels[_STOP_RECEIPT_LABEL] == _stop_receipt_value(
                         root, host_id, runner_id
                     )
                 assert sent.count("host.stop_runner") == (state == "lost_acknowledgement")
                 assert sent.count("host.session_stop_status") == 1
             else:
-                if state == "host_restarted":
+                if state == "host_restarted" or state in lock_states:
                     assert response.status_code == 409, response.text
                 current = store.get_conversation(root)
                 assert current is not None and current.project_id == project
@@ -640,20 +686,39 @@ async def test_cleanup_recovers_exact_session_stop_status(
                 recovered = True
                 connection.host_id = host_id
                 connection.hello.capabilities = [CAP_SESSION_STOP_STATUS]
-                store.replace_runner_id(root, runner_id)
-                tracking.started(root, runner_id)
-                tracking.completed(root, runner_id)
+                if state in lock_states:
+                    assert _STOP_RECEIPT_LABEL not in current.labels
+                    assert lock_process is not None
+                    if state == "host_restarted_live_lock":
+                        assert lock_process.poll() is None
+                        lock_process.kill()
+                        lock_process.wait(timeout=5)
+                    tracking = SessionStopTracking(timer=lambda: now[0])
+                    host._session_stops = tracking
+                else:
+                    store.replace_runner_id(root, runner_id)
+                    tracking.started(root, runner_id)
+                    tracking.completed(root, runner_id)
                 response = await client.post(url, headers=AS_ALICE)
                 assert response.status_code == 200 and response.json()["remaining"] is False, (
                     response.text
                 )
                 current = store.get_conversation(root)
                 assert current is not None and current.project_id is None
+            if state in lock_states:
+                assert current.labels[_STOP_RECEIPT_LABEL] == _stop_receipt_value(
+                    root, host_id, runner_id
+                )
+                assert runner_lifetime_lock_path(process_log_dir("runner"), runner_id).exists()
             assert not connection.pending_session_stop_status
     finally:
-        sa.event.remove(engine, "before_cursor_execute", replace_before_detach)
-        probe.dispose()
-        app.state.factory.close()
+        try:
+            await asyncio.gather(*replies)
+        finally:
+            processes.close()
+            sa.event.remove(engine, "before_cursor_execute", replace_before_detach)
+            probe.dispose()
+            app.state.factory.close()
 
 
 @pytest.mark.asyncio

@@ -36,7 +36,8 @@ def test_stop_evidence_survives_exit_and_replacement(intentional: bool) -> None:
     assert tracking.status("session", "first") == "running"
 
 
-def test_completed_evidence_expires_and_evicts_by_count() -> None:
+@pytest.mark.asyncio
+async def test_completed_evidence_expires_and_evicts_by_count() -> None:
     from omnigent.host.connect import HostProcess
 
     now = [0.0]
@@ -51,24 +52,24 @@ def test_completed_evidence_expires_and_evicts_by_count() -> None:
         tracking.started("session", runner)
         tracking.completed("session", runner)
     assert tracking.status("session", "0") == "unknown"
-    assert host._session_stop_status("session", "0") == "unknown"
+    assert await host._session_stop_status("session", "0") == "unknown"
     assert tracking.status("session", "1") == "stopped"
     now[0] = 3601
     assert tracking.status("session", "1") == "unknown"
-    assert host._session_stop_status("other", "1") == "unknown"
-    assert host._session_stop_status("session", "1") == "stopped"
+    assert await host._session_stop_status("other", "1") == "unknown"
+    assert await host._session_stop_status("session", "1") == "stopped"
     assert not tracking.runner_may_be_running("1")
     host._pending_runner_launches["1"] = set()
-    assert host._session_stop_status("session", "1") == "unknown"
+    assert await host._session_stop_status("session", "1") == "unknown"
     host._pending_runner_launches.clear()
     tracking.started("session", "current")
     tracking.stopping("session", "current")
     now[0] += 3601
     assert tracking.status("session", "current") == "teardown_in_progress"
     assert tracking.runner_may_be_running("current")
-    assert host._session_stop_status("other", "current") == "unknown"
+    assert await host._session_stop_status("other", "current") == "unknown"
     host._session_stops = SessionStopTracking(timer=lambda: now[0])
-    assert host._session_stop_status("session", "1") == "unknown"
+    assert await host._session_stop_status("session", "1") == "unknown"
 
 
 @pytest.mark.asyncio
@@ -97,7 +98,10 @@ async def test_cancelled_request_retains_stop_completion() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("raises", [True, False], ids=["exception", "unconfirmed"])
 async def test_failed_teardown_retains_uncertainty_without_stop_evidence(raises: bool) -> None:
-    tracking = SessionStopTracking()
+    from omnigent.host.connect import HostProcess
+
+    now = [0.0]
+    tracking = SessionStopTracking(timer=lambda: now[0])
     tracking.started("session", "runner")
     tracking.stopping("session", "runner")
     tracking.started("session", "replacement")
@@ -115,6 +119,30 @@ async def test_failed_teardown_retains_uncertainty_without_stop_evidence(raises:
     assert tracking.status("session", "runner") == "unknown"
     assert tracking.runner_may_be_running("runner")
     assert tracking.status("session", "replacement") == "running"
+    host = HostProcess.__new__(HostProcess)
+    host._session_stops = tracking
+    host._runners = {}
+    host._pending_runner_launches = {}
+    host._runner_stop_tasks = set()
+    for index in range(1024):
+        candidate = str(index)
+        tracking.started("session", candidate)
+        await tracking.finish("session", candidate, _unconfirmed_teardown(), confirmed=bool)
+    assert len(tracking._unconfirmed) == 1024
+    assert tracking._active == {("session", "replacement"): "running"}
+    assert tracking._active_sessions_by_runner == {"replacement": {"session"}}
+    assert not tracking.runner_may_be_running("runner")
+    assert await host._session_stop_status("session", "runner") == "unknown"
+    assert tracking.runner_may_be_running("0")
+    now[0] = 3601
+    assert not tracking.runner_may_be_running("0")
+    assert not tracking._unconfirmed
+    assert await host._session_stop_status("session", "0") == "unknown"
+    assert tracking.status("session", "replacement") == "running"
+
+
+async def _unconfirmed_teardown() -> bool:
+    return False
 
 
 @pytest.mark.asyncio
@@ -160,7 +188,7 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
     host._runner_stop_tasks = set()
     host._pending_runner_launches = {}
     if stop_kind != "abandoned":
-        assert host._session_stop_status("other", "runner") == "unknown"
+        assert await host._session_stop_status("other", "runner") == "unknown"
 
     with caplog.at_level(logging.INFO, logger="omnigent.host.connect"):
         if stop_kind == "ordinary":
@@ -186,9 +214,9 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
             assert status.status == "unknown"
             assert "runner" not in host._alive_runner_ids()
             assert host._session_stops.status("session", "runner") == "teardown_in_progress"
-            assert host._session_stop_status("session", "runner") == "teardown_in_progress"
+            assert await host._session_stop_status("session", "runner") == "teardown_in_progress"
             if stop_kind != "ordinary":
-                assert host._session_stop_status("other", "absent") == "unknown"
+                assert await host._session_stop_status("other", "absent") == "unknown"
         finally:
             release.set()
             if stop_kind == "ordinary" and outcome == "error":
@@ -214,6 +242,6 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
     assert host._session_stops.status("session", "runner") == (
         "stopped" if outcome == "reaped" else "unknown"
     )
-    assert host._session_stop_status("session", "runner") == (
+    assert await host._session_stop_status("session", "runner") == (
         "stopped" if outcome == "reaped" else "unknown"
     )
