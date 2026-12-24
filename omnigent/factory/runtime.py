@@ -1904,8 +1904,13 @@ class FactoryRuntime:
         if owners is not None:
             owners.update((project.id, project.user_id) for project in projects.values())
         levels: dict[str, int] = {}
+        sessions_by_id = {session.id: session for session in sessions}
         for chunk in batched(projects, MAX_LEVELS_BATCH):
-            answer = self._access_provider.session_levels(user_id, chunk)
+            answer = self._access_provider.session_levels(
+                user_id,
+                chunk,
+                sessions={session_id: sessions_by_id[session_id] for session_id in chunk},
+            )
             levels.update(
                 (session_id, answer[session_id])
                 for session_id in chunk
