@@ -36,6 +36,7 @@ from omnigent.server import activity_reporting
 from omnigent.server.activity_reporting import (
     BundledSessionCreated,
     FileUploaded,
+    InputReceived,
     SessionCreated,
 )
 from omnigent.server.app import create_app
@@ -871,6 +872,33 @@ async def test_saved_input_survives_service_recreation_and_dispatches_once(
         snapshot = (await env.client.get(f"/v1/sessions/{session_id}")).json()
         assert len([item for item in snapshot["items"] if item["type"] == "message"]) == 1
         assert snapshot["pending_inputs"] == []
+    finally:
+        await runner.aclose()
+
+
+async def test_a_delivered_saved_input_reports_no_http_status(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The server delivers a saved first message itself, with no HTTP response of its own.
+    env = startup_env
+    forwarded: list[dict[str, Any]] = []
+    runner = _stub_runner(monkeypatch, forwarded)
+    try:
+        session_id = await _create(env)
+        entry = _bind(env, session_id)
+        observer = RecordingObserver()
+        activity_reporting.install_server_activity_observer(observer)
+
+        await env.app.state.startup_inputs._deliver(env.app, session_id, entry)
+
+        assert len([event for event in forwarded if event.get("type") == "message"]) == 1
+        (delivered,) = observer.of(InputReceived)
+        assert (delivered.session_id, delivered.http_status, delivered.outcome) == (
+            session_id,
+            None,
+            "accepted",
+        )
+        assert delivered.body.type == "message"
     finally:
         await runner.aclose()
 

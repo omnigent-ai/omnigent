@@ -140,6 +140,9 @@ class SessionContinued(ServerActivity):
 class InputReceived(ServerActivity):
     """An event posted to a session, such as a message or an interrupt, had its outcome.
 
+    ``http_status`` is ``None`` for a saved input the server delivers itself, such
+    as a create's first message once its sandbox is up.
+
     :param actor_id: The authenticated user, or ``None`` with auth off.
     :param body: The posted event.
     :param conversation: The session it was posted to.
@@ -199,7 +202,9 @@ class CommentCreated(ServerActivity):
 class FileUploaded(ServerActivity):
     """A file was stored in a session.
 
-    ``http_status`` is ``None`` for a file that rides a session create.
+    ``http_status`` is ``None`` for a file that rides a session create. Such a file
+    is reported once it's stored, so an observer can see one for a create that a
+    later step of its request then undoes.
 
     :param actor_id: The authenticated user, or ``None`` with auth off.
     :param resource: The stored file's resource.

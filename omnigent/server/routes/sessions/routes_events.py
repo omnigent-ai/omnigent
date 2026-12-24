@@ -2329,7 +2329,7 @@ def register_events_routes(
                 await report_server_activity(
                     InputReceived(
                         session_id=session_id,
-                        http_status=202,
+                        http_status=None if isinstance(request, StartupInputContext) else 202,
                         actor_id=user_id,
                         body=body,
                         conversation=input_conversation,
