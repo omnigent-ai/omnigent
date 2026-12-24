@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 from omnigent.spec.types import Phase, PolicyAction, StateUpdate
 
 if TYPE_CHECKING:
+    from omnigent.entities import ScheduledTask
     from omnigent.llms.client import Client
     from omnigent.llms.types import Response, ResponseStreamEvent
 
@@ -267,6 +268,8 @@ class EvaluationContext:
     # Only the MCP proxy can require a fresh check of the target at dispatch.
     guarded_task_change: bool = False
     claude_sdk_preapproved: bool = False
+    # Server-owned snapshot for this evaluation; never forwarded to policy events.
+    automation_task: ScheduledTask | None = None
 
 
 @dataclass(frozen=True)

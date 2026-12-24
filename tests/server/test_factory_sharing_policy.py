@@ -3,24 +3,28 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from omnigent.entities import Project
+from omnigent.entities import Conversation, Project
 from omnigent.errors import OmnigentError
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.sharing_policy import SharingPolicyProvider
 from omnigent.server import session_sharing
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, SharingMode
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ, SharingMode
+from omnigent.server.routes.sessions import routes_events
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider, Page
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.server.helpers import build_agent_bundle
 from tests.server.test_factory_access import AS_ALICE, AS_BOB, _app, _client, _level, _seed
 from tests.server.test_project_access_provider import AGENT_ID, ALICE, BOB
 
@@ -181,8 +185,11 @@ async def test_a_deployment_can_lift_the_cap_after_create_app(
     assert reported == [["viewer"], all_levels, ["viewer"], ["viewer"], all_levels, ["viewer"]]
 
 
+@pytest.mark.parametrize(
+    "provided", [(), (1,), (0, 1, 2, 3)], ids=["no-rows", "partial-rows", "all-rows"]
+)
 def test_restricted_mode_gives_nothing_on_home_root_or_unknown_directories(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, provided: tuple[int, ...]
 ) -> None:
     workspaces = [SHAREABLE, "/home/alice", "/", None]
     project, sessions = _project_with_sessions(db_uri, workspaces)
@@ -193,16 +200,16 @@ def test_restricted_mode_gives_nothing_on_home_root_or_unknown_directories(
 
     conversations = restricted._conversations
     assert conversations is not None
-    hydrate = conversations.get_conversations
-    label_keys_seen: list[tuple[str, ...] | None] = []
-
-    def load(ids: list[str], *, label_keys: tuple[str, ...] | None = None) -> Any:
-        label_keys_seen.append(label_keys)
-        return hydrate(ids, label_keys=label_keys)
-
+    # partial-rows supplies only a blocked session, so the shareable one must come from the read.
+    rows = conversations.get_conversations([sessions[i] for i in provided], label_keys=())
+    load = Mock(wraps=conversations.get_conversations)
     monkeypatch.setattr(conversations, "get_conversations", load)
-    assert restricted.session_levels(BOB, sessions) == {sessions[0]: LEVEL_READ}
-    assert label_keys_seen == [()]
+    assert restricted.session_levels(BOB, sessions, sessions=rows) == {sessions[0]: LEVEL_READ}
+    missing = [session for i, session in enumerate(sessions) if i not in provided]
+    # One batched read of only the sessions not supplied, in any order.
+    assert [(sorted(args[0]), kwargs) for args, kwargs in load.call_args_list] == (
+        [(sorted(missing), {"label_keys": ()})] if missing else []
+    )
     assert read_only.session_levels(BOB, sessions) == dict.fromkeys(sessions, LEVEL_READ)
     # Grants carry no directory, so the rule doesn't block sharing the project.
     assert _granted(restricted, project, LEVEL_READ)
@@ -231,7 +238,15 @@ class _InjectedProvider(DefaultProjectAccessProvider):
     def grant(self, project: Project, user_id: str, level: int, *, actor: str) -> None:
         self.granted.append(level)
 
-    def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
+    def session_levels(
+        self,
+        user_id: str,
+        session_ids: Sequence[str],
+        *,
+        sessions: Mapping[str, Conversation] | None = None,
+    ) -> dict[str, int]:
+        # The policy keeps inner providers on the id-only contract older ones implement.
+        assert sessions is None
         return dict.fromkeys(session_ids, LEVEL_EDIT)
 
 
@@ -244,7 +259,14 @@ class _UnknownLevelProvider(_InjectedProvider):
     def levels(self, project_ids: Sequence[str], user_id: str) -> dict[str, int]:
         return dict.fromkeys(project_ids, LEGACY_COMMENT_LEVEL)
 
-    def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
+    def session_levels(
+        self,
+        user_id: str,
+        session_ids: Sequence[str],
+        *,
+        sessions: Mapping[str, Conversation] | None = None,
+    ) -> dict[str, int]:
+        assert sessions is None
         return dict.fromkeys(session_ids, LEGACY_COMMENT_LEVEL)
 
 
@@ -267,8 +289,11 @@ def test_lifting_the_cap_leaves_project_session_access_as_it_was(
         expected = {sessions[0]: LEVEL_READ}
     else:
         expected = dict.fromkeys(asked if kind == "injected" else sessions, LEVEL_READ)
+    # The runtime passes loaded rows; the policy must not forward them to the inner provider.
+    assert capped._conversations is not None
+    rows = capped._conversations.get_conversations(sessions, label_keys=())
     for user_id in (BOB, ALICE):
-        assert uncapped.session_levels(user_id, asked) == expected
+        assert uncapped.session_levels(user_id, asked, sessions=rows) == expected
         assert capped.session_levels(user_id, asked) == expected
 
 
@@ -306,3 +331,64 @@ def test_an_unknown_project_level_gives_nothing_in_any_mode(
     if mode != "on":
         # Read-only modes give READ only for a level that reaches it.
         assert policy.session_levels(BOB, sessions) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("share", "opened", "sent"),
+    [(LEVEL_MANAGE, 200, 202), (LEVEL_READ, 200, 403), (None, 404, 404)],
+    ids=["manager", "viewer", "outsider"],
+)
+async def test_project_members_reach_the_lead_with_sharing_on(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    share: int | None,
+    opened: int,
+    sent: int,
+) -> None:
+    """With sharing on, a Manager opens and messages the Lead; a Viewer only reads it."""
+    app, _ = _app(db_uri, tmp_path, "factory")
+    app.state.factory_sharing_mode = MODES["on"]
+    store = SqlAlchemyConversationStore(db_uri)
+    # The runner is the outside boundary; the route's own authorization runs for real.
+    dispatch = AsyncMock(
+        return_value=SimpleNamespace(item_id=None, pending_id=None, rejected=None)
+    )
+    monkeypatch.setattr(routes_events, "session_inputs", lambda app: None)
+    monkeypatch.setattr(routes_events, "_get_runner_client", AsyncMock(return_value=object()))
+    monkeypatch.setattr(routes_events, "_ensure_runner_relay_ready", AsyncMock())
+    monkeypatch.setattr(routes_events, "_dispatch_session_event_to_runner", dispatch)
+    event = {
+        "type": "message",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "Hello Lead"}]},
+    }
+    async with _client(app) as client:
+        _, project_id = await _seed(db_uri, client, opted_in=True, level=share)
+        agent = app.state.agent_store.get(AGENT_ID)
+        assert agent is not None
+        app.state.factory.artifact_store.put(agent.bundle_location, build_agent_bundle(agent.name))
+        lead = store.create_conversation(
+            title="Lead",
+            agent_id=agent.id,
+            project_id=project_id,
+            workspace=SHAREABLE,
+            labels={PROJECT_IDENTITY_LABEL_KEY: "orchestrator"},
+        )
+        SqlAlchemyPermissionStore(db_uri).grant(ALICE, lead.id, LEVEL_OWNER)
+        url = f"/v1/sessions/{lead.id}"
+        response = await client.get(url, headers=AS_BOB)
+        assert response.status_code == opened, response.text
+        if opened == 200:
+            assert response.json()["permission_level"] == (
+                LEVEL_EDIT if share == LEVEL_MANAGE else LEVEL_READ
+            )
+        response = await client.post(f"{url}/events", json=event, headers=AS_BOB)
+        assert response.status_code == sent, response.text
+        if sent == 202:
+            dispatch.assert_awaited_once()
+            assert dispatch.await_args.args[0] == lead.id
+            assert dispatch.await_args.kwargs["created_by"] == BOB
+        else:
+            dispatch.assert_not_awaited()

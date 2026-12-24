@@ -583,6 +583,8 @@ _ESCAPE_QUITS_DIALOG_HEADLINES = (
     "Settings Error",
     "Accessing workspace",
     "Do you trust the files in this folder",
+    "Trust this folder?",
+    "Trust this repository?",
     "Adding a new directory",
 )
 # Titles of the confirmation dialog Claude Code pops when a switch invalidates
@@ -7790,8 +7792,10 @@ def claude_pane_input_box_shown(pane: str) -> bool:
     :param pane: Captured pane text, e.g. the watcher's last capture.
     :returns: ``False`` when a dialog or picker replaces the input box.
     """
-    return not _detailed_transcript_view_shown(pane) and (
-        _composer_box(pane) is not None or _history_search_overlay_shown(pane)
+    return (
+        not _detailed_transcript_view_shown(pane)
+        and not _dialog_controls_below_composer(pane)
+        and (_composer_box(pane) is not None or _history_search_overlay_shown(pane))
     )
 
 
@@ -8414,6 +8418,14 @@ def _dialog_controls_below_composer(pane: str) -> bool:
         return True
     if not closed:
         return False
+    # A status line or sub-agent row can quote the footer under a live box, so it counts only
+    # with a selected option between the dialog's top rule (or the pane top) and the box.
+    tail_compact = "".join("".join(tail).split())
+    if "Esctocancel" in tail_compact:
+        dialog_top = rules[-3] + 1 if len(rules) >= 3 else 0
+        above_box = lines[dialog_top : rules[-2]]
+        if any(_SELECTED_DIALOG_OPTION_RE.match(line) for line in above_box):
+            return True
     # The footer below the box (status line, sub-agent rows, a history-search query) can carry
     # the same words, so the question counts only with a numbered option after it.
     return any(
@@ -8434,11 +8446,24 @@ class _ComposerBox(NamedTuple):
     framed: bool
 
 
+def _dialog_chrome_outside(lines: list[str], first: int, last: int) -> bool:
+    """Return whether a selected option or decision question lies outside ``first``..``last``."""
+    return any(
+        _SELECTED_DIALOG_OPTION_RE.match(line)
+        or any(phrase in line for phrase in _DECISION_DIALOG_PHRASES)
+        for idx, line in enumerate(lines)
+        if (idx < first or idx > last) and line.strip()
+    )
+
+
 def _composer_frame_rule_indices(lines: list[str]) -> list[int]:
-    """Keep frame edges, excluding further-indented rule text in a draft.
+    """Keep frame edges, excluding further-indented rule text in a draft or dialog content.
 
     The last two rules can be a frame edge and a draft line; the less-indented
-    rule identifies the frame in both a complete and a clipped input box.
+    rule identifies the frame in both a complete and a clipped input box. When a
+    dialog draws an indented box at its bottom, both last rules can be indented
+    rule text, so the pane's least-indented rule takes over only if dialog chrome
+    (a selected option or a decision question) sits outside that indented frame.
     """
     starts: dict[int, int] = {}
     for idx, line in enumerate(lines):
@@ -8449,6 +8474,9 @@ def _composer_frame_rule_indices(lines: list[str]) -> list[int]:
     if len(rules) < 2:
         return rules
     frame_indent = min(starts[idx] for idx in rules[-2:])
+    frame = [idx for idx in rules if starts[idx] == frame_indent]
+    if _dialog_chrome_outside(lines, frame[0], frame[-1]):
+        frame_indent = min(starts.values())
     rules = [idx for idx in rules if starts[idx] == frame_indent]
     last_prompt = next((line for line in lines[rules[-1] + 1 :] if line.strip()), "")
     if (
@@ -9582,7 +9610,8 @@ def start_tool_relay(
         loop,
         closed=closed,
         memory_permission=lambda payload: _claude_memory_permission(
-            payload, relay._managed_memory_tools
+            payload,
+            relay._managed_memory_tools,
         ),
         policy_client=policy_client,
         session_id=session_id,
@@ -10391,7 +10420,11 @@ def _tool_relay_handler_factory(
             except ValueError:
                 return None
             if (
-                self.path in ("/hook/observe-tool", "/hook/claude/memory-permission")
+                self.path
+                in (
+                    "/hook/observe-tool",
+                    "/hook/claude/memory-permission",
+                )
                 and not 0 <= length <= 1_048_576
             ):
                 return None

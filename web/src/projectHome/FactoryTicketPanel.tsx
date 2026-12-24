@@ -158,6 +158,7 @@ function FactoryTicketPanelBody({
   activityPaused = false,
   returnFocusSessionId = null,
   onFocusReturned,
+  onAvailabilityChange,
   permissionLevel,
   ...layout
 }: {
@@ -173,6 +174,7 @@ function FactoryTicketPanelBody({
   /** The role chat just closed, whose card takes focus back. */
   returnFocusSessionId?: string | null;
   onFocusReturned?: () => void;
+  onAvailabilityChange?: (available: boolean) => void;
   permissionLevel?: number;
 } & TicketPanelLayoutProps) {
   const client = useQueryClient();
@@ -317,6 +319,10 @@ function FactoryTicketPanelBody({
   useEffect(() => {
     if (accessLost) setEditing(false);
   }, [accessLost, setEditing]);
+  useEffect(() => {
+    if (accessLost || unavailable) onAvailabilityChange?.(false);
+    else if (ticketQuery.isSuccess) onAvailabilityChange?.(true);
+  }, [accessLost, unavailable, ticketQuery.isSuccess, onAvailabilityChange]);
   const commentBox = useRef<HTMLTextAreaElement>(null);
   const ticket = unavailable || accessLost ? undefined : ticketQuery.data;
   const ask = ticket?.ask;

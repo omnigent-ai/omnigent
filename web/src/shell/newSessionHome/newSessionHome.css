@@ -312,6 +312,36 @@
     var(--background);
 }
 
+/* Custom spans the section above the categories in one row: icon, copy, then its call to action. */
+.home-idea-card-custom {
+  width: 100%;
+  min-height: 0;
+  flex-direction: row;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 24px;
+  border-color: var(--home-card-border);
+}
+
+.home-idea-card-custom .home-idea-card-copy {
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 16px;
+}
+
+.home-idea-card-custom .home-idea-card-title,
+.home-idea-card-custom .home-idea-card-description {
+  grid-column: 1;
+}
+
+.home-idea-card-custom .home-idea-card-cta {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  align-self: center;
+  margin-top: 0;
+}
+
 .home-idea-card-copy {
   display: flex;
   min-width: 0;

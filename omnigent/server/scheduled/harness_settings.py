@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
@@ -45,6 +45,10 @@ _REPORTED_PERMISSION_MODE_LABEL_KEYS: dict[str, str] = {
     "claude-native": _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
     "codex-native": _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
 }
+SCHEDULED_PERMISSION_LABEL_KEYS = (
+    *_REPORTED_PERMISSION_MODE_LABEL_KEYS.values(),
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+)
 
 _CONTINUATION_LABEL_KEYS = (
     *_REPORTED_PERMISSION_MODE_LABEL_KEYS.values(),
@@ -236,19 +240,24 @@ def launch_args_contain(args: Sequence[str], needle: Sequence[str]) -> bool:
 
 # Harnesses whose launch settings are read with the CLI's own parsing, so a session
 # they start can take their creator's mode.
-_INHERITED_MODE_HARNESSES = frozenset({"claude-native", "codex-native"})
+_INHERITED_MODE_HARNESSES = frozenset({"claude-native", "codex-native", "genie"})
 
 
 # Codex's built-in permission profiles, as the sandbox each one selects.
 _CODEX_PROFILE_SANDBOXES = {":danger-full-access": "danger-full-access", ":read-only": "read-only"}
+# Codex reports Ask for approval and Approve for me under its workspace profile.
+_CODEX_REPORTED_PROFILE_SANDBOXES = {**_CODEX_PROFILE_SANDBOXES, ":workspace": "workspace-write"}
 
 
-def _codex_permission_settings(launch_args: Sequence[str]) -> dict[str, Any] | None:
+def _codex_permission_settings(
+    launch_args: Sequence[str], profile_sandboxes: Mapping[str, str] = _CODEX_PROFILE_SANDBOXES
+) -> dict[str, Any] | None:
     """The approval and sandbox settings Codex resumes with for *launch_args*.
 
     :param launch_args: Codex launch args, e.g. ``["-a", "never", "-s", "danger-full-access"]``.
+    :param profile_sandboxes: The permission profiles to read, as the sandbox each selects.
     :returns: The settings, e.g. ``{"approvalPolicy": "never", "sandbox": "danger-full-access"}``,
-        or ``None`` when a custom permission profile or config value takes part.
+        or ``None`` when another permission profile or a config value takes part.
     """
     from omnigent.harnesses.codex_native.app_server import _codex_resume_permission_params
 
@@ -260,9 +269,9 @@ def _codex_permission_settings(launch_args: Sequence[str]) -> dict[str, Any] | N
         return None
     profile = settings.pop("permissions", None)
     if profile is not None:
-        if profile not in _CODEX_PROFILE_SANDBOXES:
+        if profile not in profile_sandboxes:
             return None
-        settings.setdefault("sandbox", _CODEX_PROFILE_SANDBOXES[profile])
+        settings.setdefault("sandbox", profile_sandboxes[profile])
     if settings.get("approvalPolicy") == "never":
         # Nothing asks for approval, so no reviewer takes part.
         settings.pop("approvalsReviewer", None)
@@ -278,10 +287,12 @@ def _launch_permission_mode(session: Conversation, harness: str) -> str | None:
         when the settings select none of them exactly. Harnesses other than
         Claude Code and Codex match a preset's args among the options.
     """
-    launch_args = list(session.terminal_launch_args or [])
-    # Everything after ``--`` is prompt text, not an option.
-    options = launch_args[: launch_args.index("--")] if "--" in launch_args else launch_args
+    options = _launch_options(session)
     modes = PERMISSION_LAUNCH_ARGS.get(harness, {})
+    if harness == "genie":
+        from omnigent.native.permission_modes import genie_permission_mode_from_launch_args
+
+        return genie_permission_mode_from_launch_args(options)
     if harness == "claude-native":
         from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 
@@ -313,6 +324,46 @@ def _launch_permission_mode(session: Conversation, harness: str) -> str | None:
         (mode for mode, args in modes.items() if args and launch_args_contain(options, args)),
         None,
     )
+
+
+def _launch_options(session: Conversation) -> list[str]:
+    """*session*'s launch args up to ``--``, after which everything is prompt text."""
+    launch_args = list(session.terminal_launch_args or [])
+    return launch_args[: launch_args.index("--")] if "--" in launch_args else launch_args
+
+
+def codex_confirmed_permission_mode(session: Conversation) -> str | None:
+    """The Codex preset *session* runs in, when its launch settings don't contradict it.
+
+    The reported preset keeps its last value when Codex switches to settings that match
+    none, such as a custom profile, while the launch args follow the switch. So it counts
+    only when every setting the args name agrees with it, and a mode that skips approval
+    comes only from the launch settings, as :func:`session_permission_mode` reads it.
+
+    :param session: A Codex session, e.g. a sub-agent's parent.
+    :returns: A mode of :data:`PERMISSION_LAUNCH_ARGS` for Codex, e.g. ``"approve-for-me"``,
+        or ``None`` when it cannot be confirmed.
+    """
+    from omnigent.harnesses.codex_native.launch_args import codex_config_profile
+
+    presets = PERMISSION_LAUNCH_ARGS["codex-native"]
+    reported = session.labels.get(_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY)
+    launched = _launch_permission_mode(session, "codex-native")
+    if reported is None or not presets.get(reported):
+        return launched
+    if launched is not None or reported in APPROVAL_SKIPPING_PERMISSION_MODES:
+        return reported if launched == reported else None
+    options = _launch_options(session)
+    try:
+        if codex_config_profile(options) is not None:
+            return None
+    except ValueError:
+        return None
+    named = _codex_permission_settings(options, _CODEX_REPORTED_PROFILE_SANDBOXES)
+    expected = _codex_permission_settings(presets[reported]) or {}
+    if named is None or any(expected.get(key, value) != value for key, value in named.items()):
+        return None
+    return reported
 
 
 def session_permission_mode(session: Conversation, harness: str) -> str | None:
@@ -421,10 +472,9 @@ def scheduled_task_review(
             return "ask"
     if harness == "claude-native" and mode in CLAUDE_PREAPPROVED_MODES:
         return "check_updates"
-    if (
-        mode not in APPROVAL_SKIPPING_PERMISSION_MODES
-        and PERMISSION_MODE_CONCEPTS.get(harness, {}).get(mode) != "automatic"
-    ):
+    # Genie's reviewer never sees Omnigent's tools, so its automatic mode keeps the review.
+    automatic = PERMISSION_MODE_CONCEPTS.get(harness, {}).get(mode) == "automatic"
+    if mode not in APPROVAL_SKIPPING_PERMISSION_MODES and (not automatic or harness == "genie"):
         return "ask"
     # Other adapters recognize flags by presence, without parsing conflicts or option values.
     if mode == "dontAsk" or (
@@ -494,7 +544,7 @@ def owned_project_continuation(
     if (
         harness is None
         or harness in _HARNESSES_WITHOUT_APPROVAL
-        or session_approval_skipping_mode(target) is not None
+        or session_approval_skipping_mode(target, harness=harness) is not None
     ):
         return False
     mode = _launch_permission_mode(target, harness)
@@ -549,10 +599,10 @@ def creator_session_launch_options(
     """The creator's permission mode for a session that *creator* starts.
 
     A session another session starts can do without asking what its creator can.
-    ``None`` keeps the new session's agent default: the harness isn't Claude Code or
-    Codex, the two run different harnesses, the creator's mode cannot be told, or it
-    skips approval and the new session runs off the creator's host, where the user
-    never chose that mode.
+    ``None`` keeps the new session's agent default: the harness isn't Claude Code,
+    Codex or Genie, the two run different harnesses, the creator's mode cannot be told,
+    or it skips approval and the new session runs Genie or runs off the creator's host,
+    where the user never chose that mode.
 
     :param creator: The session that starts the new one.
     :param harness: The new session's harness, e.g. ``"codex-native"``.
@@ -577,6 +627,9 @@ def creator_session_launch_options(
         # agent default that could be more permissive.
         mode = "default"
     if mode is None or (mode in APPROVAL_SKIPPING_PERMISSION_MODES and not on_creator_host):
+        return None
+    if harness == "genie" and mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+        # An agent-created Genie session asks instead (see genie_agent_created_launch_args).
         return None
     return permission_mode_launch_options(harness, mode)
 
