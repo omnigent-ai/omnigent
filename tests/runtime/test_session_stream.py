@@ -1555,3 +1555,145 @@ def test_failed_event_logs_omit_unrecognized_sources(
     for record in [*sse_records, *audit_records]:
         assert record.attributes["error_code"] == "failed"
         assert "error_source" not in record.attributes
+
+
+@pytest.fixture
+def resumable(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, bool]]:
+    """Turn ``resumable_session_stream`` on, live-switchable, with fresh rings."""
+    flag = {"on": True}
+    monkeypatch.setattr(session_stream, "resumable_session_stream_enabled", lambda: flag["on"])
+    session_stream._drop_rings()
+    monkeypatch.setattr(session_stream, "_next_ring_sweep", 0.0)
+    yield flag
+    session_stream._drop_rings()
+
+
+async def _next(gen: Any) -> dict[str, Any]:
+    """Return the subscriber's next frame within a second."""
+    return await asyncio.wait_for(gen.__anext__(), timeout=1.0)
+
+
+def _resumable_subscribe(
+    conv_id: str, epoch: str | None = None, after_seq: int | None = None
+) -> Any:
+    """Subscribe like the stream route: ready heartbeat, then an in-flight snapshot."""
+    return session_stream.subscribe(
+        conv_id,
+        ready_event={"type": "session.heartbeat"},
+        pre_ready_snapshot=lambda: [{"type": "inflight"}],
+        resume_epoch=epoch,
+        after_seq=after_seq,
+    )
+
+
+@pytest.mark.asyncio
+async def test_resume_replays_exactly_the_missed_events_in_seq_order(
+    resumable: dict[str, bool],
+) -> None:
+    first = _resumable_subscribe("conv_resume")
+    try:
+        assert await _next(first) == {"type": "session.heartbeat"}
+        ready = await _next(first)
+        assert ready["type"] == "session.stream_ready"
+        assert (ready["session_seq"], ready["resumed"]) == (0, False)
+        assert await _next(first) == {"type": "inflight"}
+        for index in range(1, 4):
+            session_stream.publish("conv_resume", {"type": "e", "i": index})
+        assert await _next(first) == {"type": "e", "i": 1, "session_seq": 1}
+    finally:
+        await first.aclose()
+    for index in range(4, 6):
+        session_stream.publish("conv_resume", {"type": "e", "i": index})
+
+    second = _resumable_subscribe("conv_resume", ready["epoch"], 1)
+    try:
+        assert await _next(second) == {"type": "session.heartbeat"}
+        assert await _next(second) == {
+            "type": "session.stream_ready",
+            "epoch": ready["epoch"],
+            "session_seq": 5,
+            "resumed": True,
+        }
+        replay = [await _next(second) for _ in range(4)]
+        assert [(event["i"], event["session_seq"]) for event in replay] == [
+            (2, 2),
+            (3, 3),
+            (4, 4),
+            (5, 5),
+        ]
+        session_stream.publish("conv_resume", {"type": "e", "i": 6})
+        assert await _next(second) == {"type": "e", "i": 6, "session_seq": 6}
+    finally:
+        await second.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("epoch_suffix", "after_seq"),
+    [("x", 4), ("", 2), ("", 6), ("", None)],
+    ids=["wrong-epoch", "below-ring", "beyond-last", "no-cursor"],
+)
+async def test_unresumable_cursor_falls_back_to_the_snapshot_without_replay(
+    resumable: dict[str, bool],
+    monkeypatch: pytest.MonkeyPatch,
+    epoch_suffix: str,
+    after_seq: int | None,
+) -> None:
+    monkeypatch.setattr(session_stream, "_RING_MAX_EVENTS", 2)
+    first = _resumable_subscribe("conv_gap")
+    try:
+        await _next(first)
+        epoch = (await _next(first))["epoch"]
+    finally:
+        await first.aclose()
+    for index in range(1, 6):
+        session_stream.publish("conv_gap", {"type": "e", "i": index})
+
+    second = _resumable_subscribe("conv_gap", epoch + epoch_suffix, after_seq)
+    try:
+        await _next(second)
+        ready = await _next(second)
+        assert (ready["resumed"], ready["session_seq"]) == (False, 5)
+        assert await _next(second) == {"type": "inflight"}
+        session_stream.publish("conv_gap", {"type": "e", "i": 6})
+        assert await _next(second) == {"type": "e", "i": 6, "session_seq": 6}
+    finally:
+        await second.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ring_expires_after_retention_and_when_the_flag_turns_off(
+    resumable: dict[str, bool],
+) -> None:
+    gen = _resumable_subscribe("conv_expire")
+    try:
+        await _next(gen)
+        epoch = (await _next(gen))["epoch"]
+    finally:
+        await gen.aclose()
+    session_stream.publish("conv_expire", {"type": "e"})
+    ((_, ring),) = session_stream._rings.all_items()
+    assert ring.idle_since is not None
+
+    with session_stream._lock:
+        session_stream._next_ring_sweep = 0.0
+        session_stream._sweep_rings_locked(ring.idle_since + session_stream._RING_RETENTION_S - 1)
+        assert "conv_expire" in session_stream._rings
+        session_stream._next_ring_sweep = 0.0
+        session_stream._sweep_rings_locked(ring.idle_since + session_stream._RING_RETENTION_S)
+        assert "conv_expire" not in session_stream._rings
+
+    gen = _resumable_subscribe("conv_expire", epoch, 1)
+    try:
+        await _next(gen)
+        ready = await _next(gen)
+        assert (ready["resumed"], ready["session_seq"]) == (False, 0)
+        assert ready["epoch"] != epoch
+    finally:
+        await gen.aclose()
+
+    resumable["on"] = False
+    event = {"type": "e"}
+    session_stream.publish("conv_expire", event)
+    assert session_stream._rings.all_items() == []
+    assert event == {"type": "e"}

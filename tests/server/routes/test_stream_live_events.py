@@ -8,6 +8,7 @@ normal stream completion — never during ``aclose`` / ``GeneratorExit``.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 import pytest
@@ -219,3 +220,39 @@ async def test_shared_sse_encodings_stay_within_their_bounds() -> None:
     assert "x" * 1000 in wire
     assert all(entry[0] is not big for entry in cache._entries.values())
     assert cache._chars == sum(len(entry[1]) for entry in cache._entries.values()) <= 400
+
+
+async def test_resumed_stream_replays_missed_events_with_their_session_seq(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session_stream, "resumable_session_stream_enabled", lambda: True)
+    session_stream._drop_rings()
+    first = _stream_live_events(_ConnectedRequest(), SESSION_ID)  # type: ignore[arg-type]
+    try:
+        assert "session.heartbeat" in await asyncio.wait_for(first.__anext__(), timeout=2.0)
+        ready = await asyncio.wait_for(first.__anext__(), timeout=2.0)
+    finally:
+        await first.aclose()
+    assert ready.startswith("event: session.stream_ready\n")
+    epoch = json.loads(ready.split("data: ", 1)[1])["epoch"]
+    session_stream.publish(SESSION_ID, {"type": "session.heartbeat"})
+
+    second = _stream_live_events(
+        _ConnectedRequest(),  # type: ignore[arg-type]
+        SESSION_ID,
+        resume_epoch=epoch,
+        after_seq=0,
+    )
+    try:
+        frames = [await asyncio.wait_for(second.__anext__(), timeout=2.0) for _ in range(3)]
+    finally:
+        await second.aclose()
+        session_stream._drop_rings()
+    payloads = [json.loads(frame.split("data: ", 1)[1]) for frame in frames]
+    assert "session_seq" not in payloads[0]
+    assert (payloads[1]["type"], payloads[1]["resumed"], payloads[1]["session_seq"]) == (
+        "session.stream_ready",
+        True,
+        1,
+    )
+    assert (payloads[2]["type"], payloads[2]["session_seq"]) == ("session.heartbeat", 1)
