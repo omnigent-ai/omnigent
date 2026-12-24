@@ -216,6 +216,33 @@ async def test_catalog_order_is_stable(db_uri: str, tmp_path: Path) -> None:
     ]
 
 
+async def test_catalog_lists_frame_page_without_a_browser_bundle(
+    db_uri: str, tmp_path: Path
+) -> None:
+    frame_page = replace(_manifest().pages[0], frame_path="/reports/")
+    manifest = replace(_manifest(), entrypoints=ExtensionEntrypoints(), pages=(frame_page,))
+    app = _build_app(
+        db_uri,
+        tmp_path,
+        extension_state=ExtensionPluginState(manifests=(manifest,), load_errors={}),
+    )
+
+    async with _client(app) as client:
+        extension = (await client.get("/v1/extensions")).json()["data"][0]
+
+    assert extension["status"] == "enabled"
+    assert extension["pages"] == [
+        {
+            "id": "acme.review.dashboard",
+            "title": "Review dashboard",
+            "route": "dashboard",
+            "view": "review-dashboard",
+            "frame_path": "/reports/",
+        }
+    ]
+    assert [item["page"] for item in extension["primary_navigation"]] == ["acme.review.dashboard"]
+
+
 async def test_extension_detail_and_unknown_id(catalog_app: FastAPI) -> None:
     async with _client(catalog_app) as client:
         found = await client.get("/v1/extensions/acme.review")

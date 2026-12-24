@@ -62,6 +62,12 @@ def get_manifest() -> ExtensionManifest:
 - Page routes contain exactly one safe segment and are always namespaced.
   A page's `view` reaches its bundle as `context.view`, so one bundle can
   serve several pages.
+- A page's optional `frame_path` (for example `/reports/`) is a plain path on
+  the application's own origin, such as a service behind the same ingress. The
+  host frames that path instead of loading the browser bundle, so an extension
+  whose pages all set it needs no bundle. The framed page is not sandboxed: it
+  runs with the application's origin and the signed-in user's cookies. Set it
+  only for a path you serve and trust.
 - A navigation `icon` is `dashboard`, `panels-top-left`, `puzzle` or `search`;
   any other value shows `puzzle`.
 - The manifest distribution/version must match installed package metadata.
