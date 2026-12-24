@@ -2819,9 +2819,23 @@ def register_core_routes(
                         if role_session
                         else None,
                     )
-            except (Exception, asyncio.CancelledError):
+            except (Exception, asyncio.CancelledError) as exc:
                 if role_session is not None:
                     await _finish_undo(unreturned)
+                elif isinstance(exc, Exception) and activity_reporting.server_activity_observed():
+                    # The request fails, but the session it created stands.
+                    await activity_reporting.report_server_activity(
+                        activity_reporting.SessionCreated(
+                            session_id=resp.id,
+                            http_status=None,
+                            actor_id=user_id,
+                            request=request,
+                            body=body,
+                            response=resp,
+                            conversation=conv,
+                            error=exc,
+                        )
+                    )
                 raise
             finally:
                 # Announce after managed labels are written. Public creates keep their
@@ -2938,10 +2952,24 @@ def register_core_routes(
                         "The role start changed; retry the request", code=ErrorCode.CONFLICT
                     )
                 resp.labels.pop(PROJECT_IDENTITY_PENDING_LABEL_KEY, None)
-        except (Exception, asyncio.CancelledError):
+        except (Exception, asyncio.CancelledError) as exc:
             if role_session is not None:
                 # Undo failed internal creates before a retry can make another session.
                 await _finish_undo(unreturned)
+            elif isinstance(exc, Exception) and activity_reporting.server_activity_observed():
+                # The request fails, but the session it created stands.
+                await activity_reporting.report_server_activity(
+                    activity_reporting.SessionCreated(
+                        session_id=resp.id,
+                        http_status=None,
+                        actor_id=user_id,
+                        request=request,
+                        body=body,
+                        response=resp,
+                        conversation=conv,
+                        error=exc,
+                    )
+                )
             raise
         # Reported once the create stands, after a role start is ready. A role start
         # has no HTTP request or response of its own.
@@ -3319,9 +3347,13 @@ def register_core_routes(
             ):
                 parsed_metadata.labels = {**(parsed_metadata.labels or {}), **foreign}
 
+        # What the create leaves standing once its undo scope ends.
+        standing: CreatedSessionResponse | None = None
+
         async def create_unreported(
             parsed_metadata: SessionCreateMetadata,
         ) -> CreatedSessionResponse:
+            nonlocal standing
             git_branch: str | None = None
             created_worktree_path: str | None = None
             if git_options is not None:
@@ -3466,6 +3498,7 @@ def register_core_routes(
                     user_id,
                     user_authored=True,
                 )
+            standing = result
             _announce_session_added(user_id, result.session_id)
             session_triggers.notify("session.created", result.session_id, occurrence="created")
             # Managed bundle create: provision a sandbox host for the
@@ -3531,10 +3564,11 @@ def register_core_routes(
                 if activity_reporting.server_activity_observed():
                     await activity_reporting.report_server_activity(
                         activity_reporting.BundledSessionCreated(
-                            session_id=None,
+                            session_id=standing.session_id if standing is not None else None,
                             http_status=None,
                             actor_id=user_id,
                             request=request,
+                            result=standing,
                             error=exc,
                         )
                     )

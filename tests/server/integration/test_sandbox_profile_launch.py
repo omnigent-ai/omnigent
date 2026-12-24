@@ -21,6 +21,8 @@ from omnigent.onboarding.sandboxes.profiles import (
     SandboxProfileAccessDenied,
     SandboxProfileContext,
 )
+from omnigent.server import activity_reporting
+from omnigent.server.activity_reporting import BundledSessionCreated, SessionCreated
 from omnigent.server.managed_hosts import is_move_claim
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.server.routes._sessions.orchestration import _run_managed_launch
@@ -43,6 +45,7 @@ from omnigent.server.scheduled.schedule import (
 from omnigent.server.startup_inputs import STARTUP_LABEL
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests._helpers.polling import poll_until_async
+from tests.server._activity_capture import RecordingObserver
 from tests.server.helpers import (
     HostStartInvocation,
     register_test_runner,
@@ -1476,12 +1479,15 @@ async def test_scheduler_profile_database_failure_preserves_owned_session(
     monkeypatch.setattr(
         "omnigent.server.routes.sessions.routes_core._announce_session_added", announce
     )
+    fault = RuntimeError("Profile storage is unavailable")
 
     def unavailable_database(session_id):
         attempted_sessions.append(session_id)
-        raise RuntimeError("Profile storage is unavailable")
+        raise fault
 
     monkeypatch.setattr(env.catalog, "get_session_snapshot", unavailable_database)
+    observer = RecordingObserver()
+    activity_reporting.install_server_activity_observer(observer)
     before = env.persisted()
     async with AsyncClient(
         transport=ASGITransport(app=env.app, raise_app_exceptions=False),
@@ -1506,6 +1512,14 @@ async def test_scheduler_profile_database_failure_preserves_owned_session(
     visible = await env.client.get(f"/v1/sessions/{session_id}")
     assert visible.status_code == 200, visible.text
     assert env.recording.allocations == []
+    # The request failed, but the create stands, so it's reported with its session.
+    (created,) = observer.activities
+    assert type(created) is (SessionCreated if transport == "json" else BundledSessionCreated)
+    assert (created.session_id, created.http_status, created.error) == (session_id, None, fault)
+    if isinstance(created, SessionCreated):
+        assert created.response is not None and created.response.id == session_id
+    else:
+        assert created.result is not None and created.result.session_id == session_id
 
 
 async def test_saved_profile_database_failure_settles_initial_launch(

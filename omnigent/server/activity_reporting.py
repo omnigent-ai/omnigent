@@ -46,7 +46,8 @@ _logger = logging.getLogger(__name__)
 class ServerActivity:
     """One reported operation.
 
-    :param session_id: The session it concerns; ``None`` for a create that failed.
+    :param session_id: The session it concerns; ``None`` for a failed create that left
+        no session.
     :param http_status: The status the server answers with, or ``None`` when the
         operation failed or the report has no response of its own.
     """
@@ -59,11 +60,12 @@ class ServerActivity:
 class SessionCreated(ServerActivity):
     """A JSON ``POST /v1/sessions`` create stands, or it raised *error*.
 
-    A failed create is reported once what it stored is undone. A create that returns
-    an existing session it lost a race to isn't reported, and neither is one undone
-    by a later step of its request. The server's own start of a project role's
-    session runs this create with no HTTP request or response, so it has no
-    *request* and an ``http_status`` of ``None``.
+    A create that fails before its session stands is reported once what it stored is
+    undone. One that fails after its session stands, such as while launching it, is
+    reported with that session. A create that returns an existing session it lost a
+    race to isn't reported, and neither is one undone by a later step of its request.
+    The server's own start of a project role's session runs this create with no HTTP
+    request or response, so it has no *request* and an ``http_status`` of ``None``.
 
     :param actor_id: The authenticated user, or ``None`` with auth off.
     :param request: The create request; ``None`` for a role session's start.
@@ -85,9 +87,12 @@ class SessionCreated(ServerActivity):
 class BundledSessionCreated(ServerActivity):
     """A multipart create that uploads its agent finished, or raised *error*.
 
+    One that fails once its session stands, such as while launching it, is reported
+    with that session.
+
     :param actor_id: The authenticated user, or ``None`` with auth off.
     :param request: The create request.
-    :param result: The create's response, when it succeeded.
+    :param result: The create's response, once its session stands.
     :param error: The exception the create raised, when it failed.
     """
 

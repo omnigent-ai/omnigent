@@ -406,6 +406,28 @@ async def test_a_role_start_reports_its_session_with_no_http_request(
     assert created.error is None
 
 
+async def test_a_role_start_undone_by_a_later_step_reports_nothing(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A role's session is undone when a step after its create fails, so nothing stands.
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    granted: list[str] = []
+
+    async def unavailable(_state: Any, _permissions: Any, session_id: str, **_: Any) -> None:
+        granted.append(session_id)
+        raise OmnigentError("permission store unavailable", code=ErrorCode.INTERNAL_ERROR)
+
+    monkeypatch.setattr(routes_core, "_grant_default_public", unavailable)
+    observer = _observe(RecordingObserver())
+
+    started = await _start(client, project_id, identity_id)
+
+    assert started.status_code == 500, started.text
+    assert len(granted) == 1
+    assert observer.of(SessionCreated) == []
+
+
 # -- model changes --------------------------------------------------------------------
 
 
