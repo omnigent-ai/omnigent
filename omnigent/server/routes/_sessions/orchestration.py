@@ -16933,6 +16933,7 @@ async def _create_session_from_existing_agent(
         request=request,
         # So the creator reads back the mute they created the session with.
         viewer_id=user_id,
+        agent=agent,
     )
     return response, conv, body
 
@@ -18946,6 +18947,7 @@ async def _get_session_snapshot(
         getattr(request.app.state, "permission_store", None) if request is not None else None
     )
 
+    @shared_read_scope()
     def _read_overlays() -> tuple[
         dict[str, SessionLiveness] | None,
         dict[str, Any],

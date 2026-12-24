@@ -294,6 +294,19 @@ class PermissionStore(ABC):
         """
         ...
 
+    def ensure_user_and_grant(
+        self, user_id: str, conversation_id: str, level: int
+    ) -> SessionPermission:
+        """Ensure *user_id* exists, then grant it *level* on *conversation_id*.
+
+        :param user_id: The grantee, e.g. ``"alice@example.com"``.
+        :param conversation_id: The session to grant, e.g. ``"conv_abc123"``.
+        :param level: Numeric permission level.
+        :returns: The resulting :class:`SessionPermission`.
+        """
+        self.ensure_user(user_id)
+        return self.grant(user_id, conversation_id, level)
+
     @abstractmethod
     def ensure_user(self, user_id: str, *, is_admin: bool = False) -> None:
         """Upsert a user row (insert if not exists).

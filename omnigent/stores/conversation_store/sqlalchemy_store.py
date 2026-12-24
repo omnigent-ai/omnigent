@@ -2044,12 +2044,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                     _upsert_prepared_labels(ap_sess, new_id, creation_labels, now)
                 return row, creation_labels
 
-            row, creation_labels = run_write_transaction(
-                self._conv_session_immediate,
-                "insert_conversation",
-                insert_conversation,
-            )
-
             def insert_metadata(meta_sess: Session) -> SqlConversationMetadata:
                 lock_host_for_binding(meta_sess, host_id)
                 previous = (
@@ -2082,6 +2076,26 @@ class SqlAlchemyConversationStore(ConversationStore):
                 meta_sess.add(meta)
                 return meta
 
+            if self._conv_engine is self._engine:
+
+                def insert_conversation_and_metadata(
+                    session: Session,
+                ) -> tuple[SqlConversation, dict[str, str], SqlConversationMetadata]:
+                    inserted, inserted_labels = insert_conversation(session)
+                    return inserted, inserted_labels, insert_metadata(session)
+
+                row, creation_labels, meta = run_write_transaction(
+                    self._session_immediate,
+                    "insert_conversation",
+                    insert_conversation_and_metadata,
+                )
+                return _to_conversation(row, meta, creation_labels)
+
+            row, creation_labels = run_write_transaction(
+                self._conv_session_immediate,
+                "insert_conversation",
+                insert_conversation,
+            )
             try:
                 meta = run_write_transaction(
                     self._session_immediate,
@@ -10749,15 +10763,19 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 .distinct()
             ).all()
-            hosts = session.scalars(
-                select(SqlHost)
-                .where(
-                    SqlHost.workspace_id == current_workspace_id(),
-                    SqlHost.host_id.in_(host_ids),
-                )
-                .order_by(SqlHost.host_id)
-                .with_for_update()
-            ).all()
+            hosts = (
+                session.scalars(
+                    select(SqlHost)
+                    .where(
+                        SqlHost.workspace_id == current_workspace_id(),
+                        SqlHost.host_id.in_(host_ids),
+                    )
+                    .order_by(SqlHost.host_id)
+                    .with_for_update()
+                ).all()
+                if host_ids
+                else []
+            )
             role_ids = [deleted_id for deleted_id in batch_ids if deleted_id in deleted_labels]
             projects = (
                 dict(
@@ -10861,22 +10879,50 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
                 )
 
-        def delete_all() -> list[DeletedConversation] | None:
-            ap_result = run_write_transaction(
-                self._conv_session_immediate,
-                "delete_conversation_rows",
-                delete_ap,
+        def delete_in_one_transaction(
+            session: Session,
+        ) -> tuple[
+            tuple[list[str], dict[str, str], dict[str, dict[str, str]]] | None,
+            list[DeletedConversation] | None,
+            bool,
+        ]:
+            ap_result = delete_ap(session)
+            if ap_result is None or len(ap_result[0]) > _DELETE_METADATA_BATCH_SIZE:
+                return ap_result, None, False
+            subtree_ids, retained_tasks, deleted_labels = ap_result
+            deleted = delete_metadata(session, tuple(subtree_ids), retained_tasks, deleted_labels)
+            delete_journal_heads(session, subtree_ids)
+            journal_left = (
+                delete_journal_entries_batch(session, subtree_ids) == JOURNAL_DELETE_BATCH
             )
+            return ap_result, deleted, journal_left
+
+        def delete_all() -> list[DeletedConversation] | None:
+            if self._conv_engine is self._engine:
+                ap_result, deleted, journal_left = run_write_transaction(
+                    self._session_immediate,
+                    "delete_conversation_rows",
+                    delete_in_one_transaction,
+                )
+            else:
+                ap_result = run_write_transaction(
+                    self._conv_session_immediate,
+                    "delete_conversation_rows",
+                    delete_ap,
+                )
+                deleted, journal_left = None, False
             if ap_result is None:
                 return None
             subtree_ids, retained_tasks, deleted_labels = ap_result
             # Batches that committed before a failure still notify their hooks.
-            deleted_conversations: list[DeletedConversation] = []
+            deleted_conversations: list[DeletedConversation] = deleted or []
             try:
-                cleanup_metadata(
-                    subtree_ids, retained_tasks, deleted_labels, deleted_conversations
-                )
-                self._delete_session_journals(subtree_ids)
+                if deleted is None:
+                    cleanup_metadata(
+                        subtree_ids, retained_tasks, deleted_labels, deleted_conversations
+                    )
+                if deleted is None or journal_left:
+                    self._delete_session_journals(subtree_ids)
             except SQLAlchemyError:
                 _logger.exception(
                     "Deleted conversation %s but failed to clean up its remaining rows",

@@ -748,9 +748,28 @@ class SqlAlchemyPermissionStore(PermissionStore):
         ensure_minimum: bool = False,
     ) -> SessionPermission:
         """Upsert a permission grant. See base class for contract."""
+        return self._grant(user_id, conversation_id, level, ensure_minimum=ensure_minimum)
 
+    def ensure_user_and_grant(
+        self, user_id: str, conversation_id: str, level: int
+    ) -> SessionPermission:
+        """Upsert the user row and the grant in one transaction. See base class."""
+        return self._grant(user_id, conversation_id, level, ensure_user=True)
+
+    def _grant(
+        self,
+        user_id: str,
+        conversation_id: str,
+        level: int,
+        *,
+        ensure_minimum: bool = False,
+        ensure_user: bool = False,
+    ) -> SessionPermission:
         def write(session: Session) -> int:
-            require_active_account(session, user_id)
+            if ensure_user:
+                self._write_user(session, user_id, is_admin=False)
+            else:
+                require_active_account(session, user_id)
             dialect = self._engine.dialect.name
             session.execute(
                 _upsert_grant(
@@ -1054,33 +1073,35 @@ class SqlAlchemyPermissionStore(PermissionStore):
     def ensure_user(self, user_id: str, *, is_admin: bool = False) -> None:
         """Upsert a user row. See base class for contract."""
 
-        def write(session: Session) -> None:
-            require_active_account(session, user_id)
-            dialect = self._engine.dialect.name
-            values = {"id": user_id, "is_admin": is_admin}
-            stmt: Insert
-            if dialect == "sqlite":
-                stmt = (
-                    sqlite_insert(SqlUser)
-                    .values(**values)
-                    .on_conflict_do_nothing(index_elements=["workspace_id", "id"])
-                )
-            elif dialect == "mysql":
-                # ON DUPLICATE KEY UPDATE with a no-op to silently skip conflicts.
-                stmt = (
-                    mysql_insert(SqlUser)
-                    .values(**values)
-                    .on_duplicate_key_update(id=literal(user_id))
-                )
-            else:
-                stmt = (
-                    pg_insert(SqlUser)
-                    .values(**values)
-                    .on_conflict_do_nothing(index_elements=["workspace_id", "id"])
-                )
-            session.execute(stmt)
+        run_write_transaction(
+            self._session_immediate,
+            "ensure_user",
+            lambda session: self._write_user(session, user_id, is_admin=is_admin),
+        )
 
-        run_write_transaction(self._session_immediate, "ensure_user", write)
+    def _write_user(self, session: Session, user_id: str, *, is_admin: bool) -> None:
+        require_active_account(session, user_id)
+        dialect = self._engine.dialect.name
+        values = {"id": user_id, "is_admin": is_admin}
+        stmt: Insert
+        if dialect == "sqlite":
+            stmt = (
+                sqlite_insert(SqlUser)
+                .values(**values)
+                .on_conflict_do_nothing(index_elements=["workspace_id", "id"])
+            )
+        elif dialect == "mysql":
+            # ON DUPLICATE KEY UPDATE with a no-op to silently skip conflicts.
+            stmt = (
+                mysql_insert(SqlUser).values(**values).on_duplicate_key_update(id=literal(user_id))
+            )
+        else:
+            stmt = (
+                pg_insert(SqlUser)
+                .values(**values)
+                .on_conflict_do_nothing(index_elements=["workspace_id", "id"])
+            )
+        session.execute(stmt)
 
     def get_user(self, user_id: str) -> Account | None:
         """Read the target identity without creating it. See base class."""

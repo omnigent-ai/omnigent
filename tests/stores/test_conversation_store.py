@@ -15,7 +15,7 @@ from typing import Any, Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
-from sqlalchemy import bindparam, event, text
+from sqlalchemy import bindparam, create_engine, event, text
 from sqlalchemy.dialects import mysql, postgresql, sqlite
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session
@@ -6504,8 +6504,13 @@ async def test_existing_external_session_ids_skips_a_metadata_row_whose_conversa
         def __call__(self, query_name: str):
             raise OperationalError(query_name, {}, RuntimeError("metadata cleanup failed"))
 
-    with patch.object(conversation_store, "_session_immediate", _CleanupFails()):
+    split_engine = create_engine(conversation_store._engine.url)
+    with (
+        patch.object(conversation_store, "_conv_engine", split_engine),
+        patch.object(conversation_store, "_session_immediate", _CleanupFails()),
+    ):
         assert await conversation_store.delete_conversation(conv.id) is True
+    split_engine.dispose()
     assert conversation_store.get_conversation(conv.id) is None
     assert conversation_store.existing_external_session_ids(["orphaned"]) == set()
 

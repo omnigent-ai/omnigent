@@ -34,6 +34,7 @@ from omnigent.db.utils import (
     now_epoch,
     run_write_transaction,
     schema_options,
+    shared_read_scope,
 )
 from omnigent.entities import Agent, PagedList
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
@@ -304,6 +305,7 @@ class SqlAlchemyAgentStore(AgentStore):
         """Read the deferred project reference after the Factory gate."""
         return self._get_agent(agent_id, include_project=True)
 
+    @shared_read_scope()
     def _get_agent(self, agent_id: str, *, include_project: bool) -> Agent | None:
         from sqlalchemy.orm import undefer
 

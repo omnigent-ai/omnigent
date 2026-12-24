@@ -28,6 +28,7 @@ from starlette.datastructures import Headers
 from starlette.types import Message, Receive, Scope, Send
 
 from omnigent.cli_invocation import cli_invocation
+from omnigent.db.utils import shared_read_scope
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import (
     add_audit_attrs,
@@ -393,7 +394,7 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import Host, host_is_live
-from omnigent.stores.permission_store import PermissionStore
+from omnigent.stores.permission_store import PermissionStore, SessionPermission
 from omnigent.stores.session_pull_request_store import UnreadablePullRequestsError
 from omnigent.telemetry import emit as _tel_emit
 from omnigent.telemetry.anon import anon_user_id as _tel_anon_user_id
@@ -5649,21 +5650,31 @@ def register_events_routes(
             worktree cleanup cannot run.
         """
         user_id = _require_user(request, auth_provider)
-        if permission_store is not None and user_id is not None:
-            is_admin = await asyncio.to_thread(permission_store.is_admin, user_id)
-            if not effective_admin(is_admin):
-                grant = await asyncio.to_thread(permission_store.get, user_id, session_id)
+
+        @shared_read_scope()
+        def read_delete_target() -> tuple[bool, SessionPermission | None, Conversation | None]:
+            grant = None
+            if (
+                permission_store is not None
+                and user_id is not None
+                and not effective_admin(permission_store.is_admin(user_id))
+            ):
+                grant = permission_store.get(user_id, session_id)
                 if grant is None or grant.level < LEVEL_OWNER:
-                    if grant is not None:
-                        raise OmnigentError(
-                            "Only the session owner can delete this session",
-                            code=ErrorCode.FORBIDDEN,
-                        )
-                    raise OmnigentError(
-                        "Conversation not found",
-                        code=ErrorCode.NOT_FOUND,
-                    )
-        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                    return True, grant, None
+            return False, grant, conversation_store.get_conversation(session_id)
+
+        refused, grant, conv = await asyncio.to_thread(read_delete_target)
+        if refused:
+            if grant is not None:
+                raise OmnigentError(
+                    "Only the session owner can delete this session",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            raise OmnigentError(
+                "Conversation not found",
+                code=ErrorCode.NOT_FOUND,
+            )
         if conv is None:
             raise _session_not_found()
         if agent_scope_enabled(request):

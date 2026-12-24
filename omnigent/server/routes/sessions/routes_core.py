@@ -2711,11 +2711,9 @@ def register_core_routes(
                 # sees the grant.
                 if permission_store is not None and user_id is not None:
                     # Joined, so a create undone after a cancellation deletes the grant too.
-                    with creation_stage("create_identity_ms"):
-                        await to_thread_joined(permission_store.ensure_user, user_id)
                     with creation_stage("create_acl_ms"):
                         grant = await to_thread_joined(
-                            permission_store.grant,
+                            permission_store.ensure_user_and_grant,
                             user_id,
                             resp.id,
                             LEVEL_OWNER,
@@ -3405,11 +3403,12 @@ def register_core_routes(
                 # caller. Push to the caller's other open tabs, too.
                 if permission_store is not None and user_id is not None:
                     # Joined, so a create undone after a cancellation deletes the grant too.
-                    with creation_stage("create_identity_ms"):
-                        await to_thread_joined(permission_store.ensure_user, user_id)
                     with creation_stage("create_acl_ms"):
                         await to_thread_joined(
-                            permission_store.grant, user_id, result.session_id, LEVEL_OWNER
+                            permission_store.ensure_user_and_grant,
+                            user_id,
+                            result.session_id,
+                            LEVEL_OWNER,
                         )
                 await _accept_initial_input(
                     request,
