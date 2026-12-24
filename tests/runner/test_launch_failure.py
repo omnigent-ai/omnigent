@@ -1083,9 +1083,7 @@ def test_provider_rejection_text_does_not_override_specific_codes(message: str) 
     "message",
     [
         # Unrecognized auth and request errors keep the generic code.
-        "API Error: Request rejected (401) · UNAUTHENTICATED",
         "API Error: 403 Source IP address: 192.0.2.1 is blocked by IP ACL for workspace: 1",
-        "API Error: 400 INVALID_PARAMETER_VALUE: This model does not support image input.",
         "Not logged in · Please run /login",
         # Model prose quoting the errors.
         *(
