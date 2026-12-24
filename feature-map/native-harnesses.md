@@ -136,6 +136,21 @@ implements them separately, so a fix for one harness does not reach the others.
   the harness declares it. The web picker should offer what the CLI offers.
 - `smart-routing`: Pi applies the chosen route before inference from the
   composer or native terminal; a tool turn and follow-up retain history.
+- `genie-permission-modes`: a `genie` session starts in the mode New Chat
+  picked (Ask for approval, Approve for me, or Full Access; see
+  [composer](composer.md)), and Genie's own sandbox enforces it. Approve for me
+  lets Genie's reviewer decide; without one the user is asked, and an
+  automation refuses instead of waiting. An automation set to Ask for approval
+  still waits for its owner, as can Full Access under an admin policy that
+  forces approval. Sessions an agent or an automation
+  starts ask, except that an automation with no saved mode uses Approve for me.
+  The host's Genie admin policy (`/etc/genie/requirements.toml`) still bounds
+  the mode at session start. Genie's command, file-change and question cards
+  name Genie, not Codex.
+  Coverage: `tests/inner/test_genie_executor.py` (thread settings, admin policy,
+  reviewer fallback), `tests/server/scheduled/test_fire.py` (automation defaults),
+  and `web/src/shell/NewChatDialog.test.tsx` (the picker). Drive it live in a
+  lane with Genie 0.6.0 against the mock workspace.
 - `approvals`: tool calls the harness gates show an approval card in chat, and
   the answer reaches the harness. Shared relay calls exclude their own human
   approval waits from the five-minute execution budget. A pending approval
@@ -154,13 +169,25 @@ implements them separately, so a fix for one harness does not reach the others.
   to `prompt`; it reads memory without a card but asks before `memory_write`.
   `sys_scheduled_task_delete` and `sys_session_update` keep the harness's prompt,
   since they can delete another automation or archive another session. In a
-  session a person started in auto or in a mode that skips approval, the
-  scheduled-task review allows some changes without asking (see
-  `docs/AUTOMATIONS.md`).
+  person-started automatic or full-access session, including Claude SDK with
+  a verified live worker, routine edits and continuations in another owned
+  session in the same project can proceed without a second prompt. Target
+  permissions and administrator policies still apply (see
+  [Automations](../docs/AUTOMATIONS.md)). Pi has no approval prompts of its
+  own. In Omnigent's `ask` mode (`--omnigent-approval=ask`, where Factory roles
+  on Pi start; see
+  `project-create-run-on` in [sessions](sessions.md)), the server asks before
+  Pi's own tools except reads and `manage_todo_list`, and before
+  `sys_terminal_launch`, `sys_terminal_send`, `sys_session_create` and filing on
+  another board. In this mode Pi also keeps the scheduled-task review.
 - `questions`: Claude's questions show an answer form in chat. An answer
   submitted during a brief Omnigent outage still reaches Claude. If the web
   question can't be shown or its wait expires, Claude receives a request to
   ask in chat text.
+- `parent-questions`: the live default-off `child_questions_to_parent` flag lets
+  Claude native and Codex native children send `child_question` for a direct
+  parent's `sys_session_answer_question` answer within 60 seconds. Claude SDK
+  shares this flow; pass-up, expiry or failed delivery preserves the human card.
 - `devin-questions`: Devin's native question picker appears in Chat and Inbox;
   selected options and custom answers return to the running tool.
 - `resume`: resume a previous conversation from the CLI (`--resume`, or a bare
@@ -239,6 +266,25 @@ implements them separately, so a fix for one harness does not reach the others.
   session's pane is neither rewound nor stopped: it keeps the full
   conversation, a message sent there resumes it, and otherwise it closes on
   idle reap. Unlike a native `/clear`, the terminal does not move to the new session.
+- `claude-terminal-rewind`: Claude Code's own `/rewind` run in the terminal
+  (Restore conversation) opens a fork of the session up to the last kept
+  reply, moves the terminal to it, and sends chat viewers there with a notice on
+  the old session, which keeps the full conversation. Claude writes nothing to
+  its transcript when it rewinds, and the pane's dialog and restored draft are
+  not trusted (a cancelled dialog looks the same), so the chat follows one
+  prompt later: when the next prompt continues from an earlier record. A rewind
+  to before the first prompt continues in an empty fork of the same session,
+  shared as it is. Rewinding only the code or summarizing is not a rewind. Needs
+  the server feature `terminal_rewind_continuation`; off, or on an older server,
+  a rewind is left as it was. If the terminal transfer's result is lost, or a
+  repeated rewind finds the terminal already moved, the session stops forwarding
+  and logs an error until someone checks which fork owns the terminal; another
+  rewind does not clear it, and a runner restart forwards again, so check the
+  newest fork first. To drive it: in the session's Terminal run `/rewind`, pick a
+  message, choose Restore conversation and confirm, then send the next prompt.
+  Check that the chat moves to a new session holding history up to that point and
+  the new prompt, and that the old session shows a notice linking to it. Cancelling
+  the dialog instead must leave the chat where it is.
 - `idle-reap`: a finished native pane left alone past the idle window closes
   with its forwarder, helper server and tool relay; the next message brings it
   back with the conversation. Kimi is exempt; live work and open prompts stay.
@@ -389,7 +435,11 @@ and
 Real-provider history compatibility requires a separate live check.
 
 **CLI:** run `omnigent <name>` from the matrix below; add `--resume` with or
-without a session ID to resume.
+without a session ID to resume. `omnigent claude` and `omnigent codex` accept
+`--project NAME` to file the new session in that project when it is created,
+creating the project if none has that name; the launch directory stays the
+workspace. It cannot be combined with `--resume` or the deprecated `--session`,
+and it needs server 0.22.0 or later; an older server stops the launch before any write.
 
 **Picker visibility:** open Settings → Appearance → **Show in agent pickers**.
 The row summarizes what is shown ("Showing 15 of 17. Hidden: …"). Press
@@ -417,7 +467,9 @@ without opening its session. Antigravity's Chat and Inbox cards both offer
 the advertised session and saved-rule choices. A closed sub-agent's or a
 Claude Code sub-agent's pending approval stays visible without answer
 controls in its own chat, on Cmd/Ctrl+Enter, and, with
-`OMNIGENT_FEATURES=inbox_subagent_read_only`, in Inbox.
+`OMNIGENT_FEATURES=inbox_subagent_read_only`, in Inbox. In those sessions a
+failed turn's error shows no **Retry** or **Resume session**, and a code block
+offers no **Run in a new shell**.
 
 **Devin questions:** start Devin from the CLI or the new-session picker and ask
 it to use `ask_user_question` with selectable options. Answer in Chat or open Inbox
@@ -1677,7 +1729,7 @@ accounting is covered by `tests/runtime/test_tool_call_deadline.py`.
 
 For a human check in an isolated instance, use a native session in Chat, in a mode
 that asks for approval (in a session you started, automatic modes, modes that skip
-approval and Pi create it unreviewed), to ask
+approval and Pi outside Omnigent's `ask` mode create it unreviewed), to ask
 for an automation named "Approval deadline check" with harmless instructions
 and a first run well after the test. Leave its create approval pending for
 more than five minutes:

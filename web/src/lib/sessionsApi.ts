@@ -170,6 +170,12 @@ interface SessionResponseWire {
    * Absent otherwise.
    */
   background_agents?: BackgroundTaskInfo[] | null;
+  /**
+   * The turn has ended while the session waits on background work, such as
+   * sub-agents or workers it started; `status` still reads ``"running"``.
+   * Absent on older servers.
+   */
+  waiting?: boolean;
   created_at: number;
   /** Unix seconds of the last persisted change; absent on older servers. */
   updated_at?: number | null;
@@ -367,15 +373,15 @@ function pendingInputsFromWire(wire: PendingInputWire[] | undefined): PendingInp
 
 /**
  * The snapshot's status as the live stream would report it. The server keeps
- * a claude-native background-agent wait at ``"running"`` so released headless
- * clients keep polling, and names the agents beside it.
+ * a waiting turn at ``"running"`` so released headless clients keep polling,
+ * and marks it with ``waiting`` (and a claude-native wait's agents) beside it.
  */
 function snapshotStatus(wire: SessionResponseWire): SessionStatus {
   const waitingOnAgents =
-    wire.status === "running" &&
-    Array.isArray(wire.background_agents) &&
-    wire.background_agents.length > 0;
-  return waitingOnAgents ? "waiting" : wire.status;
+    Array.isArray(wire.background_agents) && wire.background_agents.length > 0;
+  return wire.status === "running" && (wire.waiting === true || waitingOnAgents)
+    ? "waiting"
+    : wire.status;
 }
 
 function sessionFromWire(wire: SessionResponseWire): Session {
@@ -1515,12 +1521,16 @@ export async function rewindSession(
  * branch may belong to a previous host and must not be required to send.
  *
  * @param sourceId - The parent conversation to fork, e.g. "conv_abc123".
+ * @param settings - Model and effort picks for the side chat's first turn.
+ * @param options.upToResponseId - Copy the parent's transcript only up to and including
+ *   this response, e.g. "resp_abc123"; omitted, the whole transcript is copied.
  * @returns The new side-chat session id.
  * @throws Error when the source is disconnected or the fork / runner launch fails.
  */
 export async function createSideChat(
   sourceId: string,
   settings?: SideChatModelSettings,
+  options: { upToResponseId?: string } = {},
 ): Promise<{ childSessionId: string }> {
   let source = await getSession(sourceId);
   if (
@@ -1541,6 +1551,7 @@ export async function createSideChat(
     title: "Side chat",
     sideChat: true,
     config: settings,
+    upToResponseId: options.upToResponseId,
   });
   if (runnerId) {
     await updateSession(fork.id, { runnerId });
@@ -1648,12 +1659,28 @@ export async function launchRunner(
  */
 export async function launchManagedHost(
   sessionId: string,
-  sandbox: { provider: string | null; workspace: string | null; hostId?: string },
+  sandbox: {
+    provider: string | null;
+    workspace: string | null;
+    hostId?: string;
+    profileId?: string;
+    profileRevision?: string;
+  },
 ): Promise<Session> {
-  const body: { sandbox_provider?: string; workspace?: string; host_id?: string } = {};
+  const body: {
+    sandbox_provider?: string;
+    workspace?: string;
+    host_id?: string;
+    sandbox_profile_id?: string;
+    sandbox_profile_revision?: string;
+  } = {};
   if (sandbox.provider !== null) body.sandbox_provider = sandbox.provider;
   if (sandbox.workspace !== null) body.workspace = sandbox.workspace;
   if (sandbox.hostId !== undefined) body.host_id = sandbox.hostId;
+  if (sandbox.profileId !== undefined) body.sandbox_profile_id = sandbox.profileId;
+  if (sandbox.profileRevision !== undefined) {
+    body.sandbox_profile_revision = sandbox.profileRevision;
+  }
   const res = await authenticatedFetch(
     `/v1/sessions/${encodeURIComponent(sessionId)}/managed-host`,
     {

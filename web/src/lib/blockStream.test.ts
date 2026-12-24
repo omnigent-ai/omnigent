@@ -1511,6 +1511,28 @@ describe("BlockStream — terminal lifecycles", () => {
     });
   });
 
+  it("a refused Claude message keeps its specific headline, not the generic agent one", () => {
+    const failure = parseEvent("response.failed", {
+      source: "harness",
+      response: {
+        status: "failed",
+        model: "claude-native-ui",
+        error: {
+          code: "claude_prompt_pending",
+          message: "Answer the pending Claude question or permission request before sending.",
+        },
+      },
+    });
+    expect(failure).not.toBeNull();
+    const blocks = reduce([
+      { type: "response_created", response: makeResponse({ model: "claude-native-ui" }) },
+      failure!,
+    ]);
+    const error = blocks.find((block) => block.type === "error");
+    expect(error).toMatchObject({ code: "claude_prompt_pending", source: "harness" });
+    expect(error?.title).toBeUndefined();
+  });
+
   it("failure without error does not emit ErrorBlock", () => {
     const blocks = reduce([
       { type: "response_created", response: makeResponse() },
@@ -1975,6 +1997,21 @@ describe("BlockStream — interrupt (Stop) finalizes in-flight content", () => {
     expect(dones).toHaveLength(1);
     expect(dones[0]!.fullText).toBe("LeBron is a basketball player");
     expect(dones[0]!.ctx.responseId).toBe("resp_1");
+  });
+
+  it("leaves the newer turn's live text open for a stop that names an older turn", () => {
+    const blocks = reduce([
+      {
+        type: "response_in_progress",
+        response: makeResponse({ responseId: "resp_2", status: "in_progress" }),
+      },
+      { type: "text_delta", delta: "answer B" },
+      { type: "session_interrupted", requestedAt: 0, responseId: "resp_1" },
+      { type: "text_delta", delta: " continues" },
+      { type: "response_completed", response: makeResponse({ responseId: "resp_2" }) },
+    ]);
+    const dones = blocks.filter((b): b is TextDone => b.type === "text_done");
+    expect(dones.map((d) => d.fullText)).toEqual(["answer B continues"]);
   });
 
   it("seals the interrupted turn BEFORE the next turn's content begins", () => {
