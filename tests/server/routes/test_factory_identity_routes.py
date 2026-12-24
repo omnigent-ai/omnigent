@@ -1623,8 +1623,8 @@ async def test_listing_roles_reads_agents_once(
     assert len([statement for statement in captured if "FROM agents" in statement]) == 1
     assert not any("conversations.agent_id =" in sql for sql in captured)
     assert all(role["effective_harness"] == "claude-native" for role in roles)
-    # Starting the copies leaves the Lead's project agent cold.
-    assert lead["effective_harness"] == (None if own_copies else "claude-native")
+    # The Lead follows the same project default as the roles.
+    assert lead["effective_harness"] == "claude-native"
 
 
 async def test_only_the_owner_and_the_owners_agents_see_owner_only_settings(
