@@ -416,7 +416,10 @@ class ExecutorAdapter(HarnessApp):
                 log_input_event(
                     _logger, "native_input_execution_started", session_id=turn_session_id
                 )
-                if ctx.cancelled.is_set() and executor.resumes_after_interrupt():
+                if ctx.cancelled.is_set() and (
+                    executor.resumes_after_interrupt()
+                    or executor.interrupt_requires_confirmation()
+                ):
                     # Its interrupt arrived before this turn began, so nothing waited for it.
                     log_input_event(
                         _logger,
@@ -436,6 +439,8 @@ class ExecutorAdapter(HarnessApp):
                     )
 
                 response_text: str | None = None
+                # No await separates the cancellation check above from the executor's start.
+                ctx.execution_started = True
                 turn_events = executor.run_turn(
                     messages=messages,
                     tools=tools,
@@ -752,7 +757,9 @@ class ExecutorAdapter(HarnessApp):
             if outcome is InterruptOutcome.FAILED:
                 return Response(status_code=503)
             if outcome is InterruptOutcome.ALREADY_FINISHED:
-                return Response(status_code=200)
+                # The executor cannot see an accepted turn that has not reached it yet.
+                stopped = await self._cancel_unstarted_turns()
+                return Response(status_code=204 if stopped else 200)
             if not self._in_flight:
                 return Response(status_code=204)
             return await super()._handle_interrupt_event()
@@ -783,6 +790,22 @@ class ExecutorAdapter(HarnessApp):
             )
             self._abandon_executor(executor, interrupt)
         return response
+
+    async def _cancel_unstarted_turns(self) -> bool:
+        """Cancel accepted turns that have not reached the executor, so none is delivered.
+
+        A finished turn that is still unwinding keeps its natural outcome.
+
+        :returns: Whether any turn was cancelled.
+        """
+        unstarted = [ctx for ctx in self._in_flight.values() if not ctx.execution_started]
+        for ctx in unstarted:
+            ctx.cancelled.set()
+            ctx._cancel_pending()
+        async with self._lock:
+            if self._active_turn_ctx in unstarted:
+                self._active_turn_ctx = None
+        return bool(unstarted)
 
     async def _prepare_turn_retry(self) -> bool:
         """Wait for confirmed teardown without cancelling the background reap."""

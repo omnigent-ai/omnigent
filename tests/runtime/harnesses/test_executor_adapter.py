@@ -3745,28 +3745,49 @@ async def test_interrupt_response_requires_confirmed_executor_stop(
 
 
 @pytest.mark.asyncio
-async def test_confirmed_already_finished_turn_is_not_cancelled() -> None:
-    """Natural completion reaches the runner without cancelling the turn context."""
+async def test_confirmed_idle_cancels_only_turns_that_have_not_started() -> None:
+    """A finished turn keeps its outcome; an accepted input behind it is never delivered."""
     import asyncio as _aio
 
     from omnigent.inner.executor import InterruptOutcome
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
     from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
 
     class _FinishedStop(_ConfirmedStopExecutor):
+        delivered = False
+
         async def interrupt_session_outcome(self, session_key: str) -> InterruptOutcome:
             return InterruptOutcome.ALREADY_FINISHED
+
+        async def run_turn(self, messages, tools, system_prompt, config=None):
+            self.delivered = True
+            yield TurnComplete(response=None)
+
+    def _context(response_id: str) -> TurnContext:
+        return TurnContext(
+            response_id=response_id, event_queue=_aio.Queue(), cancelled=_aio.Event()
+        )
 
     executor = _FinishedStop(True)
     adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk")
     adapter._executor = executor
-    ctx = TurnContext(response_id="resp_1", event_queue=_aio.Queue(), cancelled=_aio.Event())
-    adapter._in_flight["resp_1"] = ctx
+    finished, accepted = _context("resp_1"), _context("resp_2")
+    finished.execution_started = True
+    adapter._in_flight["resp_1"] = finished
 
-    response = await adapter._handle_interrupt_event()
+    assert (await adapter._handle_interrupt_event()).status_code == 200
+    assert not finished.cancelled.is_set()
 
-    assert response.status_code == 200
-    assert not ctx.cancelled.is_set()
+    adapter._in_flight["resp_2"] = accepted
+    adapter._active_turn_ctx = accepted
+    assert (await adapter._handle_interrupt_event()).status_code == 204
+    assert not finished.cancelled.is_set()
+    assert accepted.cancelled.is_set()
+    assert adapter._active_turn_ctx is None
+
+    await adapter.run_turn(CreateResponseRequest(model="agent", input="next"), accepted)
+    assert not executor.delivered
 
 
 @pytest.mark.asyncio
