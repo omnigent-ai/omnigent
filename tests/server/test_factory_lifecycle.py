@@ -906,7 +906,8 @@ async def test_role_continuations_detach_only_deleted_identities(
     if identity_state == "deleted_identity":
         assert identities.delete_identity(project_id, identity.id, actor_user_id=None)
     elif identity_state == "deleted_project":
-        cleaned = await client.post(f"/v1/projects/{project_id}/sessions:cleanup")
+        async with install_live_runner(app, monkeypatch):
+            cleaned = await client.post(f"/v1/projects/{project_id}/sessions:cleanup")
         assert cleaned.status_code == 200 and cleaned.json() == {"remaining": False}, cleaned.text
         deleted = await client.delete(f"/v1/projects/{project_id}")
         assert deleted.status_code == 200, deleted.text
