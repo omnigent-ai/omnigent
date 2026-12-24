@@ -241,7 +241,9 @@ def test_inbound_codex_transfer_starts_a_relay_the_hook_then_uses(monkeypatch, t
             relays = []
 
             # Start the real relay without the runner app.
-            async def start_relay(session_id, *, explicit_bridge_dir, await_notify):  # type: ignore[no-untyped-def]
+            async def start_relay(
+                session_id, *, explicit_bridge_dir, await_notify, bridge_owner_session_ids=None
+            ):  # type: ignore[no-untyped-def]
                 relays.append(
                     claude_bridge.start_tool_relay(
                         bridge_dir=explicit_bridge_dir,
@@ -683,7 +685,9 @@ def test_inbound_claude_transfer_starts_a_relay_the_helper_then_uses(
 
         # Stands in for the runner's relay starter: its first start fails to advertise, as a
         # failed early start does, and a later one succeeds.
-        async def start_relay(session_id, *, explicit_bridge_dir, await_notify):  # type: ignore[no-untyped-def]
+        async def start_relay(
+            session_id, *, explicit_bridge_dir, await_notify, bridge_owner_session_ids=None
+        ):  # type: ignore[no-untyped-def]
             attempts.append(session_id)
             if len(attempts) == 1:
                 return
@@ -723,7 +727,9 @@ def test_inbound_claude_transfer_retries_after_a_start_that_raises(
     _set_active(bridge_dir, CURRENT)
     attempts: list[str] = []
 
-    async def start_relay(session_id, *, explicit_bridge_dir, await_notify):  # type: ignore[no-untyped-def]
+    async def start_relay(
+        session_id, *, explicit_bridge_dir, await_notify, bridge_owner_session_ids=None
+    ):  # type: ignore[no-untyped-def]
         attempts.append(session_id)
         if len(attempts) == 1:
             raise RuntimeError("agent spec fetch failed")
@@ -739,6 +745,75 @@ def test_inbound_claude_transfer_retries_after_a_start_that_raises(
     )
     assert attempts == [CURRENT, CURRENT]
     assert claude_bridge.tool_relay_session_id(bridge_dir) == CURRENT
+
+
+def test_inbound_claude_transfer_starts_while_the_bridge_still_names_the_previous_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A rotation binds the new session, which starts this relay, before it moves the
+    # bridge to that session, so the start must not treat the previous session as a
+    # later transfer, neither before an attempt nor while it backs off.
+    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path / "claude-native")
+    monkeypatch.setattr(runner_app, "_CLAUDE_TRANSFER_RELAY_RETRY_BACKOFF_S", 0.01)
+    labels = {claude_bridge.BRIDGE_ID_LABEL_KEY: "bridge_shared"}
+    bridge_dir = claude_bridge.bridge_dir_for_bridge_id("bridge_shared")
+    bridge_dir.mkdir(parents=True)
+    _set_active(bridge_dir, PREVIOUS)
+    owners: list[frozenset[str] | None] = []
+
+    async def start_relay(
+        session_id, *, explicit_bridge_dir, await_notify, bridge_owner_session_ids=None
+    ):  # type: ignore[no-untyped-def]
+        owners.append(bridge_owner_session_ids)
+        if len(owners) == 1:
+            # The first start fails, and the rotation then moves the bridge.
+            _set_active(explicit_bridge_dir, CURRENT)
+            return
+        _advertise(explicit_bridge_dir, "http://127.0.0.1:9/relay", session_id)
+
+    asyncio.run(
+        runner_app._start_claude_relay_for_inbound_transfer(
+            CURRENT,
+            server_client=None,
+            session_labels=labels,
+            ensure_comment_relay=start_relay,
+        )
+    )
+    assert owners == [frozenset({CURRENT, PREVIOUS})] * 2
+    assert claude_bridge.tool_relay_session_id(bridge_dir) == CURRENT
+
+
+def test_inbound_claude_transfer_stops_a_retry_superseded_by_another_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A failed start leaves a backoff; a later transfer takes the bridge during it. The
+    # superseded start must not retry and replace the newer session's advertisement.
+    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path / "claude-native")
+    monkeypatch.setattr(runner_app, "_CLAUDE_TRANSFER_RELAY_RETRY_BACKOFF_S", 0.01)
+    labels = {claude_bridge.BRIDGE_ID_LABEL_KEY: "bridge_shared"}
+    bridge_dir = claude_bridge.bridge_dir_for_bridge_id("bridge_shared")
+    bridge_dir.mkdir(parents=True)
+    _set_active(bridge_dir, CURRENT)
+    attempts: list[str] = []
+    newer = "sess_newer"
+
+    async def start_relay(
+        session_id, *, explicit_bridge_dir, await_notify, bridge_owner_session_ids=None
+    ):  # type: ignore[no-untyped-def]
+        attempts.append(session_id)
+        # The first start fails, and the next transfer takes the bridge before the retry.
+        _set_active(explicit_bridge_dir, newer)
+
+    asyncio.run(
+        runner_app._start_claude_relay_for_inbound_transfer(
+            CURRENT,
+            server_client=None,
+            session_labels=labels,
+            ensure_comment_relay=start_relay,
+        )
+    )
+    assert attempts == [CURRENT]
+    assert claude_bridge.read_active_session_id(bridge_dir) == newer
 
 
 def test_helper_uses_the_advertisement_whose_session_it_checked(
