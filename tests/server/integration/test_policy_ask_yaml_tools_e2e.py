@@ -24,6 +24,7 @@ import httpx
 import pytest
 
 from omnigent.runtime import pending_elicitations, session_stream
+from tests._helpers.async_tasks import format_await_chain
 from tests.server.helpers import create_test_agent
 from tests.server.helpers import policy_tool_call_request as _tool_call_request
 
@@ -148,21 +149,9 @@ async def _await_elicitation(
         return await drain_task
     except TimeoutError as exc:
         elapsed = asyncio.get_running_loop().time() - post_started
-        frames: list[str] = []
-        current: Any = post_task.get_coro()
         # The ASGI app runs in the POST task; its await chain distinguishes
         # work before publication from waits after the event was published.
-        while current is not None:
-            frame = getattr(current, "cr_frame", None) or getattr(
-                current, "gi_frame", getattr(current, "ag_frame", None)
-            )
-            if frame is not None:
-                frames.append(
-                    f"{frame.f_code.co_filename}:{frame.f_lineno}:{frame.f_code.co_name}"
-                )
-            current = getattr(current, "cr_await", None) or getattr(
-                current, "gi_yieldfrom", getattr(current, "ag_await", None)
-            )
+        frames = format_await_chain(post_task.get_coro())
         raise AssertionError(
             f"Elicitation timed out {elapsed:.3f}s after POST start; "
             f"POST done={post_task.done()}\n" + "\n".join(frames)
