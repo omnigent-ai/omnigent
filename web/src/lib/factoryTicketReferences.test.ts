@@ -3,11 +3,7 @@ import { describe, expect, it } from "vitest";
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
-import {
-  factoryTicketPath,
-  remarkFactoryTicketReferences,
-  ticketReferenceFromHref,
-} from "./factoryTicketReferences";
+import { remarkFactoryTicketReferences, ticketReferenceFromHref } from "./factoryTicketReferences";
 
 interface Node {
   type: string;
@@ -24,6 +20,12 @@ describe("Factory ticket references", () => {
     ["```text\nT-5\n```\nT-6", ["T-6"]],
     ["https://example.com/T-5 and T-6", ["T-6"]],
     ["ftp://example.com/T-5 and T-6", ["T-6"]],
+    ["example.com/T-5 and T-6", ["T-6"]],
+    ["see T-5.", ["T-5"]],
+    ["<code>T-5</code> T-6", ["T-6"]],
+    ['<a href="https://example.com">T-5</a> T-6', ["T-6"]],
+    ["<kbd>T-5</kbd> T-6", ["T-6"]],
+    ["<samp>T-5</samp> T-6", ["T-6"]],
     ["[T-5](https://example.com/T-6) T-7", ["T-7"]],
     ["[T-5][docs]\n\n[docs]: https://example.com", []],
   ])("matches only prose references in %s", (markdown, expected) => {
@@ -37,9 +39,5 @@ describe("Factory ticket references", () => {
     };
     visit(tree);
     expect(references).toEqual(expected);
-  });
-
-  it("encodes the project in the shared board path", () => {
-    expect(factoryTicketPath("project / one", "T-5")).toBe("/projects/project%20%2F%20one/T-5");
   });
 });

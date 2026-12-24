@@ -274,6 +274,7 @@ describe("the pinned Factory cards", () => {
       loadingConversation: false,
     });
     const { client } = renderChat(blocks, { transcript: true });
+    // FactorySessionIdentity would otherwise fetch this session through the Factory-only stub.
     client.setQueryData(["session", "other-chat"], { projectId: null });
     const card = proposalCard(await pinned());
     fireEvent.click(await within(card).findByRole("button", { name: "Edit" }));

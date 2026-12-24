@@ -1,5 +1,12 @@
 import { QueryClient, skipToken, useQuery } from "@tanstack/react-query";
-import { createContext, useContext, useMemo, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useContext,
+  useMemo,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
 import { useProjects } from "@/hooks/useConversations";
 import { sessionQueryOptions } from "@/hooks/useSession";
 import {
@@ -10,7 +17,7 @@ import {
   type FactorySettings,
 } from "@/lib/factoryApi";
 import { factoryTicketPath } from "@/lib/factoryTicketReferences";
-import { Link } from "@/lib/routing";
+import { Link, useNavigate } from "@/lib/routing";
 import { ApiError } from "@/lib/sessionsApi";
 import { readFactorySettings, useFactoryFeature } from "@/projectHome/useFactoryProject";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -103,18 +110,39 @@ async function loadSummary(
 
 export function FactoryTicketLink({ reference }: { reference: string }) {
   const scope = useFactoryTicketLinks();
+  const navigate = useNavigate();
   const [requested, setRequested] = useState(false);
+  const queryKey = ["ticket-summary", scope?.projectId, reference];
+  const load = scope ? () => loadSummary(scope.projectId, reference, scope.summaries) : undefined;
   const summary = useQuery(
     {
       ...SUMMARY_QUERY_OPTIONS,
-      queryKey: ["ticket-summary", scope?.projectId, reference],
-      queryFn: scope ? () => loadSummary(scope.projectId, reference, scope.summaries) : skipToken,
+      queryKey,
+      queryFn: load ?? skipToken,
       enabled: scope !== null && requested,
     },
     scope?.summaries,
   );
-  if (!scope) return reference;
+  if (!scope || !load) return reference;
+  const path = factoryTicketPath(scope.projectId, reference);
   const missing = summary.data?.kind === "missing";
+  const activate = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (missing) {
+      event.preventDefault();
+      return;
+    }
+    if (summary.data !== undefined) return;
+    event.preventDefault();
+    setRequested(true);
+    const primary =
+      event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
+    // Reuse a hover's in-flight read; opening a new tab after awaiting it would be blocked.
+    void scope.summaries
+      .fetchQuery({ ...SUMMARY_QUERY_OPTIONS, queryKey, queryFn: load })
+      .then((result) => {
+        if (primary && result.kind !== "missing") void navigate(path);
+      });
+  };
   const text = missing
     ? `No ticket ${reference} in this project`
     : summary.data?.kind === "found"
@@ -133,15 +161,11 @@ export function FactoryTicketLink({ reference }: { reference: string }) {
       >
         <TooltipTrigger asChild>
           <Link
-            to={factoryTicketPath(scope.projectId, reference)}
+            to={path}
             className="font-medium underline decoration-border underline-offset-2 hover:decoration-foreground"
             aria-disabled={missing ? true : undefined}
-            onClick={(event) => {
-              if (missing) event.preventDefault();
-            }}
-            onAuxClick={(event) => {
-              if (missing) event.preventDefault();
-            }}
+            onClick={activate}
+            onAuxClick={activate}
           >
             {reference}
           </Link>

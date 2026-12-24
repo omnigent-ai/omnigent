@@ -80,6 +80,14 @@ images or videos. File links use the author's readable session, falling back to
 the project's readable Lead session. The section does not answer an open question
 or clear an unsent draft.
 
+In main and side chats, `T-<number>` in an assistant message links to the session's
+Factory project. Hover or keyboard focus loads the ticket's title, stage and
+assignee. A normal click or Enter waits for the lookup before opening the ticket.
+Modified and middle clicks are available after the lookup finishes. An unknown
+number says `No ticket T-<number> in this project` and stays in the chat. Other
+chats and user messages keep plain references. Code, authored links and URL text
+stay unchanged.
+
 The pin belongs to the current completion: reopening hides it, and completing the
 ticket again requires a final update for that interval. Reclassifying a retained
 stage as active hides the pin; restoring identical completion settings restores
@@ -149,6 +157,10 @@ search results, related tickets and Files links lead to the same panel.
 interval, encrypted history and query budget.
 
 ## Gotchas
+
+Ticket summaries are cached while the chat's message content stays mounted;
+empty or loading views can reset that cache. A temporary lookup failure still
+allows navigation, and reopening its tooltip retries the summary.
 
 Each file is capped at 50 MB; descriptions remain 3000 characters and comments
 2000, including Markdown references. Media picked before a ticket exists is saved

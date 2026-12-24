@@ -1,3 +1,5 @@
+import { createOpaqueHtmlTracker } from "./markdownOpaqueTags";
+
 export const TICKET_REFERENCE = /\bT-([1-9][0-9]{0,14})\b/g;
 
 export function factoryTicketPath(projectId: string, reference: string): string {
@@ -36,14 +38,20 @@ export function remarkFactoryTicketReferences() {
     )
       return;
     if (!node.children) return;
+    const opaque = createOpaqueHtmlTracker();
     for (let index = 0; index < node.children.length; index += 1) {
       const child = node.children[index]!;
+      if (opaque(child)) continue;
       if (child.type !== "text" || !child.value) {
         visit(child);
         continue;
       }
       const value = child.value;
-      const urls = [...value.matchAll(/\b(?:[a-z][a-z0-9+.-]*:\/\/|www\.)[^\s<>]+/gi)];
+      const urls = [
+        ...value.matchAll(
+          /\b(?:[a-z][a-z0-9+.-]*:\/\/|www\.|(?:[a-z0-9-]+\.)+[a-z0-9-]+(?::[0-9]+)?\/)[^\s<>]+/gi,
+        ),
+      ];
       const replacements: MarkdownNode[] = [];
       let offset = 0;
       for (const match of value.matchAll(TICKET_REFERENCE)) {
