@@ -325,8 +325,14 @@ sequenceDiagram
 ```
 
 Refresh locks remain alive while a holder or waiter needs them, then are released
-from the registry. Invalid provider responses return credential-safe errors;
-callbacks redirect to sign-in error so the user can start a new flow.
+from the registry. Across replicas, a `refresh_claim` in the grant's metadata,
+written only while the metadata is unchanged, lets one replica refresh while the
+others poll the metadata; each connect and refresh save writes a fresh `grant_id`
+so a stale claim cannot land on a reconnected grant. Only an explicit
+`invalid_grant` refusal signs the account out, by marking the kept grant row
+`signed_out_at` rather than deleting it, so an older replica's refresh or a
+reconnect can clear the marker. Invalid provider responses return credential-safe
+errors; callbacks redirect to sign-in error so the user can start a new flow.
 
 The credential store supplies persistence and encryption; the resolver owns the
 provider's refresh protocol. Generic OAuth supports explicit endpoints, PKCE,
@@ -433,7 +439,9 @@ which issuer, audience, scopes and user delegation the external gateway requires
 
 ### Current limits
 
-- One server worker; refresh locks do not coordinate replicas.
+- Catalog reads refresh an expired OAuth grant only with the default-off
+  `mcp_grant_status_check` flag on; off, they report stored metadata, so a grant
+  refused since its last use can still show as connected until it is next used.
 - Streamable HTTP tools only. No OAuth discovery/dynamic registration, legacy
   SSE transport, resource/prompt proxying or upstream interactive elicitation.
 - No upstream connection pooling or discovery cache. Unavailable/disconnected

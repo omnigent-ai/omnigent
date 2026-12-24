@@ -46,6 +46,7 @@ class Feature(StrEnum):
     CODEX_PLAN_AT_LAUNCH = "codex_plan_at_launch"
     USAGE_PAGE = "usage_page"
     HARNESS_INSTALL = "harness_install"
+    MCP_GRANT_STATUS_CHECK = "mcp_grant_status_check"
     MCP_DISABLED_SERVERS = "mcp_disabled_servers"
     MCP_DISABLED_SERVERS_CLAUDE = "mcp_disabled_servers_claude"
     MCP_DISABLED_SERVERS_CODEX = "mcp_disabled_servers_codex"
@@ -121,6 +122,7 @@ class Feature(StrEnum):
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
     SCHEDULED_RUN_SANDBOX_CLEANUP = "scheduled_run_sandbox_cleanup"
     INBOX_SUBAGENT_READ_ONLY = "inbox_subagent_read_only"
+    MCP_GRANT_SWEEP = "mcp_grant_sweep"
     IMPORT_PROGRESS = "import_progress"
     IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
     IMPORT_SKIP_KNOWN = "import_skip_known"
@@ -184,6 +186,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Check and reactivate registered Daytona snapshots before sandbox creation",
         owner="server",
         review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.MCP_GRANT_SWEEP,
+        description=(
+            "Periodically check every stored MCP registry OAuth grant against its MCP "
+            "server, so a revoked sign-in shows as signed out before anyone uses it"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
         frontend_visible=False,
         default_enabled=False,
     ),
@@ -483,6 +496,21 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Install and configure missing harnesses from the web UI",
         owner="onboarding",
         review_by_release="0.11.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.MCP_GRANT_STATUS_CHECK,
+        frontend_visible=False,
+        description=(
+            "On an MCP catalog read, refresh an expired OAuth grant (one provider "
+            "call per expired grant on the page) so a refused grant shows as "
+            "signed out; off, the catalog only reads stored metadata. Read live "
+            "at each catalog request. Safe beside older replicas: they never "
+            "refresh from the catalog, and a grant this marks signed out keeps "
+            "its row, so an older replica's refresh can still revive it"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        default_enabled=False,
     ),
     FeatureDefinition(
         feature=Feature.MCP_DISABLED_SERVERS,

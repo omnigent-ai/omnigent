@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 from builtins import ExceptionGroup
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -17,15 +18,19 @@ from fastapi import FastAPI
 from pydantic import ValidationError
 
 from omnigent.server.auth import AuthProvider
+from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from omnigent.server.mcp_registry import (
+    McpGrantRejectedError,
     McpRegistry,
     McpRegistryConfig,
     McpService,
+    McpSignInExpiredError,
     McpUpstreamError,
 )
 from omnigent.server.routes.connections_base import ConnectionError
 from omnigent.server.routes.mcp_registry import create_mcp_registry_router
 from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
+from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
 from tests.server.test_credential_store import _FakeCipher
 
@@ -72,6 +77,7 @@ def oauth_app(db_uri, monkeypatch):
     app = FastAPI()
     app.state.mcp_registry = registry
     app.state.mcp_registry_auth = TestIdentity()
+    app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: "mcp_grant_status_check"})
     app.include_router(create_mcp_registry_router(registry, TestIdentity()), prefix="/v1")
     return app
 
@@ -145,6 +151,7 @@ async def test_refresh_is_reused_and_does_not_restore_disconnected_account(
     )
     monkeypatch.setattr(registry, "exchange", refresh)
     expected_refresh = refresh_response.get("refresh_token") or "refresh"
+    grant_ids = set()
     for cycle in (1, 2):
         tokens = await asyncio.gather(
             *(registry.token(entry, "alice", SimpleNamespace()) for _ in range(5))
@@ -156,6 +163,9 @@ async def test_refresh_is_reused_and_does_not_restore_disconnected_account(
         )
         saved = registry.store.get("alice", "mcp:tracker", with_secret=True)
         assert saved.secret["refresh_token"] == expected_refresh
+        # Each refresh save is a new grant generation.
+        assert saved.metadata["grant_id"] not in grant_ids
+        grant_ids.add(saved.metadata["grant_id"])
         registry.store.update_secret(
             "alice", "mcp:tracker", secret=saved.secret, metadata={"expires_at": 0}
         )
@@ -760,10 +770,12 @@ async def test_oauth_rejects_superseded_nonce_and_completed_callback(oauth_app, 
             assert callback.headers["location"] == f"/settings/mcp?mcp-tracker={status}"
             exchange.assert_awaited_once()
             assert registry.store.get("alice", "mcp-pending:tracker") is None
-            assert registry.store.get("alice", "mcp:tracker", with_secret=True).secret == {
+            saved = registry.store.get("alice", "mcp:tracker", with_secret=True)
+            assert saved.secret == {
                 "access_token": "synthetic-token",
                 "expires_in": 3600,
             }
+            assert saved.metadata["grant_id"]
 
 
 @pytest.mark.asyncio
@@ -931,3 +943,800 @@ async def test_tls_context_reuses_the_bundle_and_rereads_an_operator_ca(monkeypa
         assert len(built) == 3
     finally:
         mcp_registry._bundled_tls_context.cache_clear()
+
+
+def _oauth_tracker():
+    return service(
+        auth="oauth",
+        oauth={
+            "authorize_url": "https://auth.example.test/authorize",
+            "token_url": "https://auth.example.test/token",
+            "client_id": "demo",
+        },
+    )
+
+
+def _mock_token_endpoint(monkeypatch, response):
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: client_type(
+            transport=httpx.MockTransport(lambda request: response), **kwargs
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(400, json={"error": "invalid_grant"}),
+        httpx.Response(401, json={"error": "invalid_grant"}),
+    ],
+)
+async def test_rejected_refresh_marks_the_grant_signed_out(registry, monkeypatch, response):
+    entry = _oauth_tracker()
+    registry.store.upsert(
+        "alice",
+        "mcp:tracker",
+        secret={"access_token": "expired", "refresh_token": "revoked"},
+        metadata={"expires_at": 0},
+    )
+    assert registry.connected(entry, "alice", SimpleNamespace())
+    _mock_token_endpoint(monkeypatch, response)
+    with pytest.raises(McpSignInExpiredError, match="reconnect this account"):
+        await registry.token(entry, "alice", SimpleNamespace())
+    # The row stays, marked signed out, so an older replica can still revive it.
+    saved = registry.store.get("alice", "mcp:tracker")
+    assert saved is not None and "signed_out_at" in saved.metadata
+    assert "refresh_claim" not in saved.metadata
+    assert not registry.connected(entry, "alice", SimpleNamespace())
+    exchange = AsyncMock()
+    monkeypatch.setattr(registry, "exchange", exchange)
+    with pytest.raises(McpSignInExpiredError):
+        await registry.token(entry, "alice", SimpleNamespace())
+    exchange.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(503, text="down"),
+        httpx.Response(401, json={"error": "invalid_client"}),
+        httpx.Response(429, json={"error": "slow_down"}),
+        # Only an explicit invalid_grant proves the grant is dead.
+        httpx.Response(401, text="unauthorized"),
+        httpx.Response(400, json={}),
+        httpx.Response(401, text="<html><body>proxy sign-in</body></html>"),
+    ],
+)
+async def test_refresh_failure_that_may_pass_keeps_the_grant(registry, monkeypatch, response):
+    entry = _oauth_tracker()
+    registry.store.upsert(
+        "alice",
+        "mcp:tracker",
+        secret={"access_token": "expired", "refresh_token": "refresh"},
+        metadata={"expires_at": 0},
+    )
+    _mock_token_endpoint(monkeypatch, response)
+    with pytest.raises(ConnectionError, match="authorization failed"):
+        await registry.token(entry, "alice", SimpleNamespace())
+    assert registry.connected(entry, "alice", SimpleNamespace())
+    saved = registry.store.get("alice", "mcp:tracker")
+    assert "signed_out_at" not in saved.metadata
+    assert "refresh_claim" not in saved.metadata
+
+
+@pytest.mark.asyncio
+async def test_rejected_refresh_keeps_a_grant_a_reconnect_just_stored(registry, monkeypatch):
+    entry = _oauth_tracker()
+    registry.store.upsert(
+        "alice",
+        "mcp:tracker",
+        secret={"access_token": "expired", "refresh_token": "revoked"},
+        metadata={"expires_at": 0},
+    )
+
+    async def reconnect_then_reject(*args):
+        registry.store.upsert(
+            "alice",
+            "mcp:tracker",
+            secret={"access_token": "new", "refresh_token": "new"},
+            metadata={"expires_at": None},
+        )
+        raise McpGrantRejectedError("MCP authorization failed; reconnect the account")
+
+    monkeypatch.setattr(registry, "exchange", reconnect_then_reject)
+    with pytest.raises(ConnectionError):
+        await registry.token(entry, "alice", SimpleNamespace())
+    saved = registry.store.get("alice", "mcp:tracker", with_secret=True)
+    assert saved.secret["refresh_token"] == "new"
+    assert "signed_out_at" not in saved.metadata
+    assert registry.connected(entry, "alice", SimpleNamespace())
+
+
+async def _catalog_connected(app) -> bool:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={"x-test-user": "alice"},
+    ) as browser:
+        response = await browser.get("/v1/mcp-registry/services")
+    assert response.status_code == 200
+    return response.json()["data"][0]["connected"]
+
+
+def _store_grant(registry, *, expires_at):
+    registry.store.upsert(
+        "alice",
+        "mcp:tracker",
+        secret={"access_token": "stored", "refresh_token": "refresh"},
+        metadata={"expires_at": expires_at},
+    )
+
+
+@pytest.mark.asyncio
+async def test_catalog_reports_a_refused_grant_as_signed_out(oauth_app, monkeypatch):
+    registry = oauth_app.state.mcp_registry
+    _store_grant(registry, expires_at=0)
+    refused = AsyncMock(side_effect=McpGrantRejectedError("refused"))
+    monkeypatch.setattr(registry, "exchange", refused)
+    assert await _catalog_connected(oauth_app) is False
+    refused.assert_awaited_once()
+    saved = registry.store.get("alice", "mcp:tracker")
+    assert saved is not None and "signed_out_at" in saved.metadata
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=oauth_app),
+        base_url="http://test",
+        headers={"x-test-user": "alice"},
+    ) as browser:
+        status = await browser.get("/v1/connections/mcp-tracker/status")
+    assert status.json()["connected"] is False
+
+
+@pytest.mark.asyncio
+async def test_catalog_does_not_contact_the_provider_for_a_current_grant(oauth_app, monkeypatch):
+    registry = oauth_app.state.mcp_registry
+    _store_grant(registry, expires_at=None)
+    exchange = AsyncMock()
+    monkeypatch.setattr(registry, "exchange", exchange)
+    reads = _count_reads(registry, monkeypatch)
+    assert await _catalog_connected(oauth_app) is True
+    exchange.assert_not_awaited()
+    assert True not in reads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["unreachable", "slow"])
+async def test_catalog_keeps_the_grant_when_the_refresh_cannot_finish(
+    oauth_app, monkeypatch, outcome
+):
+    registry = oauth_app.state.mcp_registry
+    _store_grant(registry, expires_at=0)
+    monkeypatch.setattr("omnigent.server.mcp_registry.CONNECTION_CHECK_TIMEOUT_SECONDS", 0.05)
+    release = asyncio.Event()
+
+    async def exchange(*args):
+        if outcome == "unreachable":
+            raise ConnectionError("MCP authorization could not reach the provider; try again")
+        await release.wait()
+        return {"access_token": "fresh", "refresh_token": "rotated", "expires_in": 3600}
+
+    monkeypatch.setattr(registry, "exchange", exchange)
+    assert await _catalog_connected(oauth_app) is True
+    if outcome == "slow":
+        # The timed-out read stops waiting but must not lose a rotated refresh token.
+        release.set()
+        await asyncio.gather(*registry._background_refreshes)
+        saved = registry.store.get("alice", "mcp:tracker", with_secret=True)
+        assert saved.secret["refresh_token"] == "rotated"
+
+
+def _rejecting_gateway(monkeypatch):
+    request = httpx.Request("POST", "https://mcp.example.test/mcp")
+    rejection = httpx.HTTPStatusError(
+        "unauthorized", request=request, response=httpx.Response(401, request=request)
+    )
+
+    @asynccontextmanager
+    async def transport(*args, **kwargs):
+        raise ExceptionGroup("transport", [rejection])
+        yield  # pragma: no cover
+
+    monkeypatch.setattr("omnigent.server.mcp_registry.streamable_http_client", transport)
+
+
+@pytest.mark.asyncio
+async def test_early_401_with_a_refused_grant_signs_the_user_out(oauth_app, monkeypatch):
+    registry = oauth_app.state.mcp_registry
+    _store_grant(registry, expires_at=None)
+    _rejecting_gateway(monkeypatch)
+    monkeypatch.setattr(
+        registry, "exchange", AsyncMock(side_effect=McpGrantRejectedError("refused"))
+    )
+    with pytest.raises(McpSignInExpiredError) as failure:
+        await registry.execute("tracker", "alice", SimpleNamespace(), tool="read_ticket")
+    assert failure.value.__suppress_context__
+    saved = registry.store.get("alice", "mcp:tracker")
+    assert saved is not None and "signed_out_at" in saved.metadata
+
+
+@pytest.mark.asyncio
+async def test_early_401_refreshes_once_without_retrying_the_call(oauth_app, monkeypatch):
+    registry = oauth_app.state.mcp_registry
+    _store_grant(registry, expires_at=None)
+    calls = []
+
+    @asynccontextmanager
+    async def rejecting_transport(*args, **kwargs):
+        calls.append(True)
+        request = httpx.Request("POST", "https://mcp.example.test/mcp")
+        response = httpx.Response(401, request=request)
+        raise ExceptionGroup(
+            "transport", [httpx.HTTPStatusError("401", request=request, response=response)]
+        )
+        yield  # pragma: no cover
+
+    monkeypatch.setattr("omnigent.server.mcp_registry.streamable_http_client", rejecting_transport)
+    issued = iter(range(1, 10))
+    exchange = AsyncMock(
+        side_effect=lambda *args: {
+            "access_token": f"fresh-{next(issued)}",
+            "refresh_token": "rotated",
+            "expires_in": 3600,
+        }
+    )
+    monkeypatch.setattr(registry, "exchange", exchange)
+    with pytest.raises(McpUpstreamError, match="HTTP 401"):
+        await registry.execute("tracker", "alice", SimpleNamespace(), tool="read_ticket")
+    assert len(calls) == 1
+    assert exchange.await_count == 1
+    entry = registry.services["tracker"]
+    tokens = await asyncio.gather(
+        *(
+            registry.token(entry, "alice", SimpleNamespace(), rejected_access_token="fresh-1")
+            for _ in range(3)
+        )
+    )
+    assert tokens == ["fresh-2"] * 3
+    assert exchange.await_count == 2
+
+
+def _replicas(db_uri, monkeypatch, count=2):
+    """Registries with their own in-process locks over one database, like server replicas."""
+    monkeypatch.setattr("omnigent.server.mcp_registry.REFRESH_POLL_SECONDS", 0.01)
+    monkeypatch.setenv("OMNIGENT_MCP_OAUTH_STATE_SECRET", "test-signing-key-32-characters-long")
+    config = McpRegistryConfig(public_url="https://test", services=[_oauth_tracker()])
+    return [McpRegistry(config, CredentialStore(db_uri, _FakeCipher())) for _ in range(count)]
+
+
+def _count_reads(registry, monkeypatch):
+    """Record each store read's ``with_secret`` flag, in order."""
+    reads = []
+    read = registry.store.get
+
+    def counting_get(*args, **kwargs):
+        reads.append(bool(kwargs.get("with_secret", False)))
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(registry.store, "get", counting_get)
+    return reads
+
+
+def _store_expired(store):
+    store.upsert(
+        "alice",
+        "mcp:tracker",
+        secret={"access_token": "expired", "refresh_token": "refresh"},
+        metadata={"expires_at": 0},
+    )
+
+
+@pytest.mark.asyncio
+async def test_replicas_share_one_refresh_of_an_expired_grant(db_uri, monkeypatch):
+    first, second = _replicas(db_uri, monkeypatch)
+    _store_expired(first.store)
+    release = asyncio.Event()
+
+    async def slow_exchange(*args):
+        await release.wait()
+        return {"access_token": "fresh", "refresh_token": "rotated", "expires_in": 3600}
+
+    first_exchange = AsyncMock(side_effect=slow_exchange)
+    second_exchange = AsyncMock()
+    monkeypatch.setattr(first, "exchange", first_exchange)
+    monkeypatch.setattr(second, "exchange", second_exchange)
+    entry = first.services["tracker"]
+    refreshing = asyncio.create_task(first.token(entry, "alice", SimpleNamespace()))
+    while not first_exchange.await_count:
+        await asyncio.sleep(0)
+    reads = _count_reads(second, monkeypatch)
+    waiting = asyncio.create_task(second.token(entry, "alice", SimpleNamespace()))
+    # A second read means it saw the claim and is polling for the result.
+    await poll_until_async(lambda: len(reads) >= 2, timeout_s=5, interval_s=0.01)
+    assert not waiting.done()
+    release.set()
+    assert await asyncio.gather(refreshing, waiting) == ["fresh", "fresh"]
+    second_exchange.assert_not_awaited()
+    # Polling the claim is metadata-only; only the final token read decrypts.
+    assert reads.count(True) == 1
+    saved = first.store.get("alice", "mcp:tracker", with_secret=True)
+    assert saved.secret["refresh_token"] == "rotated"
+    assert "refresh_claim" not in saved.metadata
+
+
+@pytest.mark.asyncio
+async def test_a_replica_waiting_on_a_refused_refresh_reports_sign_in_expired(db_uri, monkeypatch):
+    first, second = _replicas(db_uri, monkeypatch)
+    _store_expired(first.store)
+    release = asyncio.Event()
+
+    async def refused(*args):
+        await release.wait()
+        raise McpGrantRejectedError("refused")
+
+    first_exchange = AsyncMock(side_effect=refused)
+    monkeypatch.setattr(first, "exchange", first_exchange)
+    monkeypatch.setattr(second, "exchange", AsyncMock())
+    entry = first.services["tracker"]
+    refreshing = asyncio.create_task(first.token(entry, "alice", SimpleNamespace()))
+    while not first_exchange.await_count:
+        await asyncio.sleep(0)
+    reads = _count_reads(second, monkeypatch)
+    waiting = asyncio.create_task(second.token(entry, "alice", SimpleNamespace()))
+    await poll_until_async(lambda: len(reads) >= 2, timeout_s=5, interval_s=0.01)
+    release.set()
+    for task in (refreshing, waiting):
+        with pytest.raises(McpSignInExpiredError):
+            await task
+    second.exchange.assert_not_awaited()
+    saved = first.store.get("alice", "mcp:tracker")
+    assert saved is not None and "signed_out_at" in saved.metadata
+
+
+@pytest.mark.asyncio
+async def test_a_failed_refresh_releases_its_claim_for_the_next_replica(db_uri, monkeypatch):
+    first, second = _replicas(db_uri, monkeypatch)
+    _store_expired(first.store)
+    monkeypatch.setattr(
+        first,
+        "exchange",
+        AsyncMock(side_effect=ConnectionError("MCP authorization could not reach the provider")),
+    )
+    monkeypatch.setattr(
+        second,
+        "exchange",
+        AsyncMock(return_value={"access_token": "fresh", "expires_in": 3600}),
+    )
+    entry = first.services["tracker"]
+    with pytest.raises(ConnectionError, match="could not reach"):
+        await first.token(entry, "alice", SimpleNamespace())
+    assert "refresh_claim" not in first.store.get("alice", "mcp:tracker").metadata
+    assert await second.token(entry, "alice", SimpleNamespace()) == "fresh"
+
+
+@pytest.mark.asyncio
+async def test_a_crashed_replicas_claim_blocks_until_it_expires(db_uri, monkeypatch):
+    (registry,) = _replicas(db_uri, monkeypatch, count=1)
+    monkeypatch.setattr("omnigent.server.mcp_registry.REFRESH_WAIT_SECONDS", 0.05)
+    claim = {"id": "crashed", "until": time.time() + 60}
+    registry.store.upsert(
+        "alice",
+        "mcp:tracker",
+        secret={"access_token": "expired", "refresh_token": "refresh"},
+        metadata={"expires_at": 0, "refresh_claim": claim},
+    )
+    exchange = AsyncMock(return_value={"access_token": "fresh", "expires_in": 3600})
+    monkeypatch.setattr(registry, "exchange", exchange)
+    entry = registry.services["tracker"]
+    with pytest.raises(ConnectionError, match="being refreshed"):
+        await registry.token(entry, "alice", SimpleNamespace())
+    exchange.assert_not_awaited()
+    registry.store.upsert(
+        "alice",
+        "mcp:tracker",
+        secret={"access_token": "expired", "refresh_token": "refresh"},
+        metadata={"expires_at": 0, "refresh_claim": {**claim, "until": time.time() - 1}},
+    )
+    assert await registry.token(entry, "alice", SimpleNamespace()) == "fresh"
+
+
+def test_conditional_writes_succeed_only_against_the_stored_metadata(registry):
+    store = registry.store
+    store.upsert("alice", "mcp:tracker", secret={"access_token": "a"}, metadata={"v": 1})
+    assert store.replace_if_metadata(
+        "alice", "mcp:tracker", expected_metadata={"v": 1}, metadata={"v": 2}
+    )
+    # A second writer that read the same metadata loses.
+    assert not store.replace_if_metadata(
+        "alice", "mcp:tracker", expected_metadata={"v": 1}, metadata={"v": 3}
+    )
+    assert not store.delete_if_metadata("alice", "mcp:tracker", expected_metadata={"v": 1})
+    assert store.replace_if_metadata(
+        "alice",
+        "mcp:tracker",
+        expected_metadata={"v": 2},
+        metadata={"v": 4},
+        secret={"access_token": "b"},
+    )
+    saved = store.get("alice", "mcp:tracker", with_secret=True)
+    assert (saved.metadata, saved.secret) == ({"v": 4}, {"access_token": "b"})
+    assert store.delete_if_metadata("alice", "mcp:tracker", expected_metadata={"v": 4})
+    assert store.get("alice", "mcp:tracker") is None
+
+
+def test_grant_metadata_carries_a_fresh_grant_id_each_save():
+    first = McpRegistry.metadata({"expires_in": 3600})
+    second = McpRegistry.metadata({"expires_in": 3600})
+    assert first["grant_id"] and first["grant_id"] != second["grant_id"]
+    assert McpRegistry.metadata({})["grant_id"]
+
+
+@pytest.mark.asyncio
+async def test_a_reconnect_between_read_and_claim_is_not_signed_out(registry, monkeypatch):
+    entry = _oauth_tracker()
+    registry.store.upsert(
+        "alice",
+        "mcp:tracker",
+        secret={"access_token": "stale", "refresh_token": "old-refresh"},
+        metadata={"expires_at": None, "grant_id": "old"},
+    )
+    replace = registry.store.replace_if_metadata
+    reconnected = False
+
+    def reconnect_then_claim(*args, **kwargs):
+        nonlocal reconnected
+        if not reconnected:
+            reconnected = True
+            # Same expiry as the grant being refreshed; only the generation differs.
+            registry.store.upsert(
+                "alice",
+                "mcp:tracker",
+                secret={"access_token": "new", "refresh_token": "new-refresh"},
+                metadata={"expires_at": None, "grant_id": "new"},
+            )
+        return replace(*args, **kwargs)
+
+    monkeypatch.setattr(registry.store, "replace_if_metadata", reconnect_then_claim)
+    exchange = AsyncMock(return_value={"access_token": "fresh", "expires_in": 3600})
+    monkeypatch.setattr(registry, "exchange", exchange)
+    token = await registry.token(entry, "alice", SimpleNamespace(), rejected_access_token="stale")
+    assert token == "new"
+    exchange.assert_not_awaited()
+    saved = registry.store.get("alice", "mcp:tracker", with_secret=True)
+    assert saved.secret["refresh_token"] == "new-refresh"
+    assert saved.metadata == {"expires_at": None, "grant_id": "new"}
+    assert registry.connected(entry, "alice", SimpleNamespace())
+
+
+@pytest.mark.asyncio
+async def test_signed_out_marker_yields_to_an_old_replica_and_a_reconnect(registry, monkeypatch):
+    entry = _oauth_tracker()
+    _store_expired(registry.store)
+    monkeypatch.setattr(
+        registry, "exchange", AsyncMock(side_effect=McpGrantRejectedError("refused"))
+    )
+    with pytest.raises(McpSignInExpiredError):
+        await registry.token(entry, "alice", SimpleNamespace())
+    assert not registry.connected(entry, "alice", SimpleNamespace())
+
+    # An older replica refreshes unconditionally, overwriting the metadata and
+    # with it the marker; the account is connected again.
+    registry.store.update_secret(
+        "alice",
+        "mcp:tracker",
+        secret={"access_token": "fresh", "refresh_token": "rotated"},
+        metadata={"expires_at": time.time() + 3600},
+    )
+    assert registry.connected(entry, "alice", SimpleNamespace())
+    assert await registry.token(entry, "alice", SimpleNamespace()) == "fresh"
+
+    # A reconnect upsert clears the marker the same way.
+    registry.store.upsert(
+        "alice",
+        "mcp:tracker",
+        secret={"access_token": "dead", "refresh_token": "dead"},
+        metadata={"expires_at": 0, "signed_out_at": time.time()},
+    )
+    assert not registry.connected(entry, "alice", SimpleNamespace())
+    registry.store.upsert(
+        "alice",
+        "mcp:tracker",
+        secret={"access_token": "reconnected", "refresh_token": "new"},
+        metadata={"expires_at": None, "grant_id": "new"},
+    )
+    assert registry.connected(entry, "alice", SimpleNamespace())
+    assert await registry.token(entry, "alice", SimpleNamespace()) == "reconnected"
+
+
+@pytest.mark.asyncio
+async def test_catalog_without_the_flag_never_decrypts_or_calls_the_provider(
+    oauth_app, monkeypatch
+):
+    registry = oauth_app.state.mcp_registry
+    _store_grant(registry, expires_at=0)
+    exchange = AsyncMock()
+    monkeypatch.setattr(registry, "exchange", exchange)
+    reads = _count_reads(registry, monkeypatch)
+    # No flags object at all is the flag's default: off.
+    entry = registry.services["tracker"]
+    assert await registry.check_connection(entry, "alice", SimpleNamespace()) is True
+    oauth_app.state.feature_flags = resolve_feature_flags({})
+    assert await _catalog_connected(oauth_app) is True
+    exchange.assert_not_awaited()
+    assert True not in reads
+    # The signed-out marker is metadata, so it is honored with the flag off too.
+    registry.store.upsert(
+        "alice",
+        "mcp:tracker",
+        secret={"access_token": "dead", "refresh_token": "dead"},
+        metadata={"expires_at": 0, "signed_out_at": time.time()},
+    )
+    assert await _catalog_connected(oauth_app) is False
+    exchange.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_catalog_survives_a_cipher_failure_on_one_grant(oauth_app, monkeypatch):
+    registry = oauth_app.state.mcp_registry
+    _store_grant(registry, expires_at=0)
+    exchange = AsyncMock()
+    monkeypatch.setattr(registry, "exchange", exchange)
+    read = registry.store.get
+
+    def failing_get(*args, **kwargs):
+        if kwargs.get("with_secret"):
+            raise RuntimeError("cipher unavailable")
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(registry.store, "get", failing_get)
+    assert await _catalog_connected(oauth_app) is True
+    exchange.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_catalog_leaves_a_grant_another_replica_is_refreshing(oauth_app, monkeypatch):
+    registry = oauth_app.state.mcp_registry
+    registry.store.upsert(
+        "alice",
+        "mcp:tracker",
+        secret={"access_token": "expired", "refresh_token": "refresh"},
+        metadata={
+            "expires_at": 0,
+            "refresh_claim": {"id": "other", "until": time.time() + 60},
+        },
+    )
+    exchange = AsyncMock()
+    monkeypatch.setattr(registry, "exchange", exchange)
+    reads = _count_reads(registry, monkeypatch)
+    assert await _catalog_connected(oauth_app) is True
+    exchange.assert_not_awaited()
+    assert True not in reads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["rotated", "unreachable"])
+async def test_cancelling_a_refresh_still_saves_or_releases(registry, monkeypatch, outcome):
+    entry = _oauth_tracker()
+    _store_expired(registry.store)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def exchange(*args):
+        started.set()
+        await release.wait()
+        if outcome == "unreachable":
+            raise ConnectionError("MCP authorization could not reach the provider; try again")
+        return {"access_token": "fresh", "refresh_token": "rotated", "expires_in": 3600}
+
+    monkeypatch.setattr(registry, "exchange", exchange)
+    refreshing = asyncio.create_task(registry.token(entry, "alice", SimpleNamespace()))
+    await started.wait()
+    refreshing.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await refreshing
+    saved = registry.store.get("alice", "mcp:tracker", with_secret=True)
+    assert "refresh_claim" not in saved.metadata
+    if outcome == "rotated":
+        assert saved.secret["refresh_token"] == "rotated"
+    else:
+        assert saved.metadata == {"expires_at": 0}
+        assert registry.connected(entry, "alice", SimpleNamespace())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["save", "expiry"])
+async def test_a_failed_save_releases_the_refresh_claim(registry, monkeypatch, failure):
+    entry = _oauth_tracker()
+    _store_expired(registry.store)
+    if failure == "save":
+        monkeypatch.setattr(
+            registry,
+            "exchange",
+            AsyncMock(return_value={"access_token": "fresh", "expires_in": 3600}),
+        )
+        replace = registry.store.replace_if_metadata
+        calls = 0
+
+        def failing_replace(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:  # the save, after the claim
+                raise RuntimeError("database unavailable")
+            return replace(*args, **kwargs)
+
+        monkeypatch.setattr(registry.store, "replace_if_metadata", failing_replace)
+        with pytest.raises(RuntimeError, match="database unavailable"):
+            await registry.token(entry, "alice", SimpleNamespace())
+    else:
+        monkeypatch.setattr(
+            registry,
+            "exchange",
+            AsyncMock(return_value={"access_token": "fresh", "expires_in": "bogus"}),
+        )
+        with pytest.raises(ConnectionError, match="invalid token expiry"):
+            await registry.token(entry, "alice", SimpleNamespace())
+    assert registry.store.get("alice", "mcp:tracker").metadata == {"expires_at": 0}
+    assert registry.connected(entry, "alice", SimpleNamespace())
+
+
+@pytest.mark.asyncio
+async def test_a_slow_exchange_hits_the_overall_deadline_and_keeps_the_grant(
+    registry, monkeypatch
+):
+    entry = _oauth_tracker()
+    _store_expired(registry.store)
+    monkeypatch.setattr("omnigent.server.mcp_registry.EXCHANGE_TIMEOUT_SECONDS", 0.05)
+
+    class SlowClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def post(self, *args, **kwargs):
+            await asyncio.sleep(1)
+
+    monkeypatch.setattr(httpx, "AsyncClient", SlowClient)
+    started = time.monotonic()
+    with pytest.raises(ConnectionError, match="could not reach the provider"):
+        await registry.token(entry, "alice", SimpleNamespace())
+    assert time.monotonic() - started < 0.5
+    assert registry.store.get("alice", "mcp:tracker").metadata == {"expires_at": 0}
+    assert registry.connected(entry, "alice", SimpleNamespace())
+
+
+def _working_transport(monkeypatch):
+    @asynccontextmanager
+    async def transport(*args, **kwargs):
+        yield (object(), object(), None)
+
+    class Session:
+        def __init__(self, *args):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def initialize(self):
+            return None
+
+        async def list_tools(self, cursor=None):
+            return SimpleNamespace(tools=[], nextCursor=None)
+
+    monkeypatch.setattr("omnigent.server.mcp_registry.streamable_http_client", transport)
+    monkeypatch.setattr("omnigent.server.mcp_registry.ClientSession", Session)
+
+
+@pytest.mark.asyncio
+async def test_execute_stamps_last_use_at_most_hourly(oauth_app, monkeypatch):
+    registry = oauth_app.state.mcp_registry
+    _working_transport(monkeypatch)
+    now = time.time()
+    stamps = {"alice": None, "bob": now - 60, "carol": now - 7200}
+    for user_id, last_used in stamps.items():
+        metadata = {"expires_at": None, "grant_id": user_id}
+        if last_used is not None:
+            metadata["last_used_at"] = last_used
+        registry.store.upsert(
+            user_id,
+            "mcp:tracker",
+            secret={"access_token": "token", "refresh_token": "refresh"},
+            metadata=metadata,
+        )
+
+    for user_id in stamps:
+        assert await registry.execute("tracker", user_id, SimpleNamespace()) == []
+
+    saved = {user: registry.store.get(user, "mcp:tracker").metadata for user in stamps}
+    assert saved["alice"]["last_used_at"] >= now
+    assert saved["alice"]["grant_id"] == "alice"  # other metadata is preserved
+    assert saved["bob"]["last_used_at"] == stamps["bob"]  # fresh stamp left alone
+    assert saved["carol"]["last_used_at"] >= now  # stale stamp refreshed
+
+
+@pytest.mark.asyncio
+async def test_probes_and_catalog_checks_do_not_stamp_last_use(oauth_app, monkeypatch):
+    registry = oauth_app.state.mcp_registry
+    _working_transport(monkeypatch)
+    _store_grant(registry, expires_at=None)
+    await registry.execute("tracker", "alice", SimpleNamespace(), initialize_only=True)
+    assert "last_used_at" not in registry.store.get("alice", "mcp:tracker").metadata
+
+    # A catalog check that refreshes an expired grant is not real use either.
+    _store_grant(registry, expires_at=0)
+    monkeypatch.setattr(
+        registry,
+        "exchange",
+        AsyncMock(
+            return_value={"access_token": "fresh", "refresh_token": "rotated", "expires_in": 3600}
+        ),
+    )
+    entry = registry.services["tracker"]
+    assert await registry.check_connection(entry, "alice", oauth_app.state) is True
+    assert "last_used_at" not in registry.store.get("alice", "mcp:tracker").metadata
+
+
+@pytest.mark.asyncio
+async def test_connect_stamps_last_use(oauth_app, monkeypatch):
+    from omnigent.server.mcp_registry import McpOAuthHooks
+
+    registry = oauth_app.state.mcp_registry
+    registry.store.upsert(
+        "alice",
+        "mcp-pending:tracker",
+        secret={"nonce": "nonce", "verifier": "verifier"},
+        metadata={},
+    )
+    monkeypatch.setattr(
+        registry,
+        "exchange",
+        AsyncMock(
+            return_value={"access_token": "fresh", "refresh_token": "rotated", "expires_in": 3600}
+        ),
+    )
+    before = time.time()
+    await McpOAuthHooks(registry, registry.services["tracker"]).complete(
+        "alice", "code", {"nonce": "nonce", "service": "tracker"}
+    )
+    saved = registry.store.get("alice", "mcp:tracker")
+    assert saved.metadata["last_used_at"] >= before
+    assert "grant_id" in saved.metadata
+
+
+@pytest.mark.asyncio
+async def test_a_failed_last_use_stamp_never_fails_execute(oauth_app, monkeypatch):
+    registry = oauth_app.state.mcp_registry
+    _working_transport(monkeypatch)
+    _store_grant(registry, expires_at=None)
+
+    def failing_replace(*args, **kwargs):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(registry.store, "replace_if_metadata", failing_replace)
+    assert await registry.execute("tracker", "alice", SimpleNamespace()) == []
+    assert "last_used_at" not in registry.store.get("alice", "mcp:tracker").metadata
+
+    # Nor does a stamp touch metadata another replica is refreshing under a claim.
+    monkeypatch.undo()
+    _working_transport(monkeypatch)
+    claim = {"id": "other", "until": time.time() + 60}
+    registry.store.upsert(
+        "alice",
+        "mcp:tracker",
+        secret={"access_token": "token", "refresh_token": "refresh"},
+        metadata={"expires_at": None, "refresh_claim": claim},
+    )
+    assert await registry.execute("tracker", "alice", SimpleNamespace()) == []
+    saved = registry.store.get("alice", "mcp:tracker").metadata
+    assert saved["refresh_claim"] == claim
+    assert "last_used_at" not in saved
