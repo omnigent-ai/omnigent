@@ -2773,7 +2773,7 @@ async def test_worker_mentions_in_review(
 
 @pytest.mark.asyncio
 async def test_agent_mentions_outside_review(board: _Board) -> None:
-    """Refused mentions retain the original skip or router escalation."""
+    """Routine mentions reach live roles and are skipped when refused or disabled."""
     project = board.project()
     board.lead(project)
     author = board.role(project, "Engineer").active_session_id
@@ -2787,7 +2787,6 @@ async def test_agent_mentions_outside_review(board: _Board) -> None:
     assert MENTIONED in board.sent.turns[0].text and author in board.sent.turns[0].text
     board.sent.refused.add(target)
     board.comment(project, ticket, text, by=author)
-    board.comment(project, ticket, "@Lead @Tester check the logs.", by=author)
     await board.worker.run_pass()
     board.sent.refused.clear()
     board.flags = resolve_feature_flags({FEATURES_ENV_VAR: "factory,-factory_agent_role_mentions"})
@@ -2797,9 +2796,32 @@ async def test_agent_mentions_outside_review(board: _Board) -> None:
     assert board.states(project, ticket) == [
         NOTIFICATION_QUEUED,
         NOTIFICATION_SKIPPED,
-        NOTIFICATION_DIGEST_PENDING,
         NOTIFICATION_SKIPPED,
     ]
+
+
+@pytest.mark.parametrize("escalation", ["ask", "router"])
+@pytest.mark.asyncio
+async def test_agent_mentions_preserve_router_digest(board: _Board, escalation: str) -> None:
+    """A live role must not take an escalation away from the router outside review."""
+    project = board.project()
+    board.lead(project)
+    board.role(project, "Tester")
+    author = board.session(project)
+    ticket = board.ticket(project, author)
+    if escalation == "ask":
+        tickets.update_ticket(
+            board.factory,
+            board.agent(project, author),
+            ticket,
+            add_labels=[{"key": "needs-human", "value": ""}],
+            comment="@Tester which release window should we use?",
+        )
+    else:
+        board.comment(project, ticket, "@Lead @Tester check the logs.", by=author)
+    await board.worker.run_pass()
+    assert board.sent.to() == []
+    assert board.states(project, ticket) == [NOTIFICATION_DIGEST_PENDING]
 
 
 @pytest.mark.asyncio

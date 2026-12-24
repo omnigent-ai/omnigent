@@ -9,7 +9,10 @@ events in pages across workspaces and settles each one:
   once the first one, the Reviewer, can take it. While the ticket is there, an agent's
   comment passes between the Reviewer and the worker. The Reviewer's comments don't go to
   the other reviewers. Their comments are relayed to the worker, not to the first Reviewer.
-- Agents can address roles directly, ahead of the usual review relay or router digest.
+- In review, roles a worker ``@``-mentions get the comment before the Reviewer. Outside
+  review, mentioned roles get agent comments that would otherwise be skipped. Asks, final
+  updates, comments clearing needs-human and router mentions still go to the digest.
+- Anything else waits for the router's digest (``DIGEST_PENDING``).
 
 Each project's events are read in their workspace and as the project's owner, and only
 while Factory is on for that owner and the project has turned it on. Each turn acts as
@@ -356,7 +359,7 @@ class _Plan:
     # A listed recipient has no session yet, so the event stays pending after its tier.
     hold: bool = False
     router_id: str | None = None
-    on_refusal: int | None = None
+    skip_on_refusal: bool = False
 
 
 def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
@@ -2104,8 +2107,8 @@ class FactoryNotifications:
         )
         if any(done.values()) and not plan.hold:
             return event, NOTIFICATION_QUEUED
-        if plan.on_refusal is not None:
-            return event, plan.on_refusal
+        if plan.skip_on_refusal:
+            return event, NOTIFICATION_SKIPPED
         return None
 
     def _route_deliveries(
@@ -2381,36 +2384,33 @@ class FactoryNotifications:
         outside_review: bool,
     ) -> _Plan | int:
         payload = event.payload
-        text = str(payload.get("text") or "")
-        escalates = (
+        if (
             payload.get("final") is True
             or payload.get("ask")
             or payload.get("cleared_needs_human")
-        )
-        fallback = NOTIFICATION_DIGEST_PENDING if escalates else NOTIFICATION_SKIPPED
+        ):
+            return NOTIFICATION_DIGEST_PENDING
+        text = str(payload.get("text") or "")
         if "@" not in text:
-            return fallback
-        route_mentions = outside_review and self._agent_role_mentions_enabled()
-        if escalates and not route_mentions:
-            return fallback
+            return NOTIFICATION_SKIPPED
         roles = load_roles()
         router_id = effective_router(factory_settings(project.config), list(roles))
         mentions = mentioned_roles(text, {role.id: role.name for role in roles.values()})
         if router_id in mentions:
-            fallback = NOTIFICATION_DIGEST_PENDING
-        if not route_mentions:
-            return fallback
-        targets = self._mention_targets(roles, mentions, event, exclude=router_id)
+            return NOTIFICATION_DIGEST_PENDING
+        if not outside_review or not self._agent_role_mentions_enabled():
+            return NOTIFICATION_SKIPPED
+        targets = self._mention_targets(roles, mentions, event)
         if not targets or not self._relay_allowed(event):
-            return fallback
+            return NOTIFICATION_SKIPPED
         sessions = self._role_sessions(project, targets, load_roles)
         if not sessions:
-            return fallback
+            return NOTIFICATION_SKIPPED
         turn = comment_turn(ticket, f"Session `{event.actor.session_id}`", text, MENTIONED)
         return _Plan(
             [[_Delivery(session, turn) for session in sessions.values()]],
             relay=True,
-            on_refusal=fallback,
+            skip_on_refusal=True,
         )
 
     @staticmethod
@@ -2418,13 +2418,11 @@ class FactoryNotifications:
         roles: Mapping[str, ProjectIdentity],
         mentions: Sequence[str],
         event: TicketEvent,
-        *,
-        exclude: str | None = None,
     ) -> list[str]:
         return [
             role_id
             for role_id in mentions
-            if role_id != exclude and roles[role_id].active_session_id != event.actor.session_id
+            if roles[role_id].active_session_id != event.actor.session_id
         ][:AGENT_MENTION_LIMIT]
 
     def _routine_agent_update(self, project: Project, event: TicketEvent) -> bool:
