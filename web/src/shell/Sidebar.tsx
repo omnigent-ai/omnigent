@@ -57,6 +57,7 @@ import {
   useSidebarTeamSessions,
   useSidebarSharedTeamSessions,
   useFactorySessionProjectFixed,
+  useFactoryRoleSessionActionsHidden,
   isFactorySessionSummary,
 } from "@/projectHome/useFactorySessionRole";
 import { offersAnyHarness, useCuratedOutHarnesses } from "@/hooks/useCuratedOutHarnesses";
@@ -6582,6 +6583,7 @@ export function ConversationMenuItems({
   reorder?: { previousId?: string; nextId?: string };
 }) {
   const hasFixedFactoryProject = useFactorySessionProjectFixed();
+  const roleActionsHidden = useFactoryRoleSessionActionsHidden(conversation);
   const info = useServerInfo();
   useMutedProjects();
   const isMuted = isSessionMuted(conversation);
@@ -6765,17 +6767,21 @@ export function ConversationMenuItems({
       )}
       {/* Desktop pins from the hover button unless Settings hides it; archived
           rows omit Pin (archive outranks pin). */}
-      {onTogglePinned && !kanbanCard && !isArchived && !isIndentedSibling(conversation) && (
-        <C.Item
-          data-testid="pin-conversation"
-          disabled={pinSaving || (!isPinned && atPinCap)}
-          className={cn("mobile-touch-target", showQuickActions && "md:hidden")}
-          onSelect={() => onTogglePinned(conversation.id)}
-        >
-          {isPinned ? <PinOffIcon className="size-3.5" /> : <PinIcon className="size-3.5" />}
-          {isPinned ? "Unpin" : "Pin"}
-        </C.Item>
-      )}
+      {onTogglePinned &&
+        !kanbanCard &&
+        !isArchived &&
+        !roleActionsHidden &&
+        !isIndentedSibling(conversation) && (
+          <C.Item
+            data-testid="pin-conversation"
+            disabled={pinSaving || (!isPinned && atPinCap)}
+            className={cn("mobile-touch-target", showQuickActions && "md:hidden")}
+            onSelect={() => onTogglePinned(conversation.id)}
+          >
+            {isPinned ? <PinOffIcon className="size-3.5" /> : <PinIcon className="size-3.5" />}
+            {isPinned ? "Unpin" : "Pin"}
+          </C.Item>
+        )}
       {/* Single-user mode has no other users to share with — omit the item
           entirely rather than showing it disabled. */}
       {!kanbanCard &&
@@ -6998,7 +7004,7 @@ export function ConversationMenuItems({
             </TooltipContent>
           </Tooltip>
         ))}
-      {isOwner ? (
+      {roleActionsHidden ? null : isOwner ? (
         <C.Item
           className="mobile-touch-target"
           data-testid="archive-conversation"
@@ -7624,6 +7630,7 @@ function ConversationRowImpl({
   reorderIndex?: number;
 }) {
   const hasFixedFactoryProject = useFactorySessionProjectFixed();
+  const roleActionsHidden = useFactoryRoleSessionActionsHidden(conversation);
   const atPinCap = useContext(PinCapacityContext);
   const pinSaving = useContext(PinSavingContext);
   let pinTooltip = isPinned ? "Unpin" : "Pin";
@@ -8487,6 +8494,7 @@ function ConversationRowImpl({
               (archive outranks pin), so there's no pin action even on hover. */}
           {showQuickActions &&
             !isArchived &&
+            !roleActionsHidden &&
             !familyIndented &&
             !isIndentedSibling(conversation) && (
               <Tooltip disableHoverableContent>
@@ -8529,7 +8537,7 @@ function ConversationRowImpl({
           {/* Archive is owner-only, same as the kebab's Archive item; non-owners
               don't get the quick affordance and instead see that item disabled
               with an explanation. */}
-          {showQuickActions && isOwner && (
+          {showQuickActions && isOwner && !roleActionsHidden && (
             <Tooltip disableHoverableContent>
               <TooltipContent
                 shortcut={

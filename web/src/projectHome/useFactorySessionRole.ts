@@ -48,6 +48,29 @@ export function useFactorySessionProjectFixed() {
   );
 }
 
+/**
+ * Whether to hide global Pin and Archive for *session* because it is a Factory role's
+ * current session. Reads only a cached roster: once it names another active session,
+ * this older one keeps both actions for cleanup.
+ */
+export function useFactoryRoleSessionActionsHidden(
+  session: Pick<Conversation, "id" | "project_id" | "labels"> | null | undefined,
+): boolean {
+  const roleSession = useFactorySessionProjectFixed()(session);
+  const identityId = session?.labels?.["omnigent.project_identity_id"]?.trim() ?? "";
+  const selectActiveSession = useCallback(
+    (page: IdentityPage) =>
+      page.data.find((role) => role.id === apiRoleId(identityId))?.active_session_id,
+    [identityId],
+  );
+  const { data: activeSessionId } = useQuery({
+    ...roleIdentities(roleSession ? (session?.project_id ?? "") : ""),
+    enabled: false,
+    select: selectActiveSession,
+  });
+  return roleSession && (!activeSessionId || activeSessionId === session?.id);
+}
+
 /** Whether *session* is its Factory project's Lead, by its role label, while Factory is on. */
 export function useIsFactoryLeadSession(
   session: Parameters<typeof isFactoryRoleSession>[0],
