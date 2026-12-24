@@ -70,8 +70,8 @@ from omnigent.errors import OmnigentError
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.inner import _proc
 from omnigent.inner.databricks_executor import (
+    _ambient_databricks_config_present,
     _forget_remembered_profile,
-    _read_databrickscfg,
     _remember_profile,
     _ReusedDatabricksTokenSource,
 )
@@ -772,9 +772,9 @@ def _remote_headers(
 
         # A saved workspace stays authoritative when its credentials cannot mint.
         if not server_url or load_databricks_workspace_host(server_url) is None:
-            creds = _read_databrickscfg(None)
-            if creds is not None and creds.token:
-                headers["Authorization"] = f"Bearer {creds.token}"
+            ambient_token = _ambient_databricks_token(server_url)
+            if ambient_token:
+                headers["Authorization"] = f"Bearer {ambient_token}"
     # Workspace routing: when a ?o= selector was recorded at login, name the
     # workspace or the request routes to the account. Merged onto the result
     # because these ad-hoc requests carry no httpx Auth. ``host_id`` pins a
@@ -808,6 +808,17 @@ def _shared_token_source(server_url: str | None) -> _ReusedDatabricksTokenSource
     if source is None:
         source = _databricks_auth_cache[key] = _ReusedDatabricksTokenSource(server_url)
     return source
+
+
+def _ambient_databricks_token(server_url: str | None) -> str | None:
+    """Return a bearer from ambient Databricks credentials via the shared token source.
+
+    :param server_url: The remote server URL, or ``None`` for an unshared source.
+    :returns: The bearer token, or ``None`` when no ambient credentials resolve.
+    """
+    if not _ambient_databricks_config_present():
+        return None
+    return _shared_token_source(server_url).current_token()
 
 
 def _remember_accepted_credential(server_url: str, authorization: str | None) -> None:
@@ -1065,8 +1076,7 @@ def _server_auth(server_url: str | None = None) -> httpx.Auth | None:
 
         if load_token(server_url) or load_databricks_workspace_host(server_url):
             return _DatabricksTokenAuth(server_url=server_url)
-    creds = _read_databrickscfg(None)
-    if creds is not None and creds.token:
+    if _ambient_databricks_token(server_url):
         return _DatabricksTokenAuth(server_url=server_url)
     return None
 
