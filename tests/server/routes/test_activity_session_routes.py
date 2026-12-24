@@ -24,6 +24,7 @@ from fastapi import FastAPI
 
 from omnigent.db.utils import now_epoch
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory import identity_sessions
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.native._native_supersession import clear_replacement_create_body
 from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
@@ -576,6 +577,52 @@ async def test_a_sandbox_role_start_cancelled_by_its_report_keeps_its_session_bo
     assert session is not None and not session.archived
     lead = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, LEAD_IDENTITY_UUID)
     assert lead is not None and lead.active_session_id == reported.session_id
+
+
+async def test_a_sandbox_role_start_that_lost_its_bind_archives_its_session_when_cancelled(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Another start binds the role first, so no one adopts this start's session. An
+    # observer cancelled by its report leaves it archived, and the winner live and bound.
+    client = client_for("factory")
+    client._transport.app.state.sandbox_config = parse_sandbox_config(_SANDBOXES)
+    store = SqlAlchemyConversationStore(db_uri)
+    winners: list[str] = []
+    bind = identity_sessions.bind_role_session
+
+    async def bind_after_a_winner(
+        factory: Any, project_id: str, identity_id: str, expected: str | None, session_id: str
+    ) -> bool:
+        winners.append(store.create_conversation(project_id=project_id).id)
+        assert factory.identities.set_active_session(
+            project_id, identity_id, winners[-1], expected=expected
+        )
+        return await bind(factory, project_id, identity_id, expected, session_id)
+
+    monkeypatch.setattr(identity_sessions, "bind_role_session", bind_after_a_winner)
+    repository = {"url": "https://git.example.com/team/app.git", "branch": "main"}
+    config = {"agent_id": PROJECT_AGENT_ID, "repository": repository, "host_id": "__sandbox__"}
+    created = await client.post(
+        "/v1/projects", json={"name": "P", "config": config}, headers=HEADERS
+    )
+    project_id = created.json()["id"]
+    enabled = await client.put(
+        f"/v1/projects/{project_id}/factory", json={"enabled": True}, headers=HEADERS
+    )
+    assert enabled.status_code == 200, enabled.text
+    observer = _observe(_CancelledByReport(SessionCreated))
+
+    started = await _start(client, project_id, "orchestrator")
+
+    assert started.status_code == _CANCELLED_REQUEST, started.text
+    (reported,) = observer.of(SessionCreated)
+    loser = store.get_conversation(reported.session_id)
+    assert loser is not None and loser.archived
+    [winner_id] = winners
+    winner = store.get_conversation(winner_id)
+    assert winner is not None and not winner.archived
+    lead = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, LEAD_IDENTITY_UUID)
+    assert lead is not None and lead.active_session_id == winner_id
 
 
 @pytest.mark.parametrize(
