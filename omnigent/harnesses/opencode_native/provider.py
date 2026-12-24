@@ -561,8 +561,24 @@ def _databricks_bearer_token(profile: str, url: str) -> str | None:
     from omnigent.tools.mcp import (
         databricks_bearer_url_permitted,
         mcp_databricks_auth_host_binding_enabled,
+        profile_workspace_host,
     )
 
+    if mcp_databricks_auth_host_binding_enabled():
+        # Check the destination before building the config: that can already
+        # acquire credentials (CLI token fetch, browser login).
+        try:
+            workspace_host = profile_workspace_host(profile)
+        except Exception as exc:  # noqa: BLE001 - SDK absent / bad profile.
+            _logger.info("opencode MCP databricks config failed for %r: %r", profile, exc)
+            return None
+        if not databricks_bearer_url_permitted(url, workspace_host):
+            _logger.warning(
+                "opencode MCP URL is not on profile %r's workspace or an allow-listed host; "
+                "not attaching the Databricks bearer",
+                profile,
+            )
+            raise _BearerUrlRefused(profile)
     try:
         from databricks.sdk.core import Config
 
@@ -570,15 +586,6 @@ def _databricks_bearer_token(profile: str, url: str) -> str | None:
     except Exception as exc:  # noqa: BLE001 - SDK absent / bad profile.
         _logger.info("opencode MCP databricks config failed for %r: %r", profile, exc)
         return None
-    if mcp_databricks_auth_host_binding_enabled() and not databricks_bearer_url_permitted(
-        url, str(config.host or "")
-    ):
-        _logger.warning(
-            "opencode MCP URL is not on profile %r's workspace or an allow-listed host; "
-            "not attaching the Databricks bearer",
-            profile,
-        )
-        raise _BearerUrlRefused(profile)
     try:
         headers = config.authenticate() or {}
         authz = headers.get("Authorization", "")

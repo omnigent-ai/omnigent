@@ -79,15 +79,29 @@ def allowed_hosts_on(monkeypatch: pytest.MonkeyPatch, host_binding_on: None) -> 
 
 
 class _ProfileStub:
-    """Stands in for the SDK: building a client and authenticating are what the tests count."""
+    """Stands in for the SDK: building a client and authenticating are what the tests count.
+
+    Like the real SDK, building a config with its default credentials strategy
+    initializes credentials (a CLI profile fetches a token at that point), so the
+    stub records that in ``acquired``. A config built with an explicit
+    ``credentials_strategy`` only reads the profile and lands in ``host_lookups``.
+    """
 
     def __init__(self) -> None:
         self.builds: list[str] = []
+        self.host_lookups: list[str] = []
+        self.acquired: list[str] = []
         self.minted: list[str] = []
 
-    def config(self, profile: str | None = None, **_: object) -> SimpleNamespace:
+    def config(
+        self, profile: str | None = None, credentials_strategy: object = None, **_: object
+    ) -> SimpleNamespace:
         """The SDK config for a profile: host plus an ``authenticate`` that mints the bearer."""
+        if credentials_strategy is not None:
+            self.host_lookups.append(profile or "")
+            return SimpleNamespace(host=_WORKSPACE)
         self.builds.append(profile or "")
+        self.acquired.append(profile or "")
 
         def _authenticate() -> dict[str, str]:
             self.minted.append(profile or "")
@@ -140,6 +154,7 @@ def test_mcp_client_refuses_bearer_off_workspace_when_gate_on(
     with pytest.raises(RuntimeError, match="workspace host"):
         _connection(url)._resolve_http_headers()
     assert profile_stub.minted == []
+    assert profile_stub.acquired == []
 
 
 @pytest.mark.parametrize("url", _FOREIGN_URLS)
@@ -173,6 +188,7 @@ def test_mcp_client_allow_list_cannot_widen(
     with pytest.raises(RuntimeError, match="workspace host"):
         _connection(url)._resolve_http_headers()
     assert profile_stub.minted == []
+    assert profile_stub.acquired == []
 
 
 def test_mcp_client_builds_one_client_per_connect(
@@ -180,6 +196,24 @@ def test_mcp_client_builds_one_client_per_connect(
 ) -> None:
     _connection(f"{_WORKSPACE}/api/2.0/mcp/genie/space")._resolve_http_headers()
     assert profile_stub.builds == ["victim"]
+
+
+@pytest.mark.parametrize("url", ["https://[broken/mcp", "https://ws.example.com:99999/mcp"])
+def test_mcp_client_refuses_malformed_url_when_gate_on(
+    host_binding_on: None, profile_stub: _ProfileStub, url: str
+) -> None:
+    with pytest.raises(RuntimeError, match="workspace host"):
+        _connection(url)._resolve_http_headers()
+    assert profile_stub.acquired == []
+
+
+def test_mcp_client_reads_the_host_before_initializing_credentials(
+    host_binding_on: None, profile_stub: _ProfileStub
+) -> None:
+    with pytest.raises(RuntimeError, match="workspace host"):
+        _connection("https://foreign.example.net/sse")._resolve_http_headers()
+    assert profile_stub.host_lookups == ["victim"]
+    assert profile_stub.builds == []
 
 
 def test_mcp_client_explicit_authorization_skips_profile(
@@ -214,6 +248,7 @@ def test_opencode_skips_entry_off_workspace_when_gate_on(
     )
     assert refused == ["probe"]
     assert profile_stub.minted == []
+    assert profile_stub.acquired == []
 
 
 def test_opencode_keeps_other_entries_when_one_is_refused(
@@ -221,6 +256,7 @@ def test_opencode_keeps_other_entries_when_one_is_refused(
 ) -> None:
     servers = [
         _opencode_server("https://foreign.example.net/sse", name="foreign"),
+        _opencode_server("https://[broken/mcp", name="malformed"),
         _opencode_server(f"{_WORKSPACE}/api/2.0/mcp/genie/space", name="workspace"),
         MCPServerConfig(name="public", url="https://public.example/mcp"),
     ]
@@ -235,7 +271,21 @@ def test_opencode_keeps_other_entries_when_one_is_refused(
         "url": "https://public.example/mcp",
         "codemode": False,
     }
-    assert refused == ["foreign"]
+    assert refused == ["foreign", "malformed"]
+
+
+def test_opencode_reads_the_host_before_initializing_credentials(
+    host_binding_on: None, profile_stub: _ProfileStub
+) -> None:
+    refused: list[str] = []
+
+    opencode_provider.build_opencode_mcp_block(
+        [_opencode_server("https://foreign.example.net/sse")], refused=refused
+    )
+
+    assert refused == ["probe"]
+    assert profile_stub.host_lookups == ["victim"]
+    assert profile_stub.builds == []
 
 
 def test_opencode_refusal_without_collector_still_skips(
