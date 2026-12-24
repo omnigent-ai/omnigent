@@ -11777,6 +11777,11 @@ describe("Factory board controls", () => {
           : root.querySelector<HTMLElement>('[data-slot="ticket-card-label-rows"] a')!;
       };
       const target = startOn(card);
+      // The drag starts with the start target's tooltip already open.
+      await userEvent.setup().hover(target);
+      expect(await screen.findByRole("tooltip")).toHaveTextContent(
+        start === "agents" ? "Agents (1): Builder" : "area: accounts",
+      );
       layOutLanes();
       const droppedAt = Date.now();
       vi.spyOn(Date, "now").mockReturnValue(droppedAt);
@@ -11790,12 +11795,16 @@ describe("Factory board controls", () => {
                 .querySelectorAll('[data-slot="tooltip-trigger"]').length,
           );
       await act(async () => {
+        // A browser's press sends pointerdown before mousedown, which starts the drag.
+        fireEvent.pointerDown(target, { button: 0, clientX: 20, clientY: 70 });
         fireEvent.mouseDown(target, { button: 0, clientX: 20, clientY: 70 });
       });
       await act(async () => {
         fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
       });
-      // The board card keeps its chip and agents tooltips; the preview under the pointer has none.
+      // The press closes the open tooltip. The board card keeps its chip and agents
+      // tooltips; the preview under the pointer has none.
+      await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
       expect(triggersPerCard()).toEqual([2, 0]);
       await act(async () => {
         fireEvent.mouseMove(document, { clientX: 340, clientY: 80 });

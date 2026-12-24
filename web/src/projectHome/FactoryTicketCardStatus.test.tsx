@@ -353,6 +353,7 @@ describe("ticket card metadata", () => {
         // The stack sits above the card link, so only its styled tooltip shows there.
         const trigger = screen.getByTestId("factory-card-agents").parentElement!;
         const overlay = trigger.querySelector("a")!;
+        expect(trigger).toHaveClass("pointer-events-auto", "relative", "z-10");
         expect(trigger).not.toHaveAttribute("title");
         expect(overlay).not.toHaveAttribute("title");
         if (!capped) {
@@ -486,7 +487,8 @@ describe("ticket card metadata", () => {
     const chipLink = rows.querySelector("a")!;
     expect(chipLink).not.toBeNull();
     expect(chipLink).toHaveClass("pointer-events-auto", "absolute", "inset-0", "z-10");
-    expect(chipLink.parentElement).toHaveClass("relative");
+    // The chip itself takes the pointer above the card link, or its tooltip never opens.
+    expect(chipLink.parentElement).toHaveClass("pointer-events-auto", "relative", "z-10");
     await user.hover(chipLink);
     expect(await screen.findByRole("tooltip")).toHaveTextContent(
       "context: Full text of a long label",
