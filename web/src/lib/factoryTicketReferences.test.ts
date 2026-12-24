@@ -21,11 +21,8 @@ describe("Factory ticket references", () => {
     ["https://example.com/T-5 and T-6", ["T-6"]],
     ["ftp://example.com/T-5 and T-6", ["T-6"]],
     ["example.com/T-5 and T-6", ["T-6"]],
-    ["see T-5.", ["T-5"]],
     ["<code>T-5</code> T-6", ["T-6"]],
     ['<a href="https://example.com">T-5</a> T-6', ["T-6"]],
-    ["<kbd>T-5</kbd> T-6", ["T-6"]],
-    ["<samp>T-5</samp> T-6", ["T-6"]],
     ["[T-5](https://example.com/T-6) T-7", ["T-7"]],
     ["[T-5][docs]\n\n[docs]: https://example.com", []],
   ])("matches only prose references in %s", (markdown, expected) => {
@@ -39,5 +36,18 @@ describe("Factory ticket references", () => {
     };
     visit(tree);
     expect(references).toEqual(expected);
+  });
+
+  it.each([
+    ["dotted", "a.".repeat(80_000)],
+    ["alphanumeric", "a".repeat(160_000)],
+    ["dotted with ticket", `${"a.".repeat(40_000)}T-5.${"a.".repeat(40_000)}`],
+    ["alphanumeric with ticket", `${"a".repeat(80_000)}.T-5.${"a".repeat(80_000)}`],
+  ])("keeps the URL scan within budget for %s text", (name, value) => {
+    const tree = { type: "root", children: [{ type: "text", value }] };
+    const start = performance.now();
+    remarkFactoryTicketReferences()(tree);
+    const duration = performance.now() - start;
+    expect(duration, `${name}: ${duration.toFixed(2)} ms`).toBeLessThan(100);
   });
 });

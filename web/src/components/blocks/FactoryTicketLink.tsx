@@ -2,9 +2,12 @@ import { QueryClient, skipToken, useQuery } from "@tanstack/react-query";
 import {
   createContext,
   useContext,
+  useEffect,
   useMemo,
+  useRef,
   useState,
   type MouseEvent,
+  type MutableRefObject,
   type ReactNode,
 } from "react";
 import { useProjects } from "@/hooks/useConversations";
@@ -17,7 +20,7 @@ import {
   type FactorySettings,
 } from "@/lib/factoryApi";
 import { factoryTicketPath } from "@/lib/factoryTicketReferences";
-import { Link, useNavigate } from "@/lib/routing";
+import { Link, useLocation, useNavigate } from "@/lib/routing";
 import { ApiError } from "@/lib/sessionsApi";
 import { readFactorySettings, useFactoryFeature } from "@/projectHome/useFactoryProject";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -34,6 +37,7 @@ const SUMMARY_QUERY_OPTIONS = {
 const FactoryTicketLinksContext = createContext<{
   projectId: string;
   summaries: QueryClient;
+  latestActivation: MutableRefObject<symbol | null>;
 } | null>(null);
 
 export function FactoryTicketLinksProvider({
@@ -57,8 +61,9 @@ export function FactoryTicketLinksProvider({
   const enabled = project?.factory_enabled ?? settings.data?.enabled;
   // Keep summaries across message unmounts and chat switches; their keys include the project.
   const [summaries] = useState(() => new QueryClient());
+  const latestActivation = useRef<symbol | null>(null);
   const value = useMemo(
-    () => (projectId && enabled === true ? { projectId, summaries } : null),
+    () => (projectId && enabled === true ? { projectId, summaries, latestActivation } : null),
     [projectId, enabled, summaries],
   );
   return (
@@ -111,6 +116,16 @@ async function loadSummary(
 export function FactoryTicketLink({ reference }: { reference: string }) {
   const scope = useFactoryTicketLinks();
   const navigate = useNavigate();
+  const location = useLocation();
+  const currentLocation = useRef(location);
+  currentLocation.current = location;
+  const pendingIntent = useRef<symbol | null>(null);
+  useEffect(
+    () => () => {
+      pendingIntent.current = null;
+    },
+    [scope, reference],
+  );
   const [requested, setRequested] = useState(false);
   const queryKey = ["ticket-summary", scope?.projectId, reference];
   const load = scope ? () => loadSummary(scope.projectId, reference, scope.summaries) : undefined;
@@ -127,12 +142,20 @@ export function FactoryTicketLink({ reference }: { reference: string }) {
   const path = factoryTicketPath(scope.projectId, reference);
   const missing = summary.data?.kind === "missing";
   const activate = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (pendingIntent.current !== null) {
+      event.preventDefault();
+      return;
+    }
+    const intent = Symbol();
+    scope.latestActivation.current = intent;
     if (missing) {
       event.preventDefault();
       return;
     }
     if (summary.data !== undefined) return;
     event.preventDefault();
+    pendingIntent.current = intent;
+    const activatedAt = location;
     setRequested(true);
     const primary =
       event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
@@ -140,7 +163,15 @@ export function FactoryTicketLink({ reference }: { reference: string }) {
     void scope.summaries
       .fetchQuery({ ...SUMMARY_QUERY_OPTIONS, queryKey, queryFn: load })
       .then((result) => {
-        if (primary && result.kind !== "missing") void navigate(path);
+        if (pendingIntent.current !== intent) return;
+        pendingIntent.current = null;
+        if (
+          primary &&
+          result.kind !== "missing" &&
+          currentLocation.current === activatedAt &&
+          scope.latestActivation.current === intent
+        )
+          void navigate(path);
       });
   };
   const text = missing

@@ -1,14 +1,17 @@
 // Guards Factory-only links, lazy summaries, and resolution before primary or modified navigation.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
+import { SideChatPane } from "@/components/chat/SideChatPane";
+import { conversationRegistry } from "@/store/conversationRegistry";
+import { useChatStore } from "@/store/chatStore";
+import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import { BubbleView } from "@/components/chat/chatBubbleParts";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys } from "@/lib/factoryApi";
-import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 import { BlockRenderer } from "./BlockRenderer";
 import { FactoryTicketLinksProvider } from "./FactoryTicketLink";
 
@@ -17,30 +20,57 @@ const MESSAGE = "Check T-5 and T-6.";
 let client: QueryClient;
 let requests: string[];
 let numberStatus: number;
-let numberGate: Promise<void> | undefined;
+const numberGates = new Map<string, Promise<void>>();
+const initialStoreState = useChatStore.getState();
+
+function holdNumber(reference: string) {
+  let release = () => {};
+  numberGates.set(
+    reference,
+    new Promise<void>((resolve) => {
+      release = resolve;
+    }),
+  );
+  return release;
+}
 
 function Location() {
-  return <output data-testid="location">{useLocation().pathname}</output>;
+  const navigate = useNavigate();
+  return (
+    <>
+      <output data-testid="location">{useLocation().pathname}</output>
+      <button type="button" onClick={() => void navigate("/c/other-chat")}>
+        Other chat
+      </button>
+      <button type="button" onClick={() => void navigate(-1)}>
+        Back
+      </button>
+    </>
+  );
 }
 
 beforeEach(() => {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   requests = [];
   numberStatus = 200;
-  numberGate = undefined;
+  numberGates.clear();
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
     const path = new URL(input instanceof Request ? input.url : String(input), "http://localhost")
       .pathname;
     requests.push(path);
     if (path.startsWith(`${PROJECT}/tickets/numbers/`)) {
-      await numberGate;
+      await numberGates.get(path.split("/").at(-1)!);
       return numberStatus === 200
-        ? Response.json({ id: "ticket-a", project_id: "project-a", number: 5 })
+        ? Response.json({
+            id: path.endsWith("T-6") ? "ticket-b" : "ticket-a",
+            project_id: "project-a",
+            number: path.endsWith("T-6") ? 6 : 5,
+          })
         : Response.json({ error: { message: "Ticket unavailable" } }, { status: numberStatus });
     }
-    if (path === `${PROJECT}/tickets/ticket-a`)
+    if (path === `${PROJECT}/tickets/ticket-a` || path === `${PROJECT}/tickets/ticket-b`)
       return Response.json({
-        title: "Ship the page",
+        title: path.endsWith("ticket-b") ? "Fix the export" : "Ship the page",
         stage_id: "review",
         labels: [{ key: "assignee", value: "Designer" }],
       });
@@ -56,6 +86,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   client.clear();
+  conversationRegistry.clear();
+  useChatStore.setState(initialStoreState);
   vi.unstubAllGlobals();
 });
 
@@ -63,24 +95,31 @@ function renderChat({
   projectId = "project-a" as string | null,
   enabled = true,
   factoryAvailable = true,
-  assistant = true,
   userMessage = false,
   text = MESSAGE,
   shared = false,
+  sideChat = false,
 } = {}) {
   client.setQueryData(["session", "chat-a"], { projectId });
   client.setQueryData(
     ["projects"],
-    shared ? [] : [{ id: "project-a", name: "Project", factory_enabled: enabled }],
+    shared
+      ? []
+      : [
+          { id: "project-a", name: "Project", factory_enabled: enabled },
+          ...(sideChat ? [{ id: "project-b", name: "Child project", factory_enabled: true }] : []),
+        ],
   );
   if (shared) client.setQueryData(factoryKeys.settings("project-a"), { enabled });
-  const content = (shown: boolean) => (
+  const content = (shown: boolean, available = factoryAvailable) => (
     <QueryClientProvider client={client}>
-      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: factoryAvailable }}>
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: available }}>
         <MemoryRouter initialEntries={["/c/chat-a"]}>
           <FactoryTicketLinksProvider sessionId="chat-a">
             {shown &&
-              (userMessage ? (
+              (sideChat ? (
+                <SideChatPane childId="child-chat" fullSession readOnly />
+              ) : userMessage ? (
                 <BubbleView
                   bubble={{
                     kind: "user",
@@ -88,15 +127,11 @@ function renderChat({
                     content: [{ type: "input_text", text }],
                   }}
                 />
-              ) : assistant ? (
+              ) : (
                 <BlockRenderer
                   items={[{ kind: "text", itemId: "reply-a", text, final: true }]}
                   sessionStatus="idle"
                 />
-              ) : (
-                <FilePathAwareMessageResponse className="chat-markdown" mode="static" breaks>
-                  {text}
-                </FilePathAwareMessageResponse>
               ))}
           </FactoryTicketLinksProvider>
           <Location />
@@ -105,7 +140,11 @@ function renderChat({
     </QueryClientProvider>
   );
   const view = render(content(true));
-  return { ...view, showMessage: (shown: boolean) => view.rerender(content(shown)) };
+  return {
+    ...view,
+    showMessage: (shown: boolean) => view.rerender(content(shown)),
+    setFactoryAvailable: (available: boolean) => view.rerender(content(true, available)),
+  };
 }
 
 it.each([false, true])(
@@ -124,8 +163,41 @@ it.each([false, true])(
   },
 );
 
-it("links a settled reply when the existing project cache identifies Factory", async () => {
-  renderChat({ enabled: false });
+it("uses the side chat's project instead of its parent's Factory scope", async () => {
+  client.setQueryData(["session", "child-chat"], {
+    id: "child-chat",
+    projectId: "project-b",
+    labels: {},
+  });
+  // The pane can show its existing transcript while the stream is still hydrating.
+  conversationRegistry.acquire("child-chat").setState({
+    loadingConversation: true,
+    sessionStatus: "idle",
+    blocks: itemsToBlocks([
+      {
+        id: "reply-child",
+        response_id: "turn-child",
+        type: "message",
+        role: "assistant",
+        status: "completed",
+        content: [{ type: "output_text", text: MESSAGE }],
+      },
+    ]),
+  });
+  renderChat({ sideChat: true });
+  expect(await screen.findByRole("link", { name: "T-5" })).toHaveAttribute(
+    "href",
+    "/projects/project-b/T-5",
+  );
+  expect(screen.getByRole("link", { name: "T-6" })).toHaveAttribute(
+    "href",
+    "/projects/project-b/T-6",
+  );
+  expect(requests).toEqual([]);
+});
+
+it("updates settled replies when Factory turns on and off", async () => {
+  const view = renderChat({ enabled: false });
   expect(screen.queryAllByRole("link")).toHaveLength(0);
   await act(async () => {
     client.setQueryData(["projects"], [{ id: "project-a", factory_enabled: true }]);
@@ -135,13 +207,15 @@ it("links a settled reply when the existing project cache identifies Factory", a
     "/projects/project-a/T-5",
   );
   expect(requests).toEqual([]);
+  view.setFactoryAvailable(false);
+  expect(screen.queryAllByRole("link")).toHaveLength(0);
+  expect(requests).toEqual([]);
 });
 
 it.each([
   { enabled: false },
   { projectId: null },
   { factoryAvailable: false },
-  { assistant: false },
   { userMessage: true },
 ])("keeps ordinary chat DOM unchanged for %j", (options) => {
   const view = renderChat(options);
@@ -161,10 +235,6 @@ it.each([
             content: [{ type: "input_text", text: MESSAGE }],
           }}
         />
-      ) : options.assistant === false ? (
-        <FilePathAwareMessageResponse className="chat-markdown" mode="static" breaks>
-          {MESSAGE}
-        </FilePathAwareMessageResponse>
       ) : (
         <BlockRenderer
           items={[{ kind: "text", itemId: "reply-a", text: MESSAGE, final: true }]}
@@ -232,10 +302,7 @@ it.each([
   "resolves $activation while lookup is pending (HTTP $status, focused: $focused)",
   async ({ activation, status, focused }) => {
     numberStatus = status;
-    let release = () => {};
-    numberGate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    const release = holdNumber("T-5");
     renderChat();
     const link = screen.getByRole("link", { name: "T-5" });
     expect(requests).toEqual([]);
@@ -254,7 +321,6 @@ it.each([
     expect(requests).toEqual([`${PROJECT}/tickets/numbers/T-5`]);
     await act(async () => {
       release();
-      await numberGate;
     });
     const primary = activation === "click" || activation === "Enter";
     if (status === 404) {
@@ -273,6 +339,20 @@ it.each([
             new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true }),
           ),
         ).toBe(true);
+      else {
+        let prevented: boolean | undefined;
+        // Inspect cancellation before suppressing jsdom's native navigation of modified links.
+        document.addEventListener(
+          "click",
+          (event) => {
+            prevented = event.defaultPrevented;
+            event.preventDefault();
+          },
+          { once: true },
+        );
+        fireEvent.click(link, { ctrlKey: true });
+        expect(prevented).toBe(false);
+      }
     }
     if (!primary || status === 404)
       expect(screen.getByTestId("location")).toHaveTextContent("/c/chat-a");
@@ -282,6 +362,74 @@ it.each([
         ? [`${PROJECT}/tickets/numbers/T-5`, `${PROJECT}/tickets/ticket-a`, `${PROJECT}/factory`]
         : [`${PROJECT}/tickets/numbers/T-5`],
     );
+  },
+);
+
+it.each(["route change", "unmount"])("cancels pending navigation after %s", async (change) => {
+  const release = holdNumber("T-5");
+  const view = renderChat();
+  fireEvent.click(screen.getByRole("link", { name: "T-5" }));
+  if (change === "route change")
+    fireEvent.click(screen.getByRole("button", { name: "Other chat" }));
+  else view.showMessage(false);
+  await act(async () => {
+    release();
+  });
+  expect(screen.getByTestId("location")).toHaveTextContent(
+    change === "route change" ? "/c/other-chat" : "/c/chat-a",
+  );
+  expect(requests).toEqual([
+    `${PROJECT}/tickets/numbers/T-5`,
+    `${PROJECT}/tickets/ticket-a`,
+    `${PROJECT}/factory`,
+  ]);
+});
+
+it("consumes repeated clicks as one pending navigation and one history entry", async () => {
+  const release = holdNumber("T-5");
+  renderChat();
+  const link = screen.getByRole("link", { name: "T-5" });
+  fireEvent.click(link);
+  expect(fireEvent.click(link)).toBe(false);
+  expect(fireEvent.click(link, { ctrlKey: true })).toBe(false);
+  await act(async () => {
+    release();
+  });
+  expect(screen.getByTestId("location")).toHaveTextContent("/projects/project-a/T-5");
+  fireEvent.click(screen.getByRole("button", { name: "Back" }));
+  expect(screen.getByTestId("location")).toHaveTextContent("/c/chat-a");
+  expect(requests).toEqual([
+    `${PROJECT}/tickets/numbers/T-5`,
+    `${PROJECT}/tickets/ticket-a`,
+    `${PROJECT}/factory`,
+  ]);
+});
+
+it.each(["T-5", "T-6"])(
+  "honors the latest link activation when %s resolves first",
+  async (first) => {
+    const releases = { "T-5": holdNumber("T-5"), "T-6": holdNumber("T-6") };
+    renderChat();
+    fireEvent.click(screen.getByRole("link", { name: "T-5" }));
+    fireEvent.click(screen.getByRole("link", { name: "T-6" }));
+    const second = first === "T-5" ? "T-6" : "T-5";
+    await act(async () => {
+      releases[first as keyof typeof releases]();
+    });
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      first === "T-5" ? "/c/chat-a" : "/projects/project-a/T-6",
+    );
+    await act(async () => {
+      releases[second]();
+    });
+    expect(screen.getByTestId("location")).toHaveTextContent("/projects/project-a/T-6");
+    expect(requests).toEqual([
+      `${PROJECT}/tickets/numbers/T-5`,
+      `${PROJECT}/tickets/numbers/T-6`,
+      `${PROJECT}/tickets/${first === "T-5" ? "ticket-a" : "ticket-b"}`,
+      `${PROJECT}/factory`,
+      `${PROJECT}/tickets/${second === "T-5" ? "ticket-a" : "ticket-b"}`,
+    ]);
   },
 );
 
