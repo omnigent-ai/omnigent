@@ -31,6 +31,7 @@ from omnigent.factory.config_template import (
     ConfigTemplate,
     invalid,
     parse_template,
+    template_yaml,
 )
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
 from omnigent.factory.project_settings import (
@@ -253,12 +254,24 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     @router.get("/projects/{project_id}/factory/template")
     async def export_template(
         request: Request, response: Response, caller: template_caller
-    ) -> dict[str, Any]:
+    ) -> Any:
         factory = factory_for(request, caller.project.user_id)
         response.headers["Cache-Control"] = "no-store"
-        return await asyncio.to_thread(
+        response.headers["Vary"] = "Accept"
+        document = await asyncio.to_thread(
             factory.settings.read_config_template, caller.project.id, caller.user_id
         )
+        if request.headers.get("accept") == "application/yaml":
+            return Response(
+                await asyncio.to_thread(template_yaml, document),
+                media_type="application/yaml",
+                headers={
+                    "Cache-Control": "no-store",
+                    "Vary": "Accept",
+                    "Content-Disposition": 'attachment; filename="factory-template.yaml"',
+                },
+            )
+        return document
 
     async def template_body(request: Request) -> ConfigTemplate:
         data = bytearray()

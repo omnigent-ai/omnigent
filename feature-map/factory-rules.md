@@ -226,12 +226,16 @@ and ownership transfer remain outside Config.
 ## Project templates
 
 With Factory and `factory_config_templates` enabled, the project owner can
-open **Config → Advanced → Export template** to download a version 1 JSON
-file. Review the file for private text before sharing. Secret scanning can
+open **Config → Advanced → Export template** to download
+`factory-template.yaml` (version 1). Review the file for private text before sharing.
+Secret scanning can
 catch recognizable credentials but cannot identify all sensitive prose.
 
 In another Factory project you own, choose **Import template** and select the
-file (UTF-8 JSON, up to 512 KiB). Read the proposed changes and instructions.
+file (UTF-8 `.yaml` or `.yml`, up to 512 KiB). Use a single YAML document
+with unique keys, without tags, anchors, aliases or merge keys. Quote text
+like `"yes"`, `"00123"` or `"null"`. Use `|` for multiline instructions.
+Review the proposed changes and instructions.
 Agents will follow the imported guidance. **Cancel** discards the preview.
 **Confirm import** applies all changes together after checking the preview
 against the destination again. If the setup changed, reopen the file to

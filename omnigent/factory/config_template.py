@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Hashable
 from typing import Any, Literal
 
+import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.errors import ErrorCode, OmnigentError
@@ -87,23 +89,78 @@ def invalid(message: str) -> OmnigentError:
     return OmnigentError(message, code=ErrorCode.INVALID_INPUT)
 
 
-def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("duplicate field")
-    return fields
+class _TemplateLoader(yaml.SafeLoader):
+    # Limit the tree during composition, before YAML constructs any values.
+    depth = 0
+    remaining = 2048
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        event = self.peek_event()
+        if (
+            isinstance(event, yaml.AliasEvent)
+            or getattr(event, "anchor", None)
+            or getattr(event, "tag", None)
+        ):
+            raise invalid("Remove YAML anchors, aliases and explicit tags.")
+        if self.depth >= 12 or self.remaining <= 0:
+            raise invalid("Too many nested levels or entries in the template.")
+        self.remaining -= 1
+        self.depth += 1
+        try:
+            node = super().compose_node(parent, index)
+            if node is None or node.tag not in {
+                "tag:yaml.org,2002:map",
+                "tag:yaml.org,2002:seq",
+                "tag:yaml.org,2002:str",
+                "tag:yaml.org,2002:bool",
+                "tag:yaml.org,2002:null",
+                "tag:yaml.org,2002:int",
+            }:
+                raise invalid("Quote YAML text that looks like a date or number.")
+            if node.tag == "tag:yaml.org,2002:int" and len(node.value) > 10:
+                raise invalid("Quote long numbers used as text.")
+            return node
+        finally:
+            self.depth -= 1
+
+    def construct_mapping(self, node: Any, deep: bool = False) -> dict[Hashable, Any]:
+        fields: dict[Hashable, Any] = {}
+        for key, value in node.value:
+            if key.tag != "tag:yaml.org,2002:str" or key.value in fields:
+                raise invalid("Use unique text keys in every YAML mapping.")
+            fields[key.value] = self.construct_object(value, deep=deep)
+        return fields
+
+
+class _TemplateDumper(yaml.SafeDumper):
+    def represent_str(self, data: str) -> Any:
+        return self.represent_scalar(
+            "tag:yaml.org,2002:str", data, style="|" if "\n" in data else None
+        )
+
+
+_TemplateDumper.add_representer(str, _TemplateDumper.represent_str)
+
+
+def template_yaml(document: dict[str, Any]) -> str:
+    content = yaml.dump(document, Dumper=_TemplateDumper, sort_keys=False, allow_unicode=True)
+    if len(content.encode()) > MAX_TEMPLATE_BYTES:
+        raise invalid("Shorten the template to fit 512 KiB.")
+    return content
 
 
 def parse_template(data: bytes) -> ConfigTemplate:
     try:
-        raw = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_fields)
+        if len(data) > MAX_TEMPLATE_BYTES:
+            raise invalid("Template exceeds 512 KiB.")
+        raw = yaml.load(data.decode("utf-8"), Loader=_TemplateLoader)
         if not isinstance(raw, dict) or type(raw.get("version")) is not int or raw["version"] != 1:
             raise invalid("Choose a version 1 Factory configuration template.")
         template = ConfigTemplate.model_validate(raw, strict=True)
         template.check()
         return template
-    except (ValueError, RecursionError) as exc:
-        raise invalid("Invalid Factory template. Check the JSON and required fields.") from exc
+    except (yaml.YAMLError, ValueError, OverflowError, RecursionError) as exc:
+        raise invalid("Invalid Factory template. Check the YAML and required fields.") from exc
 
 
 class ImportPlan(BaseModel):
