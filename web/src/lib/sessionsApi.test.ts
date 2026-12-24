@@ -999,13 +999,15 @@ describe("launchManagedHost", () => {
     expect(session.id).toBe("conv_1");
   });
 
-  it("sends the provider, repository and new host id", async () => {
+  it("sends the provider, repository, new host id and sandbox profile", async () => {
     fetchMock.mockResolvedValueOnce(mockJsonResponse(moved));
 
-    await launchManagedHost("conv_1", {
+    const session = await launchManagedHost("conv_1", {
       provider: "modal",
       workspace: "https://github.com/org/repo#main",
       hostId: "0123456789abcdef0123456789abcdef",
+      profileId: "long-running",
+      profileRevision: "r7",
     });
 
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
@@ -1013,7 +1015,10 @@ describe("launchManagedHost", () => {
       sandbox_provider: "modal",
       workspace: "https://github.com/org/repo#main",
       host_id: "0123456789abcdef0123456789abcdef",
+      sandbox_profile_id: "long-running",
+      sandbox_profile_revision: "r7",
     });
+    expect(session.id).toBe("conv_1");
   });
 
   it("rejects with the server's reason", async () => {
@@ -1540,17 +1545,21 @@ describe("getSession", () => {
     expect(session.sideChatAllowed).toBe(false);
   });
 
-  // The server keeps a background-agent wait at "running" for released headless
-  // clients and names the agents beside it; the web reads that pair as waiting.
+  // The server keeps a waiting turn at "running" for released headless clients and marks
+  // it beside the status (claude-native also names its agents); the web reads it as waiting.
+  // An older server sends no `waiting` field, which leaves today's reading.
   it.each([
-    ["running", [{ id: "a1", type: "subagent", description: "Audit" }], "waiting"],
-    ["running", [], "running"],
-    ["running", undefined, "running"],
-    ["idle", [{ id: "a1" }], "idle"],
-    ["waiting", undefined, "waiting"],
+    ["running", [{ id: "a1", type: "subagent", description: "Audit" }], undefined, "waiting"],
+    ["running", [], undefined, "running"],
+    ["running", undefined, undefined, "running"],
+    ["running", undefined, true, "waiting"],
+    ["running", undefined, false, "running"],
+    ["idle", [{ id: "a1" }], undefined, "idle"],
+    ["idle", undefined, true, "idle"],
+    ["waiting", undefined, undefined, "waiting"],
   ] as const)(
-    "reads status %s with background agents %j as %s",
-    async (status, backgroundAgents, expected) => {
+    "reads status %s with background agents %j and waiting %s as %s",
+    async (status, backgroundAgents, waiting, expected) => {
       fetchMock.mockResolvedValueOnce(
         mockJsonResponse({
           id: "conv_abc",
@@ -1558,6 +1567,7 @@ describe("getSession", () => {
           status,
           created_at: 0,
           background_agents: backgroundAgents,
+          ...(waiting !== undefined ? { waiting } : {}),
         }),
       );
       const session = await getSession("conv_abc");

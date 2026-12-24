@@ -2770,13 +2770,17 @@ async def test_executor_adapter_builds_config_from_request() -> None:
             assert config is not None
             captured["model"] = config.model
             captured["extra"] = dict(config.extra)
+            captured["factory_role_automation"] = config.factory_role_automation
             yield TurnComplete(response="ok")
 
     adapter = ExecutorAdapter(executor_factory=lambda: _CaptureExecutor())
     import asyncio
 
     ctx = TurnContext(
-        response_id="resp_reason", event_queue=asyncio.Queue(), cancelled=asyncio.Event()
+        response_id="resp_reason",
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+        factory_role_automation=True,
     )
     request = CreateResponseRequest(
         model="my_coding_agent",  # agent routing name, not an LLM
@@ -2785,7 +2789,9 @@ async def test_executor_adapter_builds_config_from_request() -> None:
         max_output_tokens=65536,
     )
     await adapter.run_turn(request, ctx)
+    # The role signal stays out of extra, which providers splat into the request body.
     assert captured["extra"] == {"reasoning_effort": "medium", "max_tokens": 65536}
+    assert captured["factory_role_automation"] is True
     assert captured["model"] is None
 
 
@@ -3563,6 +3569,19 @@ async def test_watch_injections_marks_ambiguous_delivery_consumed(
     assert finished == [logged]
     markers = [event for event in ctx.emitted if isinstance(event, InjectionConsumedEvent)]
     assert [marker.injection_id for marker in markers] == (["inj_x"] if consumed else [])
+    # The runner tells the person about a steer the harness may not have taken.
+    assert [marker.delivery_unconfirmed for marker in markers] == (
+        [outcome is None] if consumed else []
+    )
+    # Nobody sees an ambiguous steer, so it is logged, by type only: its text can quote the screen.
+    ambiguous_warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "InjectionDeliveryAmbiguous" in record.getMessage()
+    ]
+    assert bool(ambiguous_warnings) is (outcome is None)
+    assert not [record for record in caplog.records if "reply lost" in record.getMessage()]
 
 
 @pytest.mark.asyncio

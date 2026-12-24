@@ -7,15 +7,152 @@ from pathlib import Path
 import pytest
 import yaml
 
-WORKFLOW = Path(".github/workflows/ui-preview.yml").read_text()
-DEPLOY_JOB = yaml.safe_load(WORKFLOW)["jobs"]["deploy"]
+WORKFLOWS = Path(".github/workflows")
+WORKFLOW = (WORKFLOWS / "ui-preview.yml").read_text()
+DEPLOY_WORKFLOW = yaml.safe_load(WORKFLOW)
+JOBS = DEPLOY_WORKFLOW["jobs"]
+DEPLOY_JOB = JOBS["deploy"]
 PROVISION_STEP = next(step for step in DEPLOY_JOB["steps"] if step.get("id") == "app")
+PREVIEW_HEAD = {"repo": {"id": 2}, "ref": "topic/preview", "sha": "a" * 40}
 APP_NAME = "omnigent-ui-preview-pr-123"
 APP_DESCRIPTION = "https://github.com/omnigent-ai/omnigent/pull/123"
 APP_CREATOR = "preview-deployer"
 APP_URL = "https://preview.example.com"
 
 Reply = tuple[str, object, int]
+
+
+def test_preview_build_runs_in_pr_scope_without_shared_caches() -> None:
+    workflow = yaml.safe_load((WORKFLOWS / "ui-preview-build.yml").read_text())
+    triggers = workflow.get("on", workflow.get(True))
+    assert set(triggers) == {"pull_request", "push"}
+    assert {"labeled", "synchronize"} <= set(triggers["pull_request"]["types"])
+    assert triggers["push"]["branches"] == ["main"]
+    assert "web/**" in triggers["push"]["paths"]
+    gate = workflow["jobs"]["gate"]
+    assert gate["uses"] == "./.github/workflows/security-gate.yml"
+    assert "contains(github.event.pull_request.labels.*.name, 'ui-preview')" in gate["if"]
+    build = workflow["jobs"]["build"]
+    assert build["needs"] == "gate"
+    assert build["permissions"] == {"contents": "read"}
+    assert "secrets." not in str(workflow)
+    actions = {step["uses"]: step.get("with", {}) for step in build["steps"] if "uses" in step}
+    assert not any(action.startswith(("./", "actions/cache")) for action in actions)
+    checkout = next(args for name, args in actions.items() if name.startswith("actions/checkout@"))
+    assert checkout["ref"] == "${{ github.event.pull_request.head.sha || github.sha }}"
+    assert checkout["persist-credentials"] is False
+    assert "allow-unsafe-pr-checkout" not in checkout
+    pnpm = next(args for name, args in actions.items() if "/setup-pnpm@" in name)
+    assert pnpm["cache"] == ""
+    upload = next(
+        args for name, args in actions.items() if name.startswith("actions/upload-artifact@")
+    )
+    assert (
+        upload["name"]
+        == "app-deploy-${{ github.event.pull_request.number || 'main' }}-${{ github.run_attempt }}"
+    )
+    for step in build["steps"]:
+        if step.get("uses", "").startswith("astral-sh/setup-uv@"):
+            assert step["with"]["enable-cache"] is False
+
+
+def test_preview_deploy_only_consumes_the_selected_build() -> None:
+    triggers = DEPLOY_WORKFLOW.get("on", DEPLOY_WORKFLOW.get(True))
+    assert "push" not in triggers
+    assert triggers["workflow_run"] == {"workflows": ["UI Preview Build"], "types": ["completed"]}
+    assert "actions/checkout" not in WORKFLOW
+    assert "allow-unsafe-pr-checkout" not in WORKFLOW
+    resolve = JOBS["resolve-pr"]
+    assert "github.event.workflow_run.event == 'pull_request'" in resolve["if"]
+    for job in (resolve, DEPLOY_JOB):
+        assert "github.event.workflow_run.conclusion == 'success'" in job["if"]
+        assert (
+            "github.event.workflow_run.path == '.github/workflows/ui-preview-build.yml'"
+            in job["if"]
+        )
+    assert "github.event.workflow_run.event == 'push'" in DEPLOY_JOB["if"]
+    assert "github.event.workflow_run.head_branch == 'main'" in DEPLOY_JOB["if"]
+    assert (
+        "github.event.workflow_run.head_repository.id == github.event.repository.id"
+        in DEPLOY_JOB["if"]
+    )
+    assert "github.event.workflow_run.event == 'pull_request'" in DEPLOY_JOB["environment"]
+    assert "needs.resolve-pr.outputs.trusted != 'true'" in DEPLOY_JOB["environment"]
+    assert "'ui-preview-fork'" in DEPLOY_JOB["environment"]
+    assert "needs.resolve-pr.outputs.number" in DEPLOY_JOB["if"]
+    download = next(
+        step
+        for step in DEPLOY_JOB["steps"]
+        if step.get("uses", "").startswith("actions/download-artifact@")
+    )
+    assert download["with"]["run-id"] == "${{ github.event.workflow_run.id }}"
+    assert download["with"]["name"] == (
+        "app-deploy-${{ needs.resolve-pr.outputs.number || 'main' }}-"
+        "${{ github.event.workflow_run.run_attempt }}"
+    )
+    assert DEPLOY_JOB["steps"][0]["id"] == "recheck"
+    assert DEPLOY_JOB["steps"][0]["if"] == "github.event.workflow_run.event == 'pull_request'"
+
+
+@pytest.mark.parametrize(
+    ("changes", "trusted"),
+    [
+        pytest.param({}, False, id="external-fork"),
+        pytest.param({"author_association": "MEMBER"}, True, id="maintainer-fork"),
+        pytest.param({"base": {"repo": {"id": 2}}}, True, id="same-repo"),
+        pytest.param({"state": "closed"}, None, id="closed"),
+        pytest.param({"draft": True}, None, id="draft"),
+        pytest.param({"labels": []}, None, id="label-removed"),
+        pytest.param({"head": PREVIEW_HEAD | {"sha": "b" * 40}}, None, id="new-commit"),
+        pytest.param({"head": PREVIEW_HEAD | {"ref": "other"}}, None, id="wrong-branch"),
+        pytest.param({"head": PREVIEW_HEAD | {"repo": {"id": 3}}}, None, id="wrong-repo"),
+    ],
+)
+def test_preview_checks_the_live_pr_before_and_after_approval(
+    tmp_path: Path, changes: dict, trusted: bool | None
+) -> None:
+    if not shutil.which("bash") or not shutil.which("jq"):
+        pytest.skip("Workflow execution requires bash and jq")
+
+    pr = {
+        "number": 123,
+        "state": "open",
+        "draft": False,
+        "labels": [{"name": "ui-preview"}],
+        "author_association": "CONTRIBUTOR",
+        "head": PREVIEW_HEAD,
+        "base": {"repo": {"id": 1}},
+        **changes,
+    }
+    output = tmp_path / "github-output"
+
+    def run(step: dict, response: object) -> subprocess.CompletedProcess[str]:
+        # Feed GitHub responses to the real workflow shell without network access.
+        return subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", "gh() { cat; }\n" + step["run"]],
+            env={
+                "PATH": os.environ["PATH"],
+                "GITHUB_OUTPUT": str(output),
+                "GITHUB_REPOSITORY": "example/project",
+                "HEAD_OWNER": "contributor",
+                "HEAD_REPO_ID": "2",
+                "HEAD_BRANCH": "topic/preview",
+                "HEAD_SHA": "a" * 40,
+                "PR_NUMBER": "123",
+            },
+            input=json.dumps(response),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+
+    lookup = run(JOBS["resolve-pr"]["steps"][0], [pr])
+    assert lookup.returncode == 0, lookup.stderr
+    expected = f"number=123\ntrusted={json.dumps(trusted)}\n" if trusted is not None else ""
+    assert output.read_text() == expected
+    recheck = run(DEPLOY_JOB["steps"][0], pr)
+    assert recheck.returncode == (0 if trusted is not None else 1), recheck.stderr
 
 
 def _app(state: str = "STARTING", **fields: object) -> dict[str, object]:

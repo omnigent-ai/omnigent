@@ -76,6 +76,7 @@ export type FeatureKey =
   // Automations can run on Omnigent session and ticket events (`trigger_config`).
   | "session_triggers"
   | "automation_run_history_chart"
+  | "automation_random_minute"
   | "splittable_terminal_view_ui"
   | "sidebar_windowed_rows"
   | "sidebar_owner_filter_all_default"
@@ -105,7 +106,8 @@ export type FeatureKey =
   | "terminal_file_upload"
   | "comparison_patch_diffs"
   | "github_read_budget"
-  | "inbox_subagent_read_only";
+  | "inbox_subagent_read_only"
+  | "main_session";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
@@ -128,6 +130,8 @@ export interface ServerInfo {
   factory_available?: boolean;
   ticket_activity_push?: boolean;
   factory_project_updates?: boolean;
+  /** The per-project updates socket pushes `settings_changed` to an opted-in owner. */
+  factory_project_settings_changes?: boolean;
   /** The server enforces the browser's Admin view cookie; absent on older servers. */
   admin_view?: boolean;
   sibling_sessions?: boolean;
@@ -384,6 +388,11 @@ export interface ServerInfo {
    * ``false``.
    */
   move_to_managed_sandbox?: boolean;
+  /**
+   * True when ``POST /v1/sessions/{id}/managed-host`` accepts a sandbox profile
+   * for a session with no host; older servers reject the field. Fails to ``false``.
+   */
+  managed_host_sandbox_profile?: boolean;
   /**
    * True when the server stores user agents (``omnigent agent add``,
    * ``GET /v1/agents?scope=user``). Gates the picker's "my agents" source
@@ -696,6 +705,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   request_managed_sandbox_host_id: false,
   session_fork_workspaces: false,
   move_to_managed_sandbox: false,
+  managed_host_sandbox_profile: false,
   comment_anchor_metadata: false,
   branding: null,
   picker: UNRESTRICTED_PICKER,
@@ -924,6 +934,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         factory_ticket_events_newest_first: data.factory_ticket_events_newest_first === true,
         ticket_activity_push: data.ticket_activity_push === true,
         factory_project_updates: data.factory_project_updates === true,
+        factory_project_settings_changes: data.factory_project_settings_changes === true,
         sandbox_provider: typeof data.sandbox_provider === "string" ? data.sandbox_provider : null,
         sandbox_providers: Array.isArray(data.sandbox_providers)
           ? data.sandbox_providers.filter((p): p is string => typeof p === "string")
@@ -990,6 +1001,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         request_managed_sandbox_host_id: data.request_managed_sandbox_host_id === true,
         session_fork_workspaces: data.session_fork_workspaces === true,
         move_to_managed_sandbox: data.move_to_managed_sandbox === true,
+        managed_host_sandbox_profile: data.managed_host_sandbox_profile === true,
         agent_install: data.agent_install === true,
         agent_detail: data.agent_detail === true,
         agent_config_edit: data.agent_config_edit === true,

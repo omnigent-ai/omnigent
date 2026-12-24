@@ -652,6 +652,18 @@ def _create_fork_replacement_session(
     if not isinstance(new_session_id, str) or not new_session_id:
         raise RuntimeError("fork replacement session response did not include id")
 
+    # The fork may carry no bridge id; without the live terminal's, binding the
+    # runner launches a second Claude beside it and the transfer is refused.
+    from omnigent.server_rejection import send_waiting_out_rate_limits
+
+    label_resp = send_waiting_out_rate_limits(
+        lambda: client.patch(
+            f"{ap_server_url}/v1/sessions/{url_component(new_session_id)}",
+            json={"labels": {BRIDGE_ID_LABEL_KEY: read_bridge_id(bridge_dir) or old_session_id}},
+        )
+    )
+    label_resp.raise_for_status()
+
     if isinstance(runner_id, str) and runner_id:
         bind_resp = client.patch(
             f"{ap_server_url}/v1/sessions/{url_component(new_session_id)}",

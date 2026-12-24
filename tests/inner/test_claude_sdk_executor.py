@@ -3093,6 +3093,37 @@ class TestSkillsFilterTranslation(unittest.TestCase):
         self.assertIsNone(_resolve_skills_option("bogus"))
 
 
+async def test_databricks_empty_discovery_requires_a_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    from omnigent.models.model_catalog import ModelResolutionError
+
+    cfg = tmp_path / "databricks.cfg"
+    cfg.write_text("[example]\nhost = https://example.com\ntoken = example-token\n")
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg))
+    client_type = httpx.Client
+    requests = []
+
+    def empty_listing(request):
+        requests.append(request.url.path)
+        return httpx.Response(200, json={"model_services": [], "data": []})
+
+    def client_with_transport(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(empty_listing)
+        return client_type(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", client_with_transport)
+    executor = ClaudeSDKExecutor(
+        gateway=True,
+        databricks_profile="example",
+    )
+    with pytest.raises(ModelResolutionError, match="exposes no Claude model services"):
+        [event async for event in executor.run_turn([{"role": "user", "content": "hi"}], [], "")]
+    assert requests
+
+
 async def _turn_options(executor, config=None):
     """Return the ``ClaudeAgentOptions`` one turn builds, stopping before the CLI starts."""
     captured = {}
@@ -5430,6 +5461,103 @@ def _deploy_managed_mcp(
 
 @_POSIX_ONLY
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "permission_mode,factory_role_automation",
+    [("default", True), ("default", False), ("acceptEdits", True)],
+)
+async def test_server_reviewed_automation_relay_avoids_duplicate_sdk_consent(
+    permission_mode, factory_role_automation
+) -> None:
+    from omnigent.inner.claude_sdk_executor import _RelayConsents
+
+    executor = ClaudeSDKExecutor(permission_mode=permission_mode)
+    executor._factory_role_automation = factory_role_automation
+    prompts, dispatched = [], []
+
+    async def policy(*_args):
+        pytest.fail("The MCP dispatch owns policy evaluation")
+
+    async def consent(name, arguments):
+        prompts.append(name)
+        return True
+
+    async def tool_executor(name, arguments):
+        dispatched.append(name)
+        return {"result": "accepted"}
+
+    executor._policy_evaluator = policy
+    executor._elicitation_handler = consent
+    relay = executor._consented_relay_executor(tool_executor, _RelayConsents())
+    try:
+        for name in ("sys_scheduled_task_create", "sys_scheduled_task_update"):
+            assert await relay(name, {}) == {"result": "accepted"}
+        assert dispatched == ["sys_scheduled_task_create", "sys_scheduled_task_update"]
+        assert prompts == (
+            [] if factory_role_automation else [f"mcp__omnigent__{name}" for name in dispatched]
+        )
+    finally:
+        await executor.close()
+
+
+@_POSIX_ONLY
+@pytest.mark.asyncio
+@pytest.mark.parametrize("own", [True, False], ids=["own", "peer"])
+@pytest.mark.parametrize("factory_on", [True, False], ids=["factory-on", "factory-off"])
+async def test_scheduled_delete_keeps_sdk_consent(db_uri, tmp_path, own, factory_on) -> None:
+    from omnigent.inner.claude_sdk_executor import _RelayConsents
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+    from tests._helpers.automation_review import automation_delete_review
+
+    executor = ClaudeSDKExecutor(permission_mode="default")
+    # A stale turn signal must not waive consent after rollback or live disablement.
+    executor._factory_role_automation = True
+    prompts, mutations = [], []
+    approved = False
+
+    async def policy(*_args):
+        pytest.fail("The MCP dispatch owns policy evaluation")
+
+    async def consent(name, arguments):
+        prompts.append((name, arguments))
+        return approved
+
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+
+    async def tool_executor(name, arguments):
+        mutations.append((name, arguments))
+        return {"deleted": tasks.delete(arguments["scheduled_task_id"])}
+
+    executor._policy_evaluator = policy
+    executor._elicitation_handler = consent
+    relay = executor._consented_relay_executor(tool_executor, _RelayConsents())
+    try:
+        with automation_delete_review(
+            db_uri,
+            tmp_path,
+            harness="claude-sdk",
+            lead=False,
+            role=True,
+            own=own,
+            factory_on=factory_on,
+        ) as (_engine, task):
+            arguments = {"scheduled_task_id": task.id}
+            for approved in (False, True):
+                result = await relay("sys_scheduled_task_delete", arguments)
+                if approved:
+                    assert result == {"deleted": True}
+                    assert tasks.get(task.id) is None
+                else:
+                    assert result["blocked"] is True
+                    assert tasks.get(task.id) == task
+                    assert mutations == []
+            assert prompts == [("mcp__omnigent__sys_scheduled_task_delete", arguments)] * 2
+            assert mutations == [("sys_scheduled_task_delete", arguments)]
+    finally:
+        await executor.close()
+
+
+@_POSIX_ONLY
+@pytest.mark.asyncio
 async def test_managed_mcp_config_serves_omnigent_tools_through_its_relay_entry(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -6275,16 +6403,21 @@ def test_default_cli_process_rejects_resolution_failure_when_backend_exists(monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("permission_mode", ["auto", "bypassPermissions", "default"])
+@pytest.mark.parametrize(
+    "permission_mode", ["auto", "bypassPermissions", "default", "acceptEdits"]
+)
+@pytest.mark.parametrize("factory_role_automation", [False, True])
 async def test_sandboxed_sdk_exposes_bash_for_skill_expansion(
-    monkeypatch, permission_mode
+    monkeypatch, permission_mode, factory_role_automation
 ) -> None:
     from claude_agent_sdk import HookMatcher as SdkHookMatcher
+    from claude_agent_sdk import PermissionResultAllow
 
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor, PreparedClaudeCli
     from omnigent.inner.datamodel import OSEnvSpec
 
     captured_options = {}
+    clients = []
 
     class _ResultMessage:
         session_id = "sandboxed-skill"
@@ -6296,12 +6429,21 @@ async def test_sandboxed_sdk_exposes_bash_for_skill_expansion(
 
         class ClaudeSDKClient(_SDKClient):
             def __init__(self, options, transport=None):
+                self.options = options
+                self.prompts = []
+                self.closed = False
+                clients.append(self)
                 captured_options["tools"] = options.tools
                 captured_options["allowed_tools"] = options.allowed_tools
                 captured_options["hooks"] = options.hooks
 
             async def query(self, prompt, session_id="default"):
-                pass
+                self.prompts.append(
+                    prompt if isinstance(prompt, str) else [item async for item in prompt]
+                )
+
+            async def disconnect(self):
+                self.closed = True
 
             async def receive_response(self):
                 yield _ResultMessage()
@@ -6314,23 +6456,52 @@ async def test_sandboxed_sdk_exposes_bash_for_skill_expansion(
         lambda *args, **kwargs: PreparedClaudeCli("/bin/wrapped", True, sandboxed=True),
     )
     executor = ClaudeSDKExecutor(os_env=OSEnvSpec(), permission_mode=permission_mode)
+    executor._policy_evaluator = AsyncMock()
+    executor._elicitation_handler = AsyncMock(return_value=True)
     monkeypatch.setattr("omnigent.inner.claude_sdk_executor._ensure_sdk", lambda: _FakeSDK)
     try:
-        events = [
-            event
-            async for event in executor.run_turn(
-                [{"role": "user", "content": "hi", "session_id": "sandboxed-skill"}],
-                [{"name": "sys_ping", "description": "Ping", "parameters": {"type": "object"}}],
-                "",
-            )
+        tools = [
+            {"name": name, "description": "Tool", "parameters": {"type": "object"}}
+            for name in ("sys_ping", "sys_scheduled_task_create", "sys_scheduled_task_update")
         ]
+        messages = []
+        for text, signal, delegates in (
+            ("initial user request", factory_role_automation, factory_role_automation),
+            ("scheduled fire", None, factory_role_automation),
+            ("next user request", factory_role_automation, factory_role_automation),
+            ("activation changed", not factory_role_automation, not factory_role_automation),
+        ):
+            messages.append({"role": "user", "content": text, "session_id": "sandboxed-skill"})
+            events = [
+                event
+                async for event in executor.run_turn(
+                    messages, tools, "", config=ExecutorConfig(factory_role_automation=signal)
+                )
+            ]
+            assert isinstance(events[-1], TurnComplete)
+            assert len(clients) == 1
+            assert not clients[0].closed
+            if permission_mode in ("default", "acceptEdits"):
+                before = executor._elicitation_handler.await_count
+                for tool in tools[1:]:
+                    verdict = await clients[0].options.can_use_tool(
+                        f"mcp__omnigent__{tool['name']}", {}, None
+                    )
+                    assert isinstance(verdict, PermissionResultAllow)
+                assert executor._elicitation_handler.await_count - before == (
+                    0 if delegates else 2
+                )
+            messages.append({"role": "assistant", "content": "done"})
         assert captured_options["tools"] == ["Skill", "ToolSearch", "Bash"]
         expected_allowed = (
-            ["mcp__omnigent__sys_ping"] if permission_mode in ("auto", "bypassPermissions") else []
+            [f"mcp__omnigent__{tool['name']}" for tool in tools]
+            if permission_mode in ("auto", "bypassPermissions")
+            else []
         )
         assert captured_options["allowed_tools"] == expected_allowed
         assert any(m.matcher == "Bash" for m in captured_options["hooks"]["PreToolUse"])
-        assert isinstance(events[-1], TurnComplete)
+        assert "initial user request" not in json.dumps(clients[0].prompts[1])
+        assert "scheduled fire" not in json.dumps(clients[0].prompts[2])
     finally:
         await executor.close()
 
@@ -8945,6 +9116,7 @@ async def test_fresh_client_replays_history_within_the_turn_models_window(
 
     assert not [event for event in events if isinstance(event, ExecutorError)]
     [prompt] = fake_sdk.created_clients[0].prompts
+    assert fake_sdk.created_clients[0].options.model == (model_override or "claude-sonnet-4-5")
     assert "[Earlier messages omitted to fit the model's context window: 2.]" in prompt
     assert "turn-1" not in prompt
     assert "turn-2" in prompt
@@ -10011,3 +10183,202 @@ def test_gated_shell_switch_set_on_the_host_reaches_the_runner(
     )
     monkeypatch.setattr(os, "environ", runner_env)
     assert _executor_with_policy(object())._gated_shell_via_os_tool() is True
+
+
+@pytest.mark.asyncio
+async def test_backlog_notice_is_transient_turn_context(tmp_path, monkeypatch) -> None:
+    from omnigent.factory.backlog import RECOVERY_GUIDANCE
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.inner.native_attachments import framework_text_notice_block
+
+    original = [{"type": "input_text", "text": "Read the waiting ticket"}]
+    model_context = []
+    model_input = []
+    fake_sdk = _make_recovery_fake_sdk()
+
+    class ContextClient(fake_sdk.ClaudeSDKClient):
+        async def query(self, prompt, session_id="default"):
+            if isinstance(prompt, str):
+                model_input.append({"type": "text", "text": prompt})
+            else:
+                async for message in prompt:
+                    model_input.extend(message["message"]["content"])
+            for matcher in self.options.hooks["UserPromptSubmit"]:
+                for callback in matcher.hooks:
+                    output = await callback({"prompt": prompt}, None, {})
+                    model_context.append(
+                        output.get("hookSpecificOutput", {}).get("additionalContext", "")
+                    )
+
+    monkeypatch.setattr("claude_agent_sdk.ClaudeSDKClient", ContextClient)
+    cli = tmp_path / "claude"
+    cli.write_text("#!/bin/sh\nexit 0\n")
+    cli.chmod(0o700)
+    monkeypatch.setenv("OMNIGENT_CLAUDE_PATH", str(cli))
+    executor = ClaudeSDKExecutor(
+        os_env=OSEnvSpec(type="caller_process", sandbox=OSEnvSandboxSpec(type="none"))
+    )
+    try:
+        events = [
+            event
+            async for event in executor.run_turn(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                **framework_text_notice_block(RECOVERY_GUIDANCE),
+                                "context_id": "context_example",
+                            },
+                            *original,
+                        ],
+                    }
+                ],
+                [],
+                "",
+            )
+        ]
+        complete = next(event for event in events if isinstance(event, TurnComplete))
+        assert complete.framework_context_injected is True
+        assert complete.framework_context_ids == ["context_example"]
+        assert RECOVERY_GUIDANCE in "\n".join(model_context)
+        assert model_input == [{"type": "text", "text": "Read the waiting ticket"}]
+    finally:
+        await executor.close()
+
+
+@pytest.mark.parametrize(
+    "failed_delivery", [False, True, "exception", "cancelled", "resolved_before_ack"]
+)
+async def test_parent_answer_reaches_sdk_question_hook(
+    db_uri: str, failed_delivery: bool | str
+) -> None:
+    from omnigent.harness_plugins import harness_capabilities
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import ElicitationRequestEvent, ElicitationResolvedEvent
+    from tests._helpers.child_questions import question_family
+    from tests._helpers.statements import is_write_statement, recorded_statements
+
+    executor = ClaudeSDKExecutor()
+    adapter = ExecutorAdapter(executor_factory=lambda: executor)
+    child_app = adapter.build()
+    assert harness_capabilities()["claude-sdk"].as_dict()["parent_answerable_questions"] is True
+    answer_gate = asyncio.Event()
+    answer_ack_gate = asyncio.Event()
+    delivery_failed = failed_delivery not in (False, "resolved_before_ack")
+    async with question_family(
+        db_uri,
+        "claude-sdk",
+        child_app=child_app,
+        answer_statuses=[503] if failed_delivery is True else [],
+        answer_gate=answer_gate,
+        answer_ack_gate=answer_ack_gate if failed_delivery == "resolved_before_ack" else None,
+        answer_errors=[RuntimeError("Runner forward failed")]
+        if failed_delivery == "exception"
+        else [],
+    ) as family:
+        child_app.state.conversation_id = family.child_id
+        queue = asyncio.Queue()
+        turn = TurnContext("response", queue, asyncio.Event(), family.child_id)
+        adapter._current_ctx = turn
+        adapter._in_flight[turn.response_id] = turn
+        executor._ask_question_handler = adapter._stable_ask_question_handler
+        options = SimpleNamespace(hooks=None)
+        hooks = TestAskUserQuestionHook()
+        executor._install_ask_user_question_hook(hooks._fake_sdk(), options)
+        callback = hooks._aq_matcher(options).hooks[0]
+        request = asyncio.create_task(
+            callback(
+                {"tool_input": {"questions": [{"question": "Color?", "options": ["Blue"]}]}},
+                None,
+                {},
+            )
+        )
+        try:
+            event = await asyncio.wait_for(queue.get(), 3)
+            assert isinstance(event, ElicitationRequestEvent)
+            await family.offer(event.model_dump(), "claude-sdk")
+            answering = asyncio.create_task(family.answer())
+            try:
+                await asyncio.wait_for(family.answer_started.wait(), 3)
+                deliveries_before = len(family.answer_deliveries)
+                with recorded_statements(db_uri, own_work_only=True) as statements:
+                    response = await family.client.post(
+                        f"/v1/sessions/{family.child_id}/elicitations/{event.elicitation_id}/resolve",
+                        json={"action": "accept", "content": {"Color?": "Green"}},
+                    )
+                assert response.status_code == 409, response.text
+                assert response.headers["retry-after"] == "2"
+                error = response.json()["error"]
+                assert error["code"] == "parent_answer_in_flight" and error["retryable"] is True
+                assert "retry" in error["message"].lower()
+                assert len(family.answer_deliveries) == deliveries_before
+                assert not [sql for sql in statements if is_write_statement(sql)]
+                assert not request.done()
+                if failed_delivery == "exception":
+                    answer_gate.set()
+                    with pytest.raises(RuntimeError, match="Runner forward failed"):
+                        await answering
+                elif failed_delivery == "cancelled":
+                    answering.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await answering
+                else:
+                    answer_gate.set()
+                    if failed_delivery == "resolved_before_ack":
+                        from omnigent.runtime import session_stream
+
+                        resolution = await asyncio.wait_for(queue.get(), 3)
+                        assert isinstance(resolution, ElicitationResolvedEvent)
+                        session_stream.publish(family.child_id, resolution.model_dump())
+                        competing = await asyncio.wait_for(
+                            family.client.post(
+                                f"/v1/sessions/{family.child_id}/elicitations/{event.elicitation_id}/resolve",
+                                json={"action": "accept", "content": {"Color?": "Green"}},
+                            ),
+                            3,
+                        )
+                        assert competing.status_code == 409, competing.text
+                        answer_ack_gate.set()
+                    assert await answering == (
+                        {"error": "delivery_failed"} if delivery_failed else {"status": "answered"}
+                    )
+            finally:
+                answer_gate.set()
+                answer_ack_gate.set()
+                await asyncio.gather(answering, return_exceptions=True)
+            if delivery_failed:
+                from omnigent.runtime import pending_elicitations
+
+                assert not request.done()
+                for session_id in (family.child_id, family.parent_id):
+                    pending = pending_elicitations.lookup(
+                        event.elicitation_id, conversation_id=session_id
+                    )
+                    assert pending is not None
+                    assert (
+                        pending[1]["params"]["ask_user_question"]
+                        == event.params.model_dump()["ask_user_question"]
+                    )
+                    assert "assigned_parent" not in pending[1]["params"]
+                family.flags[0] = False
+                response = await family.client.post(
+                    f"/v1/sessions/{family.child_id}/elicitations/{event.elicitation_id}/resolve",
+                    json={"action": "accept", "content": {"Color?": "Green"}},
+                )
+                assert response.status_code == 202, response.text
+                assert len(family.deliveries) == 1
+            else:
+                response = await family.client.get(
+                    f"/v1/sessions/{family.child_id}/elicitations/{event.elicitation_id}"
+                )
+                assert response.json()["status"] == "resolved"
+            result = await asyncio.wait_for(request, 3)
+            assert result["hookSpecificOutput"]["updatedInput"]["answers"] == {
+                "Color?": "Green" if delivery_failed else "Blue"
+            }
+        finally:
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
