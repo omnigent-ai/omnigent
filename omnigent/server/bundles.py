@@ -22,6 +22,7 @@ from sqlalchemy.exc import IntegrityError
 from omnigent.db.utils import generate_agent_id, uploaded_agent_id
 from omnigent.errors import SESSION_AGENT_BUNDLE_MISSING_MESSAGE, ErrorCode, OmnigentError
 from omnigent.inner.datamodel import OSEnvSpec
+from omnigent.server.auth import env_var_is_truthy
 from omnigent.spec import AgentSpec, ExtractionError, ToolRuntime, is_omnigent_yaml, load, parse
 
 if TYPE_CHECKING:
@@ -593,6 +594,7 @@ _HARNESS_CODE_DESCRIPTIONS: dict[str, tuple[str, str]] = {
     ),
 }
 CROSS_USER_HARNESS_CODE_NOTICE_CODE = "cross_user_harness_code_removed"
+STRIP_CROSS_USER_HARNESS_CODE_ENV = "OMNIGENT_STRIP_CROSS_USER_HARNESS_CODE"
 
 # Returns whether cross-user copies drop harness code. It is asked before a bundle is scanned,
 # so a deployment that keeps the code adds no work to the copy.
@@ -609,7 +611,8 @@ def set_cross_user_harness_code_policy(
 ) -> None:
     """Install the deployment's policy for harness code in cross-user copies.
 
-    Without a policy, cross-user copies keep every file, as upstream does.
+    Without a policy, the ``OMNIGENT_STRIP_CROSS_USER_HARNESS_CODE`` switch decides, read on
+    each copy; when it is unset, cross-user copies keep every file.
     """
     global _cross_user_harness_code_policy, _cross_user_harness_code_observer
     _cross_user_harness_code_policy = policy
@@ -618,7 +621,9 @@ def set_cross_user_harness_code_policy(
 
 def _cross_user_harness_code_strip_enabled() -> bool:
     policy = _cross_user_harness_code_policy
-    return policy is not None and policy()
+    if policy is None:
+        return env_var_is_truthy(STRIP_CROSS_USER_HARNESS_CODE_ENV)
+    return policy()
 
 
 def _agent_root_split(path: str) -> tuple[str, str]:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import tarfile
 import tempfile
 import unittest
@@ -89,6 +90,7 @@ class ChildSessionOfAnotherUsersSessionTest(unittest.TestCase):
         env = mock.patch.dict("os.environ", {"OMNIGENT_DISABLE_CATALOG_LOOKUP": "1"})
         env.start()
         self.addCleanup(env.stop)
+        os.environ.pop(bundles.STRIP_CROSS_USER_HARNESS_CODE_ENV, None)
         self.addCleanup(set_cross_user_harness_code_policy, None)
         metadata_uri = f"sqlite:///{tmp.name}/metadata.db"
         conversation_uri = f"sqlite:///{tmp.name}/conversations.db"

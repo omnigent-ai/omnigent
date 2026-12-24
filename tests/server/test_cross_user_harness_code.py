@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import tarfile
 import tempfile
 import unittest
@@ -115,6 +116,10 @@ class CrossUserHarnessCodeTest(unittest.TestCase):
         self.store = LocalArtifactStore(self._tmp.name)
         self.addCleanup(self._tmp.cleanup)
         self.addCleanup(set_cross_user_harness_code_policy, None)
+        env = mock.patch.dict("os.environ")
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(bundles.STRIP_CROSS_USER_HARNESS_CODE_ENV, None)
 
     def _copy(self, data: bytes, *, cross_user: bool = True) -> bytes:
         self.store.put("source/agent", data)
@@ -132,6 +137,30 @@ class CrossUserHarnessCodeTest(unittest.TestCase):
 
     def test_copy_keeps_files_without_a_policy(self) -> None:
         data = _harness_bundle()
+        self.assertEqual(self._copy(data), data)
+
+    def test_switch_left_off_keeps_files_without_a_policy(self) -> None:
+        data = _harness_bundle()
+        for value in ("", "0", "false"):
+            with self.subTest(value=value):
+                os.environ[bundles.STRIP_CROSS_USER_HARNESS_CODE_ENV] = value
+                self.assertEqual(self._copy(data), data)
+
+    def test_switch_on_removes_harness_code_without_a_policy(self) -> None:
+        os.environ[bundles.STRIP_CROSS_USER_HARNESS_CODE_ENV] = "1"
+
+        names = _names(self._copy(_harness_bundle()))
+
+        for root in _AGENT_ROOTS:
+            for path in _HARNESS_CODE:
+                self.assertNotIn(f"{root}{path}", names)
+        self.assertTrue(set(_agent_files()) <= names)
+
+    def test_installed_policy_overrides_the_switch(self) -> None:
+        os.environ[bundles.STRIP_CROSS_USER_HARNESS_CODE_ENV] = "1"
+        set_cross_user_harness_code_policy(lambda: False)
+        data = _harness_bundle()
+
         self.assertEqual(self._copy(data), data)
 
     def test_dropping_policy_removes_harness_code_at_every_agent_root(self) -> None:
