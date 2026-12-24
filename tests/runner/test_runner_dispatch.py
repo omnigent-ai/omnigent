@@ -4375,7 +4375,7 @@ async def test_runner_os_env_cold_shell_preserves_file_helper(
         task = asyncio.create_task(
             execute("sys_os_shell", {"command": "example-command", "timeout": 7})
         )
-        await asyncio.wait_for(shell_started.wait(), timeout=1.0)
+        await shell_started.wait()
         if outcome == "cancelled":
             assert not task.done()
             assert json.loads(await execute("sys_os_read", {"path": "note.txt"})) == {

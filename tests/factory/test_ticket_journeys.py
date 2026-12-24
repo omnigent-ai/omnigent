@@ -253,7 +253,7 @@ async def test_follow_up_uses_source_owner_with_fresh_approvals(board: Any, db_u
     assert events[0]["payload"]["source_ticket_id"] == source["id"]
     await call("PATCH", f"/{follow_up['id']}", add_labels=[{"key": "kind", "value": "feature"}])
     gates = await call("GET", f"/{follow_up['id']}/sign-offs")
-    assert "product-ok" in {gate["key"] for gate in gates["pending"]}
+    assert "product-ok" in {gate["id"] for gate in gates["pending"]}
     original = await call("GET", f"/{source['id']}")
     assert original["requested_by"] == ALICE and original["owner_id"] == BOB
     assert original["labels"] == source["labels"]
@@ -288,20 +288,20 @@ async def test_follow_up_uses_source_owner_with_fresh_approvals(board: Any, db_u
     )
     assert owner_follow_up["requested_by"] == owner_follow_up["owner_id"] == BOB
     gates = await call("GET", f"/{owner_follow_up['id']}/sign-offs")
-    assert "product-ok" in {gate["key"] for gate in gates["pending"]}
+    assert "product-ok" in {gate["id"] for gate in gates["pending"]}
     assert owner_follow_up["ask"]["reason"] == "product-ok"
     # A risk approval cannot settle the distinct product requirement.
     partial = await call(
-        "POST", f"/{owner_follow_up['id']}/sign-offs", key="risk-ok", snapshot=gates["snapshot"]
+        "POST", f"/{owner_follow_up['id']}/sign-offs", id="risk-ok", snapshot=gates["snapshot"]
     )
-    assert {gate["key"] for gate in partial["pending"]} == {"product-ok"}
+    assert {gate["id"] for gate in partial["pending"]} == {"product-ok"}
     assert (await call("GET", f"/{owner_follow_up['id']}"))["ask"] is not None
     # Related links are editable; persisted requester attribution remains unchanged.
     await call("PATCH", f"/{owner_follow_up['id']}", related_ids=[])
     gates = await call("GET", f"/{owner_follow_up['id']}/sign-offs")
-    assert "product-ok" in {gate["key"] for gate in gates["pending"]}
+    assert "product-ok" in {gate["id"] for gate in gates["pending"]}
     approved = await call(
-        "POST", f"/{owner_follow_up['id']}/sign-offs", key="product-ok", snapshot=gates["snapshot"]
+        "POST", f"/{owner_follow_up['id']}/sign-offs", id="product-ok", snapshot=gates["snapshot"]
     )
     assert approved["pending"] == []
     assert (await call("GET", f"/{owner_follow_up['id']}"))["ask"] is None
@@ -325,7 +325,7 @@ async def test_follow_up_uses_source_owner_with_fresh_approvals(board: Any, db_u
         ],
     )
     automatic_gates = await call("GET", f"/{automatic['id']}/sign-offs")
-    assert {gate["key"] for gate in automatic_gates["pending"]} == {"risk-ok"}
+    assert {gate["id"] for gate in automatic_gates["pending"]} == {"risk-ok"}
     audit = (await call("GET", f"/{automatic['id']}/events"))["data"][0]
     assert audit["user_id"] == BOB and audit["session_id"] is not None
     # The same agent explicitly filing for its human caller preserves that caller.
@@ -339,7 +339,7 @@ async def test_follow_up_uses_source_owner_with_fresh_approvals(board: Any, db_u
     assert deliberate["requested_by"] == deliberate["owner_id"] == BOB
     await call("PATCH", f"/{deliberate['id']}", add_labels=[{"key": "kind", "value": "feature"}])
     deliberate_gates = await call("GET", f"/{deliberate['id']}/sign-offs")
-    assert {gate["key"] for gate in deliberate_gates["pending"]} == {"product-ok"}
+    assert {gate["id"] for gate in deliberate_gates["pending"]} == {"product-ok"}
     # Approval rules need only the persisted requester and labels, not provenance.
     from omnigent.factory.signoffs import pending_sign_offs
 
@@ -352,6 +352,7 @@ async def test_follow_up_uses_source_owner_with_fresh_approvals(board: Any, db_u
                     stored.labels,
                     requested_by=stored.requested_by,
                     owner=ALICE,
+                    stage_id=stored.stage_id,
                     settings={"work_rules": software_template().document()},
                 )
             )
@@ -3474,7 +3475,9 @@ async def test_question_option_limits_reject_the_entire_write(
     assert await board.request("GET", path) == filed
 
 
-async def test_question_options_round_trip_and_require_a_new_question(board: Any) -> None:
+async def test_question_options_round_trip_and_require_a_new_question(
+    board: Any, db_uri: str
+) -> None:
     from omnigent.factory.work_rules import software_template, work_rules_fingerprint
 
     filed = await board.request("POST", title="Choose wording")
@@ -3535,6 +3538,28 @@ async def test_question_options_round_trip_and_require_a_new_question(board: Any
         changes={"work_rules": software_template().document()},
         expected_config='"' + work_rules_fingerprint({}) + '"',
     )
+    _share(db_uri, board.project, LEVEL_EDIT)
+    agent = _from_agent(db_uri, ALICE)
+    review = await board.request("POST", title="Choose review wording", stage_id="review")
+    review_path = "/" + review["id"]
+    panel = await board.request("GET", review_path + "/sign-offs")
+    assert {row["id"] for row in panel["pending"]} == {"approved"}
+    chosen = await board.request(
+        "PATCH",
+        review_path,
+        user=agent,
+        add_labels=[{"key": "needs-human", "value": "Choose review wording"}],
+        comment=f"@{BOB} which wording should we use?",
+        ask_options=["First", "Second"],
+    )
+    assert chosen["ask"]["reason"] == "question"
+    assert chosen["ask"]["responders"] == [BOB]
+    assert chosen["ask"]["options"] == ["First", "Second"]
+    assert (await board.request("GET", review_path, user=AS_BOB))["ask"] == chosen["ask"]
+    answered = await board.request("POST", review_path + "/comments", user=AS_BOB, text="First")
+    assert answered["ticket"]["ask"] is None
+    panel = await board.request("GET", review_path + "/sign-offs")
+    assert {row["id"] for row in panel["pending"]} == {"approved"}
     risk = await board.request("POST", title="Review rollout", labels=[{"key": "risk"}])
     refused = await board.request(
         "PATCH",

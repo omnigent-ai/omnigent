@@ -337,7 +337,11 @@ the header menu), and each place is a separate entry point.
   Older servers show the same explanation and empty state in one **Reviewer**
   section beside their single-reviewer selector.
   With the `factory` feature on, New project offers a **Factory** switch, on by
-  default. The owner can also enable or disable the board in Project settings
+  default. While Factory is on, it reuses Project settings' Agent picker and
+  supported Model, Effort and Default permission mode fields. Lead eligibility
+  waits for the role-mode catalog; picking an agent with another harness resets
+  Model, Effort and Default permission mode. The owner can also enable or disable
+  the board in Project settings
   (`web/src/shell/NewProjectButton.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
   **Config → Agent teams → Routing** has the single **Reviewer** section above,
@@ -519,7 +523,8 @@ the header menu), and each place is a separate entry point.
 - `side-chat-quotes`: Ask in side chat adds selected parent text to the visible,
   writable side chat; Reply on side-chat text quotes it in that chat. Both preserve
   interleaved comments and existing attachments; removing a quote keeps its comments.
-  Live side chats accept pasted images in every reply text field.
+  Live side chats accept pasted images in every reply text field, except Codex
+  side chats, which take text only and refuse attachments.
 - `side-chat-anchors`: Behind the `side_chat_anchors` release flag (off by default), Side chat from here, in a response's hover actions, starts a
   side chat whose copied history ends at that response; other entry points copy the
   whole history and record no response. A side chat started from a response records it,
@@ -582,8 +587,20 @@ the header menu), and each place is a separate entry point.
   On a sandbox, only the repository is offered and it is saved, not cloned, until a
   session starts. Older servers keep the folder-only dialog. With the `factory`
   feature on, the dialog also offers Factory, on by default, and turns it on after
-  creating the project. A Factory sandbox with a repository catalog offers only that
-  catalog and **Provider default**, without a branch; switching from a free-form
+  creating the project. Factory projects save the chosen agent and supported
+  model, effort and permission defaults before starting the first Lead. The owner’s
+  **Agent** picker saves an agent / harness default; **Clear** removes that choice.
+  Picking a different effective harness resets Model, Effort and Permission mode
+  to their defaults; another agent on the same harness keeps the current values
+  (see [role-placement](factory-rules.md#sub-features)). The controls
+  match Project settings; empty model catalogs show a disabled picker with a
+  host hint. Create waits for role-mode discovery, explains unsupported Lead
+  choices, and keeps submission blocked while the permission catalog loads.
+  Agent / harness default saves no permission override; Cursor and Devin need
+  an explicit supported mode unless the server declares their role default.
+  Pi offers Ask only when the server declares it. A Factory sandbox with a
+  repository catalog offers only that catalog and **Provider default**, without
+  a branch; switching from a free-form
   repository requires a supported pick or another host. If setup cannot be confirmed,
   it keeps the created project for retry, including when the open dialog is reopened from ⌘K. Turning the switch
   off creates the project without a Factory request
@@ -616,7 +633,9 @@ the header menu), and each place is a separate entry point.
   sessions with `sys_session_update` (see
   [session orchestration](session-orchestration.md)).
 - `project-show-more`: an expanded project folder lists its five newest
-  sessions; each Show more slides five more in until none remain. Re-expanding
+  sessions; each Show more slides five more in until none remain. A click skips
+  server pages containing only hidden rows, up to twenty page fetches per click, and
+  removes Show more when the server is exhausted. Re-expanding
   starts at five again, the open session stays listed once the sidebar has
   loaded it, and Show more carries the badge of a hidden session that needs
   attention or is unread. Filing a session into the folder leaves its listed
@@ -732,7 +751,8 @@ the header menu), and each place is a separate entry point.
   progress after leaving Settings. Results list every session saved in the run as
   it is saved, failures stay visible with their reasons, and sessions with no
   history sit in a collapsed skipped notice. Retry re-runs the original selection.
-- `resume-imported`: an imported session can be resumed onto a chosen local host.
+- `resume-imported`: an imported session can be resumed onto a chosen local host,
+  or onto a new managed sandbox with a chosen sandbox profile.
   Pi imports retain readable history and compaction checkpoints; continuation
   uses the latest summary, retained context and subsequent turns.
 - `recent-switcher`: the desktop app opens the five most recent sessions with
@@ -823,7 +843,9 @@ the header menu), and each place is a separate entry point.
   A Claude sub-agent shows its Claude session's transcript estimate as `~$x.xx`. The
   Agents list and graph show the same costs beside each agent.
 - `spaces`: with the server's `spaces` feature on, a session's side panel
-  shows the spaces linked to it as tabs, and **New → Space** adds one; with it
+  shows the spaces linked to it as tabs, and **New → Space** adds one (except
+  below edit access or in a read-only sub-agent session, where the linked
+  spaces still show); with it
   off none of this appears. A tab can fill the screen, leaving only the space
   and its **Open session** button. Full screen never changes the left sidebar:
   open or closed, it stays that way when a space fills the screen and when it
@@ -1508,7 +1530,9 @@ project. Expanding a shared folder loads only the role roster, showing pinned ro
 session pages. An unpinned Lead follows the same response/failure rule as other roles.
 Role and ordinary session rows inside Factory folders share the same leading position,
 with no extra label row. With Harness icons hidden, ordinary sessions move left to the Lead's
-avatar position without extra folder indentation. Role rows always show a small role avatar
+avatar position without extra folder indentation. Shared role rows carry their identity from the already loaded roster, including
+rows supplied by session pages, without an extra settings or session read.
+Role rows always show a small role avatar
 in the normal icon slot; with Harness icons shown it replaces the session icon and preserves
 the existing alignment. Ordinary session icons follow the Harness setting. Pins come from the Team panel; pinned roles without an active
 session and retired or removed roles add no row, and pinned roles that need attention appear once.
@@ -1526,6 +1550,17 @@ PR's fork), and a button beside it copies its name; see
 `sidebar-flyout-link-click` in `pull-request-conversations.md` for the PR link's
 click. With the flag off, the funnel sits on the Sessions header and
 offers Owner and Archived only.
+
+**Team Stop and Start:** in a Factory project, open **Team → Edit team → Lead**.
+**Stop** ends the Lead's session process and keeps the session; nothing is archived.
+The control still reads **Open session** after Stop because the active session is kept.
+The next message, timer or digest for the Lead resumes the same session with its
+conversation. A Start request also resumes it. When the session can't resume,
+Start opens a new one and a toast offers
+**Open previous session**, linked under the deployment's base path. A split
+deployment serves Stop from its session plane. Coverage:
+`tests/server/routes/test_factory_identity_sessions.py` and
+`web/src/projectHome/FactoryTeamDialog.test.tsx`.
 
 **Offline pull requests:** link PRs to a session, then stop its host. Open the
 Pull Requests tab from the Workspace rail or composer (desktop and mobile).
@@ -1707,7 +1742,10 @@ a separate action that leaves the session connected.
 chat**, type `/side` in the parent composer, or choose **Start a new side chat**
 from the composer's add tray. Selecting assistant text also offers **Ask in side
 chat** unless the composer is read-only. Viewers and editors of a shared session
-see none of these. Hovering an assistant response in the parent also offers **Side
+see none of these. In a read-only sub-agent session (a Claude Code sub-agent, or
+a closed sub-agent other than a Codex side chat), the owner gets no
+**Workspace → + → Side chat** either; the tabbed workspace sidebar
+(`workspace_sidebar_v2`) doesn't apply this yet. Hovering an assistant response in the parent also offers **Side
 chat from here**, which starts a side chat whose copied history ends at that
 response. The parent then shows **1 side chat** (or **N side chats**, which opens a
 menu) under the response a side chat branched from; clicking opens its tab, also
@@ -1764,7 +1802,11 @@ queues the draft when Always steer is on.
 Closing the side chat discards the follow-ups queued on that device. Other
 devices keep their tabs and queued work. Closing still stops the chat's running
 turn, as before. A closed Codex side chat resumes on its next message or Resume,
-restoring its saved context if its native thread is gone. A chat-only
+restoring its saved context if its native thread is gone. Below edit access, and
+in a read-only sub-agent session, a side-chat tab (including one restored after a
+reload or from another device) opens read-only, so it can't send or resume; the
+tabbed workspace sidebar (`workspace_sidebar_v2`) doesn't apply this yet.
+Editors keep the behavior above. A chat-only
 side chat can also send messages from its direct URL without choosing a
 workspace. The side-chat composer opens the same `/` menu
 affordance as the main composer but with a narrower set — `/help` and the
@@ -1802,7 +1844,8 @@ text and choose **Reply** to quote it in that chat's composer. Adding a quote
 keeps existing comments before that quote. Edit between quotes or after the last
 one, then send when ready. Paste an image into any reply text field after the
 side chat has started. The first question is text-only; an image paste there
-explains that the chat must be started first. Grid sessions use the same reply
+explains that the chat must be started first. Codex side chats take text only: they
+refuse attached files, and the server refuses them too. Grid sessions use the same reply
 composer and support interleaved comments and pasted images too. A viewer whose
 composer is read-only (for example a Read grant) gets neither **Reply** nor
 **Ask in side chat** when selecting parent text.

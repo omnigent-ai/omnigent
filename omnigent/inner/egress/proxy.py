@@ -49,7 +49,12 @@ from omnigent.inner.credential_proxy import (
     MtlsIdentityRule,
 )
 from omnigent.inner.egress.certs import HostCertCache
-from omnigent.inner.egress.http2 import forward_http2_tunnel, parse_h2_authority
+from omnigent.inner.egress.http2 import (
+    HostPolicyCheck,
+    forward_http2_tunnel,
+    host_policy_allows,
+    parse_h2_authority,
+)
 from omnigent.inner.egress.rules import (
     EgressRule,
     check_host,
@@ -276,6 +281,15 @@ class EgressProxy:
         carries a synthetic placeholder; the proxy swaps that placeholder
         for the real secret and rejects the same placeholder sent to any
         other host with ``403`` (the cross-host leak guard).
+    :param host_policy_check: Optional trusted synchronous predicate
+        ``allows(host: str, port: int) -> bool`` for this sandbox. It runs on the
+        event loop, so it must be fast and nonblocking, with no I/O. It may only
+        narrow configured rules. Called with the destination host and effective
+        port on CONNECT and each request or HTTP/2 stream. The host is passed
+        through; a CONNECT host may have mixed case or a trailing dot. Exceptions
+        and non-True results deny admission. Decisions apply only at admission:
+        work already admitted may finish, including an upstream dial after
+        revocation. None preserves static-policy behavior.
     """
 
     def __init__(
@@ -290,6 +304,7 @@ class EgressProxy:
         credential_rewrites: list[CredentialRewriteRule] | None = None,
         mtls_identities: list[MtlsIdentityRule] | None = None,
         request_body_transform: RequestBodyTransform | None = None,
+        host_policy_check: HostPolicyCheck | None = None,
     ) -> None:
         self._alpn_protocols = ["http/1.1"]
         try:
@@ -302,6 +317,7 @@ class EgressProxy:
         else:
             self._alpn_protocols = ["h2", "http/1.1"]
         self._rules = rules
+        self._host_policy_check = host_policy_check
         self._request_body_transform = request_body_transform
         self._cert_cache = HostCertCache(ca_cert_path, ca_key_path)
         self._upstream_ca_cadata: str | None = (
@@ -606,7 +622,10 @@ class EgressProxy:
             await self._send_forbidden(writer, "host contains forbidden character")
             return
 
-        if not check_host(self._rules, host, port=port):
+        if not check_host(self._rules, host, port=port) or (
+            self._host_policy_check is not None
+            and not host_policy_allows(self._host_policy_check, host, port)
+        ):
             await self._send_forbidden(writer, f"Host {host!r} not allowed")
             return
 
@@ -624,7 +643,7 @@ class EgressProxy:
         #      the meaningful ``403 Forbidden`` the operator needs
         #      to debug a misconfigured agent.
         #
-        # ``_forward_https`` and ``_forward_http`` keep the check as
+        # ``_forward_https`` and ``_handle_http`` keep the check as
         # defense in depth: a future code path that synthesises an
         # upstream connect without going through CONNECT would still
         # be guarded.
@@ -740,7 +759,10 @@ class EgressProxy:
                     await self._send_forbidden(tls_writer, "malformed inner request")
                     return
 
-                if not check_request(self._rules, inner_method, host, inner_path, port=port):
+                if not check_request(self._rules, inner_method, host, inner_path, port=port) or (
+                    self._host_policy_check is not None
+                    and not host_policy_allows(self._host_policy_check, host, port)
+                ):
                     logger.warning("BLOCKED %s https://%s%s", inner_method, host, inner_path)
                     msg = f"{inner_method} https://{host}{inner_path} denied by policy"
                     await self._send_forbidden(tls_writer, msg)
@@ -980,6 +1002,7 @@ class EgressProxy:
             open_upstream=lambda: _open_tunnel_upstream(alpn_h2=True),
             open_http1_upstream=lambda: _open_tunnel_upstream(alpn_h2=False),
             rewrite_auth=self._rewrite_h2_authorization_async,
+            host_policy_check=self._host_policy_check,
         )
 
     async def _forward_https(
@@ -1150,7 +1173,10 @@ class EgressProxy:
             await self._send_forbidden(writer, "mTLS-bound targets require HTTPS")
             return
 
-        if not check_request(self._rules, method, host, path, port=port):
+        if not check_request(self._rules, method, host, path, port=port) or (
+            self._host_policy_check is not None
+            and not host_policy_allows(self._host_policy_check, host, port)
+        ):
             logger.warning("BLOCKED %s http://%s%s", method, host, path)
             await self._send_forbidden(writer, f"{method} http://{host}{path} denied by policy")
             return

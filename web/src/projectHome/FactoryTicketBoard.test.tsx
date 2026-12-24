@@ -77,9 +77,13 @@ import {
 } from "./projectHomeNavigation";
 import { useStartFactoryLead } from "./useFactoryLead";
 import { FactorySessionIdentity } from "./FactorySessionIdentity";
-import { queueProjectSetup, resetSetupRunsForTesting } from "./FactorySetupProject";
+import {
+  queueProjectSetup,
+  resetSetupRunsForTesting,
+  SETUP_SEND_WAIT_MS,
+} from "./FactorySetupProject";
 import { conversationRegistry } from "@/store/conversationRegistry";
-import { useChatStore } from "@/store/chatStore";
+import { initChatStore, useChatStore, type ChatState } from "@/store/chatStore";
 import { SIGNED_OUT_DRAFT_OWNER } from "@/lib/workspaceDraftOwner";
 import { dropFactoryDrafts } from "./factoryTicketDrafts";
 import {
@@ -360,6 +364,7 @@ function serve({
             snapshot: "a".repeat(64),
             last_position: ticket().last_position,
             pending: [],
+            approvals: [],
             stored_commits: [],
           },
         ];
@@ -3545,7 +3550,7 @@ describe("Factory ticket board levels", () => {
       level,
       extraSettings: () => ({
         work_rules: {
-          format: 2,
+          format: 3,
           approvals: [],
           kinds: [{ id: "kind-generated", name: "Announcement" }],
         },
@@ -4878,8 +4883,21 @@ function serveLeadSession(sessionId: string | null) {
 
 describe("Set up my project", () => {
   const chat = useChatStore.getState();
-  const send = vi.fn().mockResolvedValue(undefined);
-  const sendSlashCommand = vi.fn().mockResolvedValue(undefined);
+  /** Shows a send in the chat it's pinned to, as the store's own echo does. */
+  function echo(text: string, conversationId: string | undefined) {
+    conversationRegistry.peek(conversationId ?? "")?.setState((state) => ({
+      pendingUserMessages: [
+        ...state.pendingUserMessages,
+        { tempId: `pend_${text}`, content: [{ type: "input_text", text }] },
+      ],
+    }));
+  }
+  const send = vi.fn<ChatState["send"]>(async (text, _agentId, _files, opts) =>
+    echo(text, opts?.pinnedConversationId),
+  );
+  const sendSlashCommand = vi.fn<ChatState["sendSlashCommand"]>(
+    async (name, args, _agentId, opts) => echo(`/${name} ${args}`, opts?.pinnedConversationId),
+  );
   beforeEach(() => {
     send.mockClear();
     sendSlashCommand.mockClear();
@@ -4938,6 +4956,8 @@ describe("Set up my project", () => {
     expect(screen.queryByText(setup)).toBeNull();
     expect(send).not.toHaveBeenCalled();
     expect(sendSlashCommand).not.toHaveBeenCalled();
+    // Its echo would end the greeting, so this send shows nothing and the greeting stays.
+    send.mockResolvedValueOnce(undefined);
     fireEvent.click(button);
     expect(button).toBeDisabled();
     expect(send).toHaveBeenCalledExactlyOnceWith(explain, "agent-lead", undefined, {
@@ -5107,6 +5127,7 @@ describe("Set up my project", () => {
         expect(send).toHaveBeenCalledExactlyOnceWith(text, "agent-lead", undefined, {
           ...pinned,
           external: true,
+          onError: expect.any(Function),
         }),
       );
       expect(sendSlashCommand).not.toHaveBeenCalled();
@@ -5238,9 +5259,16 @@ describe("Set up my project", () => {
   });
 
   const STARTING = "Starting your project’s Lead…";
+  // The toast for a send that may have run and failed with "Unavailable".
+  const UNCONFIRMED = [
+    "Couldn’t confirm the Lead got /setup-project.",
+    {
+      description: "Unavailable. If the Lead doesn’t reply soon, send /setup-project in its chat.",
+    },
+  ] as const;
 
   it.each([
-    ["the brief goes out", 200],
+    ["the brief shows in its chat", 200],
     ["the send fails", 500],
   ] as const)(
     "shows the Lead starting in its empty chat while a brief is queued, until %s",
@@ -5293,6 +5321,206 @@ describe("Set up my project", () => {
       }
     },
   );
+
+  it("keeps the Lead starting after the brief goes out to a chat not yet live, until it shows there", async () => {
+    const error = vi.spyOn(toast, "error");
+    const roster = serveRoster();
+    const leadChat = serveLeadChat(["setup-project"]);
+    serve({
+      mandate: "",
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => roster(method, path) ?? leadChat(method, path),
+    });
+    // The send stays open, its echo held back, until the test answers.
+    let liveAtSend = false;
+    let answer = () => {};
+    sendSlashCommand.mockImplementationOnce((_name, _args, _agentId, opts) => {
+      liveAtSend = conversationRegistry.has(opts?.pinnedConversationId ?? "");
+      return new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+    });
+    queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: BRIEF });
+    renderHome(true, "/projects/Payments?session=lead-1");
+
+    const panel = await screen.findByTestId("project-session-panel");
+    await waitFor(() => expect(sendSlashCommand).toHaveBeenCalledOnce());
+    // The chat went live first, so the store's own echo had somewhere to land.
+    expect(liveAtSend).toBe(true);
+    expect(within(panel).getByRole("status")).toHaveTextContent(STARTING);
+
+    act(() => echo(`/setup-project ${BRIEF}`, "lead-1"));
+    expect(within(panel).queryByText(STARTING)).toBeNull();
+    await act(async () => answer());
+    expect(error).not.toHaveBeenCalled();
+    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+  });
+
+  it.each([
+    ["the runner never got it", true],
+    ["it may have run", false],
+    ["it went out", undefined],
+  ] as const)(
+    "ends the Lead starting when a sent brief never shows in its chat and %s",
+    async (_case, refused) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const error = vi.spyOn(toast, "error");
+      const roster = serveRoster();
+      const leadChat = serveLeadChat([], "claude-native");
+      serve({
+        mandate: "",
+        owned: true,
+        level: LEVEL_EDIT,
+        betaAvailable: true,
+        override: (method, path) => roster(method, path) ?? leadChat(method, path),
+      });
+      send.mockImplementationOnce(async (_text, _agentId, _files, opts) => {
+        if (refused !== undefined) opts?.onError?.("Unavailable", refused);
+      });
+      queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: BRIEF });
+      renderHome(true, "/projects/Payments?session=lead-1");
+
+      const panel = await screen.findByTestId("project-session-panel");
+      await waitFor(() => expect(send).toHaveBeenCalledOnce());
+      if (refused) {
+        // Nothing ran, so once the chat's empty history loads, the prompt is back for another click.
+        act(() => conversationRegistry.peek("lead-1")?.setState({ loadingConversation: false }));
+        const back = await screen.findByRole("region", { name: "Set up this project" });
+        expect(within(back).getByRole("button", { name: "Set up my project" })).toBeEnabled();
+        expect(error).toHaveBeenCalledWith("Couldn’t send /setup-project to the Lead. Try again.");
+        expect(within(panel).queryByText(STARTING)).toBeNull();
+        return;
+      }
+      // A retry could run the command twice, so neither case offers one.
+      if (refused === false) {
+        await waitFor(() => expect(error).toHaveBeenCalledWith(...UNCONFIRMED));
+      } else {
+        expect(within(panel).getByRole("status")).toHaveTextContent(STARTING);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(SETUP_SEND_WAIT_MS + 1);
+        });
+        expect(error).not.toHaveBeenCalled();
+      }
+      expect(within(panel).queryByText(STARTING)).toBeNull();
+      act(() => conversationRegistry.peek("lead-1")?.setState({ loadingConversation: false }));
+      expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+      // Nothing holds the chat the sender opened, so the stream budget can reclaim it.
+      expect(conversationRegistry.evictLruEvictable()).toBe("lead-1");
+    },
+  );
+
+  it("brings the brief back for another try when the runner refuses it after its echo shows", async () => {
+    const roster = serveRoster();
+    const leadChat = serveLeadChat([], "claude-native");
+    serve({
+      mandate: "",
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => roster(method, path) ?? leadChat(method, path),
+    });
+    // As the store does: the echo shows, then the refusal rolls it back.
+    let refuse = () => {};
+    send.mockImplementationOnce((text, _agentId, _files, opts) => {
+      echo(text, opts?.pinnedConversationId);
+      return new Promise<void>((resolve) => {
+        refuse = () => {
+          conversationRegistry.peek("lead-1")?.setState({ pendingUserMessages: [] });
+          opts?.onError?.("Unavailable", true);
+          resolve();
+        };
+      });
+    });
+    queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: BRIEF });
+    renderHome(true, "/projects/Payments?session=lead-1");
+
+    const panel = await screen.findByTestId("project-session-panel");
+    await waitFor(() => expect(send).toHaveBeenCalledOnce());
+    expect(send.mock.calls[0][0]).toContain(BRIEF);
+    // The echo ends the wait, which clears the brief the run kept.
+    await waitFor(() => expect(within(panel).queryByText(STARTING)).toBeNull());
+    await act(async () => refuse());
+    act(() => conversationRegistry.peek("lead-1")?.setState({ loadingConversation: false }));
+    const back = await screen.findByRole("region", { name: "Set up this project" });
+    fireEvent.click(within(back).getByRole("button", { name: "Set up my project" }));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(send.mock.calls[1][0]).toBe(send.mock.calls[0][0]);
+  });
+
+  it("sends a queued brief once when the board closes and reopens while its chat goes live", async () => {
+    const roster = serveRoster();
+    const leadChat = serveLeadChat(["setup-project"]);
+    // The sender waits for the Lead's chat to load, and its first page waits until the test answers.
+    const held: (() => void)[] = [];
+    let holding = true;
+    serve({
+      mandate: "",
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) =>
+        holding && path.startsWith("/v1/sessions/lead-1/items")
+          ? new Promise<undefined>((resolve) => {
+              held.push(() => resolve(undefined));
+            })
+          : (roster(method, path) ?? leadChat(method, path)),
+    });
+    // The chat loads through the store's client, which this test gives it.
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    initChatStore(client);
+    queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: BRIEF });
+    renderHome(true, undefined, { client });
+
+    await waitFor(() => expect(held.length).toBeGreaterThan(0));
+    cleanup();
+    holding = false;
+    await act(async () => held.forEach((answer) => answer()));
+    // The closed board's sender sends nothing; the reopened one sends the brief, once.
+    expect(sendSlashCommand).not.toHaveBeenCalled();
+    renderHome(true, undefined, { client });
+    await waitFor(() =>
+      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
+        "setup-project",
+        BRIEF,
+        "agent-lead",
+        {
+          pinnedConversationId: "lead-1",
+        },
+      ),
+    );
+    await expect(
+      waitFor(() => expect(sendSlashCommand).toHaveBeenCalledTimes(2)),
+    ).rejects.toThrow();
+  });
+
+  it("tells the owner when the greeting's team setup may not have reached the Lead", async () => {
+    const error = vi.spyOn(toast, "error");
+    const roster = serveRoster();
+    const leadChat = serveLeadChat([], "claude-native");
+    serve({
+      mandate: "",
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      override: (method, path) => roster(method, path) ?? leadChat(method, path),
+    });
+    conversationRegistry.acquire("lead-1");
+    renderHome(true, "/c/lead-1", {
+      fullSession: (
+        <FactorySessionIdentity sessionId="lead-1" canGreetOwner>
+          Empty chat
+        </FactorySessionIdentity>
+      ),
+    });
+    send.mockImplementationOnce(async (_text, _agentId, _files, opts) =>
+      opts?.onError?.("Unavailable", false),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Help me set up my team" }));
+    await waitFor(() => expect(error).toHaveBeenCalledWith(...UNCONFIRMED));
+    expect(send).toHaveBeenCalledOnce();
+  });
 
   it.each([
     ["above the board", 200, "/projects/Payments"],
@@ -13090,6 +13318,12 @@ it("shows card status waits and session activity only with beta enabled", async 
   // Session activity is the corner mark, named in its accessible label and native card title.
   expect(activity("Running")).toHaveAttribute("data-activity", "running");
   expect(activity("Running")).toHaveAccessibleName(/^Builder · working, Last update /);
+  const runningHeader = card("Running")
+    .getByTestId("factory-card-activity")
+    .closest('[data-slot="ticket-card-header"]')!;
+  expect(runningHeader).toContainElement(activity("Running"));
+  expect(runningHeader.nextElementSibling).toHaveTextContent("Running");
+  expect(runningHeader.nextElementSibling).not.toContainElement(activity("Running"));
   expect(activity("Old update")).toHaveAttribute("data-activity", "stalled");
   expect(activity("Old update")).toHaveAccessibleName(
     /^Builder · possibly stalled, No recorded session update for \d+ min$/,
@@ -13525,7 +13759,7 @@ describe("Config contents", () => {
             : {
                 work_rules_fingerprint: level >= LEVEL_MANAGE ? "1" : undefined,
                 work_rules: {
-                  format: 2,
+                  format: 3,
                   approvals: [],
                   kinds: [
                     {
@@ -13873,16 +14107,15 @@ describe("Config contents", () => {
     const entry = "/projects/Payments?tab=rules&rules_section=kinds";
     const feature = { id: "feature", name: "Feature", start: { instructions: "" } };
     const bug = { id: "bug", name: "Bug" };
-    const defaults = { format: 2, kinds: [feature, bug], approvals: [] };
+    const defaults = { format: 3, kinds: [feature, bug], approvals: [] };
     const updated = { ...feature, name: "Enhancement", start: { instructions: "Plan" } };
     const template = {
       ...defaults,
       approvals: [
         {
-          key: "approved",
+          id: "approved",
           name: "Technical review",
-          enabled: true,
-          required: true,
+
           when: [{ kinds: [], requester: "any" as const, risk: null }],
         },
       ],
@@ -13901,10 +14134,9 @@ describe("Config contents", () => {
         approvals: [
           {
             ...template.approvals[0],
-            enabled: false,
-            required: false,
+
             when: [
-              template.approvals[0].when[0],
+              { ...template.approvals[0].when[0], kinds: ["feature"], stages: ["done"] },
               { ...template.approvals[0].when[0], kinds: ["bug"] },
             ],
           },
@@ -13918,22 +14150,30 @@ describe("Config contents", () => {
       fireEvent.click(section.getByText("Cancel"));
       expect(writes()).toEqual([]);
       fireEvent.click(section.getByRole("button", { name: "Edit Technical review" }));
-      expect(section.getByRole("button", { name: "Rule" })).toHaveTextContent("Optional");
+      expect(section.getByRole("button", { name: "Rule" })).toHaveTextContent(
+        "Ask before completing",
+      );
       const condition = section.getByRole("button", { name: "Edit condition 1" });
       fireEvent.click(condition);
+      const selectedStageMenu = within(await screen.findByRole("dialog"));
+      fireEvent.click(selectedStageMenu.getByText("Stage"));
+      expect(selectedStageMenu.getByRole("button", { name: "Done" })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+      fireEvent.click(selectedStageMenu.getByRole("button", { name: "Done" }));
       fireEvent.keyDown(await screen.findByRole("dialog"), { key: "Escape" });
       await waitFor(() => expect(condition).toHaveFocus());
-      fireEvent.click(section.getByText("Save and activate"));
+      fireEvent.click(section.getByText("Save"));
       await section.findByRole("button", { name: "Edit Technical review" });
       expect(section.queryByText(/Paused/)).toBeNull();
       expect(writes()[0]).toMatchObject({
         work_rules: {
           approvals: [
             {
-              key: "approved",
-              enabled: true,
-              required: false,
-              when: [{ kinds: [] }, { kinds: ["bug"] }],
+              id: "approved",
+
+              when: [{ kinds: ["feature"], stages: [] }, { kinds: ["bug"] }],
             },
           ],
         },
@@ -13972,6 +14212,9 @@ describe("Config contents", () => {
       fireEvent.click(menu.getByText("Bug"));
       expect(section.queryByText("All tickets")).toBeNull();
       fireEvent.click(menu.getByText("Feature"));
+      fireEvent.click(menu.getByText("Stage"));
+      expect(menu.queryByText("Done")).toBeNull();
+      fireEvent.click(menu.getByText("Review"));
       fireEvent.click(menu.getByText("Requester"));
       fireEvent.click(menu.getByText("External requester"));
       fireEvent.click(menu.getByText("Labels"));
@@ -13985,7 +14228,7 @@ describe("Config contents", () => {
       fireEvent.click(menu.getByText("Add label"));
       fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
       expect(section.getByText("priority = high")).toBeVisible();
-      expect(section.getAllByText("AND")).toHaveLength(3);
+      expect(section.getAllByText("AND")).toHaveLength(4);
       expect(section.getByText("Exclude label")).toBeVisible();
       expect(section.getByText("draft")).toBeVisible();
       await waitFor(() =>
@@ -14006,6 +14249,8 @@ describe("Config contents", () => {
       server.refuse = false;
       fireEvent.click(section.getByText("Save"));
       await section.findByText("Legal");
+      expect(section.getByText("Stage Review")).toBeVisible();
+      expect(section.getByText("Ask before starting")).toBeVisible();
       expect(section.getByText("priority = high")).toBeVisible();
       const overflow = section.getByRole("button", { name: /^\+1 approver/ });
       fireEvent.pointerUp(overflow, { pointerType: "touch" });
@@ -14014,18 +14259,19 @@ describe("Config contents", () => {
       fireEvent.keyDown(overflow, { key: "Escape" });
       expect(writes()[2]).toMatchObject({
         work_rules: {
-          format: 2,
+          format: 3,
           approvals: [
-            { key: "approved", enabled: true },
+            { id: "approved" },
             {
-              key: "",
+              id: "",
               name: "Legal",
               approvers: { roles: ["owner", "editor"], members: ["editor@example.com"] },
-              required: true,
+
               ask_at: "start",
               when: [
                 {
                   requester: "external",
+                  stages: ["review"],
                   labels: [
                     { key: "priority", value: "high", exclude: false },
                     { key: "draft", value: null, exclude: true },
@@ -14055,37 +14301,102 @@ describe("Config contents", () => {
       fireEvent.click(section.getByText("Delete approval"));
       fireEvent.click(await section.findByRole("button", { name: "Delete Technical review" }));
       expect(writes()[3]).toMatchObject({
-        work_rules: { approvals: [{ key: "approved", enabled: true }] },
+        work_rules: { approvals: [{ id: "approved" }] },
       });
       fireEvent.click(section.getByText("Delete approval"));
       expect(await section.findByText("No approvals configured.")).toBeVisible();
       expect(preconditions).toEqual(['"0"', '"1"', '"1"', '"2"', '"3"']);
-      expect(writes()[4]).toMatchObject({ work_rules: { format: 2, approvals: [] } });
+      expect(writes()[4]).toMatchObject({ work_rules: { format: 3, approvals: [] } });
     });
 
-    it("keeps kind, requester and risk editable on servers without label filters", async () => {
-      const { server, writes } = serveWorkRules(true);
-      server.delegation = true;
-      renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
-      const section = within(await screen.findByRole("region", { name: "Approvals" }));
-      fireEvent.click(section.getByRole("button", { name: "Edit Technical review" }));
-      fireEvent.click(section.getByRole("button", { name: "Add condition" }));
-      const menu = within(await screen.findByRole("dialog"));
-      expect(menu.queryByText("Labels")).toBeNull();
-      fireEvent.click(menu.getByText("Bug"));
-      fireEvent.click(menu.getByText("Requester"));
-      fireEvent.click(menu.getByText("External requester"));
-      fireEvent.click(menu.getByText("Risk"));
-      await chooseRule(menu.getByRole("button", { name: "Risk label" }), "Exclude risk");
-      fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
-      fireEvent.click(section.getByText("Save"));
-      await section.findByRole("button", { name: "Edit Technical review" });
-      const saved = (writes()[0] as { work_rules: FactoryWorkRules }).work_rules.approvals;
-      expect(saved?.[0].when).toMatchObject([
-        { kinds: ["bug"], requester: "external", risk: false },
-      ]);
-      expect(saved?.[0].when[0]).not.toHaveProperty("labels");
-    });
+    it.each([false, true])(
+      "edits current approvals and displays older policies read-only (previous contract: %s)",
+      async (previousContract) => {
+        const { server, writes, decisions } = serveWorkRules(true, template, previousContract);
+        server.delegation = true;
+        renderHome(
+          true,
+          `/projects/Payments?tab=rules&rules_section=approvals&ticket=${TICKET_ID}`,
+        );
+        const section = within(await screen.findByRole("region", { name: "Approvals" }));
+        if (previousContract) {
+          expect(section.getByText("Technical review")).toBeVisible();
+          expect(section.getByText("Optional product")).toBeVisible();
+          expect(section.getByText("Paused risk")).toBeVisible();
+          expect(section.getByText("Optional", { exact: true })).toBeVisible();
+          expect(section.getByText("Paused · Ask before completing")).toBeVisible();
+          expect(section.getAllByText("All tickets")).toHaveLength(3);
+          expect(
+            section.queryByRole("button", { name: /^(Add approval|Edit |Delete |Preview)/ }),
+          ).toBeNull();
+          expect(
+            section.getByText(
+              "This server runs an older version. Update it to edit approvals here.",
+            ),
+          ).toBeVisible();
+          fireEvent.click(screen.getByRole("link", { name: "Ticket kinds" }));
+          const kinds = within(await screen.findByRole("region", { name: "Ticket kinds" }));
+          expect(kinds.getByText("Feature", { exact: true })).toBeVisible();
+          expect(kinds.getByText("Bug", { exact: true })).toBeVisible();
+          expect(
+            kinds.queryByRole("button", { name: /^(Add kind|Edit |Delete |Preview)/ }),
+          ).toBeNull();
+          expect(
+            kinds.getByText(
+              "This server runs an older version. Update it to edit ticket kinds here.",
+            ),
+          ).toBeVisible();
+          expect(writes()).toEqual([]);
+        } else {
+          fireEvent.click(section.getByRole("button", { name: "Edit Technical review" }));
+          fireEvent.click(section.getByRole("button", { name: "Add condition" }));
+          const menu = within(await screen.findByRole("dialog"));
+          expect(menu.queryByText("Labels")).toBeNull();
+          expect(menu.getByText("Stage")).toBeVisible();
+          fireEvent.click(menu.getByText("Bug"));
+          fireEvent.click(menu.getByText("Requester"));
+          fireEvent.click(menu.getByText("External requester"));
+          fireEvent.click(menu.getByText("Risk"));
+          await chooseRule(menu.getByRole("button", { name: "Risk label" }), "Exclude risk");
+          fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+          fireEvent.click(section.getByText("Save"));
+          await section.findByRole("button", { name: "Edit Technical review" });
+          const saved = (writes()[0] as { work_rules: FactoryWorkRules }).work_rules.approvals;
+          expect(saved?.[0].when).toMatchObject([
+            { kinds: ["bug"], requester: "external", risk: false },
+          ]);
+          expect(saved?.[0].when[0]).not.toHaveProperty("labels");
+          expect(saved?.[0]).not.toHaveProperty("key");
+          expect(saved?.[0]).not.toHaveProperty("required");
+          expect(saved?.[0]).not.toHaveProperty("enabled");
+        }
+        if (previousContract) {
+          fireEvent.click(
+            within(screen.getByRole("navigation", { name: "Project views" })).getByRole("link", {
+              name: "Board",
+            }),
+          );
+          const panel = await screen.findByTestId("factory-ticket-panel");
+          expect(await within(panel).findByText("Previous risk approval")).toBeVisible();
+          const optional = within(panel).getByText("Previous optional approval").parentElement;
+          expect(optional).toHaveTextContent("Informational");
+          expect(optional).not.toHaveTextContent(/Pending|Before starting|Before completing/);
+          expect(within(panel).getByText("Before completing")).toBeVisible();
+          fireEvent.click(
+            within(panel).getByRole("button", { name: "Approve Previous risk approval" }),
+          );
+          expect(await within(panel).findByText("Sign-off recorded.")).toBeVisible();
+          fireEvent.click(
+            within(panel).getByRole("button", { name: "Withdraw Previous risk approval" }),
+          );
+          expect(await within(panel).findByText("Approval withdrawn.")).toBeVisible();
+          expect(decisions()).toEqual([
+            { key: "risk-ok", snapshot: "a".repeat(64) },
+            { key: "risk-ok", snapshot: "b".repeat(64), withdraw: true },
+          ]);
+        }
+      },
+    );
 
     it("protects a draft when another save changes the approval list", async () => {
       const { server, writes } = serveWorkRules(true);
@@ -14102,57 +14413,77 @@ describe("Config contents", () => {
       expect(writes()).toEqual([]);
     });
 
-    it("keeps converted owner confirmation outside the ordinary approval limit", async () => {
-      const { server, writes } = serveWorkRules();
-      const confirmation = {
-        ...template.approvals[0],
-        key: "f".repeat(32),
-        name: "Owner confirmation",
-      };
-      server.saved = {
-        ...defaults,
-        approvals: [
-          confirmation,
-          ...Array.from({ length: 19 }, (_, i) => ({
-            ...template.approvals[0],
-            key: String(i).padStart(32, "0"),
-            name: `Review ${i}`,
-          })),
-        ],
-      };
-      renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
-      const section = within(await screen.findByRole("region", { name: "Approvals" }));
-      const add = section.getByText("Add approval");
-      expect(add).toBeEnabled();
-      fireEvent.click(add);
-      fireEvent.change(section.getByLabelText("Approval name"), {
-        target: { value: "Legal" },
-      });
-      fireEvent.click(section.getByText("Save"));
-      await section.findByText("Legal");
-      const saved = (writes()[0] as { work_rules: FactoryWorkRules }).work_rules.approvals;
-      expect(saved).toHaveLength(21);
-      expect(saved?.[0]).toMatchObject(confirmation);
-      expect(saved?.[20]).toMatchObject({ name: "Legal", key: "" });
-      expect(saved?.[20]).not.toHaveProperty("approvers");
-      expect(section.getByText("Add approval")).toBeDisabled();
-      fireEvent.click(section.getByRole("button", { name: "Delete Owner confirmation" }));
-      fireEvent.click(section.getByText("Delete approval"));
-      await section.findByText("Add approval");
-      expect(section.getByText("Add approval")).toBeDisabled();
-    });
+    it.each([false, true])(
+      "keeps converted owner confirmation outside the ordinary approval limit (previous limit field: %s)",
+      async (previousLimitField) => {
+        const { server, writes } = serveWorkRules();
+        server.previousLimitField = previousLimitField;
+        const confirmation = {
+          ...template.approvals[0],
+          id: "f".repeat(32),
+          name: "Owner confirmation",
+        };
+        server.saved = {
+          ...defaults,
+          approvals: [
+            confirmation,
+            ...Array.from({ length: 19 }, (_, i) => ({
+              ...template.approvals[0],
+              id: String(i).padStart(32, "0"),
+              name: `Review ${i}`,
+            })),
+          ],
+        };
+        const client = renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+        const section = within(await screen.findByRole("region", { name: "Approvals" }));
+        expect(section.getAllByRole("button", { name: /^Edit / })).toHaveLength(20);
+        expect(
+          client.getQueryData<FactorySettings>(factoryKeys.settings(PROJECT_ID))?.approval_limits
+            ?.confirmation_id,
+        ).toBe(confirmation.id);
+        const add = section.getByText("Add approval");
+        expect(add).toBeEnabled();
+        fireEvent.click(add);
+        fireEvent.change(section.getByLabelText("Approval name"), {
+          target: { value: "Legal" },
+        });
+        fireEvent.click(section.getByText("Save"));
+        await section.findByText("Legal");
+        const saved = (writes()[0] as { work_rules: FactoryWorkRules }).work_rules.approvals;
+        expect(saved).toHaveLength(21);
+        expect(saved?.[0]).toMatchObject(confirmation);
+        expect(saved?.[20]).toMatchObject({ name: "Legal", id: "" });
+        expect(saved?.[20]).not.toHaveProperty("approvers");
+        expect(section.getByText("Add approval")).toBeDisabled();
+        fireEvent.click(section.getByRole("button", { name: "Delete Owner confirmation" }));
+        fireEvent.click(section.getByText("Delete approval"));
+        await section.findByText("Add approval");
+        expect(section.getByText("Add approval")).toBeDisabled();
+      },
+    );
 
     async function chooseRule(trigger: HTMLElement, name: string) {
       fireEvent.pointerDown(trigger, { button: 0, pointerType: "mouse", ctrlKey: false });
       fireEvent.click(await screen.findByRole("menuitemradio", { name }));
     }
-    function serveWorkRules(unified = false, software: FactoryWorkRules = template) {
+    function serveWorkRules(
+      unified = false,
+      software: FactoryWorkRules = template,
+      previousContract = false,
+    ) {
       const server = {
+        stages: [
+          { id: "review", name: "Review" },
+          { id: "done", name: "Done", is_complete: true },
+        ],
         delegation: undefined as boolean | undefined,
         labelFilters: undefined as boolean | undefined,
         saved: undefined as FactoryWorkRules | undefined,
         revision: 0,
         refuse: false,
+        previousLimitField: false,
+        decisionCount: 0,
+        recorded: false,
       };
       const preconditions: (string | null)[] = [];
       const recorded = serve({
@@ -14160,15 +14491,100 @@ describe("Config contents", () => {
         level: LEVEL_MANAGE,
         betaAvailable: true,
         extraSettings: () => ({
+          stages: { stages: server.stages },
           approval_delegation: server.delegation,
           approval_label_filters: server.labelFilters,
-          work_rules: server.saved ?? (unified ? template : defaults),
+          work_rules:
+            server.saved ??
+            (previousContract
+              ? {
+                  format: 2,
+                  kinds: [feature, bug],
+                  approvals: [
+                    {
+                      key: "approved",
+                      name: "Technical review",
+                      required: true,
+                      enabled: true,
+                      when: [{ kinds: [], requester: "any", risk: null }],
+                    },
+                    {
+                      key: "product-ok",
+                      name: "Optional product",
+                      enabled: true,
+                      required: false,
+                      ask_at: "start",
+                      when: [{ kinds: [], requester: "any", risk: null }],
+                    },
+                    {
+                      key: "risk-ok",
+                      name: "Paused risk",
+                      enabled: false,
+                      required: true,
+                      ask_at: "completion",
+                      when: [{ kinds: [], requester: "any", risk: null }],
+                    },
+                  ],
+                }
+              : unified
+                ? template
+                : defaults),
           software_template: software,
           kind_slots_available: 32 - (server.saved ?? defaults).kinds.length,
-          approval_limits: { ordinary: 20, confirmation_key: "f".repeat(32) },
+          approval_limits: server.previousLimitField
+            ? { ordinary: 20, confirmation_key: "f".repeat(32) }
+            : { ordinary: 20, confirmation_id: "f".repeat(32) },
           work_rules_fingerprint: String(server.revision),
         }),
         override(method, path, body, _url, headers) {
+          if (previousContract && path.endsWith("/sign-offs")) {
+            if (method === "POST") {
+              const decision = body as Record<string, unknown>;
+              if (
+                typeof decision.key !== "string" ||
+                Object.keys(decision).some(
+                  (key) => !["key", "snapshot", "withdraw", "sha"].includes(key),
+                )
+              ) {
+                return [422, { detail: "Previous server requires key and forbids unknown fields" }];
+              }
+              server.decisionCount++;
+              server.recorded = !decision.withdraw;
+            }
+            const row = {
+              key: "risk-ok",
+              name: "Previous risk approval",
+              required: true,
+              ask_at: "completion",
+              applies: true,
+              recorded: server.recorded,
+              scope: "ticket",
+              eligible: true,
+              action: server.recorded ? "withdraw" : "approve",
+              unavailable_reason: null,
+            };
+            return [
+              200,
+              {
+                snapshot: (server.decisionCount ? "b" : "a").repeat(64),
+                last_position: ticket().last_position,
+                approvals: [
+                  row,
+                  {
+                    ...row,
+                    key: "a".repeat(32),
+                    name: "Previous optional approval",
+                    required: false,
+                    ask_at: "start",
+                    recorded: false,
+                    action: null,
+                  },
+                ],
+                pending: server.recorded ? [] : [row],
+                stored_commits: [],
+              },
+            ];
+          }
           if (path === project + "/factory/shares")
             return [
               200,
@@ -14234,14 +14650,16 @@ describe("Config contents", () => {
                 enabled: true,
                 beta_available: true,
                 permission_level: LEVEL_MANAGE,
-                stages: { stages: [] },
+                stages: { stages: server.stages },
                 mandate: "",
                 approval_delegation: server.delegation,
                 approval_label_filters: server.labelFilters,
                 work_rules: server.saved,
                 software_template: software,
                 kind_slots_available: 32 - (server.saved ?? defaults).kinds.length,
-                approval_limits: { ordinary: 20, confirmation_key: "f".repeat(32) },
+                approval_limits: server.previousLimitField
+                  ? { ordinary: 20, confirmation_key: "f".repeat(32) }
+                  : { ordinary: 20, confirmation_id: "f".repeat(32) },
                 work_rules_fingerprint: String(server.revision),
               },
             ];
@@ -14251,12 +14669,16 @@ describe("Config contents", () => {
       });
       const writes = () =>
         recorded.filter(({ method }) => method === "PATCH").map(({ body }) => body);
-      return { server, writes, preconditions };
+      const decisions = () =>
+        recorded
+          .filter(({ method, path }) => method === "POST" && path.endsWith("/sign-offs"))
+          .map(({ body }) => body);
+      return { server, writes, preconditions, decisions };
     }
 
     const productApproval = {
       ...template.approvals[0],
-      key: "product-ok",
+      id: "product-ok",
       name: "Product approval",
       when: [{ kinds: ["feature"], requester: "non_owner" as const, risk: null }],
     };
@@ -14266,7 +14688,7 @@ describe("Config contents", () => {
         ...template,
         approvals: [...template.approvals, productApproval],
       });
-      server.saved = { format: 2, kinds: [], approvals: [] };
+      server.saved = { format: 3, kinds: [], approvals: [] };
       const client = renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
       const section = within(await screen.findByRole("region", { name: "Approvals" }));
       fireEvent.click(
@@ -14293,7 +14715,22 @@ describe("Config contents", () => {
       fireEvent.click(section.getByRole("checkbox", { name: "Product approval" }));
       expect(writes()).toEqual([]);
       fireEvent.click(section.getByText("Apply template"));
-      await waitFor(() => expect(writes()).toEqual([{ work_rules: { ...template, kinds: [] } }]));
+      await waitFor(() =>
+        expect(writes()).toEqual([
+          {
+            work_rules: {
+              ...template,
+              kinds: [],
+              approvals: [
+                {
+                  ...template.approvals[0],
+                  when: [{ ...template.approvals[0].when[0], stages: [] }],
+                },
+              ],
+            },
+          },
+        ]),
+      );
       expect(await section.findByRole("button", { name: "Edit Technical review" })).toBeVisible();
       expect(section.queryByRole("button", { name: /Preview software/ })).toBeNull();
     });
@@ -14306,7 +14743,7 @@ describe("Config contents", () => {
           approvals: [productApproval],
         });
         const existing = id ? [{ id, name: "FEATURE", start: { instructions: "Keep this" } }] : [];
-        server.saved = { format: 2, kinds: existing, approvals: [] };
+        server.saved = { format: 3, kinds: existing, approvals: [] };
         renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
         const section = within(await screen.findByRole("region", { name: "Approvals" }));
         fireEvent.click(
@@ -14479,7 +14916,7 @@ describe("Config contents", () => {
       betaAvailable: true,
       extraSettings: () => ({
         work_rules_fingerprint: "0",
-        work_rules: { format: 2, approvals: [], kinds: [{ id: "bug", name: "Bug" }] },
+        work_rules: { format: 3, approvals: [], kinds: [{ id: "bug", name: "Bug" }] },
       }),
       override(method, path) {
         if (fail && method === "GET" && path === settingsPath) return [503, {}];

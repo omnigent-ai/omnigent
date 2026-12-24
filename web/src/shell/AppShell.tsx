@@ -92,6 +92,7 @@ import {
   derivePermissionLevel,
   isEditorLevel,
   isOwnerLevel,
+  LEVEL_READ,
 } from "@/lib/permissionsApi";
 import {
   closeDesktopWindow,
@@ -1155,10 +1156,11 @@ function AppShellImpl() {
     () => ({ ...activeConv?.labels, ...activeSession?.labels }),
     [activeConv?.labels, activeSession?.labels],
   );
+  const structurallyReadOnly = readOnlyReasonForSessionLabels(activeSession, activeConv) !== null;
+  // Structurally read-only sessions show their panes read-only, whatever the viewer's level.
+  const contentPermissionLevel = structurallyReadOnly ? LEVEL_READ : permissionLevel;
   // A sub-agent has no sidebar row, so until its snapshot loads nothing says it takes input.
-  const approvalsReadOnly =
-    readOnlyReasonForSessionLabels(activeSession, activeConv) !== null ||
-    (activeSession == null && activeConv == null);
+  const approvalsReadOnly = structurallyReadOnly || (activeSession == null && activeConv == null);
   // The hotkey answers the chat store's session; off the chat that this route checks (Inbox,
   // say), the store still holds the last chat's prompt.
   const chatIsRouteSession = useChatStore((s) => s.conversationId === serverConversationId);
@@ -1538,6 +1540,10 @@ function AppShellImpl() {
         signal(false, "Missing element or prompt.");
         return;
       }
+      if (structurallyReadOnly) {
+        signal(false, "This session is read-only.");
+        return;
+      }
       if (!boundAgentId) {
         signal(false, "No agent bound to this session yet.");
         return;
@@ -1591,7 +1597,7 @@ function AppShellImpl() {
       unsubSubmit?.();
       unsubDismiss?.();
     };
-  }, [boundAgentId]);
+  }, [boundAgentId, structurallyReadOnly]);
 
   // Persist the Chat/TUI toggle position per-conversation so leaving and
   // re-entering a native session restores the view the user chose instead of
@@ -2936,7 +2942,15 @@ function AppShellImpl() {
     const commandShells = (boundAgent?.terminals ?? []).filter((name) =>
       ["bash", "sh", "zsh", "fish", "shell"].includes(name),
     );
-    if (!isOwnerLevel(permissionLevel) || gridRoute || commandShells.length === 0) return null;
+    // Play opens a new shell, which a structurally read-only session doesn't offer (see
+    // the workspace rail's New shell gate).
+    if (
+      !isOwnerLevel(permissionLevel) ||
+      structurallyReadOnly ||
+      gridRoute ||
+      commandShells.length === 0
+    )
+      return null;
     return {
       disabled: !shellLaunchable,
       open: (command: string, language: string) => {
@@ -2964,6 +2978,7 @@ function AppShellImpl() {
   }, [
     boundAgent?.terminals,
     permissionLevel,
+    structurallyReadOnly,
     gridRoute,
     shellLaunchable,
     conversationId,
@@ -4069,7 +4084,7 @@ function AppShellImpl() {
                         onMaximizeKeepingSidebar={maximizeRightPanelKeepingSidebar}
                         sidebarOpen={sidebarOpen}
                         onOpenSidebar={handleSidebarOpen}
-                        permissionLevel={permissionLevel}
+                        permissionLevel={contentPermissionLevel}
                         filesPanelSort={filesPanelSort}
                         onSortChange={handleFilesSortChange}
                         filesPanelShowHidden={filesPanelShowHidden}
@@ -4139,7 +4154,7 @@ function AppShellImpl() {
                     onMaximizeKeepingSidebar={maximizeRightPanelKeepingSidebar}
                     sidebarOpen={sidebarOpen}
                     onOpenSidebar={handleSidebarOpen}
-                    permissionLevel={permissionLevel}
+                    permissionLevel={contentPermissionLevel}
                     filesPanelSort={filesPanelSort}
                     onSortChange={handleFilesSortChange}
                     filesPanelShowHidden={filesPanelShowHidden}
@@ -4209,6 +4224,7 @@ function AppShellImpl() {
                 setContentSearchPanelOpen={setContentSearchPanelOpen}
                 openContentSearchResult={openContentSearchResult}
                 setMobileFileTarget={setMobileFileTarget}
+                structurallyReadOnly={structurallyReadOnly}
               />
             </GridWorkspace>
           </div>
