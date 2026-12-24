@@ -5696,17 +5696,42 @@ def _resolve_parked_prompt_for_mirrored_result(session_id: str, call_id: str) ->
         for parked in _harness_parked_elicitations.values()
     ):
         return
-    if any(
-        other.session_id == session_id
-        and not other.answered
-        and other.tool_name == identity.tool_name
-        and other.tool_input == identity.tool_input
-        for other in _recent_mirrored_tool_calls.values()
-    ):
+    if _has_unanswered_twin(session_id, identity):
         return
     _signal_terminal_resolved_harness_elicitation(
         session_id, identity.tool_name, identity.tool_input
     )
+
+
+# Most argument characters the twin check compares for one result, so a session full
+# of large unanswered calls can't hold the event loop; past it, the result settles nothing.
+_TWIN_CHECK_MAX_ARGUMENTS_LENGTH = 4 * 1024 * 1024
+
+
+def _has_unanswered_twin(session_id: str, identity: _MirroredToolCall) -> bool:
+    """
+    Whether another unanswered call in the session might have the same tool input.
+
+    :param session_id: Session the result was mirrored into, e.g. ``"conv_abc123"``.
+    :param identity: The answered call's tool identity.
+    :returns: ``True`` when a twin exists, or when checking would compare more than
+        ``_TWIN_CHECK_MAX_ARGUMENTS_LENGTH`` characters, so the caller settles nothing.
+    """
+    compared = 0
+    for other in _recent_mirrored_tool_calls.values():
+        if (
+            other is identity
+            or other.session_id != session_id
+            or other.answered
+            or other.tool_name != identity.tool_name
+        ):
+            continue
+        compared += min(other.arguments_length, identity.arguments_length)
+        if compared > _TWIN_CHECK_MAX_ARGUMENTS_LENGTH:
+            return True
+        if other.tool_input == identity.tool_input:
+            return True
+    return False
 
 
 # Clock that ages web-answer credits; tests replace it to expire credits without sleeping.

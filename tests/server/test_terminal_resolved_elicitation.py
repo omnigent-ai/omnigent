@@ -490,3 +490,36 @@ def test_web_answer_credits_are_capped_per_tool_dropping_the_oldest() -> None:
     )
     assert orchestration._consume_web_answer_credit(session, oldest) is False
     assert orchestration._consume_web_answer_credit(session, newest) is True
+
+
+@pytest.mark.parametrize(
+    ("other_calls", "settles"),
+    [pytest.param(13, True, id="within-budget"), pytest.param(14, False, id="over-budget")],
+)
+def test_twin_check_over_its_comparison_budget_settles_nothing(
+    other_calls: int, settles: bool
+) -> None:
+    """
+    Large unanswered calls that share a long prefix cost a full compare each.
+
+    Past the budget the twin check stops and the result clears nothing, leaving the
+    prompt to its web verdict or timeout.
+    """
+    # Each call's arguments are 300,000 characters: 13 compares fit the 4 MiB budget, 14 don't.
+    body = "x" * (300_000 - len('{"content":""}') - 1)
+    answered = {"content": body + "z"}
+    parked = _park("e_large", "Write", answered)
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_item("toolu_answered", "Write", answered)
+    )
+    for index in range(other_calls):
+        other = {"content": body + chr(ord("a") + index)}
+        sessions_route._drive_terminal_resolved_elicitation(
+            SESSION, _function_call_item(f"toolu_other_{index}", "Write", other)
+        )
+
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_output_item("toolu_answered")
+    )
+
+    assert parked.resolved_elsewhere.is_set() is settles
