@@ -325,6 +325,7 @@ it.each([
   { activation: "middle-then-primary", status: 200, focused: false },
   { activation: "modifier-then-primary", status: 200, focused: false },
   { activation: "right-click-other", status: 200, focused: false },
+  { activation: "right-click", status: 200, focused: false },
 ])(
   "resolves $activation while lookup is pending (HTTP $status, focused: $focused)",
   async ({ activation, status, focused }) => {
@@ -334,9 +335,9 @@ it.each([
     const link = screen.getByRole("link", { name: "T-5" });
     expect(requests).toEqual([]);
     if (focused) act(() => link.focus());
-    if (activation === "right-click-other") {
-      fireEvent.click(link);
-      const other = screen.getByRole("link", { name: "T-6" });
+    if (activation.startsWith("right-click")) {
+      if (activation === "right-click-other") fireEvent.click(link);
+      const other = activation === "right-click" ? link : screen.getByRole("link", { name: "T-6" });
       expect(fireEvent.contextMenu(other, { button: 2 })).toBe(true);
       expect(
         fireEvent(
@@ -344,6 +345,14 @@ it.each([
           new MouseEvent("auxclick", { button: 2, bubbles: true, cancelable: true }),
         ),
       ).toBe(true);
+      if (activation === "right-click") {
+        await act(async () => {
+          release();
+        });
+        expect(requests).toEqual([]);
+        expect(screen.getByTestId("location")).toHaveTextContent("/c/chat-a");
+        return;
+      }
     } else if (activation === "Enter") await userEvent.setup().keyboard("{Enter}");
     else if (activation === "middle-click" || activation === "middle-then-primary")
       expect(
@@ -452,36 +461,64 @@ it("consumes repeated clicks as one pending navigation and one history entry", a
 });
 
 it.each([
-  { first: "T-5", separatePanes: false },
-  { first: "T-6", separatePanes: false },
-  { first: "T-5", separatePanes: true },
+  { first: "T-5", separatePanes: false, last: "T-6" },
+  { first: "T-6", separatePanes: false, last: "T-6" },
+  { first: "T-5", separatePanes: true, last: "T-6" },
+  { first: "T-6", separatePanes: false, last: "T-5" },
+  { first: "T-5", separatePanes: false, last: "missing" },
 ])(
-  "honors the latest link activation when $first resolves first (separate panes: $separatePanes)",
-  async ({ first, separatePanes }) => {
+  "honors the latest link activation $last when $first resolves first (separate panes: $separatePanes)",
+  async ({ first, separatePanes, last }) => {
     const releases = { "T-5": holdNumber("T-5"), "T-6": holdNumber("T-6") };
     renderChat({ separatePanes });
+    if (last === "missing") {
+      numberStatus = 404;
+      act(() => screen.getByRole("link", { name: "T-6" }).focus());
+      await act(async () => {
+        releases["T-6"]();
+      });
+      await screen.findByRole("tooltip", { name: "No ticket T-6 in this project" });
+      numberStatus = 200;
+    }
     fireEvent.click(screen.getByRole("link", { name: "T-5" }));
     fireEvent.click(screen.getByRole("link", { name: "T-6" }));
+    if (last === "T-5")
+      expect(fireEvent.click(screen.getByRole("link", { name: "T-5" }))).toBe(false);
     const second = first === "T-5" ? "T-6" : "T-5";
     await act(async () => {
       releases[first as keyof typeof releases]();
     });
-    if (!separatePanes)
-      expect(screen.getByTestId("location")).toHaveTextContent(
-        first === "T-5" ? "/c/chat-a" : "/projects/project-a/T-6",
-      );
-    await act(async () => {
-      releases[second]();
-    });
-    expect(screen.getByTestId("location")).toHaveTextContent("/projects/project-a/T-6");
-    expect(requests).toEqual([
-      `${PROJECT}/tickets/numbers/T-5`,
-      `${PROJECT}/tickets/numbers/T-6`,
-      `${PROJECT}/tickets/${first === "T-5" ? "ticket-a" : "ticket-b"}`,
-      `${PROJECT}/factory`,
-      `${PROJECT}/tickets/${second === "T-5" ? "ticket-a" : "ticket-b"}`,
-      ...(separatePanes ? [`${PROJECT}/factory`] : []),
-    ]);
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      last === "missing" || first !== last ? "/c/chat-a" : `/projects/project-a/${last}`,
+    );
+    if (last !== "missing")
+      await act(async () => {
+        releases[second]();
+      });
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      last === "missing" ? "/c/chat-a" : `/projects/project-a/${last}`,
+    );
+    if (last === "T-5") {
+      fireEvent.click(screen.getByRole("button", { name: "Back" }));
+      expect(screen.getByTestId("location")).toHaveTextContent("/c/chat-a");
+    }
+    expect(requests).toEqual(
+      last === "missing"
+        ? [
+            `${PROJECT}/tickets/numbers/T-6`,
+            `${PROJECT}/tickets/numbers/T-5`,
+            `${PROJECT}/tickets/ticket-a`,
+            `${PROJECT}/factory`,
+          ]
+        : [
+            `${PROJECT}/tickets/numbers/T-5`,
+            `${PROJECT}/tickets/numbers/T-6`,
+            `${PROJECT}/tickets/${first === "T-5" ? "ticket-a" : "ticket-b"}`,
+            `${PROJECT}/factory`,
+            `${PROJECT}/tickets/${second === "T-5" ? "ticket-a" : "ticket-b"}`,
+            ...(separatePanes ? [`${PROJECT}/factory`] : []),
+          ],
+    );
   },
 );
 

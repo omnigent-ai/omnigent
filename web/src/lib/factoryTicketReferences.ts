@@ -57,14 +57,16 @@ export function remarkFactoryTicketReferences() {
       ];
       const replacements: MarkdownNode[] = [];
       let offset = 0;
-      for (const match of matches) {
-        if (
-          urls.some(
-            (url) =>
-              match.index >= url.index + url[1]!.length && match.index < url.index + url[0].length,
-          )
+      let urlIndex = 0;
+      for (let matchIndex = 0; matchIndex < matches.length; matchIndex += 1) {
+        const match = matches[matchIndex]!;
+        while (
+          urlIndex < urls.length &&
+          urls[urlIndex]!.index + urls[urlIndex]![0].length <= match.index
         )
-          continue;
+          urlIndex += 1;
+        const url = urls[urlIndex];
+        if (url && match.index >= url.index + url[1]!.length) continue;
         if (match.index > offset)
           replacements.push({ type: "text", value: value.slice(offset, match.index) });
         replacements.push({

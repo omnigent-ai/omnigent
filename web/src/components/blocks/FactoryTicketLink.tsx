@@ -148,6 +148,7 @@ export function FactoryTicketLink({ reference }: { reference: string }) {
     const primary =
       event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
     if (missing) {
+      if (primary) latestActivation = Symbol();
       event.preventDefault();
       return;
     }
@@ -156,7 +157,10 @@ export function FactoryTicketLink({ reference }: { reference: string }) {
       return;
     }
     event.preventDefault();
-    if (primary && pendingIntent.current !== null) return;
+    if (primary && pendingIntent.current !== null) {
+      latestActivation = pendingIntent.current;
+      return;
+    }
     setRequested(true);
     // A new-tab activation can warm the summary without owning a later navigation.
     if (!primary) {

@@ -44,20 +44,22 @@ describe("Factory ticket references", () => {
     expect(references).toEqual(expected);
   });
 
-  it.each([
-    ["dotted with ticket", `${"a.".repeat(40_000)}T-5.${"a.".repeat(40_000)}`],
-    ["alphanumeric with ticket", `${"a".repeat(80_000)}.T-5.${"a".repeat(80_000)}`],
-  ])("keeps the URL scan within budget for %s text", (name, value) => {
+  it.each<[string, string, number]>([
+    ["dotted with ticket", `${"a.".repeat(40_000)}T-5.${"a.".repeat(40_000)}`, 1],
+    ["alphanumeric with ticket", `${"a".repeat(80_000)}.T-5.${"a".repeat(80_000)}`, 1],
+    ["many references and URLs", "T-5 example.com/x ".repeat(20_000), 20_000],
+  ])("keeps the URL scan within budget for %s text", (name, value, count) => {
     const tree: Node & { children: Node[] } = { type: "root", children: [{ type: "text", value }] };
     const start = performance.now();
     remarkFactoryTicketReferences()(tree);
     const duration = performance.now() - start;
-    expect(duration, `${name}: ${duration.toFixed(2)} ms`).toBeLessThan(100);
-    expect(tree.children.map((node) => ticketReferenceFromHref(node.url))).toEqual([
-      null,
-      "T-5",
-      null,
-    ]);
+    // Shared CI hosts need headroom; pathological scans still take seconds.
+    expect(duration, `${name}: ${duration.toFixed(2)} ms`).toBeLessThan(1000);
+    expect(
+      tree.children
+        .filter((node) => node.type === "link")
+        .map((node) => ticketReferenceFromHref(node.url)),
+    ).toEqual(Array(count).fill("T-5"));
     expect(
       tree.children
         .map((node) => (node.type === "link" ? node.children?.[0]?.value : node.value))

@@ -266,7 +266,7 @@ describe("the pinned Factory cards", () => {
       cleanup();
       useChatStore.setState(previous);
     });
-    const blocks = [said("u1"), replied("t1", proposalText())];
+    const blocks = [said("u1"), replied("t1", `${proposalText()}\n\nSee T-5.`)];
     useChatStore.setState({
       conversationId: SESSION,
       blocks,
@@ -277,6 +277,10 @@ describe("the pinned Factory cards", () => {
     // FactorySessionIdentity would otherwise fetch this session through the Factory-only stub.
     client.setQueryData(["session", "other-chat"], { projectId: null });
     const card = proposalCard(await pinned());
+    expect(await screen.findByRole("link", { name: "T-5" })).toHaveAttribute(
+      "href",
+      `/projects/${PROJECT_ID}/T-5`,
+    );
     fireEvent.click(await within(card).findByRole("button", { name: "Edit" }));
     editIn(card, "## Goals\nKeep my unsaved edits.");
     act(() =>
