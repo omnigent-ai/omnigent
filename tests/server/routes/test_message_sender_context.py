@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import sys
+import threading
+import time
 from collections import Counter
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -12,16 +15,19 @@ from typing import Any
 
 import httpx
 import pytest
+import sqlalchemy as sa
 
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.entities.conversation import RUNTIME_MESSAGE_ORIGIN
 from omnigent.harnesses.claude_native.bridge import read_transcript_items_since
 from omnigent.harnesses.claude_native.forwarder import _external_conversation_item_event
 from omnigent.harnesses.claude_native.main import _claude_transcript_records_from_session_items
+from omnigent.host.frames import CAP_MCP_REGISTRY, CAP_TCP_EGRESS
 from omnigent.inner.claude_native_executor import _content_to_text
 from omnigent.inner.native_attachments import framework_notices, framework_text_notice_block
 from omnigent.runner.app import _prompt_wait_expired_failure
-from omnigent.runtime import pending_inputs
+from omnigent.runner.transports.ws_tunnel.frames import CAP_NATIVE_STREAM_RECOVERY
+from omnigent.runtime import get_artifact_store, pending_inputs
 from omnigent.runtime.prompt import (
     sender_notice,
 )
@@ -30,13 +36,16 @@ from omnigent.server.message_sender import runner_message_content, session_sende
 from omnigent.server.routes._sessions.orchestration import (
     _dispatch_session_event_to_runner_impl,
     _forward_event_to_runner,
+    _forward_native_terminal_message,
     _persist_external_conversation_item,
     _settle_input_only_failure,
 )
 from omnigent.server.schemas import SessionEventInput
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
+from tests.server.helpers import build_agent_bundle, register_test_runner
 from tests.server.test_factory_access import _app, _set_opt_in
 from tests.server.test_project_access_provider import ALICE, BOB, _seed_session
 
@@ -73,6 +82,231 @@ async def sender_session(
     finally:
         pending_inputs.reset_for_tests()
         app.state.factory.close()
+
+
+@pytest.mark.parametrize("capable", [False, True], ids=["older-runner", "recovery-capable-runner"])
+async def test_native_backlog_delivery_negotiates_recovery_after_preflight(
+    sender_session: Any, capable: bool
+) -> None:
+    app, store, conv, _, _ = sender_session
+    runner_id = "runner_example"
+    register_test_runner(
+        app,
+        runner_id,
+        capabilities=[
+            CAP_MCP_REGISTRY,
+            CAP_TCP_EGRESS,
+            *([CAP_NATIVE_STREAM_RECOVERY] if capable else []),
+        ],
+    )
+    store.set_runner_id(conv.id, runner_id)
+    store.update_conversation(conv.id, harness_override="codex-native")
+    store.set_labels(conv.id, {PROJECT_IDENTITY_LABEL_KEY: "role_example"})
+    conv = store.get_conversation(conv.id)
+    assert conv is not None
+    backlog = app.state.factory.backlog
+    backlog.observe(conv.project_id, "ticket_example", conv.id, "generation", True, time.time())
+    typed = [{"type": "input_text", "text": "continue the work"}]
+    forwards = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/resources/terminals"):
+            assert json.loads(request.content)["ensure_native_terminal"] is True
+            return httpx.Response(200, json={"metadata": {"running": True}})
+        assert request.url.path.endswith("/events")
+        forwards.append(request)
+        streaming = request.url.params.get("stream") == "true"
+        if streaming and not capable:
+            return httpx.Response(
+                200,
+                text='data: {"type":"response.failed","error":'
+                '{"message":"Native runtime unavailable","undelivered":true}}\n\n',
+                headers={"content-type": "text/event-stream"},
+            )
+        if streaming:
+            return httpx.Response(
+                200,
+                text='data: {"type":"response.completed","framework_context_injected":true}\n\n',
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(202, json={"status": "accepted"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(answer), base_url="http://runner.example.test"
+    ) as runner:
+        result = await _dispatch_session_event_to_runner_impl(
+            conv.id,
+            conv,
+            SessionEventInput(type="message", data={"role": "user", "content": typed}),
+            store,
+            runner,
+            agent_name=None,
+            file_store=None,
+            artifact_store=None,
+            runner_router=app.state.runner_router,
+            factory=app.state.factory,
+            factory_live=True,
+        )
+    assert result.accepted is True and result.pending_id is not None
+    assert (forwards[0].url.params.get("stream") == "true") is capable
+    forwarded_content = json.loads(forwards[0].content)["content"]
+    assert bool(framework_notices(forwarded_content)) is capable
+    assert [block for block in forwarded_content if block["type"] == "input_text"] == typed
+    assert bool(backlog.notes) is capable
+    assert bool(next(iter(backlog.stalls.values())).noted_at) is capable
+
+
+@pytest.mark.parametrize(
+    "created_by,factory_live,expects_note,status",
+    [
+        (None, True, True, None),
+        (ALICE, None, False, None),
+        (BOB, None, False, "running"),
+        (BOB, None, False, "waiting"),
+        (BOB, False, False, "running"),
+    ],
+    ids=[
+        "local-agent-message",
+        "runtime-notice",
+        "runner-running",
+        "runner-waiting",
+        "explicitly-inactive",
+    ],
+)
+async def test_sdk_backlog_dispatch_preserves_factory_liveness(
+    sender_session: Any,
+    db_uri: str,
+    created_by: str | None,
+    factory_live: bool | None,
+    expects_note: bool,
+    status: str | None,
+) -> None:
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+
+    app, store, conv, runner, sent = sender_session
+    store.update_conversation(conv.id, harness_override="claude-sdk")
+    store.set_labels(conv.id, {PROJECT_IDENTITY_LABEL_KEY: "role_example"})
+    store.set_labels(conv.id, {_TURN_ACTOR_LABEL: ALICE})
+    conv = store.get_conversation(conv.id)
+    assert conv is not None
+    backlog = app.state.factory.backlog
+    backlog.observe(conv.project_id, "ticket_example", conv.id, "generation", True, time.time())
+    typed = [
+        {
+            "type": "input_text",
+            "text": "Continue the work" if expects_note else "[System: interrupted]",
+        }
+    ]
+    conv.live_status = status
+    with recorded_statements(db_uri) as statements:
+        result = await _dispatch_session_event_to_runner_impl(
+            conv.id,
+            conv,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": typed,
+                    **({"origin": RUNTIME_MESSAGE_ORIGIN} if not expects_note else {}),
+                },
+            ),
+            store,
+            runner,
+            agent_name=None,
+            file_store=None,
+            artifact_store=None,
+            created_by=created_by,
+            user_authored=False,
+            factory=app.state.factory,
+            factory_live=factory_live,
+        )
+    assert result.accepted
+    assert bool(framework_notices(sent[-1]["content"])) is expects_note
+    assert bool(backlog.notes) is expects_note
+    assert store.get_labels(conv.id, (_TURN_ACTOR_LABEL,))[_TURN_ACTOR_LABEL] == (
+        ALICE if status is not None and factory_live is not False else created_by or ALICE
+    )
+    expected_reads = int(created_by is not None and factory_live is not False)
+    assert sum("FROM projects" in sql for sql in statements) == expected_reads
+    assert sum("FROM project_identities" in sql for sql in statements) == expected_reads
+
+
+@pytest.mark.parametrize("harness", ["codex-native", "claude-sdk"])
+async def test_overlapping_backlog_forwards_reserve_one_note(
+    sender_session: Any, harness: str
+) -> None:
+    from fastapi import HTTPException
+
+    from omnigent.errors import OmnigentError
+
+    app, store, conv, _, _ = sender_session
+    conv.harness_override = harness
+    conv.labels[PROJECT_IDENTITY_LABEL_KEY] = "role_example"
+    backlog = app.state.factory.backlog
+    backlog.observe(conv.project_id, "ticket_example", conv.id, "generation", True, time.time())
+    first_started, release_first = asyncio.Event(), asyncio.Event()
+    outbound = []
+
+    async def answer(request: httpx.Request) -> httpx.Response:
+        outbound.append(json.loads(request.content)["content"])
+        if len(outbound) == 1:
+            first_started.set()
+            await release_first.wait()
+            return httpx.Response(503, json={"detail": "Runner unavailable"})
+        if harness == "codex-native":
+            return httpx.Response(
+                200,
+                text='data: {"type":"response.completed"}\n\n',
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(202, json={"status": "accepted"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(answer), base_url="http://runner.example.test"
+    ) as runner:
+
+        async def forward(text: str) -> None:
+            body = SessionEventInput(
+                type="message",
+                data={"role": "user", "content": [{"type": "input_text", "text": text}]},
+            )
+            if harness == "codex-native":
+                await _forward_native_terminal_message(
+                    runner,
+                    conv.id,
+                    conv,
+                    body,
+                    factory=app.state.factory,
+                    native_stream_recovery_supported=True,
+                )
+            else:
+                await _forward_event_to_runner(
+                    conv.id,
+                    conv,
+                    body,
+                    store,
+                    runner,
+                    sender_context=False,
+                    factory=app.state.factory,
+                    factory_live=True,
+                    user_authored=True,
+                )
+
+        first = asyncio.create_task(forward("first message"))
+        try:
+            await asyncio.wait_for(first_started.wait(), timeout=5)
+            await forward("overlapping message")
+            assert sum(bool(framework_notices(content)) for content in outbound) == 1
+            release_first.set()
+            with pytest.raises((HTTPException, OmnigentError)):
+                await first
+            await forward("retry after rejection")
+            assert framework_notices(outbound[2])
+            await forward("after acceptance")
+            assert not framework_notices(outbound[3])
+        finally:
+            release_first.set()
+            await asyncio.gather(first, return_exceptions=True)
 
 
 @pytest.mark.parametrize("harness", ["openai-agents", "claude-native", "codex-native"])
@@ -188,14 +422,40 @@ async def test_delivery_names_the_sender_without_changing_typed_text(
     assert [r["message"]["content"] for r in records if r["type"] == "user"] == [text]
 
 
-@pytest.mark.parametrize("first_enabled", [False, True])
-@pytest.mark.parametrize("workflow_run", [False, True])
+@pytest.mark.parametrize(
+    "first_enabled,workflow_run,harness_source",
+    [
+        pytest.param(False, False, "override", id="False-False"),
+        pytest.param(True, False, "override", id="False-True"),
+        pytest.param(False, True, "override", id="True-False"),
+        pytest.param(True, True, "override", id="True-True"),
+        pytest.param(True, False, "agent-role", id="agent-declared-role"),
+        pytest.param(False, False, "agent-session", id="agent-declared-session"),
+    ],
+)
 async def test_retry_does_not_persist_derived_context(
-    sender_session: Any, first_enabled: bool, workflow_run: bool
+    sender_session: Any, first_enabled: bool, workflow_run: bool, harness_source: str
 ) -> None:
-    _app, store, conv, runner, sent = sender_session
+    app, store, conv, runner, sent = sender_session
     conv.harness_override = "openai-agents"
     from omnigent.stores.session_journal_store import SessionJournalStore
+
+    inherited = harness_source != "override"
+    if inherited:
+        agent = app.state.agent_store.get(conv.agent_id)
+        assert agent is not None
+        artifacts = get_artifact_store()
+        assert artifacts is not None
+        artifacts.put(
+            agent.bundle_location,
+            build_agent_bundle(
+                "sender-worker",
+                executor={"type": "omnigent", "config": {"harness": "openai-agents"}},
+            ),
+        )
+        conv.harness_override = None
+        if harness_source == "agent-role":
+            conv.labels[PROJECT_IDENTITY_LABEL_KEY] = "role_example"
 
     run_id = None
     if workflow_run:
@@ -218,20 +478,41 @@ async def test_retry_does_not_persist_derived_context(
             "stable_id": "a" * 32,
         },
     )
-    ids = [
-        await _forward_event_to_runner(
-            conv.id,
-            conv,
-            body,
-            store,
-            runner,
-            created_by=BOB,
-            sender_context=enabled,
-            user_authored=not workflow_run,
-            factory=None,
-        )
-        for enabled in (first_enabled, not first_enabled)
-    ]
+    agent_reads: list[int] = []
+    loop_thread = threading.get_ident()
+    engine = sa.engine.Engine
+
+    def record(_connection, _cursor, statement, parameters, _context, _many):
+        if "FROM agents" in statement:
+            agent_reads.append(threading.get_ident())
+
+    ids = []
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        for enabled in (first_enabled, not first_enabled):
+            agent_reads.clear()
+            ids.append(
+                await _forward_event_to_runner(
+                    conv.id,
+                    conv,
+                    body,
+                    store,
+                    runner,
+                    created_by=BOB,
+                    sender_context=enabled,
+                    user_authored=not workflow_run,
+                    factory=app.state.factory if inherited else None,
+                    factory_live=inherited,
+                )
+            )
+            if inherited:
+                assert loop_thread not in agent_reads
+                assert len(agent_reads) == int(enabled or harness_source == "agent-role")
+                assert sent[-1]["content"] == (
+                    with_notice(body.data["content"], BOB) if enabled else body.data["content"]
+                )
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
     [saved] = store.list_items(conv.id, type="message").data
     assert ids == [saved.id, saved.id]
     assert saved.created_by == BOB
@@ -758,7 +1039,7 @@ def test_stored_snapshots_cannot_carry_a_sender_notice(
 # A fresh Claude SDK session replays history: only this turn's sender may be named,
 # not every earlier person's, or the model would read Alice as the current sender.
 def test_claude_sdk_names_only_this_turns_sender() -> None:
-    from omnigent.inner.claude_sdk_executor import _current_turn_notices
+    from omnigent.inner.claude_sdk_executor import _current_turn_framework_context
 
     alice = runner_message_content([{"type": "input_text", "text": "first"}], ALICE, "claude-sdk")
     bob = runner_message_content([{"type": "input_text", "text": "second"}], BOB, "claude-sdk")
@@ -767,7 +1048,7 @@ def test_claude_sdk_names_only_this_turns_sender() -> None:
         {"role": "assistant", "content": "ok"},
         {"role": "user", "content": bob},
     ]
-    assert _current_turn_notices(messages) == sender_notice(BOB)
+    assert _current_turn_framework_context(messages).text == sender_notice(BOB)
 
 
 # Harnesses that don't read notices get the message as typed; Pi rejects unknown
@@ -799,7 +1080,10 @@ def test_claude_sdk_spelling_with_underscore_still_names_the_sender() -> None:
 # A /compact control ends the Claude SDK prompt window; a notice from before it
 # must not reach the turn after it.
 def test_claude_sdk_notices_stop_at_compact() -> None:
-    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor, _current_turn_notices
+    from omnigent.inner.claude_sdk_executor import (
+        ClaudeSDKExecutor,
+        _current_turn_framework_context,
+    )
 
     alice = runner_message_content([{"type": "input_text", "text": "before"}], ALICE, "claude-sdk")
     compact = runner_message_content(
@@ -809,10 +1093,10 @@ def test_claude_sdk_notices_stop_at_compact() -> None:
     replayed = [{"role": "user", "content": alice}, {"role": "user", "content": compact}]
     executor = ClaudeSDKExecutor()
     assert executor._build_prompt(replayed, resume_session=True) == "/compact"
-    assert _current_turn_notices(replayed) == ""
+    assert _current_turn_framework_context(replayed).text == ""
     replayed.append({"role": "user", "content": bob})
     # The prompt holds the typed text only; the notice travels as hook context.
     assert executor._build_prompt(replayed, resume_session=True) == [
         {"type": "text", "text": "after"}
     ]
-    assert _current_turn_notices(replayed) == sender_notice(BOB)
+    assert _current_turn_framework_context(replayed).text == sender_notice(BOB)

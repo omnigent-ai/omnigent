@@ -12,7 +12,6 @@ import {
 } from "@/hooks/useSidebarSessionOrder";
 import type { Conversation, ProjectSummary } from "@/hooks/useConversations";
 import { archiveLanding, type ArchiveLanding, leavingAncestor } from "@/lib/archiveLanding";
-import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
 import { getSessionParent } from "@/lib/sessionHost";
 import type { Session } from "@/lib/types";
 
@@ -57,19 +56,18 @@ let pending: PendingNavigation | null = null;
 
 /**
  * New session in `conversation`'s project, as New session from its page opens it. A filed
- * session names its project by id, from the cached project list; an older one by its label.
+ * session names its project by id, from the cached project list.
  */
 export function newSessionPathFor(
   queryClient: QueryClient,
   conversation: Pick<Conversation, "labels" | "project_id">,
 ): string {
   const projectId = conversation.project_id;
-  const project =
-    (projectId
-      ? queryClient
-          .getQueryData<ProjectSummary[]>(["projects"])
-          ?.find((summary) => summary.id === projectId)?.name
-      : undefined) ?? conversation.labels?.[PROJECT_LABEL_KEY];
+  const project = projectId
+    ? queryClient
+        .getQueryData<ProjectSummary[]>(["projects"])
+        ?.find((summary) => summary.id === projectId)?.name
+    : undefined;
   return project ? newSessionInProjectPath(project) : "/";
 }
 

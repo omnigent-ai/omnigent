@@ -334,7 +334,7 @@ export function ProjectKanbanBoard({
   );
 }
 
-/** Phones show one lane at a time, picked from underline tabs; opens on the first lane with cards. */
+/** Phones show one lane at a time, picked from highlighted tabs; opens on the first lane with cards. */
 export function KanbanLaneTabs({
   cardCounts,
   renderLane,
