@@ -9,6 +9,8 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
+import { useInertRef } from "@/hooks/useInertRef";
 import {
   Dialog,
   DialogContent,
@@ -336,6 +338,8 @@ export interface ChromeBrowserPaneProps {
   readOnly?: boolean;
   /** Whether the pane is on screen; an inactive pane holds no connection. */
   active?: boolean;
+  /** Hold user input while the host is switching to the requested tab. */
+  inputBlocked?: boolean;
   className?: string;
   /** The tab the user picked in the workspace rail; null keeps whatever the host shows. */
   pickedTabId?: string | null;
@@ -401,6 +405,7 @@ export function ChromeBrowserPane({
   conversationId,
   readOnly = false,
   active = true,
+  inputBlocked = false,
   className,
   pickedTabId = null,
   onTabsChange,
@@ -1355,7 +1360,9 @@ export function ChromeBrowserPane({
     userActionsRef.current += 1;
   }, [drawing]);
   // Input reaches the page only while it's visible, editable and not held still by Draw.
-  const interactive = pageVisible && !viewOnly && !drawing;
+  const interactive = pageVisible && !viewOnly && !drawing && !inputBlocked;
+  const maskLivePage = inputBlocked && pageVisible;
+  const controlsInertRef = useInertRef<HTMLDivElement>(maskLivePage);
   // A blank tab the user or the host opened. A page can write into a blank pop-up without
   // changing its address or title, and an older host doesn't say who opened the tab.
   const onNewTab =
@@ -1715,7 +1722,15 @@ export function ChromeBrowserPane({
       className={cn("flex min-h-0 min-w-0 flex-col", className)}
       data-chrome-browser-pane={conversationId}
     >
-      <div className="flex shrink-0 items-center gap-1 border-border border-b bg-card px-2 py-1.5">
+      <div
+        ref={controlsInertRef}
+        data-chrome-controls=""
+        aria-hidden={maskLivePage || undefined}
+        className={cn(
+          "flex shrink-0 items-center gap-1 border-border border-b bg-card px-2 py-1.5",
+          maskLivePage && "invisible",
+        )}
+      >
         <button
           type="button"
           onClick={() => sendUserAction({ type: "back" })}
@@ -1942,7 +1957,11 @@ export function ChromeBrowserPane({
           role={interactive ? "application" : "img"}
           aria-label={browser?.title ? `Chrome browser: ${browser.title}` : "Chrome browser"}
           style={{ width: drawn.width, height: drawn.height }}
-          className={cn("outline-none", status !== "live" && "opacity-40")}
+          className={cn(
+            "outline-none",
+            status !== "live" && "opacity-40",
+            inputBlocked && "invisible",
+          )}
           onMouseDown={interactive ? pressButton : undefined}
           onMouseMove={interactive ? sendMove : undefined}
           onContextMenu={interactive ? (event) => event.preventDefault() : undefined}
@@ -1959,7 +1978,7 @@ export function ChromeBrowserPane({
               : undefined
           }
         />
-        {startScreen && <ChromeBrowserStartScreen viewOnly={viewOnly} />}
+        {startScreen && !inputBlocked && <ChromeBrowserStartScreen viewOnly={viewOnly} />}
         {macStalled && status === "live" && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-muted px-6 text-center text-muted-foreground text-sm">
             <p role="status">Waiting for your Mac&apos;s Chrome to show the page…</p>
@@ -2059,6 +2078,15 @@ export function ChromeBrowserPane({
                 Retry
               </button>
             )}
+          </div>
+        )}
+        {maskLivePage && (
+          <div
+            role="status"
+            className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-card text-muted-foreground"
+          >
+            <Spinner />
+            <span>Opening Chrome tab…</span>
           </div>
         )}
       </div>

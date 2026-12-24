@@ -121,6 +121,21 @@ export function replaceNewTab(
   return collapseRepeats({ visits, cursor });
 }
 
+/** Update a tab's visits without collapsing or moving the timeline. */
+export function rewriteTabPlaces(
+  state: WorkspaceHistoryState,
+  tabId: TabId,
+  place: WorkspacePlace,
+): WorkspaceHistoryState {
+  let changed = false;
+  const visits = state.visits.map((visit) => {
+    if (visit.tabId !== tabId || samePlace(visit.place, place)) return visit;
+    changed = true;
+    return { ...visit, place };
+  });
+  return changed ? { ...state, visits } : state;
+}
+
 /**
  * Remove a closed or ended tab's visits. When the cursor was on that tab it
  * moves to the nearest earlier surviving visit, else the nearest later one, and
@@ -328,6 +343,10 @@ export class WorkspaceHistory {
 
   replaceNewTab(oldTabId: TabId, visit: Visit): void {
     this.current = replaceNewTab(this.current, oldTabId, visit);
+  }
+
+  rewriteTabPlaces(tabId: TabId, place: WorkspacePlace): void {
+    this.current = rewriteTabPlaces(this.current, tabId, place);
   }
 
   removeTab(tabId: TabId): Visit | null {

@@ -41,7 +41,7 @@ function entries(overrides: Partial<WorkspaceCommandFacts> = {}, textSearch = tr
 
 describe("newTabEntries", () => {
   it("lists every app in a fixed order whatever order the commands come in", () => {
-    expect(entries().map((entry) => entry.id)).toEqual([
+    expect(entries({ chromeBrowser: true }).map((entry) => entry.id)).toEqual([
       "terminal",
       "side-chat",
       "changes",
@@ -50,6 +50,7 @@ describe("newTabEntries", () => {
       "pulls",
       "agents",
       "browser",
+      "chrome-browser",
       "search",
     ]);
   });
@@ -143,7 +144,6 @@ describe("newTabEntries", () => {
       (entry) => entry.id,
     );
     expect(ids).toEqual(["changes", "files", "pulls", "agents"]);
-    expect(ids).not.toContain("chrome-browser");
   });
 
   it("says when the default shell is reconnecting and drops chords that don't reach this workspace", () => {

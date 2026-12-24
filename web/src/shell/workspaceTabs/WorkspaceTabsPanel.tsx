@@ -65,7 +65,6 @@ import { SandboxResumeNotice } from "@/components/SandboxResumeNotice";
 import { showToast } from "@/components/ui/toast";
 import { BrowserPane } from "@/components/BrowserPane/BrowserPane";
 import { ChromeBrowserPane } from "@/components/ChromeBrowserPane/ChromeBrowserPane";
-import { isChromeBrowserDrawing } from "@/components/ChromeBrowserPane/chromeBrowserDrawing";
 import { effectiveDefaultBrowser } from "@/lib/chromeBrowserLinks";
 import { SideChatPane } from "@/components/chat/SideChatPane";
 import { Button } from "@/components/ui/button";
@@ -432,6 +431,12 @@ function WorkspaceTabsPanelImpl({
     takesLinks: chromeAllowed && !pending && !contained,
     onReveal,
   });
+  const chromePending = chromeTabs.waitingForTab === true;
+  const chromeUnavailable = chromeWaiting ? (
+    <Spinner />
+  ) : (
+    <Unavailable text="Chrome browser is unavailable." />
+  );
   // The spaces shown beside the session, as tabs; a full screen space shows alone.
   const spaceTabs = useWorkspaceSpaceTabs({
     conversationId,
@@ -1126,7 +1131,7 @@ function WorkspaceTabsPanelImpl({
     closeRefusalFor: (tabId) => closeRefusalFor(tabs.find((tab) => tab.id === tabId)),
     canClose: (tab) =>
       (tab.binding?.kind !== "terminal" || canCloseShells) &&
-      !(tab.place.kind === "chrome" && isChromeBrowserDrawing(conversationId)),
+      !(tab.place.kind === "chrome" && chromeTabs.drawing),
     onReopen: chromeTabs.reopen,
     closeStepsFor,
     releaseFor,
@@ -2059,11 +2064,7 @@ function WorkspaceTabsPanelImpl({
               {selectedTab?.place.kind === "chrome" && (
                 <WorkspaceSidebarTabPanel tabId={selectedTab.id} selected>
                   {!chromeAllowed ? (
-                    chromeWaiting ? (
-                      <Spinner />
-                    ) : (
-                      <Unavailable text="Chrome browser is unavailable." />
-                    )
+                    chromeUnavailable
                   ) : (
                     <RenderErrorBoundary name="Chrome browser" resetKey={conversationId}>
                       <ChromeBrowserPane
@@ -2071,12 +2072,13 @@ function WorkspaceTabsPanelImpl({
                         conversationId={conversationId}
                         readOnly={!isOwnerLevel(permissionLevel)}
                         active={open && !inert}
+                        inputBlocked={chromePending}
                         className="min-h-0 flex-1"
                         pickedTabId={chromeTabs.chrome.pickedTabId}
                         onTabsChange={chromeTabs.onTabsChange}
                         onNewTabsDropped={chromeTabs.chrome.dropOpening}
                         onNewTabSent={chromeTabs.chrome.markNewTabSent}
-                        focusAddress={chromeTabs.focusAddress}
+                        focusAddress={chromeTabs.focusAddress && !chromePending}
                         onFocused={chromeTabs.clearFocus}
                       />
                     </RenderErrorBoundary>

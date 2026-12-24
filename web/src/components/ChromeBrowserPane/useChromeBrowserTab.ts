@@ -32,7 +32,7 @@ export interface OpeningChromeTab {
 
 /** How a requested new tab ended. */
 export type ChromeNewTabResult =
-  { ok: true } | { ok: false; reason: "failed" | "unsupported" | "cancelled" };
+  { ok: true } | { ok: false; reason: "failed" | "unsupported" | "cancelled"; lost?: true };
 
 interface RailState {
   conversationId: string;
@@ -224,11 +224,11 @@ export function useChromeBrowserTab(conversationId: string) {
 
   /**
    * Ask the host for a tab, blank or at *url*, shown once it opens. A blank one joins a
-   * blank one still opening, so repeated requests while the host is away open one tab.
+   * blank one still opening unless `distinct` is set.
    */
   const openTab = useCallback(
     (
-      options: { url?: string; title?: string } = {},
+      options: { url?: string; title?: string; distinct?: boolean } = {},
       onResult?: (result: ChromeNewTabResult) => void,
     ) => {
       let key = "";
@@ -237,7 +237,9 @@ export function useChromeBrowserTab(conversationId: string) {
       let openingRequestId = requestId;
       update((previous) => {
         const joined =
-          options.url === undefined && previous.opening.find((tab) => tab.blank && !tab.cancelled);
+          options.url === undefined &&
+          !options.distinct &&
+          previous.opening.find((tab) => tab.blank && !tab.cancelled);
         key = joined ? joined.key : `opening-${++lastOpeningKey}`;
         openingRequestId = joined ? joined.requestId : requestId;
         queued = !joined;
@@ -380,7 +382,8 @@ export function useChromeBrowserTab(conversationId: string) {
           // connection never will be. Its tab, if it opened, is listed like any other.
           opening = opening.filter((tab) => {
             if (!tab.sent) return true;
-            if (!tab.cancelled) results.push([tab.key, { ok: false, reason: "failed" }]);
+            if (!tab.cancelled)
+              results.push([tab.key, { ok: false, reason: "failed", lost: true }]);
             return false;
           });
         }
@@ -484,6 +487,8 @@ export function useChromeBrowserTab(conversationId: string) {
     opening,
     /** The Chrome tab the rail shows as selected, or null while a new tab is. */
     selectedTabId: highlighted,
+    /** The tab the host actually shows, before a requested switch has landed. */
+    shownTabId: current.shown,
     /** The new tab the rail shows as selected, while it opens. */
     selectedOpeningKey:
       highlighted === null ? (opening.find((tab) => tab.show)?.key ?? null) : null,

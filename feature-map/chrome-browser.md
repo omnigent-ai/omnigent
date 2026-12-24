@@ -34,6 +34,7 @@ A workspace tab that shows a Chrome running on the session's host as a live pict
 - Tabbed workspace (`workspace_sidebar_v2`): **+** opens a New tab page with **Chrome browser**; ⌘K offers **Open a new Chrome browser tab**. Each host Chrome tab has its own workspace tab.
 - Browser shortcut / desktop **New Browser Tab** opens Chrome when it is the default or the embedded browser is unavailable. Chrome-default links and an agent's Chrome reveal also open the tabbed workspace's Chrome browser.
 - Session grid: a grid cell's workspace offers the same Chrome entry for its sidebar design.
+- Workspace links: `omnigent://chrome/<tab-id>?url=<encoded-http-url>` names a Chrome place in the tabbed workspace.
 - Add sign-ins: the tab's toolbar **⋯** > **Add sign-ins…** > **Sign in in a Chrome window** > **Open sign-in window**, for the owner of a host that can open the window. The tab then shows the setting-up card with the close-the-window steps; a window closed without an account shows the reason with **Try again** at the same start page.
 - Import: **Import** in the tab's toolbar, on a host that can copy sign-ins from the user's Chrome, opens **Add sign-ins** on **Import from Chrome** with **All sites** chosen.
 - Sign in: on an Okta page that refuses this Chrome profile, or wants Okta Verify on another machine, the tab's card offers **Sign in**, which opens the sign-in window.

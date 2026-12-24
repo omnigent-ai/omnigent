@@ -5,6 +5,7 @@
 
 import { type ComparisonChoice, isWorkingCopyBaseIntent } from "@/lib/comparisonChoice";
 import { isPersistableBrowserUrl } from "@/lib/sessionWorkspaceState";
+import { MAX_WORKSPACE_TABS } from "@/lib/workspaceTabLimits";
 
 import type {
   ExplicitRange,
@@ -28,8 +29,7 @@ export const WORKSPACE_TABS_STORAGE_KEY = "omnigent:workspace-tabs";
 export const WORKSPACE_TABS_VERSION = 1;
 /** Sessions kept; the least recently saved go first. */
 export const MAX_SAVED_SESSIONS = 100;
-/** Tabs per session, above the classic layout's maximum of 4 + 6 × 20 = 124. */
-export const MAX_WORKSPACE_TABS = 200;
+export { MAX_WORKSPACE_TABS };
 export const MAX_CLOSED_TABS = 20;
 export const MAX_TIMELINE_VISITS = 100;
 

@@ -227,6 +227,12 @@ export interface WorkspaceSelectionTarget {
 
 export const HELD_SELECTION_REASON = "That tab can't be selected right now.";
 
+export interface ChromeTabIntent {
+  tabId: TabId;
+  kind: "attach" | "request" | "lost";
+  hostId?: string;
+}
+
 export type WorkspaceTabsStore = ReturnType<typeof createWorkspaceTabsStore>;
 
 /** A tab's landing on a visit; its view marks it `settled` once it showed what the visit asks. */
@@ -702,7 +708,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     const tab = findTab(target.tabId);
     if (!tab) return { ok: false, reason: MISSING_TAB_REASON };
     if (selectionHeld(tab.id, target.place)) return heldSelection;
-    const browser = tab.binding?.kind === "browser-view";
+    const browser = tab.binding?.kind === "browser-view" || tab.binding?.kind === "chrome";
     const moves = !browser && !samePlace(tab.place, target.place);
     return guardThen(moves ? [tab.id] : [], "navigate", () =>
       transact(() => {
@@ -714,7 +720,10 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
         markSelected(current.id);
         land(current.id);
         if (current.binding?.kind === "browser-view") landBrowserTab(current, landed);
-        else replaceTab({ ...withoutUnseen(current), ...(moves ? { place: landed.place } : {}) });
+        else if (current.binding?.kind === "chrome") {
+          replaceTab(withoutUnseen(current));
+          history.rewriteTabPlaces(current.id, current.place);
+        } else replaceTab({ ...withoutUnseen(current), ...(moves ? { place: landed.place } : {}) });
         commit();
         return { ok: true as const };
       }),
@@ -1414,62 +1423,113 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       excusedChanges += 1;
   }
 
-  /** Match the host's current Chrome tabs to the workspace, once its list is known. */
+  /** Match the host's current Chrome tabs to explicit pending intents. */
   function reconcileChromeTabs(
     pages: readonly { id: string; url: string }[] | undefined,
-    openings: readonly { tabId: TabId; hostId?: string }[] = [],
-  ) {
-    if (pages === undefined) return;
+    intents: readonly ChromeTabIntent[] = [],
+    shownTabId: string | null = null,
+    closing: ReadonlySet<string> = new Set(),
+  ): TabId[] {
+    if (pages === undefined) return [];
     let changed = false;
+    const failed: TabId[] = [];
     const listed = new Set(pages.map((page) => page.id));
     for (const tab of knownTabs()) {
-      if (tab.place.kind === "chrome" && tab.place.tab && !listed.has(tab.place.tab)) {
+      if (
+        tab.place.kind === "chrome" &&
+        tab.place.tab &&
+        !listed.has(tab.place.tab) &&
+        !closing.has(tab.place.tab)
+      ) {
         removeTab(tab.id, false);
         changed = true;
       }
     }
-    for (const page of pages) {
-      let tab = knownTabs().find(
-        (candidate) => candidate.place.kind === "chrome" && candidate.place.tab === page.id,
-      );
-      if (!tab) {
-        const requested = openings.find((opening) => opening.hostId === page.id);
-        tab = knownTabs().find(
-          (candidate) =>
-            candidate.place.kind === "chrome" &&
-            candidate.place.tab === undefined &&
-            (requested
-              ? candidate.id === requested.tabId
-              : candidate.place.url === undefined &&
-                !openings.some((opening) => opening.tabId === candidate.id)),
+    const used = new Set(
+      knownTabs().flatMap((tab) =>
+        tab.place.kind === "chrome" && tab.place.tab !== undefined ? [tab.place.tab] : [],
+      ),
+    );
+    const available = () => pages.filter((page) => !used.has(page.id));
+    const priority = { request: 0, attach: 1, lost: 2 } as const;
+    for (const intent of [...intents].sort(
+      (left, right) => priority[left.kind] - priority[right.kind],
+    )) {
+      const tab = findTab(intent.tabId);
+      if (!tab || tab.place.kind !== "chrome" || tab.place.tab !== undefined) continue;
+      if (intent.kind === "attach" && shownTabId !== null) {
+        const shown = knownTabs().find(
+          (candidate) => candidate.place.kind === "chrome" && candidate.place.tab === shownTabId,
         );
-        if (!tab) {
-          // Host tabs beyond the workspace tab limit are not shown.
-          if (tabs.length >= MAX_WORKSPACE_TABS) continue;
-          const place: WorkspacePlace = { kind: "chrome", tab: page.id, url: page.url };
-          const added: WorkspaceTab = {
-            id: newTabId(),
-            place,
-            binding: { kind: "chrome", tab: page.id },
-            openedBy: "restore",
-          };
-          takeEmptyNewTabsPlace();
-          insertAfter(added, null);
+        if (shown) {
+          if (selectedTabId === tab.id && !select(shown.id)) continue;
+          removeTab(tab.id, false);
           changed = true;
           continue;
         }
       }
-      if (tab.place.kind !== "chrome") continue;
-      if (tab.place.tab !== page.id || tab.place.url !== page.url) {
-        const place: WorkspacePlace = { kind: "chrome", tab: page.id, url: page.url };
-        replaceTab({ ...tab, place, binding: { kind: "chrome", tab: page.id } });
-        if (history.serialize().visits.some((visit) => visit.tabId === tab.id)) {
-          history.replaceNewTab(tab.id, { tabId: tab.id, place });
+      const unclaimed = available();
+      const exact =
+        intent.hostId === undefined
+          ? undefined
+          : unclaimed.find((candidate) => candidate.id === intent.hostId);
+      const page =
+        exact ??
+        (intent.kind === "attach"
+          ? (unclaimed.find((candidate) => candidate.id === shownTabId) ?? unclaimed[0])
+          : intent.kind === "lost"
+            ? unclaimed[0]
+            : undefined);
+      if (!page) {
+        if (intent.kind === "lost") {
+          removeTab(tab.id, true);
+          failed.push(tab.id);
+          changed = true;
         }
+        continue;
+      }
+      used.add(page.id);
+      const place: WorkspacePlace = { kind: "chrome", tab: page.id, url: page.url };
+      replaceTab({ ...tab, place, binding: { kind: "chrome", tab: page.id } });
+      history.rewriteTabPlaces(tab.id, place);
+      changed = true;
+    }
+    const awaitingAnswer = intents.some((intent) => {
+      const tab = findTab(intent.tabId);
+      return (
+        intent.kind === "request" &&
+        intent.hostId === undefined &&
+        tab?.place.kind === "chrome" &&
+        tab.place.tab === undefined
+      );
+    });
+    for (const page of pages) {
+      const tab = knownTabs().find(
+        (candidate) => candidate.place.kind === "chrome" && candidate.place.tab === page.id,
+      );
+      if (!tab) {
+        if (awaitingAnswer) continue;
+        // Host tabs beyond the workspace tab limit are not shown.
+        if (tabs.length >= MAX_WORKSPACE_TABS) continue;
+        const place: WorkspacePlace = { kind: "chrome", tab: page.id, url: page.url };
+        const added: WorkspaceTab = {
+          id: newTabId(),
+          place,
+          binding: { kind: "chrome", tab: page.id },
+          openedBy: "restore",
+        };
+        takeEmptyNewTabsPlace();
+        insertAfter(added, null);
+        changed = true;
+      } else if (tab.place.kind === "chrome" && tab.place.url !== page.url) {
+        const place: WorkspacePlace = { kind: "chrome", tab: page.id, url: page.url };
+        replaceTab({ ...tab, place });
+        history.rewriteTabPlaces(tab.id, place);
         changed = true;
       }
     }
     if (changed) commit();
+    return failed;
   }
 
   /** Remove a pending Chrome request, retaining it for Reopen when it failed. */
@@ -1656,8 +1716,10 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     completeDraftChat,
     reconcileChromeTabs: (
       pages: readonly { id: string; url: string }[] | undefined,
-      openings?: readonly { tabId: TabId; hostId?: string }[],
-    ) => transact(() => reconcileChromeTabs(pages, openings)),
+      intents?: readonly ChromeTabIntent[],
+      shownTabId?: string | null,
+      closing?: ReadonlySet<string>,
+    ) => transact(() => reconcileChromeTabs(pages, intents, shownTabId, closing)),
     removeChromeTab: (tabId: TabId, reopenable = false) =>
       transact(() => removeChromeTab(tabId, reopenable)),
     showAttention,

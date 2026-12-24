@@ -15,6 +15,7 @@ import {
   removeTab,
   replaceCurrent,
   replaceNewTab,
+  rewriteTabPlaces,
   restoreHistory,
   serializeHistory,
   swapCurrent,
@@ -72,6 +73,22 @@ describe("recordStep", () => {
     expect(describeHistory(recordStep(EMPTY_WORKSPACE_HISTORY, visit("F", file("a"))))).toBe(
       "[F:a*]",
     );
+  });
+});
+
+describe("rewriteTabPlaces", () => {
+  it("updates every visit of a tab without dropping visits or moving the cursor", () => {
+    const old: WorkspacePlace = { kind: "chrome", tab: "host", url: "https://example.com/old" };
+    const next: WorkspacePlace = { kind: "chrome", tab: "host", url: "https://example.com/new" };
+    const state: WorkspaceHistoryState = {
+      visits: [visit("C", old), visit("F", file("a")), visit("C", old)],
+      cursor: 1,
+    };
+    expect(rewriteTabPlaces(state, "C", next)).toEqual({
+      visits: [visit("C", next), visit("F", file("a")), visit("C", next)],
+      cursor: 1,
+    });
+    expect(rewriteTabPlaces(state, "missing", next)).toBe(state);
   });
 });
 

@@ -51,9 +51,26 @@ describe("useWorkspaceTabStepping", () => {
   });
 
   /** A strip of buttons tagged as the panel tags them, with the hook stepping its selection. */
-  function Strip({ entryIds, enabled = true }: { entryIds: string[]; enabled?: boolean }) {
+  function Strip({
+    entryIds,
+    enabled = true,
+    held,
+  }: {
+    entryIds: string[];
+    enabled?: boolean;
+    held?: string[];
+  }) {
     const [selected, setSelected] = useState<string | null>(entryIds[1] ?? null);
-    useWorkspaceTabStepping({ entryIds, selectedId: selected, onSelect: setSelected, enabled });
+    useWorkspaceTabStepping({
+      entryIds,
+      selectedId: selected,
+      onSelect: (id) => {
+        if (held?.includes(id)) return false;
+        setSelected(id);
+        return true;
+      },
+      enabled,
+    });
     return (
       <div>
         {entryIds.map((id) => (
@@ -108,6 +125,17 @@ describe("useWorkspaceTabStepping", () => {
       expect(pressed()).toBe("browser:1");
     },
   );
+
+  it("skips held tabs in either direction", async () => {
+    render(
+      <Strip entryIds={["files", "chrome-one", "chrome-two", "notes"]} held={["chrome-two"]} />,
+    );
+    await pressChord("next");
+    expect(pressed()).toBe("notes");
+    expect(document.activeElement).toHaveTextContent("notes");
+    await pressChord("previous");
+    expect(pressed()).toBe("chrome-one");
+  });
 
   it.each([".cm-editor", ".monaco-editor"])(
     "leaves the chord to a focused %s, where it folds or unfolds",

@@ -708,6 +708,37 @@ describe("ChromeBrowserPane", () => {
     expect([still.width, still.height]).toEqual([2560, 1600]);
   });
 
+  it("holds user input without disconnecting while a host tab is opening", async () => {
+    const onTabsChange = vi.fn();
+    const view = render(
+      <ChromeBrowserPane conversationId="conv_1" inputBlocked onTabsChange={onTabsChange} />,
+    );
+    await act(async () => {
+      socket().receiveJson(STATE);
+      socket().receiveJson({
+        type: "ready",
+        read_only: false,
+        tab_controls: true,
+        tab_requests: true,
+      });
+    });
+    const blocked = view.container.querySelector("canvas")!;
+    expect(view.container.querySelector("[data-chrome-controls]")).toHaveAttribute("inert");
+    expect(screen.getByText("Opening Chrome tab…")).toBeVisible();
+    fireEvent.mouseDown(blocked, { clientX: 330, clientY: 220 });
+    fireEvent.keyDown(blocked, { key: "x", code: "KeyX" });
+    expect(socket().sentOfType("mouse")).toEqual([]);
+    expect(socket().sentOfType("key")).toEqual([]);
+    expect(view.container.querySelector('button[aria-label="Reload"]')).toBeDisabled();
+    act(() => socket().receiveJson({ type: "notice", message: "Host notice" }));
+    expect(screen.getByText("Host notice")).toBeVisible();
+    act(() => queueChromeBrowserNewTab("conv_1", undefined, "request"));
+    expect(socket().sentOfType("new_tab")).toEqual([{ type: "new_tab", request_id: "request" }]);
+    view.rerender(<ChromeBrowserPane conversationId="conv_1" onTabsChange={onTabsChange} />);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(screen.getByRole("application", { name: "Chrome browser: Home" })).toBeInTheDocument();
+  });
+
   it("lets a view-only viewer watch without sending input", async () => {
     render(<ChromeBrowserPane conversationId="conv_1" readOnly />);
     expect(socket().url).toContain("read_only=true");
@@ -870,17 +901,26 @@ describe("ChromeBrowserPane", () => {
     expect(screen.queryByRole("status")).toBeNull();
   });
 
-  it("dials again at once on Retry while the session isn't running", async () => {
-    vi.useFakeTimers();
-    render(<ChromeBrowserPane conversationId="conv_1" />);
-
-    act(() => socket().drop(4503));
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-
-    expect(FakeWebSocket.instances).toHaveLength(2);
-    expect(screen.getByRole("status")).toHaveTextContent("Connecting to the Chrome browser…");
-    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
-  });
+  it.each([false, true])(
+    "keeps offline status and Retry usable while a tab is pending: %s",
+    async (inputBlocked) => {
+      vi.useFakeTimers();
+      const view = render(
+        <ChromeBrowserPane conversationId="conv_1" inputBlocked={inputBlocked} />,
+      );
+      await goLive();
+      act(() => socket().drop(4503));
+      expect(screen.queryByText("Opening Chrome tab…")).toBeNull();
+      expect(screen.getByRole("status")).toHaveTextContent("This session isn't running right now.");
+      expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+      expect(view.container.querySelector("[data-chrome-controls]")).not.toHaveAttribute("inert");
+      if (inputBlocked) expect(view.container.querySelector("canvas")).toHaveClass("invisible");
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      expect(screen.getByRole("status")).toHaveTextContent("Connecting to the Chrome browser…");
+      expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    },
+  );
 
   it("asks for a host update when an older runner closes before ready", async () => {
     vi.useFakeTimers();
@@ -1002,20 +1042,26 @@ describe("ChromeBrowserPane", () => {
 
   // The runner reports the page's profile with its first state, before it says ready.
   it.each([
-    [{ status: "needs_setup" }, "This browser needs to be signed in to open this page."],
-    [{ status: "setup_failed", message: "Setup timed out." }, "Setup timed out."],
-  ])("keeps a %o profile sent before ready", async (profile, text) => {
-    render(<ChromeBrowserPane conversationId="conv_1" />);
+    [{ status: "needs_setup" }, "This browser needs to be signed in to open this page.", false],
+    [{ status: "needs_setup" }, "This browser needs to be signed in to open this page.", true],
+    [{ status: "setup_failed", message: "Setup timed out." }, "Setup timed out.", false],
+    [{ status: "setup_failed", message: "Setup timed out." }, "Setup timed out.", true],
+  ])(
+    "keeps a %o profile sent before ready (%s, pending: %s)",
+    async (profile, text, inputBlocked) => {
+      render(<ChromeBrowserPane conversationId="conv_1" inputBlocked={inputBlocked} />);
 
-    await act(async () => {
-      socket().receiveJson(STATE);
-      socket().receiveJson({ type: "profile", ...profile });
-      socket().receiveJson({ type: "ready", read_only: false });
-    });
+      await act(async () => {
+        socket().receiveJson(STATE);
+        socket().receiveJson({ type: "profile", ...profile });
+        socket().receiveJson({ type: "ready", read_only: false });
+      });
 
-    expect(screen.getByRole("region", { name: "Browser sign-in" })).toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent(text);
-  });
+      expect(screen.getByRole("region", { name: "Browser sign-in" })).toBeInTheDocument();
+      expect(screen.getByRole("status")).toHaveTextContent(text);
+      expect(screen.queryByText("Opening Chrome tab…")).toBeNull();
+    },
+  );
 
   it("puts the card away for this page on Not now, and shows it again on another", async () => {
     render(<ChromeBrowserPane conversationId="conv_1" />);

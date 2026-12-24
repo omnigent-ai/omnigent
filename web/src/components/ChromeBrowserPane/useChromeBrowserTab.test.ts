@@ -85,6 +85,16 @@ describe("useChromeBrowserTab with a host that answers new tabs by request", () 
     expect(takeChromeBrowserNewTabs("conv_h")).toEqual([]);
   });
 
+  it("can request distinct restored blank tabs without joining them", () => {
+    const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
+    act(() => {
+      result.current.openTab({ distinct: true });
+      result.current.openTab({ distinct: true });
+    });
+    expect(result.current.opening).toHaveLength(2);
+    expect(takeChromeBrowserNewTabs("conv_h")).toHaveLength(2);
+  });
+
   it("gives up on a new tab sent on a connection that dropped, asking for it no more", () => {
     const { rail, results } = sentNewTab("https://example.net/");
 
@@ -92,7 +102,7 @@ describe("useChromeBrowserTab with a host that answers new tabs by request", () 
     const net = { id: "n1", title: "Net", url: "https://example.net/" };
     report(rail(), [...TABS, net], "t1", { firstOfConnection: true });
 
-    expect(results).toEqual([{ ok: false, reason: "failed" }]);
+    expect(results).toEqual([{ ok: false, reason: "failed", lost: true }]);
     expect(rail().opening).toEqual([]);
     expect(takeChromeBrowserNewTabs("conv_h")).toEqual([]);
     expect(rail().tabs?.map((tab) => tab.id)).toEqual(["t1", "t2", "n1"]);

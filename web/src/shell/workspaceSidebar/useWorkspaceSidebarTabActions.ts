@@ -374,7 +374,9 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     entryIds,
     selectedId: selectedEntryId,
     onSelect: (tabId) => {
-      if (store.select(tabId)) onReveal?.();
+      const selected = store.select(tabId);
+      if (selected) onReveal?.();
+      return selected;
     },
     enabled: scopeId !== null,
   });

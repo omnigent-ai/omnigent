@@ -76,16 +76,21 @@ export function useWorkspaceTabStepping({
   entryIds: readonly string[];
   /** The entry the strip shows as selected, if any. */
   selectedId: string | null;
-  onSelect: (tabId: string) => void;
+  onSelect: (tabId: string) => boolean | void;
   enabled: boolean;
 }): void {
-  const select = (next: string | null) => {
-    if (next === null) return;
-    onSelect(next);
-    // Focus follows the selection once the strip has rendered it.
-    requestAnimationFrame(() => stripTabButton(next)?.focus());
+  const step = (direction: -1 | 1) => {
+    let current = selectedId;
+    for (let index = 0; index < entryIds.length; index += 1) {
+      const next = adjacentStripEntry(entryIds, current, direction);
+      if (next === null || (next === selectedId && index > 0)) return;
+      if (onSelect(next) !== false) {
+        requestAnimationFrame(() => stripTabButton(next)?.focus());
+        return;
+      }
+      current = next;
+    }
   };
-  const step = (direction: -1 | 1) => select(adjacentStripEntry(entryIds, selectedId, direction));
   const active = enabled && entryIds.length > 0;
   useWorkspaceTabStepChords(active ? step : null);
 }
