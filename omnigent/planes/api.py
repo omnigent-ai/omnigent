@@ -1,7 +1,7 @@
 """Requests and replies shared by the plane interfaces."""
 
 from datetime import date
-from typing import Any, Literal, Protocol
+from typing import Annotated, Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
@@ -13,6 +13,8 @@ PLANE_TOKEN_HEADER = "X-Omnigent-Plane-Token"
 ROLE_SESSION_PATH = "/internal/v1/role-sessions"
 DELEGATED_ROLE_SESSION_PATH = ROLE_SESSION_PATH + "/delegated"
 ROLE_DELEGATION_HEADER = "X-Omnigent-Role-Delegation"
+TICKET_WRITE_PATH = "/internal/v1/ticket-writes"
+TICKET_WRITE_HEADER = "X-Omnigent-Ticket-Write"
 
 
 class PlaneError(BaseModel):
@@ -21,6 +23,7 @@ class PlaneError(BaseModel):
     code: str
     message: str
     retry_after: int | None = None
+    delivery_refused: bool = Field(default=False, exclude_if=lambda value: value is False)
 
 
 class TurnDeliveryRequest(BaseModel):
@@ -46,6 +49,24 @@ class TurnDeliveryReply(BaseModel):
     result: Literal["delivering", "saved"]
 
 
+class SessionInterruptRequest(BaseModel):
+    """Request the ordinary Stop for a session in this project."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    workspace_id: int
+    project_id: str
+    session_id: str
+
+
+class SessionInterruptReply(BaseModel):
+    """Whether Stop reached the runner or the plane predates this operation."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    result: Literal["stopped", "unsupported"]
+
+
 class WithdrawForwardsRequest(BaseModel):
     """Drop a session's queued forwards that came through one removed Slack link."""
 
@@ -69,7 +90,11 @@ class TurnDelivery(Protocol):
     """Accept a turn without exposing session storage to its caller."""
 
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
-        """Return True for delivered or saved, False to drop, or None to retry later."""
+        """Return True for saved, False to drop, or None to retry.
+
+        A delivery must refuse a closed or archived session and save no input to it.
+        Receipt capacity raises FactoryDeliveryDeferred with the admission wait.
+        """
         ...
 
     async def withdraw_forwards(
@@ -78,6 +103,23 @@ class TurnDelivery(Protocol):
         """Drop the session's unclaimed forwards through a removed link; how many.
 
         A session plane that predates this request drops nothing, which is logged.
+        """
+        ...
+
+
+class CrossReplicaInterrupt(Protocol):
+    """A delivery that can reach the replica holding the session's runner implements this.
+
+    A delivery advertising this capability must authenticate the router,
+    because the receiver acts as the session owner.
+    """
+
+    interrupt_reaches_other_replicas: bool
+
+    async def interrupt(self, request: SessionInterruptRequest) -> SessionInterruptReply:
+        """Return stopped when Stop reached the runner, or unsupported for an older plane.
+
+        Refused or unreachable local Stops raise; receivers never forward another hop.
         """
         ...
 
@@ -141,6 +183,36 @@ class SessionEvents(Protocol):
 
 class SessionEventsUnsupported(RuntimeError):
     """The receiver definitively cannot apply this batch; local dispatch is safe."""
+
+
+MAX_TICKET_ACTIVITY_IDS = 100
+
+
+class TicketActivityRequest(BaseModel):
+    """One post-commit ticket activity hint for a project; ``None`` names every ticket."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    workspace_id: int
+    ticket_ids: list[Annotated[str, Field(min_length=1, max_length=64)]] | None = Field(
+        default=None, max_length=MAX_TICKET_ACTIVITY_IDS
+    )
+
+
+class TicketActivityPeer(Protocol):
+    """Deliver a hint to the server holding a project's open board sockets."""
+
+    def send(self, project_id: str, request: TicketActivityRequest) -> None:
+        """Accept the hint, or raise if it was lost."""
+        ...
+
+
+class TicketActivityUnsupported(RuntimeError):
+    """The peer has no ticket activity route; stop sending to it for a while."""
+
+
+class TicketActivityProjectUnavailable(RuntimeError):
+    """The peer does not serve this project now; drop its hints, other projects still send."""
 
 
 class RoleSessionAuthority(BaseModel):
@@ -220,6 +292,7 @@ class TicketWriteRequest(BaseModel):
     workspace_id: int
     project_id: str
     actor: TicketWriteActor
+    opener_item_id: str | None = None
 
 
 class TicketCreateRequest(TicketWriteRequest):
@@ -230,6 +303,8 @@ class TicketCreateRequest(TicketWriteRequest):
     stage_id: str | None = None
     labels: list[dict[str, JsonValue]] = Field(default_factory=list)
     related_ids: list[str] = Field(default_factory=list)
+    source_ticket_id: Annotated[str | None, Field(min_length=1, max_length=64)] = None
+    follow_up_for: Literal["source_owner", "caller"] | None = None
     external_ref: str | None = None
 
 
@@ -244,6 +319,7 @@ class TicketUpdateRequest(TicketWriteRequest):
     remove_labels: list[str] = Field(default_factory=list)
     related_ids: list[str] | None = None
     comment: str | None = None
+    ask_options: list[str] | None = None
     audience: str | None = None
     final: bool = False
     outputs: list[dict[str, JsonValue]] = Field(default_factory=list)
@@ -263,6 +339,7 @@ class TicketIntakeRequest(TicketWriteRequest):
     """File an attributed request from the source board to the destination."""
 
     source_project_id: str
+    ingress: Literal["mcp", "route"] = "route"
     title: str
     description: str = ""
 
@@ -278,6 +355,21 @@ class TicketReceipt(BaseModel):
     stage_id: str
     labels: list[dict[str, JsonValue]]
     last_position: int
+
+
+class TicketAskReceipt(BaseModel):
+    """An open ask's reason and the people it routes to."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    reason: str
+    responders: list[str]
+
+
+class TicketUpdateReceipt(TicketReceipt):
+    """A ticket receipt for an update, with the open ask or null."""
+
+    ask: TicketAskReceipt | None = None
 
 
 class CommentEventReceipt(BaseModel):
@@ -347,7 +439,9 @@ class TicketWrites(Protocol):
 
     async def create(self, request: TicketCreateRequest) -> TicketReceipt | TicketWriteError: ...
 
-    async def update(self, request: TicketUpdateRequest) -> TicketReceipt | TicketWriteError: ...
+    async def update(
+        self, request: TicketUpdateRequest
+    ) -> TicketUpdateReceipt | TicketWriteError: ...
 
     async def comment(
         self, request: TicketCommentRequest

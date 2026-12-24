@@ -72,12 +72,13 @@ export function closeSpaceComposerDock(): void {
  * `handler` (a send, or a skill sent as a slash command) followed by closing the dock: sending from
  * the popover closes it. The composer stays mounted, so its cleared draft goes back with it.
  */
-export function thenCloseSpaceComposerDock<Args extends unknown[]>(
-  handler: (...args: Args) => void,
-): (...args: Args) => void {
+export function thenCloseSpaceComposerDock<Args extends unknown[], Result>(
+  handler: (...args: Args) => Result,
+): (...args: Args) => Result {
   return (...args) => {
-    handler(...args);
+    const result = handler(...args);
     closeSpaceComposerDock();
+    return result;
   };
 }
 

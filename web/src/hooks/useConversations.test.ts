@@ -10,7 +10,6 @@ import type { Session } from "@/lib/types";
 import { ApiError } from "@/lib/sessionsApi";
 import { actionFailedMessage } from "@/lib/actionFailedToast";
 import { resetRateLimitWindowForTests } from "@/lib/throttleWindow";
-import { ProjectMembersNotMovedError } from "@/lib/projectsApi";
 import * as identity from "@/lib/identity";
 import * as projectsApi from "@/lib/projectsApi";
 import { useSessionUpdatesConnected } from "./useSessionUpdatesConnected";
@@ -60,7 +59,7 @@ import {
   type Conversation,
   type PinnedConversationsResult,
 } from "./useConversations";
-import { PINNED_LABEL_KEY, PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
+import { PINNED_LABEL_KEY } from "@/lib/sessionListCache";
 import { isConversationMuted, MUTE_REINDEX_GRACE_MS, MUTED_LABEL_KEY } from "@/lib/sessionMute";
 import {
   isExplicitlyUnread,
@@ -722,10 +721,10 @@ describe("fetchAllArchivedProjectNames", () => {
       .mockResolvedValueOnce(
         mockResponse({
           data: [
-            { id: "a", archived: true, labels: { omni_project: "Beta" } },
+            { id: "a", archived: true, project_id: "p_beta", labels: {} },
             // Defensively ignore active rows if a server ignores the visibility filter.
-            { id: "b", archived: false, labels: { omni_project: "Zeta" } },
-            // Archived but unfiled — no project label to collect.
+            { id: "b", archived: false, project_id: "Zeta", labels: {} },
+            // Archived but unfiled — no membership to collect.
             { id: "c", archived: true, labels: {} },
           ],
           first_id: "a",
@@ -736,9 +735,9 @@ describe("fetchAllArchivedProjectNames", () => {
       .mockResolvedValueOnce(
         mockResponse({
           data: [
-            { id: "d", archived: true, owner: "bob", labels: { omni_project: "Alpha" } },
+            { id: "d", archived: true, owner: "bob", project_id: "p_alpha", labels: {} },
             // Duplicate project across pages collapses to one entry.
-            { id: "e", archived: true, labels: { omni_project: "Beta" } },
+            { id: "e", archived: true, project_id: "p_beta", labels: {} },
           ],
           first_id: "d",
           last_id: "e",
@@ -746,6 +745,14 @@ describe("fetchAllArchivedProjectNames", () => {
         }),
       );
 
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({
+        data: [
+          { id: "p_alpha", name: "Alpha" },
+          { id: "p_beta", name: "Beta" },
+        ],
+      }),
+    );
     const names = await fetchAllArchivedProjectNames();
 
     // Distinct + sorted; active and unfiled rows contribute nothing.
@@ -759,9 +766,9 @@ describe("fetchAllArchivedProjectNames", () => {
     // Page 2 follows the previous page's last_id cursor.
     expect(fetchMock.mock.calls[1][0]).toContain("after=c");
     expect(
-      fetchMock.mock.calls.map(([url]) =>
-        new URL(String(url), "http://localhost").searchParams.get("visibility"),
-      ),
+      fetchMock.mock.calls
+        .slice(0, 2)
+        .map(([url]) => new URL(String(url), "http://localhost").searchParams.get("visibility")),
     ).toEqual(["archived", "archived"]);
   });
 
@@ -777,15 +784,13 @@ describe("fetchAllArchivedProjectNames", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("dual-reads first-class project_id membership for sessions born without the label", async () => {
+  it("resolves archived project ids and ignores deleted projects", async () => {
     fetchMock
       .mockResolvedValueOnce(
         mockResponse({
           data: [
-            // Born filed via project_id at create — carries no omni_project label.
             { id: "a", archived: true, labels: {}, project_id: "p_alpha" },
-            // Legacy label-only membership still counts alongside it.
-            { id: "b", archived: true, labels: { omni_project: "Beta" } },
+            { id: "b", archived: true, project_id: "p_beta", labels: {} },
             // Active first-class member — not filterable on the Archived page.
             { id: "c", archived: false, labels: {}, project_id: "p_other" },
             // Archived member of a since-deleted project — dropped silently.
@@ -801,6 +806,7 @@ describe("fetchAllArchivedProjectNames", () => {
           data: [
             { id: "p_alpha", name: "Alpha" },
             { id: "p_other", name: "Other" },
+            { id: "p_beta", name: "Beta" },
           ],
         }),
       );
@@ -819,31 +825,23 @@ describe("useRenameProject", () => {
     const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
     const wrapper = ({ children }: { children: ReactNode }) =>
       createElement(QueryClientProvider, { client: queryClient }, children);
-    return { queryClient, ...renderHook(() => useRenameProject(), { wrapper }) };
+    return {
+      queryClient,
+      ...renderHook(() => useRenameProject(), { wrapper }),
+    };
   }
-
-  // Regression: promoting a label-only folder must return the created id so a
-  // follow-up icon write targets that row instead of re-creating it (409).
-  it("creates and returns the new id when promoting a label-only folder", async () => {
-    fetchMock.mockResolvedValueOnce(mockResponse({ id: "proj_new", name: "Renamed" })); // POST create
-    fetchMock.mockResolvedValueOnce(
-      mockResponse({ data: [], first_id: null, last_id: null, has_more: false }), // members page
-    );
-
-    const { result } = renderRenameHook();
-    const id = await result.current.mutateAsync({ id: null, oldName: "old", newName: "Renamed" });
-
-    expect(id).toBe("proj_new");
-    expect(fetchMock.mock.calls[0][0]).toBe("/v1/projects");
-  });
 
   it("returns the existing id for a first-class rename", async () => {
     fetchMock.mockResolvedValueOnce(mockResponse({ id: "proj_1", name: "Renamed" })); // PATCH rename
-    fetchMock.mockResolvedValueOnce(
-      mockResponse({ data: [], first_id: null, last_id: null, has_more: false }),
-    );
 
-    const { result } = renderRenameHook();
+    const { result, queryClient } = renderRenameHook();
+    queryClient.setQueryData(
+      ["projects"],
+      [
+        { id: "proj_1", name: "old", icon: "💸", muted: true },
+        { id: "proj_2", name: "Other" },
+      ],
+    );
     const id = await result.current.mutateAsync({
       id: "proj_1",
       oldName: "old",
@@ -851,22 +849,12 @@ describe("useRenameProject", () => {
     });
 
     expect(id).toBe("proj_1");
-  });
-
-  it("refetches projects when re-filing a member fails after the rename", async () => {
-    fetchMock.mockResolvedValueOnce(mockResponse({ id: "proj_1", name: "Renamed" })); // PATCH rename
-    fetchMock.mockResolvedValueOnce(
-      mockResponse({ data: [{ id: "conv_1" }], first_id: null, last_id: null, has_more: false }),
-    );
-    fetchMock.mockResolvedValueOnce(mockResponse({}, { ok: false, status: 500 })); // re-file
-
-    const { queryClient, result } = renderRenameHook();
-    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
-    await expect(
-      result.current.mutateAsync({ id: "proj_1", oldName: "old", newName: "Renamed" }),
-    ).rejects.toThrow(ProjectMembersNotMovedError);
-
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["projects"] });
+    expect(queryClient.getQueryData(["projects"])).toEqual([
+      { id: "proj_1", name: "Renamed", icon: "💸", muted: true },
+      { id: "proj_2", name: "Other" },
+    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe("/v1/projects/proj_1");
   });
 });
 
@@ -2460,11 +2448,9 @@ describe("useTogglePinnedConversation cache patching", () => {
     ).toEqual([]);
   });
 
-  it("keeps a concurrent move's optimistic project label on the unpin reconcile", async () => {
+  it("keeps a concurrent move's optimistic project id on the unpin reconcile", async () => {
     // A drag-drop files the row and unpins it in one gesture. The unpin PATCH
-    // usually resolves first, and its labels snapshot predates the move's
-    // PATCH — reconciling it wholesale would erase the optimistic
-    // omni_project label and bounce the row into the flat list.
+    // usually resolves first; its snapshot must not erase the optimistic filing.
     fetchMock.mockResolvedValueOnce(
       mockResponse({
         id: "conv_x",
@@ -2481,7 +2467,8 @@ describe("useTogglePinnedConversation cache patching", () => {
         conversation({
           id: "conv_x",
           updated_at: 150,
-          labels: { [PINNED_LABEL_KEY]: "123", omni_project: "Legacy" },
+          project_id: "p_new",
+          labels: { [PINNED_LABEL_KEY]: "123" },
         }),
       ]),
     );
@@ -2494,7 +2481,8 @@ describe("useTogglePinnedConversation cache patching", () => {
 
     const list = queryClient.getQueryData<ConversationsInfiniteData>(["conversations", "", false]);
     const row = list!.pages[0].data.find((c) => c.id === "conv_x")!;
-    expect(row.labels).toEqual({ omni_project: "Legacy" });
+    expect(row.project_id).toBe("p_new");
+    expect(row.labels).toEqual({});
   });
 
   it("does not blank an existing list row's updated_at (labels-only overlay)", async () => {
@@ -2789,11 +2777,15 @@ describe("useTogglePinnedConversation failure rollback", () => {
           }),
       );
       const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
-      const labels = (project: string) => ({
-        [PROJECT_LABEL_KEY]: project,
+      const labels = () => ({
         ...(pinValue === undefined ? {} : { [PINNED_LABEL_KEY]: pinValue }),
       });
-      const row = conversation({ id: "conv_x", updated_at: 150, labels: labels("A") });
+      const row = conversation({
+        id: "conv_x",
+        updated_at: 150,
+        project_id: "A",
+        labels: labels(),
+      });
       queryClient.setQueryData(["conversations", "", false], infinitePage([row]));
       queryClient.setQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY, {
         conversations: [
@@ -2827,9 +2819,7 @@ describe("useTogglePinnedConversation failure rollback", () => {
               pages: old.pages.map((page) => ({
                 ...page,
                 data: page.data.map((c) =>
-                  c.id === "conv_x"
-                    ? { ...c, labels: { ...c.labels, [PROJECT_LABEL_KEY]: "B" } }
-                    : c,
+                  c.id === "conv_x" ? { ...c, project_id: "B", labels: { ...c.labels } } : c,
                 ),
               })),
             }
@@ -2843,8 +2833,14 @@ describe("useTogglePinnedConversation failure rollback", () => {
       rejectPatch(mockResponse({}, { ok: false, status: 500 }));
       await waitFor(() => expect(result.current.pin.isError).toBe(true));
 
-      // The move's label survives; only the pin key is rolled back.
-      expect(listLabels()).toEqual(labels("B"));
+      // The move survives; only the pin key is rolled back.
+      expect(
+        queryClient
+          .getQueryData<ConversationsInfiniteData>(["conversations", "", false])
+          ?.pages.flatMap((page) => page.data)
+          .find((item) => item.id === "conv_x")?.project_id,
+      ).toBe("B");
+      expect(listLabels()).toEqual(labels());
       const pinnedIds =
         queryClient
           .getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY)
@@ -3680,12 +3676,14 @@ describe("useBulkStopSessions", () => {
 });
 
 describe("useProjects", () => {
-  it("GETs /v1/sessions/projects and returns the {id, name} project list", async () => {
+  it("returns first-class projects and filters older-server rows without ids", async () => {
     const projects = [
       { id: "p_x", name: "Customer X" },
-      { id: null, name: "Sprint 42" },
+      { id: "Sprint 42", name: "Sprint 42" },
     ];
-    fetchMock.mockResolvedValueOnce(mockResponse(projects));
+    fetchMock.mockResolvedValueOnce(
+      mockResponse([...projects, { id: null, name: "Retired folder" }]),
+    );
 
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const wrapper = ({ children }: { children: ReactNode }) =>
@@ -3741,23 +3739,16 @@ describe("useUpdateProjectConfig cache seeding", () => {
     // the fresh value in — not merely invalidate — or the next visit within the
     // staleTime window reads the old config and drops the just-saved defaults.
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    // Pre-seed both caches with a STALE snapshot: a label-only folder (id=null)
-    // and its (empty) config.
-    queryClient.setQueryData(["projects"], [{ id: null, name: "Work" }]);
+    queryClient.setQueryData(["projects"], [{ id: "p_new", name: "Work" }]);
     queryClient.setQueryData(["project-config", "p_new"], {});
     const wrapper = ({ children }: { children: ReactNode }) =>
       createElement(QueryClientProvider, { client: queryClient }, children);
-
-    // The PATCH (label-only folder → promoted, so a create precedes it) returns
-    // the fresh first-class project with its stored config.
-    fetchMock
-      .mockResolvedValueOnce(mockResponse({ id: "p_new", name: "Work" })) // apiCreateProject
-      .mockResolvedValueOnce(
-        mockResponse({ id: "p_new", name: "Work", config: { agent_id: "ag_x", muted: true } }),
-      );
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ id: "p_new", name: "Work", config: { agent_id: "ag_x", muted: true } }),
+    );
 
     const { result } = renderHook(() => useUpdateProjectConfig(), { wrapper });
-    result.current.mutate({ id: null, name: "Work", config: { agent_id: "ag_x", muted: true } });
+    result.current.mutate({ id: "p_new", name: "Work", config: { agent_id: "ag_x", muted: true } });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
 
     // The config cache holds the fresh value keyed by the NEW id.
@@ -3765,7 +3756,7 @@ describe("useUpdateProjectConfig cache seeding", () => {
       agent_id: "ag_x",
       muted: true,
     });
-    // The projects list now resolves "Work" → the promoted first-class id, muted.
+    // The cached project reflects its newly saved mute setting.
     expect(queryClient.getQueryData(["projects"])).toEqual([
       { id: "p_new", name: "Work", muted: true },
     ]);
@@ -3830,14 +3821,6 @@ describe("useSyncMutedProjects", () => {
 });
 
 describe("useProjectConfig", () => {
-  it("does not fetch for a label-only folder (null id)", () => {
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const wrapper = ({ children }: { children: ReactNode }) =>
-      createElement(QueryClientProvider, { client: queryClient }, children);
-    renderHook(() => useProjectConfig(null), { wrapper });
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
   it("surfaces isError on a failed GET (so the dialog can block a clearing save)", async () => {
     fetchMock.mockResolvedValueOnce(mockResponse({}, { ok: false, status: 500 }));
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -4072,6 +4055,26 @@ describe("useMoveToNest", () => {
 });
 
 describe("useCreateProject", () => {
+  it("fails an inline create immediately when the rate limiter refuses it", async () => {
+    resetRateLimitWindowForTests();
+    onTestFinished(resetRateLimitWindowForTests);
+    fetchMock.mockResolvedValueOnce(
+      mockResponse(
+        { error: { code: "rate_limited", message: "slow down" } },
+        { ok: false, status: 429 },
+      ),
+    );
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useCreateProject({ retryRateLimited: false }), { wrapper });
+    await act(async () => {
+      await expect(result.current.mutateAsync({ name: "New" })).rejects.toThrow("slow down");
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe("/v1/projects");
+  });
+
   it("retries a create the rate limiter refused, as the New project button sends it", async () => {
     // Start from a closed page window: earlier tests' 429s would hold the retry past the wait below.
     resetRateLimitWindowForTests();
@@ -4173,66 +4176,7 @@ describe("useMoveToProject", () => {
     expect(toasts).toEqual([]);
   });
 
-  it("doesn't let a move whose new project's create was refused with 429 land after a newer unfile", async () => {
-    // Start from a closed page window: earlier tests' 429s would hold any retry past the wait below.
-    resetRateLimitWindowForTests();
-    // No Retry-After and no jitter: a retried create would be due in 0.5 s.
-    const random = vi.spyOn(Math, "random").mockReturnValue(0);
-    onTestFinished(() => {
-      random.mockRestore();
-      resetRateLimitWindowForTests();
-    });
-    const moves: string[] = [];
-    let creates = 0;
-    fetchMock.mockReset();
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input) === "/v1/projects" && init?.method === "POST") {
-        creates += 1;
-        // Refused once. A retry would create the project, then file the session into it.
-        return Promise.resolve(
-          creates === 1
-            ? mockResponse(
-                { error: { code: "rate_limited", message: "slow down" } },
-                { ok: false, status: 429 },
-              )
-            : mockResponse({ id: "p_gamma", name: "Gamma" }),
-        );
-      }
-      if (String(input) === "/v1/projects") {
-        return Promise.resolve(mockResponse({ object: "list", data: [] }));
-      }
-      const { project_id: projectId } = JSON.parse(String(init?.body)) as { project_id: string };
-      moves.push(projectId);
-      return Promise.resolve(
-        mockResponse({
-          id: "conv_move",
-          object: "conversation",
-          title: "t",
-          created_at: 0,
-          updated_at: 2,
-          project_id: projectId,
-        }),
-      );
-    });
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const wrapper = ({ children }: { children: ReactNode }) =>
-      createElement(QueryClientProvider, { client: queryClient }, children);
-    const { result } = renderHook(() => useMoveToProject(), { wrapper });
-
-    result.current.mutate({ id: "conv_move", project: "Gamma" });
-    await waitFor(() => expect(creates).toBe(1));
-    result.current.mutate({ id: "conv_move", project: "" });
-    await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    // Past a retried create's due time: the older move must not file the session into Gamma.
-    await new Promise<void>((resolve) => {
-      setTimeout(resolve, 1_000);
-    });
-
-    expect(moves).toEqual([""]);
-    expect(creates).toBe(1);
-  });
-
-  it("resolves the project name to an id, then PATCHes project_id", async () => {
+  it("files by project_id and clears retired membership for pre-0.27 servers", async () => {
     // Filing by name first lists projects to resolve the id, then PATCHes.
     fetchMock
       .mockResolvedValueOnce(
@@ -4269,41 +4213,13 @@ describe("useMoveToProject", () => {
     });
   });
 
-  it("creates the project on demand when the name has no first-class row", async () => {
-    fetchMock
-      // No project of this name exists yet → list is empty …
-      .mockResolvedValueOnce(mockResponse({ object: "list", data: [] }))
-      // … so it's created …
-      .mockResolvedValueOnce(mockResponse({ id: "p_new", object: "project", name: "Fresh" }))
-      // … then the session is filed under the new id.
-      .mockResolvedValueOnce(
-        mockResponse({
-          id: "conv_move",
-          object: "conversation",
-          title: "t",
-          created_at: 0,
-          updated_at: 1,
-          project_id: "p_new",
-        }),
-      );
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const wrapper = ({ children }: { children: ReactNode }) =>
-      createElement(QueryClientProvider, { client: queryClient }, children);
-    const { result } = renderHook(() => useMoveToProject(), { wrapper });
-
-    result.current.mutate({ id: "conv_move", project: "Fresh" });
-    await waitFor(() => expect(result.current.isSuccess).toBe(true));
-
-    const [createUrl, createInit] = fetchMock.mock.calls[1] as [string, RequestInit];
-    expect(createUrl).toBe("/v1/projects");
-    expect(createInit.method).toBe("POST");
-    expect(JSON.parse(createInit.body as string)).toEqual({ name: "Fresh" });
-    const [patchUrl, patchInit] = fetchMock.mock.calls[2] as [string, RequestInit];
-    expect(patchUrl).toBe("/v1/sessions/conv_move");
-    expect(JSON.parse(patchInit.body as string)).toEqual({
-      project_id: "p_new",
-      labels: { omni_project: "" },
-    });
+  it("refuses filing into a missing project without creating one", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ data: [] }));
+    await expect(moveConversationToProject("conv_move", "Missing")).rejects.toThrow(
+      "no longer exists",
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe("/v1/projects");
   });
 
   it("unfiles with project_id='' (no id resolution) and invalidates the lists", async () => {
@@ -4368,11 +4284,11 @@ describe("useMoveToProject", () => {
     queryClient.setQueryData(["projects"], [{ id: "p_sprint", name: "Sprint 42" }]);
     queryClient.setQueryData(
       ["conversations", "", false],
-      infinitePage([conversation({ id: "conv_move", labels: { omni_project: "Old folder" } })]),
+      infinitePage([conversation({ id: "conv_move", project_id: "Old folder", labels: {} })]),
     );
     queryClient.setQueryData(
       ["project-sessions", "Old folder", "updated_at", false],
-      infinitePage([conversation({ id: "conv_move", labels: { omni_project: "Old folder" } })]),
+      infinitePage([conversation({ id: "conv_move", project_id: "Old folder", labels: {} })]),
     );
     queryClient.setQueryData(
       ["project-sessions", "Sprint 42", "updated_at", false],
@@ -4420,71 +4336,6 @@ describe("useMoveToProject", () => {
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
   });
 
-  it("overlays label-only folder membership through the legacy label before the network resolves", async () => {
-    // The target folder exists only through another session's omni_project
-    // label (no first-class row → null id in the projects cache), so there is
-    // no id to overlay — membership must be written through the legacy label
-    // the sidebar dual-reads, or the row regroups into the flat list for the
-    // whole create-on-demand round trip (the pinned-drop flicker).
-    let resolveList: (value: Response) => void = () => {};
-    fetchMock.mockReset();
-    fetchMock
-      .mockReturnValueOnce(
-        new Promise<Response>((resolve) => {
-          resolveList = resolve;
-        }),
-      )
-      .mockResolvedValueOnce(mockResponse({ id: "p_new", object: "project", name: "Legacy" }))
-      .mockResolvedValueOnce(
-        mockResponse({
-          id: "conv_move",
-          object: "conversation",
-          title: "t",
-          created_at: 0,
-          updated_at: 1,
-          project_id: "p_new",
-          labels: {},
-        }),
-      );
-    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
-    queryClient.setQueryData(["projects"], [{ id: null, name: "Legacy" }]);
-    queryClient.setQueryData(
-      ["conversations", "", false],
-      infinitePage([conversation({ id: "conv_move", project_id: "p_old" })]),
-    );
-    queryClient.setQueryData(
-      ["project-sessions", "Old folder", "updated_at", false],
-      infinitePage([conversation({ id: "conv_move", project_id: "p_old" })]),
-    );
-    const wrapper = ({ children }: { children: ReactNode }) =>
-      createElement(QueryClientProvider, { client: queryClient }, children);
-    const { result } = renderHook(() => useMoveToProject(), { wrapper });
-
-    result.current.mutate({ id: "conv_move", project: "Legacy" });
-
-    await waitFor(() => {
-      const data = queryClient.getQueryData<ConversationsInfiniteData>([
-        "conversations",
-        "",
-        false,
-      ]);
-      const row = data!.pages[0].data.find((c) => c.id === "conv_move")!;
-      expect(row.labels).toEqual({ omni_project: "Legacy" });
-      expect(row.project_id).toBeNull();
-    });
-    // The old folder's pages drop the row immediately (no dual-show).
-    const oldFolder = queryClient.getQueryData<ConversationsInfiniteData>([
-      "project-sessions",
-      "Old folder",
-      "updated_at",
-      false,
-    ]);
-    expect(oldFolder!.pages[0].data.find((c) => c.id === "conv_move")).toBeUndefined();
-
-    resolveList(mockResponse({ object: "list", data: [] }));
-    await waitFor(() => expect(result.current.isSuccess).toBe(true));
-  });
-
   it("skips the overlay when the name has no cached folder (brand-new project)", async () => {
     // An uncached name renders no folder yet, so there is nowhere for an
     // optimistic regroup to land; the row must stay put until the reconcile.
@@ -4496,7 +4347,6 @@ describe("useMoveToProject", () => {
           resolveList = resolve;
         }),
       )
-      .mockResolvedValueOnce(mockResponse({ id: "p_new", object: "project", name: "Fresh" }))
       .mockResolvedValueOnce(
         mockResponse({
           id: "conv_move",
@@ -4509,7 +4359,7 @@ describe("useMoveToProject", () => {
         }),
       );
     const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
-    queryClient.setQueryData(["projects"], [{ id: null, name: "Legacy" }]);
+    queryClient.setQueryData(["projects"], [{ id: "Legacy", name: "Legacy" }]);
     queryClient.setQueryData(
       ["conversations", "", false],
       infinitePage([conversation({ id: "conv_move", labels: { keep: "me" } })]),
@@ -4526,45 +4376,8 @@ describe("useMoveToProject", () => {
     const row = data!.pages[0].data.find((c) => c.id === "conv_move")!;
     expect(row.labels).toEqual({ keep: "me" });
 
-    resolveList(mockResponse({ object: "list", data: [] }));
+    resolveList(mockResponse({ object: "list", data: [{ id: "p_new", name: "Fresh" }] }));
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
-  });
-
-  it("seeds the promoted folder's first-class id into the projects cache on success", async () => {
-    // The refetches the move fires race each other: a conversations refetch
-    // can land with the row's legacy label already cleared while the projects
-    // list still caches the folder id-less — that folder then can't claim the
-    // row by project_id and it flashes into the flat list. The PATCH response
-    // carries the promoted id, so it lands in the projects cache first.
-    fetchMock.mockReset();
-    fetchMock
-      .mockResolvedValueOnce(mockResponse({ object: "list", data: [] }))
-      .mockResolvedValueOnce(mockResponse({ id: "p_new", object: "project", name: "Legacy" }))
-      .mockResolvedValueOnce(
-        mockResponse({
-          id: "conv_move",
-          object: "conversation",
-          title: "t",
-          created_at: 0,
-          updated_at: 1,
-          project_id: "p_new",
-          labels: {},
-        }),
-      );
-    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
-    queryClient.setQueryData(["projects"], [{ id: null, name: "Legacy" }]);
-    queryClient.setQueryData(
-      ["conversations", "", false],
-      infinitePage([conversation({ id: "conv_move" })]),
-    );
-    const wrapper = ({ children }: { children: ReactNode }) =>
-      createElement(QueryClientProvider, { client: queryClient }, children);
-    const { result } = renderHook(() => useMoveToProject(), { wrapper });
-
-    result.current.mutate({ id: "conv_move", project: "Legacy" });
-    await waitFor(() => expect(result.current.isSuccess).toBe(true));
-
-    expect(queryClient.getQueryData(["projects"])).toEqual([{ id: "p_new", name: "Legacy" }]);
   });
 
   it("does not restore an open-session row a remote removal cleared while a move failed", async () => {
@@ -5069,7 +4882,8 @@ describe("useArchiveConversation", () => {
         title: "A",
         created_at: 0,
         updated_at: 10,
-        labels: { omni_project: "Sprint 42" },
+        project_id: "p_1",
+        labels: {},
       }),
     );
     const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
@@ -5592,7 +5406,8 @@ describe("useDeleteProject", () => {
       created_at: 0,
       updated_at: 10,
       archived: true,
-      labels: { omni_project: "Sprint 42" },
+      project_id: "p_1",
+      labels: {},
     });
   }
 
