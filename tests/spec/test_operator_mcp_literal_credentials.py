@@ -740,6 +740,42 @@ def test_a_failed_builtin_check_logs_no_source_text(monkeypatch) -> None:
     assert not any(_LITERAL in r.getMessage() for r in records)
 
 
+@pytest.mark.parametrize("stage", ["create", "cleanup"])
+def test_a_temporary_directory_failure_only_warns(monkeypatch, tmp_path, stage: str) -> None:
+    import tempfile
+
+    class _FailingDir:
+        def __enter__(self) -> str:
+            if stage == "create":
+                raise OSError("no space left")
+            return str(tmp_path)
+
+        def __exit__(self, *exc: object) -> None:
+            raise OSError("cleanup failed")
+
+    bundle = _malformed_builtin_bundle()
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", _FailingDir)
+    records: list[logging.LogRecord] = []
+
+    class _All(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = _All(level=logging.DEBUG)
+    server_logger = logging.getLogger(app._logger.name)
+    monkeypatch.setattr(server_logger, "level", logging.DEBUG)
+    server_logger.addHandler(handler)
+    try:
+        # No running loop, so the scan runs inline, as at CLI startup.
+        app._report_builtin_mcp_literal_credentials("builtin-ops", bundle)
+    finally:
+        server_logger.removeHandler(handler)
+
+    failures = [r for r in records if "check failed for built-in builtin-ops" in r.getMessage()]
+    assert [r.getMessage().endswith("(OSError)") for r in failures] == [True]
+    assert all(r.exc_info is None for r in records)
+
+
 def test_builtin_scan_runs_off_the_event_loop(monkeypatch) -> None:
     scanned: list[int] = []
     monkeypatch.setattr(

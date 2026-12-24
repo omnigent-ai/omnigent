@@ -1796,17 +1796,18 @@ def _scan_builtin_mcp_literal_credentials(name: str, bundle_bytes: bytes) -> Non
     from omnigent.spec import load
     from omnigent.spec.literal_credentials import report_literal_credentials
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        try:
+    # The temporary directory is inside the boundary too: its creation or cleanup can fail.
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
             raw_spec = load(bundle_bytes, dest=Path(tmpdir), expand_env=False)
             report_literal_credentials(raw_spec, name, enforced=False)
-        except Exception as exc:  # noqa: BLE001 - counting must not stop a built-in registering
-            # Parser errors can quote the offending line, so log only the exception class.
-            _logger.warning(
-                "literal MCP credential check failed for built-in %s (%s)",
-                name,
-                type(exc).__name__,
-            )
+    except Exception as exc:  # noqa: BLE001 - counting must not stop a built-in registering
+        # Parser errors can quote the offending line, so log only the exception class.
+        _logger.warning(
+            "literal MCP credential check failed for built-in %s (%s)",
+            name,
+            type(exc).__name__,
+        )
 
 
 def _report_builtin_mcp_literal_credentials(name: str, bundle_bytes: bytes) -> None:
