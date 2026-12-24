@@ -250,4 +250,3 @@ def test_printed_workspace_file_path_opens_in_files_viewer(
     assert re.search(r"[?&]line=3(?:&|$)", page.url), f"the file should open at line 3: {page.url}"
     file_viewer = page.locator('[data-testid="file-viewer"]:visible')
     expect(file_viewer.locator(".view-lines")).to_contain_text(_LINKED_MARKER, timeout=20_000)
-    page.wait_for_timeout(2_000)

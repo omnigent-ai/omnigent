@@ -246,15 +246,22 @@ describe("TerminalFilePathLinkProvider", () => {
     expect(links.open).toHaveBeenCalledWith({ path: "lib/run.py", line: 7 });
   });
 
-  it("joins the rows of a path the terminal soft-wrapped", async () => {
-    const path = "packages/very-long-directory-name/src/component.tsx";
-    const term = await terminalShowing(`${path}\r\n`);
+  it.each([
+    ["a path", "packages/very-long-directory-name/src/component.tsx", "", { x: 11, y: 2 }],
+    // Row 2 starts with the space in the name.
+    ["a quoted path with a space", `src/${"a".repeat(28)} b.py`, ":7", { x: 5, y: 2 }],
+  ])("joins the rows of %s the terminal soft-wrapped", async (_name, path, position, end) => {
+    const output = position ? `  File "${path}", line 7` : path;
+    const term = await terminalShowing(`${output}\r\n`);
+    expect(term.buffer.active.getLine(1)?.isWrapped).toBe(true);
     const links = filePathLinksFor([path]);
 
+    const start = { x: output.indexOf(path) + 1, y: 1 };
     const rows = await Promise.all([1, 2].map((row) => filePathLinksOnRow(term, row, links)));
-    for (const [link] of rows) {
-      expect(link.text).toBe(path);
-      expect(link.range).toEqual({ start: { x: 1, y: 1 }, end: { x: 11, y: 2 } });
+    for (const [link, ...rest] of rows) {
+      expect(rest).toEqual([]);
+      expect(link.text).toBe(`${path}${position}`);
+      expect(link.range).toEqual({ start, end });
     }
   });
 

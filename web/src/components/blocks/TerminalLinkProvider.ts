@@ -87,7 +87,7 @@ async function computeFilePathLinks(
   lineIndex: number,
   filePathLinks: TerminalFilePathLinks,
 ): Promise<ILink[]> {
-  const [lines, startLineIndex] = logicalLine(term, lineIndex);
+  const [lines, startLineIndex] = softWrappedLine(term, lineIndex);
   const candidates = outputFilePathsInLine(lines.join("")).flatMap((match) => {
     const range = textRange(term, startLineIndex, match.start, match.end - match.start);
     return range ? [{ range, citation: match.citation }] : [];
@@ -158,6 +158,32 @@ function logicalLine(term: Terminal, lineIndex: number): [string[], number] {
     length += text.length;
     lines.push(text);
     if (text.includes(" ")) break;
+  }
+  return [lines, topIndex];
+}
+
+/**
+ * Rows the terminal soft-wrapped into the line around ``lineIndex`` and the index of
+ * its first row. Unlike {@link logicalLine}, spaces don't end it, since file names may
+ * hold them; a blank row or the length cap does.
+ */
+function softWrappedLine(term: Terminal, lineIndex: number): [string[], number] {
+  const buffer = term.buffer.active;
+  if (!buffer.getLine(lineIndex)) return [[], lineIndex];
+  const hasText = (index: number) => !!buffer.getLine(index)?.translateToString(true);
+  let topIndex = lineIndex;
+  for (let length = 0; length < MAX_JOINED_LENGTH; length += term.cols) {
+    if (!buffer.getLine(topIndex)?.isWrapped || !hasText(topIndex - 1)) break;
+    topIndex--;
+  }
+  let bottomIndex = lineIndex;
+  for (let length = 0; length < MAX_JOINED_LENGTH; length += term.cols) {
+    if (!buffer.getLine(bottomIndex + 1)?.isWrapped || !hasText(bottomIndex + 1)) break;
+    bottomIndex++;
+  }
+  const lines: string[] = [];
+  for (let index = topIndex; index <= bottomIndex; index++) {
+    lines.push(buffer.getLine(index)?.translateToString(true) ?? "");
   }
   return [lines, topIndex];
 }

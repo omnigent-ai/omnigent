@@ -2161,6 +2161,7 @@ describe("fetchWorkspaceFileExists", () => {
     expect(await fetchWorkspaceFileExists(client, "conv_1", "docs/a.md")).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(2);
     await expect(fetchWorkspaceFileExists(client, "conv_1", "lib/b.md")).resolves.toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 });
 
