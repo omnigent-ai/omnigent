@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 import pytest
 from alembic import command
 from sqlalchemy import Engine, create_engine, event, insert, text
+from sqlalchemy.pool import QueuePool
 
 from omnigent.db.db_models import SqlUser
 from omnigent.db.utils import (
@@ -72,7 +73,7 @@ def test_non_sqlite_engine_has_pool_settings(
     pool_recycle=1800 to prevent stale/dead connections.
     """
     captured_kwargs: dict[str, Any] = {}
-    mock_engine = create_engine("postgresql+psycopg://user:pass@localhost/testdb")
+    mock_engine = create_engine("sqlite://", poolclass=QueuePool)
 
     def _capturing_create_engine(uri: str, **kwargs: Any) -> Engine:
         captured_kwargs.update(kwargs)
@@ -110,7 +111,7 @@ def test_cockroachdb_engine_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     from omnigent.db import utils
 
     captured: dict[str, Any] = {}
-    mock_engine = create_engine("postgresql+psycopg://root@host/db")
+    mock_engine = create_engine("sqlite://", poolclass=QueuePool)
 
     def capture(uri: str, **kwargs: Any) -> Engine:
         captured["uri"] = uri
@@ -325,7 +326,7 @@ def test_paas_postgres_scheme_is_normalized_by_the_engine_factory(
 
     def capture(uri: str, **kwargs: Any) -> Engine:
         captured["uri"] = uri
-        return create_engine("postgresql+psycopg://user:secret@host:5432/db")
+        return create_engine("sqlite://", poolclass=QueuePool)
 
     monkeypatch.setattr(utils, "create_engine", capture)
     utils._create_engine("postgres://user:secret@host:5432/db")

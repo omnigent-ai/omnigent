@@ -1086,7 +1086,7 @@ def _runs_outside_transaction(
     return _is_read_only_statement(statement) and not _TRANSACTIONAL_READ_SQL.search(statement)
 
 
-def _begin_on_first_write(
+def _autocommit_leading_reads(
     connection: Connection,
     cursor: DBAPICursor,
     statement: str,
@@ -1137,7 +1137,7 @@ def _install_write_tracking(engine: Engine) -> None:
         event.listen(engine, "begin", _reset_transaction_wrote)
         event.listen(engine, "before_cursor_execute", _record_transaction_write)
         if engine.dialect.name == "postgresql" and engine.dialect.driver == "psycopg":
-            event.listen(engine, "before_cursor_execute", _begin_on_first_write)
+            event.listen(engine, "before_cursor_execute", _autocommit_leading_reads)
             event.listen(engine, "after_cursor_execute", _restore_after_execute)
             event.listen(engine, "handle_error", _restore_after_error)
 

@@ -34,6 +34,7 @@ from omnigent.db.db_models import OmnigentBase, SqlUser
 from omnigent.db.query_context import current_query_name, query_name_scope
 from omnigent.db.utils import (
     _ITEM_TYPES,
+    _LAST_USED_KEY,
     _create_engine,
     _install_idle_ping,
     _is_read_only_statement,
@@ -657,7 +658,7 @@ class TestPooledConnectionReuse:
         assert pings == []
 
         for record in list(engine.pool._pool.queue):
-            record.info["omnigent.last_used"] -= 61.0
+            record.info[_LAST_USED_KEY] -= 61.0
         engine.connect().close()
         assert len(pings) == 1
         engine.dispose()
