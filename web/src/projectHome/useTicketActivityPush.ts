@@ -155,7 +155,6 @@ export function useFactoryUpdatesProject(
       }
     };
     let acknowledged = false;
-    let refreshOnAck = !wasHidden.current;
     if (wasHidden.current) {
       wasHidden.current = false;
       schedule(null);
@@ -165,13 +164,12 @@ export function useFactoryUpdatesProject(
       if (frame.type === "board_subscribed" && frame.project_id === projectId) {
         setBoardAck(frame.active === true ? projectId : null);
         if (frame.active && !acknowledged) {
-          if (refreshOnAck) schedule(null);
-          refreshOnAck = true;
+          // A refresh started before the subscription can miss changes; always reconcile on ack.
+          schedule(null);
         }
         acknowledged = frame.active;
       } else if (frame.type === "ticket_subscriptions_reset") {
         acknowledged = false;
-        refreshOnAck = true;
         setBoardAck(null);
       } else if (frame.type === "board_ticket_changed" && frame.project_id === projectId) {
         if (frame.ticket_ids === null) schedule(null);
@@ -192,7 +190,6 @@ export function useFactoryUpdatesProject(
     const stopStatus = factoryUpdatesSocket.subscribeStatus(() => {
       if (!factoryUpdatesSocket.isConnected()) {
         acknowledged = false;
-        refreshOnAck = true;
         setBoardAck(null);
       }
     });

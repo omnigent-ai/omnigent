@@ -95,24 +95,26 @@ class TicketActivityForwarder:
                 return
             pending = self._pending.setdefault(key, _Pending(set()))
             pending.ticket_ids = _coalesced(pending.ticket_ids, hint.ticket_ids)
-            for ticket_id in hint.ticket_ids or ():
-                if ticket_id in pending.conflicted_ticket_ids:
-                    continue
-                if hint.ticket_stages is not None and ticket_id in hint.ticket_stages:
-                    stage = hint.ticket_stages[ticket_id]
-                    if (
-                        ticket_id in pending.ticket_stages
-                        and pending.ticket_stages[ticket_id] != stage
-                    ):
-                        pending.conflicted_ticket_ids.add(ticket_id)
-                        pending.ticket_stages.pop(ticket_id)
-                    else:
-                        pending.ticket_stages[ticket_id] = stage
-                else:
-                    pending.conflicted_ticket_ids.add(ticket_id)
-                    pending.ticket_stages.pop(ticket_id, None)
             if pending.ticket_ids is None:
                 pending.ticket_stages.clear()
+                pending.conflicted_ticket_ids.clear()
+            else:
+                for ticket_id in hint.ticket_ids or ():
+                    if ticket_id in pending.conflicted_ticket_ids:
+                        continue
+                    if hint.ticket_stages is not None and ticket_id in hint.ticket_stages:
+                        stage = hint.ticket_stages[ticket_id]
+                        if (
+                            ticket_id in pending.ticket_stages
+                            and pending.ticket_stages[ticket_id] != stage
+                        ):
+                            pending.conflicted_ticket_ids.add(ticket_id)
+                            pending.ticket_stages.pop(ticket_id)
+                        else:
+                            pending.ticket_stages[ticket_id] = stage
+                    else:
+                        pending.conflicted_ticket_ids.add(ticket_id)
+                        pending.ticket_stages.pop(ticket_id, None)
             if self._thread is None:
                 self._start_thread()
 

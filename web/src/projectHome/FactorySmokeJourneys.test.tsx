@@ -1649,51 +1649,67 @@ it("board push resumes the 30-second poll after its acknowledgement is revoked",
   expect(boardReads() - before).toBe(7);
 });
 
-it("board push skips a hidden tab and reconciles once on return", async () => {
-  const { sockets, server, boardReads, client } = await mountPushBoard(true, true);
-  const visibility = vi.spyOn(document, "visibilityState", "get");
-  try {
-    const before = boardReads();
-    act(() => {
-      sockets[0].frame({
-        type: "board_ticket_changed",
-        project_id: PROJECT_ID,
-        tickets: [{ id: TICKET_ID, stage_id: "open" }],
+it.each(["before catch-up", "after catch-up"])(
+  "board push skips a hidden tab and reconciles on return (ack %s)",
+  async (acknowledgement) => {
+    const { sockets, server, boardReads, client } = await mountPushBoard(true, true);
+    const visibility = vi.spyOn(document, "visibilityState", "get");
+    try {
+      const before = boardReads();
+      act(() => {
+        sockets[0].frame({
+          type: "board_ticket_changed",
+          project_id: PROJECT_ID,
+          tickets: [{ id: TICKET_ID, stage_id: "open" }],
+        });
+        visibility.mockReturnValue("hidden");
+        document.dispatchEvent(new Event("visibilitychange"));
       });
-      visibility.mockReturnValue("hidden");
-      document.dispatchEvent(new Event("visibilitychange"));
-    });
-    server.ticket.title = "Changed while hidden";
-    act(() =>
-      sockets[0].frame({
-        type: "board_ticket_changed",
-        project_id: PROJECT_ID,
-        tickets: [{ id: TICKET_ID, stage_id: "open" }],
-      }),
-    );
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(300_000);
-    });
-    expect(boardReads()).toBe(before);
-    act(() => {
-      visibility.mockReturnValue("visible");
-      document.dispatchEvent(new Event("visibilitychange"));
-    });
-    await waitFor(() => expect(sockets).toHaveLength(2));
-    act(() => {
-      sockets[1].open();
-      sockets[1].frame({ type: "board_subscribed", project_id: PROJECT_ID, active: true });
-    });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2100);
-    });
-    await waitFor(() => expect(client.isFetching()).toBe(0));
-    await screen.findByText("Changed while hidden");
-    expect(boardReads() - before).toBe(7);
-  } finally {
-    visibility.mockRestore();
-  }
-});
+      server.ticket.title = "Changed while hidden";
+      act(() =>
+        sockets[0].frame({
+          type: "board_ticket_changed",
+          project_id: PROJECT_ID,
+          tickets: [{ id: TICKET_ID, stage_id: "open" }],
+        }),
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300_000);
+      });
+      expect(boardReads()).toBe(before);
+      act(() => {
+        visibility.mockReturnValue("visible");
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await waitFor(() => expect(sockets).toHaveLength(2));
+      act(() => {
+        sockets[1].open();
+        if (acknowledgement === "before catch-up")
+          sockets[1].frame({ type: "board_subscribed", project_id: PROJECT_ID, active: true });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2100);
+      });
+      await waitFor(() => expect(client.isFetching()).toBe(0));
+      await screen.findByText("Changed while hidden");
+      expect(boardReads() - before).toBe(7);
+      if (acknowledgement === "after catch-up") {
+        server.ticket.title = "Changed before subscription";
+        act(() =>
+          sockets[1].frame({ type: "board_subscribed", project_id: PROJECT_ID, active: true }),
+        );
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(2100);
+        });
+        await waitFor(() => expect(client.isFetching()).toBe(0));
+        await screen.findByText("Changed before subscription");
+        expect(boardReads() - before).toBe(14);
+      }
+    } finally {
+      visibility.mockRestore();
+    }
+  },
+);
 
 it("board push skips a hidden board view and reconciles once on return", async () => {
   const { sockets, boardReads, client } = await mountPushBoard(true, true);
