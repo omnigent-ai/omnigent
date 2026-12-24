@@ -38,6 +38,7 @@ class Feature(StrEnum):
     SANDBOX_PROFILES = "sandbox_profiles"
     DAYTONA_SNAPSHOT_REACTIVATION = "daytona_snapshot_reactivation"
     SESSION_ORCHESTRATION = "session_orchestration"
+    CHILD_QUESTIONS_TO_PARENT = "child_questions_to_parent"
     SCRIPTED_SESSIONS = "scripted_sessions"
     SIBLING_SESSIONS = "sibling_sessions"
     SIBLING_ROOM_PRECHECK = "sibling_room_precheck"
@@ -161,6 +162,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="runner",
         review_by_release="0.27.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.CHILD_QUESTIONS_TO_PARENT,
+        description="Offer informational child questions to their parent agent for 60 seconds",
+        owner="server",
+        review_by_release="0.34.0",
         frontend_visible=False,
     ),
     FeatureDefinition(
@@ -1103,6 +1111,13 @@ def _serving_feature_enabled(feature: Feature) -> bool:
     except Exception:
         _logger.warning("Couldn't read %s; treating it as off", feature.value, exc_info=True)
         return False
+
+
+def child_questions_to_parent_stamp() -> bool | None:
+    """The server's live child-question answer; absent outside a serving process."""
+    if _serving_feature_flags is None:
+        return None
+    return _serving_feature_enabled(Feature.CHILD_QUESTIONS_TO_PARENT)
 
 
 def kms_envelope_writes_enabled() -> bool:
