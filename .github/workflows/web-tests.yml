@@ -144,7 +144,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - name: Check out repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -213,8 +213,8 @@ jobs:
         run: |
           shopt -s nullglob
           blobs=(web/vitest-reports/blob-*.json)
-          if [[ ${#blobs[@]} -ne 4 ]]; then
-            echo "::error::Expected 4 coverage blobs, found ${#blobs[@]}; refusing to publish incomplete coverage."
+          if [[ ${#blobs[@]} -ne 8 ]]; then
+            echo "::error::Expected 8 coverage blobs, found ${#blobs[@]}; refusing to publish incomplete coverage."
             exit 1
           fi
 
