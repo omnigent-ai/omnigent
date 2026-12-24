@@ -75,12 +75,24 @@ async def monitored_loop(server):
     loop = asyncio.get_running_loop()
     recorder = GCRecorder()
     lag = []
+    previous_thread_cpu = time.thread_time()
+    previous_process_cpu = time.process_time()
 
     def tick(due):
-        nonlocal timer
+        nonlocal timer, previous_thread_cpu, previous_process_cpu
         now = time.monotonic()
+        thread_cpu = time.thread_time()
+        process_cpu = time.process_time()
         if now - due >= 0.001:
-            lag.append(("loop lag", due, now))
+            # High thread CPU means a busy loop; high process CPU alone points to other threads.
+            # Low CPU in both suggests the process was descheduled.
+            name = (
+                f"loop lag thread-cpu {(thread_cpu - previous_thread_cpu) * 1000:.1f} ms "
+                f"process-cpu {(process_cpu - previous_process_cpu) * 1000:.1f} ms"
+            )
+            lag.append((name, due, now))
+        previous_thread_cpu = thread_cpu
+        previous_process_cpu = process_cpu
         timer = loop.call_later(0.005, tick, now + 0.005)
 
     timer = loop.call_soon(tick, time.monotonic())

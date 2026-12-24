@@ -21,7 +21,9 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, workspace_scope
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
+from omnigent.debug_logging import debug_event
 from omnigent.entities import Conversation, Project
+from omnigent.factory.asks import Ask, is_merge_ask_for
 from omnigent.factory.assignees import Roles, project_roles
 from omnigent.factory.background import OwnedProjects, ResolveProjects, background_scope
 from omnigent.factory.project_settings import factory_settings
@@ -255,11 +257,12 @@ class BoardScan:
         self._owned_projects = owned_projects
         self._delivery = delivery
         self._clock = clock
+        runtime.backlog.enabled = self._open
         self._monotonic = monotonic
         self._holder = uuid.uuid4().hex
         self._next_at = 0.0
         self._project_after: tuple[int, str] | None = None
-        self._cycles: dict[tuple[int, str], tuple[str | None, str]] = {}
+        self._cycles: dict[tuple[int, str], tuple[str | None, str, set[str]]] = {}
         self._finished_after: dict[tuple[int, str], str | None] = {}
         self._github_transport = github_transport
         self._github_credential = github_credential or _public_credential
@@ -361,11 +364,16 @@ class BoardScan:
                         project_id,
                         type(exc).__name__,
                         exc_info=self._delivery is None,
+                        extra=debug_event("factory_stall_scan_deferred", project_id=project_id),
                     )
             if len(keys) <= 4:
                 self._project_after = None
         except (SQLAlchemyError, ValueError, EnvelopeCipherUnavailableError):
-            _logger.warning("Board stall scan unavailable", exc_info=True)
+            _logger.warning(
+                "Board stall scan unavailable",
+                exc_info=True,
+                extra=debug_event("factory_stall_scan_unavailable"),
+            )
 
     async def _project(
         self, workspace: int, project_id: str, deadline: float, budget: _ReminderBudget
@@ -400,7 +408,15 @@ class BoardScan:
             scan_stages = {stage.id: stage.name for stage in board if not stage.is_complete}
             finished_stages = [stage.id for stage in board if stage.is_complete]
             roles = await asyncio.to_thread(project_roles, self._runtime.identities, project)
-            after, ceiling = self._cycles.get((workspace, project_id), (None, ""))
+            after, ceiling, unseen_stalls = self._cycles.get(
+                (workspace, project_id), (None, "", None)
+            )
+            if unseen_stalls is None:
+                unseen_stalls = {
+                    key[2]
+                    for key in self._runtime.backlog.stalls
+                    if key[:2] == (workspace, project_id)
+                }
             sessions = _ScanSessions(self._runtime, project, roles, self._router, self._delivery)
             deferred = untriageable = unwritten_waits = 0
             invalid_waits = 0
@@ -493,6 +509,17 @@ class BoardScan:
                         and wait[1] <= self._clock()
                     )
                 ]
+                eligible = {
+                    ticket.id
+                    for ticket in candidates
+                    if not finished and parse_wait(ticket.labels) is None
+                }
+                for ticket in page.items:
+                    unseen_stalls.discard(ticket.id)
+                    if ticket.id not in eligible:
+                        self._runtime.backlog.observe(
+                            project_id, ticket.id, None, "", False, self._clock()
+                        )
                 activity = (
                     await asyncio.to_thread(
                         self._runtime.tickets.scan_ticket_activity,
@@ -646,6 +673,15 @@ class BoardScan:
                     minutes = triage_minutes if triage else rules.minutes_for(ticket.stage_id)
                     minutes = positive_minutes(minutes, rules.default_minutes)
                     age = self._clock() - genuine.created_at
+                    noted_at = self._runtime.backlog.observe(
+                        project_id,
+                        ticket.id,
+                        roles.sessions.get(assignee_role(ticket.labels)),
+                        reminder_key,
+                        not triage
+                        and age >= max(minutes * 60, UNTIMED_WAIT_QUIET_SECONDS if quiet else 0),
+                        self._clock(),
+                    )
                     if quiet and age < UNTIMED_WAIT_QUIET_SECONDS:
                         continue
                     # Which key the first reminder used says whether a live role got it.
@@ -663,7 +699,7 @@ class BoardScan:
                     # after that reminder, not after the genuine activity.
                     if reminded and (
                         first_reminder is None
-                        or self._clock() - first_reminder.created_at < minutes * 60
+                        or self._clock() < max(first_reminder.created_at, noted_at) + minutes * 60
                     ):
                         continue
                     if not await asyncio.to_thread(self._open) or self._monotonic() >= deadline:
@@ -679,11 +715,18 @@ class BoardScan:
                             continue
                         event_id = follow_up_id
                     else:
-                        target = await sessions.role(assignee_role(ticket.labels))
+                        assignee = assignee_role(ticket.labels)
+                        # An unaddressed digest can expire and block the first real wake.
+                        if (
+                            not triage
+                            and prose_wait is None
+                            and not roles.sessions.get(assignee)
+                            and not roles.sessions.get(roles.router or "")
+                        ):
+                            continue
+                        target = await sessions.role(assignee)
                         # The router's own reminder stays in its digest key: it heard already.
-                        reached_role = (
-                            target is not None and assignee_role(ticket.labels) != roles.router
-                        )
+                        reached_role = target is not None and assignee != roles.router
                         event_id = role_id if reached_role else digest_id
                         # Remote reminders need a frozen recipient before the outbox sends them.
                         if self._delivery is not None and target is None:
@@ -726,12 +769,18 @@ class BoardScan:
                     continue
                 after = page.next_cursor
                 if after is None:
+                    # A complete active-ticket traversal also proves cached deletions absent.
+                    for ticket_id in unseen_stalls:
+                        self._runtime.backlog.observe(
+                            project_id, ticket_id, None, "", False, self._clock()
+                        )
+                    unseen_stalls.clear()
                     self._cycles.pop((workspace, project_id), None)
                     break
-                self._cycles[(workspace, project_id)] = (after, ceiling)
+                self._cycles[(workspace, project_id)] = (after, ceiling, unseen_stalls)
             if not budget.remaining and active_attempted:
                 after = resume_after
-                self._cycles[(workspace, project_id)] = (after, ceiling)
+                self._cycles[(workspace, project_id)] = (after, ceiling, unseen_stalls)
             if budget.remaining and scan_stages:
                 # Merge reminders share the tick's ten-write budget with stall reminders.
                 await self._merge_wakes(
@@ -829,6 +878,7 @@ class BoardScan:
         now = self._monotonic()
         pending: dict[str, list[Ticket]] = {}
         reused: dict[str, list[Ticket]] = {}
+        ticket_links: dict[str, list[str]] = {}
 
         def read_at(url: str) -> float:
             return self._merge_read.get((credential, url), (float("-inf"), None))[0]
@@ -850,10 +900,16 @@ class BoardScan:
             except EnvelopeDecodeError:
                 _logger.warning("Board scan skipped unreadable links on T-%s", ticket.number)
                 continue
+            urls = [
+                url
+                for url, _ in linked_pull_requests(
+                    ((event.position, event.payload) for event in outputs), 20
+                )
+            ]
+            # A full output page cannot establish a bare number's repository.
+            ticket_links[ticket.id] = urls if len(outputs) < 20 else []
             due = []
-            for url, _ in linked_pull_requests(
-                ((event.position, event.payload) for event in outputs), 20
-            ):
+            for url in urls:
                 if (
                     not github_pr_status.is_github_pull_request(url)
                     or github_pr_status.is_settled(url)
@@ -947,6 +1003,9 @@ class BoardScan:
                     "still open on the ticket. This reminder doesn't move or accept the ticket.",
                     recipient=target,
                     remote=self._delivery is not None,
+                    clear_ask=lambda event, url=url, ticket_id=ticket.id: is_merge_ask_for(
+                        Ask.from_event(event), url, linked_urls=ticket_links[ticket_id]
+                    ),
                 )
                 budget.remaining -= 1
                 if (

@@ -1354,6 +1354,26 @@ def test_host_is_live_boundary_is_inclusive() -> None:
     assert host_is_live(just_past, now=now) is False
 
 
+def test_host_is_live_uses_a_given_window() -> None:
+    """A deployment's own window replaces ``HOST_LIVENESS_TTL_S``, boundary included."""
+    now = now_epoch()
+
+    def seen(age_s: int) -> Host:
+        return Host(
+            host_id="85816a8fc5fccd5874bf61da46a4c0ef",
+            name="laptop",
+            user_id="a@example.com",
+            status="online",
+            created_at=now,
+            updated_at=now - age_s,
+        )
+
+    assert host_is_live(seen(120), now=now) is False
+    assert host_is_live(seen(180), now=now, ttl_s=180) is True
+    assert host_is_live(seen(181), now=now, ttl_s=180) is False
+    assert host_is_live(seen(HOST_LIVENESS_TTL_S), now=now, ttl_s=None) is True
+
+
 def test_list_hosts_filters_by_owner(
     host_store: HostStore,
 ) -> None:

@@ -2,27 +2,37 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import io
 import json
 import re
+import threading
 from typing import Any
 
+import httpx
 import pytest
+from PIL import Image
 
 from omnigent.factory import files
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.tools import FILE_VIEW_MAX_CHARS
+from omnigent.planes import image_admission
+from omnigent.runtime.content_resolver import IMAGE_UNCOMPRESSED_UPLOAD_BYTES
+from omnigent.runtime.mcp_tool_result import mcp_response_from_tool_result
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.polling import poll_until_async
 from tests.server.routes.test_factory_identity_sessions import (
     HEADERS,
     _agent_in,
     _project_with_identity,
     client_for,  # noqa: F401
 )
-from tests.server.routes.test_factory_routes import BOB, _share
+from tests.server.routes.test_factory_routes import BOB, _project, _share
 from tests.server.test_factory_tools import _as, _call, _rpc, _session_of, _with_tools
 
 pytestmark = pytest.mark.asyncio
@@ -257,8 +267,14 @@ async def test_file_view_pages_long_text_and_leaves_other_files_unread(
         return original_get(store, key)
 
     monkeypatch.setattr(LocalArtifactStore, "get", recorded_get)
-    failed, first = await _call(client, agent, "file_view", parse_json=False, file_id=saved["id"])
-    assert not failed and f'"next_offset": {FILE_VIEW_MAX_CHARS}' in first, first[:300]
+    page = await _rpc(
+        client, agent, "tools/call", {"name": "file_view", "arguments": {"file_id": saved["id"]}}
+    )
+    assert page.status_code == 200
+    # Ordinary text retains its single buffered response and Content-Length.
+    assert "content-length" in page.headers
+    first = page.json()["result"]["content"][0]["text"]
+    assert f'"next_offset": {FILE_VIEW_MAX_CHARS}' in first, first[:300]
     assert _fenced(first).split("\n\n", 1)[1] == "a" * FILE_VIEW_MAX_CHARS
     failed, rest = await _call(
         client,
@@ -270,18 +286,184 @@ async def test_file_view_pages_long_text_and_leaves_other_files_unread(
     )
     assert not failed and _fenced(rest).endswith("\n\ntail"), rest[-300:]
     assert json.loads(_fenced(rest).split("\n\n", 1)[0])["next_offset"] is None
-    image = await client.post(
+    binary = await client.post(
         f"/v1/projects/{project_id}/files",
-        files={"file": ("shot.png", b"\x89PNG\r\n\x1a\n", "image/png")},
+        files={"file": ("report.pdf", b"%PDF-1.4\n", "application/pdf")},
         headers=HEADERS,
     )
-    assert image.status_code == 201, image.text
+    assert binary.status_code == 201, binary.text
     failed, viewed = await _call(
-        client, agent, "file_view", parse_json=False, file_id=image.json()["id"]
+        client, agent, "file_view", parse_json=False, file_id=binary.json()["id"]
     )
     assert not failed and '"text": null' in _fenced(viewed), viewed
+    assert "Other binaries" in viewed and "5 MB" in viewed
     assert saved["id"] in read_keys
-    assert image.json()["id"] not in read_keys
+    assert binary.json()["id"] not in read_keys
+
+
+async def test_file_view_carries_images_through_the_native_mcp_transport(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Near-limit images reach HTTP clients without a whole-payload loop encode."""
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id = await _project(client, db_uri)
+    agent = _agent_in(db_uri, project_id)
+    buffer = io.BytesIO()
+    Image.new("RGB", (1280, 1360)).save(buffer, format="PNG", compress_level=0)
+    image_bytes = buffer.getvalue()
+    assert (
+        0.99 * IMAGE_UNCOMPRESSED_UPLOAD_BYTES
+        < len(image_bytes)
+        <= IMAGE_UNCOMPRESSED_UPLOAD_BYTES
+    )
+    uploaded = await client.post(
+        f"/v1/projects/{project_id}/files",
+        files={"file": ("capture.png", image_bytes, "image/png")},
+        headers=HEADERS,
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    file_id = uploaded.json()["id"]
+    read_keys: list[str] = []
+    original_get = LocalArtifactStore.get
+
+    def recorded_get(store: LocalArtifactStore, key: str) -> bytes:
+        read_keys.append(key)
+        return original_get(store, key)
+
+    monkeypatch.setattr(LocalArtifactStore, "get", recorded_get)
+    encoded_strings: list[tuple[int, int]] = []
+    original_escape = json.encoder.encode_basestring_ascii
+
+    def escape(text: str) -> str:
+        encoded_strings.append((threading.get_ident(), len(text)))
+        return original_escape(text)
+
+    monkeypatch.setattr(json.encoder, "encode_basestring_ascii", escape)
+    body_sizes: list[int] = []
+    finished = asyncio.Event()
+    app = client._transport.app
+
+    async def observe(scope: Any, receive: Any, send: Any) -> None:
+        async def record(message: Any) -> None:
+            if message["type"] == "http.response.body":
+                body_sizes.append(len(message.get("body", b"")))
+                if not message.get("more_body", False):
+                    finished.set()
+            await send(message)
+
+        await app(scope, receive, record)
+
+    async def probe() -> int:
+        completed = 0
+        while not finished.is_set():
+            health = await client.get("/health")
+            assert health.status_code == 200
+            if not finished.is_set():
+                completed += 1
+            await asyncio.sleep(0)
+        return completed
+
+    # Hold every permit of the session-upload gate, without replacing either helper.
+    # Isolate the lazy gate's loop binding from other tests.
+    monkeypatch.setattr(image_admission, "_image_compression_gate", None)
+    gate = image_admission.image_admission_gate()
+    permits = 0
+    while not gate.locked():
+        await gate.acquire()
+        permits += 1
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=observe),
+            base_url="http://test",
+            headers={"Accept-Encoding": "identity"},
+        ) as observed,
+        asyncio.TaskGroup() as tasks,
+    ):
+        try:
+            responsiveness = tasks.create_task(probe())
+            await asyncio.sleep(0)
+            pending = tasks.create_task(
+                _rpc(
+                    observed,
+                    agent,
+                    "tools/call",
+                    {"name": "file_view", "arguments": {"file_id": file_id}},
+                )
+            )
+            await poll_until_async(lambda: bool(gate._waiters))
+            assert not pending.done()
+            assert file_id not in read_keys
+        finally:
+            for _ in range(permits):
+                gate.release()
+        http_response = await asyncio.wait_for(pending, timeout=30)
+        assert await asyncio.wait_for(responsiveness, timeout=10) > 0
+    assert http_response.status_code == 200
+    result = http_response.json()["result"]
+    assert result["isError"] is False
+    envelope = json.loads(result["content"][0]["text"])
+    response = mcp_response_from_tool_result(envelope)
+    assert response["isError"] is False
+    blocks = response["content"]
+    assert isinstance(blocks, list)
+    metadata, image = blocks
+    assert json.loads(_fenced(metadata["text"]))["file"]["id"] == file_id
+    assert image == {
+        "type": "image",
+        "mimeType": "image/png",
+        "data": base64.b64encode(image_bytes).decode("ascii"),
+    }
+    # Observe the actual JSON encoder and ASGI wire, rather than a tool method.
+    assert encoded_strings
+    assert max(size for _, size in encoded_strings) <= 65_536
+    assert len(body_sizes) > 100 and max(body_sizes) <= 100_000
+    assert file_id in read_keys
+
+    other_project = await _project(client, db_uri)
+    other_agent = _agent_in(db_uri, other_project)
+    failed, refused = await _call(
+        client, other_agent, "file_view", file_id=file_id, parse_json=False
+    )
+    assert failed and "not found" in refused, refused
+
+
+async def test_file_view_omits_oversized_and_invalid_images(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    """Oversized metadata skips the blob; invalid bytes never become model images."""
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = _agent_in(db_uri, project_id)
+    factory = client._transport.app.state.factory
+    large = factory.file_store.create(
+        "large.txt",
+        bytes=IMAGE_UNCOMPRESSED_UPLOAD_BYTES + 1,
+        content_type="image/png",
+        session_id=files.files_scope(project_id),
+    )
+
+    # No blob exists: reading this file would fail instead of returning its metadata.
+    failed, viewed = await _call(client, agent, "file_view", parse_json=False, file_id=large.id)
+    assert not failed, viewed
+    found = json.loads(_fenced(viewed))
+    assert found["text"] is None and "5 MB" in found["note"]
+    invalid = await client.post(
+        f"/v1/projects/{project_id}/files",
+        files={"file": ("invalid.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 32, "image/png")},
+        headers=HEADERS,
+    )
+    assert invalid.status_code == 201, invalid.text
+    failed, viewed = await _call(
+        client, agent, "file_view", parse_json=False, file_id=invalid.json()["id"]
+    )
+    assert not failed, viewed
+    found = json.loads(_fenced(viewed))
+    assert found["text"] is None and "invalid images" in found["note"]
 
 
 async def test_agents_file_artifacts_in_folders_and_answer_file_comments(
