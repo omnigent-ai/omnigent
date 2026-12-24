@@ -6007,6 +6007,7 @@ async def _auto_create_codex_terminal(
     # Whether this launch already listed its profile's models, and the result, for the builder.
     _profile_listing_attempted = False
     _profile_listing_raised = False
+    _profile_listed_empty = False
     _launch_models = None
     if codex_binding is None and (
         launch_config.model_override
@@ -6033,6 +6034,10 @@ async def _auto_create_codex_terminal(
             _launch_models = await codex_launch_models(
                 codex_path=_codex_cli_path, launch=_catalog_launch
             )
+            # An authoritative empty profile list reads as no list for the pick checks.
+            _profile_listed_empty = _launch_models is not None and not _launch_models.rows
+            if _profile_listed_empty:
+                _launch_models = None
             _profile_listing_attempted = (
                 _catalog_launch is not None and _catalog_launch.profile is not None
             )
@@ -6057,6 +6062,9 @@ async def _auto_create_codex_terminal(
                 _launch_models = await codex_launch_models(
                     codex_path=_codex_cli_path, launch=_catalog_launch, reload=True
                 )
+                _profile_listed_empty = _launch_models is not None and not _launch_models.rows
+                if _profile_listed_empty:
+                    _launch_models = None
                 if _launch_models is not None:
                     reachable = codex_reachable_model_slug(pick, _launch_models.rows)
             if _launch_models is None or (reachable is None and _launch_models.cached_fallback):
@@ -6468,10 +6476,11 @@ async def _auto_create_codex_terminal(
     # The builder takes its profile's ids without listing the workspace again: reuse
     # the override path's listing when it ran, else read the shared store.
     _servable_models: tuple[str, ...] | None = None
-    # A failed override-path listing leaves the builder to list live, as before.
+    # Only a listing that answered may decide the builder's ids: an unsuccessful one
+    # leaves the builder to list live, so its provider-state fallback still applies.
     if _codex_launch.profile is not None and not _profile_listing_raised:
         if _profile_listing_attempted and _launch_models is None:
-            _servable_models = ()
+            _servable_models = () if _profile_listed_empty else None
         elif (
             _profile_listing_attempted and _launch_models is not None and not _launch_models.stale
         ):

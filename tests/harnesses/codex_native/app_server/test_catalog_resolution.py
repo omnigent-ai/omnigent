@@ -226,8 +226,9 @@ async def test_empty_listing_replaces_a_stale_entry_so_later_launches_stop_relis
             model_catalog_store.read_catalog(_PROFILE_STORE_HARNESS, _profile_fingerprint()) == []
         )
     )
-    assert await _launch_models() is None
-    assert await _launch_models() is None
+    for _ in range(2):
+        launched = await _launch_models()
+        assert launched is not None and launched.rows == []
     assert len(workspace.requests) == 1
 
 
@@ -336,9 +337,7 @@ _GPT_6_1_FIRST_ROWS = [
             False,
             id="live",
         ),
-        pytest.param(
-            (), ["system.ai.gpt-5-6-sol"], None, [], False, id="empty-live-ignores-cache"
-        ),
+        pytest.param((), ["system.ai.gpt-5-6-sol"], [], [], False, id="empty-live-ignores-cache"),
         pytest.param(
             None,
             ["system.ai.gpt-5-6-sol", "system.ai.gpt-6-1-sol"],

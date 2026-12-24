@@ -1372,6 +1372,9 @@ async def test_back_to_back_profile_launches_without_an_override_list_the_worksp
         ("system.ai.gpt-6-2-sol",),
         ("system.ai.gpt-6-2-sol",),
     ]
+    # The real builder pins the workspace's newest servable model on each launch.
+    for server in harness.servers:
+        assert 'model="system.ai.gpt-6-2-sol"' in server.config_overrides
 
 
 @pytest.mark.asyncio
@@ -1392,7 +1395,14 @@ async def test_fresh_stored_profile_list_is_confirmed_once_before_retiring_a_pic
 ) -> None:
     """A fresh stored list that lacks the pick is re-listed once before the pick is retired."""
     harness = codex_launch_harness
-    harness.routing["databricks_profile"] = True
+    assert isinstance(harness.agent_spec, AgentSpec)
+    harness.agent_spec.executor.config["profile"] = "session-provider"
+    harness.use_real_launch_building(monkeypatch)
+    monkeypatch.setattr(
+        codex_app,
+        "build_codex_remote_args",
+        lambda **_kwargs: ["--remote", "ws://runner.test"],
+    )
     pick = "system.ai.gpt-6-2-sol"
     harness.snapshot["model_override"] = pick
     model_catalog_store.write_catalog(
@@ -1424,6 +1434,9 @@ async def test_fresh_stored_profile_list_is_confirmed_once_before_retiring_a_pic
 
     assert len(requests) == 1
     assert harness.builds[0]["model"] == (pick if kept else "system.ai.gpt-5-5")
+    assert (
+        f'model="{pick if kept else "system.ai.gpt-5-5"}"' in harness.servers[0].config_overrides
+    )
     if kept:
         assert harness.resets == []
         assert harness.notices == []
@@ -1451,3 +1464,62 @@ async def test_builder_lists_live_when_the_override_path_listing_raises(
     await harness.launch()
 
     assert harness.builds[0]["servable_models"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("served", "expected_servable", "expected_stored"),
+    [
+        pytest.param(None, None, "kept", id="confirmation-failed-builder-lists-live"),
+        pytest.param((), (), [], id="confirmation-empty-pins-default"),
+    ],
+)
+async def test_unconfirmed_stored_list_hands_the_builder_no_ids(
+    served: tuple[str, ...] | None,
+    expected_servable: tuple[str, ...] | None,
+    expected_stored: list[dict[str, object]] | str,
+    codex_launch_harness: _LaunchHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pick the stored list lacks is confirmed live; only a listing that answered decides ids."""
+    harness = codex_launch_harness
+    harness.routing["databricks_profile"] = True
+    pick = "system.ai.gpt-6-2-sol"
+    harness.snapshot["model_override"] = pick
+    fingerprint = model_catalog_store.fingerprint_of(
+        "session-provider", "https://workspace.example.com"
+    )
+    stored = [{"id": "system.ai.gpt-5-5", "model": "system.ai.gpt-5-5", "isDefault": True}]
+    model_catalog_store.write_catalog("codex-native-databricks-profile", fingerprint, stored)
+    requests: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if served is None:
+            return httpx.Response(500, json={"error_code": "INTERNAL_ERROR"})
+        services = [
+            {"name": f"model-services/{model}", "supported_api_types": ["codex/v1/responses"]}
+            for model in served
+        ]
+        return httpx.Response(200, json={"model_services": services})
+
+    transport = httpx.MockTransport(answer)
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kwargs: real_client(**{**kwargs, "transport": transport})
+    )
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_codex_models",
+        _REAL_DISCOVER_CODEX_MODELS,
+    )
+
+    await harness.launch()
+
+    assert len(requests) == 1
+    assert harness.builds[0]["servable_models"] == expected_servable
+    expected = stored if expected_stored == "kept" else expected_stored
+    assert (
+        model_catalog_store.read_catalog("codex-native-databricks-profile", fingerprint)
+        == expected
+    )
+    assert harness.resets == []

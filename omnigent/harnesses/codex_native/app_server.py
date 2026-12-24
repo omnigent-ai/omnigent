@@ -2490,16 +2490,14 @@ async def codex_launch_models(
     :param codex_path: Optional Codex executable override.
     :param launch: An already-resolved ``model=None`` launch shape.
     :param reload: Await a fresh list instead of reading the store.
-    :returns: The shape's models, or ``None`` when the list is unknown
-        (it failed or came back empty).
+    :returns: The shape's models, or ``None`` when the list is unknown. A
+        profile whose workspace answered with no models returns empty rows.
     """
     if launch.profile is not None:
         host = await asyncio.to_thread(_profile_gateway_host, launch.profile)
         if host is None:
             return None
-        models = await _profile_codex_launch_models(launch.profile, host, reload=reload)
-        # A workspace that serves nothing reads as no list, as it did before.
-        return models if models is not None and models.rows else None
+        return await _profile_codex_launch_models(launch.profile, host, reload=reload)
     if reload:
         fresh = await codex_reprobed_launch_catalog(codex_path=codex_path, launch=launch)
         return CodexLaunchModels(rows=fresh, stale=False) if fresh else None
@@ -2599,8 +2597,9 @@ async def codex_profile_servable_models(profile: str) -> tuple[str, ...] | None:
     not listed again in the same launch.
 
     :param profile: ``~/.databrickscfg`` profile name, e.g. ``"oss"``.
-    :returns: Servable ids in launch preference order, or ``None`` when the
-        profile resolves no workspace host.
+    :returns: Servable ids in launch preference order; ``()`` when the workspace
+        answered with none; ``None`` when no listing could be read or the profile
+        resolves no workspace host.
     """
     from omnigent.models import model_catalog_store
 
@@ -2619,7 +2618,9 @@ async def codex_profile_servable_models(profile: str) -> tuple[str, ...] | None:
             return tuple(str(row["id"]) for row in stored or [])
     else:
         models = await _profile_codex_launch_models(profile, host, reload=False)
-    return tuple(str(row["id"]) for row in models.rows) if models is not None else ()
+    if models is None:
+        return None
+    return tuple(str(row["id"]) for row in models.rows)
 
 
 def _profile_model_rows(model_ids: tuple[str, ...]) -> list[_JsonObject]:
