@@ -3220,7 +3220,10 @@ class TerminalInstance:
                     self.session_key,
                     exc,
                 )
-                if exc.errno == errno.EAGAIN and self._liveness_refused_since is None:
+                # Only an unbroken run of process-slot refusals counts; other errors restart it.
+                if exc.errno != errno.EAGAIN:
+                    self._liveness_refused_since = None
+                elif self._liveness_refused_since is None:
                     self._liveness_refused_since = time.monotonic()
                 return self.running
             self.running = False

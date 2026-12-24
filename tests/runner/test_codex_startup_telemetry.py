@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -22,6 +24,7 @@ from omnigent.harnesses.codex_native.bridge import (
     read_bridge_state,
     write_bridge_startup_error,
 )
+from omnigent.inner import terminal as terminal_module
 from omnigent.inner.terminal import TerminalInstance
 from omnigent.process_logging import RedactingLogFormatter
 from omnigent.runner.native import orchestration
@@ -389,9 +392,25 @@ async def test_starting_pane_the_host_refuses_to_probe_fails_with_its_limit(
         running=True,
     )
     limit = orchestration._CODEX_STARTUP_LIVENESS_REFUSED_LIMIT_S
-    refused_seconds = limit if refused_for_limit else limit - 1
-    monkeypatch.setattr(terminal, "is_alive", AsyncMock(return_value=True))
-    monkeypatch.setattr(terminal, "liveness_refused_seconds", lambda: refused_seconds)
+    # The clock reads 0 at the first refused probe and moves this far past it from the next one.
+    later = limit if refused_for_limit else limit - 1
+    now = 0.0
+    refused_probes = 0
+
+    async def refuse_probe(*_args: object, **_kwargs: object) -> object:
+        nonlocal now, refused_probes
+        refused_probes += 1
+        if refused_probes > 1:
+            now = later
+        raise BlockingIOError(errno.EAGAIN, "resource temporarily unavailable")
+
+    monkeypatch.setattr(terminal_module.asyncio, "create_subprocess_exec", refuse_probe)
+    # Replace the module's clock, not time.monotonic itself, so the event loop keeps real time.
+    monkeypatch.setattr(
+        terminal_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: now, time=time.time, sleep=time.sleep),
+    )
 
     async def thread_never_starts(*_args: object, **_kwargs: object) -> str:
         await asyncio.Future()
