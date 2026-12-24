@@ -1232,22 +1232,49 @@ async def test_a_policy_added_while_a_pi_ask_edit_waits_applies_to_it(
 
 
 @pytest.mark.parametrize("tool_name", ["sys_scheduled_task_list", "sys_scheduled_task_delete"])
+@pytest.mark.parametrize("factory_on", [True, False], ids=["ordinary", "factory-off"])
 async def test_schedule_read_and_removal_do_not_require_new_approval(
     client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
     tool_name: str,
+    factory_on: bool,
 ) -> None:
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from tests._helpers.statements import recorded_statements
+
     agent = await create_test_agent(client)
     session_id = await _create_session(client, agent["id"])
-    # A regression that gates these tools would park the request; fail fast instead.
-    response = await asyncio.wait_for(
-        client.post(
-            f"/v1/sessions/{session_id}/policies/evaluate",
-            json=_tool_call_request(tool_name),
-        ),
-        timeout=5,
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory" if factory_on else "-factory"}
     )
+    if not factory_on:
+        SqlAlchemyConversationStore(db_uri).set_labels(
+            session_id, {PROJECT_IDENTITY_LABEL_KEY: "role_example"}
+        )
+    # Warm the same policy/spec caches as an ordinary call on the main branch.
+    await client.post(
+        f"/v1/sessions/{session_id}/policies/evaluate", json=_tool_call_request("Read")
+    )
+    with recorded_statements(db_uri) as baseline:
+        await client.post(
+            f"/v1/sessions/{session_id}/policies/evaluate", json=_tool_call_request("Read")
+        )
+    # A regression that gates these tools would park the request; fail fast instead.
+    with recorded_statements(db_uri) as statements:
+        response = await asyncio.wait_for(
+            client.post(
+                f"/v1/sessions/{session_id}/policies/evaluate",
+                json=_tool_call_request(tool_name),
+            ),
+            timeout=5,
+        )
     assert response.status_code == 200, response.text
     assert response.json()["result"] == "POLICY_ACTION_ALLOW"
+    queries = [sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]
+    baseline_queries = [sql for sql in baseline if not sql.lstrip().upper().startswith("PRAGMA")]
+    assert len(queries) == len(baseline_queries), [sql.splitlines()[0] for sql in queries]
 
 
 async def test_tool_call_ask_holds_gate_and_returns_allow_on_accept(

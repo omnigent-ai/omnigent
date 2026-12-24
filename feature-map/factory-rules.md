@@ -43,11 +43,13 @@ Only project owners can edit **Approvals**.
   Agent & model, Team shows the assigned agent (or Project default) and its
   effective harness separately, plus the permission mode when available.
   The owner's Agent picker also edits the harness; only the owner can change
-  the permission mode. Picking another agent adjusts the harness and replaces
-  incompatible explicit modes with the most careful supported mode. The owner
+  the permission mode. Picking an agent with a different effective harness resets
+  Model, Effort and Permission mode to Project default, or to a supported mode
+  when that harness requires an explicit choice. Plan → Codex resets to Project
+  default. Picking another agent on the same harness preserves these values. The owner
   can inherit the default or remove an unsupported mode with
-  **Remove permission_mode**. Picking the project's agent default preserves a
-  compatible explicit role mode. Placement repair clears a stale harness
+  **Remove permission_mode**. Picking the project's agent default preserves an
+  explicit role mode when the effective harness stays the same. Placement repair clears a stale harness
   override or pins the replacement agent's native harness when a different
   concrete project harness would take over. It preserves compatible owner
   modes and rejects an incompatible mode without changing the saved role.
@@ -83,21 +85,26 @@ Only project owners can edit **Approvals**.
   Config hosts the existing Stages, project settings and dedicated Mandate
   dialogs. The header also opens the Mandate dialog.
 - In **Config → Approvals**, choose **Add approval** or **Edit** on a saved rule.
-  Name the approval. Use **+ Add** in **Conditions** to select one or more kinds, a requester
+  Name the approval. Use **+ Add** in **Conditions** to select one or more kinds, active stages, a requester
   and label filters. Match a label by name or include its exact value. Suggestions
-  come from recent tickets. Older servers offer **Risk** in place of **Labels**.
+  come from recent tickets. Without label-filter support, **Risk** replaces **Labels**.
+  On older servers returning format-2 work rules, approvals and ticket kinds are read-only.
+  Their saved Optional and Paused states remain visible; update the server to edit them.
   Sign-offs, `needs-human` and `waiting` are reserved.
   A ticket must meet every filter in a group, with any
-  selected kind. **+ Add OR group** adds another way to match. No filters
+  selected kind and any selected stage. Empty stage selections match any stage.
+  A stage an approval uses cannot be removed or made an end stage until the owner
+  clears its approval references. **+ Add OR group** adds another way to match. No filters
   means all tickets. Choose whether to ask before starting or before completing.
-  Existing optional rules stay optional until you choose a timing. **Save** writes one change and
-  **Cancel** discards it. **Delete** requires confirmation and retains history.
+  With stages selected, **Ask before starting** means when entering that stage, before
+  work there starts; **Ask before completing** means before leaving that stage.
+  Every format-3 approval is active. Optional, Paused and **Save and activate** are gone from editing.
+  **Save** writes one change and **Cancel** discards it. **Delete** requires confirmation and retains history.
   Owners can preview the software development template when no approvals are configured.
   Select approvals to see which ticket kinds **Apply template** will create. Existing
-  kinds and their instructions are preserved. Previously paused approvals stay paused
-  until the owner explicitly chooses **Save and activate**.
+  kinds and their instructions are preserved.
 - **Approvals** on a ticket shows applicable rules and recorded decisions.
-  Conditions follow current ticket labels. A filter never changes who can edit
+  Conditions follow the current ticket stage and labels. A filter never changes who can edit
   a label. If edits make a rule stop matching, its decision stays recorded and
   applies again when the ticket matches, unless the decision is withdrawn or reset.
   With built-in sharing, owners select **Approvers** by role or named Editor or Manager.
