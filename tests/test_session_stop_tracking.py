@@ -15,6 +15,7 @@ from omnigent.host.session_stop_tracking import SessionStopTracking
 def test_stop_evidence_survives_exit_and_replacement(intentional: bool) -> None:
     tracking = SessionStopTracking()
     tracking.started("session", "first")
+    assert not tracking.has_confirmed_exit("session", "first")
     assert tracking.status("session", "first") == "running"
     assert tracking.status("other", "first") == "unknown"
     assert tracking.status("session", "unseen") == "unknown"
@@ -24,27 +25,50 @@ def test_stop_evidence_survives_exit_and_replacement(intentional: bool) -> None:
         assert tracking.status("session", "first") == "teardown_in_progress"
     tracking.completed("session", "first")
     assert tracking.status("session", "first") == "stopped"
+    assert tracking.has_confirmed_exit("session", "first")
     if intentional:
         assert tracking.status("session", "replacement") == "running"
     tracking.completed("session", "never-started")
     assert tracking.status("session", "never-started") == "unknown"
+    assert not tracking.has_confirmed_exit("session", "never-started")
+    tracking.started("session", "first")
+    assert not tracking.has_confirmed_exit("session", "first")
+    assert tracking.status("session", "first") == "running"
 
 
 def test_completed_evidence_expires_and_evicts_by_count() -> None:
+    from omnigent.host.connect import HostProcess
+
     now = [0.0]
     tracking = SessionStopTracking(timer=lambda: now[0])
+    host = HostProcess.__new__(HostProcess)
+    host._session_stops = tracking
+    host._runners = {}
+    host._pending_runner_launches = {}
+    host._runner_stop_tasks = set()
     for index in range(1025):
         runner = str(index)
         tracking.started("session", runner)
         tracking.completed("session", runner)
     assert tracking.status("session", "0") == "unknown"
+    assert host._session_stop_status("session", "0") == "unknown"
     assert tracking.status("session", "1") == "stopped"
     now[0] = 3601
     assert tracking.status("session", "1") == "unknown"
+    assert host._session_stop_status("other", "1") == "unknown"
+    assert host._session_stop_status("session", "1") == "stopped"
+    assert not tracking.runner_may_be_running("1")
+    host._pending_runner_launches["1"] = set()
+    assert host._session_stop_status("session", "1") == "unknown"
+    host._pending_runner_launches.clear()
     tracking.started("session", "current")
     tracking.stopping("session", "current")
     now[0] += 3601
     assert tracking.status("session", "current") == "teardown_in_progress"
+    assert tracking.runner_may_be_running("current")
+    assert host._session_stop_status("other", "current") == "unknown"
+    host._session_stops = SessionStopTracking(timer=lambda: now[0])
+    assert host._session_stop_status("session", "1") == "unknown"
 
 
 @pytest.mark.asyncio
@@ -72,7 +96,7 @@ async def test_cancelled_request_retains_stop_completion() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("raises", [True, False], ids=["exception", "unconfirmed"])
-async def test_failed_teardown_clears_active_entry_without_stop_evidence(raises: bool) -> None:
+async def test_failed_teardown_retains_uncertainty_without_stop_evidence(raises: bool) -> None:
     tracking = SessionStopTracking()
     tracking.started("session", "runner")
     tracking.stopping("session", "runner")
@@ -89,14 +113,15 @@ async def test_failed_teardown_clears_active_entry_without_stop_evidence(raises:
     else:
         assert not await tracking.finish("session", "runner", teardown(), confirmed=bool)
     assert tracking.status("session", "runner") == "unknown"
+    assert tracking.runner_may_be_running("runner")
     assert tracking.status("session", "replacement") == "running"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop_kind", ["ordinary", "superseded"])
-@pytest.mark.parametrize("timed_out", [False, True], ids=["reaped", "timeout"])
+@pytest.mark.parametrize("stop_kind", ["ordinary", "superseded", "abandoned"])
+@pytest.mark.parametrize("outcome", ["reaped", "timeout", "error"])
 async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, stop_kind: str, timed_out: bool
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, stop_kind: str, outcome: str
 ) -> None:
     import asyncio
 
@@ -113,34 +138,46 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
     def terminate() -> None:
         loop.call_soon_threadsafe(entered.set)
         assert release.wait(timeout=10)
+        if outcome == "error":
+            raise OSError("runner termination failed")
 
     process = Mock(spec=subprocess.Popen)
+    process.pid = 12345
     process.poll.return_value = None
     process.terminate.side_effect = terminate
     process.wait.side_effect = [
         subprocess.TimeoutExpired(cmd="runner stop", timeout=5.0),
-        subprocess.TimeoutExpired(cmd="runner stop", timeout=5.0) if timed_out else 0,
+        subprocess.TimeoutExpired(cmd="runner stop", timeout=5.0) if outcome == "timeout" else 0,
     ]
     handle = _RunnerHandle(process, tmp_path / "runner.log", session_id="session")
     host = HostProcess.__new__(HostProcess)
-    host._runners = {"runner": handle}
+    host._runners = {} if stop_kind == "abandoned" else {"runner": handle}
     host._session_stops = SessionStopTracking()
-    host._session_stops.started("session", "runner")
+    if stop_kind != "abandoned":
+        host._session_stops.started("session", "runner")
     host._maintenance_janitor = None
     host._chrome_browser = None
     host._runner_stop_tasks = set()
     host._pending_runner_launches = {}
+    if stop_kind != "abandoned":
+        assert host._session_stop_status("other", "runner") == "unknown"
 
     with caplog.at_level(logging.INFO, logger="omnigent.host.connect"):
         if stop_kind == "ordinary":
             task = asyncio.create_task(
                 host._handle_stop(HostStopRunnerFrame(request_id="stop", runner_id="runner"))
             )
-        else:
+        elif stop_kind == "superseded":
             handle.stop_requested = handle.stop_in_progress = True
             host._session_stops.stopping("session", "runner")
             host._spawn_superseded_stop("runner", handle, "session")
             task = next(iter(host._runner_stop_tasks))
+        else:
+            spawn = loop.create_future()
+            spawn.set_result((process, tmp_path / "runner.log"))
+            task = asyncio.create_task(host._stop_abandoned_spawn(spawn, "session", "runner"))
+            host._runner_stop_tasks.add(task)
+            task.add_done_callback(host._runner_stop_tasks.discard)
         try:
             await asyncio.wait_for(entered.wait(), timeout=5)
             status = await host._handle_runner_status(
@@ -149,16 +186,34 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
             assert status.status == "unknown"
             assert "runner" not in host._alive_runner_ids()
             assert host._session_stops.status("session", "runner") == "teardown_in_progress"
+            assert host._session_stop_status("session", "runner") == "teardown_in_progress"
+            if stop_kind != "ordinary":
+                assert host._session_stop_status("other", "absent") == "unknown"
         finally:
             release.set()
-            result = await task
-    if stop_kind == "ordinary":
+            if stop_kind == "ordinary" and outcome == "error":
+                with pytest.raises(OSError, match="runner termination failed"):
+                    await task
+                result = None
+            else:
+                result = await task
+    if stop_kind == "ordinary" and outcome != "error":
         assert result == HostStopRunnerResultFrame(request_id="stop", status="stopped")
-    else:
-        assert "Stopped superseded runner runner for session session" in caplog.text
+    elif stop_kind == "superseded":
+        assert result is None
+        expected_log = (
+            "Failed to stop superseded runner runner for session session"
+            if outcome == "error"
+            else "Stopped superseded runner runner for session session"
+        )
+        assert expected_log in caplog.text
 
     assert "runner" not in host._runners
+    assert not host._runner_stop_tasks
     assert not handle.stop_in_progress
     assert host._session_stops.status("session", "runner") == (
-        "unknown" if timed_out else "stopped"
+        "stopped" if outcome == "reaped" else "unknown"
+    )
+    assert host._session_stop_status("session", "runner") == (
+        "stopped" if outcome == "reaped" else "unknown"
     )

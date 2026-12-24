@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from time import monotonic
 
-from cachetools import TTLCache
+from cachetools import LRUCache, TTLCache
 
 from omnigent.inner._subprocess_lifecycle import await_joined
 
@@ -15,14 +15,18 @@ class SessionStopTracking:
 
     def __init__(self, *, timer: Callable[[], float] = monotonic) -> None:
         self._active: dict[tuple[str, str], str] = {}
+        self._active_sessions_by_runner: dict[str, set[str]] = {}
         self._stopped: TTLCache[tuple[str, str], bool] = TTLCache(
             maxsize=1024, ttl=3600, timer=timer
         )
+        self._confirmed_exits: LRUCache[tuple[str, str], bool] = LRUCache(maxsize=1024)
 
     def started(self, session_id: str, runner_id: str) -> None:
         key = (session_id, runner_id)
         self._stopped.pop(key, None)
+        self._confirmed_exits.pop(key, None)
         self._active[key] = "running"
+        self._active_sessions_by_runner.setdefault(runner_id, set()).add(session_id)
 
     def stopping(self, session_id: str, runner_id: str) -> None:
         key = (session_id, runner_id)
@@ -32,7 +36,12 @@ class SessionStopTracking:
     def completed(self, session_id: str, runner_id: str) -> None:
         key = (session_id, runner_id)
         if self._active.pop(key, None) is not None:
+            sessions = self._active_sessions_by_runner[runner_id]
+            sessions.remove(session_id)
+            if not sessions:
+                self._active_sessions_by_runner.pop(runner_id)
             self._stopped[key] = True
+            self._confirmed_exits[key] = True
 
     async def finish[Result](
         self,
@@ -51,10 +60,20 @@ class SessionStopTracking:
                     self.completed(session_id, runner_id)
                 return result
             finally:
-                self._active.pop((session_id, runner_id), None)
+                key = (session_id, runner_id)
+                if key in self._active:
+                    self._active[key] = "unknown"
 
         return await await_joined(complete())
 
     def status(self, session_id: str, runner_id: str) -> str:
         key = (session_id, runner_id)
         return self._active.get(key, "stopped" if key in self._stopped else "unknown")
+
+    def runner_may_be_running(self, runner_id: str) -> bool:
+        """Include failed teardowns whose process exit was never confirmed."""
+        return runner_id in self._active_sessions_by_runner
+
+    def has_confirmed_exit(self, session_id: str, runner_id: str) -> bool:
+        """Retain only this host process's witnessed exits beyond the status TTL."""
+        return self._confirmed_exits.get((session_id, runner_id), False)

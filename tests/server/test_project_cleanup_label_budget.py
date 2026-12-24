@@ -407,6 +407,8 @@ async def test_cleanup_acknowledgements_preserve_default_stop_contract(
     [
         "lost_acknowledgement",
         "normal_exit",
+        "expired_sharer_archive",
+        "host_restarted",
         "teardown_in_progress",
         "generation_mismatch",
         "generation_changed",
@@ -432,6 +434,7 @@ async def test_cleanup_recovers_exact_session_stop_status(
     from types import SimpleNamespace
 
     from omnigent.db.db_models import SqlConversationMetadata
+    from omnigent.host.connect import HostProcess
     from omnigent.host.frames import (
         CAP_SESSION_STOP_STATUS,
         HostSessionStopStatusFrame,
@@ -441,9 +444,12 @@ async def test_cleanup_recovers_exact_session_stop_status(
     )
     from omnigent.host.session_stop_tracking import SessionStopTracking
     from omnigent.server.project_cleanup_walks import current_cleanup_budget
+    from omnigent.server.project_session_cleanup import _STOP_RECEIPT_LABEL, _stop_receipt_value
     from omnigent.server.routes import _host_launch
     from omnigent.server.routes._sessions import helpers
     from omnigent.stores.host_store import HostStore
+    from tests._helpers.statements import recorded_statements
+    from tests.server.test_factory_access import BOB
 
     class FactoryOn(FeatureFlags):
         def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
@@ -464,7 +470,14 @@ async def test_cleanup_recovers_exact_session_stop_status(
         pending_runner_status={},
         pending_session_stop_status={},
     )
-    tracking = SessionStopTracking()
+    now = [0.0]
+    tracking = SessionStopTracking(timer=lambda: now[0])
+    host = HostProcess.__new__(HostProcess)
+    host._session_stops = tracking
+    host._runners = {}
+    host._pending_runner_launches = {}
+    host._runner_stop_tasks = set()
+    ordinary_archive = False
     recovered = False
     reply_sent = False
     sent: list[str] = []
@@ -487,7 +500,9 @@ async def test_cleanup_recovers_exact_session_stop_status(
                 runner_id="d" * 32
                 if state == "generation_mismatch" and not recovered
                 else frame.runner_id,
-                status=tracking.status(frame.session_id, frame.runner_id),
+                status=host._session_stop_status(frame.session_id, frame.runner_id)
+                if state in {"expired_sharer_archive", "host_restarted"}
+                else tracking.status(frame.session_id, frame.runner_id),
             )
             if state == "generation_changed" and not recovered:
                 store.replace_runner_id(root, "f" * 32)
@@ -500,6 +515,10 @@ async def test_cleanup_recovers_exact_session_stop_status(
         elif state == "lost_acknowledgement":
             tracking.stopping(root, runner_id)
             tracking.completed(root, runner_id)
+        elif ordinary_archive:
+            tracking.stopping(root, runner_id)
+            tracking.completed(root, runner_id)
+            conn.pending_stops[raw["request_id"]].set_result({"status": "stopped"})
         else:
             conn.pending_stops[raw["request_id"]].set_result({"status": "failed"})
 
@@ -542,6 +561,27 @@ async def test_cleanup_recovers_exact_session_stop_status(
             store.set_runner_id(root, runner_id)
             store.update_conversation(root, archived=state != "lost_acknowledgement")
             tracking.started(root, runner_id)
+            if state == "expired_sharer_archive":
+                assert app.state.factory.enabled_for(ALICE)
+                assert not app.state.factory.enabled_for(BOB)
+                ordinary_archive = True
+                with recorded_statements(db_uri, own_work_only=True) as statements:
+                    assert await orchestration._archive_stop(
+                        root,
+                        store,
+                        app.state.runner_router,
+                        app.state.host_registry,
+                        cleanup_factory=app.state.factory,
+                        cleanup_caller_id=BOB,
+                    )
+                ordinary_archive = False
+                assert len(statements) == 11, statements
+                assert not any("from projects" in sql.lower() for sql in statements)
+                archived = store.get_conversation(root)
+                assert archived is not None and _STOP_RECEIPT_LABEL not in archived.labels
+                now[0] = 3601
+                assert tracking.status(root, runner_id) == "unknown"
+                sent.clear()
             if state in {
                 "normal_exit",
                 "generation_mismatch",
@@ -554,6 +594,11 @@ async def test_cleanup_recovers_exact_session_stop_status(
                 tracking.stopping(root, runner_id)
             elif state == "unknown":
                 tracking = SessionStopTracking()
+            elif state == "host_restarted":
+                previous_tracking = tracking
+                tracking = SessionStopTracking(timer=lambda: now[0])
+                host._session_stops = tracking
+                assert previous_tracking.status(root, runner_id) == "running"
             elif state == "upgrade":
                 connection.hello.capabilities = []
             elif state == "non_owner":
@@ -567,17 +612,26 @@ async def test_cleanup_recovers_exact_session_stop_status(
                     )
             url = f"/v1/projects/{project}/sessions:cleanup"
             response = await client.post(url, headers=AS_ALICE)
-            if state in {"normal_exit", "lost_acknowledgement"}:
+            if state in {"normal_exit", "lost_acknowledgement", "expired_sharer_archive"}:
                 assert response.status_code == 200 and response.json()["remaining"] is False, (
                     response.text
                 )
                 current = store.get_conversation(root)
                 assert current is not None and current.project_id is None
+                if state == "expired_sharer_archive":
+                    assert current.labels[_STOP_RECEIPT_LABEL] == _stop_receipt_value(
+                        root, host_id, runner_id
+                    )
                 assert sent.count("host.stop_runner") == (state == "lost_acknowledgement")
                 assert sent.count("host.session_stop_status") == 1
             else:
+                if state == "host_restarted":
+                    assert response.status_code == 409, response.text
                 current = store.get_conversation(root)
                 assert current is not None and current.project_id == project
+                if state == "host_restarted":
+                    assert _STOP_RECEIPT_LABEL not in current.labels
+                    runner_id = "f" * 32
                 if state == "upgrade":
                     assert response.status_code == 409
                     assert response.json()["error"]["cleanup_code"] == "host_upgrade_required"

@@ -82,6 +82,8 @@ async def query_session_stop_status(
     member: Conversation,
     conversation_store: ConversationStore,
     registry: HostRegistry | None,
+    *,
+    record_receipt: bool = False,
 ) -> str | None:
     """Ask only the connected owner about this exact session generation."""
     from omnigent.host.frames import (
@@ -144,6 +146,19 @@ async def query_session_stop_status(
             and result.get("session_id") == owner.id
             and result.get("runner_id") == member.runner_id
         ):
+            if record_receipt and result.get("status") == "stopped":
+                if budget is not None:
+                    # The receipt reuses the generation's already-counted key.
+                    budget.take(0)
+                await asyncio.to_thread(
+                    conversation_store.set_labels,
+                    owner.id,
+                    {
+                        _STOP_RECEIPT_LABEL: _stop_receipt_value(
+                            owner.id, owner.host_id, member.runner_id
+                        )
+                    },
+                )
             return result.get("status")
     except (TimeoutError, ConnectionError):
         return None
@@ -231,7 +246,7 @@ async def preflight_project_family_archive(
     *,
     reconcile_archived: bool = False,
 ) -> tuple[list[Conversation], list[tuple[Conversation, WrongReplicaError]]]:
-    """Return active local members and every remote member, before any writes."""
+    """Verify stop evidence before any archive or placement writes."""
     from omnigent.server.routes.sessions.routes_core import (
         _require_archive_spares_source_runner,
         _require_archive_teardown_replica,
@@ -286,7 +301,9 @@ async def preflight_project_family_archive(
             if receipt_host is None and member.runner_id is not None:
                 registry = getattr(request.app.state, "host_registry", None)
                 if (
-                    await query_session_stop_status(member, conversation_store, registry)
+                    await query_session_stop_status(
+                        member, conversation_store, registry, record_receipt=True
+                    )
                     == "stopped"
                 ):
                     continue

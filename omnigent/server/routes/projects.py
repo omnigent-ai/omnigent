@@ -483,7 +483,7 @@ def create_projects_router(
                 continue
             break
         # A request only mutates members whose runner can be stopped here. A
-        # refusal names the next host only when this request made no writes.
+        # refusal names the next host before any archive or placement writes.
         local: dict[str, list[Conversation]] = {}
         remote: dict[str, list[tuple[Conversation, WrongReplicaError]]] = {}
         for session_id, members in batches:

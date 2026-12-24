@@ -2629,13 +2629,14 @@ class HostProcess:
             )
             try:
                 proc, log_path = await asyncio.shield(spawn)
+                self._session_stops.started(frame.session_id or "", runner_id)
                 # A runner now exists and may connect on its own.
                 self._spawned_launch_requests.add(frame.request_id)
                 # Forkserver polls block on control IPC, just like spawning.
                 returncode = await asyncio.to_thread(proc.poll)
             except asyncio.CancelledError:
                 task = asyncio.create_task(
-                    self._stop_abandoned_spawn(spawn),
+                    self._stop_abandoned_spawn(spawn, frame.session_id or "", runner_id),
                     name="host-stop-abandoned-runner-spawn",
                 )
                 self._runner_stop_tasks.add(task)
@@ -2649,6 +2650,7 @@ class HostProcess:
                     f"failed to spawn runner: {exc}",
                 )
         if returncode is not None:
+            self._session_stops.completed(frame.session_id or "", runner_id)
             # The runner exited before launch acknowledgement — its actual error
             # is in the captured log, so ship the tail with the result
             # instead of making the user go find the file on the host.
@@ -2696,7 +2698,6 @@ class HostProcess:
             connect_marker=_connect_marker_path(log_path),
             create_time=_proc.process_create_time(proc.pid),
         )
-        self._session_stops.started(frame.session_id or "", runner_id)
         launch_context = current_scheduled_run()
         with scheduled_run_scope(None, session_id=frame.session_id):
             watcher = asyncio.create_task(
@@ -2875,6 +2876,8 @@ class HostProcess:
     async def _stop_abandoned_spawn(
         self,
         spawn: asyncio.Future[tuple[subprocess.Popen[bytes] | ZygoteRunnerProc, Path]],
+        session_id: str,
+        runner_id: str,
     ) -> None:
         """Tear down a runner whose launch was cancelled before registration.
 
@@ -2885,6 +2888,8 @@ class HostProcess:
         the terminate/wait round-trips are blocking control-socket exchanges.
 
         :param spawn: The retained spawn future.
+        :param session_id: Session whose cancelled launch spawned the runner.
+        :param runner_id: Exact generation being terminated.
         """
         try:
             proc, _log_path = await asyncio.shield(spawn)
@@ -2896,8 +2901,15 @@ class HostProcess:
             "Launch cancelled after runner spawn (pid=%s); terminating the orphan",
             proc.pid,
         )
+        self._session_stops.started(session_id, runner_id)
+        self._session_stops.stopping(session_id, runner_id)
         try:
-            await self._stop_runner_and_trigger(proc, "runner_spawn_abandoned")
+            await self._session_stops.finish(
+                session_id,
+                runner_id,
+                self._stop_runner_and_trigger(proc, "runner_spawn_abandoned"),
+                confirmed=bool,
+            )
             if isinstance(proc, ZygoteRunnerProc):
                 # No watcher owns an abandoned spawn's retained exit status.
                 await asyncio.to_thread(proc.wait, timeout=5.0)
@@ -3025,7 +3037,6 @@ class HostProcess:
                     self._stop_runner_and_trigger(handle.proc, "runner_superseded"),
                     confirmed=bool,
                 )
-                self._complete_runner_stop(runner_id, handle)
                 _logger.info(
                     "Stopped superseded runner %s for session %s",
                     runner_id,
@@ -3110,6 +3121,25 @@ class HostProcess:
                 self._pending_runner_launches.pop(runner_id, None)
 
         completion.add_done_callback(_finished)
+
+    def _session_stop_status(self, session_id: str, runner_id: str) -> str:
+        """Reuse this host process's confirmed exit after the status cache expires."""
+        status = self._session_stops.status(session_id, runner_id)
+        if status != "unknown":
+            return status
+        if (
+            runner_id in self._runners
+            or runner_id in self._pending_runner_launches
+            or self._runner_stop_tasks
+            or self._session_stops.runner_may_be_running(runner_id)
+        ):
+            return "unknown"
+        # A fresh host can have live predecessor runners; require a witnessed exit.
+        return (
+            "stopped"
+            if self._session_stops.has_confirmed_exit(session_id, runner_id)
+            else "unknown"
+        )
 
     async def _handle_runner_status(
         self,
@@ -7594,7 +7624,7 @@ class HostProcess:
                 request_id=frame.request_id,
                 session_id=frame.session_id,
                 runner_id=frame.runner_id,
-                status=self._session_stops.status(frame.session_id, frame.runner_id),
+                status=self._session_stop_status(frame.session_id, frame.runner_id),
             )
             await self._send_text(ws, self._encode_frame(result))
         elif isinstance(frame, HostRunnerStatusFrame):
