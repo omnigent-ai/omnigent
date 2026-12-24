@@ -10,14 +10,17 @@ import {
   goBack,
   goForward,
   historyStartingAt,
+  insertStep,
   moveCursorTo,
   recordStep,
   removeTab,
   replaceCurrent,
   replaceNewTab,
   restoreHistory,
+  rewriteTabPlaces,
   serializeHistory,
   swapCurrent,
+  undoRemoveTab,
   WORKSPACE_HISTORY_LIMIT,
   WorkspaceHistory,
   type WorkspaceHistoryState,
@@ -72,6 +75,56 @@ describe("recordStep", () => {
     expect(describeHistory(recordStep(EMPTY_WORKSPACE_HISTORY, visit("F", file("a"))))).toBe(
       "[F:a*]",
     );
+  });
+});
+
+describe("rewriteTabPlaces", () => {
+  const opening: WorkspacePlace = { kind: "chrome", opening: "o1" };
+  const opened: WorkspacePlace = { kind: "chrome", tab: "host-1" };
+
+  it("collapses repeats it makes, moving the cursor with its visit", () => {
+    const state: WorkspaceHistoryState = {
+      visits: [visit("C", opening), visit("C", opened), visit("F", file("a"))],
+      cursor: 1,
+    };
+    expect(rewriteTabPlaces(state, "C", opened)).toEqual({
+      visits: [visit("C", opened), visit("F", file("a"))],
+      cursor: 0,
+    });
+  });
+});
+
+describe("insertStep", () => {
+  it("steps onto a visit after the cursor, keeping Forward", () => {
+    const [f, a, b] = [visit("F", file("f")), visit("A", file("a")), visit("B", file("b"))];
+    expect(insertStep({ visits: [f, a], cursor: 0 }, b)).toEqual({ visits: [f, b, a], cursor: 1 });
+  });
+});
+
+describe("undoRemoveTab", () => {
+  it("puts a tab's visits back after the visits they followed, keeping steps taken since", () => {
+    const [f, a, b] = [visit("F", file("f")), visit("A", file("a")), visit("B", file("b"))];
+    const [aAgain, bAgain] = [visit("A", file("a")), visit("B", file("b"))];
+    // F, A, B, A, then closing A stepped onto B.
+    const before: WorkspaceHistoryState = { visits: [f, a, b, aAgain, bAgain], cursor: 4 };
+    const after = removeTab(before, "A").state;
+    expect(after).toEqual({ visits: [f, b], cursor: 1 });
+    const undo = (state: WorkspaceHistoryState) => undoRemoveTab(state, before, after, "A");
+
+    expect(undo(after)).toEqual(before);
+    const c = visit("C", file("c"));
+    expect(undo(recordStep(after, c))).toEqual({
+      visits: [f, a, b, aAgain, bAgain, c],
+      cursor: 5,
+    });
+    // B's visit moved on since: what followed it goes after F.
+    const moved = visit("B", file("b", 2));
+    expect(undo(replaceCurrent(after, moved))).toEqual({
+      visits: [f, a, bAgain, moved],
+      cursor: 3,
+    });
+    // B has closed since, and its visits stay out.
+    expect(undo(removeTab(after, "B").state)).toEqual({ visits: [f, a], cursor: 0 });
   });
 });
 

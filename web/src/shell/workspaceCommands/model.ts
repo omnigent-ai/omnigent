@@ -53,6 +53,8 @@ export interface OpenWorkspacePanel {
   active: boolean;
   /** It's closing, so it can't be shown. */
   closing: boolean;
+  /** Overrides whether it can be shown or closed, such as while Draw holds the Chrome tabs. */
+  availability?: CommandAvailability;
   /** It has a close button the viewer may use. */
   closable: boolean;
   /** The name its close button uses, when it differs from `label` (file tabs). */
@@ -68,6 +70,10 @@ export interface WorkspaceCommandFacts {
     availability?: CommandAvailability;
   }[];
   browser: boolean;
+  /** The owner can open the session's host Chrome browser; omitted when they can't. */
+  chromeBrowser?: boolean;
+  /** Overrides the Chrome browser command's availability, such as while Draw holds the tabs. */
+  chromeBrowserAvailability?: CommandAvailability;
   sideChat: boolean;
   /** `null` when the agent declares no terminals. */
   shells: ShellFacts | null;
@@ -80,7 +86,7 @@ export interface WorkspaceCommandFacts {
 
 export type WorkspaceCommand =
   | (WorkspaceCommandBase & { kind: "panel"; tab: DefaultWorkspaceTab })
-  | (WorkspaceCommandBase & { kind: "browser" | "side-chat" })
+  | (WorkspaceCommandBase & { kind: "browser" | "chrome-browser" | "side-chat" })
   | (WorkspaceCommandBase & {
       kind: "shell";
       shell: string;
@@ -190,7 +196,7 @@ export function shellCommands(shells: ShellFacts, chordsBound: boolean): Workspa
   ];
 }
 
-/** Everything the "+" menu opens, in its order: panels, browser, side chat, shells. */
+/** Everything the "+" menu opens, in its order: panels, browser, Chrome browser, side chat, shells. */
 export function workspaceOpenCommands(facts: WorkspaceCommandFacts): WorkspaceCommand[] {
   return [
     ...facts.openablePanels.map(({ tab, label, availability }): WorkspaceCommand => ({
@@ -215,6 +221,18 @@ export function workspaceOpenCommands(facts: WorkspaceCommandFacts): WorkspaceCo
           } satisfies WorkspaceCommand,
         ]
       : []),
+    ...(facts.chromeBrowser
+      ? [
+          {
+            kind: "chrome-browser",
+            id: "chrome-browser",
+            label: "Open a new Chrome browser tab",
+            menuLabel: "Chrome browser",
+            keywords: ["workspace", "chrome", "browser", "web"],
+            availability: facts.chromeBrowserAvailability ?? AVAILABLE,
+          } satisfies WorkspaceCommand,
+        ]
+      : []),
     ...(facts.sideChat
       ? [
           {
@@ -231,6 +249,12 @@ export function workspaceOpenCommands(facts: WorkspaceCommandFacts): WorkspaceCo
   ];
 }
 
+function openPanelAvailability(panel: OpenWorkspacePanel): CommandAvailability {
+  return panel.closing
+    ? unavailableBecause(PANEL_CLOSING_REASON)
+    : (panel.availability ?? AVAILABLE);
+}
+
 /** One "Show …" per open panel; the picker lists them all, and ⌘K hides the one on screen. */
 export function workspaceShowCommands(facts: WorkspaceCommandFacts): WorkspaceShowCommand[] {
   return facts.openPanels.map((panel) => ({
@@ -241,7 +265,7 @@ export function workspaceShowCommands(facts: WorkspaceCommandFacts): WorkspaceSh
     label: `Show ${panel.label}`,
     menuLabel: panel.label,
     keywords: ["workspace", "panel", "tab", "switch", "select panel"],
-    availability: panel.closing ? unavailableBecause(PANEL_CLOSING_REASON) : AVAILABLE,
+    availability: openPanelAvailability(panel),
   }));
 }
 
@@ -256,7 +280,7 @@ export function workspaceCloseCommands(facts: WorkspaceCommandFacts): WorkspaceC
       label: closeTabLabel(panel.closeName ?? panel.label),
       menuLabel: closeTabLabel(panel.closeName ?? panel.label),
       keywords: ["workspace", "close", "tab", "panel", panel.label],
-      availability: panel.closing ? unavailableBecause(PANEL_CLOSING_REASON) : AVAILABLE,
+      availability: openPanelAvailability(panel),
     }));
 }
 

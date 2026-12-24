@@ -247,6 +247,8 @@ export function placeTitle(place: WorkspacePlace, facts: PlaceTitleFacts = {}): 
         tooltip: url,
       });
     }
+    case "chrome":
+      return title("Chrome browser", "web");
     case "space":
       if (place.id === undefined) return title("New space", "space");
       return title(facts.spaceName?.trim() || "Space", "space");

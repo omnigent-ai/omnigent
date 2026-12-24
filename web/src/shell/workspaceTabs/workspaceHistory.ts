@@ -122,6 +122,22 @@ export function replaceNewTab(
 }
 
 /**
+ * A tab's visits now show `place` (an opening that became a host tab); repeats this makes
+ * collapse, and the cursor stays on the visit it was on.
+ */
+export function rewriteTabPlaces(
+  state: WorkspaceHistoryState,
+  tabId: TabId,
+  place: WorkspacePlace,
+): WorkspaceHistoryState {
+  if (!state.visits.some((visit) => visit.tabId === tabId && !samePlace(visit.place, place))) {
+    return state;
+  }
+  const visits = state.visits.map((visit) => (visit.tabId === tabId ? { ...visit, place } : visit));
+  return collapseRepeats({ visits, cursor: state.cursor });
+}
+
+/**
  * Remove a closed or ended tab's visits. When the cursor was on that tab it
  * moves to the nearest earlier surviving visit, else the nearest later one, and
  * that visit is returned for the caller to restore as Back would. Null when the
@@ -143,6 +159,58 @@ export function removeTab(
   if (cursor < 0 && visits.length > 0) cursor = 0;
   const next = collapseRepeats({ visits, cursor });
   return { state: next, restore: cursorWasOnTab ? currentVisit(next) : null };
+}
+
+/**
+ * Step onto `visit` without dropping Forward: a step the person didn't take, such as a close
+ * showing the tab beside the one it closes.
+ */
+export function insertStep(
+  state: WorkspaceHistoryState,
+  visit: Visit,
+  limit = WORKSPACE_HISTORY_LIMIT,
+): WorkspaceHistoryState {
+  const current = currentVisit(state);
+  if (current && visitsEqual(current, visit)) return state;
+  const at = state.cursor + 1;
+  const visits = [...state.visits.slice(0, at), visit, ...state.visits.slice(at)];
+  const overflow = Math.max(0, visits.length - limit);
+  return collapseRepeats({ visits: visits.slice(overflow), cursor: at - overflow });
+}
+
+/**
+ * Undo a `removeTab` of `tabId` that took `before` to `after` (a close the host refused): each
+ * visit it dropped, of a tab still open, goes back after the nearest earlier visit still there.
+ * Steps taken since stay, and a cursor that hasn't moved since goes back to where it was.
+ */
+export function undoRemoveTab(
+  state: WorkspaceHistoryState,
+  before: WorkspaceHistoryState,
+  after: WorkspaceHistoryState,
+  tabId: TabId,
+  limit = WORKSPACE_HISTORY_LIMIT,
+): WorkspaceHistoryState {
+  const kept = new Set(after.visits);
+  const present = new Set(state.visits);
+  const open = new Set(state.visits.map((visit) => visit.tabId)).add(tabId);
+  // Each visit still here (null: the start) with the dropped visits that came right after it.
+  const following = new Map<Visit | null, Visit[]>();
+  let anchor: Visit | null = null;
+  for (const visit of before.visits) {
+    if (present.has(visit)) anchor = visit;
+    else if (!kept.has(visit) && open.has(visit.tabId)) {
+      following.set(anchor, [...(following.get(anchor) ?? []), visit]);
+    }
+  }
+  if (following.size === 0) return state;
+  const visits = [...(following.get(null) ?? [])];
+  for (const visit of state.visits) visits.push(visit, ...(following.get(visit) ?? []));
+  const trimmed = visits.slice(Math.max(0, visits.length - limit));
+  const unmoved = currentVisit(state) === currentVisit(after);
+  const target = (unmoved && currentVisit(before)) || currentVisit(state);
+  const index = target ? trimmed.indexOf(target) : -1;
+  const cursor = index >= 0 ? index : trimmed.indexOf(currentVisit(state)!);
+  return collapseRepeats({ visits: trimmed, cursor: Math.max(cursor, 0) });
 }
 
 function stepTarget(
@@ -330,10 +398,22 @@ export class WorkspaceHistory {
     this.current = replaceNewTab(this.current, oldTabId, visit);
   }
 
+  rewriteTabPlaces(tabId: TabId, place: WorkspacePlace): void {
+    this.current = rewriteTabPlaces(this.current, tabId, place);
+  }
+
   removeTab(tabId: TabId): Visit | null {
     const result = removeTab(this.current, tabId);
     this.current = result.state;
     return result.restore;
+  }
+
+  insertStep(visit: Visit): void {
+    this.current = insertStep(this.current, visit);
+  }
+
+  undoRemoveTab(before: WorkspaceHistoryState, after: WorkspaceHistoryState, tabId: TabId): void {
+    this.current = undoRemoveTab(this.current, before, after, tabId);
   }
 
   backTarget(options?: HistoryMoveOptions): Visit | null {

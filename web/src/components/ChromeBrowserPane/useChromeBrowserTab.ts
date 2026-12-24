@@ -7,6 +7,7 @@ import {
 } from "@/lib/chromeBrowserCommands";
 import { randomUUID } from "@/lib/randomUUID";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+import { browserPageLabel } from "@/lib/browserPageLabel";
 import { type ChromeBrowserTab, isNewTabUrl } from "./chromeBrowserProtocol";
 
 export const CHROME_BROWSER_LABEL = "Chrome browser";
@@ -30,9 +31,9 @@ export interface OpeningChromeTab {
   sent: boolean;
 }
 
-/** How a requested new tab ended. */
+/** How a requested new tab ended; `tabId` is the host tab it opened. */
 export type ChromeNewTabResult =
-  { ok: true } | { ok: false; reason: "failed" | "unsupported" | "cancelled" };
+  { ok: true; tabId: string } | { ok: false; reason: "failed" | "unsupported" | "cancelled" };
 
 interface RailState {
   conversationId: string;
@@ -53,6 +54,8 @@ interface RailState {
   opening: OpeningChromeTab[];
   /** The last tab, closed while shown: the Chrome browser closes once the host replaces it. */
   closingLast: string | null;
+  /** The host listed its tabs since they were read from storage, which keeps only some. */
+  reported: boolean;
 }
 
 /** How long closing the last tab waits for the host before the Chrome browser closes anyway. */
@@ -87,6 +90,7 @@ function readRailState(conversationId: string): RailState {
     // A new tab is answered only on the connection that asked, so none outlives a reload.
     opening: pendingBySession.get(conversationId)?.opening ?? [],
     closingLast: pendingBySession.get(conversationId)?.closingLast ?? null,
+    reported: false,
   };
 }
 
@@ -127,6 +131,43 @@ function sameRail(a: RailState, b: RailState): boolean {
 }
 
 let lastOpeningKey = 0;
+
+/** A Chrome browser entry in the rail: a Chrome tab, a new one opening, or the single tab. */
+export type ChromeRailTab =
+  | { kind: "tab"; key: string; id: string; label: string }
+  | { kind: "opening"; key: string; openingKey: string; label: string }
+  | { kind: "single"; key: "chrome-browser"; label: string };
+
+/**
+ * The rail tabs for a session's Chrome browser. Once the host lists tabs, each is a tab, and
+ * so is each new tab until the host opens it. Until then, or with a host that can't open or
+ * close tabs, one tab stands for the Chrome browser. None while it isn't *allowed* and open.
+ */
+export function deriveChromeRailTabs(
+  chromeBrowser: Pick<ReturnType<typeof useChromeBrowserTab>, "open" | "tabs" | "opening">,
+  allowed: boolean,
+): ChromeRailTab[] {
+  if (!allowed || !chromeBrowser.open) return [];
+  const openingTabs = chromeBrowser.opening.map((tab): ChromeRailTab => ({
+    kind: "opening",
+    key: `chrome-opening:${tab.key}`,
+    openingKey: tab.key,
+    label: tab.title.trim() || "New tab",
+  }));
+  if (chromeBrowser.tabs && chromeBrowser.tabs.length > 0) {
+    return [
+      ...chromeBrowser.tabs.map((tab): ChromeRailTab => ({
+        kind: "tab",
+        key: `chrome-tab:${tab.id}`,
+        id: tab.id,
+        label: browserPageLabel(tab, "New tab"),
+      })),
+      ...openingTabs,
+    ];
+  }
+  if (openingTabs.length > 0 && chromeBrowser.tabs !== undefined) return openingTabs;
+  return [{ kind: "single", key: "chrome-browser", label: CHROME_BROWSER_LABEL }, ...openingTabs];
+}
 
 /**
  * A session's Chrome browser in the workspace rail, remembered per session: whether it is
@@ -223,12 +264,14 @@ export function useChromeBrowserTab(conversationId: string) {
   );
 
   /**
-   * Ask the host for a tab, blank or at *url*, shown once it opens. A blank one joins a
-   * blank one still opening, so repeated requests while the host is away open one tab.
+   * Ask the host for a tab, blank or at *url*, shown once it opens; returns its opening key.
+   * A blank one joins a blank one still opening, so repeated requests while the host is away
+   * open one tab.
    */
   const openTab = useCallback(
     (
-      options: { url?: string; title?: string } = {},
+      /** `separate`: a tab of its own, never joining a blank one still opening. */
+      options: { url?: string; title?: string; separate?: boolean } = {},
       onResult?: (result: ChromeNewTabResult) => void,
     ) => {
       let key = "";
@@ -236,7 +279,9 @@ export function useChromeBrowserTab(conversationId: string) {
       const requestId = randomUUID();
       update((previous) => {
         const joined =
-          options.url === undefined && previous.opening.find((tab) => tab.blank && !tab.cancelled);
+          options.url === undefined &&
+          !options.separate &&
+          previous.opening.find((tab) => tab.blank && !tab.cancelled);
         key = joined ? joined.key : `opening-${++lastOpeningKey}`;
         queued = !joined;
         const opening = previous.opening.map((tab) => ({ ...tab, show: tab.key === key }));
@@ -266,6 +311,7 @@ export function useChromeBrowserTab(conversationId: string) {
       });
       if (onResult) newTabWaiters.set(key, [...(newTabWaiters.get(key) ?? []), onResult]);
       if (queued) queueChromeBrowserNewTab(conversationId, options.url, requestId);
+      return key;
     },
     [conversationId, update],
   );
@@ -368,6 +414,7 @@ export function useChromeBrowserTab(conversationId: string) {
             pickInFlight: null,
             closing: [],
             opening: [],
+            reported: true,
           };
         }
         let { opening, closing, pick } = previous;
@@ -400,7 +447,7 @@ export function useChromeBrowserTab(conversationId: string) {
               return [];
             }
             if (tab.show) pick = opened;
-            results.push([tab.key, { ok: true }]);
+            results.push([tab.key, { ok: true, tabId: opened }]);
             return [];
           }
           if (!answers.failed.includes(tab.requestId)) return [tab];
@@ -457,6 +504,7 @@ export function useChromeBrowserTab(conversationId: string) {
           pick,
           closing,
           opening,
+          reported: true,
         };
       });
       if (wake) {
@@ -469,21 +517,12 @@ export function useChromeBrowserTab(conversationId: string) {
     [conversationId, settle, update],
   );
 
-  const tabs = current.tabs?.filter((tab) => !current.closing.includes(tab.id));
-  const opening = current.opening.filter((tab) => !tab.cancelled);
-  const highlighted = highlightedTabId(current);
+  /** The rail as of the last change, which a render may not show yet. */
+  const latest = useCallback(() => railView(latestRef.current), []);
   return {
-    open: current.open,
+    ...railView(current),
+    latest,
     setOpen,
-    /** The session's Chrome tabs, without those closing; undefined until a host lists them. */
-    tabs,
-    /** New tabs the host hasn't opened yet. */
-    opening,
-    /** The Chrome tab the rail shows as selected, or null while a new tab is. */
-    selectedTabId: highlighted,
-    /** The new tab the rail shows as selected, while it opens. */
-    selectedOpeningKey:
-      highlighted === null ? (opening.find((tab) => tab.show)?.key ?? null) : null,
     /** The tab the user picked, for the pane to switch to; null keeps the host's. */
     pickedTabId: current.pick,
     select,
@@ -494,6 +533,26 @@ export function useChromeBrowserTab(conversationId: string) {
     cancelOpening,
     dropOpening,
     applyReport,
+  };
+}
+
+/** What the rail shows of `state`. */
+function railView(state: RailState) {
+  const opening = state.opening.filter((tab) => !tab.cancelled);
+  const highlighted = highlightedTabId(state);
+  return {
+    open: state.open,
+    /** The session's Chrome tabs, without those closing; undefined until a host lists them. */
+    tabs: state.tabs?.filter((tab) => !state.closing.includes(tab.id)),
+    /** New tabs the host hasn't opened yet. */
+    opening,
+    /** Whether `tabs` is the host's list rather than the saved one, which keeps only some. */
+    reported: state.reported,
+    /** The Chrome tab the rail shows as selected, or null while a new tab is. */
+    selectedTabId: highlighted,
+    /** The new tab the rail shows as selected, while it opens. */
+    selectedOpeningKey:
+      highlighted === null ? (opening.find((tab) => tab.show)?.key ?? null) : null,
   };
 }
 

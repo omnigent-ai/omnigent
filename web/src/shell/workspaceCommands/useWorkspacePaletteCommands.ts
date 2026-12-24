@@ -62,6 +62,7 @@ export function workspaceCommandIcon(command: WorkspaceCommand): LucideIcon {
     case "panel":
       return PANEL_ICONS[command.tab];
     case "browser":
+    case "chrome-browser":
       return GlobeIcon;
     case "side-chat":
       return MessagesSquareIcon;

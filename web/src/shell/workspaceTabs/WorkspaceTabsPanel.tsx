@@ -52,6 +52,7 @@ import {
   type RefObject,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -63,6 +64,16 @@ import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { SandboxResumeNotice } from "@/components/SandboxResumeNotice";
 import { showToast } from "@/components/ui/toast";
 import { BrowserPane } from "@/components/BrowserPane/BrowserPane";
+import { ChromeBrowserPane } from "@/components/ChromeBrowserPane/ChromeBrowserPane";
+import {
+  isChromeBrowserDrawing,
+  useChromeBrowserDrawing,
+} from "@/components/ChromeBrowserPane/chromeBrowserDrawing";
+import {
+  deriveChromeRailTabs,
+  useChromeBrowserTab,
+  type ChromeRailTab,
+} from "@/components/ChromeBrowserPane/useChromeBrowserTab";
 import { SideChatPane } from "@/components/chat/SideChatPane";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
@@ -76,6 +87,13 @@ import { isInFocusOwningLayer } from "@/lib/automaticFocus";
 import { AGENT_BROWSER_TAB_ID, browserViewId } from "@/lib/browserTabs";
 import { closeBrowserView, forgetBrowserTab, useBrowserPageLabels } from "@/hooks/useBrowserTabs";
 import { isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
+import { useDesktopCommand } from "@/lib/desktopCommands";
+import {
+  effectiveDefaultBrowser,
+  queueChromeBrowserLink,
+  registerChromeBrowserLinkHandler,
+} from "@/lib/chromeBrowserLinks";
+import { navigableStartUrl } from "@/components/ChromeBrowserPane/chromeBrowserProtocol";
 import { getPullRequestStatus } from "@/lib/pullRequestStatus";
 import { shortcutKeys } from "@/lib/shortcuts/registry";
 import { supportsSideChat } from "@/lib/sideChat";
@@ -84,7 +102,7 @@ import { ApiError, getSessionSlim } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
 import { useChatStore } from "@/store/chatStore";
 import { requestTextSearch, useTextSearchAvailable } from "@/store/fileFinder";
-import { isCommandAvailable } from "@/store/paletteCommands";
+import { isCommandAvailable, unavailableBecause } from "@/store/paletteCommands";
 import { PaletteCommandScope } from "@/store/PaletteCommandScope";
 import { usePullRequestListCount } from "@/store/pullRequestListCounts";
 
@@ -120,7 +138,7 @@ import {
 import { HIDDEN_LAYER } from "../hiddenLayer";
 import { UNSUPPORTED_TAB_TITLE, UnsupportedTabContent } from "../workspaceSidebar/unsupportedTab";
 import { useWorkspaceSidebarTabActions } from "../workspaceSidebar/useWorkspaceSidebarTabActions";
-import { useCanStartSideChat } from "@/hooks/usePermissions";
+import { useCanStartSideChat, useIsSessionOwner } from "@/hooks/usePermissions";
 import { usePanesSplitsAllowed } from "../panesViewGate";
 import {
   type AppPaneTitle,
@@ -182,8 +200,13 @@ import { commentSelectionLines } from "@/shell/commentSelectionHandoff";
 import { FileTypeIcon } from "@/shell/FileTypeIcon";
 import { WorkspaceHistoryChevrons } from "./WorkspaceHistoryChevrons";
 import { LOCAL_CHANGES_LABEL, type PlaceIcon, placeTitle, truncateMiddle } from "./placeTitle";
-import type { TabId } from "./workspacePlace";
-import { isUnknownTab, type WorkspaceTab, type WorkspaceTabRecord } from "./workspaceTab";
+import type { TabId, WorkspacePlace } from "./workspacePlace";
+import {
+  isUnknownTab,
+  type ClosedTab,
+  type WorkspaceTab,
+  type WorkspaceTabRecord,
+} from "./workspaceTab";
 import { isOnlyEmptyNewTab, LAST_NEW_TAB_REASON, type RecentPlace } from "./workspaceTabsStore";
 import {
   type LeaveGuard,
@@ -237,6 +260,8 @@ export interface WorkspaceTabsPanelProps {
   /** Whether the session offers workflows, so it has a Tasks tab. */
   showTasksTab?: boolean;
   showBrowserTab: boolean;
+  showChromeBrowser?: boolean;
+  chromeBrowserPending?: boolean;
   onReveal?: () => void;
   changedCount: number;
   /** The session's changed files, which a file's own Diffs tab counts its place among. */
@@ -329,6 +354,33 @@ const NEW_TAB_BUTTON_ROOM = 28 + NEW_TAB_DIVIDER_ROOM;
 const MIDDLE_TRUNCATE_LENGTH = 32;
 const NO_HISTORY_COMMANDS: readonly WorkspaceHistoryCommand[] = [];
 const NO_SPACES: readonly NewTabSpace[] = [];
+const CHROME_DRAWING_REASON = "Finish drawing before changing Chrome tabs.";
+type ChromePlace = Extract<WorkspacePlace, { kind: "chrome" }>;
+
+function chromePlace(tab: ChromeRailTab): ChromePlace {
+  if (tab.kind === "tab") return { kind: "chrome", tab: tab.id };
+  if (tab.kind === "opening") return { kind: "chrome", opening: tab.openingKey };
+  return { kind: "chrome" };
+}
+
+function sameChromePlace(left: ChromePlace, right: ChromePlace): boolean {
+  return left.tab === right.tab && left.opening === right.opening;
+}
+
+/** Whether the controller highlights `tab`: the user's pick, a new tab opening, or the host's. */
+function isHighlightedChrome(
+  tab: ChromeRailTab,
+  chrome: Pick<ReturnType<typeof useChromeBrowserTab>, "selectedTabId" | "selectedOpeningKey">,
+): boolean {
+  switch (tab.kind) {
+    case "tab":
+      return tab.id === chrome.selectedTabId;
+    case "opening":
+      return tab.openingKey === chrome.selectedOpeningKey;
+    case "single":
+      return chrome.selectedOpeningKey === null;
+  }
+}
 
 /** A session's tab store and editor guards, live. */
 function useWorkspaceTabs(conversationId: string): {
@@ -373,6 +425,8 @@ function WorkspaceTabsPanelImpl({
   showGithubTab,
   showTasksTab = false,
   showBrowserTab,
+  showChromeBrowser = false,
+  chromeBrowserPending = false,
   onReveal,
   changedCount,
   changedFiles,
@@ -408,6 +462,168 @@ function WorkspaceTabsPanelImpl({
   const { store } = session;
   const knownTabs = tabs.filter((tab): tab is WorkspaceTab => !isUnknownTab(tab));
   const selectedTab = knownTabs.find((tab) => tab.id === selectedTabId);
+  const chrome = useChromeBrowserTab(conversationId);
+  const chromeRef = useRef(chrome);
+  chromeRef.current = chrome;
+  const sessionOwner = useIsSessionOwner(conversationId);
+  const chromeAllowed = showChromeBrowser && sessionOwner === true;
+  const chromeAllowedRef = useRef(chromeAllowed);
+  chromeAllowedRef.current = chromeAllowed;
+  const chromeWaiting = chromeBrowserPending || (showChromeBrowser && sessionOwner === null);
+  const chromeDrawing = useChromeBrowserDrawing(conversationId);
+  const chromeRailTabs = deriveChromeRailTabs(chrome, chromeAllowed);
+  const [chromeAddressFocus, setChromeAddressFocus] = useState(false);
+  useEffect(() => {
+    if (selectedTab?.place.kind !== "chrome") setChromeAddressFocus(false);
+  }, [conversationId, selectedTab?.place.kind]);
+
+  const selectChromePlace = (place: ChromePlace, fromNewTab?: TabId) => {
+    const existing = store
+      .tabs()
+      .find(
+        (tab) =>
+          !isUnknownTab(tab) && tab.place.kind === "chrome" && sameChromePlace(tab.place, place),
+      );
+    if (existing) {
+      store.select(existing.id);
+      if (fromNewTab && fromNewTab !== existing.id) void store.close(fromNewTab);
+    } else if (fromNewTab) {
+      store.fillNewTab(fromNewTab, place);
+    } else {
+      void store.open({ place }, { opener: "user", disposition: "new" }).then((result) => {
+        if (!result.ok && "reason" in result) toast.error(result.reason);
+      });
+    }
+    onReveal?.();
+  };
+
+  const showChrome = (fromNewTab?: TabId) => {
+    const current = chromeRef.current;
+    const rail = deriveChromeRailTabs({ ...current, open: true }, true);
+    const highlighted = rail.find((tab) => isHighlightedChrome(tab, current)) ?? rail[0];
+    if (!highlighted) return false;
+    const place = chromePlace(highlighted);
+    const exists = store
+      .tabs()
+      .some(
+        (tab) =>
+          !isUnknownTab(tab) && tab.place.kind === "chrome" && sameChromePlace(tab.place, place),
+      );
+    if (!exists && !fromNewTab) {
+      const plan = store.planOpen({ place }, { opener: "user", disposition: "new" });
+      if (!plan.ok) {
+        toast.error(plan.reason);
+        return false;
+      }
+    }
+    current.setOpen(true);
+    selectChromePlace(place, fromNewTab);
+    return true;
+  };
+
+  /** Open a Chrome tab, as classic's Open new does. */
+  const openNewChrome = (fromNewTab?: TabId) => {
+    if (!chromeAllowed || isChromeBrowserDrawing(conversationId)) return;
+    const current = chromeRef.current;
+    if (!current.open) {
+      if (showChrome(fromNewTab)) setChromeAddressFocus(true);
+      return;
+    }
+    if (!fromNewTab) {
+      const plan = store.planOpen(
+        { place: { kind: "chrome", opening: "new" } },
+        { opener: "user", disposition: "new" },
+      );
+      if (!plan.ok) {
+        toast.error(plan.reason);
+        return;
+      }
+    }
+    // A blank tab may join one still opening; its settle then finds the tab already settled.
+    let opening = "";
+    opening = current.openTab({}, (result) => {
+      if (result.ok) store.settleChromeOpening(opening, result.tabId);
+      else if (result.reason !== "cancelled") {
+        toast.error("Couldn't open the Chrome browser tab.", {
+          id: `chrome-open:${conversationId}`,
+        });
+      }
+    });
+    selectChromePlace({ kind: "chrome", opening }, fromNewTab);
+  };
+  const showChromeRef = useRef(showChrome);
+  showChromeRef.current = showChrome;
+  useEffect(() => {
+    const actions = {
+      canOpen: () => chromeAllowedRef.current,
+      drawing: () => isChromeBrowserDrawing(conversationId),
+      select: (place: ChromePlace) => {
+        if (place.tab !== undefined) chromeRef.current.select(place.tab);
+        else if (place.opening !== undefined) chromeRef.current.selectOpening(place.opening);
+      },
+      url: (id: string) => chromeRef.current.tabs?.find((tab) => tab.id === id)?.url,
+      close: (place: ChromePlace, whileShown: boolean, onRefused: () => void) => {
+        if (place.tab !== undefined) chromeRef.current.close(place.tab, { whileShown, onRefused });
+        else if (place.opening !== undefined) chromeRef.current.cancelOpening(place.opening);
+        else chromeRef.current.setOpen(false);
+      },
+      reopen: (entry: ClosedTab, done: (opened: boolean) => void) => {
+        if (!chromeAllowedRef.current || isChromeBrowserDrawing(conversationId)) return null;
+        let opening = "";
+        opening = chromeRef.current.openTab(
+          // Each closed tab reopens as a tab of its own, blank ones included.
+          { url: navigableStartUrl(entry.chromeUrl ?? "") ?? undefined, separate: true },
+          (result) => {
+            if (result.ok) store.settleChromeOpening(opening, result.tabId);
+            done(result.ok);
+            if (result.ok) return;
+            if (result.reason === "unsupported")
+              toast.error("This session's host can't reopen Chrome tabs.");
+            else if (result.reason !== "cancelled") toast.error("Couldn't reopen the Chrome tab.");
+          },
+        );
+        return opening;
+      },
+    };
+    const releaseChromeActions = store.setChromeActions(actions);
+    const selected = store.selectedTab()?.place;
+    const current = chromeRef.current.latest();
+    const needsSync =
+      selected?.kind === "chrome" &&
+      current.open &&
+      // A tab the saved list lacks may still be the host's; the host says once it lists them.
+      ((selected.tab !== undefined && selected.tab !== current.selectedTabId) ||
+        (selected.opening !== undefined &&
+          current.opening.some((tab) => tab.key === selected.opening) &&
+          selected.opening !== current.selectedOpeningKey));
+    if (needsSync && selected?.kind === "chrome") actions.select(selected);
+    return releaseChromeActions;
+  }, [store, conversationId]);
+  useEffect(() => store.refreshCanReopen(), [store, chromeAllowed, chromeDrawing]);
+  // Before paint, so tabs of a Chrome browser closed elsewhere never show.
+  useLayoutEffect(() => {
+    // Without access the tabs stay saved and hidden, so a server or flag blip loses none.
+    if (pending || chromeWaiting || !chromeAllowed) return;
+    // The controller's latest rail: a store change can render before the controller's does.
+    const rail = chrome.latest();
+    const railTabs = deriveChromeRailTabs(rail, true);
+    const highlighted = railTabs.find((tab) => isHighlightedChrome(tab, rail));
+    store.mirrorChromeTabs(
+      railTabs.map(chromePlace),
+      highlighted ? chromePlace(highlighted) : null,
+      // A closed Chrome browser lists nothing and won't hear from the host: its saved tabs go now.
+      rail.reported || !rail.open,
+    );
+  });
+  useEffect(() => {
+    if (!chromeAllowed || pending || contained) return;
+    return registerChromeBrowserLinkHandler(conversationId, (url) => {
+      if (isChromeBrowserDrawing(conversationId)) return false;
+      if (!showChromeRef.current()) return false;
+      if (url !== null) queueChromeBrowserLink(conversationId, url);
+      return true;
+    });
+  }, [chromeAllowed, conversationId, pending, contained]);
   // The spaces shown beside the session, as tabs; a full screen space shows alone.
   const spaceTabs = useWorkspaceSpaceTabs({
     conversationId,
@@ -460,13 +676,19 @@ function WorkspaceTabsPanelImpl({
   // surface: the strip, All tabs, ⌘K's tab rows and commands, and the selection.
   const isShownAsPane = (tabId: TabId): boolean =>
     appPaneHosts.has(tabId) || isShellInMainSplit(tabId);
-  const sidebarTabs = tabs.filter((tab) => !isShownAsPane(tab.id));
+  const isHiddenChrome = (tab: WorkspaceTabRecord) =>
+    !chromeAllowed && !isUnknownTab(tab) && tab.place.kind === "chrome";
+  const sidebarTabs = tabs.filter((tab) => !isShownAsPane(tab.id) && !isHiddenChrome(tab));
   // The store's placeholder rules leave out the same tabs the strip does.
   const shownAsPane = useRef(isShownAsPane);
   shownAsPane.current = isShownAsPane;
   useEffect(() => store.setShownElsewhere((tabId) => shownAsPane.current(tabId)), [store]);
   const sidebarSelectedTabId =
-    selectedTabId !== null && !isShownAsPane(selectedTabId) ? selectedTabId : null;
+    selectedTabId !== null &&
+    !isShownAsPane(selectedTabId) &&
+    (!selectedTab || !isHiddenChrome(selectedTab))
+      ? selectedTabId
+      : null;
   const sidebarSelectedTab = sidebarSelectedTabId === null ? undefined : selectedTab;
   const stripEntries: StripEntry<TabId>[] = shellSplitsAllowed
     ? projectStrip(
@@ -741,6 +963,11 @@ function WorkspaceTabsPanelImpl({
   );
   const titleOf = (tab: WorkspaceTab): TabTitle => {
     const { place, binding } = tab;
+    if (place.kind === "chrome") {
+      const railTab = chromeRailTabs.find((item) => sameChromePlace(chromePlace(item), place));
+      const label = railTab?.label ?? "Chrome browser";
+      return { label, tooltip: label, icon: GlobeIcon, connecting: false };
+    }
     const page =
       binding?.kind === "browser-view" ? browserPages.pageFor(binding.viewKey) : undefined;
     const title = placeTitle(place, {
@@ -847,6 +1074,15 @@ function WorkspaceTabsPanelImpl({
   // Hotkeys and ⌘K rows act only while this panel is the keyboard target.
   const commandsActive = !pending && keyboardTarget;
   useNewBrowserHotkey(() => addBrowser(), showBrowserTab && commandsActive);
+  useDesktopCommand(
+    "new-browser-tab",
+    commandsActive && chromeAllowed
+      ? () => {
+          if (!showBrowserTab || effectiveDefaultBrowser() === "chrome") openNewChrome();
+          else addBrowser();
+        }
+      : null,
+  );
   const shellLauncher = useShellLauncher(conversationId, {
     liveness,
     canEdit: isEditorLevel(permissionLevel),
@@ -907,6 +1143,8 @@ function WorkspaceTabsPanelImpl({
   /** Why `tab` can't close: the only empty New tab stays, and a shell needs edit access. */
   const closeRefusalFor = (tab: WorkspaceTabRecord | undefined): string | undefined => {
     if (!tab) return undefined;
+    if (!isUnknownTab(tab) && tab.place.kind === "chrome" && chromeDrawing)
+      return CHROME_DRAWING_REASON;
     // Counted among the tabs the sidebar shows: one shown as a pane doesn't make room to close it.
     if (isOnlyEmptyNewTab(sidebarTabs, tab.id)) return LAST_NEW_TAB_REASON;
     if (!isUnknownTab(tab) && tab.binding?.kind === "terminal" && !canCloseShells) {
@@ -998,7 +1236,7 @@ function WorkspaceTabsPanelImpl({
   };
   // Moving the sidebar's last tab out as a pane leaves a New tab behind, so the sidebar is never
   // blank: the tab stays a pane, and the sidebar shows where to open the next thing.
-  const sidebarEmptied = !pending && tabs.length > 0 && sidebarTabs.length === 0;
+  const sidebarEmptied = !pending && !chromeWaiting && tabs.length > 0 && sidebarTabs.length === 0;
   const fillingEmptySidebar = useRef(false);
   useEffect(() => {
     if (!sidebarEmptied) {
@@ -1013,6 +1251,15 @@ function WorkspaceTabsPanelImpl({
       { opener: "restore", disposition: "new", position: "end" },
     );
   }, [store, sidebarEmptied]);
+  // A Chrome tab hidden while Chrome is unavailable stays saved; the sidebar shows another.
+  const hiddenChromeFallback =
+    !pending && !chromeWaiting && selectedTab !== undefined && isHiddenChrome(selectedTab)
+      ? sidebarTabs.find((tab) => !isUnknownTab(tab))?.id
+      : undefined;
+  useEffect(() => {
+    // In place of the hidden tab's step, so Forward still goes where it went.
+    if (hiddenChromeFallback !== undefined) store.selectInPlace(hiddenChromeFallback);
+  }, [store, hiddenChromeFallback]);
 
   const newTab = () => {
     // "+" and its chord add the new tab at the far end, past every open tab.
@@ -1064,7 +1311,11 @@ function WorkspaceTabsPanelImpl({
     scopeId: commandsActive ? conversationId : null,
     stripWidth,
     sidebarOpen: open,
-    entryIds: stripEntryIds,
+    entryIds: chromeDrawing
+      ? stripEntryIds.filter(
+          (id) => id === sidebarSelectedTabId || store.findTab(id)?.place.kind !== "chrome",
+        )
+      : stripEntryIds,
     selectedEntryId: stripValue === "" ? null : stripValue,
     // A split is one tab, which its own menu calls "Close split".
     selectedLabel: selectedGroup
@@ -1072,9 +1323,11 @@ function WorkspaceTabsPanelImpl({
       : sidebarSelectedTab
         ? titleOf(sidebarSelectedTab).label
         : undefined,
-    isHidden: isShownAsPane,
+    isHidden: (tabId) => isShownAsPane(tabId) || sidebarTabs.every((tab) => tab.id !== tabId),
     closeRefusalFor: (tabId) => closeRefusalFor(tabs.find((tab) => tab.id === tabId)),
-    canClose: (tab) => tab.binding?.kind !== "terminal" || canCloseShells,
+    canClose: (tab) =>
+      (tab.binding?.kind !== "terminal" || canCloseShells) &&
+      (tab.place.kind !== "chrome" || !isChromeBrowserDrawing(conversationId)),
     closeStepsFor,
     releaseFor,
     // A split closes as one, asking once for its shells.
@@ -1146,6 +1399,10 @@ function WorkspaceTabsPanelImpl({
   const facts: WorkspaceCommandFacts = {
     openablePanels,
     browser: showBrowserTab,
+    chromeBrowser: chromeAllowed,
+    ...(chromeDrawing
+      ? { chromeBrowserAvailability: unavailableBecause(CHROME_DRAWING_REASON) }
+      : {}),
     sideChat: sideChatAvailable,
     shells: shellLauncher.shells,
     openPanels: sidebarTabs.map((tab) => {
@@ -1156,6 +1413,9 @@ function WorkspaceTabsPanelImpl({
         label: title.label,
         active: tab.id === sidebarSelectedTabId,
         closing: false,
+        ...(chromeDrawing && known?.place.kind === "chrome" && tab.id !== sidebarSelectedTabId
+          ? { availability: unavailableBecause(CHROME_DRAWING_REASON) }
+          : {}),
         closable: closeRefusalFor(tab) === undefined,
       };
     }),
@@ -1172,6 +1432,7 @@ function WorkspaceTabsPanelImpl({
   const unsavedTabIds = session.dirtyTabIds();
   const tabSearchEntries: TabSearchEntry[] = sidebarTabs.flatMap((tab) => {
     if (isUnknownTab(tab)) return [];
+    if (chromeDrawing && tab.place.kind === "chrome" && tab.id !== sidebarSelectedTabId) return [];
     const title = titleOf(tab);
     const pullRequestUrl = tabPullRequestUrl(tab);
     const pullRequestRow =
@@ -1249,6 +1510,9 @@ function WorkspaceTabsPanelImpl({
         }
         addBrowser();
         return;
+      case "chrome-browser":
+        openNewChrome(fromNewTab);
+        return;
       case "side-chat":
         if (fromNewTab) {
           store.fillNewTab(fromNewTab, { kind: "chat" });
@@ -1300,10 +1564,11 @@ function WorkspaceTabsPanelImpl({
   const dirtyTabIds = session.dirtyTabIds();
   const mountedTabs = knownTabs.filter(
     (tab) =>
-      tab.id === selectedTabId ||
-      visitedPages.has(tab.id) ||
-      dirtyTabIds.has(tab.id) ||
-      appPaneHosts.has(tab.id),
+      tab.place.kind !== "chrome" &&
+      (tab.id === selectedTabId ||
+        visitedPages.has(tab.id) ||
+        dirtyTabIds.has(tab.id) ||
+        appPaneHosts.has(tab.id)),
   );
   // The sidebar's own place for tab content; a tab shown as a pane moves to its pane's host.
   const [railSlot, setRailSlot] = useState<HTMLElement | null>(null);
@@ -1476,7 +1741,11 @@ function WorkspaceTabsPanelImpl({
           <NewTabPage
             place={place}
             onPlaceChange={(next) => void store.navigate(tab.id, next, { replace: true })}
-            commands={openCommands}
+            commands={
+              inPane
+                ? openCommands.filter((command) => command.kind !== "chrome-browser")
+                : openCommands
+            }
             textSearch={textSearchAvailable}
             onTextSearch={() => requestTextSearch(conversationId)}
             // A space shows only in the sidebar, so a New tab page in a pane offers none.
@@ -1637,6 +1906,8 @@ function WorkspaceTabsPanelImpl({
           />
         );
       }
+      case "chrome":
+        return null;
       case "web": {
         if (!showBrowserTab || tab.binding?.kind !== "browser-view") {
           return <Unavailable text="Web pages open in the desktop app." />;
@@ -1799,7 +2070,7 @@ function WorkspaceTabsPanelImpl({
                   pinsStayPut: pinsStayPutIn(stripWidth.areaWidth),
                   entries: tabs
                     .map((tab, index): WorkspaceSidebarStripEntry | null => {
-                      if (isShownAsPane(tab.id)) return null;
+                      if (isShownAsPane(tab.id) || isHiddenChrome(tab)) return null;
                       const selected = tab.id === selectedTabId;
                       const groupEntry = groupEntryOf.get(tab.id);
                       if (groupEntry) {
@@ -1992,6 +2263,25 @@ function WorkspaceTabsPanelImpl({
                   </MovableTabPanel>
                 );
               })}
+              {chromeAllowed && chrome.open && selectedTab?.place.kind === "chrome" && (
+                <WorkspaceSidebarTabPanel tabId={selectedTab.id} selected>
+                  <RenderErrorBoundary name="Chrome browser" resetKey={conversationId}>
+                    <ChromeBrowserPane
+                      key={conversationId}
+                      conversationId={conversationId}
+                      readOnly={!isOwnerLevel(permissionLevel)}
+                      active={open && !inert}
+                      className="min-h-0 flex-1"
+                      pickedTabId={chrome.pickedTabId}
+                      onTabsChange={chrome.applyReport}
+                      onNewTabsDropped={chrome.dropOpening}
+                      onNewTabSent={chrome.markNewTabSent}
+                      focusAddress={chromeAddressFocus}
+                      onFocused={() => setChromeAddressFocus(false)}
+                    />
+                  </RenderErrorBoundary>
+                </WorkspaceSidebarTabPanel>
+              )}
               {shownShellKeys.length > 0 && (
                 <div
                   data-workspace-terminal-host=""
@@ -2073,6 +2363,7 @@ const ELSEWHERE_PANE_TITLE: AppPaneTitle = {
 function appPaneRefusal(tab: WorkspaceTabRecord | undefined): string | undefined {
   if (!tab || isUnknownTab(tab)) return "This tab can't show as a pane.";
   if (tab.place.kind === "space") return "A space shows in the sidebar.";
+  if (tab.place.kind === "chrome") return "The Chrome browser shows in the sidebar.";
   return undefined;
 }
 

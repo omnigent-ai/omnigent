@@ -72,6 +72,11 @@ export type WorkspacePlace =
   | { kind: "search"; query?: string }
   /** An embedded browser page; no `url` is a blank page. */
   | { kind: "web"; url?: string }
+  /**
+   * A host Chrome browser tab, shown in the sidebar only: `tab` is the host's ID for it, `opening`
+   * a request the host hasn't answered yet; neither is the classic single tab.
+   */
+  | { kind: "chrome"; tab?: string; opening?: string }
   /** A space shown beside the session; no `id` is the session's New space draft. */
   | { kind: "space"; id?: string };
 
@@ -98,13 +103,14 @@ export interface Visit {
 
 /**
  * The key a tab is reused by when something opens this place, or null when the
- * place is never reused by identity (the new-tab page, a draft chat, a web page).
+ * place is never reused by identity (the new-tab page, a draft chat, a web or Chrome page).
  * Pull request URLs must already be canonical.
  */
 export function placeIdentity(place: WorkspacePlace): string | null {
   switch (place.kind) {
     case "new":
     case "web":
+    case "chrome":
       return null;
     case "files":
       return place.path === undefined ? "files" : `files:${place.path}`;

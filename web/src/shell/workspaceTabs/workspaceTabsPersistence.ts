@@ -4,6 +4,7 @@
 // overwritten.
 
 import { type ComparisonChoice, isWorkingCopyBaseIntent } from "@/lib/comparisonChoice";
+import { isPersistableBrowserUrl } from "@/lib/sessionWorkspaceState";
 
 import type {
   ExplicitRange,
@@ -173,6 +174,10 @@ export function parsePlace(value: unknown): WorkspacePlace | null | "unknown" {
         : { kind: "search" };
     case "web":
       return nonEmptyString(value.url) ? { kind: "web", url: value.url } : { kind: "web" };
+    // A Chrome opening isn't saved: the host's answer to it can't outlive the page.
+    case "chrome":
+      if (nonEmptyString(value.opening)) return null;
+      return nonEmptyString(value.tab) ? { kind: "chrome", tab: value.tab } : { kind: "chrome" };
     case "space":
       return nonEmptyString(value.id) ? { kind: "space", id: value.id } : { kind: "space" };
     default:
@@ -187,6 +192,8 @@ function parseBinding(value: unknown): TabBinding | null | "unknown" {
       return nonEmptyString(value.viewKey)
         ? { kind: "browser-view", viewKey: value.viewKey }
         : null;
+    case "chrome":
+      return { kind: "chrome" };
     case "terminal":
       return nonEmptyString(value.key) ? { kind: "terminal", key: value.key } : null;
     case "agent":
@@ -218,6 +225,8 @@ export function parseTab(value: unknown): WorkspaceTabRecord | null {
     !(place.kind === "space" && binding?.kind === "space" && binding.id === place.id)
   )
     return null;
+  // A Chrome tab is bound to the host's browser, and only it; one that isn't was saved wrong.
+  if ((place.kind === "chrome") !== (binding?.kind === "chrome")) return null;
   const tab: WorkspaceTab = {
     id: value.id,
     place,
@@ -284,7 +293,14 @@ export function parseSessionState(value: unknown): WorkspaceTabsSessionState | n
     for (const raw of value.closed.slice(-MAX_CLOSED_TABS)) {
       if (!isRecord(raw) || !Number.isInteger(raw.index)) continue;
       const tab = parseTab(raw.tab);
-      if (tab && !("unknown" in tab)) closed.push({ tab, index: raw.index as number });
+      if (!tab || "unknown" in tab) continue;
+      closed.push({
+        tab,
+        index: raw.index as number,
+        ...(tab.place.kind === "chrome" && isPersistableBrowserUrl(raw.chromeUrl)
+          ? { chromeUrl: raw.chromeUrl }
+          : {}),
+      });
     }
   }
   const state: WorkspaceTabsSessionState = {
@@ -342,13 +358,30 @@ export function readWorkspaceTabsSession(sessionId: string): ReadSessionResult {
 
 /** One sidebar's state as it is saved; `parseSessionState` reads it back. */
 export function serializeSessionState(state: WorkspaceTabsSessionState): Record<string, unknown> {
+  const isOpening = (tab: WorkspaceTabRecord) =>
+    !("unknown" in tab) && tab.place.kind === "chrome" && tab.place.opening !== undefined;
+  const openings = new Set(state.tabs.filter(isOpening).map((tab) => tab.id));
+  const keepVisit = (visit: Visit) =>
+    !openings.has(visit.tabId) &&
+    !(visit.place.kind === "chrome" && visit.place.opening !== undefined);
+  const timeline = state.timeline.filter(keepVisit);
+  const cursor = state.timeline.slice(0, state.cursor + 1).filter(keepVisit).length - 1;
   return {
-    // An opaque tab is saved exactly as it was read.
-    tabs: state.tabs.map((tab) => ("unknown" in tab ? tab.unknown : tab)),
-    selectedTabId: state.selectedTabId,
-    timeline: state.timeline,
-    cursor: state.cursor,
-    closed: state.closed,
+    // An opaque tab is saved exactly as it was read; openings never survive a reload.
+    tabs: state.tabs
+      .filter((tab) => !openings.has(tab.id))
+      .map((tab) => ("unknown" in tab ? tab.unknown : tab)),
+    selectedTabId:
+      state.selectedTabId !== null && openings.has(state.selectedTabId)
+        ? null
+        : state.selectedTabId,
+    timeline,
+    cursor,
+    closed: state.closed.flatMap((entry) => {
+      if (isOpening(entry.tab)) return [];
+      const { chromeUrl, ...rest } = entry;
+      return [isPersistableBrowserUrl(chromeUrl) ? entry : rest];
+    }),
     ...(state.tabSettings ? { tabSettings: state.tabSettings } : {}),
   };
 }
