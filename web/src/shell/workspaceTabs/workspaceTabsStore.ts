@@ -1708,8 +1708,6 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       followingChrome = false;
     }
     if (tabs !== previousTabs || selectedTabId !== previousSelection) commit();
-    // A close the host answered may let Reopen act.
-    else refreshCanReopen();
   }
 
   /** A host answer names the tab an opening became; its strip slot and visits stay. */

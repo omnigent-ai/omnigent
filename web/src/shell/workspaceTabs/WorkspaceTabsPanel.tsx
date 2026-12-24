@@ -607,7 +607,8 @@ function WorkspaceTabsPanelImpl({
     if (needsSync && selected?.kind === "chrome") actions.select(selected);
     return releaseChromeActions;
   }, [store, conversationId]);
-  useEffect(() => store.refreshCanReopen(), [store, chromeAllowed, chromeDrawing]);
+  // A close the host answered may let Reopen act.
+  useEffect(() => store.refreshCanReopen(), [store, chromeAllowed, chromeDrawing, chrome.closing]);
   // Before paint, so tabs of a Chrome browser closed elsewhere never show.
   useLayoutEffect(() => {
     // Without access the tabs stay saved and hidden, so a server or flag blip loses none.

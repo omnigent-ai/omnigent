@@ -101,6 +101,9 @@ describe("useChromeBrowserTab with a host that answers new tabs by request", () 
       ];
     });
     const [first, second] = sendQueued(() => result.current);
+    expect(first.requestId).toBeDefined();
+    expect(second.requestId).toBeDefined();
+    expect(first.requestId).not.toBe(second.requestId);
 
     expect(keys).toEqual(result.current.opening.map((tab) => tab.key));
     // Each answer names its own tab, whatever order the host lists them in.
@@ -115,6 +118,23 @@ describe("useChromeBrowserTab with a host that answers new tabs by request", () 
       { ok: true, tabId: "n2" },
       { ok: true, tabId: "n1" },
     ]);
+  });
+
+  it("joins a blank new tab to one still opening, unless asked for a tab of its own", () => {
+    const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
+    report(result.current, TABS, "t1", { firstOfConnection: true });
+    let keys: string[] = [];
+    act(() => {
+      keys = [
+        result.current.openTab({}, () => {}),
+        result.current.openTab({}, () => {}),
+        result.current.openTab({ separate: true }, () => {}),
+        result.current.openTab({ separate: true }, () => {}),
+      ];
+    });
+    expect(keys[1]).toBe(keys[0]);
+    expect(new Set(keys).size).toBe(3);
+    expect(result.current.opening).toHaveLength(3);
   });
 
   it("gives up on a new tab sent on a connection that dropped, asking for it no more", () => {
