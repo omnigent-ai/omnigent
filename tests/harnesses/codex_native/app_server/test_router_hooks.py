@@ -310,34 +310,45 @@ _TRUSTED_PLUGIN_HOOK = _hook(
 )
 
 
+_REJECT_KEEPS = "reject continues without trusting them."
+_MAY_END_UP_TRUSTED = "plugin hooks may end up trusted whatever you choose"
+
+
 @pytest.mark.parametrize(
-    ("listings", "trust_writes"),
+    ("listings", "trust_writes", "card_says"),
     [
-        pytest.param([{"result": {"data": []}}], 0, id="empty-discovery"),
+        pytest.param([{"result": {"data": []}}], 0, _REJECT_KEEPS, id="empty-discovery"),
         pytest.param(
             [{"result": {"data": [{"cwd": "/elsewhere", "hooks": []}]}}],
             0,
+            _REJECT_KEEPS,
             id="missing-cwd-entry",
         ),
-        pytest.param([{"result": {"data": [{"cwd": _CWD, "hooks": []}]}}], 0, id="no-hooks"),
+        pytest.param(
+            [{"result": {"data": [{"cwd": _CWD, "hooks": []}]}}], 0, _REJECT_KEEPS, id="no-hooks"
+        ),
         pytest.param(
             [
                 {"result": {"data": [{"cwd": _CWD, "hooks": [_LISTED_PLUGIN_HOOK]}]}},
                 {"result": {"data": [{"cwd": _CWD, "hooks": [_TRUSTED_PLUGIN_HOOK]}]}},
             ],
             0,
+            _REJECT_KEEPS,
             id="menu-counts-more-hooks",
         ),
-        pytest.param([None, {"result": {"data": []}}], 1, id="missing-verification"),
+        pytest.param(
+            [None, {"result": {"data": []}}], 1, _MAY_END_UP_TRUSTED, id="missing-verification"
+        ),
         pytest.param(
             [None, {"result": {"data": [{"cwd": _CWD, "hooks": [_TRUSTED_PLUGIN_HOOK]}]}}],
             1,
+            _MAY_END_UP_TRUSTED,
             id="re-list-drops-a-counted-hook",
         ),
     ],
 )
 async def test_review_the_listing_cannot_account_for_gets_a_card_not_trust_all(
-    listings: list[dict[str, Any] | None], trust_writes: int
+    listings: list[dict[str, Any] | None], trust_writes: int, card_says: str
 ) -> None:
     """
     A review whose hooks the listing can't show gets a card, never an automatic Trust all.
@@ -353,11 +364,11 @@ async def test_review_the_listing_cannot_account_for_gets_a_card_not_trust_all(
         list_overrides=listings,
     )
     terminal = HookReviewTerminal(HOOK_REVIEW_SCREEN.replace("3 hooks", "2 hooks"))
-    cards: list[str] = []
+    cards: list[dict[str, Any]] = []
 
     async def respond(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/native-permission-request"):
-            cards.append(request.url.path)
+            cards.append(json.loads(request.content))
         return httpx.Response(200, json={"action": "decline"})
 
     async with httpx.AsyncClient(
@@ -375,6 +386,8 @@ async def test_review_the_listing_cannot_account_for_gets_a_card_not_trust_all(
         )
 
     assert len(cards) == 1
+    # Once a trust write is sent, the card can't promise that reject trusts nothing.
+    assert card_says in cards[0]["message"]
     # Down, Down picks "Continue without trusting"; Trust all would be Down, Enter.
     assert terminal.sent == ["Down", "Down", "Enter"]
     assert len(_batchwrite_calls(codex)) == trust_writes
