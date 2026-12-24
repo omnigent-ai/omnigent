@@ -34,6 +34,7 @@ from omnigent.stores.comment_store import (
     serialize_comment_anchor,
 )
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.util.uuid import parse_uuid
 
 
 def _format_message(comments: list[Comment]) -> str:
@@ -210,9 +211,10 @@ def create_comments_router(
         protect, but not by a comment-only collaborator. So the comment is read
         first and the session is checked once: at ``LEVEL_EDIT`` for an
         unattributed comment, otherwise at *level*, also when the comment
-        doesn't exist. Nothing about the comment is reported before that check
-        passes. This helper is only invoked when permission enforcement is
-        active (``permission_store`` set), so single-user mode never reaches it.
+        doesn't exist or its id isn't a uuid. Nothing about the comment is
+        reported before that check passes. This helper is only invoked when
+        permission enforcement is active (``permission_store`` set), so
+        single-user mode never reaches it.
 
         The synchronous store read is dispatched to a worker thread to keep
         the event loop unblocked, matching :func:`require_access`.
@@ -228,7 +230,13 @@ def create_comments_router(
         """
         # Provisional new-chat ids stay out of the comment store, as out of the others.
         _require_persisted_session_id(session_id)
-        comment = await asyncio.to_thread(store.get, comment_id, session_id)
+        # A comment's keys are uuids. A read by an id that isn't one would fail ahead
+        # of the access check, which answers it as it does any missing comment.
+        comment = (
+            await asyncio.to_thread(store.get, comment_id, session_id)
+            if parse_uuid(session_id) and parse_uuid(comment_id)
+            else None
+        )
         unattributed = comment is not None and comment.created_by is None
         await _require_session_access(user_id, session_id, LEVEL_EDIT if unattributed else level)
         if comment is None:

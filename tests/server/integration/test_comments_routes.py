@@ -9,7 +9,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_READ
+from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -719,6 +719,78 @@ async def test_authorless_comment_mutations_authorize_once(
     for statements in own:
         assert any("session_permissions" in statement for statement in statements), statements
     assert unattributed == own
+
+
+@pytest.mark.parametrize(
+    ("level", "allowed"),
+    [
+        (LEVEL_READ, False),
+        (LEVEL_COMMENT, False),
+        (LEVEL_EDIT, True),
+        (LEVEL_MANAGE, True),
+        (LEVEL_OWNER, True),
+    ],
+)
+async def test_unattributed_comment_mutations_need_edit_access(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    level: int,
+    allowed: bool,
+) -> None:
+    """Every level from edit up may rewrite or delete an unattributed comment, and none below."""
+    session_id = _seed_session_with_grants(db_uri, {"bob@example.com": level})
+    bob = {"X-Forwarded-Email": "bob@example.com"}
+    comments = SqlAlchemyCommentStore(db_uri)
+    for method in ("PATCH", "DELETE"):
+        comment = comments.add(
+            conversation_id=session_id,
+            path="src/note.py",
+            body="Note",
+            start_index=0,
+            end_index=4,
+            created_by=None,
+        )
+        url = f"/v1/sessions/{session_id}/comments/{comment.id}"
+        if method == "PATCH":
+            response = await auth_client.patch(url, json={"body": "Edited"}, headers=bob)
+        else:
+            response = await auth_client.delete(url, headers=bob)
+        assert response.status_code == (200 if allowed else 403), (method, response.text)
+
+
+@pytest.fixture
+def strict_header_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Build the app with the deployed server's header auth, where no header is no user."""
+    monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER", raising=False)
+
+
+@pytest.mark.usefixtures("strict_header_auth")
+async def test_malformed_comment_ids_get_the_access_checks_answer(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """A body edit or delete by an id that isn't a uuid is answered like a missing comment.
+
+    The access check answers first: an unauthenticated caller gets 401 and a reader
+    403. Only a caller who passes it learns that the comment isn't there.
+    """
+    session_id = _seed_session_with_grants(
+        db_uri, {"alice@example.com": LEVEL_EDIT, "bob@example.com": LEVEL_READ}
+    )
+    alice = {"X-Forwarded-Email": "alice@example.com"}
+    bob = {"X-Forwarded-Email": "bob@example.com"}
+    malformed_session = f"/v1/sessions/not-a-session/comments/{'0' * 32}"
+    malformed_comment = f"/v1/sessions/{session_id}/comments/not-a-comment"
+    for url, headers, expected in (
+        (malformed_session, {}, 401),
+        (malformed_comment, {}, 401),
+        (malformed_comment, bob, 403),
+        (malformed_comment, alice, 404),
+    ):
+        edited = await auth_client.patch(url, json={"body": "Edited"}, headers=headers)
+        assert edited.status_code == expected, (url, headers, edited.text)
+        deleted = await auth_client.delete(url, headers=headers)
+        assert deleted.status_code == expected, (url, headers, deleted.text)
 
 
 async def test_commenter_can_write_own_comments_but_not_drive_the_agent(
