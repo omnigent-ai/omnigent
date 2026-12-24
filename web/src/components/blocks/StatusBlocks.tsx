@@ -100,6 +100,8 @@ const FAILURE_CODE_DESCRIPTIONS: Record<string, string> = {
   agent_startup_pending: "The agent is still starting in the session terminal.",
   databricks_sign_in_completed: "The Databricks sign-in completed and the agent is ready.",
   codex_thread_not_started: "Codex stopped before it could start, so this turn never ran.",
+  host_process_limit:
+    "The agent stopped because the host ran out of processes, so this turn never ran.",
   native_turn_error: "The agent ran into an error during this turn.",
   claude_prompt_pending:
     "Message not sent: Claude Code is waiting for you to answer a prompt in its terminal.",

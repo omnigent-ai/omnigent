@@ -25,6 +25,8 @@ from omnigent.harnesses.antigravity_native.bridge import (
     AntigravityNativeBridgeState,
     agy_gemini_dir,
     agy_home_dir,
+    agy_no_turn_command,
+    agy_turn_on_screen,
     build_antigravity_native_spawn_env,
     build_mcp_config,
     clear_bridge_state,
@@ -130,6 +132,20 @@ def test_state_roundtrip_active_turn_none(bridge_dir: Path) -> None:
     assert read_back == state
     assert read_back is not None
     assert read_back.active_turn_id is None
+
+
+def test_completed_turn_marker_roundtrips_and_clears(bridge_dir: Path) -> None:
+    """The reader's completion marker is scoped to the current bridge launch."""
+    cascade_id = "90468e33-38c3-4e48-ae9f-03c843196227"
+    user_input_time = "2026-06-01T12:00:00Z"
+
+    _mod.record_completed_agy_turn(
+        bridge_dir, cascade_id=cascade_id, last_user_input_time=user_input_time
+    )
+
+    assert _mod.read_completed_agy_turn(bridge_dir) == (cascade_id, user_input_time)
+    clear_bridge_state(bridge_dir)
+    assert _mod.read_completed_agy_turn(bridge_dir) is None
 
 
 def test_state_roundtrip_conversation_id(bridge_dir: Path) -> None:
@@ -4859,6 +4875,67 @@ def test_send_interaction_keys_via_tui_rejects_empty_keys(tmp_path: Path) -> Non
     """No keys is a programming error, not an empty send-keys call."""
     with pytest.raises(RuntimeError, match="at least one key"):
         send_interaction_keys_via_tui(tmp_path / "bridge")
+
+
+@pytest.mark.parametrize(
+    ("screen", "capture_fault", "running"),
+    [
+        (_AGY_IDLE_COMPOSER_PANE, None, False),
+        (_AGY_RUNNING_PANE, None, True),
+        (_AGY_TOOL_APPROVAL_PANE, None, False),
+        (_AGY_IDLE_COMPOSER_PANE, "exit_status", None),
+    ],
+    ids=["idle-composer", "running", "approval-menu", "unreadable"],
+)
+def test_agy_turn_on_screen_reads_the_running_footer(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    screen: str,
+    capture_fault: str | None,
+    running: bool | None,
+) -> None:
+    """A pane that cannot be read, or no advertised terminal, is unknown; nothing is typed."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = screen
+    agy_pane.capture_fault = capture_fault
+
+    assert agy_turn_on_screen(bridge_dir) is running
+    assert agy_turn_on_screen(tmp_path / "no-terminal") is None
+    assert agy_pane.typed == []
+
+
+@pytest.mark.parametrize(
+    ("text", "command"),
+    [
+        ("/clear", True),
+        ("/model", True),
+        ("/help\n", True),
+        ("/resume 3f2a", True),
+        ("/effort high", True),
+        ("/credits", True),
+        ("/statusline off", True),
+        ("/codesearch -F TODO", True),
+        ("/logout", True),
+        ("/btw why is the build slow?", True),
+        ("/theme", True),
+        ("/theme dracula", True),
+        ("/plugin", True),
+        ("/plugin list", True),
+        ("/plugin install linter@marketplace", True),
+        ("/plugin disconnect github", True),
+        ("/theme make it ocean blue", False),
+        ("/plugin that adds a linter", False),
+        ("/review the diff", False),
+        ("/path/to/file is broken", False),
+        ("/", False),
+        ("clear the cache", False),
+        ("", False),
+    ],
+)
+def test_agy_no_turn_command_knows_only_agys_own_commands(text: str, command: bool) -> None:
+    """Only agy's built-in commands run no turn; a skill or a path is a prompt."""
+    assert agy_no_turn_command(text) is command
 
 
 def _agy_settings_path(home: Path) -> Path:

@@ -1,5 +1,5 @@
 import { QueryClient } from "@tanstack/react-query";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import type { Session } from "./types";
 import {
@@ -102,6 +102,25 @@ describe("nested draft sidebar rows", () => {
     expect(nestedSessionSidebarKey("created")).toBe("temp:nested");
     removeNestedSessionDraft(client, "temp:nested");
     expect(withNestedSessionDrafts([row, pushed], drafts(client))).toEqual([row, pushed]);
+    client.clear();
+  });
+
+  it("sorts a submitted session at its submit time until its row arrives", () => {
+    const client = new QueryClient();
+    const now = vi.spyOn(Date, "now").mockReturnValue(30_000);
+    addNestedSessionDraft(client, "temp:nested", source);
+    const open = withNestedSessionDrafts([row], drafts(client))[1];
+    now.mockReturnValue(90_000);
+    updateNestedSessionDraft(client, "temp:nested");
+    now.mockReturnValue(120_000);
+    updateNestedSessionDraft(client, "temp:nested", "created");
+    now.mockRestore();
+    expect(open).toMatchObject({ created_at: 30, updated_at: row.updated_at });
+    expect(withNestedSessionDrafts([row], drafts(client))[1]).toMatchObject({
+      id: "created",
+      created_at: 90,
+      updated_at: 90,
+    });
     client.clear();
   });
 

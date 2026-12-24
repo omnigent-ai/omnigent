@@ -109,9 +109,11 @@ it.each([
       </QueryClientProvider>
     </MemoryRouter>,
   );
-  const card = screen.getByTestId("factory-ticket-card");
+  const cardLink = screen.getByTestId("factory-ticket-card");
+  const card = cardLink.parentElement!;
   const detail = screen.getByRole("region", { name: title });
-  expect(card).toHaveTextContent(title);
+  expect(cardLink).toHaveAccessibleName(ticket.title);
+  expect(cardLink).toHaveAccessibleDescription(new RegExp(title));
   expect(within(card).getByRole("img", { name: title })).toBeInTheDocument();
   expect(detail).toHaveTextContent("Which layout?");
   expect(detail).toHaveClass("border-brand-accent/50", "bg-brand-accent/[0.06]");
@@ -362,7 +364,9 @@ it("retains the ask after a comment until the server clears it, then removes att
   rendered.rerender(view(null));
   expect(screen.queryByRole("region")).toBeNull();
   expect(screen.queryByTestId("factory-card-needs-you")).toBeNull();
-  expect(screen.getByTestId("factory-ticket-card")).not.toHaveClass("border-brand-accent/60!");
+  expect(screen.getByTestId("factory-ticket-card").parentElement).not.toHaveClass(
+    "border-brand-accent/60!",
+  );
   rendered.rerender(view(undefined));
   expect(screen.queryByTestId("factory-card-needs-you")).toBeNull();
   expect(screen.getByTestId("factory-label-needs")).toHaveTextContent("Needs a person");
