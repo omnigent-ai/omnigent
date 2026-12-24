@@ -3822,6 +3822,27 @@ describe("the Chrome browser tab", () => {
       closed: [],
     });
 
+  const openFilesBehind = () =>
+    act(async () => {
+      await store().open(
+        { place: { kind: "files" } },
+        { opener: "user", disposition: "background" },
+      );
+    });
+  const closeOthersFromFiles = async () => {
+    if (!screen.queryByRole("tab", { name: /^Files/ })) await openFilesBehind();
+    fireEvent.contextMenu(
+      screen.getByRole("tab", { name: /^Files/ }).closest("[data-tab-strip-entry]")!,
+    );
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Close other tabs" }));
+  };
+  const reopenClosedTab = () =>
+    act(() =>
+      registeredPaletteCommands()
+        .find((command) => command.label === "Reopen closed workspace tab")!
+        .run(),
+    );
+
   // Server info is read once and cached, so it's faked before any test renders.
   beforeAll(async () => {
     vi.stubGlobal(
@@ -3928,13 +3949,7 @@ describe("the Chrome browser tab", () => {
   it("closes as one tab with Close other tabs, hiding Chrome, and Reopen shows it again", async () => {
     renderChrome();
     await startChrome([ONE, TWO]);
-    await act(async () => {
-      await store().open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
-    });
-    fireEvent.contextMenu(
-      screen.getByRole("tab", { name: /^Files/ }).closest("[data-tab-strip-entry]")!,
-    );
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Close other tabs" }));
+    await closeOthersFromFiles();
     await waitFor(() => expect(chromeRecords()).toEqual([]));
     expect(sent("close_tab")).toEqual([]);
 
@@ -4008,6 +4023,30 @@ describe("the Chrome browser tab", () => {
     expect(chromeRecords()).toHaveLength(1);
   });
 
+  it("passes over the closed Chrome tab for Reopen while access is lost", async () => {
+    const view = renderChrome();
+    await startChrome([ONE]);
+    await closeOthersFromFiles();
+    await waitFor(() => expect(chromeRecords()).toEqual([]));
+
+    view.rerender([{ conversationId: sessionId, showChromeBrowser: false }]);
+    reopenClosedTab();
+    expect(chromeRecords()).toEqual([]);
+    view.rerender([{ conversationId: sessionId, showChromeBrowser: true }]);
+    reopenClosedTab();
+    await connectNext([ONE]);
+    isSelected("First page");
+  });
+
+  it("returns focus to the strip after a keyboard close of a Chrome tab", async () => {
+    renderChrome();
+    await startChrome([ONE, TWO]);
+    act(() => screen.getByRole("tab", { name: "First page" }).focus());
+    pressCloseTab();
+    expect(sent("close_tab")).toEqual([{ type: "close_tab", id: "one" }]);
+    await waitFor(() => expect(screen.getByRole("tab", { name: "Second page" })).toHaveFocus());
+  });
+
   it("holds the Chrome tab on screen while Draw is open", async () => {
     renderChrome();
     await startChrome([ONE, TWO]);
@@ -4021,5 +4060,19 @@ describe("the Chrome browser tab", () => {
       (command) => command.label === "Open a new Chrome browser tab",
     );
     expect(open && isCommandAvailable(open.availability)).toBe(false);
+  });
+
+  it("keeps the Chrome tab through Close other tabs while Draw is open", async () => {
+    renderChrome();
+    await startChrome([ONE, TWO]);
+    const record = chromeRecords()[0].id;
+    await openFilesBehind();
+    await openDraw();
+    await closeOthersFromFiles();
+    // Close other tabs shows Files, which ends Draw as leaving the Chrome tab does.
+    await waitFor(() => expect(store().selectedTab()?.place).toEqual({ kind: "files" }));
+    expect(chromeRecords().map((tab) => tab.id)).toEqual([record]);
+    expect(screen.getByRole("tab", { name: "Second page" })).toBeInTheDocument();
+    expect(sent("close_tab")).toEqual([]);
   });
 });

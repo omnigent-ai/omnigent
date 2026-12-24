@@ -1258,6 +1258,8 @@ function WorkspaceTabsPanelImpl({
     canClose: (tab) =>
       (tab.binding?.kind !== "terminal" || canCloseShells) &&
       (tab.binding?.kind !== "chrome" || !chromeDrawing),
+    // Reopened while it can't show, it would come back hidden.
+    canShowClosed: (binding) => binding.kind !== "chrome" || chromeAllowed,
     closeStepsFor,
     releaseFor,
     // A split closes as one, asking once for its shells.

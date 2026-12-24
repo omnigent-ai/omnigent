@@ -1038,9 +1038,13 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     return tab.id;
   }
 
-  /** Bring back the last closed tab at its position; shells and gone resources are skipped. */
-  function reopenClosed(isLive: (binding: TabBinding) => boolean = sessionIsLive): TabId | null {
+  /**
+   * Bring back the last closed tab at its position; shells, gone resources and those
+   * `showsNow` refuses are skipped.
+   */
+  function reopenClosed(showsNow: (binding: TabBinding) => boolean = () => true): TabId | null {
     if (tabs.length >= MAX_WORKSPACE_TABS) return null;
+    const isLive = (binding: TabBinding) => sessionIsLive(binding) && showsNow(binding);
     for (let index = closed.length - 1; index >= 0; index -= 1) {
       if (closedEntryRefusal(closed[index], isLive) === null) return reopenClosedEntry(index);
     }

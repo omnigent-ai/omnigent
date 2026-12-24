@@ -3,7 +3,7 @@
 // the sidebar after a keyboard close. A host adds only what its tabs need, such as the
 // session's shells closing as one split.
 
-import type { KeyboardEvent } from "react";
+import { type KeyboardEvent, useRef } from "react";
 
 import type { DesktopCommandEvent } from "@/lib/desktopCommands";
 import { matchesShortcut, type ShortcutId } from "@/lib/shortcuts/registry";
@@ -36,7 +36,7 @@ import { useWorkspaceTabStepping } from "../workspaceTabs/useWorkspaceTabSteppin
 import { setPinnedForEverySession } from "../workspaceTabs/workspaceTabSettings";
 import type { StripTabMenuItem } from "../workspaceTabs/WorkspaceStripTab";
 import type { TabId } from "../workspaceTabs/workspacePlace";
-import { isUnknownTab, type WorkspaceTab } from "../workspaceTabs/workspaceTab";
+import { isUnknownTab, type TabBinding, type WorkspaceTab } from "../workspaceTabs/workspaceTab";
 import { MAX_WORKSPACE_TABS } from "../workspaceTabs/workspaceTabsPersistence";
 import {
   isBatchClosable,
@@ -73,6 +73,11 @@ export interface WorkspaceSidebarTabActionsOptions {
   canClose?: (tab: WorkspaceTab) => boolean;
   /** How closing `tab` treats its resource, such as a shell ending first. */
   closeStepsFor?: (tab: WorkspaceTab) => TabCloseSteps;
+  /**
+   * Whether a closed tab's resource can show here now; Reopen passes over one that can't, such
+   * as the Chrome browser without access.
+   */
+  canShowClosed?: (binding: TabBinding) => boolean;
   /** Releases what closing others leaves behind, such as a browser view. */
   releaseFor?: (tab: WorkspaceTab) => (() => Promise<boolean>) | undefined;
   /**
@@ -147,6 +152,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     selectedLabel,
     closeRefusalFor,
     canClose = () => true,
+    canShowClosed,
     closeStepsFor,
     releaseFor,
     closeEntry,
@@ -161,6 +167,9 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
   } = options;
   const snapshot = store.snapshot();
   const { canReopen } = snapshot;
+  // The entry the strip shows selected as it last rendered, which a keyboard close focuses.
+  const shownEntryId = useRef(selectedEntryId);
+  shownEntryId.current = selectedEntryId;
   const tabs = snapshot.tabs.filter((tab) => !isHidden(tab.id));
   const selectedTabId =
     snapshot.selectedTabId !== null && !isHidden(snapshot.selectedTabId)
@@ -186,7 +195,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     if (source === "pointer") return;
     void keepSidebarFocusAfterClose(
       closing,
-      () => store.snapshot().selectedTabId,
+      () => shownEntryId.current ?? store.snapshot().selectedTabId,
       fromSidebar ?? isFocusInWorkspaceSidebar(),
     );
   };
@@ -200,8 +209,13 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
   // Shells stay: closing others shouldn't end every shell with a dialog each.
   const closeOtherTabs = (keepTabId: TabId) => {
     if (isHidden(keepTabId)) return;
-    // Only the tabs this sidebar shows: one shown as a pane stays with its pane.
-    void store.closeOthers(keepTabId, releaseFor ?? (() => undefined), isHidden);
+    // Only the tabs this sidebar shows and this user may close: one shown as a pane stays with
+    // its pane, and the Chrome browser stays while Draw holds it.
+    const spared = (tabId: TabId) => {
+      const tab = store.findTab(tabId);
+      return isHidden(tabId) || (tab !== undefined && !canClose(tab));
+    };
+    void store.closeOthers(keepTabId, releaseFor ?? (() => undefined), spared);
   };
   // Past its neighbour in the strip, stepping over tabs the sidebar doesn't show.
   const moveTab = (tabId: TabId, delta: -1 | 1) => {
@@ -250,7 +264,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     void store.close(tabId, { ...steps, newTabInPlace: true });
   };
   const reopenClosedTab = () => {
-    if (store.reopenClosed() !== null) onReveal?.();
+    if (store.reopenClosed(canShowClosed) !== null) onReveal?.();
   };
   // What each group close takes: the tabs shown here that this user may close and that close
   // as a group, so pinned tabs and shells stay.
