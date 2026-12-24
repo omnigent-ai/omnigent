@@ -231,7 +231,23 @@ def test_upgrade_rejects_wrong_existing_column(
         _migrate(engine, "upgrade", _REVISION)
     actual, expected = str(error.value).split("; expected ", 1)
     if field == "type":
-        type_sql = column["type"].compile(dialect=engine.dialect).upper()
+        type_sql = definition.split()[0]
+        if engine.dialect.name == "cockroachdb":
+            with engine.connect() as connection:
+                type_sql = (
+                    connection.execute(
+                        sa.text(
+                            "SELECT data_type FROM information_schema.columns "
+                            "WHERE table_schema = current_schema() "
+                            "AND table_name = :table_name AND column_name = :column_name"
+                        ),
+                        {"table_name": _TABLE, "column_name": "priority"},
+                    )
+                    .scalar_one()
+                    .upper()
+                )
+            if definition.startswith("BIGINT"):
+                assert type_sql == "BIGINT"
         assert f"'type': {type_sql!r}" in actual
         assert "'type': 'SMALLINT'" in expected
     elif field == "nullable":
@@ -257,11 +273,13 @@ def test_upgrade_rejects_wrong_existing_column(
         ("0", 0),
         ("'0'", 0),
         ("(0)", 0),
+        ("'0'::smallint", 0),
         ("('0'::smallint)", 0),
         ("0:::INT2", 0),
         ("0:::INT8", 0),
         (None, None),
         ("1", "1"),
+        ("1:::INT8", "1:::INT8"),
         ("'0'::text", "'0'::text"),
         ("0 + 1", "0 + 1"),
         ("(0) + (1)", "(0) + (1)"),
