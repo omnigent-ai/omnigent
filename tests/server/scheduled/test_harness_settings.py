@@ -732,6 +732,20 @@ def test_genie_modes_keep_the_scheduled_task_review_unless_they_skip_approval(
     assert scheduled_task_review(session, "genie") == expected
 
 
+@pytest.mark.parametrize(
+    "launch_args",
+    [["-f"], ["--force"], ["--mode", "plan", "--yolo"]],
+    ids=["short-force", "force", "yolo-beside-a-preset"],
+)
+def test_cursor_yolo_flags_keep_the_scheduled_task_review(launch_args: list[str]) -> None:
+    """Only the watcher check reads Cursor's yolo flags; automation changes keep their card."""
+    session = SimpleNamespace(
+        parent_conversation_id=None, labels={}, terminal_launch_args=launch_args
+    )
+
+    assert scheduled_task_review(session, "cursor-native") == "ask"
+
+
 @dataclass(frozen=True)
 class _Member:
     """A session in a watcher's chain, persisted in the store with its mode and owner."""
@@ -830,7 +844,7 @@ _CODEX_LABEL_ONLY = _Member(
             id="different-owner",
         ),
         pytest.param(
-            [_Member("default"), _Member("auto")],
+            [_Member("default"), _Member("default")],
             "claude-native",
             False,
             id="manual-root",
@@ -858,6 +872,15 @@ _CODEX_LABEL_ONLY = _Member(
             "claude-native",
             False,
             id="edit-automatic-under-automatic",
+        ),
+        pytest.param(
+            [
+                _Member("auto"),
+                _Member("plan", harness="cursor-native", launch_args=["--mode", "plan", "--yolo"]),
+            ],
+            "cursor-native",
+            False,
+            id="cursor-yolo-beside-a-preset-under-automatic",
         ),
         pytest.param(
             [_Member("acceptEdits"), _Member("auto")],

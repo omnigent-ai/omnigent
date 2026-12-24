@@ -303,12 +303,6 @@ def _launch_permission_mode(session: Conversation, harness: str) -> str | None:
 
         mode = claude_launch_permission_mode(options)
         return mode if mode in modes else None
-    if harness == "cursor-native":
-        from omnigent.harnesses.cursor_native.permissions import cursor_launch_args_enable_yolo
-
-        # The runner auto-accepts approvals whenever a yolo flag is present, even beside a preset.
-        if cursor_launch_args_enable_yolo(options):
-            return "yolo"
     if harness == "codex-native":
         from omnigent.harnesses.codex_native.launch_args import codex_config_profile
 
@@ -499,6 +493,12 @@ def _confirmed_chain_mode(session: Conversation, harness: str) -> str | None:
     A reported mode alone never confirms one, even for Codex, whose args may name none.
     """
     launched = _launch_permission_mode(session, harness)
+    if harness == "cursor-native":
+        from omnigent.harnesses.cursor_native.permissions import cursor_launch_args_enable_yolo
+
+        # The runner auto-accepts whenever a yolo flag is present, even beside a preset.
+        if cursor_launch_args_enable_yolo(_launch_options(session)):
+            launched = "yolo"
     reported = session.labels.get(_REPORTED_PERMISSION_MODE_LABEL_KEYS.get(harness, ""))
     if launched is None or (reported is not None and reported != launched):
         return None
