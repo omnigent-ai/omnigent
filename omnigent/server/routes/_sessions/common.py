@@ -787,6 +787,8 @@ _session_background_agents_cache: WorkspaceScopedCache[str, list[BackgroundTaskI
 # Absent when this replica has no edge, in which case the list reads the row.
 _session_blocked_on_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 
+_runner_relayed_elicitation_ids: WorkspaceScopedCache[str, set[str]] = WorkspaceScopedCache()
+
 
 _read_last_seen: WorkspaceScopedCache[str, dict[str, int]] = WorkspaceScopedCache()
 
@@ -1466,6 +1468,7 @@ __all__ = [
     "_read_state_revision",
     "_recent_mirrored_tool_calls",
     "_runner_relay_tasks",
+    "_runner_relayed_elicitation_ids",
     "_runner_status_probe_backoff",
     "_runner_status_probe_inflight",
     "_server_host_registry",

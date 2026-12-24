@@ -5006,11 +5006,51 @@ def create_runner_app(
             content=json.loads(bytes(response.body)),
         )
 
+    def _runner_session_status(session_id: str) -> str:
+        has_turn = _session_turn_running(session_id) or (
+            process_manager is not None and process_manager.has_active_turn(session_id)
+        )
+        if has_turn:
+            return "running"
+        # A failed setup has no active turn; retain its failure in server status probes.
+        return "failed" if _native_pane_status.get(session_id) == "failed" else "idle"
+
+    def _session_status_snapshot(
+        session_id: str, pending: list[dict[str, Any]]
+    ) -> dict[str, object]:
+        event: dict[str, object] = {
+            "type": "session.status",
+            "snapshot": True,
+            "pending_elicitation_ids": [
+                prompt["elicitation_id"]
+                for prompt in pending
+                if isinstance(prompt.get("elicitation_id"), str)
+            ],
+        }
+        status = _native_pane_status.get(session_id)
+        if status not in ("running", "waiting", "idle", "failed"):
+            known = session_id in _session_start_cache or (
+                process_manager is not None and process_manager.has_session(session_id)
+            )
+            if not known:
+                return event
+            status = _runner_session_status(session_id)
+        event["status"] = status
+        dialog = _native_dialog_waits.get(session_id)
+        if status == "running" and dialog is not None:
+            event["blocked_on"] = dialog[0]
+        if status == "waiting" and (
+            background_agents := resource_registry.session_background_agents(session_id)
+        ):
+            event["background_agents"] = background_agents
+        return event
+
     @app.get("/v1/sessions/{session_id}/stream")
     async def stream_session(
         session_id: str,
         accepts_inferred_status: bool = False,
         accepts_input_only_failures: bool = False,
+        accepts_status_snapshot: bool = False,
     ) -> StreamingResponse:
         global _server_accepts_inferred_status, _server_accepts_input_only_failures
         # A reconnecting server reopens every bound session's stream, idle ones included.
@@ -5031,7 +5071,10 @@ def create_runner_app(
             yield heartbeat_frame
             # The server may have restarted while a harness still awaits an answer.
             # Replaying only live prompts restores its index without replaying turns.
-            for pending in pending_elicitations.snapshot_for(session_id):
+            live_prompts = pending_elicitations.snapshot_for(session_id)
+            if accepts_status_snapshot:
+                yield _encode_sse_event(_session_status_snapshot(session_id, live_prompts))
+            for pending in live_prompts:
                 yield _encode_sse_event(pending)
             while True:
                 # Held input-only reports go only to a server that accepts them; one
@@ -5108,11 +5151,7 @@ def create_runner_app(
                     "detail": (f"No session '{session_id}' on this runner."),
                 },
             )
-        has_turn = _session_turn_running(session_id) or process_manager.has_active_turn(session_id)
-        status = "running" if has_turn else "idle"
-        # A failed setup has no active turn; retain its failure in server status probes.
-        if not has_turn and _native_pane_status.get(session_id) == "failed":
-            status = "failed"
+        status = _runner_session_status(session_id)
         agent_id = _session_agent_ids.get(session_id)
         if agent_id is None:
             # An agent-cache reset retires the binding while the session
