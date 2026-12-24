@@ -2684,6 +2684,10 @@ class _UsagePageStore(SqlAlchemyConversationStore):
         return super().list_conversations(*args, **kwargs)  # type: ignore[arg-type]
 
 
+class _FullRowsStore(SqlAlchemyConversationStore):
+    """A subclass the store's tree walk doesn't serve, so its usage read declines."""
+
+
 class _StoreWithoutUsageRead:
     """A store double written before ``list_spawn_tree_usage_page`` existed."""
 
@@ -2733,9 +2737,9 @@ def test_session_usage_pages_the_stores_usage_read(
     """
     A store's usage read replaces the full-row tree listing with the same sums.
 
-    Each page resumes after the previous page's last member. The default
-    store, whose read returns ``None``, and a store without the read keep
-    listing full rows.
+    Each page resumes after the previous page's last member. A store whose
+    read returns ``None``, and a store without the read, keep listing full
+    rows.
     """
     from omnigent.runtime.policies import builder as builder_mod
     from omnigent.runtime.policies.builder import load_session_usage
@@ -2744,7 +2748,7 @@ def test_session_usage_pages_the_stores_usage_read(
     store = _UsagePageStore(db_uri)
     members = _seed_usage_page_tree(store)
     root = members[0]
-    full_rows = SqlAlchemyConversationStore(db_uri)
+    full_rows = _FullRowsStore(db_uri)
     assert full_rows.list_spawn_tree_usage_page(root.id, limit=10) is None
 
     for conv in members:

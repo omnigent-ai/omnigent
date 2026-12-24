@@ -124,9 +124,10 @@ class _DeleteCursorBetweenPages:
     """Store proxy landing a delete of the page-1 cursor row between pages.
 
     Delegates every call to the real store; the first paged
-    ``list_conversations`` read triggers a real ``delete_conversation`` of
-    that page's cursor row *after* the page is read and *before* the caller
-    requests the next one — the concurrent user delete, made deterministic.
+    ``list_spawn_tree_usage_page`` read (the usage roll-up's read) triggers a
+    real ``delete_conversation`` of that page's last leaf member *after* the
+    page is read and *before* the caller requests the next one — the
+    concurrent user delete, made deterministic.
     """
 
     def __init__(self, inner: SqlAlchemyConversationStore) -> None:
@@ -136,11 +137,15 @@ class _DeleteCursorBetweenPages:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
-    def list_conversations(self, *args: Any, **kwargs: Any) -> Any:
-        page = self._inner.list_conversations(*args, **kwargs)
+    def list_spawn_tree_usage_page(self, *args: Any, **kwargs: Any) -> Any:
+        page = self._inner.list_spawn_tree_usage_page(*args, **kwargs)
         if self.deleted_id is None and page.has_more and page.last_id is not None:
-            self.deleted_id = page.last_id
-            assert asyncio.run(self._inner.delete_conversation(self.deleted_id))
+            # A leaf child: deleting the root would take its unread children with it.
+            leaf = next(
+                row.id for row in reversed(page.data) if row.parent_conversation_id is not None
+            )
+            self.deleted_id = leaf
+            assert asyncio.run(self._inner.delete_conversation(leaf))
         return page
 
 
@@ -154,10 +159,11 @@ def test_policy_usage_seed_not_silently_truncated_by_concurrent_delete(
     conversation recorded $1.00 of spend, then loads the subtree usage via
     the public ``load_session_usage`` entry point (the same paged tree read
     that seeds ``PolicyEngine(initial_usage=...)``) while a delete of the
-    page-1 cursor row lands between the two page fetches. The dead cursor
-    restarts the tree read, so the seed must come back as *exactly* the
-    surviving tree's spend — a truncated total moves budget gates and can
-    allow an over-budget tool call.
+    page-1 cursor row lands between the two page fetches. The walk pages by id
+    and never resolves the cursor row, so the delete cannot break it: page 1
+    already read the deleted member, and the seed must count every member
+    that was in the tree when read — a truncated total moves budget gates and
+    can allow an over-budget tool call.
     """
     store = SqlAlchemyConversationStore(db_uri)
     root = store.create_conversation(title="usage-root")
@@ -177,11 +183,13 @@ def test_policy_usage_seed_not_silently_truncated_by_concurrent_delete(
     usage = load_session_usage(root.id, proxy)
 
     assert proxy.deleted_id is not None, "test setup: tree never paged"
-    # 1 root + n_children rows at $1 each, minus the one deleted mid-read.
-    surviving_total = float(1 + n_children - 1)
+    # 1 root + n_children rows at $1 each. The deleted cursor row was read on
+    # page 1, before the delete, so it is still counted; nothing else is lost.
+    assert store.get_conversation(proxy.deleted_id) is None
+    tree_total = float(1 + n_children)
     got = float(usage.get("total_cost_usd", 0.0))
-    assert got == pytest.approx(surviving_total), (
-        f"spend seed misreports the surviving tree after a concurrent "
-        f"delete: got ${got}, expected ${surviving_total} "
+    assert got == pytest.approx(tree_total), (
+        f"spend seed under-counts the tree after a concurrent delete: "
+        f"got ${got}, expected ${tree_total} "
         f"(deleted mid-enumeration: {proxy.deleted_id})"
     )
