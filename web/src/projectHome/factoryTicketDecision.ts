@@ -27,33 +27,25 @@ export function askNeedsViewer(
   return ask ? askAudience(ask, viewerId).kind === "you" : false;
 }
 
-/** A ticket ask's kind and actual audience; this offers no sign-off or permission action. */
+/** A ticket ask's kind and actual audience; this offers no approval or permission action. */
 export function askAttentionText(ask: TicketAsk, viewerId: string | null): string {
   const audience = askAudience(ask, viewerId);
-  if (
-    ask.reason === "approved" &&
-    ask.deciders !== undefined &&
-    viewerId !== null &&
-    viewerId !== ask.raised_by_user_id &&
-    ask.responders?.includes(viewerId) &&
-    audience.kind !== "you"
-  )
-    return `You're named for context · ${waitingOnText(audience)}`;
   if (audience.kind === "you")
-    return ask.reason === "question" ? "Question for you" : "Your sign-off is needed";
+    return ask.reason === "question" ? "Question for you" : "Your approval is needed";
   if (audience.kind === "none")
-    return ask.reason === "question" ? "Response needed" : "Sign-off needed";
-  const kind = ask.reason === "question" ? "Question" : "Sign-off";
-  return `${kind} · ${waitingOnText(audience)}`;
+    return ask.reason === "question" ? "Response needed" : "Approval needed";
+  return ask.reason === "question"
+    ? `Question · ${waitingOnText(audience)}`
+    : waitingOnText(audience, "Waiting for approval from");
 }
 
 /** "Waiting on Ann Lee", "Waiting on Ann Lee and 2 others", or the generic line. */
-export function waitingOnText(audience: AskAudience): string {
-  if (audience.kind === "you") return "Waiting on you";
+export function waitingOnText(audience: AskAudience, prefix = "Waiting on"): string {
+  if (audience.kind === "you") return `${prefix} you`;
   if (audience.kind === "none") return "Response needed";
   const [first, ...rest] = audience.names;
-  if (rest.length === 0) return `Waiting on ${first}`;
-  return `Waiting on ${first} and ${rest.length} ${rest.length === 1 ? "other" : "others"}`;
+  if (rest.length === 0) return `${prefix} ${first}`;
+  return `${prefix} ${first} and ${rest.length} ${rest.length === 1 ? "other" : "others"}`;
 }
 
 /** The comment a one-click answer posts; the server routes it. */
