@@ -1,37 +1,18 @@
-"""UI: the comment-only session permission level end to end in a real browser.
-
-A comment grant (level 5) ranks between Read and Edit: the collaborator can
-read the session and write review comments, but can't message the agent,
-change a comment's status, or touch comments they didn't write. The unit and
-route tests pin each gate in isolation; this drives the SPA against a real
-server so the UI's level handling, the share dialog, and the server gates are
-exercised together.
-
-Two kinds of server are used:
-
-* Dedicated multi-user servers (``spawn_multi_user_server``) for the share
-  dialog, because Share is hidden on the single-user ``live_server``. The
-  ``comment_sharing`` release feature is toggled per server through
-  ``OMNIGENT_FEATURES``.
-* The shared runner-bound ``live_server`` for the commenter/reader journeys,
-  which need a session with a workspace file. That server runs without
-  ``comment_sharing``, so the comment grant is written straight into its store,
-  the same shape as a grant made while the feature was on and kept after it was
-  turned off. The commenter UI keys off the session's level, not the feature.
-"""
+"""UI: the comment-only session permission level, in a real browser against a real server."""
 
 from __future__ import annotations
 
 import re
-import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 
 import httpx
 import pytest
 from playwright.sync_api import Browser, BrowserContext, Locator, Page, expect
 
+from tests._helpers.browser import user_page
+from tests._helpers.polling import poll_until
 from tests.e2e_ui.collaboration._multi_user_server import (
     ADMIN_EMAIL,
     MultiUserServer,
@@ -52,6 +33,10 @@ pytestmark = pytest.mark.min_server_version("0.28.0")
 # ---------------------------------------------------------------------------
 # Share dialog
 # ---------------------------------------------------------------------------
+
+# Share is hidden on the single-user ``live_server``, so these tests use dedicated
+# multi-user servers, each with ``comment_sharing`` set through ``OMNIGENT_FEATURES``.
+_ADMIN_HEADERS = {"X-Forwarded-Email": ADMIN_EMAIL}
 
 
 @pytest.fixture(scope="module")
@@ -100,12 +85,6 @@ def comment_sharing_off_server(
         yield server, server_tmp / "chat.db"
 
 
-def _admin_page(browser: Browser) -> Page:
-    """A page whose requests carry the admin (session owner) identity."""
-    context = browser.new_context(extra_http_headers={"X-Forwarded-Email": ADMIN_EMAIL})
-    return context.new_page()
-
-
 def _permissions(base_url: str, session_id: str) -> dict[str, int]:
     """The session's grants as ``{user_id: level}``, read as the admin.
 
@@ -119,16 +98,6 @@ def _permissions(base_url: str, session_id: str) -> dict[str, int]:
     )
     resp.raise_for_status()
     return {p["user_id"]: p["level"] for p in resp.json()["permissions"]}
-
-
-def _wait_for(predicate: Callable[[], bool], *, timeout_s: float = 10.0) -> None:
-    """Poll *predicate* until truthy; the modal's mutations land asynchronously."""
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        time.sleep(0.25)
-    raise AssertionError("condition not met within timeout")
 
 
 def _open_share_modal(page: Page) -> Locator:
@@ -169,40 +138,42 @@ def test_share_dialog_offers_and_grants_comment(
     """
     server = comment_sharing_server
     grantee = f"commenter-{uuid.uuid4().hex[:6]}@ui.test"
-    page = _admin_page(browser)
-    page.goto(f"{server.public_url}/c/{server.session_id}")
-    dialog = _open_share_modal(page)
+    with user_page(browser, headers=_ADMIN_HEADERS) as page:
+        page.goto(f"{server.public_url}/c/{server.session_id}")
+        dialog = _open_share_modal(page)
 
-    _new_grant_level_select(dialog).click()
-    _expect_open_option_labels(page, ["Viewer", "Commenter", "Editor"])
-    page.get_by_role("option", name="Commenter").click()
+        _new_grant_level_select(dialog).click()
+        _expect_open_option_labels(page, ["Viewer", "Commenter", "Editor"])
+        page.get_by_role("option", name="Commenter").click()
 
-    dialog.get_by_placeholder("alice@example.com").fill(grantee)
-    dialog.get_by_role("button", name="Invite").click()
-    expect(dialog.get_by_title(grantee)).to_be_visible()
-    _wait_for(lambda: _permissions(server.base_url, server.session_id).get(grantee) == 5)
+        dialog.get_by_placeholder("alice@example.com").fill(grantee)
+        dialog.get_by_role("button", name="Invite").click()
+        expect(dialog.get_by_title(grantee)).to_be_visible()
+        poll_until(lambda: _permissions(server.base_url, server.session_id).get(grantee) == 5)
 
-    row_select = dialog.get_by_role("combobox", name=f"Permission level for {grantee}")
-    expect(row_select).to_have_text("Commenter")
+        row_select = dialog.get_by_role("combobox", name=f"Permission level for {grantee}")
+        expect(row_select).to_have_text("Commenter")
 
-    # The row's own select offers the same three levels, and Commenter → Viewer
-    # re-levels the grant.
-    row_select.click()
-    _expect_open_option_labels(page, ["Viewer", "Commenter", "Editor"])
-    page.get_by_role("option", name="Viewer").click()
-    _wait_for(lambda: _permissions(server.base_url, server.session_id).get(grantee) == _LEVEL_READ)
+        # The row's own select offers the same three levels, and Commenter → Viewer
+        # re-levels the grant.
+        row_select.click()
+        _expect_open_option_labels(page, ["Viewer", "Commenter", "Editor"])
+        page.get_by_role("option", name="Viewer").click()
+        poll_until(
+            lambda: _permissions(server.base_url, server.session_id).get(grantee) == _LEVEL_READ
+        )
 
-    # Back to Commenter, then reload: the persisted grant renders as Commenter.
-    row_select.click()
-    page.get_by_role("option", name="Commenter").click()
-    _wait_for(
-        lambda: _permissions(server.base_url, server.session_id).get(grantee) == _LEVEL_COMMENT
-    )
-    page.reload()
-    dialog = _open_share_modal(page)
-    expect(dialog.get_by_role("combobox", name=f"Permission level for {grantee}")).to_have_text(
-        "Commenter"
-    )
+        # Back to Commenter, then reload: the persisted grant renders as Commenter.
+        row_select.click()
+        page.get_by_role("option", name="Commenter").click()
+        poll_until(
+            lambda: _permissions(server.base_url, server.session_id).get(grantee) == _LEVEL_COMMENT
+        )
+        page.reload()
+        dialog = _open_share_modal(page)
+        expect(
+            dialog.get_by_role("combobox", name=f"Permission level for {grantee}")
+        ).to_have_text("Commenter")
 
 
 def test_read_only_sharing_offers_read_and_comment_only(
@@ -216,26 +187,26 @@ def test_read_only_sharing_offers_read_and_comment_only(
     """
     server = comment_sharing_read_only_server
     grantee = f"ro-commenter-{uuid.uuid4().hex[:6]}@ui.test"
-    page = _admin_page(browser)
-    page.goto(f"{server.public_url}/c/{server.session_id}")
-    dialog = _open_share_modal(page)
-    expect(dialog).to_contain_text(
-        "This server allows read-only sharing, so people can only be added as "
-        "Viewers or Commenters."
-    )
+    with user_page(browser, headers=_ADMIN_HEADERS) as page:
+        page.goto(f"{server.public_url}/c/{server.session_id}")
+        dialog = _open_share_modal(page)
+        expect(dialog).to_contain_text(
+            "This server allows read-only sharing, so people can only be added as "
+            "Viewers or Commenters."
+        )
 
-    _new_grant_level_select(dialog).click()
-    _expect_open_option_labels(page, ["Viewer", "Commenter"])
-    page.get_by_role("option", name="Commenter").click()
-    dialog.get_by_placeholder("alice@example.com").fill(grantee)
-    dialog.get_by_role("button", name="Invite").click()
-    _wait_for(
-        lambda: _permissions(server.base_url, server.session_id).get(grantee) == _LEVEL_COMMENT
-    )
+        _new_grant_level_select(dialog).click()
+        _expect_open_option_labels(page, ["Viewer", "Commenter"])
+        page.get_by_role("option", name="Commenter").click()
+        dialog.get_by_placeholder("alice@example.com").fill(grantee)
+        dialog.get_by_role("button", name="Invite").click()
+        poll_until(
+            lambda: _permissions(server.base_url, server.session_id).get(grantee) == _LEVEL_COMMENT
+        )
 
-    row = dialog.get_by_title(grantee).locator("xpath=..")
-    expect(row).to_contain_text("Commenter")
-    expect(row.get_by_role("combobox")).to_have_count(0)
+        row = dialog.get_by_title(grantee).locator("xpath=..")
+        expect(row).to_contain_text("Commenter")
+        expect(row.get_by_role("combobox")).to_have_count(0)
 
 
 def test_comment_sharing_off_hides_option_but_renders_existing_grant(
@@ -264,20 +235,20 @@ def test_comment_sharing_off_hides_option_but_renders_existing_grant(
         grantee, server.session_id, _LEVEL_COMMENT
     )
 
-    page = _admin_page(browser)
-    page.goto(f"{server.public_url}/c/{server.session_id}")
-    dialog = _open_share_modal(page)
-    expect(dialog).to_contain_text("Choose who can see this session and what they can do.")
+    with user_page(browser, headers=_ADMIN_HEADERS) as page:
+        page.goto(f"{server.public_url}/c/{server.session_id}")
+        dialog = _open_share_modal(page)
+        expect(dialog).to_contain_text("Choose who can see this session and what they can do.")
 
-    _new_grant_level_select(dialog).click()
-    _expect_open_option_labels(page, ["Viewer", "Editor"])
-    # Close the select by re-picking its current value; Escape can also
-    # dismiss the dialog underneath.
-    page.get_by_role("option", name="Viewer").click()
-    expect(dialog).to_be_visible()
+        _new_grant_level_select(dialog).click()
+        _expect_open_option_labels(page, ["Viewer", "Editor"])
+        # Close the select by re-picking its current value; Escape can also
+        # dismiss the dialog underneath.
+        page.get_by_role("option", name="Viewer").click()
+        expect(dialog).to_be_visible()
 
-    row_select = dialog.get_by_role("combobox", name=f"Permission level for {grantee}")
-    expect(row_select).to_have_text("Commenter")
+        row_select = dialog.get_by_role("combobox", name=f"Permission level for {grantee}")
+        expect(row_select).to_have_text("Commenter")
 
 
 # ---------------------------------------------------------------------------
@@ -303,7 +274,8 @@ def _seed_comment_level_grant(session_id: str, user_id: str) -> None:
 
     ``live_server`` runs without ``comment_sharing``, so its grant route
     refuses level 5; seeding the store mirrors a grant kept after the feature
-    was switched off.
+    was switched off. The commenter UI keys off the session's level, not the
+    feature.
     """
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
@@ -461,7 +433,7 @@ def test_commenter_can_review_but_not_drive_the_agent(
         edit_box.fill(edited)
         card.get_by_role("button", name="Save", exact=True).click()
         expect(_comment_card(file_viewer, edited)).to_be_visible()
-        _wait_for(lambda: edited in {c["body"] for c in _comments(base_url, session_id)})
+        poll_until(lambda: edited in {c["body"] for c in _comments(base_url, session_id)})
     finally:
         ctx.close()
 
@@ -507,7 +479,7 @@ def test_commenter_can_review_but_not_drive_the_agent(
         file_viewer = _open_file(page, base_url, session_id)
         _comment_card(file_viewer, edited).get_by_role("button", name="Delete").click()
         expect(file_viewer).not_to_contain_text(edited)
-        _wait_for(lambda: edited not in {c["body"] for c in _comments(base_url, session_id)})
+        poll_until(lambda: edited not in {c["body"] for c in _comments(base_url, session_id)})
     finally:
         ctx.close()
     assert [c["body"] for c in _comments(base_url, session_id)] == [_OWNER_COMMENT]

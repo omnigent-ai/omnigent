@@ -1,13 +1,4 @@
-"""What a usage write does when its session's owner can't be settled.
-
-With comment sharing on, the owner lookup skips deleted and public grantees, but
-reads a fixed budget of grants and fails past it rather than answer from a lower
-level. With it off, the lookup is one statement with no budget. A usage report
-reads the owner to attribute the turn's cost to the owner's daily spend, before
-it writes anything, so a spent budget leaves both the usage and the cost unwritten.
-The runner relay writes a turn's usage first and charges the daily cost after, so
-there a spent budget skips only the charge, and the relay keeps streaming the turn.
-"""
+"""What a usage write does when the owner lookup for its session runs out of budget."""
 
 from __future__ import annotations
 
@@ -100,6 +91,8 @@ async def test_usage_report_fails_whole_when_the_owner_scan_is_spent(
                 json={"type": "external_session_usage", "data": {"cumulative_cost_usd": cost}},
             )
 
+    # A usage report reads the owner before it writes anything, so a spent budget
+    # leaves both the usage and the daily cost unwritten.
     response = await report(0.5)
     assert response.status_code == 500, response.text
     assert response.json()["error"]["code"] == "internal_error"
@@ -166,6 +159,8 @@ async def test_relay_keeps_streaming_the_turn_when_the_owner_scan_is_spent(
             await collector.stop()
 
     try:
+        # The relay writes the turn's usage before it charges the daily cost, so a
+        # spent budget skips only the charge, and the turn still streams to its end.
         with caplog.at_level(logging.WARNING, logger=orchestration._logger.name):
             await relay_one_turn("turn1")
         assert turn_ends == [(session_id, "completed")]
