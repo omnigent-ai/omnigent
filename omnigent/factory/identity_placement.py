@@ -332,7 +332,9 @@ class PlacementChoices:
         has_own_agent: bool | None = None,
     ) -> dict[str, Any]:
         managed = uses_sandbox_placement(overrides, self.project.config)
-        project_agent = getattr(self, "project_agent", None)
+        project_agent = (
+            getattr(self, "project_agent", None) if self.project.config.get("agent_id") else None
+        )
         project_spec = (
             self.factory.agent_cache.peek_spec(project_agent.id, project_agent.bundle_location)
             if project_agent is not None and self.factory.agent_cache is not None

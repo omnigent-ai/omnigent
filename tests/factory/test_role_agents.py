@@ -176,12 +176,11 @@ def test_each_new_role_gets_its_own_agent(board: Any) -> None:
     [
         {},
         {"harness": "claude-native"},
-        {"harness": "native-claude"},
         {"harness": "codex-native", "model": "role-model", "effort": "low"},
         {"harness": "claude-native", "model": "role-model"},
         {"harness": "claude-native", "effort": "low"},
     ],
-    ids=["inherited", "explicit", "alias", "own-model-and-effort", "own-model", "own-effort"],
+    ids=["inherited", "explicit", "own-model-and-effort", "own-model", "own-effort"],
 )
 def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
     board: Any,
@@ -331,6 +330,29 @@ def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
         )
         assert permission["effective_harness"] == project_harness
         assert permission["effective_permission_mode"] == project.config["permission_mode"]
+
+
+@pytest.mark.parametrize(
+    "project_harness, expected",
+    [
+        ("native-pi", {"model": "project-model", "effort": "high"}),
+        ("native-goose", {}),
+    ],
+    ids=["matching-alias", "different-alias"],
+)
+def test_project_harness_aliases_preserve_only_matching_launch_defaults(
+    project_harness: str, expected: dict[str, str]
+) -> None:
+    from omnigent.factory.session_overlay import with_project_defaults
+
+    merged = with_project_defaults(
+        {},
+        {"harness": project_harness, "model": "project-model", "effort": "high"},
+        has_own_agent=True,
+        agent_harness="pi-native",
+    )
+    assert {key: merged[key] for key in ("model", "effort") if key in merged} == expected
+    assert merged.get("harness") == (project_harness if expected else None)
 
 
 @pytest.mark.parametrize("dashed", [False, True])

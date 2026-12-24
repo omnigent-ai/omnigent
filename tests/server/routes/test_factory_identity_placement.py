@@ -254,14 +254,31 @@ async def test_choice_resource_grid_and_sparse_copy(
             json={"agent": {"from": "server", "agent_id": acp_id}, "expected": fresh},
         )
         assert native_override.status_code == 200, native_override.text
-        for harness, model, valid, reselected_agent in (
-            ("claude-native", "example-model", True, None),
-            (None, "example-model", False, None),
-            ("acp", "example-model", False, None),
-            ("acp", "model-a", True, None),
-            ("claude-native", "example-model", True, str(uuid.UUID(acp_id))),
+        project = projects.get(project_id, user_id=ALICE)
+        assert project is not None
+        for harness, model, valid, reselected_agent, project_only_model in (
+            ("claude-native", "example-model", True, None, False),
+            (None, "example-model", False, None, False),
+            ("acp", "example-model", False, None, False),
+            ("acp", "model-a", True, None, False),
+            ("claude-native", "example-model", True, str(uuid.UUID(acp_id)), False),
+            (None, "example-model", False, None, True),
         ):
             overrides = {**overrides_without_mode, "model": model}
+            if project_only_model:
+                projects.update(
+                    project_id,
+                    user_id=ALICE,
+                    config={
+                        **{
+                            key: value
+                            for key, value in project.config.items()
+                            if key not in {"agent_id", "harness"}
+                        },
+                        "model": model,
+                    },
+                )
+                overrides.pop("model")
             if harness is None:
                 overrides.pop("harness")
             else:
@@ -291,6 +308,7 @@ async def test_choice_resource_grid_and_sparse_copy(
                 assert stored.session_overrides["harness"] == harness
             if not valid:
                 assert "model" in repaired.text.lower(), repaired.text
+        projects.update(project_id, user_id=ALICE, config=project.config)
     identities.update_identity(
         project_id, identity_id, actor_user_id=ALICE, session_overrides=overrides_without_mode
     )
