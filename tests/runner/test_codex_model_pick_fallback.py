@@ -1372,3 +1372,62 @@ async def test_back_to_back_profile_launches_without_an_override_list_the_worksp
         ("system.ai.gpt-6-2-sol",),
         ("system.ai.gpt-6-2-sol",),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("served", "kept"),
+    [
+        pytest.param(
+            ("system.ai.gpt-6-2-sol", "system.ai.gpt-5-5"), True, id="workspace-serves-pick"
+        ),
+        pytest.param(("system.ai.gpt-5-5",), False, id="workspace-dropped-pick"),
+    ],
+)
+async def test_fresh_stored_profile_list_is_confirmed_once_before_retiring_a_pick(
+    served: tuple[str, ...],
+    kept: bool,
+    codex_launch_harness: _LaunchHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fresh stored list that lacks the pick is re-listed once before the pick is retired."""
+    harness = codex_launch_harness
+    harness.routing["databricks_profile"] = True
+    pick = "system.ai.gpt-6-2-sol"
+    harness.snapshot["model_override"] = pick
+    model_catalog_store.write_catalog(
+        "codex-native-databricks-profile",
+        model_catalog_store.fingerprint_of("session-provider", "https://workspace.example.com"),
+        [{"id": "system.ai.gpt-5-5", "model": "system.ai.gpt-5-5", "isDefault": True}],
+    )
+    requests: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        services = [
+            {"name": f"model-services/{model}", "supported_api_types": ["codex/v1/responses"]}
+            for model in served
+        ]
+        return httpx.Response(200, json={"model_services": services})
+
+    transport = httpx.MockTransport(answer)
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kwargs: real_client(**{**kwargs, "transport": transport})
+    )
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_codex_models",
+        _REAL_DISCOVER_CODEX_MODELS,
+    )
+
+    await harness.launch()
+
+    assert len(requests) == 1
+    assert harness.builds[0]["model"] == (pick if kept else "system.ai.gpt-5-5")
+    if kept:
+        assert harness.resets == []
+        assert harness.notices == []
+        assert harness.snapshot["model_override"] == pick
+    else:
+        assert harness.resets == [{"expected_model_override": pick}]
+    harness.probe.assert_not_awaited()

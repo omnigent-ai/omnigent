@@ -2466,11 +2466,14 @@ class CodexLaunchModels:
     :param cached_fallback: Whether the rows are ucode's cached workspace
         listing, read because live discovery failed. That copy can predate a
         newly served model, so a pick it lacks is unknown rather than missing.
+    :param from_store: Whether a profile's rows were read from the shared store
+        rather than listed in this launch, so a pick they lack is unconfirmed.
     """
 
     rows: list[_JsonObject]
     stale: bool
     cached_fallback: bool = False
+    from_store: bool = False
 
 
 async def codex_launch_models(
@@ -2548,8 +2551,15 @@ async def _profile_codex_launch_models(profile: str, *, reload: bool) -> CodexLa
             _PROFILE_CATALOG_HARNESS, fingerprint, _probe
         )
         return CodexLaunchModels(rows=rows, stale=False) if rows else None
-    # Read staleness before ensure_catalog can start a background refresh.
-    stale = model_catalog_store.catalog_is_stale(_PROFILE_CATALOG_HARNESS, fingerprint)
+    # Read staleness and presence before ensure_catalog can start a background refresh.
+    stale = await asyncio.to_thread(
+        model_catalog_store.catalog_is_stale, _PROFILE_CATALOG_HARNESS, fingerprint
+    )
+    from_store = (
+        await asyncio.to_thread(
+            model_catalog_store.read_catalog, _PROFILE_CATALOG_HARNESS, fingerprint
+        )
+    ) is not None
     try:
         rows = await model_catalog_store.ensure_catalog(
             _PROFILE_CATALOG_HARNESS, fingerprint, _probe
@@ -2562,7 +2572,7 @@ async def _profile_codex_launch_models(profile: str, *, reload: bool) -> CodexLa
             stale=False,
             cached_fallback=True,
         )
-    return CodexLaunchModels(rows=rows, stale=stale) if rows else None
+    return CodexLaunchModels(rows=rows, stale=stale, from_store=from_store) if rows else None
 
 
 async def codex_profile_servable_models(profile: str) -> tuple[str, ...] | None:
@@ -2584,10 +2594,14 @@ async def codex_profile_servable_models(profile: str) -> tuple[str, ...] | None:
     if host is None:
         return None
     fingerprint = model_catalog_store.fingerprint_of(profile, host)
-    if model_catalog_store.catalog_is_stale(_PROFILE_CATALOG_HARNESS, fingerprint):
+    if await asyncio.to_thread(
+        model_catalog_store.catalog_is_stale, _PROFILE_CATALOG_HARNESS, fingerprint
+    ):
         models = await _profile_codex_launch_models(profile, reload=True)
         if models is None:
-            stored = model_catalog_store.read_catalog(_PROFILE_CATALOG_HARNESS, fingerprint)
+            stored = await asyncio.to_thread(
+                model_catalog_store.read_catalog, _PROFILE_CATALOG_HARNESS, fingerprint
+            )
             return tuple(str(row["id"]) for row in stored or [])
     else:
         models = await _profile_codex_launch_models(profile, reload=False)

@@ -6045,7 +6045,13 @@ async def _auto_create_codex_terminal(
         if launch_config.model_override and _launch_models is not None:
             pick = launch_config.model_override
             reachable = codex_reachable_model_slug(pick, _launch_models.rows)
-            if reachable is None and _launch_models.stale and _catalog_launch is not None:
+            # A stored profile list may predate a model the workspace added: confirm a
+            # pick it lacks with one live listing before retiring the pick.
+            if (
+                reachable is None
+                and (_launch_models.stale or _launch_models.from_store)
+                and _catalog_launch is not None
+            ):
                 _launch_models = await codex_launch_models(
                     codex_path=_codex_cli_path, launch=_catalog_launch, reload=True
                 )
@@ -6461,24 +6467,22 @@ async def _auto_create_codex_terminal(
     # the override path's listing when it ran, else read the shared store.
     _servable_models: tuple[str, ...] | None = None
     if _codex_launch.profile is not None:
-        try:
-            if _profile_listing_attempted and _launch_models is None:
-                _servable_models = ()
-            elif (
-                _profile_listing_attempted
-                and _launch_models is not None
-                and not _launch_models.stale
-            ):
-                _servable_models = tuple(str(row["id"]) for row in _launch_models.rows)
-            else:
+        if _profile_listing_attempted and _launch_models is None:
+            _servable_models = ()
+        elif (
+            _profile_listing_attempted and _launch_models is not None and not _launch_models.stale
+        ):
+            _servable_models = tuple(str(row["id"]) for row in _launch_models.rows)
+        else:
+            try:
                 _servable_models = await codex_profile_servable_models(_codex_launch.profile)
-        except Exception:  # the builder lists the workspace itself when this fails
-            _logger.warning(
-                "codex profile model list unavailable for session=%s",
-                session_id,
-                exc_info=True,
-                extra={"session_id": session_id},
-            )
+            except Exception:  # the builder lists the workspace itself when this fails
+                _logger.warning(
+                    "codex profile model list unavailable for session=%s",
+                    session_id,
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
     # SDK initialization can block on DNS/auth before model discovery times out.
     # Keep it off the runner loop so heartbeats and other sessions can progress.
     app_server = await asyncio.to_thread(
