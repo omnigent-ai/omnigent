@@ -1333,6 +1333,13 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               poll();
               return;
             }
+            // An own write made while hidden is read at once, as it would have been on screen.
+            if (ownWriteDirty) {
+              clearTimeout(timer);
+              timer = null;
+              poll();
+              return;
+            }
             // A read held while hidden still keeps its spacing, so switching tabs doesn't re-list early.
             if (pendingWhileHidden) {
               pollSpaced();
@@ -1350,7 +1357,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             failures = 0;
             clearTimeout(timer);
             timer = null;
-            if (inFlight) {
+            // A write during a read, or while hidden, is read once that read settles or the page shows.
+            if (inFlight || pageHidden()) {
               ownWriteDirty = true;
             }
             poll();

@@ -1343,6 +1343,29 @@ describe("omnigent SDK runtime", () => {
       expect(listsOf("cards")).toHaveLength(readsBefore + 1);
     });
 
+    it("reads an own write made while the page is hidden as soon as the page shows", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerEveryList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const readsBefore = listsOf("cards").length;
+
+      await pushEvent({ event: "ui.visibility", hidden: true });
+      const write = client.data.collection("cards").create({ title: "Written while hidden" });
+      respond(hostPort, {
+        id: lastRequestId(hostPort),
+        ok: true,
+        result: { id: "b", version: "1" },
+      });
+      await write;
+      await vi.advanceTimersByTimeAsync(200);
+      expect(listsOf("cards")).toHaveLength(readsBefore);
+
+      // Showing the page reads the write at once, not after the change spacing.
+      await pushEvent({ event: "ui.visibility", hidden: false });
+      expect(listsOf("cards")).toHaveLength(readsBefore + 1);
+    });
+
     it("compares a snapshot only over the prefix each watch's own limit covers", async () => {
       await pushEvent({ event: "space.push", live: true });
       const small = [] as number[];
