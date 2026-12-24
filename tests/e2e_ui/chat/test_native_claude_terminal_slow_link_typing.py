@@ -77,8 +77,8 @@ def _caret_clip(page: Page) -> dict[str, float]:
     )
 
 
-def _seconds_until_caret_shows(page: Page, key: str) -> float:
-    """Type *key* and return how long the caret's cells take to look different."""
+def _seconds_until_caret_shows(page: Page, key: str) -> tuple[float, str]:
+    """Type *key*; return how long the caret's cells take to change and the drawn prediction."""
     clip = _caret_clip(page)
     idle: set[bytes] = set()
     sampled_until = time.monotonic() + 1.5
@@ -88,7 +88,11 @@ def _seconds_until_caret_shows(page: Page, key: str) -> float:
     page.keyboard.type(key)
     while time.monotonic() - pressed < 5:
         if page.screenshot(clip=clip) not in idle:
-            return time.monotonic() - pressed
+            elapsed = time.monotonic() - pressed
+            predicted = page.locator(_TERMINAL_VIEW).last.evaluate(
+                "(view) => view.querySelector('.terminal-local-echo')?.textContent ?? ''"
+            )
+            return elapsed, predicted
     raise AssertionError(f"{key!r} never showed at the input caret within 5 s")
 
 
@@ -112,7 +116,7 @@ def test_typed_keys_show_before_a_slow_link_echoes_them(
     assert _shows_typed("h")(screen), f"the first key never reached the input box:\n{screen}"
     page.wait_for_timeout(4 * _ATTACH_DELAY_MS)
 
-    elapsed = _seconds_until_caret_shows(page, "i")
+    elapsed, predicted = _seconds_until_caret_shows(page, "i")
     _log.info("the key showed at the caret after %.0f ms", elapsed * 1000)
     page.keyboard.type(" there", delay=120)
     screen = _wait_for_screen(base_url, session_id, _shows_typed("hi there"), 20.0)
@@ -123,3 +127,4 @@ def test_typed_keys_show_before_a_slow_link_echoes_them(
         f"a typed key took {elapsed * 1000:.0f} ms to show at the caret over a "
         f"{2 * _ATTACH_DELAY_MS} ms round trip (budget {_KEYSTROKE_BUDGET_S * 1000:.0f} ms)"
     )
+    assert predicted == "i", f"the caret changed but drew {predicted!r}, not the typed key"

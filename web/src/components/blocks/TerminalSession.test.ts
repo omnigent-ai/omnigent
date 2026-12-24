@@ -1357,10 +1357,9 @@ describe("TerminalSession", () => {
         (cell) => cell.textContent,
       );
 
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
     term.input("a");
-    await new Promise((resolve) => {
-      setTimeout(resolve, 40);
-    });
+    now.mockReturnValue(40);
     await echo("a");
     term.input("b");
     expect(drawn()).toEqual(["b"]);

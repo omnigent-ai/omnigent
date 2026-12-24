@@ -27,13 +27,9 @@ interface TerminalThemeCore {
 }
 
 /**
- * Draws typed characters over a terminal's cells until a slow connection echoes them.
- *
- * Predictions live only in an overlay, never in the buffer, and show only once an earlier echo
- * on this attach took {@link LOCAL_ECHO_LATENCY_MS} or longer. Each one waits for the screen to
- * show the character with the cursor past it; any other change to its cell or the cursor drops
- * them all. Input other than a printable ASCII key stops prediction until the next slow echo,
- * so a prompt that does not echo (such as a password) never shows what is typed.
+ * Draws typed characters over a terminal's cells, outside its buffer, until a slow connection
+ * echoes them. Prediction starts after an echo that took {@link LOCAL_ECHO_LATENCY_MS} or longer
+ * and stops on other input or output that does not continue the echoed line.
  */
 export class TerminalLocalEcho {
   private readonly term: Terminal;
@@ -46,6 +42,8 @@ export class TerminalLocalEcho {
   private holding = false;
   private latency = 0;
   private expiry: number | undefined;
+  /** Where the cursor was when the last prediction was echoed. */
+  private echoedTo: { x: number; row: number } | null = null;
 
   constructor(term: Terminal, now: () => number = () => performance.now()) {
     this.term = term;
@@ -61,6 +59,10 @@ export class TerminalLocalEcho {
       term.onScroll(() => this.render()),
       term.onResize(() => this.reset()),
       term.buffer.onBufferChange(() => this.reset()),
+      term.parser.registerCsiHandler({ final: "m" }, (params) => {
+        if (concealsText(params)) this.reset();
+        return false;
+      }),
     ];
   }
 
@@ -105,28 +107,32 @@ export class TerminalLocalEcho {
   }
 
   private reconcile(): void {
-    if (this.pending.length === 0) return;
     const buffer = this.term.buffer.active;
-    const cursorRow = buffer.baseY + buffer.cursorY;
-    while (this.pending.length > 0) {
-      const head = this.pending[0];
-      const text = this.cellText(head.x, head.row);
-      const cursorPast =
-        cursorRow > head.row || (cursorRow === head.row && buffer.cursorX > head.x);
-      if (text === head.char && cursorPast) {
-        this.pending.shift();
-        if (!this.holding && head.original !== head.char) this.sample(this.now() - head.sentAt);
-        continue;
-      }
-      if (text !== head.original && text !== head.char) return this.reset();
-      break;
-    }
+    const cursor = { x: buffer.cursorX, row: buffer.baseY + buffer.cursorY };
     const head = this.pending.at(0);
     if (!head) {
+      // Output that moves the cursor on may have started a prompt that does not echo.
+      if (cursor.x !== this.echoedTo?.x || cursor.row !== this.echoedTo.row) this.confident = false;
+      return;
+    }
+    const echoed = cursor.x - head.x;
+    if (cursor.row !== head.row || echoed < 0 || echoed > this.pending.length) return this.reset();
+    const settled = this.pending.every((prediction, index) => {
+      const cell = buffer.getLine(prediction.row)?.getCell(prediction.x);
+      const text = cell?.getChars() || " ";
+      if (index < echoed) return text === prediction.char && !cell?.isInvisible();
+      return text === prediction.original || text === prediction.char;
+    });
+    if (!settled) return this.reset();
+    for (const prediction of this.pending.splice(0, echoed)) {
+      if (!this.holding && prediction.original !== prediction.char) {
+        this.sample(this.now() - prediction.sentAt);
+      }
+    }
+    if (this.pending.length === 0) {
       this.holding = false;
+      this.echoedTo = cursor;
       window.clearTimeout(this.expiry);
-    } else if (buffer.cursorX !== head.x || cursorRow !== head.row) {
-      return this.reset();
     } else {
       this.armExpiry();
     }
@@ -152,6 +158,7 @@ export class TerminalLocalEcho {
     this.pending = [];
     this.confident = false;
     this.holding = false;
+    this.echoedTo = null;
     this.render();
   }
 
@@ -201,4 +208,18 @@ export class TerminalLocalEcho {
     const palette = cell?.isBgPalette() ? colors?.ansi?.[cell.getBgColor()]?.css : undefined;
     return palette ?? colors?.background?.css ?? this.term.options.theme?.background ?? "";
   }
+}
+
+/** Whether an SGR sequence turns on concealed text, skipping extended colour arguments. */
+function concealsText(params: (number | number[])[]): boolean {
+  for (let index = 0; index < params.length; index++) {
+    const param = params[index];
+    if (param === 8) return true;
+    if (param === 38 || param === 48 || param === 58) {
+      const mode = params[index + 1];
+      if (mode === 5) index += 2;
+      else if (mode === 2) index += 4;
+    }
+  }
+  return false;
 }

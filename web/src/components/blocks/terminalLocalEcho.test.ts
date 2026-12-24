@@ -1,3 +1,4 @@
+// Guards when the terminal draws typed keys ahead of their echo, and when it must not.
 import { Terminal } from "@xterm/xterm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TerminalLocalEcho } from "./terminalLocalEcho";
@@ -19,7 +20,7 @@ describe("TerminalLocalEcho", () => {
       cols,
       rows,
       allowProposedApi: true,
-      theme: { background: "#101010", foreground: "#e0e0e0" },
+      theme: { background: "#101010", foreground: "#e0e0e0", blue: "#3050f0" },
     });
     term.open(container);
     const screen = container.querySelector(".xterm-screen")!;
@@ -158,18 +159,47 @@ describe("TerminalLocalEcho", () => {
 
   it.each([
     ["shows another character under the cursor", "z\b"],
+    ["shows another character under a later prediction", "\x1b[3Gz\x1b[2G"],
+    ["echoes the keys with the cursor further on", "bc!"],
     ["moves the cursor elsewhere", "\x1b[3;1H"],
     ["resizes", null],
   ])("drops every prediction when the screen %s", async (_case, output) => {
-    const { term, write, type, drawn, slowEcho } = setup();
+    const { term, clock, write, type, drawn, slowEcho } = setup();
     await slowEcho("a");
     type("bc");
     expect(drawn()).toHaveLength(2);
+    clock.now += 100;
     if (output === null) term.resize(30, 5);
     else await write(output);
     expect(drawn()).toEqual([]);
     type("d");
     expect(drawn()).toEqual([]);
+  });
+
+  it.each([
+    ["output moves the cursor from an unechoed key to a prompt", "", "accepted\r\nPassword: ", ""],
+    ["output moves the cursor on after an echo", "", "a", "\r\nPassword: "],
+    ["the echo is concealed", "\x1b[8m", "a", ""],
+    ["concealment starts after an echo", "", "a", "\x1b[8m"],
+  ])("never draws a key once %s", async (_case, style, reply, later) => {
+    const { clock, write, type, drawn } = setup({ cols: 40 });
+    await write(`Select: ${style}`);
+    type("a");
+    clock.now += 100;
+    await write(reply);
+    await write(later);
+    type("x");
+    expect(drawn()).toEqual([]);
+  });
+
+  it("keeps predicting through colour changes and paints over the cell's palette background", async () => {
+    const { container, write, type, drawn, slowEcho } = setup();
+    await slowEcho("a");
+    await write("\x1b[38;5;8;44m \x1b[D");
+    type("b");
+    expect(drawn()).toEqual([["b", 1, 0]]);
+    const cell = container.querySelector<HTMLElement>(".terminal-local-echo span")!;
+    expect(cell.style.background).toBe("rgb(48, 80, 240)");
   });
 
   it("drops predictions that are not echoed in time", async () => {

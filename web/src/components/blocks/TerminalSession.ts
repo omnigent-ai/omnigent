@@ -1212,9 +1212,9 @@ export class TerminalSession implements DraftTerminal {
     } catch {
       /* noop */
     }
+    this.localEcho.dispose();
     // Dispose the WebGL renderer before the terminal so its canvas and
     // GL context are released while the terminal still owns them.
-    this.localEcho.dispose();
     this.webgl?.dispose();
     this.term.dispose();
   }
