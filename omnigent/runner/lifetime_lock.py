@@ -111,7 +111,7 @@ def runner_lifetime_lock_proves_exit(log_directory: Path, runner_id: str) -> boo
             pid, create_time = int(pid_text), float(create_time_text)
             if pid <= 0 or not math.isfinite(create_time) or create_time < 0:
                 return False
-            if _proc.process_create_time(pid) == create_time:
+            if not _proc.process_identity_proves_exit(pid, create_time):
                 return False
         finally:
             os.close(descriptor)

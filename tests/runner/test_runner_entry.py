@@ -4538,6 +4538,9 @@ def test_main_reports_tunnel_rejection_without_traceback(
         "fifo",
         "symlink",
         "released_live_identity",
+        "copied_live_identity",
+        "unreadable_live_identity",
+        "process_read_error",
     ],
 )
 def test_main_retains_lifetime_lock_until_process_exit(
@@ -4545,6 +4548,8 @@ def test_main_retains_lifetime_lock_until_process_exit(
 ) -> None:
     import subprocess
     from textwrap import indent
+
+    import psutil
 
     from omnigent.host.connect import _build_runner_env
     from omnigent.runner.identity import RUNNER_STOP_EVIDENCE_ENV_VAR
@@ -4580,7 +4585,7 @@ def test_main_retains_lifetime_lock_until_process_exit(
     lock_failure = state == "creation_failures"
     if state == "preexisting":
         lock_path.touch()
-    if state == "released_live_identity":
+    if state in {"released_live_identity", "unreadable_live_identity", "process_read_error"}:
         bootstrap = (
             "import os\n"
             "from omnigent.runner.lifetime_lock import acquire_runner_lifetime_lock\n"
@@ -4657,13 +4662,35 @@ def test_main_retains_lifetime_lock_until_process_exit(
                 target = log_directory / "other.lock"
                 target.write_text("1 0\n")
                 lock_path.symlink_to(target)
-        if state in {"preexisting", "released_live_identity"}:
+        if state in {
+            "preexisting",
+            "released_live_identity",
+            "copied_live_identity",
+            "unreadable_live_identity",
+            "process_read_error",
+        }:
             from omnigent.inner._proc import process_create_time
 
             pid, create_time = lock_path.read_text().split()
             assert int(pid) == process.pid
             assert float(create_time) == process_create_time(process.pid)
-        assert not runner_lifetime_lock_proves_exit(log_directory, runner_id)
+        if state == "copied_live_identity":
+            identity = lock_path.read_bytes()
+            original_inode = lock_path.stat().st_ino
+            lock_path.unlink()
+            lock_path.write_bytes(identity)
+            assert lock_path.stat().st_ino != original_inode
+        with monkeypatch.context() as process_probe:
+            if state in {"unreadable_live_identity", "process_read_error"}:
+
+                def unreadable_process(pid: int) -> psutil.Process:
+                    assert pid == process.pid
+                    if state == "unreadable_live_identity":
+                        raise psutil.AccessDenied(pid)
+                    raise psutil.Error("process identity unavailable")
+
+                process_probe.setattr(psutil, "Process", unreadable_process)
+            assert not runner_lifetime_lock_proves_exit(log_directory, runner_id)
         process.kill()
         process.wait(timeout=5)
     if lock_failure or state == "factory_off":
