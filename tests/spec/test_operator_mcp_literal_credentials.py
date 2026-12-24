@@ -1,9 +1,11 @@
 """Literal MCP credentials in an operator-authored agent are reported at registration."""
 
+import asyncio
 import logging
 import os
 import tempfile
 import textwrap
+import threading
 from pathlib import Path
 
 import yaml
@@ -647,6 +649,61 @@ def test_builtin_bundles_are_counted_and_never_refused() -> None:
     assert handler.messages == [
         f"{LOG_PREFIX} agent=builtin-ops server=search field=headers confidence=low enforced=false"
     ]
+
+
+def _malformed_builtin_bundle() -> bytes:
+    # The MCP file is not valid YAML, and the line the parser rejects holds a literal credential.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        source = Path(tmpdir) / "src"
+        (source / "tools" / "mcp").mkdir(parents=True)
+        (source / "config.yaml").write_text(
+            "spec_version: 1\nname: builtin-ops\nprompt: test\n"
+            "executor: {type: omnigent, config: {harness: grok}}\n"
+        )
+        (source / "tools" / "mcp" / "search.yaml").write_text(
+            f"name: search\nheaders: {{Authorization: [{_LITERAL}\n"
+        )
+        return app._tar_gz_dir(source)
+
+
+def test_a_failed_builtin_check_logs_no_source_text(monkeypatch) -> None:
+    records: list[logging.LogRecord] = []
+
+    class _All(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = _All(level=logging.DEBUG)
+    server_logger = logging.getLogger(app._logger.name)
+    monkeypatch.setattr(server_logger, "level", logging.DEBUG)
+    server_logger.addHandler(handler)
+    try:
+        app._report_builtin_mcp_literal_credentials("builtin-ops", _malformed_builtin_bundle())
+    finally:
+        server_logger.removeHandler(handler)
+
+    failures = [r for r in records if "check failed for built-in builtin-ops" in r.getMessage()]
+    assert [r.levelno for r in failures] == [logging.WARNING]
+    assert all(r.exc_info is None and r.exc_text is None for r in records)
+    assert not any(_LITERAL in r.getMessage() for r in records)
+
+
+def test_builtin_scan_runs_off_the_event_loop(monkeypatch) -> None:
+    scanned: list[int] = []
+    monkeypatch.setattr(
+        app,
+        "_scan_builtin_mcp_literal_credentials",
+        lambda name, bundle_bytes: scanned.append(threading.get_ident()),
+    )
+
+    async def _seed() -> int:
+        app._report_builtin_mcp_literal_credentials("builtin-ops", b"bundle")
+        return threading.get_ident()
+
+    # asyncio.run joins the default executor before it returns.
+    loop_thread = asyncio.run(_seed())
+
+    assert len(scanned) == 1 and scanned[0] != loop_thread
 
 
 class _NoAgents:

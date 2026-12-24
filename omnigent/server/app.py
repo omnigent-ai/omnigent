@@ -1789,7 +1789,7 @@ def _tar_gz_dir(bundle_dir: Path) -> bytes:
     return buf.getvalue()
 
 
-def _report_builtin_mcp_literal_credentials(name: str, bundle_bytes: bytes) -> None:
+def _scan_builtin_mcp_literal_credentials(name: str, bundle_bytes: bytes) -> None:
     """Logs literal MCP credentials in a built-in agent's bundle; never raises."""
     import tempfile
 
@@ -1800,10 +1800,27 @@ def _report_builtin_mcp_literal_credentials(name: str, bundle_bytes: bytes) -> N
         try:
             raw_spec = load(bundle_bytes, dest=Path(tmpdir), expand_env=False)
             report_literal_credentials(raw_spec, name, enforced=False)
-        except Exception:  # counting must not stop a built-in from registering
-            _logger.debug(
-                "literal MCP credential check failed for built-in %s", name, exc_info=True
+        except Exception as exc:  # noqa: BLE001 - counting must not stop a built-in registering
+            # Parser errors can quote the offending line, so log only the exception class.
+            _logger.warning(
+                "literal MCP credential check failed for built-in %s (%s)",
+                name,
+                type(exc).__name__,
             )
+
+
+def _report_builtin_mcp_literal_credentials(name: str, bundle_bytes: bytes) -> None:
+    """Scans a built-in agent's bundle for literal MCP credentials; never raises.
+
+    Inside a running event loop the scan, which extracts and parses the bundle, runs on the
+    default executor, which the loop joins at shutdown; it only logs, so nothing waits for it.
+    """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        _scan_builtin_mcp_literal_credentials(name, bundle_bytes)
+        return
+    loop.run_in_executor(None, _scan_builtin_mcp_literal_credentials, name, bundle_bytes)
 
 
 def _ensure_builtin_agent(
