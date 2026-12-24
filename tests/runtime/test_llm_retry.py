@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -155,6 +156,59 @@ def test_classify_http_413_without_overflow_stays_permanent(
     # No content-length phrase — the 413 gate must not over-classify.
     assert isinstance(result, PermanentLLMError)
     assert result.code == "413"
+
+
+@pytest.mark.parametrize(
+    ("status_code", "body", "expected_max", "expected_actual"),
+    [
+        pytest.param(
+            400,
+            json.dumps(
+                {
+                    "error": {
+                        "code": "context_length_exceeded",
+                        "message": (
+                            "This model's maximum context length is 128000 tokens. "
+                            "However, you requested 142000 tokens."
+                        ),
+                        "details": "x" * 1200,
+                    }
+                }
+            ),
+            128000,
+            142000,
+            id="openai-json-over-1000-chars",
+        ),
+        pytest.param(
+            413,
+            f"{'x' * 1200} exceeds maximum allowed content length. "
+            "RequestSize(bytes): 33967957, Limit(bytes): 33554432",
+            33554432 // 4,
+            33967957 // 4,
+            id="byte-cap-after-1000-chars",
+        ),
+    ],
+)
+def test_classify_http_context_overflow_survives_body_truncation(
+    retryable_status_codes: list[int],
+    status_code: int,
+    body: str,
+    expected_max: int,
+    expected_actual: int,
+) -> None:
+    """Overflow detection reads the full body while detail text stays truncated."""
+    exc = _make_http_status_error(status_code, body=body)
+
+    result = classify_llm_error(exc, retryable_status_codes)
+
+    assert isinstance(result, ContextWindowExceededError)
+    assert result.code == "context_length_exceeded"
+    assert result.max_context_tokens == expected_max
+    assert result.actual_tokens == expected_actual
+    assert result.detail is not None
+    assert result.detail.response_body is not None
+    assert len(result.detail.response_body) == 1003
+    assert result.detail.response_body.endswith("...")
 
 
 def test_classify_unknown_exception(

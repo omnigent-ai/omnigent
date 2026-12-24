@@ -31,6 +31,8 @@ _logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
+_MAX_ERROR_BODY_CHARS = 1000
+
 
 @dataclass
 class _OverflowTokens:
@@ -197,7 +199,13 @@ def _classify_http_error(
         :class:`PermanentLLMError`.
     """
     status = exc.response.status_code
-    body = _safe_response_text(exc.response)
+    # Parse the full body before truncating so large JSON or prefixed messages still match.
+    raw_body = _safe_response_text(exc.response, max_chars=None)
+    body = (
+        raw_body[:_MAX_ERROR_BODY_CHARS] + "..."
+        if len(raw_body) > _MAX_ERROR_BODY_CHARS
+        else raw_body
+    )
     detail = LLMErrorDetail(status_code=status, response_body=body)
     code = str(status)
     message = f"LLM returned HTTP {status}: {body}"
@@ -205,7 +213,7 @@ def _classify_http_error(
     # HTTP 400, or a 413 byte-cap rejection from the edge, may be a context
     # overflow — check before the generic split so the workflow can compact.
     if status in (400, 413):
-        overflow = _detect_context_overflow(body)
+        overflow = _detect_context_overflow(raw_body)
         if overflow is not None:
             return ContextWindowExceededError(
                 f"Context window exceeded: "
@@ -248,19 +256,24 @@ def compute_backoff_delay(
     return float(delay)
 
 
-def _safe_response_text(response: httpx.Response) -> str:
+def _safe_response_text(
+    response: httpx.Response,
+    *,
+    max_chars: int | None = _MAX_ERROR_BODY_CHARS,
+) -> str:
     """
-    Safely extract response body text, truncating if very long.
+    Safely extract response body text, optionally truncating for display.
 
     :param response: The httpx response object.
-    :returns: Response body text, truncated to 1000 chars.
+    :param max_chars: Maximum characters to keep, or ``None`` for the full body.
+    :returns: Response body text, truncated with ``"..."`` when *max_chars* is exceeded.
     """
     try:
         text = response.text
     except Exception:
         return "<unreadable response body>"
-    if len(text) > 1000:
-        return text[:1000] + "..."
+    if max_chars is not None and len(text) > max_chars:
+        return text[:max_chars] + "..."
     return text
 
 
