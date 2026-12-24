@@ -39,6 +39,7 @@ import anyio
 import httpx
 
 from omnigent.util.http_retry import bounded_retry_after_seconds
+from omnigent.util.json_serialization import json_value_transport_safe
 
 # How long to keep retrying transient 429 / 499 / 5xx / connect errors on the
 # policy evaluate POST before asking a person or blocking the request.
@@ -876,7 +877,13 @@ def post_evaluate_with_retry(
     # a second approval card. The ``elicit_evaluate_`` namespace is validated
     # server-side by ``_EVALUATE_HOOK_ELICITATION_ID_RE``.
     elicitation_id = f"elicit_evaluate_{secrets.token_hex(16)}"
-    request_body = {**eval_request, "_omnigent_elicitation_id": elicitation_id}
+    try:
+        # Once, not per attempt: a lone surrogate becomes U+FFFD so the body can be sent.
+        request_body = json_value_transport_safe(
+            {**eval_request, "_omnigent_elicitation_id": elicitation_id}
+        )
+    except (RecursionError, TypeError, ValueError) as exc:
+        return None, f"{REQUEST_ENCODING_FAILED_ERROR}: {type(exc).__name__}"
     deadline = time.monotonic() + _EVALUATE_POLICY_RETRY_BUDGET_S
     backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
     timeout = httpx.Timeout(read_timeout, connect=_EVALUATE_POLICY_CONNECT_TIMEOUT_S)
