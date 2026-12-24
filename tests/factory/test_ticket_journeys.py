@@ -2387,8 +2387,9 @@ async def test_list_card_query_budget_is_constant(
         return [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
 
     extra = len(selects(observed)) - len(selects(baseline))
-    assert extra == {"direct": 11, "project": 15, "restricted": 17}[access_mode], selects(observed)
-    assert len(selects(observed)) == {"direct": 14, "project": 19, "restricted": 21}[access_mode]
+    # The restricted directory check reuses loaded session rows, so it costs no extra reads.
+    assert extra == {"direct": 11, "project": 15, "restricted": 15}[access_mode], selects(observed)
+    assert len(selects(observed)) == {"direct": 14, "project": 19, "restricted": 19}[access_mode]
     assert len(listed["data"]) == count
     assert all(row["card_status"]["agents_total"] == 4 for row in listed["data"])
     assert all(len(row["card_status"]["agents"]) == 3 for row in listed["data"])
