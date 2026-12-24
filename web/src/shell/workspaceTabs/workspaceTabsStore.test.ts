@@ -1999,19 +1999,26 @@ describe("the Chrome rail mirror", () => {
   });
 
   it("settles onto the tab the mirror added for the same host tab, keeping Back in step", async () => {
-    const { store } = makeStore({ initial: initial([files, chrome("B", opening)], "F") });
+    const hostC = { kind: "chrome", tab: "host-c" } as const;
+    const { store } = makeStore({
+      initial: initial([files, chrome("A", hostA), chrome("B", opening), chrome("C", hostC)], "F"),
+    });
     // The host listed the new tab before it answered the request.
-    store.mirrorChromeTabs([opening, { kind: "chrome", tab: "host-b" }], null, true);
-    const duplicate = store.tabs().find((tab) => tab.id !== "F" && tab.id !== "B")!.id;
-    store.select(duplicate);
+    store.mirrorChromeTabs([hostA, opening, hostC, { kind: "chrome", tab: "host-b" }], null, true);
+    const duplicate = store.tabs().find((tab) => !["F", "A", "B", "C"].includes(tab.id))!.id;
+    for (const id of ["A", duplicate, "C", duplicate]) store.select(id);
     store.settleChromeOpening("request-b", "host-b");
     expect(store.findTab(duplicate)).toBeUndefined();
     expect(store.selectedTab()).toMatchObject({
       id: "B",
       place: { kind: "chrome", tab: "host-b" },
     });
-    await store.go("back");
-    expect(store.selectedTabId()).toBe("F");
+    expectInvariant(store);
+    const back = async () => {
+      await store.go("back");
+      return store.selectedTabId();
+    };
+    expect([await back(), await back(), await back(), await back()]).toEqual(["C", "B", "A", "F"]);
   });
 });
 

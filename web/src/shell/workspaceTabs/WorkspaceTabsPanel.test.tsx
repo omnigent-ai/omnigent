@@ -4119,19 +4119,24 @@ describe("Chrome browser tabs", () => {
     expect(await go("back")).toEqual({ kind: "chrome", tab: "three-again" });
   });
 
-  it("brings back a pinned last Chrome tab the host keeps in a full strip, in place, with its visits", async () => {
-    const one = {
-      id: "saved-one",
-      place: { kind: "chrome" as const, tab: "one" },
-      binding: { kind: "chrome" as const },
-      openedBy: "user" as const,
-      pinned: true as const,
-    };
-    const others = Array.from({ length: MAX_WORKSPACE_TABS - 1 }, (_, index) => ({
+  /** A saved tab for host tab `tab`. */
+  const savedChromeTab = (tab: string) => ({
+    id: `saved-${tab}`,
+    place: { kind: "chrome" as const, tab },
+    binding: { kind: "chrome" as const },
+    openedBy: "user" as const,
+  });
+  /** Saved Files tabs that fill the strip up to its limit after `taken` other tabs. */
+  const filesFilling = (taken: number) =>
+    Array.from({ length: MAX_WORKSPACE_TABS - taken }, (_, index) => ({
       id: `saved-files-${index}`,
       place: { kind: "files" as const, path: `src/file-${index}.ts` },
       openedBy: "user" as const,
     }));
+
+  it("brings back a pinned last Chrome tab the host keeps in a full strip, in place, with its visits", async () => {
+    const one = { ...savedChromeTab("one"), pinned: true as const };
+    const others = filesFilling(1);
     const timeline = [
       { tabId: others[0].id, place: others[0].place },
       { tabId: one.id, place: one.place },
@@ -4172,19 +4177,9 @@ describe("Chrome browser tabs", () => {
   });
 
   it("brings back a tab the host keeps once a full strip has room, after another took its slot", async () => {
-    const chromeTab = (tab: string) => ({
-      id: `saved-${tab}`,
-      place: { kind: "chrome" as const, tab },
-      binding: { kind: "chrome" as const },
-      openedBy: "user" as const,
-    });
-    const one = { ...chromeTab("one"), pinned: true as const };
-    const two = chromeTab("two");
-    const others = Array.from({ length: MAX_WORKSPACE_TABS - 2 }, (_, index) => ({
-      id: `saved-files-${index}`,
-      place: { kind: "files" as const, path: `src/file-${index}.ts` },
-      openedBy: "user" as const,
-    }));
+    const one = { ...savedChromeTab("one"), pinned: true as const };
+    const two = savedChromeTab("two");
+    const others = filesFilling(2);
     const timeline = [
       { tabId: one.id, place: one.place },
       { tabId: two.id, place: two.place },
@@ -4338,6 +4333,38 @@ describe("Chrome browser tabs", () => {
     await connect(hostState([ONE]), false);
     expect(chromePlaces()).toEqual([{ kind: "chrome" }]);
     expect(sent("new_tab")).toEqual([]);
+  });
+
+  it("opens a new Chrome tab from the desktop's New Browser Tab while the embedded Browser is off", async () => {
+    type CommandListener = (event: { command: string; browserViewId: string | null }) => void;
+    let sendCommand: CommandListener = () => {};
+    Object.assign(window, {
+      omnigentDesktop: {
+        kind: "electron",
+        onDesktopCommand: (callback: CommandListener) => {
+          sendCommand = callback;
+          return () => {};
+        },
+        setDesktopCommandState: () => {},
+      },
+    });
+    onTestFinished(() => {
+      resetDesktopCommandsForTests();
+      Reflect.deleteProperty(window, "omnigentDesktop");
+    });
+    renderChrome({ showBrowserTab: false });
+    await startChrome([ONE]);
+    act(() => sendCommand({ command: "new-browser-tab", browserViewId: null }));
+    await waitFor(() => expect(sent("new_tab")).toHaveLength(1));
+    const [request] = sent("new_tab");
+    await hostSays([ONE, TWO], "two", { [String(request.request_id)]: "two" });
+    await waitFor(() =>
+      expect(store().selectedTab()?.place).toEqual({ kind: "chrome", tab: "two" }),
+    );
+    expect(chromePlaces()).toEqual([
+      { kind: "chrome", tab: "one" },
+      { kind: "chrome", tab: "two" },
+    ]);
   });
 
   it("opens a link in a new Chrome tab, showing the Chrome browser first when it isn't open", async () => {

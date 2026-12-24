@@ -121,6 +121,17 @@ export function replaceNewTab(
   return collapseRepeats({ visits, cursor });
 }
 
+/** Tab `fromTabId`'s visits become `into`'s, as when two tabs turn out to be one; repeats collapse. */
+export function mergeTabVisits(
+  state: WorkspaceHistoryState,
+  fromTabId: TabId,
+  into: Visit,
+): WorkspaceHistoryState {
+  if (!state.visits.some((visit) => visit.tabId === fromTabId)) return state;
+  const visits = state.visits.map((visit) => (visit.tabId === fromTabId ? { ...into } : visit));
+  return collapseRepeats({ visits, cursor: state.cursor });
+}
+
 /**
  * A tab's visits now show `place` (an opening that became a host tab); repeats this makes
  * collapse, and the cursor stays on the visit it was on.
@@ -396,6 +407,10 @@ export class WorkspaceHistory {
 
   replaceNewTab(oldTabId: TabId, visit: Visit): void {
     this.current = replaceNewTab(this.current, oldTabId, visit);
+  }
+
+  mergeTabVisits(fromTabId: TabId, into: Visit): void {
+    this.current = mergeTabVisits(this.current, fromTabId, into);
   }
 
   rewriteTabPlaces(tabId: TabId, place: WorkspacePlace): void {

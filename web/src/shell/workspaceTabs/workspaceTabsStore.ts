@@ -1717,17 +1717,16 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
         candidate.place.kind === "chrome" &&
         candidate.place.tab === tabId,
     );
+    const place: ChromePlace = { kind: "chrome", tab: tabId };
     followingChrome = true;
     try {
       if (duplicate) {
-        // Both stand for the same host tab, so Draw has nothing to hold.
-        if (selectedTabId === duplicate.id) {
-          markSelected(tab.id, false);
-          history.recordStep(visitOf(tab));
-        }
+        // Both stand for the same host tab: the tab takes the other's visits and selection, which
+        // Draw has no reason to hold.
+        history.mergeTabVisits(duplicate.id, { tabId: tab.id, place });
+        if (selectedTabId === duplicate.id) markSelected(tab.id, false);
         removeTab(duplicate.id, false);
       }
-      const place: ChromePlace = { kind: "chrome", tab: tabId };
       replaceTab({ ...tab, place });
       history.rewriteTabPlaces(tab.id, place);
     } finally {
