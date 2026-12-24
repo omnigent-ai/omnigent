@@ -2589,7 +2589,9 @@ def test_interrupt_waits_for_agy_to_show_the_turn_before_pressing(
     monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handle))
     monkeypatch.setattr(rpc, "_csrf_token_for_port", lambda _port: "test-token")
     monkeypatch.setattr(interrupt, "resolve_language_server_port", lambda *_args, **_kw: _PORT)
-    monkeypatch.setattr(executor_mod, "_INTERRUPT_CONFIRM_TIMEOUT_S", 0.4)
+    # Keep bound-reached rows fast; successful stops use the product confirmation budget.
+    if not starts:
+        monkeypatch.setattr(executor_mod, "_INTERRUPT_CONFIRM_TIMEOUT_S", 0.4)
     executor = _executor(tmp_path)
 
     async def _drive() -> tuple[list[ExecutorEvent], bool]:
@@ -2603,6 +2605,8 @@ def test_interrupt_waits_for_agy_to_show_the_turn_before_pressing(
     events, stopped = asyncio.run(_drive())
     assert stopped is starts
     assert calls.count("CancelCascadeInvocation") == int(starts)
+    if starts:
+        assert calls.index("CancelCascadeInvocation") > calls.index("GetAllCascadeTrajectories", 1)
     assert isinstance(events[0], TurnCancelled if starts else ExecutorError)
 
 
