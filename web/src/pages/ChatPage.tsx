@@ -4690,10 +4690,18 @@ function ComposerImpl(
     textareaRef.current = tailTextareaRef.current;
   };
 
+  // A side chat ignores a focus request while another text field has focus, so
+  // the composer that opened it lets go first.
+  const handFocusToSideChat = (childId: string) => {
+    const textarea = textareaRef.current;
+    if (textarea !== null && isComposerTargetFocused(textarea)) textarea.blur();
+    useChatStore.getState().requestSideChatFocus(childId);
+  };
+
   const openPendingSideChat = (sourceId: string) => {
     const store = useChatStore.getState();
     const pendingId = newPendingSideChatId();
-    store.requestSideChatFocus(pendingId);
+    handFocusToSideChat(pendingId);
     store.openSideChatWithDraft(pendingId, "", sourceId);
   };
 
@@ -4794,6 +4802,7 @@ function ComposerImpl(
             if (valueRef.current === submitted) {
               dirtyRef.current = true;
               replaceText("");
+              handFocusToSideChat(childSessionId);
             }
             useChatStore.getState().openSideChatWithDraft(childSessionId, question, sourceId);
           },
@@ -4986,7 +4995,7 @@ function ComposerImpl(
           : (sendDisabledReason ??
             (disabled ? "This session can't take messages right now." : null));
   const workflowBlockedReason = blockedReasonFor("run a workflow");
-  // "Use this" on the open question's card sends its suggestion and leaves the draft alone.
+  // "Use this" in the question's tray sends its suggestion and leaves the draft alone.
   const answerFactoryQuestion = (answer: string) => {
     const reason = blockedReasonFor("answer the Lead");
     if (reason) {
@@ -5478,7 +5487,11 @@ function ComposerImpl(
             label never peeks a nameless tray. */}
         {subAgentLabel ? <SubagentComposerTray label={subAgentLabel} /> : null}
         {openQuestion !== null && (
-          <FactoryQuestionTray question={openQuestion.question} suggested={suggested} />
+          <FactoryQuestionTray
+            conversationId={conversationId ?? null}
+            question={openQuestion.question}
+            suggested={suggested}
+          />
         )}
         {/* Mounted on mobile too, where the bar is hidden, so the session's PR reads don't depend on layout. */}
         <ComposerGitStatusSource {...composerGitArgs}>
