@@ -53,6 +53,8 @@ from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.db.test_envelope import _XorCipher
 from tests.factory._beta_helpers import opt_in_runtime
 
+UNVERIFIED_OWNER = {"kind": "unverified"}
+
 
 @pytest.fixture
 def connections(runtime_init: None, db_uri: str) -> Iterator[Any]:
@@ -227,6 +229,7 @@ def test_rule_revisions_do_not_change_watcher_generation(
             "unknown-provider",
             "account-unreadable",
             "missing-state",
+            "null-events",
         )
     ],
 )
@@ -259,6 +262,8 @@ def test_owned_watcher_refuses_mutations(
             payload["provider"] = "unknown"
         elif document_state == "account-unreadable":
             payload["account_ref"] = None
+        elif document_state == "null-events":
+            payload["events"] = None
         else:
             payload.pop("desired_state")
         assert beta.put_doc(project, "connection_rule", expected["connection_id"], payload)
@@ -294,8 +299,9 @@ def test_owned_watcher_refuses_mutations(
     permissions.ensure_user("reader@example.test")
     with pytest.raises(OmnigentError):
         permissions.grant_for_scheduled_task("reader@example.test", task.id, LEVEL_READ)
+    # An unreadable rule may still name this task, so its ownership is unverified.
     assert request_managed_tasks(request, [task]) == (
-        {task.id: expected} if document_state == "readable" else {}
+        {task.id: expected} if document_state == "readable" else {task.id: UNVERIFIED_OWNER}
     )
     assert (
         _to_response(task, shareable=False, hide_trigger_rrule=False, managed_by=expected)[
@@ -519,8 +525,8 @@ def test_managed_list_batches_distinct_documents(
             ownership = request_managed_tasks(request, page_tasks)
     finally:
         event.remove(Engine, "before_cursor_execute", record_parameters)
-    assert ownership == {owned[0][0].id: owned[0][1]}
-    assert beyond.id not in ownership
+    # Past the cap ownership isn't read, so a rule watcher there is unverified.
+    assert ownership == {owned[0][0].id: owned[0][1], beyond.id: UNVERIFIED_OWNER}
     responses = [
         _to_response(
             task, shareable=False, hide_trigger_rrule=False, managed_by=ownership.get(task.id)
@@ -528,7 +534,7 @@ def test_managed_list_batches_distinct_documents(
         for task in page_tasks
     ]
     assert len(responses) == len(page_tasks) == MAX_MANAGED_LOOKUPS + 1
-    assert responses[-1]["id"] == beyond.id and responses[-1]["managed_by"] is None
+    assert responses[-1]["id"] == beyond.id and responses[-1]["managed_by"] == UNVERIFIED_OWNER
     assert owned[1][1]["connection_id"].encode() not in parameters
     capped_reads = [
         sql for sql in capped_statements if not sql.lstrip().upper().startswith("PRAGMA")
@@ -549,8 +555,7 @@ def test_managed_list_batches_distinct_documents(
             mixed_ownership = request_managed_tasks(request, [*ordinary, beyond])
     finally:
         event.remove(Engine, "before_cursor_execute", record_parameters)
-    assert mixed_ownership == {owned[0][0].id: owned[0][1]}
-    assert beyond.id not in mixed_ownership
+    assert mixed_ownership == {owned[0][0].id: owned[0][1], beyond.id: UNVERIFIED_OWNER}
     assert owned[1][1]["connection_id"].encode() not in parameters
     mixed_reads = [
         sql for sql in mixed_statements if not sql.lstrip().upper().startswith("PRAGMA")
@@ -675,7 +680,7 @@ def test_managed_watcher_lock_with_hidden_connections(
             assert managed == {}
             assert not [sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]
         elif gate in ("cipher-unavailable", "beta-not-ready"):
-            assert managed == {}
+            assert managed == ({} if provider == "slack" else {task.id: UNVERIFIED_OWNER})
             if gate == "beta-not-ready":
                 assert not any("beta_factory_docs" in sql for sql in statements)
         else:

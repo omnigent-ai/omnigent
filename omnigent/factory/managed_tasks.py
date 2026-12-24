@@ -19,6 +19,8 @@ from omnigent.factory.slack_trigger import (
 from omnigent.factory.ticket_store import parse_id
 
 MAX_MANAGED_LOOKUPS = 500
+#: ``managed_by`` kind for a rule-marked task whose ownership the server can't verify.
+UNVERIFIED = "unverified"
 MANAGED_CONNECTION_MESSAGE = (
     "This automation is managed by a connection. Use Connections to manage it."
 )
@@ -129,25 +131,39 @@ def managed_task_message(managed_by: dict[str, Any]) -> str:
     )
 
 
+def unverified_rule_watchers(tasks: list[Any]) -> dict[str, dict[str, Any]]:
+    """Rule-marked tasks whose ownership wasn't read; the guard refuses changes to them."""
+    return {
+        task.id: {"kind": UNVERIFIED}
+        for task in tasks
+        if (target := watcher_target(task.prompt)) is not None and target.kind == "connection_rule"
+    }
+
+
 def request_managed_tasks(request: Any, tasks: list[Any]) -> dict[str, dict[str, Any]]:
     """Resolve a response page without touching document storage for unmarked tasks."""
     factory = getattr(request.app.state, "factory", None)
-    if factory is None or not factory.may_be_enabled() or not factory.beta_ready():
+    if factory is None or not factory.may_be_enabled():
         return {}
     candidates = tasks[:MAX_MANAGED_LOOKUPS]
     skipped = len(tasks) - len(candidates)
     if skipped:
         _logger.warning("Factory ownership candidate limit: %d tasks not examined", skipped)
+    unverified = unverified_rule_watchers(
+        [task for task in tasks[MAX_MANAGED_LOOKUPS:] if factory.enabled_for(task.user_id)]
+    )
     selected = [
         task
         for task in candidates
         if watcher_target(task.prompt) is not None and factory.enabled_for(task.user_id)
     ]
     if not selected:
-        return {}
+        return unverified
+    if not factory.beta_ready():
+        return {**unverified_rule_watchers(selected), **unverified}
     from omnigent.factory.beta.watcher_ownership import resolve_managed_tasks
 
-    return resolve_managed_tasks(factory, selected)
+    return {**resolve_managed_tasks(factory, selected), **unverified}
 
 
 def managed_task_header_message(prompt: str, operation: str) -> str | None:
