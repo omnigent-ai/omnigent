@@ -296,6 +296,7 @@ from omnigent.util.tunnel_limits import (
     TUNNEL_AUTH_RETRY_BASE_ENV_VAR,
     TUNNEL_KEEPALIVE_PING_INTERVAL_S,
     TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
+    TUNNEL_RECYCLE_PROMPT_MAX_STREAK,
     tunnel_auth_retry_delay_s,
 )
 from omnigent.util.ws_proxy import (
@@ -666,10 +667,7 @@ _RECONNECT_OPEN_TIMEOUT_S = 3.0
 # server slow to accept (a replica handoff, or a fresh host's first connect
 # under load) is still reached.
 _OPEN_TIMEOUT_CAP_S = 30.0
-# Consecutive handshake recycle failures before the prompt cadence gives way
-# to normal backoff. An ingress cycle is brief; sustained 502 responses are an
-# outage and shouldn't hammer the endpoint twice a second.
-_RECYCLE_PROMPT_MAX_STREAK = 10
+_RECYCLE_PROMPT_MAX_STREAK = TUNNEL_RECYCLE_PROMPT_MAX_STREAK
 # Fresh hosts get a short auth-retry window for Databricks OAuth refreshes.
 # Established hosts retry auth failures indefinitely, on the slower auth backoff, to
 # preserve sessions.
