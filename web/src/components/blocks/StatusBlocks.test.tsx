@@ -315,6 +315,10 @@ describe("ErrorBanner", () => {
     ["agent_startup_pending", "The agent is still starting in the session terminal."],
     ["codex_thread_not_started", "Codex stopped before it could start, so this turn never ran."],
     [
+      "host_process_limit",
+      "The agent stopped because the host ran out of processes, so this turn never ran.",
+    ],
+    [
       "transient_upstream_error",
       "The model service hit a temporary error mid-response; retrying usually continues the turn.",
     ],

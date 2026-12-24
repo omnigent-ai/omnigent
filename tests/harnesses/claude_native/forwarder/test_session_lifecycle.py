@@ -763,7 +763,10 @@ async def test_fork_hook_creates_omnigent_fork_and_consumes_hook(
             assert body == {}
             return httpx.Response(201, json={"id": "conv_fork"})
         if request.method == "PATCH" and request.url.path == "/v1/sessions/conv_fork":
-            assert body == {"runner_id": "runner_one"}
+            assert body in (
+                {"labels": {BRIDGE_ID_LABEL_KEY: "bridge_shared"}},
+                {"runner_id": "runner_one"},
+            )
             return httpx.Response(200, json={"id": "conv_fork"})
         if (
             request.method == "POST"
@@ -814,6 +817,8 @@ async def test_fork_hook_creates_omnigent_fork_and_consumes_hook(
     assert calls == [
         ("GET", "/v1/sessions/conv_old", None),
         ("POST", "/v1/sessions/conv_old/fork", {}),
+        # The label goes on first so binding the runner finds the live terminal.
+        ("PATCH", "/v1/sessions/conv_fork", {"labels": {BRIDGE_ID_LABEL_KEY: "bridge_shared"}}),
         ("PATCH", "/v1/sessions/conv_fork", {"runner_id": "runner_one"}),
         (
             "POST",

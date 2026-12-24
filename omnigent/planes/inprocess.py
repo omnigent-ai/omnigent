@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi import Request
 from pydantic import Field, ValidationError
+from starlette.datastructures import Headers
 
 from omnigent.db.account_authority import (
     account_authority_scope,
@@ -22,6 +23,7 @@ from omnigent.entities import Conversation, Project
 from omnigent.entities.conversation import MessageData
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import factory_enabled
+from omnigent.factory.session_control import session_in_project
 from omnigent.factory.session_overlay import identity_launch_label_updates
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.planes.api import (
@@ -30,6 +32,8 @@ from omnigent.planes.api import (
     RoleSessionReply,
     RoleSessionRequest,
     SessionEventsRequest,
+    SessionInterruptReply,
+    SessionInterruptRequest,
     TicketCommentRequest,
     TicketCreateRequest,
     TicketIntakeRequest,
@@ -42,10 +46,16 @@ from omnigent.planes.api import (
     TurnDeliveryRequest,
 )
 from omnigent.planes.http_client import _record_kept_role_session
+from omnigent.runner.routing import ROUTING_LABEL_KEYS
 from omnigent.server.mcp_identity import session_turn_user
-from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+from omnigent.server.routes._sessions.common import _INTERRUPT_LABEL_KEYS, _TURN_ACTOR_LABEL
 from omnigent.server.schemas import ProjectSessionCreateRequest
-from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn, factory_input_saved
+from omnigent.server.startup_inputs import (
+    InterruptContext,
+    ManagedStartupInputs,
+    deliver_turn,
+    factory_input_saved,
+)
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
@@ -413,6 +423,48 @@ class InProcessTurnDelivery:
         self._app = app
         self._inputs = inputs
 
+    async def interrupt(self, request: SessionInterruptRequest) -> SessionInterruptReply:
+        from omnigent.server.feature_flags import factory_may_be_enabled
+
+        handler = getattr(self._app.state, "session_interrupt", None)
+        if (
+            not factory_may_be_enabled(self._app.state.feature_flags)
+            or self._inputs is None
+            or handler is None
+        ):
+            raise OmnigentError("Interrupt is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE)
+        if request.workspace_id != current_workspace_id():
+            raise OmnigentError("Session is not in this project", code=ErrorCode.FORBIDDEN)
+        ancestry: dict[str, Conversation | None] = {}
+        conversation = await asyncio.to_thread(
+            session_in_project,
+            self._inputs.conversations,
+            request.session_id,
+            request.project_id,
+            target_label_keys=_INTERRUPT_LABEL_KEYS,
+            lineage_label_keys=ROUTING_LABEL_KEYS,
+            ancestry=ancestry,
+        )
+        if conversation is None:
+            raise OmnigentError("Session is not in this project", code=ErrorCode.FORBIDDEN)
+        owner_id = None
+        if self._app.state.permission_store is not None:
+            owner = await asyncio.to_thread(
+                self._inputs.conversations.get_session_owner_bounded,
+                conversation.root_conversation_id,
+            )
+            if not owner.complete:
+                raise OmnigentError(
+                    "The session owner cannot be resolved within the grant limit",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            owner_id = owner.user_id
+        context = InterruptContext(self._app, Headers(), owner_id, "", ancestry=ancestry)
+        await handler(
+            context, request.session_id, require_confirmed_stop=True, interrupt_target=conversation
+        )
+        return SessionInterruptReply(result="stopped")
+
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
         if self._inputs is None or request.workspace_id != current_workspace_id():
             return False
@@ -550,14 +602,23 @@ class _RoleStart:
 async def finish_role_restart(
     source: Conversation, work: Coroutine[Any, Any, tuple[str, bool]]
 ) -> tuple[str, bool]:
-    """Keep an unbound role's archive and start together if the caller disconnects."""
-    if source.host_id is not None:
-        # The session route already protects the bound role's stop and fork.
-        return await work
+    """Finish a role restart, and report it, if the caller disconnects.
 
+    This keeps an unbound role's archive and start together; the session route also
+    protects a bound role's stop and fork.
+    """
     from omnigent.server.routes.sessions.routes_core import _finish_despite_cancellation
 
     return await _finish_despite_cancellation(work, name=f"replace-role-{source.id}")
+
+
+async def finish_role_adoption(
+    session_id: str, work: Coroutine[Any, Any, RoleSessionReply]
+) -> RoleSessionReply:
+    """Finish adopting a started role session, and report it, if the caller disconnects."""
+    from omnigent.server.routes.sessions.routes_core import _finish_despite_cancellation
+
+    return await _finish_despite_cancellation(work, name=f"adopt-role-{session_id}")
 
 
 async def ensure_role_session_runner(

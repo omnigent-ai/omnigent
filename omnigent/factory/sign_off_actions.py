@@ -82,7 +82,7 @@ def _rules(factory: FactoryRuntime, project: Project) -> WorkRules:
         raise OmnigentError(rules.error, code=ErrorCode.CONFLICT)
     if not any(rule.approvers for rule in rules.approvals):
         return rules
-    if not factory.approval_delegation_enabled():
+    if not factory.uses_sql_sharing():
         raise OmnigentError("Approval delegation is unavailable", code=ErrorCode.CONFLICT)
     if not re.fullmatch("[0-9a-f]{32}", str(project.config.get(APPROVAL_MEMBERSHIP, ""))):
         raise OmnigentError("Approval membership unavailable", code=ErrorCode.CONFLICT)
@@ -96,7 +96,7 @@ def _grants(
     rules: WorkRules,
     session: Session | None = None,
 ) -> _Grants:
-    if not any(rule.approvers or rule.key not in APPROVAL_NAMES for rule in rules.approvals):
+    if not any(rule.approvers or rule.id not in APPROVAL_NAMES for rule in rules.approvals):
         return _Grants()
     event = factory.tickets.latest_event(project.id, ticket_id, _APPROVAL_EVENT, session=session)
     if not event:
@@ -114,11 +114,11 @@ def _grants(
         }
     return _Grants(
         legacy={
-            rule.key
+            rule.id
             for rule in rules.approvals
             if not rule.approvers
-            and rule.key not in APPROVAL_NAMES
-            and rule.key in payload["granted"]
+            and rule.id not in APPROVAL_NAMES
+            and rule.id in payload["granted"]
         },
         decisions=decisions,
     )
@@ -131,8 +131,10 @@ def _view(
     rows = []
     owner = caller.is_owner and caller.source_session_id is None and caller.level >= LEVEL_EDIT
     for rule in rules.approval_rules():
-        key = rule.key
-        matches = applies(rules, rule, values, ticket.requested_by, caller.project.user_id)
+        key = rule.id
+        matches = applies(
+            rules, rule, values, ticket.requested_by, caller.project.user_id, ticket.stage_id
+        )
         custom = key not in APPROVAL_NAMES
         decision = grants.decisions.get(key)
         recorded = (
@@ -185,9 +187,15 @@ def _view(
         rows.append(
             {
                 **details,
+                "id": key,
+                # Deprecated response aliases; remove in 0.30.0.
                 "key": key,
+                "enabled": True,
+                "required": True,
                 "name": rule.name,
-                "required": rule.required,
+                "stages": list(
+                    dict.fromkeys(stage for condition in rule.when for stage in condition.stages)
+                ),
                 "ask_at": rule.ask_at,
                 "applies": matches,
                 "recorded": recorded,
@@ -203,17 +211,12 @@ def _view(
         "last_position": ticket.next_event_position - 1,
         "approvals": rows,
         "pending": sorted(
-            [
-                row
-                for row in rows
-                if not row["recorded"]
-                and (row["key"] != APPROVED_LABEL or "approvers" in row)
-                and row["required"]
-            ],
-            key=lambda row: row["key"] != RISK_OK_LABEL,
+            [row for row in rows if not row["recorded"]],
+            key=lambda row: row["id"] != RISK_OK_LABEL,
         ),
         "stored_commits": [
-            {"key": key, "sha": values[key], "freshness": "unverified"}
+            # Deprecated key response alias; remove in 0.30.0.
+            {"id": key, "key": key, "sha": values[key], "freshness": "unverified"}
             for key in (APPROVED_LABEL, OWNER_OK_LABEL)
             if key in values
         ],
@@ -235,7 +238,7 @@ def approve_sign_off(
     caller: FactoryCaller,
     ticket_id: str,
     *,
-    key: str,
+    id: str,
     snapshot: str,
     withdraw: bool = False,
     sha: str | None = None,
@@ -244,6 +247,7 @@ def approve_sign_off(
     tickets.require_level(caller, LEVEL_EDIT)
     if caller.source_session_id is not None:
         raise OmnigentError("Only a person can give this sign-off", code=ErrorCode.FORBIDDEN)
+    key = id
     custom = key not in APPROVAL_NAMES
     if custom and not re.fullmatch(r"[a-f0-9]{32}", key):
         raise OmnigentError("This sign-off action is unavailable", code=ErrorCode.INVALID_INPUT)
@@ -262,7 +266,7 @@ def approve_sign_off(
         nonlocal current, rules, grants
         current, _ = tickets._approval_context(factory, caller, project, session, ())
         rules = _rules(factory, project)
-        selected = next((rule for rule in rules.approvals if rule.key == key), None)
+        selected = next((rule for rule in rules.approvals if rule.id == key), None)
         if not (selected and selected.approvers) and (custom or withdraw) and not current.is_owner:
             raise OmnigentError("Only the project owner can decide", code=ErrorCode.FORBIDDEN)
         grants = _grants(factory, project, ticket_id, rules, session)
@@ -270,7 +274,7 @@ def approve_sign_off(
     def edit(_project: Project | None, ticket: Ticket, latest: TicketEvent | None) -> TicketChange:
         assert rules is not None
         view = _view(current, ticket, rules, grants)
-        row = next((r for r in view["approvals"] if r["key"] == key), None)
+        row = next((r for r in view["approvals"] if r["id"] == key), None)
         if not row or snapshot != view["snapshot"]:
             raise OmnigentError(
                 "The ticket or its requirements changed; reload before signing off",
@@ -313,17 +317,19 @@ def approve_sign_off(
             [] if withdraw else [{"key": key, "value": ""}],
             [key] if withdraw else [],
         )
-        marker = {"key": key, "scope": "ticket", "snapshot": snapshot}
+        # Deprecated key event alias; remove in 0.30.0.
+        marker = {"id": key, "key": key, "scope": "ticket", "snapshot": snapshot}
         payload: dict[str, Any] = {"sign_off": marker}
         if withdraw:
             marker["action"] = "withdraw"
-        elif row["required"]:
+        else:
             settled = tickets._settle(
                 current,
                 tickets._Reads(),
                 before=ticket.labels,
                 after=labels,
                 requested_by=ticket.requested_by,
+                stage_id=ticket.stage_id,
                 latest_ask=latest,
                 comment=None,
                 explicit=False,
@@ -351,5 +357,16 @@ def approve_sign_off(
     if result is None:
         raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
     factory.ticket_events_written(result[0], result[1])
+    factory.queue_usage(
+        "ticket.approved",
+        project_id=caller.project.id,
+        user_id=None if caller.source_session_id else caller.user_id,
+        session_id=caller.source_session_id,
+        subject_id=result[0].id,
+        props={
+            "action": "withdraw" if withdraw else "approve",
+            "kind": "custom" if custom else "builtin",
+        },
+    )
     assert rules is not None
     return _view(current, result[0], rules, grants)
