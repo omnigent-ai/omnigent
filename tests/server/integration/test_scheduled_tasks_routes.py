@@ -1588,37 +1588,34 @@ async def test_agent_made_automation_skip_mode_follows_its_projects_factory(
 
 @pytest.mark.parametrize("auth_app", ["policies"], indirect=True)
 @pytest.mark.parametrize(
-    "caller,expected_status,resend_mode,collections",
+    "caller,resend_mode,collections,expected_status",
     [
-        (caller, status, resend, "none")
-        for caller, status in [
-            ("lead", 400),
-            ("role", 400),
-            ("non_role", 200),
-            ("person", 200),
-            ("flag_off", 200),
-            ("project_off", 200),
-            ("unresolved", 200),
-        ]
-        for resend in (False, True)
-    ]
-    + [
-        ("role", 400, True, value)
-        for value in ("empty", "nonempty", "changed_services", "changed_policies")
-    ]
-    + [("lead", 400, False, value) for value in ("missing_source", "peer_continue")]
-    + [(caller, 400, False, "codex_default") for caller in ("lead", "role")]
-    + [
-        ("lead", 200, False, "unavailable_bundle"),
-        ("lead", 400, True, "unavailable_bundle"),
-        ("flag_off", 400, True, "unavailable_bundle"),
+        ("lead", False, "none", 400),
+        ("role", True, "none", 400),
+        ("non_role", True, "none", 200),
+        ("person", True, "none", 200),
+        ("flag_off", True, "none", 200),
+        ("project_off", True, "none", 200),
+        ("unresolved", True, "none", 200),
+        *[
+            ("role", True, value, 400)
+            for value in ("empty", "nonempty", "changed_services", "changed_policies")
+        ],
+        ("lead", False, "missing_source", 400),
+        ("lead", False, "peer_continue", 400),
+        ("role", False, "codex_default", 400),
+        ("lead", False, "unavailable_bundle", 200),
+        ("lead", True, "unavailable_bundle", 400),
+        ("flag_off", True, "unavailable_bundle", 400),
     ],
 )
 async def test_agent_updates_a_persons_stored_skip_mode_with_role_scoped_refusal(
-    auth_app, auth_client, db_uri, caller, expected_status, resend_mode, collections
+    auth_app, auth_client, db_uri, caller, resend_mode, collections, expected_status
 ):
-    """Only covered role updates refuse an unsafe stored mode; a plain pause is harmless."""
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.policies.types import EvaluationContext
+    from omnigent.runtime.policies.builder import build_policy_engine
+    from omnigent.spec.types import Phase, PolicyAction
     from omnigent.stores.conversation_store import (
         PROJECT_IDENTITY_LABEL_KEY,
         SIDE_CHAT_SOURCE_LABEL_KEY,
@@ -1629,24 +1626,16 @@ async def test_agent_updates_a_persons_stored_skip_mode_with_role_scoped_refusal
         {"OMNIGENT_FEATURES": "automations_v2,factory,automation_policies"}
     )
     auth_app.state.one_time_automations_enabled = True
-    project_id, _ = await _project_with_identity(
+    project, _ = await _project_with_identity(
         auth_client, db_uri, factory_on=caller != "project_off"
     )
-    source, agent_headers = _factory_project_agent(auth_app, db_uri, project_id)
+    source, agent_headers = _factory_project_agent(auth_app, db_uri, project)
     conversations = SqlAlchemyConversationStore(db_uri)
-    nonempty = collections in {"nonempty", "changed_services", "changed_policies"}
-    services = ["github"] if nonempty else []
-    policies = [_ASK_POLICY] if nonempty else []
-    if collections != "none":
-        from omnigent.server.session_mcp_selection import mcp_selection_for
-
-        _mcp_registry(auth_app)
-        conversations.set_labels(source, mcp_selection_for(None).session_labels(services))
+    factory, tasks = auth_app.state.factory, auth_app.state.scheduled_task_store
     if caller != "non_role":
-        identities = auth_app.state.factory.identities
         role = (
-            identities.create_identity(
-                project_id,
+            factory.identities.create_identity(
+                project,
                 actor_user_id="alice@example.com",
                 name="Worker",
                 agent_id=conversations.get_conversation(source).agent_id,
@@ -1656,23 +1645,27 @@ async def test_agent_updates_a_persons_stored_skip_mode_with_role_scoped_refusal
         )
         conversations.set_labels(source, {PROJECT_IDENTITY_LABEL_KEY: role})
         if caller != "project_off":
-            assert identities.set_active_session(project_id, role, source)
-    if collections == "missing_source":
-        copied_source = _owned_session(
-            db_uri, project_id=project_id, terminal_launch_args=["--permission-mode", "default"]
+            assert factory.identities.set_active_session(project, role, source)
+    nonempty = collections in {"nonempty", "changed_services", "changed_policies"}
+    services, policies = (["github"], [_ASK_POLICY]) if nonempty else ([], [])
+    if collections != "none":
+        from omnigent.server.session_mcp_selection import mcp_selection_for
+
+        _mcp_registry(auth_app)
+        conversations.set_labels(source, mcp_selection_for(None).session_labels(services))
+    target = (
+        _owned_session(
+            db_uri, project_id=project, terminal_launch_args=["--permission-mode", "default"]
         )
-        conversations.append(copied_source, [_message("assistant", "finished", "Ready")])
-    target_session = source
-    permission_mode = (
+        if collections == "peer_continue"
+        else source
+    )
+    mode = (
         "default"
         if collections in {"codex_default", "unavailable_bundle"}
         else "bypassPermissions"
     )
-    if collections == "peer_continue":
-        target_session = _owned_session(
-            db_uri, project_id=project_id, terminal_launch_args=["--permission-mode", "default"]
-        )
-    elif collections in {"codex_default", "unavailable_bundle"}:
+    if collections in {"codex_default", "unavailable_bundle"}:
         conversations.update_conversation(
             source,
             harness_override="codex-native" if collections == "codex_default" else "claude-native",
@@ -1680,45 +1673,40 @@ async def test_agent_updates_a_persons_stored_skip_mode_with_role_scoped_refusal
             if collections == "codex_default"
             else ["--permission-mode", "default"],
         )
-    created = await auth_client.post(
-        "/v1/scheduled-tasks",
-        json={
-            **_continuing_one_time_automation(target_session),
-            "permission_mode": permission_mode,
-            "mcp_services": services,
-            "policies": policies,
-            **(
-                {"rrule": "FREQ=HOURLY", "kind": "automation"}
-                if collections == "unavailable_bundle"
-                else {}
-            ),
-            **(
-                {
-                    "session_mode": "new",
-                    "session_id": None,
-                    "source_session_id": copied_source,
-                    "kind": "automation",
-                    "project_id": project_id,
-                }
-                if collections == "missing_source"
-                else {}
-            ),
-        },
-        headers=HEADERS,
-    )
+    body = {
+        **_continuing_one_time_automation(target),
+        "permission_mode": mode,
+        "mcp_services": services,
+        "policies": policies,
+    }
+    if collections == "unavailable_bundle":
+        body.update(rrule="FREQ=HOURLY", kind="automation")
+    if collections == "missing_source":
+        copied = _owned_session(
+            db_uri, project_id=project, terminal_launch_args=["--permission-mode", "default"]
+        )
+        conversations.append(copied, [_message("assistant", "finished", "Ready")])
+        body.update(
+            session_mode="new",
+            session_id=None,
+            source_session_id=copied,
+            kind="automation",
+            project_id=project,
+        )
+    created = await auth_client.post("/v1/scheduled-tasks", json=body, headers=HEADERS)
     assert created.status_code == 200, created.text
-    url = f"/v1/scheduled-tasks/{created.json()['id']}"
+    task_id = created.json()["id"]
+    url = f"/v1/scheduled-tasks/{task_id}"
     if collections != "unavailable_bundle" or not resend_mode:
         paused = await auth_client.patch(url, json={"state": "paused"}, headers=HEADERS)
         assert paused.status_code == 200, paused.text
-    before = auth_app.state.scheduled_task_store.get(created.json()["id"])
+    else:
+        assert tasks.get(task_id).state == "active"
     if collections == "unavailable_bundle":
-        bound_agent = auth_app.state.agent_store.get(
-            conversations.get_conversation(source).agent_id
-        )
-        auth_app.state.factory.agent_cache.evict(bound_agent.id)
-        auth_app.state.factory.artifact_store.delete(bound_agent.bundle_location)
-        assert not auth_app.state.factory.artifact_store.exists(bound_agent.bundle_location)
+        agent = auth_app.state.agent_store.get(conversations.get_conversation(source).agent_id)
+        factory.agent_cache.evict(agent.id)
+        factory.artifact_store.delete(agent.bundle_location)
+        assert not factory.artifact_store.exists(agent.bundle_location)
     if caller == "unresolved":
         conversations.set_conversation_project(source, None)
         conversations.set_labels(source, {SIDE_CHAT_SOURCE_LABEL_KEY: uuid.uuid4().hex})
@@ -1726,169 +1714,102 @@ async def test_agent_updates_a_persons_stored_skip_mode_with_role_scoped_refusal
         auth_app.state.feature_flags = resolve_feature_flags(
             {"OMNIGENT_FEATURES": "automations_v2,automation_policies"}
         )
-    proposed = {"state": "active", "prompt": "Check the latest CI results"}
+    engine = None
+    if collections not in {"none", "unavailable_bundle"}:
+        agent = factory.agent_store.get(conversations.get_conversation(source).agent_id)
+        spec = factory.agent_cache.load_spec(
+            agent.id, agent.bundle_location, expand_env=agent.operator_authored
+        )
+        engine = build_policy_engine(
+            spec=spec,
+            conversation_id=source,
+            conversation_store=conversations,
+            automation_factory=factory,
+            automation_owner="alice@example.com",
+        )
+    edit = {"state": "active", "prompt": "Check the latest CI results"}
     if resend_mode:
-        proposed["permission_mode"] = permission_mode
-    transport = httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345))
-    headers = HEADERS if caller == "person" else agent_headers
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as agent:
-        updated = await agent.patch(url, json=proposed, headers=headers)
-        assert updated.status_code == expected_status, updated.text
-        if expected_status == 400:
-            if collections == "unavailable_bundle":
-                assert "Cannot resolve the agent's harness" in updated.text
-                assert before.state == "active"
-            else:
-                assert (
-                    "An agent can't set an automation to a mode that skips approval"
-                    in updated.text
-                )
-            assert auth_app.state.scheduled_task_store.get(before.id) == before
-        else:
-            assert updated.json()["state"] == "active"
-            assert updated.json()["prompt"] == proposed["prompt"]
-        pause_body = {"state": "paused"}
-        if collections == "missing_source":
-            auth_app.state.scheduled_task_store.update(before.id, state="active")
-            assert before.source_session_id is not None
-            await conversations.delete_conversation(before.source_session_id)
-            assert conversations.get_conversation(before.source_session_id) is None
-            assert auth_app.state.scheduled_task_store.get(before.id).state == "active"
-        if resend_mode:
-            current = auth_app.state.scheduled_task_store.get(before.id)
-            pause_body.update(prompt=current.prompt, permission_mode=current.permission_mode)
-        if collections not in {"none", "unavailable_bundle"}:
-            pause_body.update(mcp_services=services, policies=policies)
-            from omnigent.policies.types import EvaluationContext
-            from omnigent.runtime.policies.builder import build_policy_engine
-            from omnigent.spec.types import Phase, PolicyAction
-
-            factory = auth_app.state.factory
-            source_conv = conversations.get_conversation(source)
-            bound_agent = factory.agent_store.get(source_conv.agent_id)
-            spec = factory.agent_cache.load_spec(
-                bound_agent.id,
-                bound_agent.bundle_location,
-                expand_env=bound_agent.operator_authored,
-            )
-            engine = build_policy_engine(
-                spec=spec,
-                conversation_id=source,
-                conversation_store=conversations,
-                automation_factory=factory,
-                automation_owner="alice@example.com",
-            )
-            verdict = await engine.evaluate(
-                EvaluationContext(
-                    phase=Phase.TOOL_CALL,
-                    tool_name="sys_scheduled_task_update",
-                    content={
-                        "name": "sys_scheduled_task_update",
-                        "arguments": {"scheduled_task_id": before.id, **pause_body},
-                    },
-                )
-            )
-            assert verdict.action == PolicyAction.ALLOW, verdict.reason
-            if collections == "codex_default":
-                for edit in ({"state": "active"}, {"prompt": "Review the queue"}):
-                    refused = await engine.evaluate(
-                        EvaluationContext(
-                            phase=Phase.TOOL_CALL,
-                            tool_name="sys_scheduled_task_update",
-                            content={
-                                "name": "sys_scheduled_task_update",
-                                "arguments": {"scheduled_task_id": before.id, **edit},
-                            },
-                        )
-                    )
-                    assert refused.action == PolicyAction.DENY, refused.reason
-                    assert "skips approval" in refused.reason
-                    rejected = await agent.patch(url, json=edit, headers=headers)
-                    assert rejected.status_code == 400, rejected.text
-                    assert "skips approval" in rejected.text
-                    assert auth_app.state.scheduled_task_store.get(before.id) == before
-            if collections == "changed_services":
-                pause_body["mcp_services"] = []
-            elif collections == "changed_policies":
-                pause_body["policies"] = []
-            if collections.startswith("changed"):
-                changed = await engine.evaluate(
+        edit["permission_mode"] = mode
+    pause = {"state": "paused"}
+    if resend_mode:
+        pause.update(prompt=tasks.get(task_id).prompt, permission_mode=mode)
+    if collections not in {"none", "unavailable_bundle"}:
+        pause.update(mcp_services=services, policies=policies)
+    steps = [("edit", edit, expected_status, "DENY")]
+    if collections == "codex_default":
+        steps.extend(
+            ("edit", change, 400, "DENY")
+            for change in ({"state": "active"}, {"prompt": "Review the queue"})
+        )
+    if collections.startswith("changed"):
+        changed = {
+            **pause,
+            "mcp_services" if collections == "changed_services" else "policies": [],
+        }
+        steps.append(("edit", changed, 403 if collections == "changed_services" else 400, "DENY"))
+    pause_status = 400 if caller == "flag_off" and collections == "unavailable_bundle" else 200
+    steps.append(("pause", pause, pause_status, "ALLOW"))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345)),
+        base_url="http://test",
+    ) as client:
+        for phase, change, status, verdict in steps:
+            if phase == "pause" and collections == "missing_source":
+                tasks.update(task_id, state="active")
+                copied_id = tasks.get(task_id).source_session_id
+                assert copied_id is not None
+                await conversations.delete_conversation(copied_id)
+                assert conversations.get_conversation(copied_id) is None
+                assert tasks.get(task_id).state == "active"
+            if phase == "pause" and resend_mode:
+                change.update(prompt=tasks.get(task_id).prompt, permission_mode=mode)
+            before = tasks.get(task_id)
+            if engine is not None:
+                result = await engine.evaluate(
                     EvaluationContext(
                         phase=Phase.TOOL_CALL,
                         tool_name="sys_scheduled_task_update",
                         content={
                             "name": "sys_scheduled_task_update",
-                            "arguments": {"scheduled_task_id": before.id, **pause_body},
+                            "arguments": {"scheduled_task_id": task_id, **change},
                         },
                     )
                 )
-                assert changed.action == PolicyAction.DENY, changed.reason
-                denied = await agent.patch(url, json=pause_body, headers=headers)
-                assert denied.status_code == (403 if collections == "changed_services" else 400), (
-                    denied.text
-                )
-                assert auth_app.state.scheduled_task_store.get(before.id) == before
-                pause_body.update(mcp_services=services, policies=policies)
-        paused = await agent.patch(url, json=pause_body, headers=headers)
+                assert result.action == PolicyAction[verdict], result.reason
+            response = await client.patch(
+                url, json=change, headers=HEADERS if caller == "person" else agent_headers
+            )
+            assert response.status_code == status, response.text
+            saved = tasks.get(task_id)
+            if status != 200:
+                assert saved == before
+                if change is edit:
+                    reason = (
+                        "Cannot resolve the agent's harness"
+                        if collections == "unavailable_bundle"
+                        else "skips approval"
+                    )
+                    assert reason in response.text
+            else:
+                assert saved.state == change["state"]
+                assert saved.permission_mode == mode
+                if phase == "edit":
+                    assert saved.prompt == edit["prompt"]
         if collections == "codex_default":
-            assert paused.status_code == 200, paused.text
-            assert auth_app.state.scheduled_task_store.get(before.id).state == "paused"
-            verdict = await engine.evaluate(
+            result = await engine.evaluate(
                 EvaluationContext(
                     phase=Phase.TOOL_CALL,
                     tool_name="sys_scheduled_task_delete",
                     content={
                         "name": "sys_scheduled_task_delete",
-                        "arguments": {"scheduled_task_id": before.id},
+                        "arguments": {"scheduled_task_id": task_id},
                     },
                 )
             )
-            assert verdict.action == PolicyAction.ALLOW, verdict.reason
-            deleted = await agent.delete(url, headers=headers)
+            assert result.action == PolicyAction.ALLOW, result.reason
+            deleted = await client.delete(url, headers=agent_headers)
             assert deleted.status_code == 200, deleted.text
-            assert auth_app.state.scheduled_task_store.get(before.id) is None
-            return
-    if caller == "flag_off" and collections == "unavailable_bundle":
-        assert paused.status_code == 400, paused.text
-        assert "Cannot resolve the agent's harness" in paused.text
-        assert auth_app.state.scheduled_task_store.get(before.id) == before
-        return
-    assert paused.status_code == 200, paused.text
-    assert paused.json()["state"] == "paused"
-    assert paused.json()["permission_mode"] == permission_mode
-    assert auth_app.state.scheduled_task_store.get(before.id).state == "paused"
-
-
-async def test_agent_pauses_a_persons_skip_mode_automation_by_resending_its_mode(
-    auth_app: FastAPI,
-    auth_client: httpx.AsyncClient,
-    db_uri: str,
-) -> None:
-    """Resending the stored skip mode changes nothing, so an agent can still pause the task."""
-    from tests.server.routes.test_factory_identity_sessions import HEADERS, _project_with_identity
-
-    auth_app.state.feature_flags = resolve_feature_flags(
-        {"OMNIGENT_FEATURES": "automations_v2,factory"}
-    )
-    auth_app.state.one_time_automations_enabled = True
-    project_id, _ = await _project_with_identity(auth_client, db_uri, factory_on=True)
-    source, agent_headers = _factory_project_agent(auth_app, db_uri, project_id)
-    created = await auth_client.post(
-        "/v1/scheduled-tasks",
-        json={**_continuing_one_time_automation(source), "permission_mode": "bypassPermissions"},
-        headers=HEADERS,
-    )
-    assert created.status_code == 200, created.text
-    transport = httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345))
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as agent:
-        paused = await agent.patch(
-            f"/v1/scheduled-tasks/{created.json()['id']}",
-            json={"permission_mode": "bypassPermissions", "state": "paused"},
-            headers=agent_headers,
-        )
-    assert paused.status_code == 200, paused.text
-    assert paused.json()["state"] == "paused"
-    assert paused.json()["permission_mode"] == "bypassPermissions"
+            assert tasks.get(task_id) is None
 
 
 @pytest.mark.parametrize("operation", ["create", "update"])

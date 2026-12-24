@@ -73,6 +73,7 @@ def test_session_automation_hint_follows_launch_state(state, role, expected, db_
 
 @pytest.mark.parametrize("stream", [True, False], ids=["streamed", "background"])
 async def test_session_automation_hint_survives_dispatch_origins(stream, db_uri):
+    import json
     from dataclasses import replace
 
     from omnigent.automation_permissions import (
@@ -93,7 +94,7 @@ async def test_session_automation_hint_survives_dispatch_origins(stream, db_uri)
     from tests._helpers.statements import recorded_statements
     from tests.runner.conftest import _build_app_with_mcp_tool, _runner_client, _sse
 
-    conversation_store = SqlAlchemyConversationStore(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
     app, _manager, harness, server = _build_app_with_mcp_tool("sys_scheduled_task_create")
     flag = {"enabled": False}
     factory = FactoryRuntime(
@@ -106,17 +107,37 @@ async def test_session_automation_hint_survives_dispatch_origins(stream, db_uri)
     project = SqlAlchemyProjectStore(db_uri).create(
         "0123456789abcdef0123456789abcdef", "Automation project", "owner@example.com"
     )
-    session = conversation_store.create_conversation(
+    session = conversations.create_conversation(
         agent_id="abcdef0123456789abcdef0123456789",
         project_id=project.id,
         harness_override="openai-agents",
         labels={PROJECT_IDENTITY_LABEL_KEY: "role"},
     )
     session_id = session.id
-    init = build_runner_session_init_payload(
-        session, server_version="test", suppress_recovery_turn=True
+    event = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Next turn"}],
+            FACTORY_ROLE_AUTOMATION_KEY: True,
+        },
     )
-    # The harness asks for policy on every turn, as the native hook does.
+    native_event = event.model_copy(
+        update={
+            "data": {
+                key: value
+                for key, value in event.data.items()
+                if key != FACTORY_ROLE_AUTOMATION_KEY
+            }
+        }
+    )
+    dispatch_args = {
+        "agent_name": "test-agent",
+        "file_store": None,
+        "artifact_store": None,
+        "factory": factory,
+        "user_authored": True,
+    }
     harness._sse_frames = [
         _sse(
             {
@@ -130,28 +151,35 @@ async def test_session_automation_hint_survives_dispatch_origins(stream, db_uri)
             {"type": "response.completed", "response": {"id": "response", "status": "completed"}}
         ),
     ]
-    native_sources = []
+    policy_sources, native_events = [], []
 
-    async def observe_policy(request):
-        native_sources.append(request.headers.get("X-Omnigent-Orchestration-Source"))
-        return httpx.Response(200, json={"result": "POLICY_ACTION_ALLOW"})
+    async def receive(request):
+        if request.url.path.endswith("/policies/evaluate"):
+            policy_sources.append(request.headers.get("X-Omnigent-Orchestration-Source"))
+            return httpx.Response(200, json={"result": "POLICY_ACTION_ALLOW"})
+        native_events.append(json.loads(request.content))
+        return httpx.Response(200, json={})
 
-    # Policy transport stays external to the runner; observe its actual source binding.
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(observe_policy), base_url="https://example.com"
-    ) as policy_client:
-        server.post = policy_client.post
-        try:
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(receive), base_url="https://example.com"
+        ) as wire:
+            server.post = wire.post
             async with _runner_client(app) as client:
                 if stream:
                     client.params = {"stream": "true"}
-                created = await client.post("/v1/sessions", json=init)
+                created = await client.post(
+                    "/v1/sessions",
+                    json=build_runner_session_init_payload(
+                        session, server_version="test", suppress_recovery_turn=True
+                    ),
+                )
                 assert created.status_code == 201, created.text
                 for index, (enabled, role) in enumerate(
                     ((False, True), (True, True), (True, True), (False, True), (True, False))
                 ):
                     if not role:
-                        conversation_store.delete_label(session.id, PROJECT_IDENTITY_LABEL_KEY)
+                        conversations.delete_label(session_id, PROJECT_IDENTITY_LABEL_KEY)
                         session = replace(session, labels={})
                     flag["enabled"] = enabled
                     if enabled:
@@ -160,86 +188,47 @@ async def test_session_automation_hint_survives_dispatch_origins(stream, db_uri)
                             actor_user_id="owner@example.com",
                             changes={"enabled": True},
                         )
-                    loaded_project = (
-                        factory.session_events_project(project.id)
-                        if index == 2 and enabled
-                        else None
-                    )
+                    loaded = factory.session_events_project(project.id) if index == 2 else None
                     with recorded_statements(db_uri) as statements:
                         await _dispatch_session_event_to_runner_impl(
-                            session.id,
+                            session_id,
                             session,
-                            SessionEventInput(
-                                type="message",
-                                data={
-                                    "role": "user",
-                                    "content": [{"type": "input_text", "text": "Next turn"}],
-                                    FACTORY_ROLE_AUTOMATION_KEY: True,
-                                },
-                            ),
-                            conversation_store,
+                            event,
+                            conversations,
                             client,
-                            agent_name="test-agent",
-                            file_store=None,
-                            artifact_store=None,
-                            factory=factory,
-                            user_authored=True,
                             agent_revision=str(index),
-                            factory_project=loaded_project,
+                            factory_project=loaded,
+                            **dispatch_args,
                         )
                         await poll_until_async(
                             lambda: session_id not in app.state.active_turns, timeout_s=5
                         )
                     expected = enabled and role
-                    native_events = []
-
-                    async def receive_native(request, native_events=native_events):
-                        import json
-
-                        native_events.append(json.loads(request.content))
-                        return httpx.Response(200, json={})
-
-                    async with httpx.AsyncClient(
-                        transport=httpx.MockTransport(receive_native),
-                        base_url="https://example.com",
-                    ) as native_client:
-                        await _dispatch_session_event_to_runner_impl(
-                            session.id,
-                            replace(session, harness_override="claude-native"),
-                            SessionEventInput(
-                                type="message",
-                                data={
-                                    "role": "user",
-                                    "content": [{"type": "input_text", "text": "Next turn"}],
-                                },
-                            ),
-                            conversation_store,
-                            native_client,
-                            agent_name="test-agent",
-                            file_store=None,
-                            artifact_store=None,
-                            factory=factory,
-                            user_authored=True,
-                            native_terminal_ready=True,
-                        )
+                    await _dispatch_session_event_to_runner_impl(
+                        session_id,
+                        replace(session, harness_override="claude-native"),
+                        native_event,
+                        conversations,
+                        wire,
+                        native_terminal_ready=True,
+                        **dispatch_args,
+                    )
                     assert native_events[-1].get(FACTORY_ROLE_AUTOMATION_KEY, False) is expected
-                    authority = [
-                        sql
-                        for sql in statements
-                        if "FROM projects" in sql or "FROM project_identities" in sql
-                    ]
-                    assert native_sources[-1] == (session.id if expected else None)
+                    assert policy_sources[-1] == (session_id if expected else None)
                     assert harness.posted_headers[-1].get(FACTORY_ROLE_AUTOMATION_HEADER) == (
                         "true" if expected else None
                     )
                     assert harness.patched_events[-1]["action"] == "POLICY_ACTION_ALLOW"
-                    assert len(authority) == (2 if expected and loaded_project is None else 0), (
-                        authority
-                    )
-                    if index == 2:
-                        # A missing turn signal must revoke the preceding active turn's grant.
+                    authority = [
+                        s
+                        for s in statements
+                        if "FROM projects" in s or "FROM project_identities" in s
+                    ]
+                    assert len(authority) == (2 if expected and loaded is None else 0), authority
+                    if index == 1:
+                        # Reactivation isolates the explicit revocation check.
                         legacy = await client.post(
-                            f"/v1/sessions/{session.id}/events",
+                            f"/v1/sessions/{session_id}/events",
                             json={
                                 "type": "message",
                                 "role": "user",
@@ -251,10 +240,10 @@ async def test_session_automation_hint_survives_dispatch_origins(stream, db_uri)
                         await poll_until_async(
                             lambda: session_id not in app.state.active_turns, timeout_s=5
                         )
-                        assert native_sources[-1] is None
+                        assert policy_sources[-1] is None
                         assert FACTORY_ROLE_AUTOMATION_HEADER not in harness.posted_headers[-1]
-        finally:
-            factory.close()
+    finally:
+        factory.close()
 
 
 class _RaisingServerClient:
