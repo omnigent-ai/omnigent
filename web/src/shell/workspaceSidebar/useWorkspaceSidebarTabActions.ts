@@ -86,6 +86,11 @@ export interface WorkspaceSidebarTabActionsOptions {
    * false to move it as a tab. Used by Move Tab Left and Right, their chords and the menu.
    */
   moveEntry?: (tabId: TabId, delta: -1 | 1) => boolean;
+  /**
+   * Selects strip entry `entryId` where the host shows one tab as several entries, such as the
+   * Chrome browser's own tabs; true once handled, false to select it as a tab.
+   */
+  selectEntry?: (entryId: TabId) => boolean;
   /** The actions only some hosts offer. */
   offers?: {
     newTab?: () => void;
@@ -146,6 +151,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     releaseFor,
     closeEntry,
     moveEntry,
+    selectEntry,
     offers = {},
     pinning,
     settingsPins,
@@ -363,25 +369,38 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
   useWorkspaceTabStepping({
     entryIds,
     selectedId: selectedEntryId,
-    onSelect: (tabId) => {
-      store.select(tabId);
+    onSelect: (entryId) => {
+      if (!selectEntry?.(entryId)) store.select(entryId);
       onReveal?.();
     },
     enabled: scopeId !== null,
   });
 
   // ── Strip keyboard: ⌥⇧←/→ moves the focused tab ──
-  const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, tabId: TabId) => {
+  // `entryId` is the strip entry with focus where one tab shows as several.
+  const handleTabKeyDown = (
+    event: KeyboardEvent<HTMLButtonElement>,
+    tabId: TabId,
+    entryId: TabId = tabId,
+  ) => {
     const left = matchesShortcut(event.nativeEvent, "workspace.moveTabLeft");
     if (!left && !matchesShortcut(event.nativeEvent, "workspace.moveTabRight")) return;
     event.preventDefault();
     event.stopPropagation();
     moveTab(tabId, left ? -1 : 1);
-    requestAnimationFrame(() => focusStripTab(tabId));
+    requestAnimationFrame(() => focusStripTab(entryId));
   };
 
-  /** The menu every ordinary tab shows: close it or the others, move it, reopen one. */
-  const menuItemsFor = (tabId: TabId, label: string, closable: boolean): StripTabMenuItem[] => {
+  /**
+   * The menu every ordinary tab shows: close it or the others, move it, reopen one. From strip
+   * entry `entryId` of a tab shown as several, Close closes that entry.
+   */
+  const menuItemsFor = (
+    tabId: TabId,
+    label: string,
+    closable: boolean,
+    entryId: TabId = tabId,
+  ): StripTabMenuItem[] => {
     // A tab the sidebar doesn't show has no sidebar menu: its pane has its own.
     if (isHidden(tabId)) return [];
     // This tab's own commands, so its rows read as the menus and ⌘K do, and Close names it
@@ -390,7 +409,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     const rowCommands = workspaceTabActionCommands({
       ...facts,
       // Its place among the strip's entries, which Move Left and Right go by, a split being one.
-      selectedIndex: entryIds.indexOf(tabId),
+      selectedIndex: entryIds.indexOf(entryId),
       selectedLabel: label,
       selectedPinned: rowTab !== undefined && isPinnedTab(rowTab),
       selectedPinRefusal: pinning?.refusalFor?.(tabId),
@@ -410,7 +429,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
         disabled: !closable,
         shortcut: shortcutFor("close-tab"),
         // From the tab's own menu, which has focus as it runs: the close is the sidebar's.
-        onSelect: () => closeTab(tabId, undefined, true),
+        onSelect: () => closeVisibleTab(entryId, undefined, true),
       },
       {
         id: "close-others",

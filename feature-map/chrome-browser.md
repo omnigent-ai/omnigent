@@ -31,7 +31,11 @@ A workspace tab that shows a Chrome running on the session's host as a live pict
 ## How to get to it (user POV)
 
 - Workspace rail: **+** > **Chrome browser**. The entry is absent when the server has the feature off.
-- Session grid: a grid cell's workspace has the same **+** > **Chrome browser** entry.
+- Tabbed workspace (`workspace_sidebar_v2`), for the session's owner: **+** > **Chrome browser**, the **Chrome browser** row on a New tab page, and ⌘K **Open a new Chrome browser tab**. The Chrome browser is one workspace tab, shown only in the sidebar, whose strip shows each of its Chrome tabs.
+- Tabbed workspace, more routes for the owner:
+  - Desktop **New Browser Tab** opens a Chrome tab when **Default browser** is Chrome or the embedded Browser is off.
+  - With **Default browser** set to Chrome, a clicked http(s) link opens in a new Chrome tab, showing the Chrome browser first. A grid cell leaves links to the routed session.
+- Session grid: a grid cell's workspace has the same entries, for its sidebar design.
 - Add sign-ins: the tab's toolbar **⋯** > **Add sign-ins…** > **Sign in in a Chrome window** > **Open sign-in window**, for the owner of a host that can open the window. The tab then shows the setting-up card with the close-the-window steps; a window closed without an account shows the reason with **Try again** at the same start page.
 - Import: **Import** in the tab's toolbar, on a host that can copy sign-ins from the user's Chrome, opens **Add sign-ins** on **Import from Chrome** with **All sites** chosen.
 - Sign in: on an Okta page that refuses this Chrome profile, or wants Okta Verify on another machine, the tab's card offers **Sign in**, which opens the sign-in window.
@@ -56,6 +60,7 @@ Preconditions: a server started with `OMNIGENT_FEATURES=chrome_browser`, and a h
 - Copying from Chrome (synthetic `v10` cookie databases and a test password: decryption incl. the Chrome 130+ prefix, domain filter incl. parent domains and look-alikes, WAL, a file changing mid-copy, a fake Keychain tool, a fake DevTools target, refusals and failures): `uv run --no-sync pytest tests/host/test_chrome_sign_in_copy.py`.
 - Server relay, owner-only access and the offline close: `uv run --no-sync pytest tests/server/routes/test_chrome_browser_attach.py`.
 - Pane, protocol, setup cards, reset and rail wiring: `pnpm --filter web test src/components/ChromeBrowserPane src/shell/WorkspacePanel.test.tsx src/shell/workspaceActiveView.test.ts`.
+- Tabbed workspace's Chrome tab (the real pane on a fake host socket: access, opening, picking, closing, Close other tabs and Reopen, Next/Previous, access lost, reload, an older host, links and Draw) and its store record: `pnpm --filter web test src/shell/workspaceTabs/WorkspaceTabsPanel.test.tsx src/shell/workspaceTabs/workspaceTabsStore.test.ts -t Chrome`. By hand: with `workspace_sidebar_v2` on, **+** > **Chrome browser** twice for two Chrome tabs; close one, then close the last.
 - Draw and Annotate (Draw's still, real compositor and outbox, marks on resize; Annotate's hit tests scaled to the page, element screenshot from the live frame, offered only by a runner that answers; Esc, closing, input held, links opened elsewhere): `pnpm --filter web test src/components/ChromeBrowserPane/ChromeBrowserDesignTools.test.tsx src/components/ChromeBrowserPane/chromeBrowserDesignPlatform.test.ts src/components/ChromeBrowserPane/chromeBrowserDesignChannel.test.ts src/components/ChromeBrowserPane/ChromeBrowserPane.test.tsx`.
 - Annotate's runner side (isolated world per document, made once, again after a navigation; refused requests; a stuck page doesn't hold input) and the packaged script's parity with the desktop's: `uv run --no-sync pytest tests/runner/test_chrome_browser.py -k design tests/runner/test_chrome_browser_agent_parity.py`.
 - Default browser: preference, routing and fallbacks `pnpm --filter web test src/lib/chromeBrowserLinks.test.ts`; the setting `pnpm --filter web test src/pages/SettingsPage.test.tsx -t "where links open"`.
@@ -70,7 +75,7 @@ Preconditions: a server started with `OMNIGENT_FEATURES=chrome_browser`, and a h
 
 - The picture is a canvas, so page text is not in the DOM; assert on what the runner received or on the page itself, not on the pane's text.
 - The desktop app's Browser tab is a different surface. The agent's `browser_*` tools drive this Chrome only when the host owns it; with a Chrome the operator brings, they still drive the desktop app's Browser tab.
-- Only the classic workspace rail has the entry; the tabbed workspace sidebar (`workspace_sidebar_v2`) does not yet.
+- In the tabbed workspace the Chrome browser is one saved tab; its strip entries come from the same controller as the classic rail's. **Close other tabs** / **Close all tabs** from another tab hide it as one tab, which Reopen Closed Tab shows again; a single Chrome tab closed from its × isn't reopened, it can't be pinned, moves as one, and can't open as an app pane.
 - A Chrome on the host's own display is driven by the pane and by anyone at that machine at once.
 - The Mac's Chrome is never reached over the server: a pane only shows it in the desktop app on the Mac it runs on. Another device gets the card, never frames.
 - The Mac's Chrome grants Chrome's `loopback-network` permission browser-wide, so the user's own pages in it may reach the Mac's loopback too, not only the agent's.

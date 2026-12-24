@@ -43,6 +43,7 @@ const state: WorkspaceTabsSessionState = {
       openedBy: "restore",
     },
     { id: "n", place: { kind: "space" }, binding: { kind: "space" }, openedBy: "user" },
+    { id: "b", place: { kind: "chrome" }, binding: { kind: "chrome" }, openedBy: "user" },
   ],
   selectedTabId: "a",
   timeline: [

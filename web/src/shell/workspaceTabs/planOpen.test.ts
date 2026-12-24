@@ -207,6 +207,18 @@ describe("planOpen", () => {
       });
     });
 
+    it("selects the Chrome browser's one tab", () => {
+      const chrome: PlanTab = {
+        id: "B",
+        place: { kind: "chrome" },
+        binding: { kind: "chrome" },
+        dirty: false,
+      };
+      expect(plan(state([files, chrome], "F"), { kind: "chrome" })).toMatchObject({
+        plan: { action: "navigate", tabId: "B", select: true },
+      });
+    });
+
     it("always opens a new draft side chat", () => {
       const draft: PlanTab = {
         id: "D",

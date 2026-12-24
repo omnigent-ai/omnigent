@@ -995,7 +995,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
 
   /**
    * Why closed entry `entry` can't come back: shells never do, nor a chat that's gone, nor a
-   * space that has a tab again (a space shows in one tab).
+   * space or the Chrome browser that has a tab again (each shows in one tab).
    */
   function closedEntryRefusal(
     entry: ClosedTab,
@@ -1004,6 +1004,8 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     const binding = entry.tab.binding;
     if (binding?.kind === "terminal") return RECENT_GONE_REASON;
     if (spaceTabOpen(binding)) return RECENT_GONE_REASON;
+    if (binding?.kind === "chrome" && knownTabs().some((tab) => tab.binding?.kind === "chrome"))
+      return RECENT_GONE_REASON;
     if (binding && binding.kind !== "browser-view" && !isLive(binding)) return RECENT_GONE_REASON;
     return null;
   }
@@ -1261,7 +1263,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   function resourceState(tabId: TabId): ResourceState {
     const tab = findTab(tabId);
     const binding = tab?.binding;
-    if (!binding || binding.kind === "browser-view") return "live";
+    if (!binding || binding.kind === "browser-view" || binding.kind === "chrome") return "live";
     if (binding.kind === "terminal")
       return resourceStateOfPlace({ kind: "terminal", key: binding.key });
     if (binding.kind === "chat" && binding.id === undefined) return "live";
@@ -1530,6 +1532,14 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     shellWaits,
     removeSpaceTabs: (spaceIds: readonly (string | undefined)[]) =>
       transact(() => removeSpaceTabs(spaceIds)),
+    /** Take `tabId` away as its resource went, landing as a close would; Reopen can't bring it back. */
+    discard(tabId: TabId) {
+      if (indexOf(tabId) === -1) return;
+      transact(() => {
+        removeTab(tabId, false);
+        commit();
+      });
+    },
     restoreClosedSpaceTab: (spaceId: string) => transact(() => restoreClosedSpaceTab(spaceId)),
     setTerminalInventory: (inventory: TerminalInventory) =>
       transact(() => setTerminalInventory(inventory)),

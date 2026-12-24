@@ -173,6 +173,8 @@ export function parsePlace(value: unknown): WorkspacePlace | null | "unknown" {
         : { kind: "search" };
     case "web":
       return nonEmptyString(value.url) ? { kind: "web", url: value.url } : { kind: "web" };
+    case "chrome":
+      return { kind: "chrome" };
     case "space":
       return nonEmptyString(value.id) ? { kind: "space", id: value.id } : { kind: "space" };
     default:
@@ -187,6 +189,8 @@ function parseBinding(value: unknown): TabBinding | null | "unknown" {
       return nonEmptyString(value.viewKey)
         ? { kind: "browser-view", viewKey: value.viewKey }
         : null;
+    case "chrome":
+      return { kind: "chrome" };
     case "terminal":
       return nonEmptyString(value.key) ? { kind: "terminal", key: value.key } : null;
     case "agent":

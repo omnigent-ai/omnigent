@@ -2017,3 +2017,43 @@ describe("the Pull Requests app on the session's only pull request", () => {
     },
   );
 });
+
+describe("the Chrome browser tab", () => {
+  const chrome: WorkspaceTab = {
+    id: "B",
+    place: { kind: "chrome" },
+    binding: { kind: "chrome" },
+    openedBy: "user",
+  };
+
+  it("keeps one tab, reused by every open, which another place can't take over", async () => {
+    const { store } = makeStore();
+    await store.open({ place: { kind: "chrome" } }, { opener: "user" });
+    const tab = store.selectedTab()!;
+    await store.open({ place: file("a.ts") }, { opener: "user", disposition: "current" });
+    expect(store.findTab(tab.id)?.place).toEqual({ kind: "chrome" });
+    await store.open({ place: { kind: "chrome" } }, { opener: "user" });
+    expect(store.selectedTabId()).toBe(tab.id);
+    expect(
+      store.tabs().filter((other) => "place" in other && other.place.kind === "chrome"),
+    ).toHaveLength(1);
+  });
+
+  it("discards its tab as a close lands, with nothing to reopen", () => {
+    const { store } = makeStore({ initial: initial([files, chrome], "B") });
+    store.discard("B");
+    expect(store.tabs().map((tab) => tab.id)).toEqual(["F"]);
+    expect(store.selectedTabId()).toBe("F");
+    expect(store.snapshot().canReopen).toBe(false);
+    expectInvariant(store);
+  });
+
+  it("reopens a closed Chrome browser tab only while there's no other", async () => {
+    const { store } = makeStore({ initial: initial([files, chrome], "B") });
+    await store.close("B");
+    await store.open({ place: { kind: "chrome" } }, { opener: "user" });
+    expect(store.snapshot().canReopen).toBe(false);
+    await store.close(store.selectedTabId()!);
+    expect(store.findTab(store.reopenClosed()!)?.place).toEqual({ kind: "chrome" });
+  });
+});
