@@ -20,7 +20,15 @@ from sqlalchemy.exc import IntegrityError
 from omnigent.db.utils import generate_agent_id, uploaded_agent_id
 from omnigent.errors import SESSION_AGENT_BUNDLE_MISSING_MESSAGE, ErrorCode, OmnigentError
 from omnigent.inner.datamodel import OSEnvSpec
-from omnigent.spec import AgentSpec, ExtractionError, ToolRuntime, is_omnigent_yaml, load, parse
+from omnigent.spec import (
+    AgentSpec,
+    ExtractionError,
+    ToolRuntime,
+    extract_safe,
+    is_omnigent_yaml,
+    load,
+    parse,
+)
 
 if TYPE_CHECKING:
     from omnigent.entities import Agent
@@ -225,6 +233,7 @@ def validate_agent_bundle(
     *,
     enforce_handler_allowlist: bool = True,
     validate_policy_params: bool = False,
+    allow_credential_proxy: bool = False,
 ) -> AgentSpec:
     """
     Validate an agent bundle and return the parsed spec.
@@ -250,15 +259,25 @@ def validate_agent_bundle(
         *enforce_handler_allowlist*), also dry-run ``cel_policy`` expressions,
         rejecting one that raises on some event type. Set by the upload / create /
         install entry points. Stored-bundle rereads skip the dry run.
+    :param allow_credential_proxy: When ``True``, skip the refusal of
+        ``os_env.sandbox.credential_proxy`` that *enforce_handler_allowlist*
+        otherwise applies. Only for a read of a stored bundle whose edit is then
+        checked with :func:`credential_proxies_unchanged`, an edited bundle that
+        passes that check, or the read-only fork redaction.
     :returns: The validated :class:`AgentSpec`.
     :raises OmnigentError: If the bundle is invalid, the spec is
         missing a name, or (when *enforce_handler_allowlist*) a policy
         names an unregistered handler, ``os_env.cwd`` or an
         ``os_env.sandbox`` grant (``read_paths`` / ``write_paths`` /
-        ``write_files``) is an absolute or escaping path, or a tool declares a
-        server-side callable or Python/TS source file.
+        ``write_files``) is an absolute or escaping path, a tool declares a
+        server-side callable or Python/TS source file, or any node of the bundle
+        configures ``os_env.sandbox.credential_proxy``.
     """
     try:
+        if enforce_handler_allowlist and not allow_credential_proxy:
+            # Runs before the strict load: a child this server cannot run fails that
+            # load, which would otherwise report its error and hide the proxy.
+            _reject_uploaded_credential_proxy(bundle_bytes)
         with tempfile.TemporaryDirectory() as tmpdir:
             spec = load(
                 bundle_bytes,
@@ -324,8 +343,12 @@ def redacted_agent_bundle(
 ) -> bytes:
     """Retain the agent name and validated harness without copying source content."""
     try:
+        # Redaction keeps only the name and harness, so a proxy in the source cannot
+        # reach the copy; refusing it here would turn a read-only fork into an error.
         spec = validate_agent_bundle(
-            source_bundle, enforce_handler_allowlist=not operator_authored
+            source_bundle,
+            enforce_handler_allowlist=not operator_authored,
+            allow_credential_proxy=True,
         )
     except Exception:  # noqa: BLE001 - any parser error can echo source config, incl. secrets
         raise OmnigentError(
@@ -484,6 +507,71 @@ def _has_credential_proxy(spec: AgentSpec) -> bool:
         and bool(env.sandbox.credential_proxy)
         for env in environments
     ) or any(_has_credential_proxy(sub) for sub in spec.sub_agents)
+
+
+class CredentialProxyNotAllowedError(OmnigentError):
+    """An uploaded or edited bundle selects a credential proxy, which only an operator authors."""
+
+
+def _credential_proxies(spec: AgentSpec, path: str = "") -> list[tuple[str, object]]:
+    """Every credential proxy the spec tree configures, keyed by where it sits."""
+    environments = [(f"{path}/os_env", spec.os_env)] + [
+        (f"{path}/terminals/{name}", terminal.os_env)
+        for name, terminal in (spec.terminals or {}).items()
+    ]
+    found: list[tuple[str, object]] = [
+        (where, env.sandbox.credential_proxy)
+        for where, env in environments
+        if isinstance(env, OSEnvSpec) and env.sandbox is not None and env.sandbox.credential_proxy
+    ]
+    for sub in spec.sub_agents:
+        found.extend(_credential_proxies(sub, f"{path}/agents/{sub.name}"))
+    return found
+
+
+def _authored_credential_proxies(bundle_bytes: bytes) -> list[tuple[str, object]] | None:
+    """The authored tree's credential proxies, or ``None`` when the tree can't be parsed."""
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "agent"
+            extract_safe(bundle_bytes, root)
+            return _credential_proxies(_parse_authored_tree(root))
+    except Exception:  # noqa: BLE001 - the strict load reports the parse error
+        return None
+
+
+def credential_proxies_unchanged(stored_bundle: bytes, edited_bundle: bytes) -> bool:
+    """Whether an edit carries the stored bundle's credential proxies over as they were.
+
+    A stored bundle may predate the upload refusal. An edit may keep its proxies, but
+    may not add or change one, since that would let an uploader author a proxy.
+    """
+    return _authored_credential_proxies(edited_bundle) == _authored_credential_proxies(
+        stored_bundle
+    )
+
+
+def _reject_uploaded_credential_proxy(bundle_bytes: bytes) -> None:
+    """Refuse an uploaded bundle whose authored tree configures a credential proxy.
+
+    A credential proxy is operator-authored, so no node of an uploaded bundle may
+    select one. The whole authored tree is scanned, including children this server
+    would prune. A bundle that cannot be parsed is not refused here: the strict
+    load that follows parses the same tree and reports its own error.
+    """
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "agent"
+            extract_safe(bundle_bytes, root)
+            spec = _parse_authored_tree(root)
+    except Exception:  # noqa: BLE001 - the strict load reports the parse error
+        return
+    if _has_credential_proxy(spec):
+        raise CredentialProxyNotAllowedError(
+            "uploaded agent bundle may not configure a credential proxy "
+            "(os_env.sandbox.credential_proxy); credential proxies are operator-authored",
+            code=ErrorCode.INVALID_INPUT,
+        )
 
 
 def _parse_authored_tree(root: Path) -> AgentSpec:

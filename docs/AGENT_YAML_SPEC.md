@@ -864,8 +864,9 @@ private scratch and vendor runtime-state write grants also remain.
 The credential-proxy machinery lets sandboxed framework tools authenticate to
 external hosts without the real secret ever entering the sandbox: the mandatory
 L7 egress proxy attaches the credential on the way out. It requires `egress_rules` and a
-network-isolating backend (`linux_bwrap` or `darwin_seatbelt`). See
-`designs/SANDBOX_CREDENTIAL_PROXY.md` for the full type table.
+network-isolating backend (`linux_bwrap` or `darwin_seatbelt`). Uploaded bundles
+cannot configure it; see [Uploaded-agent compatibility](#uploaded-agent-compatibility).
+See `designs/SANDBOX_CREDENTIAL_PROXY.md` for the full type table.
 
 Inner workers accept `sandbox.credential_proxy` with Codex's supported brokered
 gateway configuration or Claude SDK's owned worker environment and credential
@@ -1180,6 +1181,14 @@ absolute/escaping working directories. This includes terminals and nested
 agents. These restrictions apply on multi-user servers and, starting in 0.19.0,
 on local single-user servers too, including bundles uploaded by `omnigent run`.
 Loopback requests can originate from agents as well as the operator.
+
+HTTP-uploaded bundles also cannot configure `os_env.sandbox.credential_proxy`
+at any node: the root, a terminal, or a nested agent, including one this server
+cannot run. Credential proxies are operator-authored. Register the agent on the
+server (`omnigent server --agent`) to use one. A stored bundle that already has a
+proxy keeps working for sessions, read-only forks and its config page. An agent
+configuration edit or MCP-server change may keep those proxies unchanged, but an
+edit that adds or changes one is refused.
 
 Uploaded bundles also cannot declare absolute, `~`, or `..` entries in
 `os_env.sandbox` `read_paths`, `write_paths`, or `write_files`. A host that

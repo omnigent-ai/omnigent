@@ -288,8 +288,14 @@ os_env:
         cert_file: /etc/secret/client.crt
         key_file: /etc/secret/client.key
 """
-    with pytest.raises(OmnigentError, match="uploaded agent bundle may not declare host path"):
+    # An upload may not configure a credential proxy at all, so the mTLS
+    # checks below run on the stored-bundle path (allow_credential_proxy=True).
+    with pytest.raises(OmnigentError, match="may not configure a credential proxy"):
         validate_agent_bundle(_make_bundle(literal_yaml), enforce_handler_allowlist=True)
+    with pytest.raises(OmnigentError, match="uploaded agent bundle may not declare host path"):
+        validate_agent_bundle(
+            _make_bundle(literal_yaml), enforce_handler_allowlist=True, allow_credential_proxy=True
+        )
 
     identity_yaml = """
 spec_version: 1
@@ -306,7 +312,9 @@ os_env:
         target: cache.internal.example.com:444
         identity: remote-cache
 """
-    spec = validate_agent_bundle(_make_bundle(identity_yaml), enforce_handler_allowlist=True)
+    spec = validate_agent_bundle(
+        _make_bundle(identity_yaml), enforce_handler_allowlist=True, allow_credential_proxy=True
+    )
     assert spec.os_env is not None and spec.os_env.sandbox is not None
     assert spec.os_env.sandbox.credential_proxy is not None
     assert spec.os_env.sandbox.credential_proxy.mtls[0].identity == "remote-cache"
@@ -359,6 +367,7 @@ runner:
     wide_spec = validate_agent_bundle(
         _make_bundle(identity_yaml + '        allowed_cidrs: ["10.0.0.0/8"]\n'),
         enforce_handler_allowlist=True,
+        allow_credential_proxy=True,
     )
     config_file.write_text(
         """
@@ -404,6 +413,7 @@ runner:
             )
         ),
         enforce_handler_allowlist=True,
+        allow_credential_proxy=True,
     )
     _apply_host_credential_sources(priv_bundle_spec)
     assert priv_bundle_spec.os_env is not None and priv_bundle_spec.os_env.sandbox is not None
