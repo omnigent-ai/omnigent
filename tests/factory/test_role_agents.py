@@ -178,6 +178,7 @@ def test_each_new_role_gets_its_own_agent(board: Any) -> None:
         pytest.param("default", "codex-native", False, {}, id="default-agent-harness"),
         pytest.param("default-copy", "codex-native", False, {}, id="copy-cold-prepared"),
         pytest.param("default", "codex-native", "auto", {}, id="default-saved-auto"),
+        pytest.param("own", "codex-native", "auto", {}, id="own-saved-auto"),
         pytest.param(
             "default",
             "codex-native",
@@ -503,11 +504,15 @@ def test_cold_project_harness_lookup_keeps_later_role_permissions_readable(board
     assert listed_role == individual
 
 
-def test_a_broken_project_bundle_does_not_block_a_valid_own_agent(board: Any, db_uri: str) -> None:
+@pytest.mark.parametrize("damage", ["archive", "schema"])
+def test_a_broken_project_bundle_does_not_block_a_valid_own_agent(
+    board: Any, db_uri: str, damage: str
+) -> None:
     """Project metadata failures spare valid own agents while launch validation stays closed."""
     factory, project_id, agents, artifacts, _default = board
-    broken_id = _agent(agents, artifacts, "broken-project-agent")
-    artifacts.put(f"{broken_id}/bundle", b"not an archive")
+    broken_id = _agent(agents, artifacts, "broken-project-agent", spec=b"spec_version: 1\n")
+    if damage == "archive":
+        artifacts.put(f"{broken_id}/bundle", b"not an archive")
     own_id = _agent(agents, artifacts, "valid-role-agent")
     identity = factory.identities.create_identity(
         project_id,
