@@ -7263,7 +7263,7 @@ describe("Factory ticket filters across navigation", () => {
       { id: LEDGER_ID, name: "Ledger", rows: LEDGER_ROWS },
     ];
     const roster = serveRoster();
-    serve({
+    const recorded = serve({
       owned: true,
       level,
       override: (method, path, _body, url) => {
@@ -7328,7 +7328,7 @@ describe("Factory ticket filters across navigation", () => {
         return undefined;
       },
     });
-    return state;
+    return Object.assign(state, { recorded });
   }
 
   const controls = () => within(screen.getByRole("region", { name: "Board controls" }));
@@ -7601,6 +7601,43 @@ describe("Factory ticket filters across navigation", () => {
     expect(paymentsBoard().queryByRole("link", { name: /Payments Sam quiet/ })).toBeNull();
     expect(controls().getByRole("button", { name: "Filter tickets, 1 applied" })).toBeVisible();
   });
+
+  it("doesn't re-read a page that waited on a window before its filter changed", async () => {
+    const { recorded } = serveProjects();
+    // A refusal opens a three-second window before the board loads, so the first page waits.
+    await observeServerResponse(() =>
+      Promise.resolve(
+        new Response("{}", {
+          status: 429,
+          headers: { "content-type": "application/json", "Retry-After": "3" },
+        }),
+      ),
+    );
+    renderHome(true, "/projects/Payments", { banner: true });
+    await screen.findByRole("region", { name: "Payments ticket board" });
+    await paymentsBoard().findByRole("link", { name: /Payments mine quiet/ });
+    const openReads = () =>
+      recorded.filter(
+        (request) =>
+          request.path.startsWith(`/v1/projects/${PROJECT_ID}/read-state`) &&
+          request.path.includes("stage_id=open"),
+      ).length;
+    expect(openReads()).toBe(0);
+
+    // The filter changes while the page still waits; the filtered view reads no markers.
+    await toggleFilter(/^Ticket action/, "Needs you");
+    await paymentsBoard().findByRole("link", { name: /Payments mine waiting/ });
+    expect(paymentsBoard().queryByRole("link", { name: /Payments mine quiet/ })).toBeNull();
+
+    // The window ends and the banner's recovery runs; the unfiltered page must not be read now.
+    await waitFor(() => expect(rateLimitRemainingMs()).toBe(0), { timeout: 5_000 });
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 200);
+      });
+    });
+    expect(openReads()).toBe(0);
+  }, 15_000);
 });
 
 describe("Factory project tools", () => {

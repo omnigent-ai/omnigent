@@ -2248,72 +2248,83 @@ function TicketLane({
   // Keep the small marker snapshots through view switches, with normal inactive retention.
   // Ticket pages still expire immediately so their cursors and cards always restart.
   useQuery<TicketReadPages>({ queryKey: readKey, queryFn: skipToken });
-  const laneKey = useMemo(
-    () => [...factoryKeys.boardView(projectId, viewerId, actions), "lane", stage.id],
-    [projectId, viewerId, actions, stage.id],
-  );
-  // Pages whose markers were not read: they loaded during a rate-limit window, uncached.
+  // The lane's view as text: `actions` is a new object each render, but its key is not.
+  const laneKeyText = JSON.stringify([
+    ...factoryKeys.boardView(projectId, viewerId, actions),
+    "lane",
+    stage.id,
+  ]);
+  const laneKey = useMemo<unknown[]>(() => JSON.parse(laneKeyText), [laneKeyText]);
+  // Pages whose markers were not read during a rate-limit window: [lane view, cursor], as text.
   const unreadPages = useRef(new Set<string>());
   // A page's markers during a rate-limit window: cached ones stay, uncached ones wait for the
   // window's end (the recovery below) and no read is sent now.
   const readMarkers = (cursor: string | null, cached: TicketReadState[] | undefined) => {
-    const cursorKey = JSON.stringify(cursor);
+    const pending = JSON.stringify([laneKeyText, cursor]);
     if (rateLimitRemainingMs() > 0) {
-      if (cached === undefined) unreadPages.current.add(cursorKey);
+      if (cached === undefined) unreadPages.current.add(pending);
       return Promise.resolve({ data: cached ?? [], next_cursor: null });
     }
     return getReadState(projectId, stage.id, cursor).then(
       (page) => {
-        unreadPages.current.delete(cursorKey);
+        unreadPages.current.delete(pending);
         return page;
       },
       () => {
-        unreadPages.current.add(cursorKey);
+        unreadPages.current.add(pending);
         return { data: [], next_cursor: null };
       },
     );
   };
-  useEffect(
-    () =>
-      registerRateLimitRecovery(async () => {
-        for (const cursorKey of [...unreadPages.current]) {
-          const cursor = JSON.parse(cursorKey) as string | null;
-          const refusalsBefore = rateLimitRefusalCount();
-          // Sequential by design: stop at the first read the server refuses again.
-          // oxlint-disable-next-line no-await-in-loop
-          const page = await getReadState(projectId, stage.id, cursor).catch(() => null);
-          if (page === null) {
-            if (rateLimitRefusalCount() > refusalsBefore) return true;
-            continue;
-          }
-          unreadPages.current.delete(cursorKey);
-          queryClient.setQueryData<TicketReadPages>(readKey, (previous) => ({
-            ...previous,
-            [cursorKey]: page.data,
-          }));
-          queryClient.setQueryData<InfiniteData<LanePage>>(
-            laneKey,
-            (lane) =>
-              lane && {
-                ...lane,
-                pages: lane.pages.map((lanePage, index) =>
-                  lane.pageParams[index] === cursor
-                    ? {
-                        ...lanePage,
-                        readState: page.data,
-                        unread: page.data
-                          .filter((read) => read.unread)
-                          .map((read) => read.ticket_id),
-                      }
-                    : lanePage,
-                ),
-              },
-          );
+  useEffect(() => {
+    // Cleared when the lane changes view or unmounts, so a late read patches nothing.
+    let current = true;
+    const unregister = registerRateLimitRecovery(async () => {
+      for (const pending of [...unreadPages.current]) {
+        const [view, cursor] = JSON.parse(pending) as [string, string | null];
+        // Pages recorded for another project or filter are not this view's to read.
+        if (view !== laneKeyText) {
+          unreadPages.current.delete(pending);
+          continue;
         }
-        return false;
-      }),
-    [queryClient, projectId, stage.id, readKey, laneKey],
-  );
+        const refusalsBefore = rateLimitRefusalCount();
+        // Sequential by design: stop at the first read the server refuses again.
+        // oxlint-disable-next-line no-await-in-loop
+        const page = await getReadState(projectId, stage.id, cursor).catch(() => null);
+        if (!current) return false;
+        if (page === null) {
+          if (rateLimitRefusalCount() > refusalsBefore) return true;
+          continue;
+        }
+        unreadPages.current.delete(pending);
+        queryClient.setQueryData<TicketReadPages>(readKey, (previous) => ({
+          ...previous,
+          [JSON.stringify(cursor)]: page.data,
+        }));
+        queryClient.setQueryData<InfiniteData<LanePage>>(
+          laneKey,
+          (lanes) =>
+            lanes && {
+              ...lanes,
+              pages: lanes.pages.map((lanePage, index) =>
+                lanes.pageParams[index] === cursor
+                  ? {
+                      ...lanePage,
+                      readState: page.data,
+                      unread: page.data.filter((read) => read.unread).map((read) => read.ticket_id),
+                    }
+                  : lanePage,
+              ),
+            },
+        );
+      }
+      return false;
+    });
+    return () => {
+      current = false;
+      unregister();
+    };
+  }, [queryClient, projectId, stage.id, readKey, laneKey, laneKeyText]);
   const lane = useInfiniteQuery({
     queryKey: laneKey,
     gcTime: 0,
