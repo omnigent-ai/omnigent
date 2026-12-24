@@ -8531,11 +8531,11 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     posted: true,
   };
   it.each([
-    { order: "FIFO", ahead: [] },
-    { order: "stable id", ahead: [waitingSend] },
+    { order: "FIFO", ahead: [], stableId: undefined },
+    { order: "stable id", ahead: [waitingSend], stableId: userMessage("ack_gap", "").id },
   ])(
     "acks an optimistic user bubble when reconnect backfills its committed item ($order)",
-    async ({ ahead }) => {
+    async ({ ahead, stableId }) => {
       const before = userMessage("ack_pre", "before the gap");
       seedSession("conv_reconnect_ack", [before]);
       const sinks = routeStreamOpens();
@@ -8548,7 +8548,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
           ...ahead,
           {
             tempId: "pend_gap",
-            stableId: userMessage("ack_gap", "").id,
+            ...(stableId === undefined ? {} : { stableId }),
             content: [{ type: "input_text", text: "only once" }],
             posted: true,
           },

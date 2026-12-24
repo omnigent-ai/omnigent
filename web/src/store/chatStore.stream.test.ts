@@ -230,13 +230,11 @@ describe("chatStore — pumpStreamEvents frame batching", () => {
 
     const order = useChatStore
       .getState()
-      .blocks.map((block) =>
-        block.type === "text_chunk"
-          ? block.text.trim()[0]
-          : block.type === "user_message"
-            ? "user"
-            : null,
-      )
+      .blocks.map((block) => {
+        if (block.type === "text_chunk") return block.text.trim()[0];
+        if (block.type === "user_message") return "user";
+        return null;
+      })
       .filter((entry): entry is string => entry !== null);
     expect(order).toEqual(["A", "B", "user", "C"]);
 
