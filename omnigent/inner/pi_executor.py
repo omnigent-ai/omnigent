@@ -318,6 +318,20 @@ class _PiModelsConfig(TypedDict):
     providers: dict[str, _PiProviderConfig]
 
 
+_PI_OUTPUT_LIMIT_MESSAGE = (
+    "Output limit reached — the response exceeded the model’s maximum output length "
+    "and was cut off. Ask for a shorter answer, or break the request into smaller "
+    "pieces and continue step by step."
+)
+
+
+class PiFamilyLimits(TypedDict, total=False):
+    """Token limits a provider family configures for its models."""
+
+    context_window: int
+    max_output_tokens: int
+
+
 class _PiMessageUsage(TypedDict):
     input_tokens: int
     output_tokens: int
@@ -924,6 +938,7 @@ def _build_models_json(
     catalog_models: Sequence[model_catalog.ModelEntry] = (),
     model_wire_apis: Mapping[str, frozenset[ModelWireAPI]] | None = None,
     openai_wire_api: str | None = None,
+    family_limits: Mapping[str, PiFamilyLimits] | None = None,
 ) -> _PiModelsConfig:
     # Pi's models.json mixes str/int/bool/list/dict across provider configs;
     """Build a Pi ``models.json`` with protocol-specific gateway providers.
@@ -951,6 +966,9 @@ def _build_models_json(
         wire surfaces. Missing GPT metadata defaults to Responses.
     :param openai_wire_api: Configured wire for a generic OpenAI-compatible
         provider. ``None`` defaults generic providers to Chat Completions.
+    :param family_limits: Configured token limits keyed like *base_urls*,
+        applied to *model* when a generic provider serves it, e.g.
+        ``{"openai": {"max_output_tokens": 65536}}``.
     :returns: Pi ``models.json`` contents.
     """
     h = host.rstrip("/")
@@ -1099,7 +1117,13 @@ def _build_models_json(
                 url == provider["baseUrl"] and not _is_databricks_gateway_base_url(url)
                 for url in (base_urls or {}).values()
             ):
-                model_entry = pi_generic_model_json_entry(model)
+                family_key = "claude" if provider["api"] == "anthropic-messages" else "openai"
+                limits = (family_limits or {}).get(family_key, {})
+                model_entry = pi_generic_model_json_entry(
+                    model,
+                    configured_context_window=limits.get("context_window"),
+                    configured_max_output_tokens=limits.get("max_output_tokens"),
+                )
             else:
                 model_entry = {"id": model, "input": ["text", "image"]}
                 if pi_model_is_reasoning(model) or (
@@ -2242,6 +2266,7 @@ class PiExecutor(Executor):
         base_url_override: str | None = None,
         base_urls_override: dict[str, str] | None = None,
         openai_wire_api: str | None = None,
+        family_limits: Mapping[str, PiFamilyLimits] | None = None,
         gateway_auth_command: str | None = None,
         gateway_auth_refresh_interval_ms: str | None = None,
         retry_policy: RetryPolicy | None = None,
@@ -2290,6 +2315,8 @@ class PiExecutor(Executor):
         :param openai_wire_api: Configured generic-provider OpenAI wire,
             ``"responses"`` or ``"chat"``. Databricks ignores this and uses
             live Unity Catalog metadata.
+        :param family_limits: Generic-provider token limits keyed like
+            *base_urls_override*, e.g. ``{"openai": {"max_output_tokens": 65536}}``.
         :param gateway_auth_command: Shell command that prints a bearer token,
             e.g.
             ``"databricks auth token --host https://example.databricks.com ..."``
@@ -2347,6 +2374,7 @@ class PiExecutor(Executor):
         if openai_wire_api not in (None, RESPONSES_WIRE_API, CHAT_WIRE_API):
             raise ValueError(f"unsupported Pi OpenAI wire API: {openai_wire_api!r}")
         self._openai_wire_api = openai_wire_api
+        self._family_limits = dict(family_limits or {})
         self._gateway_model_entries: tuple[model_catalog.ModelEntry, ...] | None = None
         self._gateway_model_wire_apis: dict[str, frozenset[ModelWireAPI]] | None = None
         self._gateway_auth_command = gateway_auth_command
@@ -3114,6 +3142,7 @@ class PiExecutor(Executor):
                 catalog_models=self._gateway_model_entries or (),
                 model_wire_apis=wire_catalog,
                 openai_wire_api=self._openai_wire_api,
+                family_limits=self._family_limits,
             )
 
         if state.rpc is not None:
@@ -3287,10 +3316,11 @@ class PiExecutor(Executor):
         # multi-step (tool-loop) turn bills for every call, not just the
         # last. Empty when pi reports no usage — cost tracking is skipped.
         message_usages: list[_PiMessageUsage] = []
-        # Error reported by a ``message_end`` (stopReason=error); cleared when a
-        # later message completes (pi recovered) and surfaced at the turn
+        # Error reported by a ``message_end`` (stopReason=error or length); cleared
+        # when a later message completes (pi recovered) and surfaced at the turn
         # boundary so every terminal frame is consumed off the RPC stream.
         pending_error: str | None = None
+        pending_error_code: str | None = None
         # True between an errored ``message_end`` and the ``agent_end`` pi
         # emits right after it; only that gap uses the short drain budget.
         awaiting_error_agent_end = False
@@ -3329,10 +3359,11 @@ class PiExecutor(Executor):
                     await self._evict_rpc(session_key, rpc)
                     yield ExecutorError(
                         message=pending_error
-                        or f"Pi process ended before the turn settled.{stderr_suffix}"
+                        or f"Pi process ended before the turn settled.{stderr_suffix}",
+                        code=pending_error_code,
                     )
                 elif pending_error is not None:
-                    yield ExecutorError(message=pending_error)
+                    yield ExecutorError(message=pending_error, code=pending_error_code)
                 elif not streamed_any and not response_text:
                     yield ExecutorError(
                         message=f"Pi process ended without response.{stderr_suffix}"
@@ -3516,10 +3547,14 @@ class PiExecutor(Executor):
                             break
                 if settled_boundary:
                     continue
-                if pending_error is not None:
-                    yield ExecutorError(message=pending_error)
-                    return
                 turn_usage = _aggregate_pi_turn_usage(message_usages, model)
+                if pending_error is not None:
+                    yield ExecutorError(
+                        message=pending_error,
+                        usage=dict(turn_usage) if turn_usage is not None else None,
+                        code=pending_error_code,
+                    )
+                    return
                 _notify_usage_from_dict(model=model, usage=turn_usage)
                 yield TurnComplete(
                     response=response_text,
@@ -3537,10 +3572,14 @@ class PiExecutor(Executor):
                         # An interrupted turn's events are discarded, so replay history instead.
                         await self._evict_rpc(session_key, rpc)
                     yield compaction
-                if pending_error is not None:
-                    yield ExecutorError(message=pending_error)
-                    return
                 turn_usage = _aggregate_pi_turn_usage(message_usages, model)
+                if pending_error is not None:
+                    yield ExecutorError(
+                        message=pending_error,
+                        usage=dict(turn_usage) if turn_usage is not None else None,
+                        code=pending_error_code,
+                    )
+                    return
                 _notify_usage_from_dict(model=model, usage=turn_usage)
                 yield TurnComplete(
                     response=response_text,
@@ -3581,10 +3620,17 @@ class PiExecutor(Executor):
                         # call; consume it (and on pi >= 0.80.4 the retry or
                         # settlement that follows) rather than leave it queued.
                         pending_error = error
+                        pending_error_code = None
                         awaiting_error_agent_end = True
+                    elif stop == "length":
+                        # A cut-off reply ends the run unless Pi retries or continues
+                        # after failing its truncated tool calls.
+                        pending_error = _PI_OUTPUT_LIMIT_MESSAGE
+                        pending_error_code = "output_limit_exceeded"
                     elif stop is not None:
                         # A later completed assistant message means pi recovered.
                         pending_error = None
+                        pending_error_code = None
                 continue
 
             if event_type == "compaction_end" and settled_boundary:

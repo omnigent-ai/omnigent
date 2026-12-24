@@ -1233,21 +1233,51 @@ def test_pi_gateway_routing_log_reports_the_resolved_base_url(
     assert f"base_url={env['HARNESS_PI_GATEWAY_BASE_URLS']}" in line
 
 
-def test_pi_threads_generic_openai_wire_api(config_home: Path) -> None:
-    """Pi routes a generic OpenAI provider using configured wire metadata."""
+@pytest.mark.parametrize(
+    ("openai_limits", "anthropic_limits", "expected_limits"),
+    [
+        ({}, None, None),
+        (
+            {"context_window": 262_144, "max_output_tokens": 65_536},
+            {"max_output_tokens": 32_000},
+            {
+                "claude": {"max_output_tokens": 32_000},
+                "openai": {"context_window": 262_144, "max_output_tokens": 65_536},
+            },
+        ),
+    ],
+    ids=["no-limits", "family-limits"],
+)
+def test_pi_threads_generic_openai_wire_api(
+    config_home: Path,
+    openai_limits: dict[str, int],
+    anthropic_limits: dict[str, int] | None,
+    expected_limits: dict[str, dict[str, int]] | None,
+) -> None:
+    """Pi routes a generic OpenAI provider using configured wire metadata and token limits."""
     config = _openai_default_config()
     provider = config["providers"]["vendor-openai"]
-    provider["openai"] = _key_family(
-        "https://openai.example.com/v1",
-        "sk-oai-secret",
-        "gpt-default-model",
-        wire_api="responses",
-    )
+    provider["openai"] = {
+        **_key_family(
+            "https://openai.example.com/v1",
+            "sk-oai-secret",
+            "gpt-default-model",
+            wire_api="responses",
+        ),
+        **openai_limits,
+    }
+    if anthropic_limits is not None:
+        provider["anthropic"] = {
+            **_key_family("https://openai.example.com/anthropic", "sk-oai-secret", "claude-model"),
+            **anthropic_limits,
+        }
     _write_config(config_home, config)
 
     env = _build_pi_spawn_env(_make_spec(harness="pi"), workdir=None)
 
     assert env["HARNESS_PI_GATEWAY_OPENAI_WIRE_API"] == "responses"
+    raw_limits = env.get("HARNESS_PI_GATEWAY_MODEL_LIMITS")
+    assert (json.loads(raw_limits) if raw_limits is not None else None) == expected_limits
 
 
 # ── Named ProviderAuth selection ───────────────────────────────────────────

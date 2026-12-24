@@ -774,6 +774,42 @@ def test_openai_only_family_routes_claude_named_model_to_openai_surface():
     assert "claude-k2.7" not in anthropic_ids
 
 
+@pytest.mark.parametrize(
+    ("model", "provider_name", "expected_limits"),
+    [
+        (
+            "vendor/model-next",
+            "databricks-openai",
+            {"contextWindow": 262_144, "maxTokens": 65_536},
+        ),
+        ("claude-gateway-model", "databricks-anthropic", {"maxTokens": 32_000}),
+    ],
+)
+def test_generic_provider_model_carries_its_family_token_limits(
+    model: str, provider_name: str, expected_limits: dict[str, int]
+) -> None:
+    result = _build_models_json(
+        "https://unused.example.com",
+        "tok",
+        {
+            "claude": "https://gateway.example.com/anthropic",
+            "openai": "https://gateway.example.com/v1",
+        },
+        model=model,
+        openai_wire_api="responses",
+        family_limits={
+            "openai": {"context_window": 262_144, "max_output_tokens": 65_536},
+            "claude": {"max_output_tokens": 32_000},
+        },
+    )
+
+    (entry,) = [e for e in result["providers"][provider_name]["models"] if e["id"] == model]
+    assert {key: entry.get(key) for key in ("contextWindow", "maxTokens")} == {
+        "contextWindow": None,
+        **expected_limits,
+    }
+
+
 def test_databricks_claude_only_gateway_keeps_gpt_on_responses_surface():
     # The cli-config Databricks path serializes only the gateway's Anthropic
     # surface (workflow._apply_cli_config_databricks_to_pi), yet the same
@@ -7065,6 +7101,71 @@ def test_settled_compaction_retry_after_streamed_truncation_stops_and_evicts(
     _run(_test())
 
 
+def test_settled_answer_cut_off_at_output_limit_is_not_a_completed_turn() -> None:
+    """A final reply that hit the output-token limit before its tool call did no work."""
+    preamble = "Let me write the scores file."
+    truncated = {
+        **_pi_assistant_message_with_usage(text=preamble, output_tokens=16_384),
+        "stopReason": "length",
+    }
+    executor, rpc = _session_executor(
+        [
+            _rpc_frame(type="response", success=True),
+            _rpc_frame(type="agent_start"),
+            _rpc_frame(type="message_start", message={"role": "assistant"}),
+            _text_delta_frame(preamble),
+            _rpc_frame(type="message_end", message=truncated),
+            _rpc_frame(type="agent_end", messages=[truncated], willRetry=False),
+            _rpc_frame(type="agent_settled"),
+            None,
+        ]
+    )
+
+    events = _run(_run_session_turn(executor, "Write scores.jsonl in a single write call."))
+
+    completed = [e.response for e in events if isinstance(e, TurnComplete)]
+    assert not completed, f"a length-truncated reply was reported as completed: {completed}"
+    (error,) = [e for e in events if isinstance(e, ExecutorError)]
+    assert error.code == "output_limit_exceeded"
+    assert error.usage is not None and error.usage["output_tokens"] == 16_384
+    assert rpc._line_queue.get_nowait() is None, "the turn read past its own frames"
+
+
+def test_settled_turn_completes_after_pi_continues_past_truncated_tool_call() -> None:
+    """pi fails a tool call cut off at the output limit and asks the model again;
+    the later completed reply finishes the turn."""
+    truncated = {
+        "role": "assistant",
+        "content": [{"type": "toolCall", "id": "call_1", "name": "write", "arguments": {}}],
+        "stopReason": "length",
+    }
+    tool_result = {
+        "role": "toolResult",
+        "toolCallId": "call_1",
+        "toolName": "write",
+        "content": [{"type": "text", "text": "Tool call was truncated."}],
+        "isError": True,
+    }
+    executor, rpc = _session_executor(
+        [
+            _rpc_frame(type="response", success=True),
+            _rpc_frame(type="agent_start"),
+            _rpc_frame(type="message_start", message={"role": "assistant"}),
+            _rpc_frame(type="message_end", message=truncated),
+            _rpc_frame(type="message_start", message=tool_result),
+            _rpc_frame(type="message_end", message=tool_result),
+            *_plain_answer_frames("DONE")[2:],
+        ]
+    )
+
+    events = _run(_run_session_turn(executor, "Write scores.jsonl."))
+
+    assert [e.message for e in events if isinstance(e, ExecutorError)] == []
+    (turn_complete,) = [e for e in events if isinstance(e, TurnComplete)]
+    assert turn_complete.response == "DONE"
+    assert rpc._line_queue.empty()
+
+
 def test_settled_retry_backoff_longer_than_error_drain_budget_keeps_waiting() -> None:
     """After ``agent_end(willRetry=true)`` pi is silent during its retry
     backoff; the short post-error drain budget must not end the turn."""
@@ -7582,7 +7683,7 @@ async def test_generic_catalog_discovery_does_not_block_runtime(
     release = threading.Event()
     heartbeat_ran = False
 
-    def discover(model):
+    def discover(model, **_configured_limits):
         assert destination == "generic", "unused generic catalog lookup"
         started.set()
         assert release.wait(2), "catalog discovery blocked the runtime event loop"
