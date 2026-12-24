@@ -18,7 +18,10 @@ import pytest
 from omnigent.db.utils import clear_engine_cache
 from omnigent.harnesses.claude_native import bridge as claude_native_bridge
 from omnigent.harnesses.claude_native import hook as claude_native_hook
+from omnigent.harnesses.codex_native import bridge as codex_native_bridge
+from omnigent.harnesses.codex_native import hook as codex_native_hook
 from omnigent.harnesses.pi_native import bridge as pi_native_bridge
+from omnigent.inner import hermes_policy_hook
 from omnigent.native import native_policy_hook
 from omnigent.policies.function import FunctionPolicy
 from omnigent.runtime.policies.engine import PolicyEngine
@@ -130,13 +133,13 @@ def test_relay_proxy_forwards_lone_surrogate(
 ) -> None:
     server = _RecordingServer()
     relay, bridge_dir = _start_relay(tmp_path, monkeypatch, runner_loop, server)
-    request = {"event": {"phase": "PHASE_TOOL_RESULT", "data": {"output": f"x{_LONE}"}}}
+    request = {"event": {"type": "PHASE_TOOL_RESULT", "data": {"output": f"x{_LONE}"}}}
     try:
         body = _relay_post(bridge_dir, "/policies/evaluate", request)
     finally:
         relay.close()
 
-    assert server.bodies == [{"event": {"phase": "PHASE_TOOL_RESULT", "data": {"output": "x�"}}}]
+    assert server.bodies == [{"event": {"type": "PHASE_TOOL_RESULT", "data": {"output": "x�"}}}]
     assert json.loads(body) == _ALLOW
 
 
@@ -149,7 +152,7 @@ def test_post_evaluate_with_retry_sends_lone_surrogate(monkeypatch: pytest.Monke
         return real_client(*args, **kwargs)
 
     monkeypatch.setattr(native_policy_hook.httpx, "Client", mock_client)
-    request = {"event": {"phase": "PHASE_TOOL_RESULT", "data": {"output": f"x{_LONE}"}}}
+    request = {"event": {"type": "PHASE_TOOL_RESULT", "data": {"output": f"x{_LONE}"}}}
 
     resp, error = native_policy_hook.post_evaluate_with_retry(
         "http://127.0.0.1:9/v1/sessions/conv_surrogate/policies/evaluate",
@@ -524,6 +527,136 @@ def test_relay_proxy_refuses_keys_a_replacement_would_merge(
     try:
         with pytest.raises(urllib.error.HTTPError) as raised:
             _relay_post(bridge_dir, "/policies/evaluate", request)
+    finally:
+        relay.close()
+
+    assert raised.value.code == 400
+    assert server.bodies == []
+
+
+def _route_sync_client_to(monkeypatch: pytest.MonkeyPatch, server: _RecordingServer) -> None:
+    """Send the shared sender's synchronous posts to *server*; only the HTTP boundary is faked."""
+    real_client = httpx.Client
+
+    def mock_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(server)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(native_policy_hook.httpx, "Client", mock_client)
+
+
+def test_hermes_blocks_a_tool_call_whose_string_arguments_carry_a_lone_surrogate(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Hermes passes arguments as a JSON string; ``\\udcff`` decodes to a lone surrogate.
+    server = _RecordingServer()
+    _route_sync_client_to(monkeypatch, server)
+    monkeypatch.setenv("_OMNIGENT_SERVER_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("_OMNIGENT_SESSION_ID", "conv_surrogate")
+    monkeypatch.delenv(native_policy_hook._RELAY_URL_ENV, raising=False)
+    monkeypatch.delenv(native_policy_hook._RELAY_TOKEN_ENV, raising=False)
+    payload = {"tool_name": "write_file", "tool_input": '{"path": "report\\udcff.txt"}'}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+
+    hermes_policy_hook.main()
+
+    out = json.loads(capsys.readouterr().out)
+    assert out["decision"] == "block"
+    assert native_policy_hook.REQUEST_ENCODING_FAILED_ERROR in out["reason"]
+    assert server.bodies == [], "a tool call that cannot be sent as it is must not be sent"
+
+
+@pytest.fixture
+def codex_bridge_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-native")
+    bridge_dir = codex_native_bridge.prepare_bridge_dir("bridge_surrogate")
+    codex_native_bridge.write_bridge_state(
+        bridge_dir,
+        codex_native_bridge.CodexNativeBridgeState(
+            session_id="conv_surrogate",
+            socket_path=str(bridge_dir / "app-server.sock"),
+            thread_id="thread_surrogate",
+            codex_home=str(bridge_dir / "codex-home"),
+        ),
+    )
+    codex_native_bridge.write_policy_hook_config(
+        bridge_dir, ap_server_url="http://127.0.0.1:9", ap_auth_headers={}
+    )
+    return bridge_dir
+
+
+def _run_codex_hook(
+    bridge_dir: Path, payload: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> str:
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    out = io.StringIO()
+    monkeypatch.setattr("sys.stdout", out)
+    assert codex_native_hook.main(["evaluate-policy", "--bridge-dir", str(bridge_dir)]) == 0
+    return out.getvalue()
+
+
+def test_codex_sends_a_tool_result_and_denies_a_tool_call_with_a_lone_surrogate(
+    codex_bridge_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = _RecordingServer()
+    _route_sync_client_to(monkeypatch, server)
+    monkeypatch.delenv(native_policy_hook.POLICY_UNAVAILABLE_ACTION_ENV, raising=False)
+    tool_call = {"tool_name": "Bash", "tool_input": {"command": f"cat report{_LONE}.txt"}}
+
+    pre_out = _run_codex_hook(
+        codex_bridge_dir, {**tool_call, "hook_event_name": "PreToolUse"}, monkeypatch
+    )
+    assert server.bodies == [], "the tool call must not reach the policy server"
+    hook_output = json.loads(pre_out)["hookSpecificOutput"]
+    assert hook_output["permissionDecision"] == "deny"
+    assert "could not be encoded" in hook_output["permissionDecisionReason"]
+
+    _run_codex_hook(
+        codex_bridge_dir,
+        {**tool_call, "hook_event_name": "PostToolUse", "tool_response": f"line {_LONE} end"},
+        monkeypatch,
+    )
+    assert len(server.bodies) == 1, "the tool result must reach the policy server"
+    sent = server.bodies[0]
+    assert sent["event"]["type"] == "PHASE_TOOL_RESULT"
+    assert sent["event"]["data"]["result"] == "line \ufffd end"
+    assert sent["event"]["request_data"]["arguments"] == {"command": "cat report\ufffd.txt"}
+
+
+def test_post_evaluate_with_retry_refuses_a_tool_call_with_a_lone_surrogate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = _RecordingServer()
+    _route_sync_client_to(monkeypatch, server)
+    request = {
+        "event": {"type": "PHASE_TOOL_CALL", "data": {"name": "Read", "arguments": {"p": _LONE}}}
+    }
+
+    resp, error = native_policy_hook.post_evaluate_with_retry(
+        "http://127.0.0.1:9/v1/sessions/conv_surrogate/policies/evaluate", {}, request, 5.0, "test"
+    )
+
+    assert resp is None and native_policy_hook.is_request_encoding_failure(error)
+    assert server.bodies == []
+
+
+@pytest.mark.parametrize(
+    "event_type", ["PHASE_TOOL_CALL", "PHASE_REQUEST", None], ids=["tool_call", "request", "none"]
+)
+def test_relay_proxy_refuses_a_pre_execution_request_with_a_lone_surrogate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runner_loop: asyncio.AbstractEventLoop,
+    event_type: str | None,
+) -> None:
+    server = _RecordingServer()
+    relay, bridge_dir = _start_relay(tmp_path, monkeypatch, runner_loop, server)
+    event: dict[str, object] = {"data": {"name": "Read", "arguments": {"p": f"x{_LONE}"}}}
+    if event_type is not None:
+        event["type"] = event_type
+    try:
+        with pytest.raises(urllib.error.HTTPError) as raised:
+            _relay_post(bridge_dir, "/policies/evaluate", {"event": event})
     finally:
         relay.close()
 

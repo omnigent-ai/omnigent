@@ -10339,10 +10339,19 @@ def _tool_relay_handler_factory(
                 return
             session_component = urllib.parse.quote(session_id, safe="")
             url = f"/v1/sessions/{session_component}{path}"
-            try:
-                body = json_value_transport_safe(payload)
-            except (RecursionError, TypeError, ValueError):
-                # Final, unlike a 502: resending the same body cannot succeed.
+            from omnigent.native.native_policy_hook import evaluation_request_carries_tool_result
+
+            # Only a tool result has its lone surrogates replaced; anything else that
+            # cannot be sent as it is is refused unsent. 400 is final, unlike a 502:
+            # resending the same body cannot succeed.
+            body: object = payload
+            if evaluation_request_carries_tool_result(payload):
+                try:
+                    body = json_value_transport_safe(payload)
+                except (RecursionError, TypeError, ValueError):
+                    self.send_error(HTTPStatus.BAD_REQUEST, "policy request could not be encoded")
+                    return
+            elif json_value_is_unencodable(payload):
                 self.send_error(HTTPStatus.BAD_REQUEST, "policy request could not be encoded")
                 return
             future = asyncio.run_coroutine_threadsafe(policy_client.post(url, json=body), loop)
