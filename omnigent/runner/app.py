@@ -968,7 +968,6 @@ _STRANDED_WAKE_RETRY_DELAYS_S = (2.0, 5.0, 10.0, 30.0)
 # the Databricks Apps ingress) can drop the long-lived HTTP connection.
 # Matches the AP-side ``_SESSION_STREAM_HEARTBEAT_INTERVAL_S``.
 _SESSION_STREAM_HEARTBEAT_S = 15.0
-_STREAM_EPOCH = uuid.uuid4().hex
 
 # How long a required-terminal exit waits for the session's in-flight turn
 # stream to converge before releasing the harness subprocess. The harness
@@ -2395,15 +2394,16 @@ def create_runner_app(
     # Input-only reports per session not yet handed to the stream of a server that
     # accepts them. They hold the idle watchdog, as their messages did.
     _undelivered_input_reports: dict[str, list[_JsonObject]] = {}
-    _stream_sequences: weakref.WeakKeyDictionary[asyncio.Queue[_JsonObject | None], int] = (
-        weakref.WeakKeyDictionary()
-    )
+    _stream_positions: weakref.WeakKeyDictionary[
+        asyncio.Queue[_JsonObject | None], tuple[str, int]
+    ] = weakref.WeakKeyDictionary()
 
     def _sequenced_frame(queue: asyncio.Queue[_JsonObject | None], event: _JsonObject) -> bytes:
-        """Encode a streamed event with this runner's epoch and its position in this queue."""
-        sequence = _stream_sequences.get(queue, 0) + 1
-        _stream_sequences[queue] = sequence
-        body = {**event, "stream_epoch": _STREAM_EPOCH, "stream_seq": sequence}
+        """Encode a streamed event with its queue's epoch and its position in that queue."""
+        epoch, sequence = _stream_positions.get(queue, (uuid.uuid4().hex, 0))
+        sequence += 1
+        _stream_positions[queue] = (epoch, sequence)
+        body = {**event, "stream_epoch": epoch, "stream_seq": sequence}
         return ("data: " + json.dumps(body) + "\n\n").encode("utf-8")
 
     def _wake_input_report_delivery() -> None:
