@@ -5876,6 +5876,38 @@ describe("Right workspace card visibility", () => {
     expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "b.ts");
   });
 
+  it.each([
+    ["files", "File tree", "false"],
+    ["changes", "Changed files", "true"],
+  ] as const)(
+    "returns from a %s file to its overview and keeps the file tab open",
+    (tab, overview, flatView) => {
+      mockWideDesktop();
+      writeSessionWorkspaceState("conv_overview", {
+        open: true,
+        rightRailTab: tab,
+        openFiles: ["a.ts"],
+        selectedFilePath: "a.ts",
+      });
+      useEnvironmentMock.mockReturnValue({
+        data: { available: true, root: null, home: null },
+        isLoading: false,
+      } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+      mockConversations([{ id: "conv_overview", permission_level: null }]);
+
+      renderShell("/c/conv_overview");
+      expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "a.ts");
+
+      fireEvent.click(screen.getByRole("button", { name: overview }));
+
+      expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+      expect(screen.getByTestId("files-panel")).toHaveAttribute("data-flat-view", flatView);
+      expect(screen.getByTestId("files-panel").parentElement).not.toHaveClass("invisible");
+      expect(screen.getByTitle("a.ts")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: overview })).toBeNull();
+    },
+  );
+
   it("restores the focused shell per session (switch away and back keeps its xterm)", () => {
     mockWideDesktop();
     // Tabs derive 1:1 from the live terminal list, so the strip itself needs no

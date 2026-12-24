@@ -2501,6 +2501,23 @@ function WorkspacePanelImpl({
     sessionTools.some((tool) => tool.id === activeSessionTool)
       ? activeSessionTool
       : null;
+  // The strip header leads back to the tool's list from a file opened in Files or Changes.
+  const overviewTool =
+    toolStripRendered &&
+    !pending &&
+    selectedFilePath !== null &&
+    (activeSessionTool === "files" || activeSessionTool === "changes") &&
+    availablePanels.includes(activeSessionTool)
+      ? activeSessionTool
+      : null;
+  const OverviewIcon = overviewTool === null ? null : WORKSPACE_PANEL_TABS[overviewTool].icon;
+  const overviewLabel = overviewTool === "changes" ? "Changed files" : "File tree";
+  const showToolOverview = (tab: "files" | "changes") =>
+    leaveFileRef.current(null, () => {
+      // Picking another tab also clears the file; either way its tab stays open.
+      if (rightRailTab === tab) onShowScopeView();
+      else selectPermanentTab(tab);
+    });
   const headerPanelTabs = toolStripRendered ? [] : visibleOpenPanels;
   const headerFileTabs =
     !toolStripRendered ||
@@ -3042,6 +3059,26 @@ function WorkspacePanelImpl({
               />
               <span className="truncate">{fixedPage.label}</span>
             </h2>
+          )}
+          {!spaceFullScreen && overviewTool !== null && OverviewIcon !== null && (
+            <>
+              <WorkspaceTabTooltip label={overviewLabel}>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  className="size-6 shrink-0"
+                  aria-label={overviewLabel}
+                  onClick={() => showToolOverview(overviewTool)}
+                >
+                  <OverviewIcon className="size-4" />
+                </Button>
+              </WorkspaceTabTooltip>
+              <div
+                aria-hidden
+                className="mx-2 h-[14px] w-px shrink-0 self-center bg-border-strong"
+              />
+            </>
           )}
           {!toolStripRendered && !spaceFullScreen && visiblePermanentTabs.length > 0 && (
             <Tabs
