@@ -7280,12 +7280,14 @@ class ObservedManagedHost:
     Handed to the wake ladder so it decides from what was just read instead of reading
     it again; nothing between the two changes the host.
 
-    :param host: The host row.
+    :param host_id: The host that was read.
+    :param host: Its row, ``None`` when it has none.
     :param sandbox_running: The provider's sandbox status, ``None`` when it has none.
     :param sandbox_checked: Whether the provider was asked and answered.
     """
 
-    host: Host
+    host_id: str
+    host: Host | None
     sandbox_running: bool | None = None
     sandbox_checked: bool = False
 
@@ -7306,7 +7308,7 @@ async def observe_managed_host_connected_elsewhere(
     :returns: ``True`` when waking the host would restart a connected host, and what
         was observed to decide it. A provider error is not an observation.
     """
-    observed = ObservedManagedHost(host)
+    observed = ObservedManagedHost(host.host_id, host)
     if not host_is_live(host):
         return False, observed
     tracker = getattr(app_state, "managed_launches", None)
@@ -7323,7 +7325,9 @@ async def observe_managed_host_connected_elsewhere(
             exc_info=True,
         )
         return True, observed
-    return running is not False, ObservedManagedHost(host, running, sandbox_checked=True)
+    return running is not False, ObservedManagedHost(
+        host.host_id, host, running, sandbox_checked=True
+    )
 
 
 async def _managed_host_connected_elsewhere(
@@ -7474,7 +7478,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     sandbox_config = getattr(app_state, "sandbox_config", None)
     if host_store is None or sandbox_config is None or conv.host_id is None:
         return False
-    if observed is not None and observed.host.host_id != conv.host_id:
+    if observed is not None and observed.host_id != conv.host_id:
         observed = None
     host = (
         observed.host

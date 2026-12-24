@@ -5042,27 +5042,45 @@ def _scheduler_state(features: str, dispatch: bool) -> SimpleNamespace:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retries", [True, False], ids=["timer_host_retries", "off"])
-@pytest.mark.parametrize("host_elsewhere", [True, False], ids=["on_another_replica", "gone"])
+@pytest.mark.parametrize("host_row", ["on_another_replica", "gone", "absent"])
 async def test_a_timer_whose_host_is_on_another_replica_is_refused_unsent(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, host_elsewhere: bool, retries: bool
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, host_row: str, retries: bool
 ) -> None:
     """A timer whose self-hosted host is connected to another replica is refused before any
     wake, certified to precede any write; with the host nowhere, it stays unreachable.
 
-    Through the real router and wake ladder, each try reads the host row once.
+    Through the real router and wake ladder, a try reads the host row no more often than
+    with the feature off, also when the session names a host with no row (an imported
+    session) on a managed deployment.
     """
     from omnigent.errors import WrongReplicaError
     from omnigent.runner.routing import RunnerRouter
     from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
     from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
     from omnigent.stores.host_store import HostStore
+    from tests.server.helpers import FakeSandboxLauncher
 
     host_id = "3f6c1d8e2a4b4c9d8e7f6a5b4c3d2e1f"
     hosts = HostStore(db_uri)
+    host_elsewhere = host_row == "on_another_replica"
     # Its tunnel is on another replica, or gone: this replica holds neither host nor runner.
-    hosts.upsert_on_connect(host_id=host_id, name="laptop", user_id=RESERVED_USER_LOCAL)
-    if not host_elsewhere:
+    if host_row != "absent":
+        hosts.upsert_on_connect(host_id=host_id, name="laptop", user_id=RESERVED_USER_LOCAL)
+    if host_row == "gone":
         hosts.set_offline(host_id)
+    sandbox_config = (
+        ManagedSandboxDeployment.single(
+            ManagedSandboxConfig(
+                server_url="https://managed-test.example.com",
+                launcher_factory=lambda: FakeSandboxLauncher(can_resume=True),
+                token_ttl_s=3600,
+                provider="islo",
+            )
+        )
+        if host_row == "absent"
+        else None
+    )
     conversations = SqlAlchemyConversationStore(db_uri)
     conv = conversations.create_conversation(
         agent_id=None, host_id=host_id, runner_id="runner_elsewhere", workspace="/home/me/repo"
@@ -5076,7 +5094,7 @@ async def test_a_timer_whose_host_is_on_another_replica_is_refused_unsent(
         host_store=hosts,
         host_registry=host_registry,
         tunnel_registry=tunnels,
-        sandbox_config=None,
+        sandbox_config=sandbox_config,
         managed_launches=None,
     )
     router = RunnerRouter(
@@ -5098,6 +5116,7 @@ async def test_a_timer_whose_host_is_on_another_replica_is_refused_unsent(
             host_registry=host_registry,
             tunnel_registry=tunnels,
             runner_router=router,
+            sandbox_config=sandbox_config,
             app_state=app_state,
         )
     )
@@ -5111,9 +5130,11 @@ async def test_a_timer_whose_host_is_on_another_replica_is_refused_unsent(
         assert refused.value.host_id == host_id
         assert refused.value.replay_safe
     send.assert_not_awaited()
-    # Besides the session reads every firing makes, the host row is read once.
+    # Besides the session reads every firing makes, the early check reads the host row
+    # once and the wake ladder reuses what it read. With no row, the router's absence
+    # check reads it as well, with the feature on or off.
     host_reads = [sql for sql in statements if "FROM hosts" in " ".join(sql.split())]
-    assert len(host_reads) == 1, host_reads
+    assert len(host_reads) == (2 if host_row == "absent" else 1), host_reads
 
 
 @pytest.mark.asyncio

@@ -3802,10 +3802,11 @@ async def _refuse_timer_wake_without_host_here(
     The host row is read at most once, and not at all when *host* is the row this
     dispatch already loaded, so the ladder never runs after a read that settled it.
 
-    :returns: A managed host left to the ladder, as read here, for the ladder to reuse;
-        ``None`` when nothing was read.
+    :returns: The host as read here, row or no row, for the ladder to reuse; ``None``
+        when nothing was read.
     """
     from omnigent.server.routes._sessions.orchestration import (
+        ObservedManagedHost,
         observe_managed_host_connected_elsewhere,
     )
 
@@ -3830,7 +3831,7 @@ async def _refuse_timer_wake_without_host_here(
     if host is None or host.host_id != host_id:
         host = await asyncio.to_thread(deps.host_store.get_host, host_id)
     if host is None:
-        return None
+        return ObservedManagedHost(host_id, None)
     if host.sandbox_provider is None:
         if host_is_live(host):
             raise elsewhere
