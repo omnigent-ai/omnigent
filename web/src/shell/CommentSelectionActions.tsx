@@ -5,11 +5,13 @@
 import { AtSignIcon, MessageSquarePlusIcon } from "lucide-react";
 import { useId, useMemo, type FocusEvent, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
+import { useSessionFileMentions } from "@/hooks/useSessionFileMentions";
 import { getEmbedRoot } from "@/lib/host";
-import { nativeCodingAgentForHarness } from "@/lib/nativeCodingAgents";
+import { useProjectFileScope } from "@/projectHome/projectFileViewerScope";
 import { useChatStore } from "@/store/chatStore";
 import { type PaletteCommand, usePaletteCommands } from "@/store/paletteCommands";
 import { ADD_COMMENT_BUTTON_CLASS_NAME } from "./addCommentButtonStyles";
+import { useSessionHostId } from "./RevealInFileManager";
 
 /** Viewport coordinates of the selection start the toolbar sits above. */
 export interface SelectionActionsPosition {
@@ -41,13 +43,24 @@ export function isInSelectionActions(element: Element | null): boolean {
 }
 
 /**
- * Whether a selection in `path` can be attached to the session's coding agent.
- * Attaching feeds the agent, so it needs `canMessageAgent` (edit access): a
- * comment-only collaborator can comment on the selection but not attach it.
+ * Whether a selection in `path` can be attached to the session's agent: the composer's "@" menu's
+ * gate, so it shows only when the agent will open the attached path. Attaching feeds the agent,
+ * so it needs `canMessageAgent` (edit access): a commenter can comment but not attach.
  */
-export function useCanAttachToAgent(path: string | undefined, canMessageAgent: boolean): boolean {
+export function useCanAttachToAgent(
+  conversationId: string,
+  path: string | undefined,
+  canMessageAgent: boolean,
+): boolean {
   const sessionHarness = useChatStore((state) => state.sessionHarness);
-  return canMessageAgent && !!path && nativeCodingAgentForHarness(sessionHarness) !== undefined;
+  const sessionHostId = useSessionHostId(conversationId);
+  const project = useProjectFileScope(conversationId);
+  return useSessionFileMentions(
+    conversationId,
+    sessionHarness,
+    sessionHostId,
+    canMessageAgent && !!path && !project,
+  );
 }
 
 /** Tags a line span of `path` into the chat composer. */

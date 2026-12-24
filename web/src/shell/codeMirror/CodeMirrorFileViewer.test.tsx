@@ -1,5 +1,6 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
+import { QueryClient } from "@tanstack/react-query";
 import { EditorView } from "@codemirror/view";
 import {
   afterAll,
@@ -23,6 +24,8 @@ import { setCommentLayer } from "./commentHighlighting";
 import { findScopeOf } from "./findScope";
 import { isCommandListed, usePaletteCommandsStore } from "@/store/paletteCommands";
 import { useChatStore } from "@/store/chatStore";
+import { renderWithQueryClient } from "@/test/renderWithQueryClient";
+import { seedFileMentionHarnesses } from "@/test/agentFixtures";
 
 // jsdom has no layout; CodeMirror measures ranges when it scrolls a match into view.
 const EMPTY_RECT = { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0, x: 0, y: 0 };
@@ -69,12 +72,16 @@ function viewerProps(
   };
 }
 
-function renderViewer(overrides: Partial<CodeMirrorFileViewerProps> = {}) {
+function renderViewer(
+  overrides: Partial<CodeMirrorFileViewerProps> = {},
+  queryClient?: QueryClient,
+) {
   const props = viewerProps(overrides);
-  const result = render(
+  const result = renderWithQueryClient(
     <TooltipProvider>
       <CodeMirrorFileViewer {...props} />
     </TooltipProvider>,
+    { queryClient },
   );
   const rerender = (next: Partial<CodeMirrorFileViewerProps>) =>
     result.rerender(
@@ -295,7 +302,7 @@ describe("CodeMirrorFileViewer find opened by the editor", () => {
   it.each(findChords)(
     "keeps the toolbar toggle in sync when %s opens find",
     async (_label, chord) => {
-      const { container } = render(<ViewerWithFindToggle />);
+      const { container } = renderWithQueryClient(<ViewerWithFindToggle />);
       const content = container.querySelector<HTMLElement>(".cm-content")!;
       content.focus();
       fireEvent.keyDown(content, chord);
@@ -328,7 +335,7 @@ describe("CodeMirrorFileViewer find opened by the editor", () => {
   });
 
   it("seeds a multiline query across CRLF breaks when F3 opens find", async () => {
-    const { container } = render(<ViewerWithFindToggle content={CRLF_PAIRS} />);
+    const { container } = renderWithQueryClient(<ViewerWithFindToggle content={CRLF_PAIRS} />);
     const content = container.querySelector<HTMLElement>(".cm-content")!;
     content.focus();
     act(() => EditorView.findFromDOM(content)!.dispatch({ selection: { anchor: 0, head: 10 } }));
@@ -508,20 +515,24 @@ describe("CodeMirrorFileViewer selection actions from the keyboard", () => {
 
   function renderNotes(
     overrides: Partial<NonNullable<CodeMirrorFileViewerProps["commentOptions"]>> = {},
+    queryClient?: QueryClient,
   ) {
     const onSetActiveSelection = vi.fn();
-    const result = renderViewer({
-      path: "notes.md",
-      content: NOTES,
-      commentOptions: {
-        comments: [],
-        activeSelection: null,
-        onSetActiveSelection,
-        canComment: true,
-        canMessageAgent: true,
-        ...overrides,
+    const result = renderViewer(
+      {
+        path: "notes.md",
+        content: NOTES,
+        commentOptions: {
+          comments: [],
+          activeSelection: null,
+          onSetActiveSelection,
+          canComment: true,
+          canMessageAgent: true,
+          ...overrides,
+        },
       },
-    });
+      queryClient,
+    );
     const view = EditorView.findFromDOM(
       result.container.querySelector(".cm-editor") as HTMLElement,
     )!;
@@ -658,6 +669,32 @@ describe("CodeMirrorFileViewer selection actions from the keyboard", () => {
       expect(await offeredActions(entry, commenter.view)).toEqual(["Add comment"]);
     },
   );
+
+  it("offers Attach to agent where the session's harness declares file mentions", async () => {
+    useChatStore.setState({ sessionHarness: "claude-sdk" });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    seedFileMentionHarnesses(queryClient, ["claude-sdk"]);
+    const editor = renderNotes({}, queryClient);
+    editor.select();
+    expect(selectionCommands().map((command) => command.label)).toEqual([
+      "Add comment",
+      "Attach to agent",
+    ]);
+    const button = await screen.findByRole("button", { name: "Attach to agent" });
+    act(() => button.focus());
+    fireEvent.click(button);
+    expect(attachments).toHaveBeenLastCalledWith({
+      path: "notes.md",
+      isDir: false,
+      lineRange: { start: 2, end: 3 },
+    });
+    editor.unmount();
+
+    // The capability doesn't override access: a commenter can't message the agent.
+    const commenter = renderNotes({ canMessageAgent: false }, queryClient);
+    commenter.select();
+    expect(selectionCommands().map((command) => command.label)).toEqual(["Add comment"]);
+  });
 
   it("offers nothing where the file can't take comments or the viewer is hidden", () => {
     useChatStore.setState({ sessionHarness: "codex-native" });
@@ -951,7 +988,7 @@ describe("CodeMirrorFileViewer find and replace", () => {
   });
 
   it("opens with the replace field focused from ⌥⇧⌘F and from the command palette", async () => {
-    render(<EditableViewerWithFindToggle />);
+    renderWithQueryClient(<EditableViewerWithFindToggle />);
     const content = document.querySelector<HTMLElement>(".cm-content")!;
     content.focus();
     fireEvent.keyDown(content, {
@@ -974,7 +1011,7 @@ describe("CodeMirrorFileViewer find and replace", () => {
   });
 
   it("leaves ⌥⌘F to the app: it opens neither find nor replace in a focused editor", async () => {
-    render(<EditableViewerWithFindToggle />);
+    renderWithQueryClient(<EditableViewerWithFindToggle />);
     const content = document.querySelector<HTMLElement>(".cm-content")!;
     content.focus();
     fireEvent.keyDown(content, { key: "ƒ", code: "KeyF", keyCode: 70, altKey: true, ...MOD });
@@ -1048,7 +1085,7 @@ describe("CodeMirrorFileViewer wrapped-height rebuild", () => {
     });
 
   it("keeps an open Find and Replace as it was, and rebuilds once it closes", async () => {
-    render(<EditableViewerWithFindToggle wrapLines />);
+    renderWithQueryClient(<EditableViewerWithFindToggle wrapLines />);
     const content = document.querySelector<HTMLElement>(".cm-content")!;
     const view = EditorView.findFromDOM(content)!;
     const setState = vi.spyOn(view, "setState");
