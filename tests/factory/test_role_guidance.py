@@ -152,6 +152,10 @@ def test_every_role_asks_a_person_right_away_when_blocked(text: str) -> None:
     """Guards that a blocked agent raises needs-human at once instead of stopping quietly."""
     flat = _flat(text)
     for required in (
+        "Before raising, repeating or relaying a merge ask, check the pull request's live state",
+        "If it has merged and the ask only requests that merge, remove needs-human "
+        "and continue the ticket's own steps",
+        "if the ask holds anything else, leave needs-human for the person",
         "Ask right away whenever you can't go on without a person acting",
         "a write a permission check refused",
         "a sign-off or label only a person can set",

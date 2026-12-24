@@ -597,6 +597,7 @@ function TranscriptImpl({
                     hasTasks={display.hasTasks}
                     loadingMoreHistory={display.loadingMoreHistory}
                     disableVirtualization={disableVirtualization}
+                    recoveryDisabled={readOnly}
                     messageId={messageId}
                     onGeometryChange={onGeometryChange}
                   />
@@ -956,6 +957,7 @@ export function VirtualBubbleList({
   hasTasks,
   loadingMoreHistory,
   disableVirtualization,
+  recoveryDisabled = false,
   messageId,
   onGeometryChange,
 }: {
@@ -968,6 +970,8 @@ export function VirtualBubbleList({
   hasTasks: boolean;
   loadingMoreHistory: boolean;
   disableVirtualization: boolean;
+  /** Hide retry/recovery controls when the surrounding session is read-only. */
+  recoveryDisabled?: boolean;
   messageId?: string | null;
   /** Publishes virtualizer-derived geometry up to the rail/spacer. */
   onGeometryChange: (geometry: TranscriptGeometry) => void;
@@ -1653,6 +1657,7 @@ export function VirtualBubbleList({
               actionsPersistent={
                 index === lastMessageIndex && bubble.kind === "assistant" && actionsPersist
               }
+              recoveryDisabled={recoveryDisabled}
             />
           </div>
         ))}
@@ -1692,6 +1697,7 @@ export function VirtualBubbleList({
               actionsPersistent={
                 item.index === lastMessageIndex && bubble.kind === "assistant" && actionsPersist
               }
+              recoveryDisabled={recoveryDisabled}
             />
           </div>
         );

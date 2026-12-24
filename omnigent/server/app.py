@@ -410,6 +410,10 @@ class ServerInfoResponse(BaseModel):
     # Whether ``POST /v1/inbox/items/mark-read`` marks unread items read in bounded
     # batches; a caller repeats it with the returned cursor until that is null.
     inbox_mark_all_read: bool = False
+    # Whether the same batch call takes ``dismiss: true`` and closes open
+    # (unread or read) items with the ``not_now`` resolution, atomically
+    # open-only.
+    inbox_dismiss_all: bool = False
     # Whether the deployment offers the proactive agent to this caller; each
     # user's own on/off state is at ``GET /v1/proactive-agent/settings``.
     proactive_agent_available: bool = False
@@ -501,6 +505,9 @@ class ServerInfoResponse(BaseModel):
     # POST /v1/sessions/{id}/managed-host moves a session onto a new sandbox;
     # absent on older servers, which clients treat as unsupported.
     move_to_managed_sandbox: bool = False
+    # POST /v1/sessions/{id}/managed-host accepts ``sandbox_profile_id`` for a
+    # session with no host; older servers reject the field.
+    managed_host_sandbox_profile: bool = False
     # User agents (`omnigent agent add`, GET /v1/agents?scope=user); absent on
     # older servers, which clients treat as unsupported.
     agent_install: bool = False
@@ -4176,6 +4183,7 @@ def create_app(
             ),
             agent_store=agent_store,
             agent_cache=agent_cache,
+            scheduled_task_store=scheduled_task_store,
             artifact_store=artifact_store,
             file_store=file_store,
             comment_store=comment_store,
@@ -5623,6 +5631,7 @@ def create_app(
                 "session_fork_workspaces": True,
                 "session_bundle_model_override": True,
                 "move_to_managed_sandbox": True,
+                "managed_host_sandbox_profile": True,
                 "agent_install": agent_store.supports_user_agents,
                 "agent_detail": True,
                 "agent_config_edit": agent_store.supports_config_edit
@@ -5712,6 +5721,7 @@ def create_app(
                 "automations_enabled": automations_enabled,
                 "inbox_items_available": app.state.inbox_items_available(),
                 "inbox_mark_all_read": app.state.inbox_items_available(),
+                "inbox_dismiss_all": app.state.inbox_items_available(),
                 "proactive_agent_available": app.state.proactive_agent_available(),
                 "automation_trigger_poll_minutes": trigger_poll_minutes,
                 "branding": branding_snapshot.config(),

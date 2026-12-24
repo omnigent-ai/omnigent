@@ -6494,7 +6494,7 @@ async def _execute_scheduled_task_tool(
                     }
                 )
             if tool_name == "sys_scheduled_task_delete":
-                resp = await server_client.delete(task_url, timeout=30.0)
+                resp = await server_client.delete(task_url, headers=mutation_headers, timeout=30.0)
             else:
                 payload = {k: args[k] for k in _SCHEDULED_TASK_UPDATE_FIELDS if k in args}
                 refusal = await _scheduled_task_session_fields_refusal(

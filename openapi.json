@@ -4837,6 +4837,18 @@
             "title": "Call Id",
             "type": "string"
           },
+          "cancelled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether the tool was interrupted before completing.",
+            "title": "Cancelled"
+          },
           "output": {
             "description": "The tool's string result.",
             "title": "Output",
@@ -6201,7 +6213,7 @@
       },
       "MarkAllReadRequest": {
         "additionalProperties": false,
-        "description": "Body for `POST /v1/inbox/items/mark-read`.\n\n`agent_id` limits the mark to one posting agent's items, as the web\nInbox does on that agent's tab. Each call marks one bounded batch; pass the\nreply's `next_cursor` as `after` until it is `null`.",
+        "description": "Body for `POST /v1/inbox/items/mark-read`.\n\nOne bounded batch of the owner's items; `agent_id` scopes it to one\nposting agent, `dismiss` closes open items with `not_now` instead of\nmarking them read, and `after`/`newer_than` bound the walk's range.",
         "properties": {
           "after": {
             "anyOf": [
@@ -6226,6 +6238,23 @@
               }
             ],
             "title": "Agent Id"
+          },
+          "dismiss": {
+            "default": false,
+            "title": "Dismiss",
+            "type": "boolean"
+          },
+          "newer_than": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Newer Than"
           }
         },
         "title": "MarkAllReadRequest",
@@ -9524,6 +9553,23 @@
             "title": "Description",
             "type": "string"
           },
+          "harnesses": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Harnesses"
+          },
           "id": {
             "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
             "title": "Id",
@@ -10101,6 +10147,11 @@
             "title": "Harness Install Enabled",
             "type": "boolean"
           },
+          "inbox_dismiss_all": {
+            "default": false,
+            "title": "Inbox Dismiss All",
+            "type": "boolean"
+          },
           "inbox_items_available": {
             "default": false,
             "title": "Inbox Items Available",
@@ -10128,6 +10179,11 @@
               }
             ],
             "title": "Login Url"
+          },
+          "managed_host_sandbox_profile": {
+            "default": false,
+            "title": "Managed Host Sandbox Profile",
+            "type": "boolean"
           },
           "managed_sandboxes_enabled": {
             "title": "Managed Sandboxes Enabled",
@@ -12881,6 +12937,17 @@
             "title": "Call Id",
             "type": "string"
           },
+          "cancelled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cancelled"
+          },
           "created_at": {
             "description": "Unix epoch seconds of creation.",
             "format": "int64",
@@ -14313,6 +14380,34 @@
             ],
             "description": "Id for the new sandbox host, 32 lowercase hex characters; `None` lets the server mint one.",
             "title": "Host Id"
+          },
+          "sandbox_profile_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Sandbox profile for a session with no host and no saved profile, such as an import; `None` takes the provider's default. Only when `GET /v1/info` reports `managed_host_sandbox_profile`.",
+            "title": "Sandbox Profile Id"
+          },
+          "sandbox_profile_revision": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Revision the caller saw for `sandbox_profile_id`; a changed profile is refused with 409.",
+            "title": "Sandbox Profile Revision"
           },
           "sandbox_provider": {
             "anyOf": [
@@ -24252,7 +24347,7 @@
     },
     "/v1/inbox/items/mark-read": {
       "post": {
-        "description": "Mark one batch of the caller's unread items read, and report the unread total after.",
+        "description": "Mark one batch of the caller's unread items read \u2014 or, with\n`dismiss`, close its open items with the `not_now` resolution \u2014 and\nreport the unread total after.",
         "operationId": "mark_inbox_items_read_v1_inbox_items_mark_read_post",
         "requestBody": {
           "content": {
@@ -29542,7 +29637,7 @@
     },
     "/v1/sessions/{session_id}/managed-host": {
       "post": {
-        "description": "Move an existing session onto a new server-provisioned sandbox.\n\nThe sandbox counterpart of `POST /v1/hosts/{host_id}/runners`: the\ncaller first releases the session's runner (`PATCH` with\n`runner_id: \"\"`), then this claims the session's runner, registers\nthe background launch a managed create does, and only then drops the\nold host binding. It returns before the sandbox exists. Until the new\nhost binds, the claim keeps any other host from taking the session and\na message sent meanwhile waits for the launch rather than relaunching\non the old host.\n\nA session with no host and no runner (an import, or one a failed move\nleft unbound) has nothing to move from, so the same request attaches a\nsandbox instead: no old host is read or detached, and a failed launch\nleaves the session without a host.\n\n**Parameters**\n\n- `body` \u2014 The validated `SessionManagedHostRequest`.\n\n**Returns:** The session snapshot, with `host_id` and `workspace` null and `sandbox_status` reporting the launch.\n\n**Raises**\n\n- `OmnigentError` \u2014 403/404 unless the caller owns the session; 400 for a sub-agent or side chat, a session with no agent, one already on a sandbox, or a sandbox this server has not configured; 409 while a runner is bound, while a sandbox is already starting for a session with no host, if the binding changed during the move, or if `body.host_id` is taken.",
+        "description": "Move an existing session onto a new server-provisioned sandbox.\n\nThe sandbox counterpart of `POST /v1/hosts/{host_id}/runners`: the\ncaller first releases the session's runner (`PATCH` with\n`runner_id: \"\"`), then this claims the session's runner, registers\nthe background launch a managed create does, and only then drops the\nold host binding. It returns before the sandbox exists. Until the new\nhost binds, the claim keeps any other host from taking the session and\na message sent meanwhile waits for the launch rather than relaunching\non the old host.\n\nA session with no host and no runner (an import, or one a failed move\nleft unbound) has nothing to move from, so the same request attaches a\nsandbox instead: no old host is read or detached, and a failed launch\nleaves the session without a host. Only an attach may choose a sandbox\nprofile, and only for a session with none saved.\n\n**Parameters**\n\n- `body` \u2014 The validated `SessionManagedHostRequest`.\n\n**Returns:** The session snapshot, with `host_id` and `workspace` null and `sandbox_status` reporting the launch.\n\n**Raises**\n\n- `OmnigentError` \u2014 403/404 unless the caller owns the session; 400 for a sub-agent or side chat, a session with no agent, one already on a sandbox, a sandbox this server has not configured, or a sandbox profile the session can't take; 409 while a runner is bound, while a sandbox is already starting for a session with no host, if the binding changed during the move, or if `body.host_id` is taken.",
         "operationId": "move_session_to_managed_host_v1_sessions__session_id__managed_host_post",
         "parameters": [
           {

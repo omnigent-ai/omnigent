@@ -403,10 +403,11 @@ export function SideChatPane({
     error: sessionError,
   } = useSession(pending ? null : childId);
   const { session: draftSource } = useSession(pending ? (selectionParentId ?? null) : null);
-  const readOnly =
-    restoredReadOnly ||
-    (session?.labels?.["omnigent.closed"] === "true" &&
-      readOnlyReasonForSessionLabels(session, null) !== null);
+  // Closed by the server, the chat has ended; read-only otherwise means this viewer can't send.
+  const ended =
+    session?.labels?.["omnigent.closed"] === "true" &&
+    readOnlyReasonForSessionLabels(session, null) !== null;
+  const readOnly = restoredReadOnly || ended;
   useLayoutEffect(() => {
     if (!selectionParentId || readOnly || starting) return;
     const target = { childId, parentId: selectionParentId };
@@ -705,7 +706,9 @@ export function SideChatPane({
     <div className={cn("shrink-0 px-3 pt-3", evenComposerPadding ? "pb-3" : "pb-5")}>
       {readOnly ? (
         <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-center text-sm text-muted-foreground">
-          This side chat has ended and can’t be continued.
+          {ended
+            ? "This side chat has ended and can’t be continued."
+            : "This session is read-only."}
         </p>
       ) : (
         <SideChatComposer

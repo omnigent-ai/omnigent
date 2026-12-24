@@ -3378,11 +3378,18 @@ class SessionManagedHostRequest(BaseModel):
         into the sandbox as the session's working directory, e.g.
         ``"https://github.com/org/repo#main"``; ``None`` gives the session
         an empty sandbox.
+    :param sandbox_profile_id: Sandbox profile for a session with no host and no
+        saved profile, such as an import; ``None`` takes the provider's default.
+        Only when ``GET /v1/info`` reports ``managed_host_sandbox_profile``.
+    :param sandbox_profile_revision: Revision the caller saw for
+        ``sandbox_profile_id``; a changed profile is refused with 409.
     """
 
     sandbox_provider: str | None = None
     host_id: str | None = None
     workspace: str | None = None
+    sandbox_profile_id: str | None = Field(default=None, min_length=1, max_length=64)
+    sandbox_profile_revision: str | None = Field(default=None, min_length=1, max_length=64)
 
     model_config = ConfigDict(extra="forbid")
 
