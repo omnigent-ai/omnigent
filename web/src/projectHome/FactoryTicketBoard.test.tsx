@@ -11837,78 +11837,86 @@ describe("Factory board controls", () => {
       searchResults,
     });
 
-  /** A board *px* wide; 800 has room for three open lanes and a strip, not four lanes. */
-  function narrowBoard(px = 800) {
+  /** Simulate an 800px board, narrower than four lanes at their minimum widths. */
+  function narrowBoard() {
     return vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (
       this: HTMLElement,
     ) {
-      return this.dataset.testid === "factory-ticket-board" ? px : 0;
+      return this.dataset.testid === "factory-ticket-board" ? 800 : 0;
     });
   }
 
-  it.each([800, 902])(
-    "keeps end lanes open when Finished opens on a narrow board (%ipx), with its fold control",
-    async (boardPx) => {
-      serveTwoEnds();
-      const width = narrowBoard(boardPx);
-      renderHome(true);
-      fireEvent.click(await screen.findByRole("button", { name: /^Finished/ }));
-      const merged = await screen.findByRole("region", { name: "Merged" });
-      expect(merged).not.toHaveAttribute("data-collapsed");
-      expect(screen.getByRole("region", { name: "Dropped" })).not.toHaveAttribute("data-collapsed");
-      // An active lane makes the room instead.
-      expect(screen.getByRole("region", { name: "Working" })).toHaveAttribute("data-collapsed");
-      await waitFor(() =>
-        expect(within(merged).getByRole("button", { name: "Fold finished stages" })).toHaveFocus(),
-      );
-      width.mockRestore();
-    },
-  );
+  it("keeps every lane open when Finished opens on an 800px board, scrolling the lane row", async () => {
+    serveTwoEnds();
+    narrowBoard();
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: /^Finished/ }));
+    const board = screen.getByTestId("factory-ticket-board");
+    expect(board.clientWidth).toBe(800);
+    expect(board).toHaveClass("overflow-x-auto");
+    const laneNames = ["Open", "Working", "Merged", "Dropped"];
+    const expectOpen = (name: string) => {
+      const lane = within(board).getByRole("region", { name });
+      expect(lane).not.toHaveAttribute("data-collapsed");
+      expect(lane).toHaveClass("min-w-52");
+      expect(lane.parentElement).toBe(board);
+    };
+    laneNames.forEach(expectOpen);
+    const foldControl = within(screen.getByRole("region", { name: "Merged" })).getByRole("button", {
+      name: "Fold finished stages",
+    });
+    await waitFor(() => expect(foldControl).toHaveFocus());
 
-  it.each([800, 532])(
-    "doesn't collapse an active lane when a drag shows the end lanes, which take the drop (%ipx)",
-    async (boardPx) => {
-      const recorded = serveTwoEnds();
-      const width = narrowBoard(boardPx);
-      renderHome(true);
-      const card = await within(await screen.findByRole("region", { name: "Open" })).findByRole(
-        "link",
-        { name: /Fix the login redirect/ },
-      );
-      layOutLanes({ "factory-lane-merged": [600, 0, 40, 600] });
-      await act(async () => {
-        fireEvent.mouseDown(card, { button: 0, clientX: 20, clientY: 70 });
-      });
-      await act(async () => {
-        fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
-      });
-      // The drag shows Merged and Dropped as strips, which take drops; Working stays open.
-      expect(await screen.findByRole("region", { name: "Merged" })).toHaveAttribute(
-        "data-collapsed",
-      );
-      expect(screen.getByRole("region", { name: "Dropped" })).toHaveAttribute("data-collapsed");
-      expect(screen.getByRole("region", { name: "Working" })).not.toHaveAttribute("data-collapsed");
-      await act(async () => {
-        fireEvent.mouseMove(document, { clientX: 620, clientY: 80 });
-      });
-      await act(async () => {
-        fireEvent.mouseUp(document, { clientX: 620, clientY: 80 });
-      });
-      await dragSettled();
-      // The strip the drag revealed takes the card.
-      await waitFor(() =>
-        expect(recorded).toContainEqual({
-          method: "PATCH",
-          path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
-          body: { stage_id: "merged" },
-        }),
-      );
-      // The drag showed the end lanes only while it lasted: Finished folds back as it was.
-      expect(await screen.findByTestId("factory-lane-finished")).toBeInTheDocument();
-      expect(screen.queryByRole("region", { name: "Merged" })).toBeNull();
-      width.mockRestore();
-    },
-  );
+    fireEvent.click(screen.getByRole("button", { name: "Collapse Working" }));
+    expect(screen.getByRole("region", { name: "Working" })).toHaveAttribute("data-collapsed");
+    ["Open", "Merged", "Dropped"].forEach(expectOpen);
+    fireEvent.click(screen.getByRole("button", { name: /Expand Working/ }));
+    laneNames.forEach(expectOpen);
+
+    fireEvent.click(foldControl);
+    expect(await screen.findByRole("button", { name: /^Finished/ })).toHaveFocus();
+    expect(screen.queryByRole("region", { name: "Merged" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Dropped" })).toBeNull();
+    ["Open", "Working"].forEach(expectOpen);
+  });
+
+  it("keeps active lanes open when a drag reveals end strips that take the drop", async () => {
+    const recorded = serveTwoEnds();
+    renderHome(true);
+    const card = await within(await screen.findByRole("region", { name: "Open" })).findByRole(
+      "link",
+      { name: /Fix the login redirect/ },
+    );
+    layOutLanes({ "factory-lane-merged": [600, 0, 40, 600] });
+    await act(async () => {
+      fireEvent.mouseDown(card, { button: 0, clientX: 20, clientY: 70 });
+    });
+    await act(async () => {
+      fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
+    });
+    // The drag shows Merged and Dropped as strips, which take drops; Working stays open.
+    expect(await screen.findByRole("region", { name: "Merged" })).toHaveAttribute("data-collapsed");
+    expect(screen.getByRole("region", { name: "Dropped" })).toHaveAttribute("data-collapsed");
+    expect(screen.getByRole("region", { name: "Working" })).not.toHaveAttribute("data-collapsed");
+    await act(async () => {
+      fireEvent.mouseMove(document, { clientX: 620, clientY: 80 });
+    });
+    await act(async () => {
+      fireEvent.mouseUp(document, { clientX: 620, clientY: 80 });
+    });
+    await dragSettled();
+    // The strip the drag revealed takes the card.
+    await waitFor(() =>
+      expect(recorded).toContainEqual({
+        method: "PATCH",
+        path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
+        body: { stage_id: "merged" },
+      }),
+    );
+    // The drag showed the end lanes only while it lasted: Finished folds back as it was.
+    expect(await screen.findByTestId("factory-lane-finished")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Merged" })).toBeNull();
+  });
 
   it("keeps the fold control on a first end lane someone collapsed", async () => {
     localStorage.setItem(
