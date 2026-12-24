@@ -518,6 +518,7 @@ describe.each([
   "space_copy",
   "space_templates",
   "space_template_links",
+  "managed_host_sandbox_profile",
 ] as const)("resolveServerInfo %s", (capability) => {
   it.each([
     [true, true],

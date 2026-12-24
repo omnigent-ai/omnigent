@@ -8,7 +8,7 @@ from typing import Any
 import httpx
 
 from omnigent.entities.conversation import USER_SESSION_TITLE_MAX_CHARS
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, PROJECT_MOVE_TARGET_HEADER
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.session_host import normalize_session_id
 from omnigent.stores.conversation_store import PINNED_LABEL_KEY, RETIRED_PROJECT_LABEL_KEY
@@ -44,7 +44,11 @@ _ARCHIVE_RUNNER_CHECKS = "session_archive_runner_checks"
 
 
 async def resolve_project_id(
-    client: httpx.AsyncClient, name: str, *, headers: dict[str, str] | None = None
+    client: httpx.AsyncClient,
+    name: str,
+    *,
+    headers: dict[str, str] | None = None,
+    move_session_id: str | None = None,
 ) -> tuple[str, bool]:
     """
     Return the id of the caller's project named *name* and whether it was created.
@@ -56,6 +60,7 @@ async def resolve_project_id(
     :param client: HTTP client pointed at the Omnigent server.
     :param name: The project name, e.g. ``"nightly triage"``.
     :param headers: Extra headers for the create request, e.g. the orchestration source.
+    :param move_session_id: Session whose placement is checked before its project is created.
     :returns: ``(project_id, created)``.
     :raises ValueError: If the name is blank or the project can't be resolved.
     """
@@ -70,8 +75,11 @@ async def resolve_project_id(
     existing = await find()
     if existing is not None:
         return existing, False
+    creation_headers = dict(headers or {})
+    if move_session_id is not None:
+        creation_headers[PROJECT_MOVE_TARGET_HEADER] = move_session_id
     created = await client.post(
-        "/v1/projects", json={"name": trimmed}, headers=headers, timeout=30.0
+        "/v1/projects", json={"name": trimmed}, headers=creation_headers, timeout=30.0
     )
     if created.status_code < 400:
         return str(created.json()["id"]), True
@@ -578,7 +586,9 @@ async def execute_session_update(
             project_id = str(existing["id"])
         elif name:
             try:
-                project_id, created = await resolve_project_id(client, name, headers=headers)
+                project_id, created = await resolve_project_id(
+                    client, name, headers=headers, move_session_id=canonical
+                )
             except (httpx.HTTPError, ValueError) as exc:
                 return json.dumps(
                     {"session_id": session_id, "error": f"sys_session_update: {exc}"}

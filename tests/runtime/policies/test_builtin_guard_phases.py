@@ -133,6 +133,9 @@ async def test_guard_decides_the_same_on_every_phase(
         expected = set(PI_NATIVE_ASK_BRIDGED_TOOLS)
         # Only these: a scheduled-task change gets the review's card alone.
         assert gated_tools == expected, sorted(gated_tools)
+    elif spec in (_ASK_ON_SCHEDULED_TASK_CHANGE_SPEC, _CHECK_SCHEDULED_TASK_CHANGE_SPEC):
+        # A plain delete is allowed.
+        expected = set(SCHEDULED_TASK_APPROVAL_TOOLS) - {"sys_scheduled_task_delete"}
     else:
         expected = set(SCHEDULED_TASK_APPROVAL_TOOLS)
     assert expected <= gated_tools, (spec.name, sorted(expected - gated_tools))
