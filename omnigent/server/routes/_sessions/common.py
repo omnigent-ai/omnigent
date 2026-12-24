@@ -928,13 +928,8 @@ _recent_mirrored_tool_calls: WorkspaceScopedCache[tuple[str, str], _MirroredTool
     WorkspaceScopedCache(lambda: cachetools.LRUCache(maxsize=2048))
 )
 
-# A web verdict's credit waits this long for its tool result to be mirrored. An
-# AskUserQuestion result follows its answer at once, but an approved Bash can
-# run for minutes; a credit older than this has no result still to come.
-_WEB_ANSWER_CREDIT_TTL_S = 600.0
-
-
-# Most credits kept per session and tool; the oldest is dropped first.
+# Most digested credits kept per session and tool. Past it the oldest is dropped, and
+# since its result may still come, the tool is uncertain for the rest of the session.
 _WEB_ANSWER_CREDITS_PER_TOOL = 16
 
 # Largest permission hook body whose web verdict records a digested credit, so digests
@@ -953,19 +948,19 @@ class _WebAnswerCredit:
 
     :param tool_input_digest: SHA-256 hex of the canonical gated tool input, so
         the credit holds no file contents or commands, e.g. ``"9f86d081..."``.
-        ``None`` for an input too large to digest: never spent, it only declines
-        the terminal shortcut while live.
-    :param recorded_at: Clock reading when the verdict settled, e.g. ``1234.5``.
+        ``None`` marks a result that can't be matched (an input too large to
+        digest, or a credit dropped at the cap): never spent, it declines the
+        terminal shortcut for the tool for the rest of the session.
     """
 
     tool_input_digest: str | None
-    recorded_at: float
 
 
 # Web-answer credits by ``(session_id, tool_name)``. Each absorbs one mirrored
 # result with the same tool input, so an answered prompt's own result cannot
-# settle an identical prompt that is still waiting. Bounded by size and, per
-# credit, by ``_WEB_ANSWER_CREDIT_TTL_S``, and by ``_WEB_ANSWER_CREDITS_PER_TOOL``.
+# settle an identical prompt that is still waiting. A credit never expires on time,
+# since a result can be mirrored any time later. Bounded by key count and, per key, by
+# ``_WEB_ANSWER_CREDITS_PER_TOOL`` digested credits plus one uncertain marker.
 _web_answered_prompt_credits: WorkspaceScopedCache[tuple[str, str], list[_WebAnswerCredit]] = (
     WorkspaceScopedCache(lambda: cachetools.LRUCache(maxsize=512))
 )

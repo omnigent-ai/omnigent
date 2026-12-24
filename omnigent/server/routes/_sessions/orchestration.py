@@ -282,7 +282,6 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _TURN_ACTOR_LABEL,
     _TURN_LEVEL_CAP_LABEL,
     _WEB_ANSWER_CREDIT_MAX_INPUT_BYTES,
-    _WEB_ANSWER_CREDIT_TTL_S,
     _WEB_ANSWER_CREDITS_PER_TOOL,
     _deferred_elicitation_clear_tasks,
     _intentional_runner_stop_locks,
@@ -5676,8 +5675,8 @@ def _resolve_parked_prompt_for_mirrored_result(session_id: str, call_id: str) ->
        claimed once, so a repeated result is a no-op.
     2. A live web-answer credit with the same identity is spent and the
        result clears nothing. The credit belongs to a prompt the web already
-       settled, whose own result this is. While an uncertain credit is live
-       the result clears nothing either, since it may be that prompt's result.
+       settled, whose own result this is. While the tool has an uncertain
+       credit the result clears nothing either, since it may be that prompt's.
     3. Exactly one unresolved prompt in the session has the identity, and no
        other unanswered call in the session has it; otherwise the result is
        left to its prompt's web verdict or timeout.
@@ -5736,29 +5735,15 @@ def _has_unanswered_twin(session_id: str, identity: _MirroredToolCall) -> bool:
     return False
 
 
-# Clock that ages web-answer credits; tests replace it to expire credits without sleeping.
-_web_answer_clock: Callable[[], float] = time.monotonic
-
-
-def _unexpired_web_answer_credits(session_id: str, tool_name: str) -> list[_WebAnswerCredit]:
+def _web_answer_credits(session_id: str, tool_name: str) -> list[_WebAnswerCredit]:
     """
-    Return the session's live web-answer credits for one tool, dropping expired ones.
+    Return the session's web-answer credits for one tool.
 
     :param session_id: Session the credits belong to, e.g. ``"conv_abc123"``.
     :param tool_name: Gated tool name, e.g. ``"Bash"``.
-    :returns: The credits still inside their window, possibly empty.
+    :returns: The credits, possibly empty.
     """
-    key = (session_id, tool_name)
-    credits = _web_answered_prompt_credits.get(key)
-    if credits is None:
-        return []
-    now = _web_answer_clock()
-    live = [credit for credit in credits if now - credit.recorded_at < _WEB_ANSWER_CREDIT_TTL_S]
-    if not live:
-        del _web_answered_prompt_credits[key]
-    elif len(live) != len(credits):
-        _web_answered_prompt_credits[key] = live
-    return live
+    return _web_answered_prompt_credits.get((session_id, tool_name), [])
 
 
 def _tool_input_digest(tool_input: dict[str, Any] | None) -> str:
@@ -5780,7 +5765,8 @@ def _record_web_answer_credit(
     Record that a web verdict settled a prompt whose tool result is still to come.
 
     A body over ``_WEB_ANSWER_CREDIT_MAX_INPUT_BYTES`` records an uncertain credit
-    with no digest, so its input is never encoded here.
+    with no digest, so its input is never encoded here. So does a verdict that
+    pushes the tool past ``_WEB_ANSWER_CREDITS_PER_TOOL``; the oldest digest is dropped.
 
     :param session_id: Session the prompt belongs to, e.g. ``"conv_abc123"``.
     :param tool_name: Gated tool name, e.g. ``"Bash"``.
@@ -5790,38 +5776,42 @@ def _record_web_answer_credit(
     digest = (
         None if body_bytes > _WEB_ANSWER_CREDIT_MAX_INPUT_BYTES else _tool_input_digest(tool_input)
     )
-    live = _unexpired_web_answer_credits(session_id, tool_name)
-    credit = _WebAnswerCredit(tool_input_digest=digest, recorded_at=_web_answer_clock())
-    kept = [*live, credit][-_WEB_ANSWER_CREDITS_PER_TOOL:]
-    _web_answered_prompt_credits[(session_id, tool_name)] = kept
+    credits = [*_web_answer_credits(session_id, tool_name), _WebAnswerCredit(digest)]
+    digested = [credit for credit in credits if credit.tool_input_digest is not None]
+    # A credit dropped at the cap may still see its result, so the tool stays uncertain.
+    uncertain = len(digested) < len(credits) or len(digested) > _WEB_ANSWER_CREDITS_PER_TOOL
+    _web_answered_prompt_credits[(session_id, tool_name)] = [
+        *([_WebAnswerCredit(None)] if uncertain else []),
+        *digested[-_WEB_ANSWER_CREDITS_PER_TOOL:],
+    ]
 
 
 def _web_answer_is_uncertain(session_id: str, tool_name: str) -> bool:
     """
-    Whether an oversized web verdict's result may still be to come for this tool.
+    Whether a web verdict's result that no credit can match may still be to come.
 
-    Its input could not be digested, so a mirrored result cannot be matched to
-    its prompt; the terminal shortcut then settles nothing until the credit expires.
+    The verdict's input was too large to digest, or its credit was dropped at the
+    cap. Its result cannot be told apart, so the terminal shortcut settles nothing
+    for the tool for the rest of the session.
 
     :param session_id: Session the result was mirrored into, e.g. ``"conv_abc123"``.
     :param tool_name: Gated tool name, e.g. ``"AskUserQuestion"``.
-    :returns: ``True`` while an uncertain credit for the tool is live.
+    :returns: ``True`` when the tool has an uncertain credit.
     """
     return any(
-        credit.tool_input_digest is None
-        for credit in _unexpired_web_answer_credits(session_id, tool_name)
+        credit.tool_input_digest is None for credit in _web_answer_credits(session_id, tool_name)
     )
 
 
 def _consume_web_answer_credit(session_id: str, identity: _MirroredToolCall) -> bool:
     """
-    Spend one live web-answer credit on a mirrored result with the same tool input.
+    Spend one web-answer credit on a mirrored result with the same tool input.
 
     :param session_id: Session the result was mirrored into, e.g. ``"conv_abc123"``.
     :param identity: The mirrored call's tool identity.
     :returns: ``True`` when a credit was spent, so the result clears nothing.
     """
-    live = _unexpired_web_answer_credits(session_id, identity.tool_name)
+    live = _web_answer_credits(session_id, identity.tool_name)
     if not live:
         return False
     # Too large to have recorded a credit, so skip encoding it.
