@@ -333,15 +333,14 @@ def test_transcript_cost_size_cached_recomputes_only_on_growth(
     The cost is recomputed only when the transcript's byte size changes.
 
     Guards the per-poll optimization: an unchanged transcript must not be
-    re-parsed every 0.25s tick, but a grown one must be re-priced from its
-    earlier tally and a shrunk one from the start.
+    re-parsed every 0.25s tick, but a grown one must be re-priced.
     """
-    calls: list[tuple[Path, bridge.TranscriptCostTally | None]] = []
+    calls: list[Path] = []
 
     def fake_tally(
         path: Path, *, include_sidechains: bool, tally: bridge.TranscriptCostTally | None = None
     ) -> bridge.TranscriptCostTally:
-        calls.append((path, tally))
+        calls.append(path)
         return bridge.TranscriptCostTally(
             include_sidechains=include_sidechains,
             cost_by_response={("record", 1): float(path.stat().st_size)},
@@ -359,19 +358,12 @@ def test_transcript_cost_size_cached_recomputes_only_on_growth(
         path, include_sidechains=True, cache=cache
     ) == pytest.approx(3.0)
     assert len(calls) == 1
-    first_tally = cache[path].tally
     # File grows → recompute.
     path.write_text("abcdef", encoding="utf-8")  # 6 bytes
     assert forwarder._transcript_cost_size_cached(
         path, include_sidechains=True, cache=cache
     ) == pytest.approx(6.0)
     assert len(calls) == 2
-    assert calls[1][1] is first_tally
-    path.write_text("ab", encoding="utf-8")
-    assert forwarder._transcript_cost_size_cached(
-        path, include_sidechains=True, cache=cache
-    ) == pytest.approx(2.0)
-    assert calls[2][1] is None
     # Missing file → None, no recompute attempt recorded as a priced call.
     assert (
         forwarder._transcript_cost_size_cached(
@@ -424,6 +416,49 @@ def test_transcript_cost_reprices_only_appended_records(
         f"re-read {reread} bytes of a {priced_size}-byte transcript it had already priced "
         f"to price {len(appended)} appended bytes"
     )
+
+
+@pytest.mark.parametrize("rewrite", ["shrunk", "rewritten_larger"])
+def test_transcript_cost_reprices_a_rewritten_transcript_from_its_start(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rewrite: str
+) -> None:
+    """A transcript rewritten in place, as compaction does, is priced from its new contents
+    rather than from the tally of the records it replaced."""
+    from omnigent.llms.context_window import ModelPricing
+
+    pricing = ModelPricing(input_per_token=10.0, output_per_token=20.0)
+    monkeypatch.setattr("omnigent.llms.context_window.fetch_model_pricing", lambda model: pricing)
+    monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", dict)
+    monkeypatch.setattr(bridge, "_TRANSCRIPT_PRICING_CACHE", {})
+    path = tmp_path / "session.jsonl"
+
+    def write_records(prefix: str, count: int, tokens: int) -> None:
+        _write_transcript_jsonl(
+            path,
+            [
+                _assistant_entry(
+                    model="m",
+                    input_tokens=tokens,
+                    output_tokens=tokens,
+                    message_id=f"{prefix}_{index}",
+                )
+                for index in range(count)
+            ],
+        )
+
+    write_records("old", 3, 1)
+    cache: dict[Path, forwarder._TranscriptCostCacheEntry] = {}
+    assert forwarder._transcript_cost_size_cached(
+        path, include_sidechains=False, cache=cache
+    ) == pytest.approx(90.0)
+    priced_size = path.stat().st_size
+
+    write_records("new", 1 if rewrite == "shrunk" else 4, 2)
+    assert (path.stat().st_size > priced_size) == (rewrite == "rewritten_larger")
+    expected = 60.0 * (1 if rewrite == "shrunk" else 4)
+    assert forwarder._transcript_cost_size_cached(
+        path, include_sidechains=False, cache=cache
+    ) == pytest.approx(expected)
 
 
 def test_session_cost_estimate_takes_max_of_status_and_transcript_sum(

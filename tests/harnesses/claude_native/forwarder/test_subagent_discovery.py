@@ -741,9 +741,9 @@ async def test_unresolvable_subagent_meta_is_set_aside_with_one_warning(
         for record in caplog.records
         if record.levelno >= logging.WARNING and "a-stuck" in record.getMessage()
     ]
-    registered = "a-stuck" in state.subagents
-    assert registered or len(warnings) == 1, (
-        f"a-stuck was neither registered nor warned about once ({len(warnings)} warnings, "
+    assert "a-stuck" not in state.subagents
+    assert len(warnings) == 1, (
+        f"a-stuck was not warned about once ({len(warnings)} warnings, "
         f"{caplog.text.count('a-stuck')} log mentions)"
     )
 
@@ -1167,26 +1167,62 @@ async def test_spawn_record_landing_after_idle_polls_registers_the_subagent(
     assert late.parent_subagent_id == (None if spawn_owner == "root" else "a-finished")
 
 
-async def test_set_aside_subagent_registers_when_its_spawn_record_lands(tmp_path: Path) -> None:
-    """A meta set aside after its resolve budget is retried once a transcript grows."""
+@pytest.mark.parametrize(
+    "change", ["spawn_record_lands", "meta_completed", "parent_registers", "parent_start_retried"]
+)
+async def test_set_aside_subagent_registers_once_what_it_waits_on_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """A meta set aside after its resolve budget is retried once its meta, a transcript or
+    the registered sub-agents change; waiting on a parent's start retry spends no budget."""
+    monkeypatch.setattr(forwarder, "_SUBAGENT_RESOLVE_ATTEMPTS", 2)
     transcript_path = tmp_path / "session.jsonl"
     transcript_path.write_text("", encoding="utf-8")
     subagents_dir = transcript_path.parent / transcript_path.stem / "subagents"
     subagents_dir.mkdir(parents=True)
+    has_parent = change in {"parent_registers", "parent_start_retried"}
+    if has_parent:
+        parent_transcript_path = _seed_subagent_on_disk(
+            transcript_path=transcript_path,
+            subagent_id="a-parent",
+            agent_type="general-purpose",
+            description="parent",
+            tool_use_id="toolu_parent",
+        )
+        with parent_transcript_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(_spawn_record("toolu_late", "late", sidechain=True)) + "\n")
+    elif change == "meta_completed":
+        with transcript_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(_spawn_record("toolu_late", "late", sidechain=False)) + "\n")
     meta_path = subagents_dir / "agent-a-late.meta.json"
-    meta_path.write_text(
-        json.dumps({"agentType": "Explore", "description": "late", "toolUseId": "toolu_late"}),
-        encoding="utf-8",
+    meta_text = json.dumps(
+        {"agentType": "Explore", "description": "late", "toolUseId": "toolu_late"}
     )
+    meta_path.write_text(
+        meta_text[:20] if change == "meta_completed" else meta_text, encoding="utf-8"
+    )
+    parent_meta_path = subagents_dir / "agent-a-parent.meta.json"
+    parent_meta_text = parent_meta_path.read_text(encoding="utf-8") if has_parent else ""
+    if change == "parent_registers":
+        parent_meta_path.write_text(parent_meta_text[:20], encoding="utf-8")
+    parent_start_failures = 4 if change == "parent_start_retried" else 0
 
     def response_for(item: dict[str, Any]) -> dict[str, Any]:
         if item.get("type") != "external_subagent_start":
             return {"item_id": "ack"}
         return {"queued": False, "child_session_id": f"conv_{item['data']['subagent_id']}"}
 
+    accept = _batch_safe_handler(response_for)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal parent_start_failures
+        if parent_start_failures and b'"a-parent"' in request.content:
+            parent_start_failures -= 1
+            return httpx.Response(503)
+        return accept(request)
+
     async with httpx.AsyncClient(
-        transport=httpx.MockTransport(_batch_safe_handler(response_for)),
-        base_url="http://ap",
+        transport=httpx.MockTransport(handler), base_url="http://ap"
     ) as client:
         poll_kwargs: dict[str, Any] = {
             "client": client,
@@ -1199,14 +1235,28 @@ async def test_set_aside_subagent_registers_when_its_spawn_record_lands(tmp_path
             "status_retry_tracker": forwarder._PostRetryTracker(base_delay_s=0.0),
         }
         state = forwarder.SubagentForwardState(subagents={})
-        for _ in range(forwarder._SUBAGENT_RESOLVE_ATTEMPTS + 2):
+        for _ in range(4):
             state = await forwarder._forward_available_subagents(state=state, **poll_kwargs)
-        assert forwarder._UNRESOLVED_SUBAGENT_METAS[meta_path].set_aside_inputs is not None
-        with transcript_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(_spawn_record("toolu_late", "late", sidechain=False)) + "\n")
-        state = await forwarder._forward_available_subagents(state=state, **poll_kwargs)
+        assert "a-late" not in state.subagents
+        if change == "parent_start_retried":
+            assert meta_path not in forwarder._UNRESOLVED_SUBAGENT_METAS
+        else:
+            assert forwarder._UNRESOLVED_SUBAGENT_METAS[meta_path].set_aside_inputs is not None
+        if change == "spawn_record_lands":
+            with transcript_path.open("a", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(_spawn_record("toolu_late", "late", sidechain=False)) + "\n"
+                )
+        elif change == "meta_completed":
+            meta_path.write_text(meta_text, encoding="utf-8")
+        elif change == "parent_registers":
+            parent_meta_path.write_text(parent_meta_text, encoding="utf-8")
+        for _ in range(2):
+            state = await forwarder._forward_available_subagents(state=state, **poll_kwargs)
 
-    assert state.subagents["a-late"].child_conversation_id == "conv_a-late"
+    late = state.subagents["a-late"]
+    assert late.child_conversation_id == "conv_a-late"
+    assert late.parent_subagent_id == ("a-parent" if has_parent else None)
     assert meta_path not in forwarder._UNRESOLVED_SUBAGENT_METAS
 
 
@@ -1252,6 +1302,22 @@ def test_spawn_id_memo_rescans_only_changed_files_and_stays_bounded(
     }
     assert scans == [paths[0]] * 3
 
+    # A rewrite that leaves the file larger, as compaction can, drops ids it no longer holds.
+    paths[0].write_text(
+        "".join(
+            json.dumps(_spawn_record(tool_use_id, "spawn", sidechain=False)) + "\n"
+            for tool_use_id in ("toolu_0d", "toolu_0e", "toolu_0f")
+        ),
+        encoding="utf-8",
+    )
+    assert paths[0].stat().st_size > before.st_size
+    assert forwarder._spawn_tool_use_ids_cached(paths[0], include_sidechains=False) == {
+        "toolu_0d",
+        "toolu_0e",
+        "toolu_0f",
+    }
+    assert scans == [paths[0]] * 4
+
     forwarder._spawn_tool_use_ids_cached(paths[1], include_sidechains=False)
     # Hitting the older entry makes it the most recently used, so the cap evicts
     # the untouched one instead.
@@ -1260,7 +1326,7 @@ def test_spawn_id_memo_rescans_only_changed_files_and_stays_bounded(
     assert set(forwarder._SPAWN_TOOL_USE_ID_CACHE) == {paths[0], paths[2]}, (
         "the least recently used entry was not the one evicted past the cap"
     )
-    assert scans == [paths[0]] * 3 + [paths[1], paths[2]]
+    assert scans == [paths[0]] * 4 + [paths[1], paths[2]]
 
     paths[2].unlink()
     assert forwarder._spawn_tool_use_ids_cached(paths[2], include_sidechains=False) == frozenset()

@@ -1174,8 +1174,8 @@ class _TranscriptCostCacheEntry:
 
     The cost is recomputed only when the file's byte size changes, so the
     forwarder doesn't re-parse an unchanged transcript on every (0.25s)
-    poll. Append-only JSONL makes byte size a sound cache key, and growth
-    prices only the appended records.
+    poll. Growth prices only the appended records unless the bytes before
+    the tallied offset changed, as a compaction rewrite does.
 
     :param size: File size in bytes when ``cost_usd`` was computed,
         e.g. ``81920``.
@@ -1183,11 +1183,14 @@ class _TranscriptCostCacheEntry:
         that size, or ``None`` when nothing could be priced.
     :param tally: Per-response costs priced so far, continued when the
         transcript grows.
+    :param cursor_fingerprint: :func:`_jsonl_cursor_fingerprint` at the
+        tally's byte offset, or ``None`` when it could not be read.
     """
 
     size: int
     cost_usd: float | None
     tally: TranscriptCostTally | None = None
+    cursor_fingerprint: str | None = None
 
 
 @dataclass
@@ -3219,7 +3222,7 @@ class _TranscriptSpawnIdCacheEntry:
     """Spawn tool-use IDs cached for a transcript's size, mtime and sidechain mode.
 
     ``byte_offset`` follows the last complete record scanned, where a grown
-    transcript's next scan resumes.
+    transcript's next scan resumes while ``cursor_fingerprint`` still matches.
     """
 
     size: int
@@ -3227,6 +3230,7 @@ class _TranscriptSpawnIdCacheEntry:
     include_sidechains: bool
     tool_use_ids: frozenset[str]
     byte_offset: int = 0
+    cursor_fingerprint: str | None = None
 
 
 # Spawn-id memo keyed by transcript path: an unregistered meta re-runs
@@ -3245,8 +3249,8 @@ def _spawn_tool_use_ids_cached(
     """
     :func:`_tool_use_ids_in_transcript`, rescanning only when the file changed.
 
-    A file that only grew is scanned from where the previous scan stopped;
-    any other change rescans it from the start.
+    A file that grew with the bytes before the previous scan's end unchanged
+    is scanned from there; any other change rescans it from the start.
 
     :param transcript_path: Claude JSONL transcript to inspect.
     :param include_sidechains: Forwarded to :func:`_tool_use_ids_in_transcript`.
@@ -3275,6 +3279,8 @@ def _spawn_tool_use_ids_cached(
         if cached is not None
         and cached.size < stat.st_size
         and cached.include_sidechains == include_sidechains
+        and cached.cursor_fingerprint is not None
+        and _resume_fingerprint(transcript_path, cached.byte_offset) == cached.cursor_fingerprint
         else None
     )
     start_offset = resumed.byte_offset if resumed is not None else 0
@@ -3299,6 +3305,7 @@ def _spawn_tool_use_ids_cached(
             include_sidechains=include_sidechains,
             tool_use_ids=tool_use_ids,
             byte_offset=byte_offset,
+            cursor_fingerprint=_resume_fingerprint(transcript_path, byte_offset),
         )
         while len(_SPAWN_TOOL_USE_ID_CACHE) > _SPAWN_TOOL_USE_ID_CACHE_MAX_ENTRIES:
             _SPAWN_TOOL_USE_ID_CACHE.pop(next(iter(_SPAWN_TOOL_USE_ID_CACHE)))
@@ -3923,9 +3930,9 @@ def _transcript_cost_size_cached(
 
     Wraps :func:`tally_transcript_cost` with a per-process size-keyed
     cache so an unchanged transcript isn't re-parsed every poll, and a
-    grown one prices only its appended records. On a forwarder restart
-    the cache starts empty and the first call prices the full file, so
-    the estimate is correct across restarts.
+    grown one prices only its appended records unless it was rewritten.
+    On a forwarder restart the cache starts empty and the first call
+    prices the full file, so the estimate is correct across restarts.
 
     :param transcript_path: Transcript JSONL path.
     :param include_sidechains: Forwarded to
@@ -3944,13 +3951,26 @@ def _transcript_cost_size_cached(
     cached = cache.get(transcript_path)
     if cached is not None and cached.size == size:
         return cached.cost_usd
+    resumed_tally = None
+    if (
+        cached is not None
+        and cached.tally is not None
+        and size > cached.size
+        and cached.cursor_fingerprint is not None
+        and _resume_fingerprint(transcript_path, cached.tally.byte_offset)
+        == cached.cursor_fingerprint
+    ):
+        resumed_tally = cached.tally
     tally = tally_transcript_cost(
-        transcript_path,
-        include_sidechains=include_sidechains,
-        tally=cached.tally if cached is not None and size > cached.size else None,
+        transcript_path, include_sidechains=include_sidechains, tally=resumed_tally
     )
     cost = tally.cost_usd
-    cache[transcript_path] = _TranscriptCostCacheEntry(size=size, cost_usd=cost, tally=tally)
+    cache[transcript_path] = _TranscriptCostCacheEntry(
+        size=size,
+        cost_usd=cost,
+        tally=tally,
+        cursor_fingerprint=_resume_fingerprint(transcript_path, tally.byte_offset),
+    )
     return cost
 
 
@@ -10179,6 +10199,14 @@ def _jsonl_cursor_fingerprint(
         return None
     payload = byte_offset.to_bytes(8, "big", signed=False) + sample
     return hashlib.sha256(payload).hexdigest()
+
+
+def _resume_fingerprint(path: Path, byte_offset: int) -> str | None:
+    """:func:`_jsonl_cursor_fingerprint`, or ``None`` when *path* cannot be read."""
+    try:
+        return _jsonl_cursor_fingerprint(path, byte_offset)
+    except OSError:
+        return None
 
 
 def _write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:

@@ -12911,8 +12911,8 @@ def test_compute_transcript_cumulative_cost_dedupes_inference_records(
 def test_tally_transcript_cost_resumes_to_the_full_read_total(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Pricing a transcript in two reads, split anywhere, matches one full read;
-    a model that becomes priceable re-prices the transcript from its start."""
+    """Pricing a transcript in two reads, split anywhere, matches one full read; a model
+    that becomes priceable, a shorter file or a provider change re-prices from the start."""
     from omnigent.llms.context_window import ModelPricing
 
     pricing = ModelPricing(input_per_token=10.0, output_per_token=20.0)
@@ -12946,6 +12946,15 @@ def test_tally_transcript_cost_resumes_to_the_full_read_total(
     priced_models.add("later")
     tally = claude_native_bridge.tally_transcript_cost(path, include_sidechains=True, tally=tally)
     assert tally.cost_usd == pytest.approx(170.0)
+
+    _write_transcript_jsonl(path, entries[:2])
+    tally = claude_native_bridge.tally_transcript_cost(path, include_sidechains=True, tally=tally)
+    assert tally.cost_usd == pytest.approx(70.0)
+
+    pricing = ModelPricing(input_per_token=20.0, output_per_token=40.0)
+    monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", lambda: {"revision": 2})
+    tally = claude_native_bridge.tally_transcript_cost(path, include_sidechains=True, tally=tally)
+    assert tally.cost_usd == pytest.approx(140.0)
 
 
 @pytest.mark.parametrize(
