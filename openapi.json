@@ -16286,7 +16286,7 @@
         "description": "Resume cursor sent after the ready heartbeat on a resumable session stream.",
         "properties": {
           "epoch": {
-            "description": "Echo as `epoch` on reconnect, with the last `session_seq` seen as `after_seq`.",
+            "description": "Echo as `epoch` on reconnect, with the last `session_seq` the client applied as `after_seq`; this frame's `session_seq` is only that baseline when the stream sent a snapshot instead of resuming.",
             "title": "Epoch",
             "type": "string"
           },

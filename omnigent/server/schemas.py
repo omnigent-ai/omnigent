@@ -5738,7 +5738,8 @@ class SessionStreamReadyEvent(_SSEEventBase):
 
     :param type: Always ``"session.stream_ready"``.
     :param epoch: Echo as ``epoch`` on reconnect, with the last ``session_seq``
-        seen as ``after_seq``.
+        the client applied as ``after_seq``; this frame's ``session_seq`` is only
+        that baseline when the stream sent a snapshot instead of resuming.
     :param resumed: Whether the missed events are replayed after this frame.
     """
 

@@ -39,7 +39,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-from omnigent.db.db_models import workspace_scope
+from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import (
     audit_event_logger,
@@ -108,8 +108,9 @@ class _Subscriber:
 _subscribers: WorkspaceScopedCache[str, set[_Subscriber]] = WorkspaceScopedCache()
 
 _RING_MAX_EVENTS = 2048
+_RING_MAX_RETAINED = 4096
 _RING_RETENTION_S = 600.0
-_RING_SWEEP_INTERVAL_S = 30.0
+_RING_PRUNE_BUDGET = 8
 
 
 @dataclass(eq=False)
@@ -119,7 +120,7 @@ class _Ring:
     generation: int
     events: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=_RING_MAX_EVENTS))
     last_seq: int = 0
-    idle_since: float | None = None
+    idle_deadline: float | None = None
 
     @property
     def epoch(self) -> str:
@@ -128,47 +129,84 @@ class _Ring:
 
 
 _rings: WorkspaceScopedCache[str, _Ring] = WorkspaceScopedCache()
+_idle_rings: deque[tuple[float, int, str, _Ring]] = deque()
 _ring_generations = itertools.count(1)
+_ring_count = 0
 _rings_created = False
-_next_ring_sweep = 0.0
 
 
 def _drop_rings() -> None:
     """Forget every retained event once the feature is off."""
-    global _rings_created
+    global _rings_created, _ring_count
     with _lock:
         _rings.clear()
+        _idle_rings.clear()
+        _ring_count = 0
         _rings_created = False
 
 
-def _sweep_rings_locked(now: float) -> None:
-    """Drop rings unwatched for the retention window, at most once per sweep interval."""
-    global _next_ring_sweep
-    if now < _next_ring_sweep:
-        return
-    _next_ring_sweep = now + _RING_SWEEP_INTERVAL_S
-    for (workspace_id, conversation_id), ring in _rings.all_items():
-        with workspace_scope(workspace_id):
-            if _subscribers.get(conversation_id):
-                ring.idle_since = None
-            elif ring.idle_since is None:
-                ring.idle_since = now
-            elif now - ring.idle_since >= _RING_RETENTION_S:
-                _rings.pop(conversation_id, None)
+def _forget_ring_locked(workspace_id: int, conversation_id: str, ring: _Ring) -> bool:
+    """Drop *ring* if it is still the conversation's current ring."""
+    global _ring_count
+    with workspace_scope(workspace_id):
+        if _rings.get(conversation_id) is not ring:
+            return False
+        _rings.pop(conversation_id, None)
+    _ring_count -= 1
+    return True
+
+
+def _mark_ring_idle_locked(conversation_id: str, now: float) -> None:
+    """Start the retention window of the conversation's ring once nobody watches it."""
+    ring = _rings.get(conversation_id)
+    if ring is not None and ring.idle_deadline is None:
+        ring.idle_deadline = now + _RING_RETENTION_S
+        _idle_rings.append((ring.idle_deadline, current_workspace_id(), conversation_id, ring))
+
+
+def _prune_idle_rings_locked(now: float, evict_one: bool = False) -> bool:
+    """Drop idle rings past their deadline, examining at most a fixed budget of entries.
+
+    With *evict_one*, the oldest idle ring is dropped before its deadline; returns whether it was.
+    """
+    for _ in range(_RING_PRUNE_BUDGET):
+        if not _idle_rings:
+            return False
+        deadline, workspace_id, conversation_id, ring = _idle_rings[0]
+        if ring.idle_deadline == deadline and deadline > now and not evict_one:
+            return False
+        _idle_rings.popleft()
+        if (
+            ring.idle_deadline == deadline
+            and _forget_ring_locked(workspace_id, conversation_id, ring)
+            and evict_one
+        ):
+            return True
+    return False
 
 
 def _attach_ring_locked(
     conversation_id: str, resume_epoch: str | None, after_seq: int | None
-) -> tuple[_Ring, list[dict[str, Any]] | None]:
-    """Return the conversation's ring and the events after *after_seq*, if resumable."""
-    global _rings_created
-    _sweep_rings_locked(time.monotonic())
+) -> tuple[_Ring | None, list[dict[str, Any]] | None]:
+    """Return the conversation's ring and the events after *after_seq*, if resumable.
+
+    The ring is ``None`` when the process already retains its cap of watched rings.
+    """
+    global _rings_created, _ring_count
+    now = time.monotonic()
+    _prune_idle_rings_locked(now)
     ring = _rings.get(conversation_id)
-    if ring is None:
+    if ring is None or (ring.idle_deadline is not None and now >= ring.idle_deadline):
+        if ring is None:
+            if _ring_count >= _RING_MAX_RETAINED and not _prune_idle_rings_locked(
+                now, evict_one=True
+            ):
+                return None, None
+            _ring_count += 1
         ring = _Ring(generation=next(_ring_generations))
         _rings[conversation_id] = ring
         _rings_created = True
-    ring.idle_since = None
+    ring.idle_deadline = None
     if resume_epoch != ring.epoch or after_seq is None:
         return ring, None
     floor = ring.events[0]["session_seq"] if ring.events else ring.last_seq + 1
@@ -214,6 +252,7 @@ def _schedule_delivery(
 def _publish_sequenced(conversation_id: str, event: dict[str, Any]) -> int:
     """Number, retain and fan out *event* in one lock hold so subscribers see seq order."""
     with _lock:
+        _prune_idle_rings_locked(time.monotonic())
         ring = _rings.get(conversation_id)
         if ring is not None:
             ring.last_seq += 1
@@ -680,12 +719,13 @@ async def subscribe(
         _subscribers.setdefault(conversation_id, set()).add(entry)
         if resumable:
             ring, replay = _attach_ring_locked(conversation_id, resume_epoch, after_seq)
-            stream_ready = {
-                "type": "session.stream_ready",
-                "epoch": ring.epoch,
-                "session_seq": ring.last_seq,
-                "resumed": replay is not None,
-            }
+            if ring is not None:
+                stream_ready = {
+                    "type": "session.stream_ready",
+                    "epoch": ring.epoch,
+                    "session_seq": ring.last_seq,
+                    "resumed": replay is not None,
+                }
     # Read the pre-ready snapshot synchronously here — after slot
     # registration, before the ``yield`` below suspends. On the Omnigent event
     # loop (where the relay calls ``publish``) nothing runs in between, so
@@ -764,7 +804,7 @@ async def subscribe(
                 subs.discard(entry)
                 if not subs:
                     _subscribers.pop(conversation_id, None)
-                    if ring is not None and _rings.get(conversation_id) is ring:
-                        ring.idle_since = time.monotonic()
-            if ring is not None:
-                _sweep_rings_locked(time.monotonic())
+                    if _rings_created:
+                        _mark_ring_idle_locked(conversation_id, time.monotonic())
+            if _rings_created:
+                _prune_idle_rings_locked(time.monotonic())
