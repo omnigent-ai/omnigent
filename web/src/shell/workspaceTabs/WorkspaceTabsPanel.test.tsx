@@ -4171,6 +4171,74 @@ describe("Chrome browser tabs", () => {
     expect(store().snapshot().canReopen).toBe(false);
   });
 
+  it("brings back a tab the host keeps once a full strip has room, after another took its slot", async () => {
+    const chromeTab = (tab: string) => ({
+      id: `saved-${tab}`,
+      place: { kind: "chrome" as const, tab },
+      binding: { kind: "chrome" as const },
+      openedBy: "user" as const,
+    });
+    const one = { ...chromeTab("one"), pinned: true as const };
+    const two = chromeTab("two");
+    const others = Array.from({ length: MAX_WORKSPACE_TABS - 2 }, (_, index) => ({
+      id: `saved-files-${index}`,
+      place: { kind: "files" as const, path: `src/file-${index}.ts` },
+      openedBy: "user" as const,
+    }));
+    const timeline = [
+      { tabId: one.id, place: one.place },
+      { tabId: two.id, place: two.place },
+    ];
+    saveWorkspaceTabsSession(sessionId, {
+      tabs: [one, two, ...others],
+      selectedTabId: two.id,
+      timeline,
+      cursor: 1,
+      closed: [],
+    });
+    writeSessionWorkspaceState(sessionId, {
+      chromeBrowserOpen: true,
+      chromeBrowserTabs: [ONE, TWO],
+      shownChromeBrowserTab: "two",
+    });
+    renderChrome();
+    await connectNext([ONE, TWO], "two");
+    const kept = store().tabs()[0];
+    expect(kept).toMatchObject({ id: one.id, pinned: true });
+
+    await act(async () => void (await store().close(one.id)));
+    expect(sent("close_tab")).toEqual([{ type: "close_tab", id: "one" }]);
+    // Before the host answers, a tab opens in the background and fills the strip again.
+    const later = await act(() =>
+      store().open({ place: { kind: "files", path: "src/later.ts" } }, { opener: "agent" }),
+    );
+    expect(later.ok).toBe(true);
+    expect(store().tabs()).toHaveLength(MAX_WORKSPACE_TABS);
+    await act(async () =>
+      socket().receiveJson({
+        type: "notice",
+        message: "Couldn't close the tab.",
+        failed_tab_action: "close_tab",
+        tab_id: "one",
+      }),
+    );
+    await hostSays([ONE, TWO], "two");
+    expect(store().findTab(one.id)).toBeUndefined();
+
+    // Room again: the same tab comes back in its place, pinned, with its visits.
+    await act(async () => void (await store().close(others[5].id)));
+    expect(store().tabs()[0]).toBe(kept);
+    expect(store().tabs()).toHaveLength(MAX_WORKSPACE_TABS);
+    expect(
+      store()
+        .tabs()
+        .filter((tab) => "place" in tab && tab.place.kind === "chrome"),
+    ).toEqual([kept, expect.objectContaining({ id: two.id })]);
+    expect(store().findTab(later.ok ? later.tabId : "")).toBeDefined();
+    expect(store().selectedTabId()).toBe(two.id);
+    expect(store().history.serialize()).toEqual({ visits: timeline, cursor: 1 });
+  });
+
   it("reopens two closed tabs without a saved address as two tabs", async () => {
     // An address that may carry a credential isn't saved, so these reopen blank.
     const [two, three] = [TWO, THREE].map((tab) => ({ ...tab, url: `${tab.url}?token=private` }));

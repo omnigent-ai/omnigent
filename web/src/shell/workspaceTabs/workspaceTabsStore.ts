@@ -277,6 +277,8 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   let followingChrome = false;
   /** Closed Chrome tabs asked of the host again and not answered yet; Reopen skips them. */
   const reopeningChrome = new Set<ClosedTab>();
+  /** Host tabs whose close the host refused, by host tab: each puts its tab back as it was. */
+  const refusedCloses = new Map<string, () => void>();
   let tabSettings: AppliedTabSettings | undefined = options.initial.tabSettings;
   let revision = 0;
   // Dirty-state changes bump the revision too. One made by answering the very
@@ -816,14 +818,13 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       !isUnknownTab(removed) && removed.place.kind === "chrome" ? removed.place : null;
     if (reopenable && chromePlace && chromeActions?.drawing()) return;
     const whileShown = findTab(selectedTabId ?? "")?.place.kind === "chrome";
-    // Shows the Chrome browser while the host closes its last tab.
-    let standIn: WorkspaceTab | undefined;
     if (reopenable && chromePlace && removed.id === selectedTabId) {
       const isChrome = (tab: WorkspaceTabRecord): tab is WorkspaceTab =>
         !isUnknownTab(tab) && tab.place.kind === "chrome";
       let next = tabs.slice(0, index).findLast(isChrome) ?? tabs.slice(index + 1).find(isChrome);
       if (!next && chromePlace.tab !== undefined) {
-        standIn = {
+        // Shows the Chrome browser while the host closes its last tab.
+        const standIn: WorkspaceTab = {
           id: newTabId(),
           place: { kind: "chrome" },
           binding: { kind: "chrome" },
@@ -860,28 +861,18 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     const restore = history.removeTab(tabId);
     if (removed.id === selectedTabId) landAfterRemoval(index, restore);
     const historyAfter = history.state;
+    const hostTab = chromePlace?.tab;
     if (reopenable && chromePlace) {
       chromeActions?.close(chromePlace, whileShown, () => {
-        // The host kept the tab: the same tab comes back where it was, with its visits, unless
-        // it's back already.
         closed = closed.filter((entry) => entry !== closedEntry);
-        const back = knownTabs().some(
-          (tab) =>
-            tab.id === removed.id ||
-            (tab.place.kind === "chrome" && tab.place.tab === chromePlace.tab),
-        );
-        // This close's stand-in, still standing in, gives way to the tab: its slot included.
-        const giving = standIn && tabs.includes(standIn) ? standIn : undefined;
-        if (!back && tabs.length - (giving ? 1 : 0) < MAX_WORKSPACE_TABS) {
-          const at = Math.min(index, tabs.length);
-          tabs = [...tabs.slice(0, at), removed, ...tabs.slice(at)];
-          history.undoRemoveTab(historyBefore, historyAfter, removed.id);
-          if (giving) {
-            tabs = tabs.filter((tab) => tab !== giving);
-            recentlySelected = recentlySelected.filter((id) => id !== giving.id);
-            if (selectedTabId === giving.id) markSelected(removed.id);
-            history.replaceNewTab(giving.id, { tabId: removed.id, place: chromePlace });
-          }
+        // The host kept the tab: once the host lists it and it fits, the mirror puts the same tab
+        // back where it was, with its visits.
+        if (hostTab !== undefined) {
+          refusedCloses.set(hostTab, () => {
+            const at = Math.min(index, tabs.length);
+            tabs = [...tabs.slice(0, at), removed, ...tabs.slice(at)];
+            history.undoRemoveTab(historyBefore, historyAfter, removed.id);
+          });
         }
         commit();
       });
@@ -1663,16 +1654,34 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     if (
       standIn &&
       highlighted?.tab !== undefined &&
+      !refusedCloses.has(highlighted.tab) &&
       !places.some((place) => matches(place, { kind: "chrome" })) &&
       !knownTabs().some((tab) => isChrome(tab, highlighted))
     ) {
       replaceTab({ ...standIn, place: highlighted });
       history.rewriteTabPlaces(standIn.id, highlighted);
     }
+    if (complete) {
+      for (const hostTab of refusedCloses.keys()) {
+        if (!places.some((place) => place.tab === hostTab)) refusedCloses.delete(hostTab);
+      }
+    }
+    const listed = (tab: WorkspaceTab) =>
+      tab.place.kind !== "chrome" ||
+      kept(tab.place) ||
+      places.some((place) => matches(tab.place as ChromePlace, place));
+    // The tabs the host no longer lists give their slots to the ones it lists instead.
+    const gone = knownTabs().filter((tab) => !listed(tab));
     for (const place of places) {
       if (knownTabs().some((tab) => tab.place.kind === "chrome" && matches(tab.place, place)))
         continue;
-      if (tabs.length >= MAX_WORKSPACE_TABS) break;
+      if (tabs.length - gone.length >= MAX_WORKSPACE_TABS) break;
+      const putBack = place.tab === undefined ? undefined : refusedCloses.get(place.tab);
+      if (putBack && place.tab !== undefined) {
+        refusedCloses.delete(place.tab);
+        putBack();
+        continue;
+      }
       tabs = [...tabs, { id: newTabId(), place, binding: { kind: "chrome" }, openedBy: "restore" }];
     }
     const highlightedTab =
@@ -1689,15 +1698,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
         markSelected(highlightedTab.id);
         history.recordStep(visitOf(highlightedTab));
       }
-      for (const tab of knownTabs()) {
-        if (
-          tab.place.kind !== "chrome" ||
-          kept(tab.place) ||
-          places.some((place) => matches(tab.place as ChromePlace, place))
-        )
-          continue;
-        removeTab(tab.id, false);
-      }
+      for (const tab of gone) removeTab(tab.id, false);
     } finally {
       followingChrome = false;
     }

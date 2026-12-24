@@ -115,6 +115,20 @@ describe("workspace tab storage", () => {
       expect(read).toMatchObject({ status: "saved" });
       expect(JSON.stringify(read)).not.toContain("chromeUrl");
       expect(window.localStorage.getItem(WORKSPACE_TABS_STORAGE_KEY)).not.toContain("private");
+
+      // An address saved unchecked, as by an older build, is dropped as it's read.
+      saveWorkspaceTabsSession("c3", {
+        ...state,
+        closed: [{ tab: host, index: 0, chromeUrl: "https://example.com/safe" }],
+      });
+      const tampered = window.localStorage
+        .getItem(WORKSPACE_TABS_STORAGE_KEY)!
+        .replace("https://example.com/safe", "javascript:alert(1)");
+      expect(tampered).toContain("javascript:alert(1)");
+      window.localStorage.setItem(WORKSPACE_TABS_STORAGE_KEY, tampered);
+      const reread = readWorkspaceTabsSession("c3");
+      expect(reread).toMatchObject({ status: "saved" });
+      expect(JSON.stringify(reread)).not.toContain("chromeUrl");
     });
   });
 

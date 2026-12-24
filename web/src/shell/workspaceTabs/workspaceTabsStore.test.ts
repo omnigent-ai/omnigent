@@ -1983,6 +1983,21 @@ describe("the Chrome rail mirror", () => {
     expect(store.selectedTabId()).toBe("F");
   });
 
+  it("gives a full strip's selected host tab's slot to the tab the host shows in its place", () => {
+    const others = Array.from({ length: MAX_WORKSPACE_TABS - 1 }, (_, index) => ({
+      id: `F${index}`,
+      place: file(`src/file-${index}.ts`),
+      openedBy: "user" as const,
+    }));
+    const { store } = makeStore({ initial: initial([...others, chrome("A", hostA)], "A") });
+    const hostB = { kind: "chrome", tab: "host-b" } as const;
+    store.mirrorChromeTabs([hostB], hostB, true);
+    expect(store.selectedTab()?.place).toEqual(hostB);
+    expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
+    expect(store.history.serialize().visits.map((visit) => visit.place)).toEqual([hostB]);
+    expectInvariant(store);
+  });
+
   it("settles onto the tab the mirror added for the same host tab, keeping Back in step", async () => {
     const { store } = makeStore({ initial: initial([files, chrome("B", opening)], "F") });
     // The host listed the new tab before it answered the request.
