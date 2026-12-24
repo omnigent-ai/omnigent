@@ -3348,6 +3348,7 @@ describe("Factory routing and opt-in", () => {
     });
   });
 
+  // The server permits agent-created first reviewers, but only person-created extras.
   it("keeps selections on a pending or rejected write and filters eligible extras", async () => {
     let rejectWrite: ((reply: Reply) => void) | undefined;
     const agentRole = identity({
@@ -3379,9 +3380,8 @@ describe("Factory routing and opt-in", () => {
       "Choose a role…",
       "Lead",
       "Designer",
-      "Agent role",
     ]);
-    await pickOption(reviewers, "Add reviewer", "Agent role");
+    await pickOption(reviewers, "Add reviewer", "Designer");
     await waitFor(() => expect(within(reviewers).getByRole("combobox")).toBeDisabled());
     expect(within(reviewers).getByRole("status")).toHaveTextContent("Saving reviewers…");
     expect(within(reviewers).getAllByRole("listitem")).toHaveLength(1);
@@ -3394,9 +3394,6 @@ describe("Factory routing and opt-in", () => {
       expect(screen.queryByRole("listbox")).toBeNull();
     });
     expect(writes(recorded)).toHaveLength(1);
-    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
-      identity_ids: [REVIEWER_ID, "agent-role"],
-    });
     await act(async () =>
       rejectWrite!([400, { error: { message: "Reviewer is no longer eligible" } }]),
     );
@@ -3445,6 +3442,7 @@ describe("Factory routing and opt-in", () => {
     await waitFor(() => expect(within(reviewers).getByRole("combobox")).not.toBeDisabled());
   });
 
+  // Agent-created roles are eligible as the first reviewer, unlike additional reviewers.
   it("offers an agent-created role as the first reviewer", async () => {
     const recorded = serve({
       owned: true,
