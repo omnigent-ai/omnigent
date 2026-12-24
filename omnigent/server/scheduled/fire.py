@@ -2801,8 +2801,28 @@ async def _own_task_agent(
     agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
     if agent is None:
         return task, None
+
+    def caller_owns_source() -> bool:
+        # The OWNER of the agent's session keeps its bundle verbatim.
+        return (
+            deps.permission_store is not None
+            and agent.session_id is not None
+            and check_session_access(
+                task.user_id,
+                agent.session_id,
+                LEVEL_OWNER,
+                deps.permission_store,
+                deps.conversation_store,
+            )
+        )
+
     bound = await asyncio.to_thread(
-        agent_for_user, deps.agent_store, deps.artifact_store, agent, task.user_id
+        agent_for_user,
+        deps.agent_store,
+        deps.artifact_store,
+        agent,
+        task.user_id,
+        caller_owns_source=caller_owns_source,
     )
     if bound.id == agent.id:
         return task, bound
