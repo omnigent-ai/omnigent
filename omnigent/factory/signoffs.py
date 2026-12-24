@@ -26,6 +26,7 @@ from omnigent.factory.access import FactoryCaller
 from omnigent.factory.ticket_kinds import normalize_kind
 from omnigent.factory.work_rules import (
     ApprovalRule,
+    InvalidWorkRules,
     WorkRules,
     project_work_rules,
 )
@@ -109,10 +110,12 @@ def pending_sign_offs(
     previous_stage_id: str | None = None,
     agent_ask: bool = True,
     settings: Mapping[str, Any] | None = None,
+    rules: WorkRules | InvalidWorkRules | None = None,
 ) -> list[str]:
     """Sign-offs still owed at either stage of a write, in :data:`SIGN_OFFS` order."""
     values = label_values(labels)
-    rules = project_work_rules(settings or {})
+    if rules is None:
+        rules = project_work_rules(settings or {})
     if not isinstance(rules, WorkRules):
         return [OWNER_OK_LABEL] if agent_ask and OWNER_OK_LABEL not in values else []
     required = {

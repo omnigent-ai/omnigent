@@ -75,9 +75,12 @@ Settings and `project_get` still return an actionable `work_rules_error` and
 include `owner-ok` unless the ticket already has it. New sign-off asks route to
 the project owner, including legacy asks without a recorded routing event. The
 sign-off panel refuses with a conflict rather than displaying an empty list.
-Unreadable rules send agents' sign-off asks to the project owner. This is ask
-routing, not a block on ticket completion. Ordinary replies retain their existing
-ask semantics; a named non-owner cannot clear a Technical review ask.
+While `owner-ok` is still owed, an agent's new ask goes to the project owner even
+if its question names someone else. `ask_options` are refused because choices
+require an ordinary question ask. Leave out choices until the owner repairs the
+policy. This is ask routing, not a block on ticket completion. Ordinary replies
+retain their existing ask semantics; a named non-owner cannot clear a Technical
+review ask.
 
 Only the owner can repair approval configuration. Invalid writes leave the saved
 rules unchanged; unrelated settings remain editable. Unknown fields and versions

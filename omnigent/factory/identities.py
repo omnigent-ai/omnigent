@@ -26,9 +26,10 @@ from typing import Any
 from fastapi import HTTPException, Request
 from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import current_workspace_id
+from omnigent.db.db_models import SqlProjectIdentity, current_workspace_id
+from omnigent.db.envelope_rows import get_envelope_row
 from omnigent.db.utils import now_epoch
-from omnigent.entities import Agent, Project
+from omnigent.entities import Agent, Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import LEVEL_NAMES, FactoryCaller, agent_caller, not_found
 from omnigent.factory.agent_rules import (
@@ -104,12 +105,20 @@ def _identity_not_found() -> OmnigentError:
 class _RoleAgents:
     """One request's agent rows, including misses and host-specific default choices."""
 
-    def __init__(self, factory: FactoryRuntime, project: Project, request: Request | None):
+    def __init__(
+        self,
+        factory: FactoryRuntime,
+        project: Project,
+        request: Request | None,
+        *,
+        router_session: Conversation | None = None,
+    ):
         self.factory = factory
         self.project = project
         self.host_store = getattr(request.app.state, "host_store", None) if request else None
         self.hosts: dict[str, Host] | None = None
         self.request = request
+        self.router_session = router_session
         self.agents: dict[str, Agent | None] = {}
         self.by_name: dict[str, Agent | None] = {}
         self.defaults: dict[str | None, Agent | None] = {}
@@ -224,6 +233,7 @@ class _RoleAgents:
                 project=self.project,
                 configured_harnesses=host.configured_harnesses if host else None,
                 by_name=self.by_name,
+                router_session=self.router_session,
             )
             self.defaults[host_id] = agent
             if agent:
@@ -608,6 +618,8 @@ def list_identities(
     after: str | None,
     limit: int,
     launch_request: Request | None = None,
+    sandbox_placements: dict[str, bool] | None = None,
+    loaded_hosts: dict[str, Host] | None = None,
 ) -> dict[str, Any]:
     """One page of the project's identities, oldest first, and its router."""
     project = caller.project
@@ -620,7 +632,16 @@ def list_identities(
     )
     router_id = router_identity(factory, project, all_identities)
     settings = factory_settings(project.config)
-    return {
+    if sandbox_placements is not None:
+        sandbox_placements.update(
+            {
+                api_identity_id(item.id): uses_sandbox_placement(
+                    item.session_overrides, project.config
+                )
+                for item in page.items
+            }
+        )
+    result = {
         "object": "list",
         "data": [
             {
@@ -644,6 +665,9 @@ def list_identities(
             present=[item.id for item in all_identities],
         ),
     }
+    if loaded_hosts is not None:
+        loaded_hosts.update(agents.hosts or {})
+    return result
 
 
 def _reviewers_view(
@@ -776,6 +800,13 @@ def create_identity(
         identity_id=identity_id,
         minted_agent=minted,
     )
+    factory.queue_usage(
+        "role.created",
+        project_id=caller.project.id,
+        user_id=None if caller.source_session_id else caller.user_id,
+        session_id=caller.source_session_id,
+        subject_id=identity.id,
+    )
     return _view(factory, caller, identity, agents=agents)
 
 
@@ -865,6 +896,28 @@ def update_identity(
         agents.validate(current.name, agent_id, session_overrides, current)
         if isinstance(agent_id, str):
             _refuse_automatic_copy(factory, caller.project, agent_id, current.agent_id, current.id)
+
+    def record_update(before: ProjectIdentity, after: ProjectIdentity) -> None:
+        fields = [
+            field
+            for field in ("name", "instructions", "agent_id")
+            if getattr(before, field) != getattr(after, field)
+        ]
+        fields.extend(
+            field
+            for field in ("model", "effort", "scope")
+            if before.session_overrides.get(field) != after.session_overrides.get(field)
+        )
+        if fields:
+            factory.queue_usage(
+                "role.updated",
+                project_id=caller.project.id,
+                user_id=None if caller.source_session_id else caller.user_id,
+                session_id=caller.source_session_id,
+                subject_id=after.id,
+                props={"fields": fields},
+            )
+
     identity = factory.identities.update_identity(
         caller.project.id,
         identity_id,
@@ -875,6 +928,7 @@ def update_identity(
         name=name,
         instructions=instructions,
         session_overrides=session_overrides,
+        on_updated=record_update,
     )
     if identity is None:
         raise _identity_not_found()
@@ -895,6 +949,13 @@ def delete_identity(
         by_agent=caller.source_session_id is not None,
     ):
         raise _identity_not_found()
+    factory.queue_usage(
+        "role.deleted",
+        project_id=caller.project.id,
+        user_id=None if caller.source_session_id else caller.user_id,
+        session_id=caller.source_session_id,
+        subject_id=key,
+    )
     return {"object": "project.identity.deleted", "id": api_identity_id(key), "deleted": True}
 
 
@@ -1009,7 +1070,8 @@ def set_reviewer(
     With *by_lead*, the project's Lead chooses them through its tool, which has checked
     that the call comes from the Lead's own session: only on a project set up since the
     Lead could, while no one has set or cleared them, and never the Lead itself. Any
-    choice ends that, so changing them after it stays with a person.
+    choice ends that, so changing them after it stays with a person. Extra reviewers
+    must be created by a person, checked when they're chosen.
 
     Work that goes to one reviewer, such as a ticket that moves into review, goes to
     the first one listed.
@@ -1044,6 +1106,15 @@ def set_reviewer(
                 "are the owner's to choose: they can do it in the Team panel",
                 code=ErrorCode.FORBIDDEN,
             )
+        for identity_id in keys[1:]:
+            identity = get_envelope_row(
+                session, SqlProjectIdentity, (current_workspace_id(), project.id, identity_id)
+            )
+            if identity is not None and identity.created_by_session_id is not None:
+                raise OmnigentError(
+                    "Extra reviewers must be identities created by a person",
+                    code=ErrorCode.INVALID_INPUT,
+                )
         if project.user_id == caller.user_id:
             return
         level = factory.project_level(project, caller.user_id, session=session)

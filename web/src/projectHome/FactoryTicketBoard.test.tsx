@@ -8175,9 +8175,9 @@ describe("Factory project tools", () => {
     expect(dot()).toBeVisible();
     act(() => update(1, 0));
     fireEvent.click(team);
-    // The row's description names its status, then the session's harness.
+    // The row's description names the session's harness and environment, then its status.
     expect(await screen.findByRole("link", { name: "Lead" })).toHaveAccessibleDescription(
-      "Needs response Wire Agent",
+      "Harness: Wire Agent. Environment: Unknown. Needs response",
     );
     expect(dot()).toBeVisible();
     fireEvent.click(team);
@@ -13137,7 +13137,7 @@ async function renderCardStatuses() {
         [
           kind,
           { ...status, wait: wait("sign_off", `${kind}-ok`) },
-          kind === "product" ? "Waiting on product approval" : `Waiting on ${kind} sign-off`,
+          `Waiting on ${kind} approval`,
         ] as const,
     ),
     ...(["ahead", "behind"] as const).flatMap((direction) => {
@@ -13916,7 +13916,7 @@ describe("Config contents", () => {
       expect(
         within(rules).getByText(
           legacy || "invalidRules" in row
-            ? /Effective sign-off policy: Not available yet/
+            ? /Effective approval policy: Not available yet/
             : /No approvals configured/,
         ),
       ).toBeVisible();
@@ -14385,7 +14385,7 @@ describe("Config contents", () => {
           fireEvent.click(
             within(panel).getByRole("button", { name: "Approve Previous risk approval" }),
           );
-          expect(await within(panel).findByText("Sign-off recorded.")).toBeVisible();
+          expect(await within(panel).findByText("Approval recorded.")).toBeVisible();
           fireEvent.click(
             within(panel).getByRole("button", { name: "Withdraw Previous risk approval" }),
           );

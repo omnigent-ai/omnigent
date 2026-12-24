@@ -301,7 +301,15 @@ the header menu), and each place is a separate entry point.
   or **Unpin from sidebar**. Pins belong to the viewer and project in this browser,
   including for Viewers; toggling a pin does not open the session. The Lead is pinned
   by default, and unpinning it is remembered. A role with no session says **No session** and opens
-  in the Team dialog, where it starts. On desktop the
+  in the Team dialog, where it starts. Roles with a session show a small line below
+  their name: the harness icon and name, then an environment icon, matching the sidebar
+  session metadata. Hover the harness or the environment icon to see its tooltip: the
+  harness product name (for example **Claude Code**), and the local machine, sandbox provider or connected
+  host name. The icons aren't separate tab stops. Starting or failed sandboxes show
+  that state; unavailable host details fall back to **Sandbox** or **Remote host**.
+  The row's accessible description includes the harness, environment and live status.
+  Roles without a session have no metadata line.
+  On desktop the
   rail and its open tool run the window's full height, beside the project header.
   **Edit team**, in the tool's header beside close, opens the roles and role-session controls,
   starting on the Lead, whose instructions are its **Charter**. Its list runs
@@ -751,7 +759,8 @@ the header menu), and each place is a separate entry point.
   progress after leaving Settings. Results list every session saved in the run as
   it is saved, failures stay visible with their reasons, and sessions with no
   history sit in a collapsed skipped notice. Retry re-runs the original selection.
-- `resume-imported`: an imported session can be resumed onto a chosen local host.
+- `resume-imported`: an imported session can be resumed onto a chosen local host,
+  or onto a new managed sandbox with a chosen sandbox profile.
   Pi imports retain readable history and compaction checkpoints; continuation
   uses the latest summary, retained context and subsequent turns.
 - `recent-switcher`: the desktop app opens the five most recent sessions with
@@ -842,7 +851,9 @@ the header menu), and each place is a separate entry point.
   A Claude sub-agent shows its Claude session's transcript estimate as `~$x.xx`. The
   Agents list and graph show the same costs beside each agent.
 - `spaces`: with the server's `spaces` feature on, a session's side panel
-  shows the spaces linked to it as tabs, and **New → Space** adds one; with it
+  shows the spaces linked to it as tabs, and **New → Space** adds one (except
+  below edit access or in a read-only sub-agent session, where the linked
+  spaces still show); with it
   off none of this appears. A tab can fill the screen, leaving only the space
   and its **Open session** button. Full screen never changes the left sidebar:
   open or closed, it stays that way when a space fills the screen and when it
@@ -1739,7 +1750,10 @@ a separate action that leaves the session connected.
 chat**, type `/side` in the parent composer, or choose **Start a new side chat**
 from the composer's add tray. Selecting assistant text also offers **Ask in side
 chat** unless the composer is read-only. Viewers and editors of a shared session
-see none of these. Hovering an assistant response in the parent also offers **Side
+see none of these. In a read-only sub-agent session (a Claude Code sub-agent, or
+a closed sub-agent other than a Codex side chat), the owner gets no
+**Workspace → + → Side chat** either; the tabbed workspace sidebar
+(`workspace_sidebar_v2`) doesn't apply this yet. Hovering an assistant response in the parent also offers **Side
 chat from here**, which starts a side chat whose copied history ends at that
 response. The parent then shows **1 side chat** (or **N side chats**, which opens a
 menu) under the response a side chat branched from; clicking opens its tab, also
@@ -1796,7 +1810,11 @@ queues the draft when Always steer is on.
 Closing the side chat discards the follow-ups queued on that device. Other
 devices keep their tabs and queued work. Closing still stops the chat's running
 turn, as before. A closed Codex side chat resumes on its next message or Resume,
-restoring its saved context if its native thread is gone. A chat-only
+restoring its saved context if its native thread is gone. Below edit access, and
+in a read-only sub-agent session, a side-chat tab (including one restored after a
+reload or from another device) opens read-only, so it can't send or resume; the
+tabbed workspace sidebar (`workspace_sidebar_v2`) doesn't apply this yet.
+Editors keep the behavior above. A chat-only
 side chat can also send messages from its direct URL without choosing a
 workspace. The side-chat composer opens the same `/` menu
 affordance as the main composer but with a narrower set — `/help` and the

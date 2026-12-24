@@ -1985,6 +1985,7 @@ async def test_stage_condition_routes_panel_asks_and_stage_removal(
         if stage == "in_progress":
             # Source-stage Technical review stays owed in the recorded ask after the move.
             assert ask["reason"] == "approved" and set(ask["responders"]) == {ALICE, BOB}
+            assert ask["deciders"] == [ALICE]
             replied = await client.post(
                 ticket + "/comments",
                 headers=AS_BOB,
@@ -1998,6 +1999,7 @@ async def test_stage_condition_routes_panel_asks_and_stage_removal(
             persisted = await client.get(ticket, headers=AS_ALICE)
             assert persisted.status_code == 200, persisted.text
             assert persisted.json()["ask"]["reason"] == "approved"
+            assert persisted.json()["ask"]["deciders"] == [ALICE]
             unrelated = await client.patch(
                 ticket,
                 headers=AS_ALICE,
@@ -2085,6 +2087,7 @@ async def test_stage_condition_routes_panel_asks_and_stage_removal(
         "Remove this stage from these approvals first: Technical review, Product approval"
         in refused.text
     )
+    assert (await _view(client, project))["stages"] == saved.json()["stages"]
     stages = saved.json()["stages"]
     stages["stages"] = [stage for stage in stages["stages"] if stage["id"] != "review"]
     refused = await client.put(
@@ -2095,6 +2098,25 @@ async def test_stage_condition_routes_panel_asks_and_stage_removal(
         "Remove this stage from these approvals first: Technical review, Product approval"
         in refused.text
     )
+
+    current = await _view(client, project)
+    assert current["stages"] == saved.json()["stages"]
+    repaired_rules = _rules_input(current["work_rules"])
+    for approval in repaired_rules["approvals"]:
+        for condition in approval["when"]:
+            condition["stages"] = [stage for stage in condition["stages"] if stage != "review"]
+    repaired = await client.patch(
+        root + "/factory/settings",
+        headers={**AS_ALICE, "If-Match": f'"{current["work_rules_fingerprint"]}"'},
+        json={"work_rules": repaired_rules},
+    )
+    assert repaired.status_code == 200, repaired.text
+    retried = await client.put(
+        root + "/factory/stages", headers=AS_ALICE, json={"stages": stages["stages"], "moves": {}}
+    )
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["stages"] == stages["stages"]
+    assert (await _view(client, project))["stages"] == retried.json()
 
     config = _stored_config(db_uri, project)
     current_settings = await asyncio.to_thread(project_settings.factory_settings, config)
