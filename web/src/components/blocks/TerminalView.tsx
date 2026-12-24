@@ -67,7 +67,7 @@ import {
 import { getSessionHost, markHostKeyless, isHostKeyless } from "@/lib/sessionHost";
 import { noteTerminalInput } from "@/lib/terminalInputTimes";
 import { scheduledReconnectDelay } from "@/lib/reconnectBackoff";
-import { closeReasonRetryAfterMs, noteRateLimited } from "@/lib/throttleWindow";
+import { closeReasonRetryAfterMs, noteRateLimited, rateLimitWaitMs } from "@/lib/throttleWindow";
 import {
   TerminalClipboardPrompt,
   type TerminalClipboardDecision,
@@ -1006,9 +1006,16 @@ export function TerminalView({
       disposeActiveSession();
       setConnectAttempt((attempt) => attempt + 1);
     };
-    const timer = window.setTimeout(redial, delay);
+    let timer = window.setTimeout(redial, delay);
     const onVisible = () => {
-      if (document.visibilityState === "visible") redial();
+      if (document.visibilityState !== "visible") return;
+      const waitMs = rateLimitWaitMs();
+      if (waitMs <= 0) {
+        redial();
+        return;
+      }
+      window.clearTimeout(timer);
+      timer = window.setTimeout(redial, waitMs);
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
