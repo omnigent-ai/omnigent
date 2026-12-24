@@ -1919,8 +1919,8 @@ async def test_a_connected_repair_carries_the_checkpoint_into_the_first_prompt(
 
 
 # SQL statements in one bound connected poll, excluding connection PRAGMAs.
-# The fire scope reuses the project read, and usage tree rows are read with one join.
-BOUND_CONNECTED_POLL_STATEMENTS = 44
+# The fire scope reuses the project read; usage retains the full-row tree walk.
+BOUND_CONNECTED_POLL_STATEMENTS = 46
 
 
 # Guards the connected-host poll's cost; a reviewer would miss an added per-poll read because

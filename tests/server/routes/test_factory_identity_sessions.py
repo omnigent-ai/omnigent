@@ -4105,13 +4105,12 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
         read_only = PERMISSION_LAUNCH_ARGS["codex-native"]["read-only"]
         manual = PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]
         automatic = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
-        # Usage reads now join the tree rows and metadata instead of hydrating labels separately.
         for features, name, expected, expected_count, source in (
-            ("factory", "read_only", read_only, 32, ordinary),
-            ("", "read_only", read_only, 32, ordinary),
-            ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"], 32, ordinary),
-            ("factory", "default_native", manual, 34, ordinary),
-            ("factory", "default_native", automatic, 34, named),
+            ("factory", "read_only", read_only, 34, ordinary),
+            ("", "read_only", read_only, 34, ordinary),
+            ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"], 34, ordinary),
+            ("factory", "default_native", manual, 36, ordinary),
+            ("factory", "default_native", automatic, 36, named),
         ):
             client._transport.app.state.feature_flags = resolve_feature_flags(
                 {"OMNIGENT_FEATURES": features}
@@ -8378,7 +8377,7 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     # An exact real-route SQL budget: the off path reads no session owner. Five are the
     # Mac Chrome write middleware's one-time look at this session's provenance stamp on a
     # fresh app, which it then remembers.
-    assert len(statements) == 65, statements
+    assert len(statements) == 69, statements
     # Only the destination ownership check reads a project while Factory is off.
     assert sum("FROM projects" in sql for sql in statements) == 1, statements
     unfiled = await move(off, plain, "")

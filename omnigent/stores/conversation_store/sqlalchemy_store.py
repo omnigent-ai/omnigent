@@ -257,7 +257,6 @@ _logger = logging.getLogger(__name__)
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
 _LABEL_KEY_BATCH_SIZE = 500
-_SPAWN_TREE_METADATA_BATCH_SIZE = 500
 # Remembered external ids checked per call. An id past the bound is not reported present,
 # so its session is read again, which is safe.
 _MAX_EXTERNAL_ID_PROBES = 200
@@ -7277,28 +7276,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 SqlConversation.root_conversation_id == stored_root_id,
             )
             if after is not None:
-                cursor = SqlConversation.__table__.alias("tree_cursor")
-                cursor_exists = (
-                    select(cursor.c.id)
-                    .where(
-                        cursor.c.workspace_id == current_workspace_id(),
-                        cursor.c.id == self._conversation_storage_id(after),
-                        cursor.c.root_conversation_id == stored_root_id,
-                    )
-                    .exists()
-                )
-                stmt = stmt.add_columns(cursor_exists.label("cursor_exists"))
                 stmt = stmt.where(SqlConversation.id > self._conversation_storage_id(after))
-                members = session.execute(stmt.order_by(SqlConversation.id).limit(limit + 1)).all()
-                cursor_is_current = (
-                    bool(members[0].cursor_exists)
-                    if members
-                    else bool(session.scalar(select(cursor_exists)))
-                )
-                if not cursor_is_current:
-                    raise StaleCursorError(after)
-            else:
-                members = session.execute(stmt.order_by(SqlConversation.id).limit(limit + 1)).all()
+            members = session.execute(stmt.order_by(SqlConversation.id).limit(limit + 1)).all()
         has_more = len(members) > limit
         members = members[:limit]
         tree = [
@@ -7317,17 +7296,17 @@ class SqlAlchemyConversationStore(ConversationStore):
         light = [stored for public, _parent, stored in tree if public not in full_row_ids]
         if light and not joined:
             with self._session("list_spawn_tree_for_policy_page") as session:
-                for batch in batched(light, _SPAWN_TREE_METADATA_BATCH_SIZE):
-                    usage_rows = session.execute(
+                usage_by_id = {
+                    str(row.id): row.session_usage
+                    for row in session.execute(
                         select(
                             SqlConversationMetadata.id, SqlConversationMetadata.session_usage
                         ).where(
                             SqlConversationMetadata.workspace_id == current_workspace_id(),
-                            SqlConversationMetadata.id.in_(batch),
+                            SqlConversationMetadata.id.in_(light),
                         )
-                    )
-                    for row in usage_rows:
-                        usage_by_id[str(row.id)] = row.session_usage
+                    ).all()
+                }
         # One bulk read after the walk, so these rows are no older than the
         # listing they replace. A row recreated under another root since the
         # walk is no longer this tree's member: leave it out, so the engine
@@ -7358,15 +7337,6 @@ class SqlAlchemyConversationStore(ConversationStore):
             last_id=tree[-1][0] if tree else None,
             has_more=has_more,
         )
-
-    def list_spawn_tree_usage_page(
-        self, root_conversation_id: str, *, limit: int, after: str | None = None
-    ) -> PagedList[SpawnTreeUsage] | None:
-        """Read a paged usage tree without hydrating session labels."""
-        page = self.list_spawn_tree_for_policy_page(
-            root_conversation_id, full_row_ids=frozenset(), limit=limit, after=after
-        )
-        return cast("PagedList[SpawnTreeUsage] | None", page)
 
     def list_spawn_tree_usage(
         self, root_conversation_id: str, *, limit: int

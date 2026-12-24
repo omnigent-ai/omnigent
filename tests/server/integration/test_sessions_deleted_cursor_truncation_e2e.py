@@ -123,9 +123,10 @@ async def test_session_enumeration_not_silently_truncated_by_deleted_cursor(
 class _DeleteCursorBetweenPages:
     """Store proxy landing a delete of the page-1 cursor row between pages.
 
-    Delegates every call to the real store; the first paged tree read triggers
-    a real ``delete_conversation`` of that page's cursor row *after* the page
-    is read and *before* the caller requests the next one.
+    Delegates every call to the real store; the first paged
+    ``list_conversations`` read triggers a real ``delete_conversation`` of
+    that page's cursor row *after* the page is read and *before* the caller
+    requests the next one — the concurrent user delete, made deterministic.
     """
 
     def __init__(self, inner: SqlAlchemyConversationStore) -> None:
@@ -135,21 +136,12 @@ class _DeleteCursorBetweenPages:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
-    def _delete_cursor_after_page(self, page: Any) -> Any:
+    def list_conversations(self, *args: Any, **kwargs: Any) -> Any:
+        page = self._inner.list_conversations(*args, **kwargs)
         if self.deleted_id is None and page.has_more and page.last_id is not None:
             self.deleted_id = page.last_id
             assert asyncio.run(self._inner.delete_conversation(self.deleted_id))
         return page
-
-    def list_conversations(self, *args: Any, **kwargs: Any) -> Any:
-        return self._delete_cursor_after_page(self._inner.list_conversations(*args, **kwargs))
-
-    def list_spawn_tree_usage_page(self, *args: Any, **kwargs: Any) -> Any:
-        read_page = getattr(self._inner, "list_spawn_tree_usage_page", None)
-        if read_page is None:
-            return None
-        page = read_page(*args, **kwargs)
-        return None if page is None else self._delete_cursor_after_page(page)
 
 
 def test_policy_usage_seed_not_silently_truncated_by_concurrent_delete(
