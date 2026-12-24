@@ -17,11 +17,12 @@ Transport notes:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import urllib.parse
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, TypeAlias
 
@@ -39,6 +40,11 @@ OPENCODE_MAX_VERSION_EXCLUSIVE = "2.1.0"
 # Escape hatch: any non-empty value accepts an OpenCode CLI outside the supported
 # range (a newer 2.x minor, or an as-yet-unvalidated 3.x) at launch and in setup.
 OPENCODE_SKIP_VERSION_CHECK_ENV = "OMNIGENT_OPENCODE_SKIP_VERSION_CHECK"
+
+# Bounded re-verification on a negative ownership check so a single-tick transient
+# /proc inspection blip does not terminate an active session while requests stay blocked.
+_LISTENER_RECHECK_ATTEMPTS = 3
+_LISTENER_RECHECK_DELAY_S = 0.05
 
 
 def opencode_version_check_skipped() -> bool:
@@ -170,6 +176,10 @@ class OpenCodeClientError(RuntimeError):
         self.status_code = status_code
 
 
+class OpenCodeListenerOwnershipError(OpenCodeClientError):
+    """Raised when the loopback listener is no longer owned by the spawned ``opencode serve``."""
+
+
 class OpenCodeClient:
     """
     Async HTTP + SSE client for one ``opencode serve`` server.
@@ -190,8 +200,10 @@ class OpenCodeClient:
         headers: Mapping[str, str] | None = None,
         directory: str | None = None,
         client: httpx.AsyncClient | None = None,
+        verify_listener: Callable[[], bool] | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
+        self._verify_listener = verify_listener
         default_headers: dict[str, str] = dict(headers or {})
         if directory:
             # Percent-encoded like OpenCode's own SDK; ``serve`` decodes it, and a raw
@@ -230,6 +242,24 @@ class OpenCodeClient:
 
     # --- helpers ---------------------------------------------------------
 
+    async def _ensure_listener_owned(self) -> None:
+        """Fail closed before any outgoing request when the spawned server no longer owns the port.
+
+        Re-verifies briefly on a negative check so a transient single-tick `/proc` inspection
+        blip does not terminate a healthy session, while still sending zero bytes until
+        ownership is positively confirmed.
+        """
+        if self._verify_listener is None:
+            return
+        for attempt in range(_LISTENER_RECHECK_ATTEMPTS):
+            if await asyncio.to_thread(self._verify_listener):
+                return
+            if attempt + 1 < _LISTENER_RECHECK_ATTEMPTS:
+                await asyncio.sleep(_LISTENER_RECHECK_DELAY_S)
+        raise OpenCodeListenerOwnershipError(
+            f"OpenCode server at {self._base_url} is no longer owned by the spawned process"
+        )
+
     async def _request_body(
         self,
         method: str,
@@ -248,6 +278,7 @@ class OpenCodeClient:
         :returns: Decoded JSON, or ``None`` for an empty (e.g. 204) body.
         :raises OpenCodeClientError: On a non-2xx status.
         """
+        await self._ensure_listener_owned()
         response = await self._client.request(
             method,
             path,
@@ -690,6 +721,7 @@ class OpenCodeClient:
         :returns: Async iterator of decoded events.
         :raises OpenCodeClientError: On a non-2xx status.
         """
+        await self._ensure_listener_owned()
         async with self._client.stream("GET", "/api/event", timeout=None) as response:
             if response.status_code >= 400:
                 body = await response.aread()
