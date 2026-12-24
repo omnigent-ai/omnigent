@@ -3158,27 +3158,32 @@ def _tool_use_ids_in_transcript(
     transcript_path: Path,
     *,
     include_sidechains: bool,
-    byte_offset: int = 0,
-    resume_check: bytes | None = None,
-) -> tuple[set[str], _JsonlReadResult] | None:
+) -> tuple[frozenset[str], _JsonlReadResult] | None:
     """Return assistant spawn tool-use ids from a Claude transcript's complete records.
 
+    Resumes after this path's spawn-id memo entry for the same sidechain mode,
+    which :func:`_spawn_tool_use_ids_cached` keeps only while the file has grown
+    since that scan; a rewrite caught by the resume check is read from the start.
     A partial trailing record is left unread because Claude may still be writing
     it; the next watcher poll reads the completed record.
 
     :param transcript_path: Claude JSONL transcript to inspect.
     :param include_sidechains: Whether records mirrored from child agents
         belong to this transcript owner.
-    :param byte_offset: Offset of the first record to read, e.g. ``4096``.
-        A file now shorter than this is read from its start.
-    :param resume_check: Forwarded to :func:`_read_complete_jsonl_records`.
-    :returns: Tool-use ids in the records read and the read's result, whose
-        ``restarted`` says the file was read from its start, or ``None`` when
-        the file could not be read so the caller retries on the next poll.
+    :returns: Every spawn tool-use id in the transcript and the read's result,
+        or ``None`` when the file could not be read so the caller retries on
+        the next poll.
     """
+    with _SPAWN_TOOL_USE_ID_CACHE_LOCK:
+        previous = _SPAWN_TOOL_USE_ID_CACHE.get(transcript_path)
+    if previous is not None and previous.include_sidechains != include_sidechains:
+        previous = None
     try:
         read_result = _read_complete_jsonl_records(
-            transcript_path, byte_offset=byte_offset, start_line=0, resume_check=resume_check
+            transcript_path,
+            byte_offset=previous.byte_offset if previous is not None else 0,
+            start_line=0,
+            resume_check=previous.tail if previous is not None else b"",
         )
     except OSError:
         return None
@@ -3213,7 +3218,9 @@ def _tool_use_ids_in_transcript(
             tool_use_id = block.get("id")
             if isinstance(tool_use_id, str) and tool_use_id:
                 tool_use_ids.add(tool_use_id)
-    return tool_use_ids, read_result
+    if previous is not None and not read_result.restarted:
+        return previous.tool_use_ids | tool_use_ids, read_result
+    return frozenset(tool_use_ids), read_result
 
 
 @dataclass(frozen=True)
@@ -3264,40 +3271,24 @@ def _spawn_tool_use_ids_cached(
         return frozenset()
     with _SPAWN_TOOL_USE_ID_CACHE_LOCK:
         cached = _SPAWN_TOOL_USE_ID_CACHE.pop(transcript_path, None)
-        if (
-            cached is not None
-            and cached.size == stat.st_size
-            and cached.mtime_ns == stat.st_mtime_ns
-            and cached.include_sidechains == include_sidechains
-        ):
-            # Re-insert so the entry is the most recently used.
-            _SPAWN_TOOL_USE_ID_CACHE[transcript_path] = cached
-            return cached.tool_use_ids
-    resumed = (
-        cached
-        if cached is not None
-        and cached.size < stat.st_size
-        and cached.include_sidechains == include_sidechains
-        else None
-    )
+        if cached is not None and cached.include_sidechains == include_sidechains:
+            if cached.size == stat.st_size and cached.mtime_ns == stat.st_mtime_ns:
+                # Re-insert so the entry is the most recently used.
+                _SPAWN_TOOL_USE_ID_CACHE[transcript_path] = cached
+                return cached.tool_use_ids
+            if cached.size < stat.st_size:
+                # Kept so the scan resumes after it.
+                _SPAWN_TOOL_USE_ID_CACHE[transcript_path] = cached
     # Stat before read: a write landing in between is filed under the older
     # stat, so the next poll sees a changed file and scans it.
-    scanned = _tool_use_ids_in_transcript(
-        transcript_path,
-        include_sidechains=include_sidechains,
-        byte_offset=resumed.byte_offset if resumed is not None else 0,
-        resume_check=resumed.tail if resumed is not None else b"",
-    )
+    scanned = _tool_use_ids_in_transcript(transcript_path, include_sidechains=include_sidechains)
     if scanned is None:
         # A failed read is not an empty transcript; leave it uncached so the
         # next poll retries instead of trusting an empty result.
         return frozenset()
-    scanned_ids, read_result = scanned
-    if resumed is not None and not read_result.restarted:
-        tool_use_ids = resumed.tool_use_ids | scanned_ids
-    else:
-        tool_use_ids = frozenset(scanned_ids)
+    tool_use_ids, read_result = scanned
     with _SPAWN_TOOL_USE_ID_CACHE_LOCK:
+        _SPAWN_TOOL_USE_ID_CACHE.pop(transcript_path, None)
         _SPAWN_TOOL_USE_ID_CACHE[transcript_path] = _TranscriptSpawnIdCacheEntry(
             size=stat.st_size,
             mtime_ns=stat.st_mtime_ns,
