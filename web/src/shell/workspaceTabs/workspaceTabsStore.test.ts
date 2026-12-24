@@ -1997,10 +1997,10 @@ describe("the Chrome rail mirror", () => {
   it("keeps the last tab's pane until a close resolves and retains an unsuccessful reopen", async () => {
     const { store } = makeStore({ initial: initial([files, chrome("A", hostA)], "A") });
     let refused = () => {};
-    let opened = () => {};
+    let done = (_opened: boolean) => {};
     let drawing = false;
-    const reopen = vi.fn((_entry, onOpened: () => void) => {
-      opened = onOpened;
+    const reopen = vi.fn((_entry, answer: (opened: boolean) => void) => {
+      done = answer;
     });
     store.setChromeActions({
       canOpen: () => true,
@@ -2029,9 +2029,37 @@ describe("the Chrome rail mirror", () => {
     drawing = false;
     store.reopenClosed();
     expect(reopen).toHaveBeenCalledOnce();
+    // A second Reopen while the host hasn't answered doesn't ask for the same tab again.
+    store.reopenClosed();
+    expect(reopen).toHaveBeenCalledOnce();
+    done(false);
     expect(store.snapshot().canReopen).toBe(true);
-    opened();
+    store.reopenClosed();
+    expect(reopen).toHaveBeenCalledTimes(2);
+    done(true);
     expect(store.snapshot().canReopen).toBe(false);
+  });
+
+  it("lands on another tab when the host drops the Chrome tab Draw is open on", async () => {
+    const hostB = { kind: "chrome", tab: "host-b" } as const;
+    const { store } = makeStore({
+      initial: initial([files, chrome("A", hostA), chrome("B", hostB)], "A"),
+    });
+    store.setChromeActions({
+      canOpen: () => true,
+      drawing: () => true,
+      select: vi.fn(),
+      close: vi.fn(),
+      url: () => undefined,
+      reopen: vi.fn(),
+    });
+    // Draw keeps every Chrome tab open, a batch close included.
+    expect(await store.closeMany(["A", "B"], () => undefined)).toEqual({ ok: true });
+    expect(store.tabs().map((tab) => tab.id)).toEqual(["F", "A", "B"]);
+
+    store.mirrorChromeTabs([hostB], hostB);
+    expect(store.findTab("A")).toBeUndefined();
+    expect(store.selectedTabId()).toBe("B");
   });
 
   it("holds selection and closes while drawing and forgets a refused close", async () => {

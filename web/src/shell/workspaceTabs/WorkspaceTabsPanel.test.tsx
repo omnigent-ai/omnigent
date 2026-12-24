@@ -3841,6 +3841,25 @@ describe("Chrome browser tabs", () => {
     expect(screen.queryByRole("option", { name: /^Chrome browser/ })).toBeNull();
   });
 
+  it("keeps the Chrome tabs while Chrome is unavailable, showing another tab meanwhile", async () => {
+    const view = renderChrome();
+    await chooseChrome();
+    report([ONE, TWO]);
+    await waitFor(() => expect(chromePlaces()).toHaveLength(2));
+
+    view.rerender([{ conversationId: sessionId, showChromeBrowser: false }]);
+    await waitFor(() => expect(store().selectedTab()?.place.kind).toBe("new"));
+    expect(screen.queryByRole("tab", { name: "First page" })).toBeNull();
+    expect(chromePlaces()).toHaveLength(2);
+
+    view.rerender([{ conversationId: sessionId, showChromeBrowser: true }]);
+    expect(await screen.findByRole("tab", { name: "First page" })).toBeInTheDocument();
+    expect(chromePlaces()).toEqual([
+      { kind: "chrome", tab: "one" },
+      { kind: "chrome", tab: "two" },
+    ]);
+  });
+
   it("gives each host tab its own tab, settling a new one by the host's answer to its request", async () => {
     renderChrome();
     await chooseChrome();

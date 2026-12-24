@@ -231,7 +231,8 @@ interface ChromeTabActions {
   select: (place: ChromePlace) => void;
   url: (tabId: string) => string | undefined;
   close: (place: ChromePlace, whileShown: boolean, onRefused: () => void) => void;
-  reopen: (entry: ClosedTab, onOpened: () => void) => void;
+  /** Open `entry` again on the host; `done` says whether the host opened it. */
+  reopen: (entry: ClosedTab, done: (opened: boolean) => void) => void;
 }
 
 /** A tab's landing on a visit; its view marks it `settled` once it showed what the visit asks. */
@@ -271,6 +272,8 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   let closed: ClosedTab[] = [...options.initial.closed];
   let chromeActions: ChromeTabActions | null = null;
   let followingChrome = false;
+  /** Closed Chrome tabs asked of the host again and not answered yet; Reopen skips them. */
+  const reopeningChrome = new Set<ClosedTab>();
   let tabSettings: AppliedTabSettings | undefined = options.initial.tabSettings;
   let revision = 0;
   // Dirty-state changes bump the revision too. One made by answering the very
@@ -416,16 +419,24 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     }
   }
 
+  /** Draw holds the Chrome tab on screen, so no other Chrome tab is picked while it's open. */
   function selectionHeld(tabId: TabId): boolean {
     return (
       chromeActions?.drawing() === true &&
       tabId !== selectedTabId &&
+      // Once the drawn-on tab is gone, the selection has to land somewhere.
+      findTab(selectedTabId ?? "")?.place.kind === "chrome" &&
       findTab(tabId)?.place.kind === "chrome"
     );
   }
 
-  function markSelected(tabId: TabId) {
-    if (selectionHeld(tabId)) return;
+  /** A tab Draw keeps open: no Chrome tab closes while it's open. */
+  function heldOpen(tab: WorkspaceTabRecord): boolean {
+    return chromeActions?.drawing() === true && !isUnknownTab(tab) && tab.place.kind === "chrome";
+  }
+
+  function markSelected(tabId: TabId, held = selectionHeld(tabId)) {
+    if (held) return;
     const changed = selectedTabId !== tabId;
     selectedTabId = tabId;
     recentlySelected = [tabId, ...recentlySelected.filter((id) => id !== tabId)];
@@ -882,6 +893,9 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     }
     // The resource is gone now, so its tab goes even if something moved during teardown.
     if (!tabs.some((tab) => tab.id === tabId)) return { ok: true };
+    // Draw may have opened while this waited.
+    const closing = findTab(tabId);
+    if (closing && heldOpen(closing)) return { ok: false, cancelled: true };
     transact(() => {
       if (closeOptions.newTabInPlace) showNewTabInPlaceOf(tabId);
       removeTab(tabId, true);
@@ -1022,7 +1036,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   ): Promise<GuardedResult> {
     const wanted = new Set(tabIds);
     const targetIds = tabs
-      .filter((tab) => wanted.has(tab.id) && isBatchClosable(tab))
+      .filter((tab) => wanted.has(tab.id) && isBatchClosable(tab) && !heldOpen(tab))
       .map((tab) => tab.id);
     if (targetIds.length === 0) return { ok: true };
     const guarded = await guardThen(targetIds, "close", () => ({ ok: true as const }));
@@ -1041,7 +1055,9 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     if (!tabs.some((tab) => tab.id === keepTabId)) return { ok: false, reason: MISSING_TAB_REASON };
     if (selectionHeld(keepTabId)) return { ok: false, cancelled: true };
     const targetIds = tabs
-      .filter((tab) => tab.id !== keepTabId && !spare(tab.id) && isBatchClosable(tab))
+      .filter(
+        (tab) => tab.id !== keepTabId && !spare(tab.id) && isBatchClosable(tab) && !heldOpen(tab),
+      )
       .map((tab) => tab.id);
     const guarded = await guardThen(targetIds, "close", () => ({ ok: true as const }));
     if (!guarded.ok) return guarded;
@@ -1118,9 +1134,12 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       const entry = closed[index];
       if (closedEntryRefusal(entry, isLive) !== null) continue;
       if (entry.tab.place.kind !== "chrome") return reopenClosedEntry(index);
-      if (!chromeActions?.canOpen()) continue;
+      if (reopeningChrome.has(entry) || !chromeActions?.canOpen()) continue;
       if (chromeActions.drawing()) return null;
-      chromeActions.reopen(entry, () => {
+      reopeningChrome.add(entry);
+      chromeActions.reopen(entry, (opened) => {
+        reopeningChrome.delete(entry);
+        if (!opened) return;
         const kept = closed.filter((candidate) => candidate !== entry);
         if (kept.length === closed.length) return;
         closed = kept;
@@ -1614,7 +1633,8 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     followingChrome = true;
     try {
       if (duplicate) {
-        if (selectedTabId === duplicate.id) markSelected(tab.id);
+        // Both stand for the same host tab, so Draw has nothing to hold.
+        if (selectedTabId === duplicate.id) markSelected(tab.id, false);
         removeTab(duplicate.id, false);
       }
       const place: ChromePlace = { kind: "chrome", tab: tabId };
