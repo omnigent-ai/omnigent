@@ -165,7 +165,12 @@ def _assert_priority_index(engine: sa.Engine) -> None:
     )
     assert index["column_names"] == _INDEX_COLUMNS
     assert not index["unique"]
-    assert all(direction == ("asc",) for direction in index.get("column_sorting", {}).values())
+    default_sorting = (
+        dict.fromkeys(_INDEX_COLUMNS, ("nulls_first",))
+        if engine.dialect.name == "cockroachdb"
+        else {}
+    )
+    assert (index.get("column_sorting") or {}) in ({}, default_sorting)
 
 
 def test_index_supports_stage_priority_ranges(previous_revision_engine: sa.Engine) -> None:
@@ -174,23 +179,53 @@ def test_index_supports_stage_priority_ranges(previous_revision_engine: sa.Engin
 
 
 @pytest.mark.parametrize(
-    ("columns", "unique"),
+    ("columns", "unique", "semantics"),
     [
-        pytest.param(_INDEX_COLUMNS[:-1], False, id="missing-id"),
-        pytest.param([*_INDEX_COLUMNS[:3], "created_at", "priority", "id"], False, id="reordered"),
-        pytest.param(_INDEX_COLUMNS, True, id="unique"),
+        pytest.param(_INDEX_COLUMNS[:-1], False, None, id="missing-id"),
+        pytest.param(
+            [*_INDEX_COLUMNS[:3], "created_at", "priority", "id"], False, None, id="reordered"
+        ),
+        pytest.param(_INDEX_COLUMNS, True, None, id="unique"),
+        pytest.param(_INDEX_COLUMNS, False, "partial", id="partial"),
+        pytest.param(_INDEX_COLUMNS, False, "descending", id="descending"),
+        pytest.param(_INDEX_COLUMNS, False, "include", id="include"),
+        pytest.param(_INDEX_COLUMNS, False, "non-btree", id="non-btree"),
     ],
 )
 def test_upgrade_rejects_wrong_existing_index(
-    column_only_engine: sa.Engine, columns: list[str], unique: bool
+    column_only_engine: sa.Engine, columns: list[str], unique: bool, semantics: str | None
 ) -> None:
     engine = column_only_engine
+    dialect_name = engine.dialect.name
+    if semantics == "partial" and dialect_name not in {"sqlite", "postgresql", "cockroachdb"}:
+        pytest.skip("partial indexes require SQLite, PostgreSQL or CockroachDB")
+    if semantics in {"include", "non-btree"} and dialect_name != "postgresql":
+        pytest.skip("PostgreSQL INCLUDE and BRIN index semantics")
     tickets = sa.Table(_TABLE, sa.MetaData(), autoload_with=engine)
+    expressions: list[sa.ColumnElement[Any]] = [tickets.c[name] for name in columns]
+    options: dict[str, Any] = {}
+    if semantics == "partial":
+        option = "sqlite_where" if dialect_name == "sqlite" else "postgresql_where"
+        options[option] = sa.text("priority > 0")
+    elif semantics == "descending":
+        expressions[-1] = expressions[-1].desc()
+    elif semantics == "include":
+        options["postgresql_include"] = ["updated_at"]
+    elif semantics == "non-btree":
+        options["postgresql_using"] = "brin"
     with migration_connection(engine) as connection:
-        sa.Index(_INDEX, *(tickets.c[name] for name in columns), unique=unique).create(connection)
+        sa.Index(_INDEX, *expressions, unique=unique, **options).create(connection)
 
-    with pytest.raises(RuntimeError, match=rf"{_INDEX} has definition .*; expected"):
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            rf"{_INDEX} exists with columns=.*; expected columns .*; "
+            "drop it and rerun the migration"
+        ),
+    ) as error:
         _migrate(engine, "upgrade", _REVISION)
+    if semantics == "non-btree":
+        assert "access_method='brin'" in str(error.value)
 
 
 def test_upgrade_completes_after_column_creation(column_only_engine: sa.Engine) -> None:

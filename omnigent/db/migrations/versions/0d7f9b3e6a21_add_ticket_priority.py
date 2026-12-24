@@ -14,6 +14,8 @@ reading each range backward for newest-first (created_at, id) pagination. A page
 of N rows needs at most five range scans, each limited to the remaining page size.
 PostgreSQL builds concurrently and recovers invalid interrupted builds. Other
 engines use the existing ticket indexes' plain builds, which may block writes.
+A valid same-name index with a different definition stops the upgrade until an
+operator drops it; an invalid interrupted PostgreSQL build is rebuilt automatically.
 
 Deploy this migration everywhere before deploying priority-using server code.
 No application readers or writers are introduced here. Roll back that code
@@ -24,10 +26,12 @@ migration after establishing that values are dispensable, renaming the column
 and observing it, and validating queries before staged index removal.
 """
 
+from collections.abc import Mapping
 from typing import Any
 
 import sqlalchemy as sa
 from alembic import op
+from sqlalchemy.engine.interfaces import ReflectedIndex
 
 revision: str = "0d7f9b3e6a21"
 down_revision: str | None = "4ba762d9ce13"
@@ -48,11 +52,91 @@ def _publish_schema_changes() -> None:
         bind.execute(sa.text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
 
 
-def _validate_index(columns: list[str | None], unique: bool, *, partial: bool = False) -> None:
-    actual = (columns, unique, partial)
-    expected = (_INDEX_COLUMNS, False, False)
+def _is_default_index_option(name: str, value: Any, *, dialect_name: str | None) -> bool:
+    if value is None or value is False:
+        return True
+    if isinstance(value, (dict, list, tuple)) and not value:
+        return True
+    if dialect_name == "cockroachdb" and name == "postgresql_using" and value == "prefix":
+        return True
+    if dialect_name == "cockroachdb" and name == "postgresql_ops":
+        return value == dict.fromkeys(_INDEX_COLUMNS)
+    return name.endswith("_using") and value == "btree"
+
+
+def _raise_index_definition_error(definition: Mapping[str, Any]) -> None:
+    details = ", ".join(f"{name}={value!r}" for name, value in definition.items())
+    raise RuntimeError(
+        f"{_INDEX} exists with {details}; expected columns {_INDEX_COLUMNS!r}, "
+        "unique=False, partial=False, access_method='btree', expressions=False, "
+        "include_columns=False, default sort direction and dialect options; "
+        "drop it and rerun the migration."
+    )
+
+
+def _validate_index(index: Mapping[str, Any], *, dialect_name: str | None) -> None:
+    dialect_options = index.get("dialect_options") or {}
+    has_nondefault_options = any(
+        not _is_default_index_option(name, value, dialect_name=dialect_name)
+        for name, value in dialect_options.items()
+    )
+    column_sorting = index.get("column_sorting") or {}
+    if dialect_name == "cockroachdb":
+        default_column_sorting = dict.fromkeys(_INDEX_COLUMNS, ("nulls_first",))
+        has_nondefault_options = has_nondefault_options or column_sorting not in (
+            {},
+            default_column_sorting,
+        )
+    else:
+        has_nondefault_options = has_nondefault_options or bool(column_sorting)
+    partial = any(
+        name.endswith("_where") and value is not None for name, value in dialect_options.items()
+    )
+    actual = (
+        index["column_names"],
+        bool(index["unique"]),
+        has_nondefault_options,
+        bool(index.get("include_columns")),
+    )
+    expected = (_INDEX_COLUMNS, False, False, False)
+    if actual != expected or partial:
+        _raise_index_definition_error(
+            {
+                "columns": index["column_names"],
+                "unique": bool(index["unique"]),
+                "partial": partial,
+                "dialect_options": dialect_options,
+                "column_sorting": column_sorting,
+                "include_columns": bool(index.get("include_columns")),
+            }
+        )
+
+
+def _validate_postgres_index(index: Mapping[str, Any]) -> None:
+    _validate_index(
+        {"column_names": list(index["columns"]), "unique": index["indisunique"]},
+        dialect_name="postgresql",
+    )
+    actual = (
+        index["access_method"],
+        bool(index["covers_all_rows"]),
+        bool(index["uses_plain_columns"]),
+        bool(index["has_only_key_columns"]),
+        all(option == 0 for option in index["indoption"]),
+    )
+    expected = ("btree", True, True, True, True)
     if actual != expected:
-        raise RuntimeError(f"{_INDEX} has definition {actual!r}; expected {expected!r}")
+        _raise_index_definition_error(
+            {
+                "columns": list(index["columns"]),
+                "unique": bool(index["indisunique"]),
+                "partial": not index["covers_all_rows"],
+                "access_method": index["access_method"],
+                "expressions": not index["uses_plain_columns"],
+                "include_columns": not index["has_only_key_columns"],
+                "indoption": list(index["indoption"]),
+            }
+        )
 
 
 def _postgres_index() -> dict[str, Any] | None:
@@ -61,16 +145,23 @@ def _postgres_index() -> dict[str, Any] | None:
         .execute(
             sa.text(
                 "SELECT i.indisvalid, n.nspname, i.indisunique, "
-                "i.indpred IS NOT NULL AS partial, "
+                "am.amname AS access_method, "
+                "i.indpred IS NULL AS covers_all_rows, "
+                "i.indexprs IS NULL AS uses_plain_columns, "
+                "i.indnkeyatts = i.indnatts AS has_only_key_columns, "
+                "i.indoption::int2[] AS indoption, "
                 "array_agg(a.attname ORDER BY k.ordinality) AS columns "
                 "FROM pg_index i "
                 "JOIN pg_class c ON c.oid = i.indexrelid "
                 "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "JOIN pg_am am ON am.oid = c.relam "
                 "JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(attnum, ordinality) "
                 "ON k.ordinality <= i.indnkeyatts "
                 "LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum "
                 "WHERE i.indrelid = to_regclass(:table) AND c.relname = :name "
-                "GROUP BY i.indisvalid, n.nspname, i.indisunique, i.indpred IS NOT NULL"
+                "GROUP BY i.indisvalid, n.nspname, i.indisunique, am.amname, "
+                "i.indpred IS NULL, i.indexprs IS NULL, i.indnkeyatts, i.indnatts, "
+                "i.indoption::int2[]"
             ),
             {"table": _TABLE, "name": _INDEX},
         )
@@ -78,6 +169,31 @@ def _postgres_index() -> dict[str, Any] | None:
         .one_or_none()
     )
     return dict(row) if row is not None else None
+
+
+def _index() -> ReflectedIndex | None:
+    bind = op.get_bind()
+    index = next(
+        (i for i in sa.inspect(bind).get_indexes(_TABLE) if i["name"] == _INDEX),
+        None,
+    )
+    if index is not None and bind.dialect.name in _SQLITE_FAMILY:
+        # SQLite's inspector omits sort direction.
+        index["column_sorting"] = {
+            row["name"]: ("desc",)
+            for row in bind.execute(sa.text(f"PRAGMA index_xinfo('{_INDEX}')")).mappings()
+            if row["key"] and row["desc"]
+        }
+    elif index is not None and bind.dialect.name == "mysql":
+        # MySQL's inspector also omits sort direction.
+        index["column_sorting"] = {
+            row["Column_name"]: ("desc",)
+            for row in bind.execute(
+                sa.text(f"SHOW INDEX FROM {_TABLE} WHERE Key_name = :name"), {"name": _INDEX}
+            ).mappings()
+            if row["Collation"] == "D"
+        }
+    return index
 
 
 def upgrade() -> None:
@@ -101,9 +217,7 @@ def upgrade() -> None:
         with op.get_context().autocommit_block():
             index = _postgres_index()
             if index is not None and index["indisvalid"]:
-                _validate_index(
-                    list(index["columns"]), index["indisunique"], partial=index["partial"]
-                )
+                _validate_postgres_index(index)
             if index is not None and not index["indisvalid"]:
                 op.drop_index(
                     _INDEX,
@@ -114,22 +228,12 @@ def upgrade() -> None:
             if index is None or not index["indisvalid"]:
                 op.create_index(_INDEX, _TABLE, _INDEX_COLUMNS, postgresql_concurrently=True)
     else:
-        index = next(
-            (i for i in sa.inspect(op.get_bind()).get_indexes(_TABLE) if i["name"] == _INDEX),
-            None,
-        )
+        index = _index()
         if index is None:
             op.create_index(_INDEX, _TABLE, _INDEX_COLUMNS)
             _publish_schema_changes()
         else:
-            _validate_index(
-                index["column_names"],
-                bool(index["unique"]),
-                partial=any(
-                    name.endswith("_where") and value is not None
-                    for name, value in (index.get("dialect_options") or {}).items()
-                ),
-            )
+            _validate_index(index, dialect_name=op.get_bind().dialect.name)
 
 
 def downgrade() -> None:
