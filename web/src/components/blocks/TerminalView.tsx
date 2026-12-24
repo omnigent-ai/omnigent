@@ -108,7 +108,7 @@ export const RECONNECT_BACKOFF_MS = [
   500, 1000, 2000, 4000, 8000, 15000,
   // Then hold at 30s for the rest of a ~5-minute budget, so a longer
   // outage still auto-recovers at a calm cadence instead of dead-ending.
-  30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000,
+  30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000,
 ] as const;
 
 /**
