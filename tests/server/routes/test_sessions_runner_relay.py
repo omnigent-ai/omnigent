@@ -5655,16 +5655,16 @@ _TURN_END_BUDGET_STEPS: list[_Step] = [
 ]
 
 
-# Measured on main (before the relay had an observer) for _TURN_END_BUDGET_STEPS,
-# with the same two pins as the test below.
-_MAIN_TURN_END_STATEMENTS = 37
+# Statement budget for a no-observer turn end over _TURN_END_BUDGET_STEPS, with the
+# same two pins as the test below.
+_TURN_END_STATEMENT_BUDGET = 37
 
 
 @pytest.mark.asyncio
 async def test_relay_turn_end_statement_budget(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """With the do-nothing default, a turn end runs main's statements, and an observer the same."""
+    """With no observer, a turn end runs its statement budget, and an observer the same."""
     # Pin the two things that otherwise move the count. An agent store left by an
     # earlier test turns on the relay's output-policy read, and a new wall-clock
     # second between create and append adds an updated_at write.
@@ -5688,6 +5688,6 @@ async def test_relay_turn_end_statement_budget(
     observer = RecordingObserver(watch_relay=True)
     observed = await turn_end_statements(observer)
 
-    assert len(default) == _MAIN_TURN_END_STATEMENTS, default
+    assert len(default) == _TURN_END_STATEMENT_BUDGET, default
     assert Counter(observed) == Counter(default)
     assert len(observer.relay_streams[0].turn_ends) == 1

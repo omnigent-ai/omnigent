@@ -987,6 +987,14 @@ class InProcessRoleSessions:
                 )
             raise
         # Reported once a failure can no longer release the role's binding.
-        for report in reports:
-            await activity_reporting.report_server_activity(report)
+        try:
+            for report in reports:
+                await activity_reporting.report_server_activity(report)
+        except asyncio.CancelledError:
+            if outcome is None or not outcome.bound:
+                # No one adopts a candidate whose start was cancelled, so it's archived.
+                await self._app.state.session_archive(
+                    self._request([]), request.user_id, session.id
+                )
+            raise
         return outcome or RoleSessionReply(session_id=session.id, joined=False)

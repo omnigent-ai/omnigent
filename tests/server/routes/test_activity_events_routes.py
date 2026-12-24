@@ -630,8 +630,8 @@ async def test_a_native_sub_agent_status_returns_to_its_parent_as_it_does_unobse
     assert reported.conversation.kind == "sub_agent"
 
 
-# Measured on main, before the status route reported anything, for each edge below.
-_MAIN_STATUS_STATEMENTS = {"failed": 26, "turn-completed": 26}
+# Statement budget for a no-observer status post, for each edge below.
+_STATUS_STATEMENT_BUDGET = {"failed": 26, "turn-completed": 26}
 
 
 @pytest.mark.parametrize(
@@ -643,14 +643,14 @@ _MAIN_STATUS_STATEMENTS = {"failed": 26, "turn-completed": 26}
         ),
     ],
 )
-async def test_a_status_runs_mains_statements_with_and_without_an_observer(
+async def test_a_status_runs_its_statement_budget_with_and_without_an_observer(
     app: FastAPI,
     client: httpx.AsyncClient,
     db_uri: str,
     request: pytest.FixtureRequest,
     edge: dict[str, Any],
 ) -> None:
-    """No observer: main's statements. An observer runs the same."""
+    """No observer: the statement budget. An observer runs the same."""
     assert getattr(app.state, "host_session_recoverer", None) is None
     assert not session_triggers.enabled()
     sessions = [await _session(client, _CODEX) for _ in range(3)]
@@ -667,6 +667,6 @@ async def test_a_status_runs_mains_statements_with_and_without_an_observer(
         assert (await _post(client, sessions[2], edge)).status_code == 202
         await _settle_live_state()
 
-    assert len(default) == _MAIN_STATUS_STATEMENTS[request.node.callspec.id], default
+    assert len(default) == _STATUS_STATEMENT_BUDGET[request.node.callspec.id], default
     assert Counter(observed) == Counter(default)
     assert len(observer.of(SessionStatusReported)) == 1

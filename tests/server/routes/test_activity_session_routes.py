@@ -26,6 +26,8 @@ from omnigent.db.utils import now_epoch
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.native._native_supersession import clear_replacement_create_body
+from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
+from omnigent.planes.http_client import HttpRoleSessions
 from omnigent.server import activity_reporting
 from omnigent.server.activity_reporting import (
     BundledSessionCreated,
@@ -44,6 +46,7 @@ from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.session_level_cap import FORWARDED_INPUTS_CLOSED_LABEL
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.session_journal_store import SessionJournalStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
@@ -70,6 +73,7 @@ from tests.server.routes.test_factory_identity_sessions import (
     ALICE,
     HEADERS,
     PROJECT_AGENT_ID,
+    _online_host,
     _project_with_identity,
     _start,
 )
@@ -572,6 +576,58 @@ async def test_a_sandbox_role_start_cancelled_by_its_report_keeps_its_session_bo
     assert session is not None and not session.archived
     lead = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, LEAD_IDENTITY_UUID)
     assert lead is not None and lead.active_session_id == reported.session_id
+
+
+@pytest.mark.parametrize(
+    ("form", "status"),
+    [("inprocess", _CANCELLED_REQUEST), ("http", 503)],
+    ids=["inprocess", "http"],
+)
+async def test_a_role_start_cancelled_by_its_report_archives_its_unbound_session(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, form: str, status: int
+) -> None:
+    # A connected host's role is bound only once its start adopts the session, so no one
+    # adopts the session of a start its observer cancelled. It's archived, and a retried
+    # start leaves the role on one live session. A session plane answers the cancel with
+    # 503, which its caller retries once.
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    if form == "http":
+        # The plane's answer reaches its caller, as from a server, and isn't raised.
+        plane = create_session_plane_app(app, auth=SharedTokenAuth("plane-token"))
+        app.state.role_sessions = HttpRoleSessions(
+            token="plane-token",
+            transport=httpx.ASGITransport(app=plane, raise_app_exceptions=False),
+        )
+    projects = SqlAlchemyProjectStore(db_uri)
+    project = projects.get(project_id, user_id=ALICE)
+    assert project is not None
+    config = {**project.config, "host_id": _online_host(app, monkeypatch)}
+    projects.update(project_id, config=config, user_id=ALICE)
+    before = all_session_ids(db_uri)
+    observer = _observe(_CancelledByReport(SessionCreated))
+
+    cancelled = await _start(client, project_id, identity_id)
+
+    assert cancelled.status_code == status, cancelled.text
+    reported = observer.of(SessionCreated)
+    assert len(reported) == (2 if form == "http" else 1)
+    store = SqlAlchemyConversationStore(db_uri)
+    candidates = [store.get_conversation(created.session_id) for created in reported]
+    assert all(candidate is not None and candidate.archived for candidate in candidates)
+    _observe(RecordingObserver())
+
+    retried = await _start(client, project_id, identity_id)
+
+    assert retried.status_code == 200, retried.text
+    session_id = retried.json()["session_id"]
+    made = {sid: store.get_conversation(sid) for sid in all_session_ids(db_uri) - before}
+    assert {sid for sid, session in made.items() if session and not session.archived} == {
+        session_id
+    }
+    role = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
+    assert role is not None and role.active_session_id == session_id
 
 
 @pytest.mark.parametrize("factory_app", [True], indirect=True)
