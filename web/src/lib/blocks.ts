@@ -278,6 +278,7 @@ export interface ToolResultBlock {
   agentName: string;
   output: string;
   cancelled?: boolean;
+  outputTruncated?: boolean;
 }
 
 /** A provider-native tool output (web_search, mcp, etc.). */

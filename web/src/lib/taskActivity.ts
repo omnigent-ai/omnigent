@@ -158,7 +158,7 @@ export function taskMarkerTarget(item: StepProgress): string | null {
 }
 
 // The journal writes whose accepted calls the chat marks: a task's status, or the plan.
-const MARKED_JOURNAL_WRITES: ReadonlySet<string> = new Set([
+export const MARKED_JOURNAL_WRITES: ReadonlySet<string> = new Set([
   "sys_journal_write_status",
   "sys_journal_write_plan",
 ]);

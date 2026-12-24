@@ -98,6 +98,7 @@ export type RenderItem =
       explicitlyCancelled?: boolean;
       startedAt: number | null;
       duration: number | undefined;
+      truncatedOutputItemId?: string;
     }
   | {
       kind: "native_tool";
@@ -2092,6 +2093,9 @@ function toolItem(
     startedAt,
     duration,
     ...(result?.cancelled === true ? { explicitlyCancelled: true } : {}),
+    ...(result?.outputTruncated === true && result.ctx.itemId
+      ? { truncatedOutputItemId: result.ctx.itemId }
+      : {}),
   };
 }
 
