@@ -186,12 +186,12 @@ def test_board_only_socket_pushes_changes_when_enabled(
     ) as socket:
         with recorded_statements(db_uri) as statements:
             socket.send_json({"type": "watch", "session_ids": [], "tickets": [], "board": True})
+            assert receive_json_before(socket, time.monotonic() + 15)["type"] == "snapshot"
             assert receive_json_before(socket, time.monotonic() + 15) == {
                 "type": "board_subscribed",
                 "project_id": project,
                 "active": enabled,
             }
-            assert receive_json_before(socket, time.monotonic() + 15)["type"] == "snapshot"
             if not enabled:
                 for _ in range(2):
                     assert (
@@ -272,12 +272,12 @@ def test_board_push_coalesces_and_stops_on_access_or_flag_changes(
         f"/v1/projects/{project}/factory/updates", headers=AS_BOB
     ) as socket:
         socket.send_json({"type": "watch", "session_ids": [], "board": True})
+        assert receive_json_before(socket, time.monotonic() + 15)["type"] == "snapshot"
         assert receive_json_before(socket, time.monotonic() + 15) == {
             "type": "board_subscribed",
             "project_id": project,
             "active": True,
         }
-        assert receive_json_before(socket, time.monotonic() + 15)["type"] == "snapshot"
         ids = [ticket, *[uuid.uuid4().hex for _ in range(50 if kind == "overflow" else 2)]]
         if kind == "disable":
             app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: "factory"})
@@ -298,10 +298,11 @@ def test_board_push_coalesces_and_stops_on_access_or_flag_changes(
                         project, [ticket], ticket_stages={ticket: stage}
                     )
                 return
-            for changed in ids:
-                app.state.factory.ticket_activity_hinted(
-                    project, [changed], ticket_stages={changed: "open"}
-                )
+            if kind != "delete":
+                for changed in ids:
+                    app.state.factory.ticket_activity_hinted(
+                        project, [changed], ticket_stages={changed: "open"}
+                    )
             if kind == "project":
                 app.state.factory.ticket_activity_hinted(project)
             elif kind == "legacy":
@@ -327,14 +328,18 @@ def test_board_push_coalesces_and_stops_on_access_or_flag_changes(
                 "project_id": project,
                 **(
                     {"ticket_ids": None}
-                    if kind in {"overflow", "project", "legacy", "delete", "conflicting_stages"}
+                    if kind in {"overflow", "project", "legacy", "conflicting_stages"}
                     else {
                         "tickets": [
                             {
                                 "id": changed,
-                                "stage_id": "done" if kind == "same_stage" else "open",
+                                "stage_id": {"delete": None, "same_stage": "done"}.get(
+                                    kind, "open"
+                                ),
                             }
-                            for changed in sorted([ticket] if kind == "same_stage" else ids)
+                            for changed in sorted(
+                                [ticket] if kind in {"same_stage", "delete"} else ids
+                            )
                         ]
                     }
                 ),
@@ -755,13 +760,13 @@ def test_project_socket_checks_access_on_watch(
                 **({"board": True} if combined else {}),
             }
         )
+        assert socket.receive_json() == {"type": "snapshot", "items": []}
         if combined:
             assert socket.receive_json() == {
                 "type": "board_subscribed",
                 "project_id": project,
                 "active": access == "shared" and disable_at is None,
             }
-        assert socket.receive_json() == {"type": "snapshot", "items": []}
         deadline = time.monotonic() + 5
         frame = receive_json_before(socket, deadline)
         if access == "shared":

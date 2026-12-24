@@ -1246,6 +1246,9 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                         if tickets.settings_subscribed()
                         else await board.watch(message, authorizations)
                     )
+                    # Acknowledge the watch first, then the board subscription so a handoff's
+                    # reset cannot clear the board acknowledgement.
+                    await send({"type": "snapshot", "items": []})
                     if "board" in message:
                         await send(
                             {
@@ -1254,8 +1257,6 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                                 "active": board_active,
                             }
                         )
-                    # Acknowledge the watch before its ticket watermarks, as on the session socket.
-                    await send({"type": "snapshot", "items": []})
                     if not ignore_tickets and tickets.watch(message):
                         await emit(snapshot=True, authorizations=authorizations)
                         rescan_reset.set()
