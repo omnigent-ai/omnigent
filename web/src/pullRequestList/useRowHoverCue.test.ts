@@ -3,7 +3,7 @@
 import { renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { ROW_HOVER_CUE_MS, useRowHoverPointer } from "./useRowHoverCue";
+import { useRowHoverHandlers } from "./useRowHoverCue";
 
 const URL = "https://github.com/example-org/example-repo/pull/7";
 
@@ -19,17 +19,17 @@ function over(url: string | null) {
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
 
-describe("useRowHoverPointer", () => {
+describe("useRowHoverHandlers", () => {
   it("asks for a row the pointer rests on for 300 ms, once", () => {
     const hoverRow = vi.fn();
-    const { result } = renderHook(() => useRowHoverPointer(hoverRow));
+    const { result } = renderHook(() => useRowHoverHandlers(hoverRow));
 
     result.current!.onPointerOver(over(URL));
-    vi.advanceTimersByTime(ROW_HOVER_CUE_MS - 1);
+    vi.advanceTimersByTime(299);
     expect(hoverRow).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1);
     result.current!.onPointerOver(over(URL));
-    vi.advanceTimersByTime(ROW_HOVER_CUE_MS);
+    vi.advanceTimersByTime(300);
 
     expect(hoverRow).toHaveBeenCalledTimes(1);
     expect(hoverRow).toHaveBeenCalledWith(URL);
@@ -37,33 +37,33 @@ describe("useRowHoverPointer", () => {
 
   it("asks for nothing for a pointer that passes over a row, or a touch", () => {
     const hoverRow = vi.fn();
-    const { result } = renderHook(() => useRowHoverPointer(hoverRow));
+    const { result } = renderHook(() => useRowHoverHandlers(hoverRow));
 
     result.current!.onPointerOver(over(URL));
-    vi.advanceTimersByTime(ROW_HOVER_CUE_MS / 2);
+    vi.advanceTimersByTime(150);
     result.current!.onPointerLeave();
     result.current!.onPointerOver({ ...over(URL), pointerType: "touch" });
-    vi.advanceTimersByTime(ROW_HOVER_CUE_MS);
+    vi.advanceTimersByTime(300);
 
     expect(hoverRow).not.toHaveBeenCalled();
   });
 
   it("keeps the rest across renders", () => {
     const hoverRow = vi.fn();
-    const { result, rerender } = renderHook(() => useRowHoverPointer(hoverRow));
+    const { result, rerender } = renderHook(() => useRowHoverHandlers(hoverRow));
 
     result.current!.onPointerOver(over(URL));
     rerender();
     result.current!.onPointerOver(over(URL));
-    vi.advanceTimersByTime(ROW_HOVER_CUE_MS);
+    vi.advanceTimersByTime(300);
 
     expect(hoverRow).toHaveBeenCalledTimes(1);
   });
 });
 
-describe("useRowHoverPointer, with the catalog off or the list inactive", () => {
+describe("useRowHoverHandlers, with the catalog off or the list inactive", () => {
   it("gives no handlers, so a list attaches nothing", () => {
-    const { result } = renderHook(() => useRowHoverPointer(null));
+    const { result } = renderHook(() => useRowHoverHandlers(null));
 
     expect(result.current).toBeUndefined();
     expect(vi.getTimerCount()).toBe(0);
@@ -71,13 +71,13 @@ describe("useRowHoverPointer, with the catalog off or the list inactive", () => 
 
   it("ends a rest under its delay when the catalog turns off or the list goes inactive", () => {
     const hoverRow = vi.fn();
-    const { result, rerender } = renderHook(({ cue }) => useRowHoverPointer(cue), {
+    const { result, rerender } = renderHook(({ cue }) => useRowHoverHandlers(cue), {
       initialProps: { cue: hoverRow as ((url: string) => void) | null },
     });
     result.current!.onPointerOver(over(URL));
 
     rerender({ cue: null });
-    vi.advanceTimersByTime(ROW_HOVER_CUE_MS);
+    vi.advanceTimersByTime(300);
 
     expect(hoverRow).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);

@@ -39,19 +39,29 @@ export function useRowHoverCue(hoverRow: ((url: string) => void) | null): RowRea
   return rests;
 }
 
-/** What a list spreads on the element holding its rows: hover handlers, or none while off. */
-export interface RowHoverPointer {
+/** What a list spreads on the element holding its rows: rest handlers, or none while off. */
+export interface RowHoverHandlers {
   onPointerOver: (event: { pointerType: string; target: EventTarget }) => void;
   onPointerLeave: () => void;
+  /** Delegated focus: focus inside a row rests the keyboard there. */
+  onFocus: (event: { target: EventTarget }) => void;
+  /** Focus leaving the list ends the keyboard's rest. */
+  onBlur: (event: { currentTarget: EventTarget; relatedTarget: EventTarget | null }) => void;
+}
+
+/** The row, carrying `data-pull-request-row`, that holds `target`; null outside a row. */
+function rowUrlOf(target: EventTarget): string | null {
+  const row = (target as Element).closest?.("[data-pull-request-row]");
+  return row?.getAttribute("data-pull-request-row") ?? null;
 }
 
 /**
- * Pointer handlers that hover the rows, carrying `data-pull-request-row`, of a list; undefined
- * where `hoverRow` is null, so a list with the catalog off attaches nothing.
+ * Pointer and focus handlers that hover the rows of a list; undefined where `hoverRow` is
+ * null, so a list with the catalog off attaches nothing.
  */
-export function useRowHoverPointer(
+export function useRowHoverHandlers(
   hoverRow: ((url: string) => void) | null,
-): RowHoverPointer | undefined {
+): RowHoverHandlers | undefined {
   const rests = useRowHoverCue(hoverRow);
   return useMemo(() => {
     if (!rests) return undefined;
@@ -59,8 +69,7 @@ export function useRowHoverPointer(
     return {
       onPointerOver: (event) => {
         if (event.pointerType === "touch") return;
-        const row = (event.target as Element).closest?.("[data-pull-request-row]");
-        const url = row?.getAttribute("data-pull-request-row") ?? null;
+        const url = rowUrlOf(event.target);
         if (url === resting) return;
         if (resting) rests.pointerLeave(resting);
         resting = url;
@@ -69,6 +78,11 @@ export function useRowHoverPointer(
       onPointerLeave: () => {
         if (resting) rests.pointerLeave(resting);
         resting = null;
+      },
+      onFocus: (event) => rests.focus(rowUrlOf(event.target)),
+      onBlur: (event) => {
+        const list = event.currentTarget as Node;
+        if (!list.contains(event.relatedTarget as Node | null)) rests.focus(null);
       },
     };
   }, [rests]);

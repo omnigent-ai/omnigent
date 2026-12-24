@@ -84,7 +84,7 @@ import {
 } from "./PullRequestListRows";
 
 import { SandboxResumeNotice } from "@/components/SandboxResumeNotice";
-import { useRowHoverPointer } from "@/pullRequestList/useRowHoverCue";
+import { useRowHoverHandlers } from "@/pullRequestList/useRowHoverCue";
 
 const NO_COMMANDS: PaletteCommand[] = [];
 
@@ -108,7 +108,7 @@ export function PullRequestList(listProps: PullRequestListProps) {
     hoverRow,
   } = usePullRequestListEntries(listProps);
   // A rest on a row asks the catalog to read it, where the catalog keeps it.
-  const hoverPointer = useRowHoverPointer(hoverRow);
+  const hoverHandlers = useRowHoverHandlers(hoverRow);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<PullRequestListFilter>("all");
   const [display, setDisplayState] = useState(readPullRequestListDisplay);
@@ -359,7 +359,7 @@ export function PullRequestList(listProps: PullRequestListProps) {
         )}
         <div
           ref={scrollRef}
-          {...hoverPointer}
+          {...hoverHandlers}
           data-pull-request-layout={layout.kind}
           className={cn(
             "min-h-0 flex-1 overflow-y-auto",

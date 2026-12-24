@@ -8,7 +8,6 @@ import type { PullRequestChecks } from "@/newPullRequestPage/hooks/usePullReques
 import type { PullRequestListRow } from "./pullRequestListModel";
 import type { PullRequestListEntry } from "./PullRequestListRows";
 import type { PullRequestListEntries } from "./usePullRequestListEntries";
-import { ROW_HOVER_CUE_MS } from "@/pullRequestList/useRowHoverCue";
 
 const URL = "https://github.com/acme/app/pull/1";
 const NO_CHECKS: PullRequestChecks = { passing: 0, failing: 0, pending: 0, total: 0, runs: [] };
@@ -122,11 +121,35 @@ describe("the sidebar's pull request list", () => {
     const rowElement = renderList();
 
     fireEvent.pointerOver(rowElement, { pointerType: "mouse" });
-    act(() => vi.advanceTimersByTime(ROW_HOVER_CUE_MS - 1));
+    act(() => vi.advanceTimersByTime(299));
     expect(hoverRow).not.toHaveBeenCalled();
     act(() => vi.advanceTimersByTime(1));
 
     expect(hoverRow).toHaveBeenCalledWith(URL);
+  });
+
+  it("asks for the row whose control the keyboard rests on for 300 ms, and not once focus leaves first", () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const hoverRow = vi.fn();
+    fixture.hoverRow = hoverRow;
+    const rowElement = renderList();
+    const control = rowElement.querySelector<HTMLElement>("button")!;
+    const outside = document.createElement("button");
+    document.body.append(outside);
+
+    // Focus leaves the list before the rest's 300 ms: nothing.
+    act(() => control.focus());
+    act(() => vi.advanceTimersByTime(100));
+    act(() => outside.focus());
+    act(() => vi.advanceTimersByTime(1000));
+    expect(hoverRow).not.toHaveBeenCalled();
+
+    act(() => control.focus());
+    act(() => vi.advanceTimersByTime(299));
+    expect(hoverRow).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(1));
+    expect(hoverRow).toHaveBeenCalledWith(URL);
+    outside.remove();
   });
 
   it("attaches no hover handler where the catalog doesn't serve the list", () => {
@@ -135,5 +158,7 @@ describe("the sidebar's pull request list", () => {
     const props = hoverProps(rowElement);
     expect(props.onPointerOver).toBeUndefined();
     expect(props.onPointerLeave).toBeUndefined();
+    expect(props.onFocus).toBeUndefined();
+    expect(props.onBlur).toBeUndefined();
   });
 });

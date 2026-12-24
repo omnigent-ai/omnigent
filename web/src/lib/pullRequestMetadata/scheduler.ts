@@ -589,7 +589,8 @@ export class PullRequestMetadataScheduler {
    * @returns When to try again where the reader's minute is spent; else null.
    */
   private async startHoverCall(key: string, states: TargetState[]): Promise<number | null> {
-    if (this.inFlight.has(key)) return null;
+    // The reader's call out, or being reserved, may finish without asking for hovers again.
+    if (this.inFlight.has(key)) return roundDue(this.now() + DUE_STEP_MS);
     this.inFlight.add(key);
     if (!(await this.reserve(key))) {
       this.unclaim(key);
@@ -944,7 +945,8 @@ export class PullRequestMetadataScheduler {
     key: string,
     list: { state: TargetState; mode: Mode; priority: number }[],
   ): Promise<number | null> {
-    if (this.inFlight.has(key)) return null;
+    // A hover's reservation may be refused without passing again: look again soon.
+    if (this.inFlight.has(key)) return roundDue(this.now() + DUE_STEP_MS);
     list.sort((left, right) => right.priority - left.priority);
     const mode = list[0].mode;
     const batch = list
@@ -1030,6 +1032,8 @@ export class PullRequestMetadataScheduler {
       const need = this.strongestNeed(state, now);
       if (mode === "revalidate") {
         const entry = this.client.lookup(sessionId, githubHost, state.target.url);
+        // A hover never moves the schedule's clock: pin it where it stood before the hover.
+        if (entry && hover) state.askedAt ??= Math.min(newestReadStamp(entry), state.trackedAt);
         if (entry) {
           const { init, sent: validators } = this.validators(state, entry, now, hover);
           call.validators[state.target.url] = init;
@@ -1068,10 +1072,11 @@ export class PullRequestMetadataScheduler {
     }
     this.inFlight.delete(key);
     if (!this.closed && !failed)
-      this.recordAnswer(mode, sessionId, githubHost, answer, batch, sent, sentAt);
+      this.recordAnswer(mode, sessionId, githubHost, answer, batch, sent, sentAt, hover);
     for (const state of batch) {
       state.inFlight = false;
-      if (failed) state.askedAt = this.now();
+      // A hover's attempt paces only hovers, never the schedule.
+      if (failed && !hover) state.askedAt = this.now();
       if (failed && mode === "cold_fill") state.coldTriedAt = this.now();
       if (state.refresh) {
         state.refresh = false;
@@ -1094,6 +1099,7 @@ export class PullRequestMetadataScheduler {
     batch: TargetState[],
     sent: Map<string, SentValidators>,
     sentAt: number,
+    hover = false,
   ): void {
     const stamp = answerStamp(answer);
     const rows = answerRows(answer, mode);
@@ -1134,7 +1140,8 @@ export class PullRequestMetadataScheduler {
         );
         outcome = recorded.outcome;
         // A deferred or failed CI read never stands for unchanged: the next one asks again.
-        if (outcome === "recorded") state.ciOwed = recorded.ciOwed;
+        // A hover asks no CI, so its answer leaves what the schedule owes.
+        if (outcome === "recorded" && !hover) state.ciOwed = recorded.ciOwed;
         const after = this.client.lookup(sessionId, githubHost, state.target.url)?.data;
         if (
           after?.updatedAt !== before?.updatedAt ||
@@ -1155,7 +1162,8 @@ export class PullRequestMetadataScheduler {
       // What a hover's cooldown counts from: an answer recorded, never a failed attempt.
       if (outcome === "recorded" || outcome === "missing") state.recordedAt = this.now();
       if (outcome === "deferred") continue;
-      state.askedAt = this.now();
+      // The schedule confirms from its own reads: a hover's answer doesn't move it.
+      if (!hover) state.askedAt = this.now();
       if (mode === "cold_fill") state.coldTriedAt = this.now();
     }
     this.notePacing(githubHost, mode, answer, rows);

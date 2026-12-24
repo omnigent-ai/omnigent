@@ -14,7 +14,6 @@ import type { AutomaticReadPacers } from "@/lib/githubAutomaticReads";
 import { DUE_STEP_MS, IDLE_AFTER_MS } from "./pacing";
 import {
   COALESCE_MS,
-  HOVER_COALESCE_MS,
   PullRequestMetadataScheduler,
   type ActivitySource,
   type Target,
@@ -1806,14 +1805,19 @@ describe("the user's hovers, read by the tab they happen in", () => {
   const revalidations = (transport: FakeTransport) =>
     transport.calls.filter(({ call }) => call.revalidate);
   /** Let a hover's second of coalescing pass, and what it sends settle. */
-  const hoverSettles = () => advance(HOVER_COALESCE_MS + DUE_STEP_MS, 500);
+  const hoverSettles = () => advance(1000 + DUE_STEP_MS, 500);
 
   it("reads a hovered row within a second with REST alone, and not again within a minute", async () => {
     const { transport, scheduler } = await shownRow();
     await advance(2 * 60_000);
 
     scheduler.hover([TARGET]);
-    await hoverSettles();
+    // Hovers within a second go together: nothing before the second is up, then the read.
+    await vi.advanceTimersByTimeAsync(999);
+    await flush();
+    expect(revalidations(transport)).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    await flush();
     expect(revalidations(transport)).toHaveLength(1);
     // A conditional REST read that asks no CI: no GraphQL.
     expect(revalidations(transport)[0].call.validators[URL]?.readCi).toBe(false);
@@ -1864,6 +1868,62 @@ describe("the user's hovers, read by the tab they happen in", () => {
     expect(hovers.length).toBeLessThanOrEqual(2);
     expect(hovers.flatMap(({ call }) => call.prUrls).sort()).toEqual([...urls].sort());
   });
+
+  it("sends thirty rows hovered at once as 25 and then the other 5", async () => {
+    const urls = Array.from({ length: 30 }, (_, index) => urlOf(index + 1));
+    const { transport, scheduler } = await shownRow({ urls });
+    await advance(2 * 60_000);
+
+    scheduler.hover(urls.map((url) => ({ ...TARGET, url })));
+    await advance(5_000, 500);
+
+    expect(revalidations(transport).map(({ call }) => call.prUrls.length)).toEqual([25, 5]);
+  });
+
+  it.each([
+    ["is answered", () => ({ unchanged: true })],
+    [
+      "fails",
+      () => {
+        throw new Error("the host went away");
+      },
+    ],
+  ])(
+    "leaves pending CI's next read where it was when a hover just before it %s",
+    async (_name, hoverAnswer) => {
+      const start = Date.now();
+      const transport = new FakeTransport();
+      const reads: { minute: number; readCi: boolean }[] = [];
+      transport.answer = (call) => {
+        if (!call.revalidate) return transport.coldFill(call, Date.now(), { ci: "pending" });
+        const readCi = call.validators[URL]?.readCi === true;
+        reads.push({ minute: (Date.now() - start) / 60_000, readCi });
+        if (!readCi) {
+          const answer = hoverAnswer();
+          return revalidation(call, Date.now(), () => answer);
+        }
+        return revalidation(
+          call,
+          Date.now(),
+          () => ({ unchanged: true }),
+          () => ({ read_at: Date.now(), state: "pending" }),
+        );
+      };
+      const { scheduler } = await tab({ transport });
+      scheduler.want(TARGET, VISIBLE);
+      await settle();
+
+      // Pending CI is next read 3 minutes after the cold fill; hover 10 s before that.
+      await advance(3 * 60_000 - 10_000);
+      scheduler.hover([TARGET]);
+      await advance(10_000 + 2 * DUE_STEP_MS, 500);
+
+      expect(reads.map(({ readCi }) => readCi)).toEqual([false, true]);
+      // The schedule's read still comes at 3 minutes, within a due step.
+      expect(reads[1].minute).toBeGreaterThanOrEqual(3);
+      expect(reads[1].minute).toBeLessThan(3 + (2 * DUE_STEP_MS) / 60_000);
+    },
+  );
 
   it("holds a hover through the unfocused pause, and reads it once the pause ends", async () => {
     const { transport, scheduler, setPaused } = await shownRow();
@@ -1988,6 +2048,93 @@ describe("the user's hovers, read by the tab they happen in", () => {
     await hoverSettles();
 
     expect(revalidations(transport).length).toBeGreaterThanOrEqual(1);
+    expect(most).toBe(1);
+  });
+
+  it("leaves CI the schedule still owes owed, though the hover's answer has none", async () => {
+    const READER = {
+      sessionId: SESSION,
+      hostId: "host-1",
+      githubHost: GITHUB,
+      login: "active-user",
+    };
+    const transport = new FakeTransport();
+    transport.answer = (call, index) =>
+      revalidation(
+        call,
+        Date.now(),
+        () => ({ unchanged: true }),
+        // The first confirmation's CI read is held back, so CI stays owed.
+        index === 0 ? () => ({ reason: "asked", deferred: true }) : undefined,
+      );
+    const { scheduler, client } = await tab({ transport });
+    client.recordRead(READER, URL, {
+      readAt: 500,
+      data: {
+        title: "Seeded",
+        state: "OPEN",
+        isDraft: false,
+        headSha: HEAD,
+        baseRef: "main",
+        ci: { rollup: "passing", headSha: HEAD, source: "graphql" },
+        updatedAt: Date.now(),
+      },
+      fields: ["title", "state", "refs", "ci", "updatedAt"],
+    });
+    scheduler.want(TARGET, VISIBLE);
+    await settle();
+    await advance(2 * 60_000);
+    scheduler.hover([TARGET]);
+    await hoverSettles();
+    await advance(CONFIRM_MS);
+
+    const asks = transport.calls.map(({ call }) => call.validators[URL].readCi);
+    // The schedule's read, held back; the hover's, asking none; the schedule's, asking again.
+    expect(asks.slice(0, 3)).toEqual([true, false, true]);
+  });
+
+  it("starts no scheduled call while a hover's reservation for the reader is out", async () => {
+    let active = 0;
+    let most = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const urls = [URL, urlOf(2)];
+    const { transport, scheduler } = await shownRow({
+      urls,
+      answer: async (call) => {
+        active += 1;
+        most = Math.max(most, active);
+        await gate;
+        active -= 1;
+        return revalidation(call, Date.now(), () => ({ unchanged: true }));
+      },
+    });
+    await advance(CONFIRM_MS - 30_000);
+    // The hover's reservation is slow to answer, and the 15-minute confirmation falls due.
+    let reserved!: (allowed: boolean) => void;
+    vi.spyOn(
+      scheduler as unknown as { reserve: () => Promise<boolean> },
+      "reserve",
+    ).mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          reserved = resolve;
+        }),
+    );
+    scheduler.hover([{ ...TARGET, url: urlOf(2) }]);
+    await advance(30_000 + 2 * DUE_STEP_MS, 500);
+    expect(revalidations(transport)).toHaveLength(0);
+
+    reserved(true);
+    await advance(DUE_STEP_MS, 500);
+    // The hover's call went; the schedule's waits for it.
+    expect(revalidations(transport).map(({ call }) => call.prUrls)).toEqual([[urlOf(2)]]);
+    release();
+    await advance(2 * DUE_STEP_MS, 500);
+
+    expect(revalidations(transport).length).toBeGreaterThanOrEqual(2);
     expect(most).toBe(1);
   });
 

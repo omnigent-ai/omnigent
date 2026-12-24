@@ -1,5 +1,4 @@
 import { listRemovalOf } from "./subAgentRemoval";
-import { ROW_HOVER_CUE_MS } from "./useRowHoverCue";
 import { createRef } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type * as ReactVirtual from "@tanstack/react-virtual";
@@ -1578,7 +1577,7 @@ describe("PullRequestListPage", () => {
       renderList();
 
       fireEvent.pointerOver(rowNamed("Change 1"), { pointerType: "mouse" });
-      act(() => vi.advanceTimersByTime(ROW_HOVER_CUE_MS - 1));
+      act(() => vi.advanceTimersByTime(299));
       expect(hoverRow).not.toHaveBeenCalled();
       act(() => vi.advanceTimersByTime(1));
 
@@ -1599,7 +1598,7 @@ describe("PullRequestListPage", () => {
       expect(hoverRow).not.toHaveBeenCalled();
 
       act(() => grid.focus());
-      act(() => vi.advanceTimersByTime(ROW_HOVER_CUE_MS));
+      act(() => vi.advanceTimersByTime(300));
       expect(hoverRow).toHaveBeenCalledWith("https://github.com/acme/app/pull/1");
     });
 
@@ -1611,7 +1610,7 @@ describe("PullRequestListPage", () => {
       fireEvent.pointerOver(rowNamed("Change 1"), { pointerType: "mouse" });
 
       // No rest's 300 ms timer: nothing tracks rests at all.
-      expect(timers.mock.calls.some(([, ms]) => ms === ROW_HOVER_CUE_MS)).toBe(false);
+      expect(timers.mock.calls.some(([, ms]) => ms === 300)).toBe(false);
       timers.mockRestore();
     });
   });
