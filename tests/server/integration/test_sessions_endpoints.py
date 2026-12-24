@@ -5366,6 +5366,28 @@ async def test_list_session_items_returns_items(
     assert all(isinstance(i.get("created_at"), int) and i["created_at"] > 0 for i in items)
 
 
+@pytest.mark.parametrize("path", ["/v1/sessions", "/v1/sessions/{id}", "/v1/sessions/{id}/items"])
+async def test_session_reads_gzip_large_bodies(
+    client: httpx.AsyncClient,
+    path: str,
+) -> None:
+    """The session list, snapshot and items page are gzipped for clients that accept it."""
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"], initial_message="x" * 4096)
+    await _wait_for_idle(client, session["id"])
+
+    resp = await client.get(path.format(id=session["id"]), headers={"Accept-Encoding": "gzip"})
+    assert resp.status_code == 200
+    assert resp.headers["content-encoding"] == "gzip"
+    assert resp.json()
+
+    plain = await client.get(
+        path.format(id=session["id"]), headers={"Accept-Encoding": "identity"}
+    )
+    assert "content-encoding" not in plain.headers
+    assert plain.json() == resp.json()
+
+
 async def test_list_session_items_pagination(
     client: httpx.AsyncClient,
 ) -> None:

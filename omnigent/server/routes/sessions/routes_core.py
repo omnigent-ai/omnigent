@@ -183,6 +183,7 @@ from omnigent.server.routes._errors import (
     agent_removed,
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
+from omnigent.server.routes._gzip_route import GZipFileContentRoute
 from omnigent.server.routes._host_launch import _deployment_is_sharded, routed_slice_key
 from omnigent.server.routes._mac_chrome_input import (
     foreign_child_labels,
@@ -3598,7 +3599,9 @@ def register_core_routes(
 
     # ── GET /sessions/{session_id} ───────────────────────────────
 
-    @router.get(
+    session_get_router = APIRouter(route_class=GZipFileContentRoute)
+
+    @session_get_router.get(
         "/sessions/{session_id}",
         # See create_session for the response_model=None rationale. We keep
         # response_model=None (no response re-validation/serialization) but
@@ -3710,6 +3713,8 @@ def register_core_routes(
             )
         return snapshot
 
+    router.include_router(session_get_router)
+
     @router.get(
         "/sessions/{session_id}/labels",
         response_model=SessionLabelsResponse,
@@ -3806,7 +3811,9 @@ def register_core_routes(
             harnesses_by_id,
         )
 
-    @router.get(
+    session_list_router = APIRouter(route_class=GZipFileContentRoute)
+
+    @session_list_router.get(
         "/sessions",
         response_model=None,
         responses={200: {"model": SessionList}, **STALE_CURSOR_RESPONSE},
@@ -4158,6 +4165,8 @@ def register_core_routes(
         ).model_dump()
         result["page_boundary"] = reads.page_boundary
         return JSONResponse(content=result)
+
+    router.include_router(session_list_router)
 
     def _comments_fingerprints_sync(
         conv_ids: list[str],

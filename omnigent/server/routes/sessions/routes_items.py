@@ -56,6 +56,7 @@ from omnigent.server.routes._errors import (
     STALE_CURSOR_RESPONSE,
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
+from omnigent.server.routes._gzip_route import GZipFileContentRoute
 from omnigent.server.routes._json_response import json_model_response
 from omnigent.server.routes._sessions.common import (
     _session_status_cache,
@@ -193,7 +194,9 @@ def register_items_routes(
             may_settle=lambda _conv: True,
         )
 
-    @router.get(
+    items_page_router = APIRouter(route_class=GZipFileContentRoute)
+
+    @items_page_router.get(
         "/sessions/{session_id}/items",
         response_model=None,
         responses={200: {"model": SessionItemList}, **STALE_CURSOR_RESPONSE},
@@ -290,6 +293,8 @@ def register_items_routes(
             content=_ITEM_PAGE_ADAPTER.dump_json(payload, by_alias=True),
             media_type="application/json",
         )
+
+    router.include_router(items_page_router)
 
     # ── GET /sessions/{session_id}/agent_costs ───────────────────
 
