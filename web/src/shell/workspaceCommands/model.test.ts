@@ -43,7 +43,6 @@ import {
   workspaceShowCommands,
   NO_TABS_REASON,
   SEARCH_TABS_LABEL,
-  type WorkspaceTabListFacts,
 } from "./model";
 import { LAST_NEW_TAB_REASON } from "../workspaceTabs/workspaceTabsStore";
 
@@ -386,26 +385,9 @@ describe("workspaceTabActionCommands", () => {
     }
   });
 
-  it("says a full sidebar is why Reopen can't bring a tab back", () => {
-    const reopen = (overrides: Partial<WorkspaceTabListFacts>) =>
-      workspaceTabActionCommands({
-        canReopen: false,
-        selectedIndex: 0,
-        tabCount: 1,
-        ...overrides,
-      }).find((command) => command.action === "reopen")?.availability;
-    expect(reopen({})).toEqual(unavailableBecause(NO_CLOSED_TAB_REASON));
-    expect(reopen({ reopenRefusal: FULL_STRIP_REOPEN_REASON })).toEqual(
-      unavailableBecause(FULL_STRIP_REOPEN_REASON),
-    );
-  });
-
   it("explains each unavailable action while the sidebar is open", () => {
-    const commands = workspaceTabActionCommands({
-      canReopen: false,
-      selectedIndex: 0,
-      tabCount: 1,
-    });
+    const listFacts = { canReopen: false, selectedIndex: 0, tabCount: 1 };
+    const commands = workspaceTabActionCommands(listFacts);
     expect(commands.map((command) => command.availability)).toEqual([
       AVAILABLE,
       AVAILABLE,
@@ -420,6 +402,14 @@ describe("workspaceTabActionCommands", () => {
       // Move out of sidebar
       AVAILABLE,
     ]);
+    // A full sidebar, not an empty closed list, is why Reopen can't.
+    const full = workspaceTabActionCommands({
+      ...listFacts,
+      reopenRefusal: FULL_STRIP_REOPEN_REASON,
+    });
+    expect(full.find((command) => command.action === "reopen")?.availability).toEqual(
+      unavailableBecause(FULL_STRIP_REOPEN_REASON),
+    );
   });
 
   it("offers Switch app on the selected tab unless it's refused, and names the tab in ⌘K", () => {
