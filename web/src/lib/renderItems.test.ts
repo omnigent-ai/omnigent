@@ -2000,6 +2000,35 @@ describe("buildBubbles — tool joining", () => {
     expect(t.duration).toBeUndefined();
   });
 
+  it("marks an explicitly cancelled result even with output and no cancelled turn", () => {
+    const blocks: AnyBlock[] = [
+      {
+        type: "tool_group",
+        ctx: ctx({ timestamp: 42 }),
+        executions: [mkExec("Bash", "c1")],
+        iteration: 0,
+      },
+      {
+        type: "tool_result",
+        ctx: ctx({ timestamp: 44 }),
+        name: "",
+        callId: "c1",
+        agentName: "",
+        output: "Interrupted",
+        cancelled: true,
+      },
+    ];
+    const bubbles = buildBubbles(blocks, { responseId: "resp_1", state: "completed", error: null });
+    const item = (bubbles[0] as Extract<Bubble, { kind: "assistant" }>).items[0] as Extract<
+      RenderItem,
+      { kind: "tool" }
+    >;
+    expect(item.state).toBe("cancelled");
+    expect(item.explicitlyCancelled).toBe(true);
+    expect(item.duration).toBeUndefined();
+    expect(item.output).toBe("Interrupted");
+  });
+
   it("tool_group without matching result, lifecycle cancelled → state cancelled", () => {
     const active: ActiveResponse = { responseId: "resp_1", state: "cancelled", error: null };
     const blocks: AnyBlock[] = [

@@ -53,7 +53,10 @@ from omnigent.server.routes.scheduled_task_permissions import (
     owns_scheduled_task,
     scheduled_task_owner_id,
 )
-from omnigent.stores.conversation_store import failed_unbound_startup
+from omnigent.stores.conversation_store import (
+    failed_managed_launch_reason,
+    failed_unbound_startup,
+)
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation, Project, ScheduledTask
@@ -243,13 +246,28 @@ def manager_state(
         factory.slack_manager_permissions, task.id
     ):
         return "needs_repair"
-    if task.session_id is None or _unbound_first_start(factory, task, saved.payload):
-        return _sessionless_state(task, saved.payload, binding)
     conversations = factory.conversation_store
-    source = conversations.get_conversation(task.session_id) if conversations else None
-    if source is None or _usable_manager_session(factory, task, source=source) is None:
+    source = (
+        conversations.get_conversation(task.session_id)
+        if conversations and task.session_id
+        else None
+    )
+    if (
+        task.execution_target == "managed_sandbox"
+        and source is not None
+        and failed_unbound_startup(source)
+    ):
+        binding["manager_reason"] = start_failed_reason(
+            failed_managed_launch_reason(source) or "the sandbox did not start"
+        )
         return "needs_repair"
-    if task.execution_target == "managed_sandbox" and failed_unbound_startup(source):
+    if task.session_id is None or (
+        saved.payload.get(INITIALIZING_FIELD) == task.id
+        and source is not None
+        and source.host_id is None
+    ):
+        return _sessionless_state(task, saved.payload, binding)
+    if source is None or _usable_manager_session(factory, task, source=source) is None:
         return "needs_repair"
     if task.state != binding.get("desired_state", task.state):
         return "needs_repair"
@@ -283,15 +301,6 @@ def _start_failure(payload: dict[str, Any], task: ScheduledTask) -> str | None:
     return None
 
 
-def _unbound_first_start(factory: FactoryRuntime, task: ScheduledTask, payload: Any) -> bool:
-    """A marked first start whose saved session has no host yet is still starting."""
-    conversations = factory.conversation_store
-    if payload.get(INITIALIZING_FIELD) != task.id or conversations is None or not task.session_id:
-        return False
-    session = conversations.get_conversation(task.session_id)
-    return session is not None and session.host_id is None
-
-
 def _sessionless_state(
     task: ScheduledTask, payload: dict[str, Any], binding: dict[str, Any]
 ) -> str:
@@ -305,6 +314,9 @@ def _sessionless_state(
     if task.state == "paused" and binding.get("desired_state") == "paused":
         return "paused"
     if task.state == "active":
+        if time.time() - task.created_at >= STARTING_TIMEOUT_SECONDS:
+            binding["manager_reason"] = "The watcher didn't finish starting."
+            return "needs_repair"
         binding["manager_reason"] = STARTING_REASON
         return "starting"
     return "needs_repair"
@@ -1211,6 +1223,8 @@ def clear_manager_checkpoint(
 
 # A check in flight for less than this is waited out; an older one is stopped once.
 SETTLE_SECONDS = 15 * 60
+# Bound the marked watcher's first start; Repair creates a watcher with a fresh clock.
+STARTING_TIMEOUT_SECONDS = 20 * 60
 ALREADY_STARTING = "The Slack manager is already starting; check again in a few minutes"
 
 

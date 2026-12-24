@@ -37,6 +37,9 @@ and the recording protocol for comparing revisions.
 ## How to get to it (user POV)
 
 - `files`: open a session's Workspace panel, select Files, then a Markdown file.
+  Below edit access, and in a read-only sub-agent session (a Claude Code
+  sub-agent, or a closed sub-agent other than a Codex side chat) even for its
+  owner, the session's files open read-only.
 - `changes`: select an existing changed Markdown file, then exit diff to edit it.
   Deleted files stay in diff; select another file to continue editing.
 - `direct-link`: open a session URL with a selected Markdown file.
@@ -83,6 +86,12 @@ and the recording protocol for comparing revisions.
   groups file tabs under **Files**, whose **Close all** (⌘K: **Close all file tabs**)
   keeps pinned tabs and asks once about unsaved edits; cancelling closes none. A file tab's
   breadcrumb lists each folder's files; picking one opens it in the same tab.
+  A text file's **Show comments** lists its comments beside the editor. **Add comment** on a
+  selection there, or in the Changes tab's uncommitted diff, opens them with a comment box on
+  that selection; a previewed file takes the Changes selection in the app's viewer. In a text
+  file's editor, while that box is open the editor is read-only, with a notice whose **Discard
+  comment** drops the comment and unlocks it, and leaving the file with a typed comment asks
+  **Unsent comment**: **Keep writing** stays, **Discard comment** leaves without it.
 - `mobile`: use the session Files surface or a file link at a phone width.
 
 ## Driving it with the repro environment
