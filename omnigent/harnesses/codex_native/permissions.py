@@ -29,6 +29,9 @@ _POLL_INTERVAL_S = 0.75
 _STARTUP_OBSERVATION_WINDOW_S = 60.0
 # A card posted after the window is watched for resolution at this slower rate.
 _LATE_CARD_POLL_INTERVAL_S = 2.0
+# After the window, failed screen reads are retried this many times in a row (about
+# 15 s), then wait for the pane's quiet edge like an empty screen.
+_FAILED_READ_RETRIES = 20
 # Bounds the re-trust round trip; an app-server that never answers must not stall the mirror.
 _RETRUST_TIMEOUT_S = 15.0
 _SELECTION_POLL_S = 0.05
@@ -423,13 +426,21 @@ async def supervise_codex_hook_review_mirror(
     # Stays set after a failed re-trust, whose write may still commit, so later
     # cards never claim that trust is settled.
     trust_indeterminate = False
+    failed_reads = 0
     try:
         while True:
             screen = await _read_screen(terminal)
             if screen is None:
-                # A failed read shows nothing; the pane may not go quiet again, so read again.
-                await asyncio.sleep(poll_interval_s)
+                # A failed read shows nothing and the pane may not go quiet again, so
+                # read again for a while; a read that keeps failing waits for an edge.
+                failed_reads += 1
+                if loop.time() < deadline or failed_reads <= _FAILED_READ_RETRIES:
+                    await asyncio.sleep(poll_interval_s)
+                else:
+                    await pane_quiet.wait()
+                    pane_quiet.clear()
                 continue
+            failed_reads = 0
             prompt = parse_codex_hook_review_prompt(screen)
             if prompt is None:
                 answered_without_card = None

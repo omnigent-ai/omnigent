@@ -370,6 +370,47 @@ async def test_review_after_the_startup_window_still_gets_a_card(
     assert terminal.sent == ["Down", "Enter"]
 
 
+async def test_reads_that_keep_failing_after_the_window_wait_for_a_quiet_edge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    After the startup window, failed reads are retried only up to the cap.
+
+    Past it, the mirror stops capturing the pane until it next goes quiet, and the
+    review that edge shows still gets its card.
+    """
+    monkeypatch.setattr(permissions, "_STARTUP_OBSERVATION_WINDOW_S", 0)
+    monkeypatch.setattr(permissions, "_FAILED_READ_RETRIES", 2)
+    terminal = HookReviewTerminal(RuntimeError("tmux busy"))
+    client = _Client(httpx.Response(200, json={"action": "accept"}))
+    reads_while_waiting: list[int] = []
+
+    async def review_appears_on_the_next_edge() -> None:
+        await poll_until_async(lambda: terminal.reads >= 3)
+        await asyncio.sleep(0.2)
+        reads_while_waiting.append(terminal.reads)
+        terminal.screens = [HOOK_REVIEW_SCREEN]
+        terminal.pane_went_quiet()
+
+    reviewer = asyncio.create_task(review_appears_on_the_next_edge())
+    await run_hook_review_mirror_until(
+        terminal.answered.is_set,
+        client=client,  # type: ignore[arg-type]
+        session_id="conv_test",
+        terminal=terminal,  # type: ignore[arg-type]
+        poll_interval_s=0.01,
+    )
+    await reviewer
+
+    # The first read and two retries fail; then nothing is read for 20 poll intervals.
+    assert reads_while_waiting == [3]
+    cards = [
+        payload for url, payload in client.posts if url.endswith("/native-permission-request")
+    ]
+    assert len(cards) == 1
+    assert terminal.sent == ["Down", "Enter"]
+
+
 async def test_retrust_that_never_answers_times_out_to_a_card(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
