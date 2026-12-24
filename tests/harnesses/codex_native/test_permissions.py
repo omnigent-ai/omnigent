@@ -428,3 +428,47 @@ async def test_review_gone_after_a_failed_key_press_gets_no_card() -> None:
     cards = [url for url, _ in client.posts if url.endswith("/native-permission-request")]
     assert cards == []
     assert terminal.sent == ["Down"]
+
+
+async def test_declined_card_stops_later_reviews_from_retrusting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Once a person declines a card, a later review asks again instead of trusting silently.
+
+    Codex keeps no record of the decline, so the next review lists the same hooks.
+    A second re-trust would trust them without asking and answer that review.
+    """
+    monkeypatch.setattr(permissions, "_STARTUP_OBSERVATION_WINDOW_S", 0)
+    retrust_calls = 0
+
+    async def retrust() -> list[str]:
+        nonlocal retrust_calls
+        retrust_calls += 1
+        return ["project:hook"] if retrust_calls == 1 else []
+
+    terminal = HookReviewTerminal(HOOK_REVIEW_SCREEN)
+    client = _Client(httpx.Response(200, json={"action": "decline"}))
+
+    def card_count() -> int:
+        return sum(url.endswith("/native-permission-request") for url, _ in client.posts)
+
+    async def review_returns_after_the_decline() -> None:
+        await terminal.answered.wait()
+        terminal.selected_option = 1
+        terminal.screens = [HOOK_REVIEW_SCREEN]
+        terminal.pane_went_quiet()
+
+    reviewer = asyncio.create_task(review_returns_after_the_decline())
+    await run_hook_review_mirror_until(
+        lambda: card_count() >= 2,
+        client=client,  # type: ignore[arg-type]
+        session_id="conv_test",
+        terminal=terminal,  # type: ignore[arg-type]
+        poll_interval_s=0.01,
+        retrust=retrust,
+    )
+    await reviewer
+
+    assert retrust_calls == 1
+    assert card_count() == 2

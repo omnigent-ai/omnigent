@@ -243,8 +243,8 @@ async def _request_hook_review(
     prompt: CodexHookReviewPrompt,
     elicitation_id: str,
     message: str | None = None,
-) -> bool:
-    """Park the prompt in chat and return the selected choice to the TUI."""
+) -> str | None:
+    """Park the prompt in chat, select the choice in the TUI and return the delivered action."""
     action = await _wait_for_hook_review_action(
         client,
         session_id=session_id,
@@ -253,9 +253,11 @@ async def _request_hook_review(
         elicitation_id=elicitation_id,
         message=prompt.message if message is None else message,
     )
-    if action is None:
-        return False
-    return await _select_hook_review_action(terminal, prompt, action, session_id)
+    if action is None or not await _select_hook_review_action(
+        terminal, prompt, action, session_id
+    ):
+        return None
+    return action
 
 
 async def _select_hook_review_action(
@@ -343,9 +345,11 @@ async def supervise_codex_hook_review_mirror(
     Before a card is posted, *retrust* re-runs trust for plugin-supplied hooks.
     When nothing is left untrusted the review is answered in the terminal with
     no card; otherwise the card covers only the hooks still untrusted, such as a
-    project hook that appeared mid-session. The
-    screen is polled during the startup window. After it, the supervisor waits
-    for the pane's quiet edges, so a review that appears later is still mirrored.
+    project hook that appeared mid-session. Codex keeps no record of a decline,
+    so once a card ends without an accepted verdict, re-trust stops for this
+    session rather than override that answer. The screen is polled during the
+    startup window. After it, the supervisor waits for the pane's quiet edges,
+    so a review that appears later is still mirrored.
     """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _STARTUP_OBSERVATION_WINDOW_S
@@ -425,6 +429,11 @@ async def supervise_codex_hook_review_mirror(
                     if not request_task.done():
                         await asyncio.wait({request_task}, timeout=1.0)
                         request_task.cancel()
+            card_accepted = not request_task.cancelled() and request_task.result() == "accept"
+            if not card_accepted:
+                # A decline, from the card or the terminal, must not be undone by a
+                # later review re-trusting the same plugin hooks without asking.
+                retrust = None
     finally:
         remove_listener()
 

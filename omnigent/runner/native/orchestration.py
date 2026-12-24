@@ -6794,7 +6794,7 @@ async def _auto_create_codex_terminal(
             session_id=session_id,
             server_client=server_client,
             terminal_instance=terminal_instance,
-            retrust=app_server.retrust_plugin_hooks if app_server.trust_all_hooks else None,
+            retrust=app_server.retrust_plugin_hooks,
         ),
         name=f"codex-forwarder-{session_id}",
     )
