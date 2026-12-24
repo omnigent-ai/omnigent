@@ -4641,13 +4641,14 @@ async def test_antigravity_elicitation_hook_accept_persist_round_trip(
 
 async def test_antigravity_elicitation_hook_decline_round_trip(
     client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """
-    Antigravity elicitation hook: decline path returns the verdict.
-
-    :param client: Test HTTP client.
-    :returns: None.
-    """
+    """A rejected tool is returned to agy without interrupting the turn."""
+    forwarded = AsyncMock()
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_hooks._forward_session_change_to_runner",
+        forwarded,
+    )
     agent = await create_test_agent(client, "test-agy-elicit-decline")
     session_id = await _create_session(client, agent["id"])
     elicitation_id = "elicit_agy_00000000000000000000000000000002"
@@ -4676,6 +4677,7 @@ async def test_antigravity_elicitation_hook_decline_round_trip(
     resp = await hook_task
     assert resp.status_code == 200, resp.text
     assert resp.json() == {"action": "decline", "content": None}
+    forwarded.assert_not_awaited()
 
 
 async def test_antigravity_elicitation_hook_timeout_returns_empty_200(

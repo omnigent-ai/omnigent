@@ -151,7 +151,8 @@ export function FactoryRulesOverview({
       <p role="status">Config is unavailable. Reload the page to check access again.</p>
     ) : null;
   const sharedPeople = shares.data?.pages.flatMap((page) => page.data) ?? [];
-  const work = settings.work_rules?.format === 2 ? settings.work_rules : undefined;
+  // Deprecated format-2 response support; remove in 0.30.0.
+  const work = [2, 3].includes(settings.work_rules?.format ?? 0) ? settings.work_rules : undefined;
   const approvals = work?.approvals;
   function copyProjectUrl() {
     const url = getShareableAppLink(
@@ -276,6 +277,7 @@ export function FactoryRulesOverview({
         <Section title="Approvals">
           {work && approvals ? (
             <FactoryApprovalRules
+              stages={settings.stages.stages}
               key={projectId + String(owner)}
               projectId={projectId}
               work={work}
@@ -307,7 +309,7 @@ export function FactoryRulesOverview({
             />
           ) : (
             <p className="text-muted-foreground">
-              Effective sign-off policy: Not available yet. Check the ticket for current
+              Effective approval policy: Not available yet. Check the ticket for current
               requirements.
             </p>
           )}
