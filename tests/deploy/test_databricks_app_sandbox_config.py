@@ -86,6 +86,27 @@ def test_sandbox_section_reaches_create_app(
     assert (config.provider, config.server_url) == (_SANDBOX["provider"], _SANDBOX["server_url"])
 
 
+def test_apps_obo_is_wired_only_for_an_explicit_deployment(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    exit_codes = request.getfixturevalue("boot_exit_codes")
+    workspace = "https://workspace.example.com"
+    monkeypatch.setenv("OMNIGENT_DATABRICKS_ALLOWED_HOST_SUFFIXES", ".example.com")
+    sdk = sys.modules["databricks.sdk"]
+    sdk.WorkspaceClient.return_value.config.host = workspace
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "0")
+    config = {
+        **_SANDBOX,
+        "provider": "databricks",
+        "databricks": {"workspace_host": workspace, "apps_obo": True, "api_scopes": []},
+    }
+    create_app = _boot_with_config(monkeypatch, tmp_path, {"sandbox": config})
+    assert exit_codes == []
+    deployment = create_app.call_args.kwargs["sandbox_config"]
+    assert deployment.owner_credentials["databricks_obo"]("alice@example.com") is None
+    create_app.return_value.add_middleware.assert_called_once()
+
+
 def test_no_sandbox_section_keeps_managed_hosts_off(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

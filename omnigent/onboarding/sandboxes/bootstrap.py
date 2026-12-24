@@ -658,15 +658,15 @@ def connect_sandbox_host(
     The remote command holds a WebSocket open until interrupted —
     Ctrl-C tears down the foreground transport and the remote process.
 
-    The remote command is always the bare ``omnigent host --server
+    The remote command runs ``omnigent host --server
     <url>``: ``omnigent host`` no longer takes a ``--profile`` flag
     — it resolves credentials itself, via a stored
     ``omnigent login`` token or the sandbox's ambient Databricks
     credentials (e.g. the Lakebox image's baked workspace PAT, which
     authenticates to servers in the sandbox's own workspace).
 
-    When *host_name* is set, the sandbox's
-    ``~/.omnigent/config.yaml`` is updated so the host registers
+    When *host_name* is set, the launcher updates the host identity
+    (normally in ``~/.omnigent/config.yaml``) so the host registers
     with that name instead of the default ``socket.gethostname()``.
     This matters for Lakebox sandboxes because all of them share the
     hostname ``databricks``, and the server's ``hosts`` table is
@@ -688,10 +688,9 @@ def connect_sandbox_host(
         f"▸ Registering sandbox '{sandbox_id}' as a host with {display_server_url(server_url)}"
     )
     # The executed command keeps the wire URL — it must work verbatim in-sandbox.
-    if host_name is not None:
-        set_sandbox_host_name(launcher, sandbox_id, host_name)
+    command = launcher.cli_host_command(sandbox_id, server_url, host_name)
     click.echo(f"  → running `{cli_invocation()} host` in the sandbox (Ctrl-C to detach)")
-    returncode = launcher.exec_foreground(sandbox_id, f"omnigent host --server {server_url}")
+    returncode = launcher.exec_foreground(sandbox_id, command)
     if returncode != 0:
         raise click.ClickException(
             f"`{cli_invocation()} host` on sandbox '{sandbox_id}' exited with code {returncode}."

@@ -8,7 +8,9 @@ the SDK sends for the launcher and how it maps responses and errors.
 
 from __future__ import annotations
 
+import io
 import os
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -18,9 +20,11 @@ from typing import Any
 
 import click
 import pytest
+from click.testing import CliRunner
 from databricks.sdk.errors import NotFound
 from databricks.sdk.service.sandbox import SandboxAPI
 
+from omnigent import cli_sandbox
 from omnigent.host.identity import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR, HOST_TOKEN_ENV_VAR
 from omnigent.onboarding.sandboxes import databricks_sandbox as mod
 from omnigent.onboarding.sandboxes.base import SandboxCapabilityError, SandboxGoneError
@@ -39,6 +43,7 @@ class _FakeApi:
         self.states: dict[str, list[str]] = {}
         self.current_state: dict[str, str] = {}
         self.files: dict[tuple[str, str], bytes] = {}
+        self.specs: dict[str, dict[str, Any]] = {}
         self.exec_results: list[dict[str, Any]] = []
         self.errors: dict[tuple[str, str], Exception] = {}
 
@@ -55,6 +60,8 @@ class _FakeApi:
         body: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
         data: Any = None,
+        raw: bool = False,
+        response_headers: list[str] | None = None,
     ) -> dict[str, Any]:
         contents = data.read() if data is not None else None
         self.calls.append(
@@ -73,6 +80,7 @@ class _FakeApi:
         if method == "POST" and path == "/api/2.0/sandboxes":
             assert query is not None
             sid = query["sandbox_id"]
+            self.specs[sid] = (body or {}).get("spec", {})
             self.states.setdefault(sid, ["SANDBOX_STATE_PENDING", "SANDBOX_STATE_RUNNING"])
             return {"name": f"sandboxes/{sid}", "status": {"state": "SANDBOX_STATE_PENDING"}}
         if method == "GET" and path.startswith("/api/2.0/sandboxes/"):
@@ -82,7 +90,15 @@ class _FakeApi:
             queue = self.states[sid]
             state = queue.pop(0) if len(queue) > 1 else queue[0]
             self.current_state[sid] = state
-            return {"name": f"sandboxes/{sid}", "status": {"state": state}}
+            return {
+                "name": f"sandboxes/{sid}",
+                "spec": self.specs.get(sid),
+                "status": {"state": state},
+            }
+        if method == "GET" and path.endswith("/content"):
+            assert raw and response_headers and "Content-Length" in response_headers and query
+            payload = self.files[path.split("/")[-2], query["path"]]
+            return {"contents": io.BytesIO(payload), "Content-Length": str(len(payload))}
         if method == "POST" and path.endswith("/start"):
             sid = path.split("/")[-2]
             assert self.current_state[sid] == "SANDBOX_STATE_STOPPED"
@@ -193,6 +209,156 @@ def test_provision_creates_with_prefix_label_and_optional_spec_then_waits(
         expected["spec"] = spec
     assert create["body"] == expected
     assert [c["method"] for c in api.calls[1:]] == ["GET", "GET"]
+
+
+@pytest.mark.parametrize("scopes", [[], ["workspace"]])
+def test_scoped_creation_checks_the_returned_spec(scopes: list[str]) -> None:
+    api = _FakeApi()
+    launcher = _launcher(api, api_scopes=scopes, persistence_enabled=True)
+    if not hasattr(mod._sandbox_sdk(), "IdentitySpec"):
+        with pytest.raises(click.ClickException, match=r"0\.177"):
+            launcher.provision("test")
+        assert not api.calls
+        return
+    sid = launcher.provision("test")
+    assert api.specs[sid] == {
+        "identity": {"api_scopes": scopes} if scopes else {},
+        "storage": {"persistence_enabled": True},
+    }
+    api.specs[sid].pop("identity")
+    with pytest.raises(click.ClickException, match="api_scopes"):
+        launcher.resume(sid)
+    assert not api.exec_calls()
+
+
+@pytest.mark.parametrize(
+    "options,scopes",
+    [(["--no-credentials"], []), (["--api-scope", "one", "--api-scope", "two"], ["one", "two"])],
+)
+def test_cli_create_scopes_and_persistence(
+    monkeypatch: pytest.MonkeyPatch, options: list[str], scopes: list[str]
+) -> None:
+    from omnigent.onboarding import sandboxes
+
+    launcher = mod.DatabricksSandboxCliLauncher()
+    monkeypatch.setattr(cli_sandbox, "get_launcher", lambda *args, **kwargs: launcher)
+    monkeypatch.setattr(sandboxes, "derive_workspace", lambda url: None)
+    monkeypatch.setattr(sandboxes, "bootstrap_sandbox_host", lambda *args, **kwargs: "sb-1")
+    args = [
+        "create",
+        "--provider",
+        "databricks",
+        "--server",
+        "https://server.example.com",
+        "--persist-home",
+        *options,
+    ]
+    result = CliRunner().invoke(cli_sandbox.sandbox, args)
+    assert result.exit_code == 0, result.output
+    assert launcher.api_scopes == scopes and launcher.persistence_enabled
+    assert CliRunner().invoke(cli_sandbox.sandbox, [*args, "--sandbox-id", "sb-1"]).exit_code == 2
+
+
+def test_cli_download_does_not_overwrite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    api = _FakeApi()
+    api.files["sb-1", "/tmp/result"] = b"\xff\x00binary"
+    launcher = _launcher(api, launcher_class=mod.DatabricksSandboxCliLauncher)
+    monkeypatch.setattr(cli_sandbox, "get_launcher", lambda provider: launcher)
+    destination = tmp_path / "result"
+    args = [
+        "download",
+        "--provider",
+        "databricks",
+        "--sandbox-id",
+        "sb-1",
+        "/tmp/result",
+        str(destination),
+    ]
+    result = CliRunner().invoke(cli_sandbox.sandbox, args)
+    assert result.exit_code == 0, result.output
+    assert destination.read_bytes() == b"\xff\x00binary"
+    api.files["sb-1", "/tmp/result"] = b"other"
+    assert "already exists" in CliRunner().invoke(cli_sandbox.sandbox, args).output
+    assert destination.read_bytes() == b"\xff\x00binary"
+    assert list(tmp_path.iterdir()) == [destination]
+
+
+def test_cli_forward_closes_on_interrupt(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import MagicMock
+
+    launcher = _launcher(_FakeApi(), launcher_class=mod.DatabricksSandboxCliLauncher)
+    monkeypatch.setattr(cli_sandbox, "get_launcher", lambda provider: launcher)
+    forward = MagicMock()
+    forward.return_value.__enter__.return_value.url = "http://127.0.0.1:8001"
+    monkeypatch.setattr(launcher._sandboxes(), "forward", forward, raising=False)
+    monkeypatch.setattr(
+        cli_sandbox, "threading", SimpleNamespace(Event=MagicMock(side_effect=KeyboardInterrupt))
+    )
+    result = CliRunner().invoke(
+        cli_sandbox.sandbox,
+        [
+            "forward",
+            "--provider",
+            "databricks",
+            "--sandbox-id",
+            "sb-1",
+            "--local-port",
+            "8001",
+            "8000",
+        ],
+    )
+    assert "http://127.0.0.1:8001" in result.output
+    forward.assert_called_once_with("sandboxes/sb-1", 8000, local_port=8001)
+    forward.return_value.__exit__.assert_called_once()
+    assert not launcher.capabilities.local_port_forward
+
+
+def test_cli_reconnect_preserves_identity_not_volatile_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api = _FakeApi()
+    api.set_states("sb-1", "SANDBOX_STATE_RUNNING")
+    launcher = _launcher(api, launcher_class=mod.DatabricksSandboxCliLauncher)
+    home = tmp_path / ".omnigent"
+    home.mkdir()
+    volatile = tmp_path / "volatile.yaml"
+    (home / "config.yaml").symlink_to(volatile)
+    original_id = "0123456789abcdef0123456789abcdef"
+    volatile.write_text(f"host: {{host_id: '{original_id}'}}\nother: not-persisted\n")
+
+    def run(sandbox_id: str, command: str) -> subprocess.CompletedProcess[str]:
+        assert sandbox_id == "sb-1"
+        assert api.current_state[sandbox_id] == "SANDBOX_STATE_RUNNING"
+        return subprocess.run(
+            shlex.split(command),
+            env={**os.environ, "HOME": str(tmp_path)},
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+
+    monkeypatch.setattr(launcher, "run", run)
+    url = "https://server.example.com"
+    first = launcher.cli_host_command("sb-1", url, "owner's host")
+    api.set_states("sb-1", "SANDBOX_STATE_STOPPED")
+    volatile.write_text("host: {name: regenerated}\n")
+    assert launcher.cli_host_command("sb-1", url, None) == first
+    assert sum(call["path"].endswith("/start") for call in api.calls) == 1
+    assert shlex.split(first) == [
+        "env",
+        f"{HOST_ID_ENV_VAR}={original_id}",
+        f"{HOST_NAME_ENV_VAR}=owner's host",
+        "omnigent",
+        "host",
+        "--server",
+        url,
+    ]
+    assert "not-persisted" not in (home / "sandbox-identity.json").read_text()
+    (home / "sandbox-identity.json").unlink()
+    volatile.unlink()
+    generated = launcher.cli_host_command("sb-1", url, None)
+    assert f"{HOST_NAME_ENV_VAR}=sb-1" in shlex.split(generated)
+    assert launcher.cli_host_command("sb-1", url, None) == generated
 
 
 @pytest.mark.parametrize("contents", [b"", b"\x00\xff\nfile contents"])
@@ -581,6 +747,41 @@ def test_start_host_bootstraps_and_launches_with_secrets_in_envs() -> None:
         argv = " ".join(call["body"]["args"])
         assert "launch-token" not in argv and "launcher-token" not in argv
     assert "starting" in stages
+
+
+def test_native_proxy_never_copies_the_launchers_bearer() -> None:
+    api = _FakeApi()
+    workspace = "https://workspace.example.com"
+    launcher = _launcher(
+        api, native_proxy_bearer=True, workspace_host=workspace, api_scopes=["apps"]
+    )
+    api.set_states("sb-1", "SANDBOX_STATE_RUNNING")
+    api.specs["sb-1"] = {"identity": {"api_scopes": ["apps"]}}
+    api.exec_results = [_stdout(""), _stdout("/home/u"), _stdout(""), _stdout(""), _stdout("")]
+    if not hasattr(mod._sandbox_sdk(), "IdentitySpec"):
+        with pytest.raises(click.ClickException, match="api_scopes"):
+            launcher.start_host(
+                "sb-1",
+                token="launch-token",
+                host_id="host-1",
+                host_name="managed-host-1",
+                server_url="https://omnigent.example.com",
+            )
+        assert not api.exec_calls()
+        return
+    launcher.start_host(
+        "sb-1",
+        token="launch-token",
+        host_id="host-1",
+        host_name="managed-host-1",
+        server_url="https://omnigent.example.com",
+    )
+    envs = api.exec_calls()[-1]["body"]["envs"]
+    assert envs[mod.SANDBOX_WORKSPACE_ENV_VAR] == workspace
+    assert envs[PROXY_BEARER_SERVER_URL_ENV_VAR] == "https://omnigent.example.com"
+    assert PROXY_BEARER_FILE_ENV_VAR not in envs
+    assert launcher.keep_alive("sb-1")
+    assert "launcher-token" not in str(api.calls)
 
 
 def test_start_host_without_proxy_bearer_sets_no_bearer_env() -> None:
