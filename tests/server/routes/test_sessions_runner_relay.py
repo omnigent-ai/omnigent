@@ -5266,8 +5266,9 @@ async def _relay_and_collect(
 ) -> tuple[list[dict[str, Any]], list[tuple[str, str | None]]]:
     """Relay *steps*; return the published events and the stored items' types and roles.
 
-    The session id becomes ``<session>`` and store-assigned ids become ``<id>``, so
-    two sessions' runs of one script compare equal.
+    The session id becomes ``<session>``, store-assigned ids become ``<id>`` and
+    each ``created_at`` becomes ``<time>``, so two sessions' runs of one script
+    compare equal even when a second boundary falls between them.
     """
     from omnigent.runtime import session_stream
 
@@ -5281,7 +5282,21 @@ async def _relay_and_collect(
     text = json.dumps(published).replace(session_id, "<session>")
     for item_id in ids:
         text = text.replace(item_id, "<id>")
-    return json.loads(text), [(item.type, getattr(item.data, "role", None)) for item in stored]
+    return _without_times(json.loads(text)), [
+        (item.type, getattr(item.data, "role", None)) for item in stored
+    ]
+
+
+def _without_times(value: Any) -> Any:
+    """Return *value* with every ``created_at`` replaced by ``<time>``."""
+    if isinstance(value, dict):
+        return {
+            key: "<time>" if key == "created_at" else _without_times(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_without_times(item) for item in value]
+    return value
 
 
 def _in_progress(response_id: str | None = "resp_turn") -> dict[str, Any]:
@@ -5344,34 +5359,29 @@ def _types(events: list[tuple[str, Mapping[str, Any]]]) -> list[str]:
 
 
 class _RaisingStream(RecordingRelayStream):
-    """A relay stream observer each of whose calls records, then raises *exc*."""
-
-    def __init__(self, session_id: str, exc: BaseException) -> None:
-        super().__init__(session_id)
-        self.exc = exc
+    """A relay stream observer each of whose calls records, then raises a new ``RuntimeError``."""
 
     def saw(self, evt_type: str, event: Mapping[str, Any]) -> None:
         super().saw(evt_type, event)
-        raise self.exc
+        raise RuntimeError("stream observer down")
 
     def delivered(self, evt_type: str, event: Mapping[str, Any]) -> None:
         super().delivered(evt_type, event)
-        raise self.exc
+        raise RuntimeError("stream observer down")
 
     async def turn_ended(self, event: Mapping[str, Any], *, response_id: object) -> None:
         await super().turn_ended(event, response_id=response_id)
-        raise self.exc
+        raise RuntimeError("stream observer down")
 
 
 class _RaisingStreams(RecordingObserver):
-    """Watches every stream with a :class:`_RaisingStream` that raises *exc*."""
+    """Watches every stream with a :class:`_RaisingStream`."""
 
-    def __init__(self, exc: BaseException) -> None:
+    def __init__(self) -> None:
         super().__init__(watch_relay=True)
-        self.exc = exc
 
     def relay_stream(self, session_id: str, conversation_store: object) -> _RaisingStream:
-        stream = _RaisingStream(session_id, self.exc)
+        stream = _RaisingStream(session_id)
         self.relay_streams.append(stream)
         return stream
 
@@ -5543,7 +5553,7 @@ async def test_relay_stream_errors_are_logged_and_the_relay_runs_on(
     store = SqlAlchemyConversationStore(db_uri)
     activity_reporting.install_server_activity_observer(None)
     unobserved = await _relay_and_collect(store, store.create_conversation().id, _TURN_STEPS)
-    observer = _RaisingStreams(RuntimeError("stream observer down"))
+    observer = _RaisingStreams()
     activity_reporting.install_server_activity_observer(observer)
     caplog.set_level(logging.WARNING, logger=activity_reporting.__name__)
 
