@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -209,6 +210,74 @@ def test_classify_http_context_overflow_survives_body_truncation(
     assert result.detail.response_body is not None
     assert len(result.detail.response_body) == 1003
     assert result.detail.response_body.endswith("...")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(
+            f"prompt is too long: {'9' * 5000} tokens > 128000 maximum",
+            id="oversized-prompt-count",
+        ),
+        pytest.param(
+            f"{'9' * 5000} + 1 > 2",
+            id="oversized-sum-lhs",
+        ),
+        pytest.param(
+            f'{{"big": {"9" * 5000}}}',
+            id="oversized-json-integer",
+        ),
+        pytest.param(
+            '{"error": {"code": "context_length_exceeded", "message": 12345}}',
+            id="integer-error-message",
+        ),
+    ],
+)
+def test_classify_http_oversized_numbers_stay_permanent(
+    retryable_status_codes: list[int],
+    body: str,
+) -> None:
+    """Oversized numeric tokens and JSON integers do not raise ValueError."""
+    exc = _make_http_status_error(400, body=body)
+
+    result = classify_llm_error(exc, retryable_status_codes)
+
+    assert isinstance(result, PermanentLLMError)
+    assert result.code == "400"
+
+
+def test_classify_http_overflow_survives_unrelated_oversized_json_integer(
+    retryable_status_codes: list[int],
+) -> None:
+    """An unrelated huge JSON integer does not hide a valid OpenAI overflow."""
+    body = (
+        f'{{"big": {"9" * 5000}, "error": {{"code": "context_length_exceeded", '
+        '"message": "This model\'s maximum context length is 128000 tokens. '
+        'However, you requested 142000 tokens."}}'
+    )
+    exc = _make_http_status_error(400, body=body)
+
+    result = classify_llm_error(exc, retryable_status_codes)
+
+    assert isinstance(result, ContextWindowExceededError)
+    assert result.max_context_tokens == 128000
+    assert result.actual_tokens == 142000
+
+
+def test_classify_http_long_digit_run_stays_linear(
+    retryable_status_codes: list[int],
+) -> None:
+    """Long digit strings without '+' do not trigger quadratic regex backtracking."""
+    body = json.dumps({"padding": "9" * 16000})
+    exc = _make_http_status_error(400, body=body)
+
+    started = time.perf_counter()
+    result = classify_llm_error(exc, retryable_status_codes)
+    elapsed = time.perf_counter() - started
+
+    assert isinstance(result, PermanentLLMError)
+    assert result.code == "400"
+    assert elapsed < 0.25
 
 
 def test_classify_unknown_exception(

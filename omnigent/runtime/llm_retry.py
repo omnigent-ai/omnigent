@@ -32,6 +32,17 @@ _logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 _MAX_ERROR_BODY_CHARS = 1000
+_OPENAI_MAX_CONTEXT_RE = re.compile(r"maximum context length is (\d{1,12}) tokens")
+_OPENAI_REQUESTED_RE = re.compile(r"you requested (\d{1,12}) tokens")
+# Bound digit captures and require token boundaries so long digit runs stay linear.
+_ANTHROPIC_SUM_RE = re.compile(r"(?<!\d)(\d{1,12})\s*\+\s*(\d{1,12})\s*>\s*(\d{1,12})(?!\d)")
+_ANTHROPIC_LONG_RE = re.compile(
+    r"prompt is too long:\s*(\d{1,12})\s*tokens\s*>\s*(\d{1,12})\s*maximum"
+)
+_GEMINI_OVERFLOW_RE = re.compile(
+    r"input token count \((\d{1,12})\) exceeds the maximum number"
+    r" of tokens allowed \((\d{1,12})\)"
+)
 
 
 @dataclass
@@ -75,24 +86,26 @@ def _detect_context_overflow(body: str) -> _OverflowTokens | None:
     """
     # OpenAI: {"error": {"code": "context_length_exceeded", ...}}
     try:
-        parsed = json.loads(body)
+        # Ignore unrelated JSON integers so huge numbers cannot hit Python's str-int limit.
+        parsed = json.loads(body, parse_int=lambda _raw: None)
         error_obj = parsed.get("error", {})
         if error_obj.get("code") == "context_length_exceeded":
             msg = error_obj.get("message", "")
-            max_m = re.search(r"maximum context length is (\d+) tokens", msg)
-            act_m = re.search(r"you requested (\d+) tokens", msg)
-            if max_m and act_m:
-                return _OverflowTokens(
-                    max_context_tokens=int(max_m.group(1)),
-                    actual_tokens=int(act_m.group(1)),
-                )
-    except (json.JSONDecodeError, AttributeError):
+            if isinstance(msg, str):
+                max_m = _OPENAI_MAX_CONTEXT_RE.search(msg)
+                act_m = _OPENAI_REQUESTED_RE.search(msg)
+                if max_m and act_m:
+                    return _OverflowTokens(
+                        max_context_tokens=int(max_m.group(1)),
+                        actual_tokens=int(act_m.group(1)),
+                    )
+    except (ValueError, AttributeError):
         pass
 
     # Anthropic: "{input} + {max_tokens} > {limit}"
     # The total request size is input + max_tokens; capture both so
     # actual_tokens reflects the full request (not just the prompt).
-    anthropic_sum = re.search(r"(\d+)\s*\+\s*(\d+)\s*>\s*(\d+)", body)
+    anthropic_sum = _ANTHROPIC_SUM_RE.search(body)
     if anthropic_sum:
         return _OverflowTokens(
             max_context_tokens=int(anthropic_sum.group(3)),
@@ -100,10 +113,7 @@ def _detect_context_overflow(body: str) -> _OverflowTokens | None:
         )
 
     # Anthropic: "prompt is too long: {actual} tokens > {limit} maximum"
-    anthropic_long = re.search(
-        r"prompt is too long:\s*(\d+)\s*tokens\s*>\s*(\d+)\s*maximum",
-        body,
-    )
+    anthropic_long = _ANTHROPIC_LONG_RE.search(body)
     if anthropic_long:
         return _OverflowTokens(
             max_context_tokens=int(anthropic_long.group(2)),
@@ -111,11 +121,7 @@ def _detect_context_overflow(body: str) -> _OverflowTokens | None:
         )
 
     # Gemini: "input token count ({actual}) exceeds ... ({limit})"
-    gemini_match = re.search(
-        r"input token count \((\d+)\) exceeds the maximum number"
-        r" of tokens allowed \((\d+)\)",
-        body,
-    )
+    gemini_match = _GEMINI_OVERFLOW_RE.search(body)
     if gemini_match:
         return _OverflowTokens(
             max_context_tokens=int(gemini_match.group(2)),
