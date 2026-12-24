@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import yaml
@@ -15,6 +16,7 @@ from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.scheduled.harness_settings import (
+    MAX_WATCH_APPROVAL_CHAIN_SESSIONS,
     _scheduled_agent_executor,
     automation_session_launch_options,
     creator_session_launch_options,
@@ -24,6 +26,7 @@ from omnigent.server.scheduled.harness_settings import (
     session_permission_mode,
     validate_scheduled_permission_mode,
     validate_scheduled_permission_support,
+    watcher_approval_skip_allowed,
 )
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
@@ -714,3 +717,143 @@ def test_genie_modes_keep_the_scheduled_task_review_unless_they_skip_approval(
     )
 
     assert scheduled_task_review(session, "genie") == expected
+
+
+class _ChainStore:
+    """The two reads the watcher check makes, over sessions and owners held in memory."""
+
+    def __init__(self, sessions: list[SimpleNamespace], owners: dict[str, str | None]) -> None:
+        self.sessions = {session.id: session for session in sessions}
+        self.owners = owners
+
+    def get_conversation(self, conversation_id: str, *, label_keys: tuple[str, ...]) -> Any:
+        return self.sessions.get(conversation_id)
+
+    def get_session_owner(self, conversation_id: str, *, owner_only: bool) -> str | None:
+        return self.owners.get(conversation_id)
+
+
+def _chain_session(
+    session_id: str,
+    *,
+    parent: str | None,
+    mode: str = "auto",
+    labels: dict[str, str] | None = None,
+) -> SimpleNamespace:
+    """A Claude Code session that a person or an agent started in *mode*."""
+    return SimpleNamespace(
+        id=session_id,
+        parent_conversation_id=parent,
+        harness_override="claude-native",
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["claude-native"][mode],
+        labels={
+            "omnigent.claude_native.launch_permission_mode": mode,
+            **(labels or {}),
+        },
+    )
+
+
+def test_watcher_skip_allows_a_same_owner_chain_in_the_roots_mode() -> None:
+    store = _ChainStore(
+        [
+            _chain_session("conv_root", parent=None),
+            _chain_session("conv_mid", parent="conv_root", mode="default"),
+            _chain_session("conv_worker", parent="conv_mid", mode="auto"),
+        ],
+        owners={"conv_root": "ana", "conv_mid": "ana", "conv_worker": "ana"},
+    )
+    assert watcher_approval_skip_allowed("conv_worker", "claude-native", store) is True
+
+
+@pytest.mark.parametrize(
+    ("sessions", "owners", "expected"),
+    [
+        pytest.param(
+            [
+                _chain_session("conv_root", parent=None),
+                _chain_session("conv_w", parent="conv_gone"),
+            ],
+            {"conv_root": "ana", "conv_w": "ana"},
+            False,
+            id="missing-parent",
+        ),
+        pytest.param(
+            [
+                _chain_session("conv_root", parent="conv_w"),
+                _chain_session("conv_w", parent="conv_root"),
+            ],
+            {"conv_root": "ana", "conv_w": "ana"},
+            False,
+            id="cycle",
+        ),
+        pytest.param(
+            [
+                _chain_session("conv_root", parent=None),
+                _chain_session("conv_w", parent="conv_root"),
+            ],
+            {"conv_root": "ana", "conv_w": None},
+            False,
+            id="owner-missing",
+        ),
+        pytest.param(
+            [
+                _chain_session("conv_root", parent=None),
+                _chain_session("conv_w", parent="conv_root"),
+            ],
+            {"conv_root": "ana", "conv_w": "ben"},
+            False,
+            id="different-owner",
+        ),
+        pytest.param(
+            [
+                _chain_session("conv_root", parent=None, mode="default"),
+                _chain_session("conv_w", parent="conv_root"),
+            ],
+            {"conv_root": "ana", "conv_w": "ana"},
+            False,
+            id="manual-root",
+        ),
+    ],
+)
+def test_watcher_skip_asks_for_every_chain_it_cannot_vouch_for(
+    sessions: list[SimpleNamespace], owners: dict[str, str | None], expected: bool
+) -> None:
+    store = _ChainStore(sessions, owners)
+    worker_id = sessions[-1].id
+    assert watcher_approval_skip_allowed(worker_id, "claude-native", store) is expected
+
+
+def _linear_chain(length: int) -> _ChainStore:
+    """A chain of *length* same-owner automatic sessions, the root first."""
+    sessions = [_chain_session("conv_0", parent=None)]
+    sessions += [
+        _chain_session(f"conv_{index}", parent=f"conv_{index - 1}") for index in range(1, length)
+    ]
+    return _ChainStore(sessions, {session.id: "ana" for session in sessions})
+
+
+def test_watcher_skip_allows_a_chain_up_to_the_depth_limit_and_asks_past_it() -> None:
+    at_limit = _linear_chain(MAX_WATCH_APPROVAL_CHAIN_SESSIONS)
+    past_limit = _linear_chain(MAX_WATCH_APPROVAL_CHAIN_SESSIONS + 1)
+    assert (
+        watcher_approval_skip_allowed(
+            f"conv_{MAX_WATCH_APPROVAL_CHAIN_SESSIONS - 1}", "claude-native", at_limit
+        )
+        is True
+    )
+    assert (
+        watcher_approval_skip_allowed(
+            f"conv_{MAX_WATCH_APPROVAL_CHAIN_SESSIONS}", "claude-native", past_limit
+        )
+        is False
+    )
+
+
+def test_watcher_skip_asks_when_a_chain_read_fails(caplog: pytest.LogCaptureFixture) -> None:
+    class _FailingStore(_ChainStore):
+        def get_conversation(self, conversation_id: str, *, label_keys: tuple[str, ...]) -> Any:
+            raise RuntimeError("database unavailable")
+
+    store = _FailingStore([_chain_session("conv_w", parent=None)], {"conv_w": "ana"})
+    assert watcher_approval_skip_allowed("conv_w", "claude-native", store) is False
+    assert "Could not check the session chain" in caplog.text

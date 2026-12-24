@@ -7,10 +7,12 @@ import logging
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
+from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities import Conversation, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
+from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.permission_modes import (
     AGENT_DEFAULT_PERMISSION_MODE_HINT,
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -33,6 +35,9 @@ from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_POLICIES_LABEL_KEY,
+    SCHEDULED_TASK_RUN_LABEL_KEY,
+    SCHEDULED_TASK_SOURCE_LABEL_KEY,
 )
 from omnigent.stores.permission_store import PermissionStore
 
@@ -428,6 +433,136 @@ def session_asks_before_pi_changes(session: Conversation | None, harness: str | 
     )
 
 
+def started_by_an_agent(session: Conversation) -> bool:
+    """Whether an agent or an automation, not a person, started *session*.
+
+    :param session: A session, with its review-selection labels loaded.
+    :returns: ``True`` for a child, or a session an automation or agent created.
+    """
+    return session.parent_conversation_id is not None or any(
+        key in session.labels
+        for key in (
+            CREATED_BY_SESSION_LABEL_KEY,
+            SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+            SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+        )
+    )
+
+
+# Mode concepts from least to most loose; approval-skipping modes rank above all of them.
+_LOOSENESS_BY_CONCEPT: dict[str, int] = {
+    "read-only": 0,
+    "manual": 0,
+    "automatic": 1,
+    "edit-automatic": 2,
+    "full-access": 3,
+}
+_APPROVAL_SKIPPING_LOOSENESS = 3
+
+# Labels that mark an automation's run, or a session it runs in, anywhere in a chain.
+_AUTOMATION_MARKER_LABEL_KEYS: tuple[str, ...] = (
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    SCHEDULED_TASK_RUN_LABEL_KEY,
+    SCHEDULED_TASK_SOURCE_LABEL_KEY,
+    SCHEDULED_TASK_POLICIES_LABEL_KEY,
+)
+
+# Every label the watcher check reads from a session in the chain.
+_WATCH_CHAIN_LABEL_KEYS: tuple[str, ...] = (
+    WRAPPER_LABEL_KEY,
+    _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
+    *REVIEW_SELECTION_LABEL_KEYS,
+    *_AUTOMATION_MARKER_LABEL_KEYS,
+)
+
+# Sessions a watcher's chain may hold, the worker included, before the check asks.
+MAX_WATCH_APPROVAL_CHAIN_SESSIONS = 8
+
+
+def _chain_member_harness(session: Conversation) -> str | None:
+    """The harness a chain session runs, from its labels or override, without its agent."""
+    wrapper = native_coding_agent_for_wrapper_label(session.labels.get(WRAPPER_LABEL_KEY))
+    harness = wrapper.harness if wrapper is not None else session.harness_override
+    return canonicalize_harness(harness)
+
+
+def _permission_looseness(session: Conversation, harness: str) -> int | None:
+    """How loose *session*'s effective mode is, or ``None`` when its mode cannot be told."""
+    mode = session_permission_mode(session, harness)
+    if mode is None:
+        return None
+    if mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+        return _APPROVAL_SKIPPING_LOOSENESS
+    concept = PERMISSION_MODE_CONCEPTS.get(harness, {}).get(mode)
+    return _LOOSENESS_BY_CONCEPT.get(concept or "")
+
+
+def _chain_allows_watcher_skip(
+    worker_id: str, worker_harness: str | None, conversation_store: ConversationStore
+) -> bool:
+    """Walk the parents of *worker_id* and report whether its watchers may skip the card."""
+    chain: list[tuple[Conversation, str | None]] = []
+    member_id: str | None = worker_id
+    while member_id is not None:
+        if len(chain) >= MAX_WATCH_APPROVAL_CHAIN_SESSIONS or any(
+            member.id == member_id for member, _ in chain
+        ):
+            return False
+        member = conversation_store.get_conversation(member_id, label_keys=_WATCH_CHAIN_LABEL_KEYS)
+        if member is None:
+            return False
+        harness = (
+            canonicalize_harness(worker_harness) if not chain else _chain_member_harness(member)
+        )
+        chain.append((member, harness))
+        member_id = member.parent_conversation_id
+    root, root_harness = chain[-1]
+    if started_by_an_agent(root) or root_harness is None:
+        return False
+    for member, _ in chain:
+        if any(key in member.labels for key in _AUTOMATION_MARKER_LABEL_KEYS):
+            return False
+    owners = {
+        conversation_store.get_session_owner(member.id, owner_only=True) for member, _ in chain
+    }
+    if len(owners) != 1 or None in owners:
+        return False
+    if scheduled_task_review(root, root_harness) == "ask":
+        return False
+    root_looseness = _permission_looseness(root, root_harness)
+    if root_looseness is None:
+        return False
+    for member, harness in chain:
+        if harness is None:
+            return False
+        looseness = _permission_looseness(member, harness)
+        if looseness is None or looseness > root_looseness:
+            return False
+    return True
+
+
+def watcher_approval_skip_allowed(
+    worker_id: str, worker_harness: str | None, conversation_store: ConversationStore
+) -> bool:
+    """Whether a worker's ``sys_watch_set`` may run without its approval card.
+
+    Only a person's automatic or approval-skipping root, whose one owner runs every
+    session in the chain in its own mode or a stricter one, qualifies. Any gap or read
+    error answers ``False``, so the card stays.
+
+    :param worker_id: The worker session, e.g. ``"conv_abc123"``.
+    :param worker_harness: The harness the worker runs, from its spec, or ``None``.
+    :param conversation_store: The store the chain is read from.
+    :returns: Whether the watcher skips the card.
+    """
+    try:
+        return _chain_allows_watcher_skip(worker_id, worker_harness, conversation_store)
+    except Exception:
+        _logger.warning("Could not check the session chain for a watcher; asking", exc_info=True)
+        return False
+
+
 def scheduled_task_review(
     session: Conversation, harness: str | None
 ) -> Literal["ask", "check", "check_updates", "check_sdk_mode"]:
@@ -438,16 +573,8 @@ def scheduled_task_review(
     the existing create and reminder exceptions, but still reviews updates. Pi in its
     ``ask`` mode asks a person, so it keeps the full review.
     """
-    started_by_an_agent = session.parent_conversation_id is not None or any(
-        key in session.labels
-        for key in (
-            CREATED_BY_SESSION_LABEL_KEY,
-            SCHEDULED_TASK_ORIGIN_LABEL_KEY,
-            SCHEDULED_TASK_LAUNCH_LABEL_KEY,
-        )
-    )
     harness = canonicalize_harness(harness)
-    if started_by_an_agent or harness is None:
+    if started_by_an_agent(session) or harness is None:
         return "ask"
     if harness == "claude-sdk":
         return "check_sdk_mode"

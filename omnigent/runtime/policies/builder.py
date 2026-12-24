@@ -43,6 +43,7 @@ from omnigent.policies.builtins.safety import (
     ask_on_scheduled_task_change_except_reminders,
     check_scheduled_task_change,
     role_automation_review,
+    watcher_approval_skip,
 )
 from omnigent.policies.function import FunctionPolicy, resolve_function_policy
 from omnigent.policies.registry import function_policy_handler_allowed
@@ -735,6 +736,51 @@ def _scheduled_task_policy_fallback(
     return None
 
 
+# The ask specs a worker session's watchers may skip when its chain qualifies.
+_WATCHER_SKIP_ELIGIBLE_SPECS: tuple[FunctionPolicySpec, ...] = (
+    _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC,
+    _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC,
+)
+
+
+def _worker_watch_skip_review(
+    policy_spec: PolicySpec,
+    *,
+    conversation: Conversation | None,
+    harness: str | None,
+    conversation_store: ConversationStore,
+) -> Callable[[PolicyEvent], PolicyResponse] | None:
+    """The scheduled-task review for a worker's ask spec, letting its watchers skip the card.
+
+    Returns ``None`` unless *policy_spec* is an ask spec and *conversation* was started by
+    an agent, so no other session reads its chain. The chain itself is read only when a
+    ``sys_watch_set`` call reaches the check.
+
+    :param policy_spec: The guard spec being instantiated.
+    :param conversation: The refreshed conversation row, or ``None``.
+    :param harness: The harness the conversation runs, e.g. ``"claude-native"``.
+    :param conversation_store: The store the chain is read from.
+    :returns: A policy callable, or ``None`` when the ordinary review applies.
+    """
+    from omnigent.server.scheduled.harness_settings import (
+        started_by_an_agent,
+        watcher_approval_skip_allowed,
+    )
+
+    if conversation is None or not any(
+        policy_spec is spec for spec in _WATCHER_SKIP_ELIGIBLE_SPECS
+    ):
+        return None
+    if not started_by_an_agent(conversation):
+        return None
+    fallback = _scheduled_task_policy_fallback(policy_spec)
+    assert fallback is not None
+    return watcher_approval_skip(
+        fallback,
+        partial(watcher_approval_skip_allowed, conversation.id, harness, conversation_store),
+    )
+
+
 def build_guard_policy_engine(
     *,
     spec: AgentSpec,
@@ -791,12 +837,19 @@ def build_guard_policy_engine(
             code=ErrorCode.CONFLICT,
         )
     child_spec = _resolve_sub_agent_spec(spec, conv)
-    required_specs = _required_approval_specs(
-        conv, _session_harness(conv, child_spec or spec), native_tool_hook=native_tool_hook
-    )
+    harness = _session_harness(conv, child_spec or spec)
+    required_specs = _required_approval_specs(conv, harness, native_tool_hook=native_tool_hook)
 
     def instantiate(policy_spec: FunctionPolicySpec) -> Policy:
         fallback = _scheduled_task_policy_fallback(policy_spec)
+        worker_review = _worker_watch_skip_review(
+            policy_spec,
+            conversation=conv,
+            harness=harness,
+            conversation_store=conversation_store,
+        )
+        if worker_review is not None:
+            fallback = worker_review
         if automation_factory is not None and fallback is not None:
             return FunctionPolicy(
                 policy_spec,
@@ -809,6 +862,8 @@ def build_guard_policy_engine(
                     fallback=fallback,
                 ),
             )
+        if worker_review is not None:
+            return FunctionPolicy(policy_spec, worker_review)
         return _instantiate_policy(policy_spec, agent_llm=spec.llm, connection_override=None)
 
     return PolicyEngine(
@@ -1288,6 +1343,14 @@ def build_policy_engine(
 
     def instantiate(policy_spec: PolicySpec) -> Policy:
         fallback = _scheduled_task_policy_fallback(policy_spec)
+        worker_review = _worker_watch_skip_review(
+            policy_spec,
+            conversation=conv,
+            harness=_session_harness(conv, child_spec or spec),
+            conversation_store=conversation_store,
+        )
+        if worker_review is not None:
+            fallback = worker_review
         if (
             isinstance(policy_spec, FunctionPolicySpec)
             and fallback is not None
@@ -1307,6 +1370,8 @@ def build_policy_engine(
                     automation_delete_review=automation_delete_review,
                 ),
             )
+        if worker_review is not None and isinstance(policy_spec, FunctionPolicySpec):
+            return FunctionPolicy(policy_spec, worker_review)
         return _instantiate_policy(
             policy_spec, agent_llm=spec.llm, connection_override=effective_connection_override
         )

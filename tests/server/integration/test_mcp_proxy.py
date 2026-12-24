@@ -23,8 +23,17 @@ import pytest
 
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime import get_conversation_store
+from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
 from omnigent.server.routes import sessions as sessions_routes
-from omnigent.server.routes._sessions.common import _pending_policy_ask_writes
+from omnigent.server.routes._sessions.common import (
+    _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
+    _pending_policy_ask_writes,
+)
+from omnigent.stores.conversation_store import (
+    CREATED_BY_SESSION_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+)
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests.server.helpers import create_test_session
 
 pytestmark = pytest.mark.asyncio
@@ -467,3 +476,198 @@ async def test_the_pi_ask_path_runs_sys_call_async_whose_inner_call_asks_once(
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+_OTHER_OWNER = "casey@example.test"
+_WATCH_CARD = "Agent wants to attach a background watcher to this session"
+_TASK_CARD = "Agent wants to create scheduled task 'nightly triage'"
+_WATCH_CALL = {"name": "sys_watch_set", "arguments": {"command": "git status"}}
+_TASK_CALL = {"name": "sys_scheduled_task_create", "arguments": _VALID_TASK}
+
+
+def _configure_claude_session(
+    store: Any,
+    permissions: SqlAlchemyPermissionStore,
+    session_id: str,
+    *,
+    owner: str,
+    mode: str,
+    labels: dict[str, str],
+) -> None:
+    """Make *session_id* a Claude Code session in *mode* that *owner* started."""
+    store.update_conversation(
+        session_id,
+        harness_override="claude-native",
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["claude-native"][mode],
+    )
+    store.set_labels(session_id, {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: mode, **labels})
+    permissions.grant(owner, session_id, LEVEL_OWNER)
+
+
+def _build_person_chain(
+    db_uri: str,
+    root_id: str,
+    *,
+    root_mode: str,
+    root_labels: dict[str, str],
+    middle: dict[str, Any] | None,
+    worker_mode: str,
+    worker_owner: str | None,
+) -> str:
+    """Configure the root and add a middle and a worker under it; return the worker's id."""
+    store = get_conversation_store()
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    root = store.get_conversation(root_id)
+    assert root is not None
+    owner = RESERVED_USER_LOCAL
+    permissions.ensure_user(owner)
+    _configure_claude_session(
+        store, permissions, root_id, owner=owner, mode=root_mode, labels=root_labels
+    )
+    parent_id = root_id
+    if middle is not None:
+        middle_session = store.create_conversation(
+            agent_id=root.agent_id, parent_conversation_id=parent_id
+        )
+        _configure_claude_session(
+            store,
+            permissions,
+            middle_session.id,
+            owner=owner,
+            mode=middle["mode"],
+            labels=middle.get("labels", {}),
+        )
+        parent_id = middle_session.id
+    worker = store.create_conversation(agent_id=root.agent_id, parent_conversation_id=parent_id)
+    if worker_owner is not None:
+        permissions.ensure_user(worker_owner)
+    _configure_claude_session(
+        store,
+        permissions,
+        worker.id,
+        owner=worker_owner or owner,
+        mode=worker_mode,
+        labels={},
+    )
+    return worker.id
+
+
+async def _call_guarded_tool(
+    client: httpx.AsyncClient,
+    session_id: str,
+    runner_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    call: dict[str, Any],
+) -> dict[str, Any]:
+    """Send a ``tools/call`` to *session_id*'s MCP route with the runner mocked."""
+    monkeypatch.setattr(
+        sessions_routes, "_get_runner_client", AsyncMock(return_value=runner_client)
+    )
+    response = await client.post(
+        f"/v1/sessions/{session_id}/mcp", json=_jsonrpc("tools/call", params=call)
+    )
+    return response.json()
+
+
+@pytest.mark.parametrize(
+    (
+        "root_mode",
+        "root_labels",
+        "middle",
+        "worker_mode",
+        "worker_owner",
+        "skips_watcher_card",
+    ),
+    [
+        pytest.param("auto", {}, None, "auto", None, True, id="same-mode-person-chain"),
+        pytest.param(
+            "auto",
+            {},
+            {"mode": "default"},
+            "default",
+            None,
+            True,
+            id="stricter-mode-grandchild",
+        ),
+        pytest.param(
+            "auto",
+            {CREATED_BY_SESSION_LABEL_KEY: "conv_parent"},
+            None,
+            "auto",
+            None,
+            False,
+            id="agent-started-root",
+        ),
+        pytest.param("default", {}, None, "default", None, False, id="manual-root"),
+        pytest.param("auto", {}, None, "auto", _OTHER_OWNER, False, id="different-owner"),
+        pytest.param("auto", {}, None, "bypassPermissions", None, False, id="looser-child"),
+        pytest.param(
+            "auto",
+            {},
+            {
+                "mode": "auto",
+                "labels": {SCHEDULED_TASK_ORIGIN_LABEL_KEY: "sched_0123456789abcdef"},
+            },
+            "auto",
+            None,
+            False,
+            id="automation-in-chain",
+        ),
+    ],
+)
+async def test_a_watcher_from_a_person_started_chain_runs_without_its_card(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    root_mode: str,
+    root_labels: dict[str, str],
+    middle: dict[str, Any] | None,
+    worker_mode: str,
+    worker_owner: str | None,
+    skips_watcher_card: bool,
+) -> None:
+    """A worker's ``sys_watch_set`` skips its card only in a person's same-owner chain.
+
+    Each gap keeps the card, and a scheduled-task create from the same worker still asks.
+    """
+    root_id = (await create_test_session(client, name="watch-root"))["id"]
+    worker_id = await asyncio.to_thread(
+        _build_person_chain,
+        db_uri,
+        root_id,
+        root_mode=root_mode,
+        root_labels=root_labels,
+        middle=middle,
+        worker_mode=worker_mode,
+        worker_owner=worker_owner,
+    )
+    executions: list[dict[str, Any]] = []
+
+    def runner(request: httpx.Request) -> httpx.Response:
+        executions.append(json.loads(request.content))
+        return httpx.Response(200, json={"result": {"output": "ran"}})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(runner), base_url="http://runner.test"
+    ) as runner_client:
+        watch = await _call_guarded_tool(
+            client, worker_id, runner_client, monkeypatch, _WATCH_CALL
+        )
+        if skips_watcher_card:
+            assert watch["result"].get("resultType") != "input_required", watch
+            [execution] = executions
+            assert execution["params"]["watchApprovalChecked"] is True
+            executions.clear()
+        else:
+            assert watch["result"]["resultType"] == "input_required", watch
+            [(elicitation_id, card)] = watch["result"]["inputRequests"].items()
+            assert _WATCH_CARD in card["params"]["message"], card
+            _pending_policy_ask_writes.pop(elicitation_id, None)
+            assert executions == []
+
+        task = await _call_guarded_tool(client, worker_id, runner_client, monkeypatch, _TASK_CALL)
+        assert task["result"]["resultType"] == "input_required", task
+        [(task_elicitation_id, task_card)] = task["result"]["inputRequests"].items()
+        assert _TASK_CARD in task_card["params"]["message"], task_card
+        _pending_policy_ask_writes.pop(task_elicitation_id, None)
+        assert executions == []
