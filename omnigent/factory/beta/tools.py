@@ -201,7 +201,8 @@ def _telemetry(call: BetaToolCall) -> str:
 
 TOOLS["project_telemetry"] = BetaTool(
     "Read this project's approximate usage counts over 1 to 30 UTC days, including today. "
-    "Collection can drop events, and a scan limit can leave counts incomplete. "
+    "Collection can drop events; `dropped` counts only those this server process couldn't "
+    "queue since startup (busy lock or full queue). A scan limit can leave counts incomplete. "
     "Needs Viewer access.",
     TelemetryOptions.model_json_schema(),
     _telemetry,

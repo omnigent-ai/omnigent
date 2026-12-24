@@ -404,6 +404,7 @@ _SESSION_QUERY_TOOLS = frozenset(
         "sys_session_close",
         "sys_session_get_info",
         "sys_session_share",
+        "sys_session_answer_question",
     }
 )
 
@@ -738,6 +739,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
         without the spec. This mirrors the relay.
     :returns: Flat tool schemas for native bridges.
     """
+    from omnigent.runtime import child_questions_stamp
     from omnigent.tools.builtins.agents import (
         SysAgentDownloadTool,
         SysAgentGetTool,
@@ -745,6 +747,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
     )
     from omnigent.tools.builtins.list_comments import ListCommentsTool
     from omnigent.tools.builtins.spawn import (
+        SysSessionAnswerQuestionTool,
         SysSessionGetHistoryTool,
         SysSessionGetInfoTool,
         SysSessionListTool,
@@ -792,6 +795,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             UpdateCommentTool,
             SysSessionListTool,
             SysSessionGetHistoryTool,
+            SysSessionAnswerQuestionTool,
             SysSessionGetInfoTool,
             SysSessionCompactTool,
             SysSessionRenameTool,
@@ -808,6 +812,8 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysPolicyRegistryTool,
         ):
             if _cls is SysSessionMessageTool and not peer_session_messaging_enabled():
+                continue
+            if _cls is SysSessionAnswerQuestionTool and not child_questions_stamp():
                 continue
             fallback_schema = _string_object_dict(_cls().get_schema())
             if fallback_schema is None:
@@ -1251,13 +1257,13 @@ def should_dispatch_locally(tool_name: str, agent_spec: object = None) -> bool:
     return tool_name in _ALL_LOCAL_TOOLS
 
 
-# Granted tool names per live AgentSpec, effective harness, and routing answer,
+# Granted tool names per live AgentSpec, effective harness, and server tool stamps,
 # keyed by ``id(spec)`` because AgentSpec is an unhashable dataclass. The weakref
 # guards against id reuse after the spec is garbage-collected. The routing answer
-# is part of the key because it gates ``sys_advise_models``, so a flip is seen
+# and child-question answers are part of the key, so a flip is seen
 # on the next call without clearing the cache.
 _granted_tool_names_cache: dict[
-    tuple[int, str | None, bool], tuple[weakref.ref[AgentSpec], frozenset[str]]
+    tuple[int, str | None, bool, bool], tuple[weakref.ref[AgentSpec], frozenset[str]]
 ] = {}
 _GRANTED_TOOL_NAMES_CACHE_MAX = 256
 
@@ -1299,9 +1305,9 @@ def _granted_tool_names(agent_spec: AgentSpec, harness: str | None = None) -> fr
     :raises Exception: Propagates ``ToolManager`` construction failures so
         callers can fail closed instead of guessing at the surface.
     """
-    from omnigent.runtime import routing_stamp
+    from omnigent.runtime import child_questions_stamp, routing_stamp
 
-    cache_key = (id(agent_spec), harness, routing_stamp())
+    cache_key = (id(agent_spec), harness, routing_stamp(), child_questions_stamp())
     cached = _granted_tool_names_cache.get(cache_key)
     if cached is not None and cached[0]() is agent_spec:
         return cached[1]
@@ -1342,6 +1348,11 @@ def _ungranted_tool_reason(
     """
     from omnigent.spec.types import AgentSpec as _AgentSpec
 
+    if tool_name == "sys_session_answer_question":
+        from omnigent.runtime import child_questions_stamp
+
+        if not child_questions_stamp():
+            return "Child question answers are not enabled by the server"
     if agent_spec is None and tool_name in _FILE_TOOLS:
         return (
             f"tool {tool_name!r} is not enabled: the agent spec is unavailable, "
@@ -6483,7 +6494,7 @@ async def _execute_scheduled_task_tool(
                     }
                 )
             if tool_name == "sys_scheduled_task_delete":
-                resp = await server_client.delete(task_url, timeout=30.0)
+                resp = await server_client.delete(task_url, headers=mutation_headers, timeout=30.0)
             else:
                 payload = {k: args[k] for k in _SCHEDULED_TASK_UPDATE_FIELDS if k in args}
                 refusal = await _scheduled_task_session_fields_refusal(
@@ -7034,6 +7045,20 @@ async def _execute_session_query_tool(
         )
     if tool_name == "sys_session_get_history":
         return await _session_get_history_via_rest(args, server_client)
+    if tool_name == "sys_session_answer_question":
+        try:
+            response = await wait_out_rate_limits(
+                lambda: server_client.post(
+                    f"/v1/sessions/{conversation_id}/child-question-answer",
+                    json=args,
+                    headers={ORCHESTRATION_SOURCE_HEADER: conversation_id},
+                    timeout=30.0,
+                )
+            )
+            response.raise_for_status()
+            return json.dumps(response.json())
+        except (httpx.HTTPError, ValueError) as exc:
+            return json.dumps({"error": f"Child question answer failed: {exc}"})
     if tool_name == "sys_session_get_info":
         return await _session_get_info_via_rest(args, conversation_id, server_client)
     if tool_name == "sys_session_share":
@@ -10504,7 +10529,8 @@ async def _execute_file_tool(
 
     if tool_name == UploadFileTool.name():
         from omnigent.mcp_selection import FACTORY_MCP_SERVICE
-        from omnigent.runtime.content_resolver import MAX_IMAGE_UPLOAD_BYTES
+        from omnigent.runner.github_images import _sniff
+        from omnigent.runtime.content_resolver import MAX_ATTACHMENT_UPLOAD_BYTES
 
         factory_upload = any(key in args for key in ("factory_project_id", "factory_ticket_id"))
         if not factory_upload and agent_spec is not None and not agent_spec.tool_groups.files:
@@ -10516,13 +10542,16 @@ async def _execute_file_tool(
                 server.name == FACTORY_MCP_SERVICE and server.transport == "registry"
                 for server in agent_spec.mcp_servers
             ):
-                return "Error: Factory ticket images require this session's Factory tool selection"
+                return (
+                    "Error: Factory ticket attachments require this session's "
+                    "Factory tool selection"
+                )
             try:
                 project = _route_identifier(args["factory_project_id"], "Project")
                 ticket = _route_identifier(args["factory_ticket_id"], "Ticket")
             except ValueError as exc:
                 return f"Error: {exc}"
-            files_path = f"/v1/projects/{project}/tickets/{ticket}/attachments/images/v1"
+            files_path = f"/v1/projects/{project}/tickets/{ticket}/attachments"
         path = args.get("path")
         if not isinstance(path, str) or not path:
             return "Error: sys_files_upload failed: empty path"
@@ -10544,15 +10573,22 @@ async def _execute_file_tool(
         filename = resolved.name
         try:
             with safe_open(resolved, workspace) as f:
-                content = f.read(MAX_IMAGE_UPLOAD_BYTES + 1) if factory_upload else f.read()
-            if factory_upload and len(content) > MAX_IMAGE_UPLOAD_BYTES:
+                content = f.read(MAX_ATTACHMENT_UPLOAD_BYTES + 1) if factory_upload else f.read()
+            if factory_upload and len(content) > MAX_ATTACHMENT_UPLOAD_BYTES:
                 return (
-                    f"Error: Image exceeds the {MAX_IMAGE_UPLOAD_BYTES // (1024 * 1024)} MB limit"
+                    "Error: Attachment exceeds the "
+                    f"{MAX_ATTACHMENT_UPLOAD_BYTES // (1024 * 1024)} MB limit"
                 )
+            guessed_type = mimetypes.guess_type(filename)[0] or ""
+            image_upload = factory_upload and (
+                _sniff(content) is not None or guessed_type.startswith("image/")
+            )
+            if image_upload:
+                files_path += "/images/v1"
             resp = await server_client.post(
                 files_path,
                 files={"file": (filename, content)},
-                data={"image_only": "true"} if factory_upload else None,
+                data={"image_only": "true"} if image_upload else None,
                 headers={ORCHESTRATION_SOURCE_HEADER: conversation_id} if factory_upload else None,
                 timeout=60.0,
             )
@@ -10565,17 +10601,18 @@ async def _execute_file_tool(
                         {
                             "file_id": data["id"],
                             "url": data["url"],
-                            "markdown": f"![{label}]({data['url']})",
+                            "markdown": f"{'!' if image_upload else ''}[{label}]({data['url']})",
                         }
                     )
                 return json.dumps({"file_id": data.get("id"), "filename": filename})
             if factory_upload:
                 if resp.status_code == 404:
+                    upload_kind = "image uploads" if image_upload else "attachments"
                     return (
-                        "Error: Server does not support agent image uploads, "
+                        f"Error: Server does not support agent {upload_kind}, "
                         "or the Factory ticket is unavailable (404)"
                     )
-                return f"Error: Factory image upload returned {resp.status_code}: {resp.text}"
+                return f"Error: Factory attachment upload returned {resp.status_code}: {resp.text}"
             return f"Error: upload returned {resp.status_code}"
         except Exception as exc:  # noqa: BLE001
             return f"Error: sys_files_upload failed: {exc}"
@@ -11412,6 +11449,16 @@ async def _drain_inbox(
                     extra={"session_id": conversation_id},
                 )
                 items.append(f"[System: malformed terminal_idle inbox item ignored — {exc}]")
+            continue
+        if payload.get("type") == "child_question":
+            from omnigent.runtime import child_questions_stamp
+
+            deadline = payload.get("parent_deadline")
+            if isinstance(deadline, (int, float)) and deadline > time.time():
+                if child_questions_stamp():
+                    items.append(json.dumps(payload))
+                else:
+                    retry_payloads.append(payload)
             continue
         evaluation = await _evaluate_subagent_inbox_output(
             payload,

@@ -669,6 +669,7 @@ async def test_relocation_during_batch_preserves_unread_result_without_reposting
             settled_response_id: str | None,
             pending_settled_response_id: str | None = None,
             pending_settled_at: float | None = None,
+            end_offset: int | None = None,
         ) -> TranscriptReadResult:
             """Relocate after a real read, before its async caller can persist the cursor."""
             result = read_items(
@@ -677,6 +678,7 @@ async def test_relocation_during_batch_preserves_unread_result_without_reposting
                 settled_response_id,
                 pending_settled_response_id,
                 pending_settled_at,
+                end_offset,
             )
             _relocate()
             return result

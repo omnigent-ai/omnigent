@@ -146,19 +146,18 @@ export function teamAccess(owner: boolean, level: number): TeamAccess {
 
 export function FactoryTeamDialog({
   projectId,
+  reviewStageName,
   projectName,
   access,
   initialSelection = LEAD_IDENTITY_ID,
-  reviewWorkflow,
   onClose,
 }: {
   projectId: string;
+  reviewStageName?: string | null;
   projectName: string;
   access: TeamAccess;
   /** The member the dialog opens on, or `TEAM_ROUTING`; the Lead unless one was chosen. */
   initialSelection?: string;
-  /** Whether this project has an automatic review handoff stage. */
-  reviewWorkflow: boolean;
   onClose: () => void;
 }) {
   return (
@@ -185,11 +184,11 @@ export function FactoryTeamDialog({
           </DialogDescription>
         </DialogHeader>
         <FactoryTeamEditor
+          reviewStageName={reviewStageName}
           projectId={projectId}
           access={access}
           focusOnEntry={initialSelection === TEAM_ROUTING}
           initialSelection={initialSelection}
-          reviewWorkflow={reviewWorkflow}
         />
       </DialogContent>
     </Dialog>
@@ -199,27 +198,24 @@ export function FactoryTeamDialog({
 /** Shared Team editor used by the Rules page and the legacy-server dialog shell. */
 export function FactoryTeamEditor({
   projectId,
+  reviewStageName,
   access,
   active = true,
   focusOnEntry = false,
   initialSelection = LEAD_IDENTITY_ID,
-  reviewWorkflow,
   rulesRefusal = false,
-  routingStatus,
   onSelectionChange,
 }: {
   projectId: string;
+  reviewStageName?: string | null;
   access: TeamAccess;
   /** Keeps the page shell mounted without running its editor or reads while it is hidden. */
   active?: boolean;
   /** Moves focus only when an action has just entered this editor. */
   focusOnEntry?: boolean;
   initialSelection?: string;
-  reviewWorkflow: boolean;
   /** Turns identity-route denials into the durable Rules refusal state. */
   rulesRefusal?: boolean;
-  /** Shown at the top of Routing, above the router and reviewer choices. */
-  routingStatus?: ReactNode;
   onSelectionChange?: (selection: string, replace?: boolean) => void;
 }) {
   const root = useRef<HTMLDivElement>(null);
@@ -416,15 +412,14 @@ export function FactoryTeamEditor({
               <p className="text-sm text-muted-foreground">
                 Who receives the board’s routed events, and who reviews changes.
               </p>
-              {routingStatus}
               <RoutingChoices
+                reviewStageName={reviewStageName}
                 projectId={projectId}
                 identities={all}
                 access={access}
                 reviewerSupported={reviewerSupported}
                 reviewerIdentityId={identities.data?.reviewer_identity_id ?? null}
                 reviewerIdentityIds={identities.data.reviewer_identity_ids}
-                reviewWorkflow={reviewWorkflow}
               />
             </section>
             {/* Kept mounted under Routing, so an unsaved draft survives a look at it. */}
@@ -573,7 +568,15 @@ function useIdentityWriteState(projectId: string, identityId: string) {
   };
 }
 
-export const REVIEWER_HANDOFF_MISSING_MESSAGE = "Automatic review handoffs need a configured role.";
+function ReviewerDescription({ reviewStageName }: { reviewStageName?: string | null }) {
+  return (
+    <p className="text-muted-foreground">
+      {reviewStageName === null
+        ? "This project has no review stage, so the reviewer doesn't get tickets yet."
+        : `The reviewer gets each ticket when it moves to ${reviewStageName ?? "the review stage"}.`}
+    </p>
+  );
+}
 const REVIEWER_EDIT_ACCESS_MESSAGE = "Only project owners and Managers can edit reviewers.";
 
 function TeamRoutingSummary({
@@ -652,8 +655,10 @@ export function reviewerAssignmentSupported(page: IdentityPage | undefined): boo
   );
 }
 
-export function reviewerEmptyStateText(reviewWorkflow: boolean): string {
-  return reviewWorkflow ? "No reviewer set" : "Project owner only";
+export function reviewerEmptyStateText(owner: boolean): string {
+  return owner
+    ? "No reviewer: you review changes yourself."
+    : "No reviewer: the project owner reviews changes.";
 }
 
 export function useTeamCache(projectId: string) {
@@ -1547,20 +1552,20 @@ function TeamRoleSelect({
 
 function RoutingChoices({
   projectId,
+  reviewStageName,
   identities,
   access,
   reviewerSupported,
   reviewerIdentityId,
   reviewerIdentityIds,
-  reviewWorkflow,
 }: {
   projectId: string;
+  reviewStageName?: string | null;
   identities: ProjectIdentity[];
   access: TeamAccess;
   reviewerSupported: boolean;
   reviewerIdentityId: string | null;
   reviewerIdentityIds?: string[];
-  reviewWorkflow: boolean;
 }) {
   const { refresh, cacheAssignment } = useTeamCache(projectId);
   const queryClient = useQueryClient();
@@ -1600,18 +1605,21 @@ function RoutingChoices({
       />
       {reviewerSupported && reviewerIdentityIds !== undefined ? (
         <ReviewerChoices
+          reviewStageName={reviewStageName}
           projectId={projectId}
           identities={identities}
           identityIds={reviewerIdentityIds}
           canManage={access.canManage}
-          reviewWorkflow={reviewWorkflow}
+          owner={access.owner}
         />
       ) : (
         reviewerSupported && (
-          <div className="flex flex-col gap-2">
-            {reviewerIdentityId === null && <ReviewerEmptyState reviewWorkflow={reviewWorkflow} />}
+          <fieldset className="flex flex-col gap-2">
+            <legend className="mb-1">Reviewer</legend>
+            <ReviewerDescription reviewStageName={reviewStageName} />
+            {reviewerIdentityId === null && <ReviewerEmptyState owner={access.owner} />}
             <TeamRoleSelect
-              label="Reviews changes"
+              label="Reviewer"
               value={reviewerIdentityId ?? ""}
               emptyLabel="Project owner"
               identities={available}
@@ -1623,7 +1631,7 @@ function RoutingChoices({
             />
             {!access.canManage && <p role="status">{REVIEWER_EDIT_ACCESS_MESSAGE}</p>}
             {access.canManage && reviewerBusy && <p role="status">Saving reviewer…</p>}
-          </div>
+          </fieldset>
         )
       )}
       <InlineError error={router.error ?? reviewer.error} />
@@ -1633,16 +1641,18 @@ function RoutingChoices({
 
 function ReviewerChoices({
   projectId,
+  reviewStageName,
   identities,
   identityIds,
   canManage,
-  reviewWorkflow,
+  owner,
 }: {
   projectId: string;
+  reviewStageName?: string | null;
   identities: ProjectIdentity[];
   identityIds: string[];
   canManage: boolean;
-  reviewWorkflow: boolean;
+  owner: boolean;
 }) {
   const { refresh, cacheReviewers } = useTeamCache(projectId);
   const queryClient = useQueryClient();
@@ -1683,14 +1693,15 @@ function ReviewerChoices({
           : null;
   return (
     <fieldset className="flex flex-col gap-2" disabled={!canManage || busy}>
-      <legend className="mb-1">Reviews changes</legend>
+      <legend className="mb-1">Reviewer</legend>
+      <ReviewerDescription reviewStageName={reviewStageName} />
       <p className="text-muted-foreground">
         Any selected role may approve changes. Tickets entering review go to every selected role.
         Choose up to {FACTORY_REVIEWERS_MAX}; additional reviewers must be roles created by a
         person.
       </p>
       {identityIds.length === 0 ? (
-        <ReviewerEmptyState reviewWorkflow={reviewWorkflow} />
+        <ReviewerEmptyState owner={owner} />
       ) : (
         <ol className="flex flex-col gap-2">
           {identityIds.map((id, index) => {
@@ -1741,15 +1752,6 @@ function ReviewerChoices({
   );
 }
 
-function ReviewerEmptyState({ reviewWorkflow }: { reviewWorkflow: boolean }) {
-  return (
-    <div className="flex flex-col gap-1">
-      <p className={reviewWorkflow ? "text-amber-700 dark:text-amber-300" : undefined}>
-        {reviewerEmptyStateText(reviewWorkflow)}
-      </p>
-      {reviewWorkflow && (
-        <p className="text-muted-foreground">{REVIEWER_HANDOFF_MISSING_MESSAGE}</p>
-      )}
-    </div>
-  );
+function ReviewerEmptyState({ owner }: { owner: boolean }) {
+  return <p className="text-muted-foreground">{reviewerEmptyStateText(owner)}</p>;
 }
