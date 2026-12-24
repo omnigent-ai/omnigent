@@ -273,7 +273,7 @@ def is_merge_ask_for(ask: Ask, url: str, *, linked_urls: Sequence[str] = ()) -> 
     target = "(?:" + "|".join(targets) + ")"
     wrapped_target = rf"(?:{target}|`{target}`|<{target}>|\*\*{target}\*\*)"
     request = (
-        r"(?:@\S+[ \t]+)?"
+        r"(?:@[A-Za-z0-9._%+@-]+[ \t]+)?"
         r"(?:(?:please|(?:can|could|would|will)[ \t]+you(?:[ \t]+please)?)[ \t]+)?"
         r"merge[ \t]+(?:(?:the|this|that|pr|pull[ \t]+request)[ \t]+)?"
     )
