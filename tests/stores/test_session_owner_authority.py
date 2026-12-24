@@ -1,16 +1,20 @@
-"""The session owner lookup picks the rank-sort reference's grant from bounded index reads.
+"""The session owner lookup picks the rank-sort reference's grant.
 
 The reference ranks every live, non-public grant by level rank, the lowest user id
 breaking a tie. The lookup must agree for every mix of levels and account states,
-settle a live owner or a session with no grants in one read, read the lower levels'
-first grants and then the later pages of levels that have one from
-``ix_session_permissions_conversation_level`` without sorting, and fail rather than
-answer from a lower level once it has spent its grant budget skipping deleted and
-public grantees.
+with comment sharing off or on.
+
+With comment sharing off, the lookup is one read for any grants, and a tie on rank
+may go to either grantee. With it on, it settles a live owner or a session with no
+grants in one read, reads the lower levels' first grants and then the later pages
+of levels that have one from ``ix_session_permissions_conversation_level`` without
+sorting, and fails rather than answer from a lower level once it has spent its
+grant budget skipping deleted and public grantees.
 """
 
 from __future__ import annotations
 
+import itertools
 import random
 import re
 import uuid
@@ -42,21 +46,34 @@ LIVE, DELETED, EXTERNAL = "live", "deleted", "external"
 Grants = dict[str, tuple[int, str]]
 
 
-def _reference(grants: Grants, *, owner_only: bool) -> str | None:
-    """Rank the whole grant set: the pick the indexed lookup must reproduce."""
-    ranked = sorted(
+def _ranked(grants: Grants, *, owner_only: bool) -> list[tuple[int, str]]:
+    """The grantees that may be the owner, highest rank first, then by name."""
+    return sorted(
         (-level_rank(level), name)
         for name, (level, state) in grants.items()
         if name != RESERVED_USER_PUBLIC
         and state != DELETED
         and (not owner_only or level == LEVEL_OWNER)
     )
+
+
+def _reference(grants: Grants, *, owner_only: bool) -> str | None:
+    """Rank the whole grant set: the pick the indexed lookup must reproduce."""
+    ranked = _ranked(grants, owner_only=owner_only)
     return ranked[0][1] if ranked else None
 
 
-def _seed(db_uri: str, grants: Grants) -> tuple[SqlAlchemyConversationStore, str, dict[str, str]]:
-    """Store the grants as rows, as legacy data or any writer may have left them."""
+def _store(db_uri: str, *, comment_sharing: bool) -> SqlAlchemyConversationStore:
     conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.comment_sharing_enabled = lambda: comment_sharing
+    return conversations
+
+
+def _seed(
+    db_uri: str, grants: Grants, *, comment_sharing: bool = True
+) -> tuple[SqlAlchemyConversationStore, str, dict[str, str]]:
+    """Store the grants as rows, as legacy data or any writer may have left them."""
+    conversations = _store(db_uri, comment_sharing=comment_sharing)
     conv_id = conversations.create_conversation().id
     # Shared databases keep users across sessions, so each session gets its own names.
     prefix = uuid.uuid4().hex[:8]
@@ -116,16 +133,22 @@ def small_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sqlalchemy_store, "_SESSION_OWNER_SCAN_BUDGET", 5)
 
 
-def _assert_matches_reference(db_uri: str, grants: Grants) -> None:
-    conversations, conv_id, ids = _seed(db_uri, grants)
+def _assert_matches_reference(
+    db_uri: str, grants: Grants, *, comment_sharing: bool = True
+) -> None:
+    conversations, conv_id, ids = _seed(db_uri, grants, comment_sharing=comment_sharing)
     for owner_only in (False, True):
         expected = _reference(grants, owner_only=owner_only)
         found = conversations.get_session_owner_authority(conv_id, owner_only=owner_only)
-        context = f"grants={grants} owner_only={owner_only}"
+        context = f"grants={grants} owner_only={owner_only} comment_sharing={comment_sharing}"
         if expected is None:
             assert found is None, context
         else:
             assert found is not None, context
+            if not comment_sharing:
+                ranked = _ranked(grants, owner_only=owner_only)
+                tied = {name for rank, name in ranked if rank == ranked[0][0]}
+                expected = next((name for name in tied if ids[name] == found.user_id), expected)
             assert found.user_id == ids[expected], context
             # An external identity has no user row and so no generation.
             assert found.generation == _generation(db_uri, ids[expected]), context
@@ -135,6 +158,12 @@ def _assert_matches_reference(db_uri: str, grants: Grants) -> None:
         ), context
 
 
+_COMMENT_SHARING = pytest.mark.parametrize(
+    "comment_sharing", [pytest.param(False, id="sharing-off"), pytest.param(True, id="sharing-on")]
+)
+
+
+@_COMMENT_SHARING
 @pytest.mark.parametrize(
     "grants",
     [
@@ -186,11 +215,16 @@ def _assert_matches_reference(db_uri: str, grants: Grants) -> None:
         ),
     ],
 )
-def test_owner_matches_the_rank_sort_reference(db_uri: str, grants: Grants) -> None:
-    _assert_matches_reference(db_uri, grants)
+def test_owner_matches_the_rank_sort_reference(
+    db_uri: str, grants: Grants, comment_sharing: bool
+) -> None:
+    _assert_matches_reference(db_uri, grants, comment_sharing=comment_sharing)
 
 
-def test_owner_matches_the_rank_sort_reference_on_generated_mixes(db_uri: str) -> None:
+@_COMMENT_SHARING
+def test_owner_matches_the_rank_sort_reference_on_generated_mixes(
+    db_uri: str, comment_sharing: bool
+) -> None:
     rng = random.Random(20261222)
     names = [f"{letter}{digit}" for letter in "abcdef" for digit in "12"]
     for _ in range(40):
@@ -206,6 +240,7 @@ def test_owner_matches_the_rank_sort_reference_on_generated_mixes(db_uri: str) -
                 )
                 for name in chosen
             },
+            comment_sharing=comment_sharing,
         )
 
 
@@ -316,7 +351,7 @@ def test_owner_lookup_fails_rather_than_answer_from_a_lower_level(
 
 def test_owner_lookup_budget_counts_every_grant_it_reads(db_uri: str) -> None:
     budget = sqlalchemy_store._SESSION_OWNER_SCAN_BUDGET
-    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations = _store(db_uri, comment_sharing=True)
     conv_id = conversations.create_conversation().id
     prefix = uuid.uuid4().hex[:8]
     # Deleted owners sorting before the live owner fill all but the budget's last grant.
@@ -370,7 +405,11 @@ def _explain(connection: sa.Connection, statement: str, parameters: Any) -> str:
 
 
 def _owner_reads(
-    db_uri: str, conversations: SqlAlchemyConversationStore, conv_id: str
+    db_uri: str,
+    conversations: SqlAlchemyConversationStore,
+    conv_id: str,
+    *,
+    owner_only: bool = False,
 ) -> tuple[str | None, list[tuple[str, Any]]]:
     """The session's owner, with the grant reads that found it."""
     engine = get_or_create_engine(db_uri)
@@ -382,7 +421,7 @@ def _owner_reads(
 
     sa.event.listen(engine, "before_cursor_execute", record)
     try:
-        return conversations.get_session_owner(conv_id), reads
+        return conversations.get_session_owner(conv_id, owner_only=owner_only), reads
     finally:
         sa.event.remove(engine, "before_cursor_execute", record)
 
@@ -483,3 +522,60 @@ def test_owner_lookup_reads_no_level_below_the_lowest_stored(db_uri: str) -> Non
     assert owner == ids["c000"]
     assert len(reads) == 3, reads
     assert reads[1][0].upper().count("UNION ALL") == 1, reads
+
+
+@pytest.mark.parametrize(
+    ("grants", "reads_with_sharing_on"),
+    [
+        pytest.param({"a1": (LEVEL_OWNER, LIVE), "b1": (LEVEL_READ, LIVE)}, 1, id="owner"),
+        pytest.param({"a1": (LEVEL_READ, LIVE)}, 2, id="ownerless-reader"),
+        pytest.param({}, 1, id="no-grants"),
+        pytest.param(
+            {"a1": (LEVEL_COMMENT, LIVE), "b1": (LEVEL_READ, LIVE)}, 2, id="ownerless-commenter"
+        ),
+        pytest.param(
+            {"a1": (LEVEL_COMMENT, LIVE), "b1": (LEVEL_EDIT, LIVE)}, 2, id="editor-over-commenter"
+        ),
+        pytest.param(
+            {"a1": (LEVEL_COMMENT, LIVE), "z1": (LEVEL_OWNER, LIVE)}, 1, id="owner-over-commenter"
+        ),
+        pytest.param(
+            {"a1": (LEVEL_OWNER, DELETED), "b1": (LEVEL_OWNER, LIVE)}, 2, id="deleted-first-owner"
+        ),
+        pytest.param(
+            {"a1": (LEVEL_READ, DELETED), "b1": (LEVEL_READ, LIVE)}, 3, id="deleted-first-reader"
+        ),
+        pytest.param(
+            {RESERVED_USER_PUBLIC: (LEVEL_EDIT, EXTERNAL), "z1": (LEVEL_READ, LIVE)},
+            3,
+            id="public-grant-first",
+        ),
+    ],
+)
+def test_owner_read_count_with_comment_sharing_off_and_on(
+    db_uri: str, grants: Grants, reads_with_sharing_on: int
+) -> None:
+    """With comment sharing off, any grants take one read; with it on, the bounded reads."""
+    for comment_sharing, owner_only in itertools.product((False, True), (False, True)):
+        conversations, conv_id, ids = _seed(db_uri, grants, comment_sharing=comment_sharing)
+        owner, reads = _owner_reads(db_uri, conversations, conv_id, owner_only=owner_only)
+        expected = _reference(grants, owner_only=owner_only)
+        context = (comment_sharing, owner_only, reads)
+        assert owner == (None if expected is None else ids[expected]), context
+        # An owner-only read with comment sharing on pages the owner level alone, in one page here.
+        expected_reads = reads_with_sharing_on if comment_sharing and not owner_only else 1
+        assert len(reads) == expected_reads, context
+
+
+@pytest.mark.usefixtures("small_budget")
+def test_owner_read_with_comment_sharing_off_has_no_grant_budget(db_uri: str) -> None:
+    # More deleted owners sort before the live one than the bounded reads may skip.
+    grants: Grants = {**_DELETED_OWNERS, "z1": (LEVEL_OWNER, LIVE), "b1": (LEVEL_MANAGE, LIVE)}
+    conversations, conv_id, ids = _seed(db_uri, grants, comment_sharing=False)
+    for owner_only in (False, True):
+        owner, reads = _owner_reads(db_uri, conversations, conv_id, owner_only=owner_only)
+        assert owner == ids["z1"]
+        assert len(reads) == 1, reads
+    conversations.comment_sharing_enabled = lambda: True
+    with pytest.raises(ValueError, match="budget"):
+        conversations.get_session_owner(conv_id)

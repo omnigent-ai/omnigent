@@ -1,7 +1,8 @@
 """What a usage write does when its session's owner can't be settled.
 
-The owner lookup skips deleted and public grantees, but reads a fixed budget of
-grants and fails past it rather than answer from a lower level. A usage report
+With comment sharing on, the owner lookup skips deleted and public grantees, but
+reads a fixed budget of grants and fails past it rather than answer from a lower
+level. With it off, the lookup is one statement with no budget. A usage report
 reads the owner to attribute the turn's cost to the owner's daily spend, before
 it writes anything, so a spent budget leaves both the usage and the cost unwritten.
 The runner relay writes a turn's usage first and charges the daily cost after, so
@@ -83,6 +84,7 @@ async def test_usage_report_fails_whole_when_the_owner_scan_is_spent(
     # A budget of two grants: the two deleted owners use it up before the live one.
     monkeypatch.setattr(sqlalchemy_store, "_SESSION_OWNER_PAGE_SIZE", 2)
     monkeypatch.setattr(sqlalchemy_store, "_SESSION_OWNER_SCAN_BUDGET", 2)
+    monkeypatch.setattr(app.state, "comment_sharing", lambda: True)
     store = SqlAlchemyConversationStore(db_uri)
     conv_id = store.create_conversation().id
     owner = _grant_owner_behind_two_deleted_owners(db_uri, conv_id)
@@ -106,11 +108,18 @@ async def test_usage_report_fails_whole_when_the_owner_scan_is_spent(
     assert conversation.session_usage == {}
     assert store.get_daily_cost(owner, today) == 0.0
 
-    # One more grant of budget reaches the live owner, who is charged the report.
-    monkeypatch.setattr(sqlalchemy_store, "_SESSION_OWNER_SCAN_BUDGET", 3)
+    # With comment sharing off, the app's owner read has no budget: the live owner is charged.
+    monkeypatch.setattr(app.state, "comment_sharing", lambda: False)
     response = await report(0.5)
     assert response.status_code == 202, response.text
     assert store.get_daily_cost(owner, today) == pytest.approx(0.5)
+
+    # On again, one more grant of budget reaches the live owner, who is charged the next report.
+    monkeypatch.setattr(app.state, "comment_sharing", lambda: True)
+    monkeypatch.setattr(sqlalchemy_store, "_SESSION_OWNER_SCAN_BUDGET", 3)
+    response = await report(1.0)
+    assert response.status_code == 202, response.text
+    assert store.get_daily_cost(owner, today) == pytest.approx(1.0)
 
 
 @pytest.mark.asyncio
@@ -128,6 +137,7 @@ async def test_relay_keeps_streaming_the_turn_when_the_owner_scan_is_spent(
 
     monkeypatch.setattr(orchestration, "notify_stored_turn_end", record_turn_end)
     store = SqlAlchemyConversationStore(db_uri)
+    store.comment_sharing_enabled = lambda: True
     session_id = store.create_conversation().id
     owner = _grant_owner_behind_two_deleted_owners(db_uri, session_id)
     today = _today()

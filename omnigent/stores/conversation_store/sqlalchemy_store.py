@@ -4483,15 +4483,21 @@ class SqlAlchemyConversationStore(ConversationStore):
     ) -> AccountAuthority | None:
         """Read the owner grant and registration together, including external identities.
 
-        The owner is the live grantee whose level ranks highest, the lowest user
-        id breaking a tie. Ranks don't follow stored levels (a comment grant's 5
-        is above the owner's 4), so levels are read one at a time from the
-        highest rank (only the owner level with ``owner_only``), each in user id
-        order from ``ix_session_permissions_conversation_level``, a page at a
-        time, with each grantee's user row. The first live grantee is the owner:
-        a deleted user and the public grant are skipped here rather than in the
-        query, which the index can't filter, and a grantee with no user row is an
+        The owner is the live, non-public grantee whose level ranks highest. Ranks
+        don't follow stored levels: a comment grant's 5 ranks below edit's 2. A
+        deleted user is never the owner, and a grantee with no user row is an
         external identity.
+
+        Unless comment sharing is on, one statement reads the owner, whatever the
+        session's grants: it ranks them in SQL, skips deleted and public grantees,
+        and leaves a tie to the database, with no grant budget.
+
+        With comment sharing on, the lowest user id breaks a tie. Levels are read
+        one at a time from the highest rank (only the owner level with
+        ``owner_only``), each in user id order from
+        ``ix_session_permissions_conversation_level``, a page at a time, with each
+        grantee's user row. Deleted and public grantees are skipped here rather
+        than in the query, which the index can't filter.
 
         One statement first takes two one-row index seeks: the owner level's
         first grant, and the session's first grant in index order, which is its
@@ -4506,13 +4512,38 @@ class SqlAlchemyConversationStore(ConversationStore):
         the first grant read there and pages on after it, so no grant is read
         twice.
 
-        :raises SessionOwnerScanExhausted: If ``_SESSION_OWNER_SCAN_BUDGET``
-            grants were taken in rank order without settling the owner, instead
-            of answering from a lower level.
+        :raises SessionOwnerScanExhausted: With comment sharing on, if
+            ``_SESSION_OWNER_SCAN_BUDGET`` grants were taken in rank order without
+            settling the owner, instead of answering from a lower level.
         """
         from omnigent.server.auth import LEVEL_OWNER, LEVEL_RANKS, RESERVED_USER_PUBLIC, level_rank
 
         workspace_id = current_workspace_id()
+        comment_sharing = self.comment_sharing_enabled
+        if comment_sharing is None or not comment_sharing():
+            query = (
+                select(SqlSessionPermission.user_id, SqlUser.account_generation)
+                .outerjoin(
+                    SqlUser,
+                    and_(
+                        SqlUser.workspace_id == SqlSessionPermission.workspace_id,
+                        SqlUser.id == SqlSessionPermission.user_id,
+                    ),
+                )
+                .where(SqlSessionPermission.workspace_id == workspace_id)
+                .where(SqlSessionPermission.conversation_id == conversation_id)
+                .where(SqlSessionPermission.user_id != RESERVED_USER_PUBLIC)
+                .where(SqlUser.deleted_at.is_(None))
+                .order_by(case(LEVEL_RANKS, value=SqlSessionPermission.level, else_=0).desc())
+                .limit(1)
+            )
+            if owner_only:
+                query = query.where(SqlSessionPermission.level == LEVEL_OWNER)
+            with self._session("select_session_owner") as session:
+                row = session.execute(query).one_or_none()
+            if row is None:
+                return None
+            return AccountAuthority(row.user_id, row.account_generation, workspace_id)
 
         def grants_at(level: int | None) -> Select[Any]:
             """One level's grants with their grantees' user rows, in user id order.
