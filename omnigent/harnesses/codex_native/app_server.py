@@ -4218,7 +4218,8 @@ async def trust_plugin_codex_hooks(
         ``None`` when the screen shows no count.
     :returns: Keys of hooks still untrusted afterwards, from any source; empty when this
         pass trusted plugin hooks and nothing is left. ``None`` when the listing's untrusted
-        hooks for *cwd* can't account for every hook the review counts; nothing is written.
+        hooks for *cwd* can't account for every hook the review counts, before or after
+        the trust write.
     :raises RuntimeError: When the listing after the trust write has no hooks for *cwd*.
     """
     all_hooks = _listed_cwd_hooks(await request("hooks/list", {"cwds": [cwd]}), cwd) or []
@@ -4233,6 +4234,9 @@ async def trust_plugin_codex_hooks(
     relisted = _listed_cwd_hooks(await request("hooks/list", {"cwds": [cwd]}), cwd)
     if not relisted:
         raise RuntimeError(f"hooks/list lists no hooks for {cwd} after the plugin trust write")
+    if not {str(h.get("key")) for h in untrusted} <= {str(h.get("key")) for h in relisted}:
+        # A hook the review counts dropped out of the re-list, so Trust all could trust it.
+        return None
     _logger.info(
         "codex plugin hook trust: trusted %d hook(s) for cwd %s", len(plugin_untrusted), cwd
     )

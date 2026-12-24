@@ -329,6 +329,11 @@ _TRUSTED_PLUGIN_HOOK = _hook(
             id="menu-counts-more-hooks",
         ),
         pytest.param([None, {"result": {"data": []}}], 1, id="missing-verification"),
+        pytest.param(
+            [None, {"result": {"data": [{"cwd": _CWD, "hooks": [_TRUSTED_PLUGIN_HOOK]}]}}],
+            1,
+            id="re-list-drops-a-counted-hook",
+        ),
     ],
 )
 async def test_review_the_listing_cannot_account_for_gets_a_card_not_trust_all(
