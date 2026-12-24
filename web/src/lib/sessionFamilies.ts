@@ -17,6 +17,11 @@ export function isSessionPinned(row: Conversation, pinnedIds?: ReadonlySet<strin
   return row.labels?.[PINNED_LABEL_KEY] !== undefined || pinnedIds?.has(row.id) === true;
 }
 
+/** Whether consecutive rows belong to the same session family. */
+export function continuesSessionFamily(row: Conversation, previous: Conversation): boolean {
+  return row.family != null && row.family.id === previous.family?.id;
+}
+
 /** Display groups retain a surviving representative while deletion metadata refreshes. */
 export function sessionFamilyGroups(rows: readonly Conversation[]): Map<string, Conversation[]> {
   const families = new Map<string, Conversation[]>();

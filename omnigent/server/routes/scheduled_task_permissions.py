@@ -32,6 +32,7 @@ from omnigent.db.account_authority import (
 from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import Project, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.managed_tasks import manager_ownership_policy
 from omnigent.factory.slack_trigger import manager_marker_policy
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
@@ -549,7 +550,7 @@ def register_scheduled_task_permissions_routes(
         """
         store = require_sharing(request, granting=True)
         task = await owned_task(request, scheduled_task_id)
-        manager_marker_policy(task.prompt, "share")
+        await asyncio.to_thread(manager_ownership_policy, request, task, "share")
         if not body.user_id.strip():
             raise OmnigentError(
                 "Name a user or group to share the automation with",
