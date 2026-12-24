@@ -1146,8 +1146,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           }
           if (timer === null || dueAt > due) {
             armAt(due);
-            spacedReadDue = true;
           }
+          // A change is owed a read, whichever timer runs it, so pausing for push must keep that timer.
+          spacedReadDue = true;
         }
         function poll() {
           timer = null;
@@ -1240,6 +1241,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         function stopAfterTerminalError() {
           stopped = true;
           dirty = false;
+          ownWriteDirty = false;
           clearTimeout(timer);
           feedWatchers.delete(record);
           stopChangeFeedIfIdle();

@@ -2347,6 +2347,9 @@ describe("omnigent SDK runtime", () => {
         });
         await vi.advanceTimersByTimeAsync(0);
         expect(cardSnapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-7"]);
+        // That follow-up was the write's one read: no spaced read follows it.
+        await vi.advanceTimersByTimeAsync(RELIST_SPACING_MS * 2);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
       });
 
       it("reads an own write at once for a watch that is backing off a failed read", async () => {
