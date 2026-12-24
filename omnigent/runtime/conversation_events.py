@@ -48,14 +48,41 @@ class ConversationEventAccumulator:
     response_id: str | None = None
     model_id: str | None = None
     tool_response_ids: dict[str, str] = field(default_factory=dict)
+    segment_started: bool = False
 
     def normalized_text(self) -> str:
         return normalized_assistant_text(self.text)
+
+    def adopt_runner_segment(self, segment: object) -> None:
+        if not self.segment_started and isinstance(segment, dict):
+            text = segment.get("text")
+            if isinstance(text, str) and text.endswith("".join(self.text)):
+                self.text[:] = [text]
+                response_id = segment.get("response_id")
+                if self.response_id is None and isinstance(response_id, str):
+                    self.response_id = response_id
+                model_id = segment.get("model_id")
+                if self.model_id is None and isinstance(model_id, str):
+                    self.model_id = model_id
+        self.segment_started = True
+
+    def runner_segment(self, event: dict[str, Any]) -> dict[str, Any] | None:
+        self.observe(event)
+        if not self.text or not self.text_boundaries(event):
+            return None
+        segment = {
+            "text": "".join(self.text),
+            "response_id": self.response_id,
+            "model_id": self.model_id,
+        }
+        self.text.clear()
+        return segment
 
     def observe(self, event: dict[str, Any]) -> None:
         event_type = event.get("type")
         if event_type == "session.status" and event.get("status") == "running":
             self.text.clear()
+            self.segment_started = True
             return
         if event_type == "response.in_progress":
             response = event.get("response", {})

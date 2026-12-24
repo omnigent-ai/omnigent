@@ -12549,6 +12549,9 @@ async def _relay_runner_stream_once(
                     except json.JSONDecodeError:
                         continue
                     evt_type = event.get("type", "")
+                    relay_segment = event.pop("relay_segment", None)
+                    if conversation_events.text_boundaries(event):
+                        conversation_events.adopt_runner_segment(relay_segment)
                     if evt_type == "session.status":
                         status_intake = _next_status_intake()
                         status_at_intake = _session_status_cache.get(session_id)

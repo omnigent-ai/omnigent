@@ -2941,6 +2941,11 @@ async def test_session_stream_receives_events() -> None:
     assert len(harness_events) >= 2, (
         f"Expected at least 2 harness events, got {len(harness_events)}: {harness_events}"
     )
+    streamed_text = "".join(
+        e["delta"] for e in harness_events if e.get("type") == "response.output_text.delta"
+    )
+    completed = next(e for e in harness_events if e.get("type") == "response.completed")
+    assert completed["relay_segment"]["text"] == streamed_text
 
 
 @pytest.mark.asyncio

@@ -9892,15 +9892,21 @@ export async function pumpStreamEvents(
         // FIFO (findIndex): the relay flushes segments in order, so the
         // first unstamped match is the one this item persisted.
         const itemId = block.ctx.itemId;
+        const committed: TextDone = block;
         const matchesStreamed = (b: AnyBlock): b is TextDone =>
           b.type === "text_done" &&
           !b.ctx.itemId &&
-          b.ctx.responseId === block.ctx.responseId &&
-          b.fullText === block.fullText;
+          ((b.ctx.responseId === committed.ctx.responseId && b.fullText === committed.fullText) ||
+            (b.fullText.length > 0 &&
+              b.fullText.length < committed.fullText.length &&
+              committed.fullText.endsWith(b.fullText)));
+        const stamped = (streamed: TextDone): TextDone =>
+          streamed.fullText === committed.fullText
+            ? { ...streamed, ctx: { ...streamed.ctx, itemId } }
+            : { ...committed, ctx: { ...streamed.ctx, itemId } };
         const bufferAt = buffer.findIndex(matchesStreamed);
         if (bufferAt !== -1) {
-          const streamed = buffer[bufferAt] as TextDone;
-          buffer[bufferAt] = { ...streamed, ctx: { ...streamed.ctx, itemId } };
+          buffer[bufferAt] = stamped(buffer[bufferAt] as TextDone);
           continue;
         }
         if (get().blocks.some(matchesStreamed)) {
@@ -9910,9 +9916,8 @@ export async function pumpStreamEvents(
           set((s) => {
             const at = s.blocks.findIndex(matchesStreamed);
             if (at === -1) return {};
-            const streamed = s.blocks[at]!;
             const next = s.blocks.slice();
-            next[at] = { ...streamed, ctx: { ...streamed.ctx, itemId } };
+            next[at] = stamped(s.blocks[at] as TextDone);
             return { blocks: next };
           });
           continue;

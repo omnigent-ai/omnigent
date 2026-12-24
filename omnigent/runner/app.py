@@ -271,6 +271,10 @@ from omnigent.runtime import (
     set_remote_child_questions_available,
     set_remote_routing_available,
 )
+from omnigent.runtime.conversation_events import (
+    TERMINAL_RESPONSE_EVENT_TYPES,
+    ConversationEventAccumulator,
+)
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
 from omnigent.runtime.host_restart import HostRestartNotices, runner_boot_id
 from omnigent.runtime.prompt import (
@@ -2297,6 +2301,7 @@ def create_runner_app(
     _session_histories = _session_histories_ref
     _last_server_item_id: dict[str, str] = {}
     _session_event_queues = _session_event_queues_ref
+    _session_relay_segments: dict[str, ConversationEventAccumulator] = {}
     app.state.session_event_queues = _session_event_queues
     app.state.session_sub_agent_refusals = _session_sub_agent_refusals
     from omnigent.runner.native_input_completion import NativeInputCompletions
@@ -2645,6 +2650,13 @@ def create_runner_app(
 
         event_body = cast(_JsonObject, event)
         pending_elicitations.record_publish(session_id, event_body)
+        relay_segments = _session_relay_segments.setdefault(
+            session_id, ConversationEventAccumulator()
+        )
+        if (relay_segment := relay_segments.runner_segment(event_body)) is not None:
+            event_body = {**event_body, "relay_segment": relay_segment}
+        if event_body.get("type") in TERMINAL_RESPONSE_EVENT_TYPES:
+            _session_relay_segments.pop(session_id, None)
         if not str(event_body.get("type", "")).startswith("session."):
             _last_event_published_at[0] = time.monotonic()
         queue = _session_event_queues.get(session_id)
@@ -5326,6 +5338,7 @@ def create_runner_app(
             _binding.relay.close()
         _session_histories.pop(session_id, None)
         _last_server_item_id.pop(session_id, None)
+        _session_relay_segments.pop(session_id, None)
         for pending in pending_elicitations.snapshot_for(session_id):
             pending_elicitations.resolve(session_id, pending["elicitation_id"])
         if torn_down_event_queue := _session_event_queues.pop(session_id, None):
