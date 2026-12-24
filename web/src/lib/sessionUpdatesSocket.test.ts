@@ -1256,6 +1256,38 @@ describe("sessionUpdatesSocket on a project route under a rate limit", () => {
     vi.useRealTimers();
   });
 
+  it("still falls back to the root route after three failed opens while a window is open at the dial", async () => {
+    const answer = (retryAfter: string) =>
+      modules.serverRestart.observeServerResponse(() =>
+        Promise.resolve(
+          new Response("{}", {
+            status: 429,
+            headers: { "content-type": "application/json", "Retry-After": retryAfter },
+          }),
+        ),
+      );
+    await answer("1");
+    const socket = new modules.sockets.SessionUpdatesSocket("/v1/factory/updates");
+    try {
+      // The first dial waits out the window; another panel's 429 then extends it, and that
+      // wait's end dials while the window is still open. No 429 comes during the handshakes.
+      socket.start();
+      vi.advanceTimersByTime(500);
+      await answer("10");
+      vi.advanceTimersByTime(500);
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        expect(FakeWebSocket.instances).toHaveLength(attempt);
+        expect(new URL(latestWs().url).pathname).toBe("/v1/projects/first/factory/updates");
+        latestWs().close(1006);
+        vi.advanceTimersByTime(11_000);
+      }
+      expect(FakeWebSocket.instances).toHaveLength(4);
+      expect(new URL(latestWs().url).pathname).toBe("/v1/factory/updates");
+    } finally {
+      socket.stop();
+    }
+  });
+
   it("doesn't count a handshake refused while the page is rate limited as a failed open", async () => {
     const socket = new modules.sockets.SessionUpdatesSocket("/v1/factory/updates");
     try {

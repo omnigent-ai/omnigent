@@ -37,7 +37,6 @@ import {
   closeReasonRetryAfterMs,
   noteRateLimited,
   rateLimitRefusalCount,
-  rateLimitRemainingMs,
   rateLimitWaitMs,
 } from "@/lib/throttleWindow";
 import { updatesRoutingKey } from "@/lib/sessionHost";
@@ -529,13 +528,12 @@ export class SessionUpdatesSocket implements UpdatesTransport {
    */
   private scheduleReconnect(afterHealthyConnection = false): void {
     if (!this.started || this.reconnectTimer !== null) return;
-    // The browser hides a refused upgrade's 429, so a handshake that fails while the
-    // page is rate limited is taken as one. It keeps the project route, and its wait
-    // (in nextReconnectDelay) is the rate-limit window.
-    const refusedByLimit =
-      this.openedAt === null &&
-      (rateLimitRemainingMs() > 0 || rateLimitRefusalCount() !== this.refusalsAtDial);
-    if (this.routedProjectId !== null && this.openedAt === null && !refusedByLimit)
+    // Browsers hide an upgrade's 429: a handshake refused for rate limiting keeps the
+    // project route and waits out the window (see nextReconnectDelay).
+    const failedOpen = this.openedAt === null;
+    // Only a 429 noted during this dial marks the failure as a refusal.
+    const refusedByLimit = failedOpen && rateLimitRefusalCount() !== this.refusalsAtDial;
+    if (this.routedProjectId !== null && failedOpen && !refusedByLimit)
       this.failedProjectOpens += 1;
     this.failedAttempts += 1;
     const hidden = !afterHealthyConnection && isPageHidden();

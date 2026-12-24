@@ -87,7 +87,11 @@ import {
   type TicketReadPages,
 } from "@/lib/factoryApi";
 import { isSupersededWrite } from "@/lib/supersededWrite";
-import { rateLimitRemainingMs } from "@/lib/throttleWindow";
+import {
+  registerRateLimitRecovery,
+  rateLimitRefusalCount,
+  rateLimitRemainingMs,
+} from "@/lib/throttleWindow";
 import { createStoredPreference } from "@/lib/storedChoicePreference";
 import { ApiError } from "@/lib/sessionsApi";
 import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
@@ -2237,29 +2241,91 @@ function TicketLane({
   overlayClearance?: string;
 }) {
   const queryClient = useQueryClient();
-  const readKey = [...factoryKeys.boardReadState(projectId, viewerId), stage.id];
+  const readKey = useMemo(
+    () => [...factoryKeys.boardReadState(projectId, viewerId), stage.id],
+    [projectId, viewerId, stage.id],
+  );
   // Keep the small marker snapshots through view switches, with normal inactive retention.
   // Ticket pages still expire immediately so their cursors and cards always restart.
   useQuery<TicketReadPages>({ queryKey: readKey, queryFn: skipToken });
-  const laneKey = [...factoryKeys.boardView(projectId, viewerId, actions), "lane", stage.id];
+  const laneKey = useMemo(
+    () => [...factoryKeys.boardView(projectId, viewerId, actions), "lane", stage.id],
+    [projectId, viewerId, actions, stage.id],
+  );
+  // Pages whose markers were not read: they loaded during a rate-limit window, uncached.
+  const unreadPages = useRef(new Set<string>());
+  // A page's markers during a rate-limit window: cached ones stay, uncached ones wait for the
+  // window's end (the recovery below) and no read is sent now.
+  const readMarkers = (cursor: string | null, cached: TicketReadState[] | undefined) => {
+    const cursorKey = JSON.stringify(cursor);
+    if (rateLimitRemainingMs() > 0) {
+      if (cached === undefined) unreadPages.current.add(cursorKey);
+      return Promise.resolve({ data: cached ?? [], next_cursor: null });
+    }
+    return getReadState(projectId, stage.id, cursor).then(
+      (page) => {
+        unreadPages.current.delete(cursorKey);
+        return page;
+      },
+      () => {
+        unreadPages.current.add(cursorKey);
+        return { data: [], next_cursor: null };
+      },
+    );
+  };
+  useEffect(
+    () =>
+      registerRateLimitRecovery(async () => {
+        for (const cursorKey of [...unreadPages.current]) {
+          const cursor = JSON.parse(cursorKey) as string | null;
+          const refusalsBefore = rateLimitRefusalCount();
+          // Sequential by design: stop at the first read the server refuses again.
+          // oxlint-disable-next-line no-await-in-loop
+          const page = await getReadState(projectId, stage.id, cursor).catch(() => null);
+          if (page === null) {
+            if (rateLimitRefusalCount() > refusalsBefore) return true;
+            continue;
+          }
+          unreadPages.current.delete(cursorKey);
+          queryClient.setQueryData<TicketReadPages>(readKey, (previous) => ({
+            ...previous,
+            [cursorKey]: page.data,
+          }));
+          queryClient.setQueryData<InfiniteData<LanePage>>(
+            laneKey,
+            (lane) =>
+              lane && {
+                ...lane,
+                pages: lane.pages.map((lanePage, index) =>
+                  lane.pageParams[index] === cursor
+                    ? {
+                        ...lanePage,
+                        readState: page.data,
+                        unread: page.data
+                          .filter((read) => read.unread)
+                          .map((read) => read.ticket_id),
+                      }
+                    : lanePage,
+                ),
+              },
+          );
+        }
+        return false;
+      }),
+    [queryClient, projectId, stage.id, readKey, laneKey],
+  );
   const lane = useInfiniteQuery({
     queryKey: laneKey,
     gcTime: 0,
     queryFn: async ({ pageParam, signal }): Promise<LanePage> => {
       // Both read the same page of the stage, so each card gets its read marker.
-      // While the page is rate limited, the markers already read stay and no read is sent.
       const cachedReads =
         queryClient.getQueryData<TicketReadPages>(readKey)?.[JSON.stringify(pageParam)];
       const [tickets, reads] = await Promise.all([
         listTickets(projectId, stage.id, pageParam, actions, signal),
         actions.needs || actions.owner !== undefined
           ? Promise.resolve({ data: [], next_cursor: null })
-          : rateLimitRemainingMs() > 0
-            ? Promise.resolve({ data: cachedReads ?? [], next_cursor: null })
-            : getReadState(projectId, stage.id, pageParam).catch(() => ({
-                data: [],
-                next_cursor: null,
-              })),
+          : readMarkers(pageParam, cachedReads),
       ]);
       signal.throwIfAborted();
       if (reads.data.length > 0 && reads.data !== cachedReads) {

@@ -29,7 +29,9 @@ import type * as NewChatDialogModule from "@/shell/NewChatDialog";
 import * as imageSource from "@/lib/imageSource";
 import { ticketMediaMarkdown } from "./factoryTicketMediaFormat";
 import { stripBasePath } from "@/lib/basePath";
-import { resetRateLimitWindowForTests } from "@/lib/throttleWindow";
+import { resetRateLimitWindowForTests, rateLimitRemainingMs } from "@/lib/throttleWindow";
+import { observeServerResponse } from "@/lib/serverRestart";
+import { RateLimitBanner } from "@/components/RateLimitBanner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { userColor } from "@/lib/userBadge";
@@ -497,6 +499,8 @@ function renderHome(
     routing?: RoutingApi;
     /** History to start from, ending at the shown entry; replaces *entry*. */
     entries?: (string | { pathname: string; search?: string; state?: unknown })[];
+    /** Also mounts the page's rate-limit banner, which re-reads what a window held back. */
+    banner?: boolean;
   } = {},
 ) {
   const client =
@@ -542,6 +546,7 @@ function renderHome(
                   />
                 </Routes>
                 <LocationProbe sideChat={options.sideChat} />
+                {options.banner === true && <RateLimitBanner />}
               </InitialNavigationProvider>
             </MemoryRouter>
           </RoutingProvider>
@@ -8730,7 +8735,7 @@ describe("Factory board under a rate limit", () => {
     },
   };
 
-  it("retries a refused attachments read after its Retry-After and then lists them", async () => {
+  it("lists the attachments once a refused read is retried", async () => {
     let attachmentReads = 0;
     serve({
       owned: true,
@@ -8751,38 +8756,74 @@ describe("Factory board under a rate limit", () => {
     expect(attachmentReads).toBe(2);
   });
 
-  it("leaves a stage's read-state request out while the page's rate-limit window is open", async () => {
-    let summaryReads = 0;
+  it("keeps cached unread markers and sends no read-state while the window is open", async () => {
+    let refuseSummary = false;
     const recorded = serve({
       owned: true,
       level: LEVEL_EDIT,
-      override: (_method, path) => {
-        // The first summary read is refused, which opens the page's window for 30 s.
-        if (path !== `/v1/projects/${PROJECT_ID}/tickets/summary`) return undefined;
-        summaryReads += 1;
-        return summaryReads === 1 ? [429, refused, { "Retry-After": "30" }] : undefined;
-      },
+      override: (_method, path) =>
+        refuseSummary && path === `/v1/projects/${PROJECT_ID}/tickets/summary`
+          ? [429, refused, { "Retry-After": "30" }]
+          : undefined,
     });
     const client = renderHome(true);
     const lane = await screen.findByRole("region", { name: "Open" });
-    await within(lane).findByRole("link", { name: /Fix the login redirect/ });
-    await waitFor(() => expect(summaryReads).toBeGreaterThanOrEqual(1));
+    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    const marker = () => within(card.parentElement!).getByTestId("factory-card-comments");
+    // The first load is not refused, so the markers are read and cached before the window.
+    await waitFor(() => expect(marker()).toHaveAttribute("data-unread"));
     const readStateReads = () =>
       recorded.filter((request) => request.path.includes("/read-state")).length;
-    const readsBefore = readStateReads();
-    expect(readsBefore).toBeGreaterThan(0);
+    const ticketListReads = () =>
+      recorded.filter((request) => request.path.includes("/tickets?")).length;
 
-    // The lanes reload while the window is open: their tickets still load, but no read-state is sent.
+    // A refused summary read opens the page's window.
+    refuseSummary = true;
+    await act(async () => {
+      await client.invalidateQueries({ predicate: (query) => query.queryKey.includes("summary") });
+    });
+    await waitFor(() => expect(rateLimitRemainingMs()).toBeGreaterThan(0));
+    expect(marker()).toHaveAttribute("data-unread");
+
+    // The lanes reload while the window is open: the tickets load, the cached markers stay,
+    // and no read-state is sent.
+    const readsBeforeRefresh = readStateReads();
+    const listsBeforeRefresh = ticketListReads();
     await act(async () => {
       await client.invalidateQueries({ predicate: (query) => query.queryKey.includes("lane") });
     });
-    await waitFor(() =>
-      expect(
-        recorded.filter((request) => request.path.includes("/tickets?")).length,
-      ).toBeGreaterThan(1),
-    );
-    expect(readStateReads()).toBe(readsBefore);
+    await waitFor(() => expect(ticketListReads()).toBeGreaterThan(listsBeforeRefresh));
+    expect(readStateReads()).toBe(readsBeforeRefresh);
+    expect(marker()).toHaveAttribute("data-unread");
     expect(within(lane).getByRole("link", { name: /Fix the login redirect/ })).toBeInTheDocument();
+  });
+
+  it("reads a page's markers again once the rate-limit window ends", async () => {
+    // Another panel's refused request opens a one-second window before this board loads,
+    // so the first page has no cached markers to show.
+    await observeServerResponse(() =>
+      Promise.resolve(
+        new Response("{}", {
+          status: 429,
+          headers: { "content-type": "application/json", "Retry-After": "1" },
+        }),
+      ),
+    );
+    const recorded = serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true, "/projects/Payments", { banner: true });
+    const lane = await screen.findByRole("region", { name: "Open" });
+    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    const marker = () => within(card.parentElement!).getByTestId("factory-card-comments");
+    expect(marker()).not.toHaveAttribute("data-unread");
+    const openStageReads = () =>
+      recorded.filter(
+        (request) => request.path.includes("/read-state") && request.path.includes("stage_id=open"),
+      ).length;
+    expect(openStageReads()).toBe(0);
+
+    // When the window ends, the page's recovery reads the page once and its marker appears.
+    await waitFor(() => expect(marker()).toHaveAttribute("data-unread"), { timeout: 5_000 });
+    expect(openStageReads()).toBe(1);
   });
 });
 
