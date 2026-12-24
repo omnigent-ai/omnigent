@@ -71,6 +71,7 @@ export interface FunctionCallOutputItem extends BaseItem {
   call_id: string;
   output: string;
   cancelled?: boolean;
+  output_truncated?: boolean;
 }
 
 /**

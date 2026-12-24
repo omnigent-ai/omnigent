@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from typing import Any
 
 from fastapi import (
     APIRouter,
@@ -18,7 +19,7 @@ from omnigent.db.utils import shared_read_scope
 from omnigent.entities import Conversation, ConversationItem
 from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS
 from omnigent.entities.pagination import PagedList
-from omnigent.errors import StaleCursorError
+from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
@@ -72,12 +73,14 @@ from omnigent.server.schemas import (
     AgentCostList,
     ChildSessionList,
     PaginatedList,
+    SessionItem,
     SessionItemList,
     SideChatList,
     SideChatSummary,
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.conversation_store import (
+    PENDING_INPUT_RESPONSE_ID,
     SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
     SPAWN_TREE_READ_CAP,
     runner_seen_is_fresh,
@@ -94,6 +97,7 @@ _SPAWN_TREE_READ_CAP = SPAWN_TREE_READ_CAP
 # The item types ``GET /sessions/{id}/items`` can filter by.
 _ITEM_TYPE_PATTERN = f"^({'|'.join(ITEM_TYPE_TO_DATA_CLS)})$"
 _ITEM_PAGE_ADAPTER = TypeAdapter(PaginatedList)
+_TOOL_OUTPUT_PREVIEW_CHARS = 400
 
 
 def _is_settle_candidate(conv: Conversation) -> bool:
@@ -206,6 +210,7 @@ def register_items_routes(
         before: str | None = Query(default=None),
         order: str = Query(default="asc", pattern="^(asc|desc)$"),
         type: str | None = Query(default=None, pattern=_ITEM_TYPE_PATTERN),
+        tool_output: str = Query(default="full", pattern="^(full|preview)$"),
     ) -> Response:
         """
         List items in a session with cursor-based pagination.
@@ -225,6 +230,11 @@ def register_items_routes(
             default) or ``"desc"``.
         :param type: Only items of this type, e.g. ``"message"``; ``None``
             lists every type. An unknown type is a 422.
+        :param tool_output: ``"full"`` (default) returns items as stored.
+            ``"preview"`` cuts each ``function_call_output`` whose ``output``
+            is longer than 400 characters to its first 400 and sets
+            ``output_truncated: true``; read the full item from
+            ``GET /sessions/{id}/items/{item_id}``.
         :returns: A page of flattened conversation items, documented as
             :class:`SessionItemList`.
         :raises OmnigentError: 404 if no session exists.
@@ -262,6 +272,16 @@ def register_items_routes(
 
         conv, page = await asyncio.to_thread(_read_page)
         data = [m.to_api_dict() for m in page.data]
+        if tool_output == "preview":
+            for item in data:
+                output = item.get("output")
+                if (
+                    item.get("type") == "function_call_output"
+                    and isinstance(output, str)
+                    and len(output) > _TOOL_OUTPUT_PREVIEW_CHARS
+                ):
+                    item["output"] = output[:_TOOL_OUTPUT_PREVIEW_CHARS]
+                    item["output_truncated"] = True
         if await session_sender_context(request.app, conv):
             harness = canonicalize_harness(
                 await asyncio.to_thread(
@@ -658,3 +678,41 @@ def register_items_routes(
             last_id=ids[-1] if ids else None,
             has_more=has_more,
         )
+
+    @router.get(
+        "/sessions/{session_id}/items/{item_id}",
+        response_model=None,
+        responses={200: {"model": SessionItem}},
+    )
+    async def get_session_item(request: Request, session_id: str, item_id: str) -> dict[str, Any]:
+        """
+        Return one committed item of a session in full.
+
+        :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+        :param item_id: Item identifier from the list route, e.g. ``"fco_abc123"``.
+        :returns: The item in the flat shape of the list route.
+        :raises OmnigentError: 404 if no session exists or the item is not a
+            committed item of it.
+        """
+        user_id = _get_user_id(request, auth_provider)
+
+        def _read_item() -> ConversationItem | None:
+            with shared_read_scope():
+                access = require_access_and_level_sync(
+                    user_id,
+                    session_id,
+                    LEVEL_READ,
+                    permission_store,
+                    conversation_store,
+                    label_keys=(),
+                )
+                if access.conversation is None and (
+                    conversation_store.get_conversation(session_id, label_keys=()) is None
+                ):
+                    raise _session_not_found()
+                return conversation_store.get_item(session_id, item_id)
+
+        item = await asyncio.to_thread(_read_item)
+        if item is None or item.response_id == PENDING_INPUT_RESPONSE_ID:
+            raise OmnigentError("Item not found", code=ErrorCode.NOT_FOUND)
+        return item.to_api_dict()

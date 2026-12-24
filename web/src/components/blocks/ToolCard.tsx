@@ -18,6 +18,7 @@ import {
   CodeBlockContainer,
   CodeBlockContent,
 } from "@/components/ai-elements/code-block";
+import { useScopedConversationId } from "@/components/chat/conversationScope";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
 import { useTerminalSurfaceColors } from "@/components/theme/useTerminalIsDark";
 import { Badge } from "@/components/ui/badge";
@@ -26,6 +27,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import type { RenderItem, ToolState } from "@/lib/renderItems";
+import { fetchSessionItem } from "@/lib/sessionsApi";
 import { dropTrailingPartialEscape, showControlCharacters, stripAnsi } from "@/lib/ansi";
 import { type ShellOutputFormat, parseShellToolOutput } from "@/lib/shellToolOutput";
 import { terminalSurfaceProps } from "@/lib/terminalPalette";
@@ -155,6 +157,7 @@ interface ToolCardProps {
   startedAt?: number | null;
   /** Completed runtime in seconds. Undefined when historical data lacks timing. */
   duration?: number;
+  truncatedOutputItemId?: string;
 }
 
 export function ToolCard({
@@ -166,11 +169,16 @@ export function ToolCard({
   explicitlyCancelled = false,
   startedAt,
   duration,
+  truncatedOutputItemId,
 }: ToolCardProps) {
   const view = toolViewFor(name);
+  const [open, setOpen] = useState(false);
+  const fullOutput = useFullToolOutput(truncatedOutputItemId, open);
+  const outputLoading = truncatedOutputItemId !== undefined && fullOutput.output === undefined;
+  const shownOutput = fullOutput.output ?? output;
   const call = useMemo<ToolCall>(
-    () => ({ name, args, output, state }),
-    [name, args, output, state],
+    () => ({ name, args, output: shownOutput, state }),
+    [name, args, shownOutput, state],
   );
   const title = useMemo(
     () => view?.title?.(args) ?? formatToolTitle(name, args),
@@ -200,7 +208,10 @@ export function ToolCard({
   return (
     <Collapsible
       defaultOpen={false}
-      onOpenChange={handleOpenChange}
+      onOpenChange={(next) => {
+        setOpen(next);
+        handleOpenChange(next);
+      }}
       className="group not-prose w-full"
       onContextMenu={outputPathMenu.onContextMenu}
     >
@@ -222,11 +233,64 @@ export function ToolCard({
           ref={bodyRef}
           className="mt-1 ml-2 space-y-2 border-l pl-3 py-1 text-sm [&_code]:text-sm [&_pre]:text-sm data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in"
         >
-          <DefaultToolBody call={call} duration={displayDuration} view={view} />
+          {outputLoading ? (
+            <ToolOutputLoading failed={fullOutput.failed} onRetry={fullOutput.retry} />
+          ) : (
+            <DefaultToolBody call={call} duration={displayDuration} view={view} />
+          )}
         </CollapsibleContent>
       )}
       {outputPathMenu.menu}
     </Collapsible>
+  );
+}
+
+function useFullToolOutput(itemId: string | undefined, enabled: boolean) {
+  const conversationId = useScopedConversationId();
+  const [loaded, setLoaded] = useState<{ itemId: string; output: string } | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const output = loaded !== null && loaded.itemId === itemId ? loaded.output : undefined;
+  useEffect(() => {
+    if (!enabled || itemId === undefined || output !== undefined || conversationId === null) {
+      return;
+    }
+    const controller = new AbortController();
+    setFailed(false);
+    fetchSessionItem(conversationId, itemId, controller.signal).then(
+      (item) => setLoaded({ itemId, output: item.output }),
+      () => {
+        if (!controller.signal.aborted) setFailed(true);
+      },
+    );
+    return () => controller.abort();
+  }, [enabled, conversationId, itemId, output, attempt]);
+  return { output, failed, retry: () => setAttempt((count) => count + 1) };
+}
+
+function ToolOutputLoading({ failed, onRetry }: { failed: boolean; onRetry: () => void }) {
+  return (
+    <div role="status" className="flex items-center gap-2 text-muted-foreground">
+      {failed ? (
+        <>
+          <span>The full output failed to load.</span>
+          <Button
+            size="xs"
+            type="button"
+            variant="outline"
+            onClick={onRetry}
+            componentId="diagnostics.tool.retry_full_output"
+          >
+            Retry
+          </Button>
+        </>
+      ) : (
+        <>
+          <Loader2Icon className="size-3.5 shrink-0 animate-spin" />
+          <span>Loading the full output…</span>
+        </>
+      )}
+    </div>
   );
 }
 
@@ -519,6 +583,7 @@ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
                   explicitlyCancelled={item.explicitlyCancelled}
                   startedAt={item.startedAt}
                   duration={item.duration}
+                  truncatedOutputItemId={item.truncatedOutputItemId}
                 />
               );
             }

@@ -33,6 +33,7 @@ from omnigent.entities import (
     USER_SESSION_TITLE_MAX_CHARS,
     ErrorData,
     FunctionCallData,
+    FunctionCallOutputData,
     MessageData,
     NewConversationItem,
 )
@@ -56,6 +57,7 @@ from omnigent.server.schemas import PaginatedList
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
 from omnigent.session_recovery import SessionRecovery
 from omnigent.spec.types import SkillSpec
+from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -5449,6 +5451,65 @@ async def test_list_session_items_404_for_nonexistent(
     """Items endpoint returns 404 for a session that doesn't exist."""
     resp = await client.get("/v1/sessions/ad563e906854634c49e1a6fd2fbb31d4/items")
     assert resp.status_code == 404
+
+
+async def test_list_session_items_tool_output_preview_and_item_read(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """``tool_output=preview`` cuts long tool output; the item route returns it in full."""
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    other = await _create_session(client, agent["id"])
+    store = SqlAlchemyConversationStore(db_uri)
+    long_output = "x" * 3000
+    long_item, short_item = store.append(
+        session["id"],
+        [
+            NewConversationItem(
+                type="function_call_output",
+                response_id="resp_1",
+                data=FunctionCallOutputData(call_id=call_id, output=output),
+            )
+            for call_id, output in (("call_long", long_output), ("call_short", "ok"))
+        ],
+    )
+    [queued] = store.append(
+        session["id"],
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "later"}]),
+            )
+        ],
+    )
+    items_url = f"/v1/sessions/{session['id']}/items"
+
+    full = {item["id"]: item for item in (await client.get(items_url)).json()["data"]}
+    preview = {
+        item["id"]: item
+        for item in (await client.get(items_url, params={"tool_output": "preview"})).json()["data"]
+    }
+    item_read = await client.get(f"{items_url}/{long_item.id}")
+
+    assert full[long_item.id]["output"] == long_output
+    assert "output_truncated" not in full[long_item.id]
+    assert preview[long_item.id] == {
+        **full[long_item.id],
+        "output": long_output[:400],
+        "output_truncated": True,
+    }
+    assert preview[short_item.id] == full[short_item.id]
+    assert item_read.status_code == 200
+    assert item_read.json() == full[long_item.id]
+    for missing in (
+        f"{items_url}/{queued.id}",
+        f"/v1/sessions/{other['id']}/items/{long_item.id}",
+        f"{items_url}/{'0' * 32}",
+        f"/v1/sessions/{'a' * 32}/items/{long_item.id}",
+    ):
+        assert (await client.get(missing)).status_code == 404, missing
 
 
 async def test_list_session_items_round_trips_unicode_floats_nested_keys_and_aliases(

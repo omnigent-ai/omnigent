@@ -5225,6 +5225,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const { items, hasMore } = await fetchSessionItemsPage(conversationId, {
         olderThan: oldestItemId,
         limit: OLDER_HISTORY_PAGE_ITEMS,
+        previewToolOutput: true,
       });
       if (stale()) return;
       const newBlocks = itemsToBlocks(items);
@@ -8082,7 +8083,7 @@ async function rehydrateWindowOnReconnect(
   let fresh: SessionItemsPage;
   try {
     fresh = await withReadTimeout((signal) =>
-      fetchSessionItemsPage(id, { limit: INITIAL_WINDOW_ITEMS, signal }),
+      fetchSessionItemsPage(id, { limit: INITIAL_WINDOW_ITEMS, signal, previewToolOutput: true }),
     );
   } catch {
     return "failed";
@@ -8263,7 +8264,7 @@ async function reconcileOnReconnect(
         client.setQueryData(["session", id], fresh);
         return fresh;
       }),
-      withReadTimeout((signal) => fetchSessionItemsPage(id, { signal })),
+      withReadTimeout((signal) => fetchSessionItemsPage(id, { signal, previewToolOutput: true })),
     ]);
   } catch {
     return "failed";
@@ -8298,7 +8299,7 @@ async function reconcileOnReconnect(
     let older: SessionItemsPage;
     try {
       older = await withReadTimeout((signal) =>
-        fetchSessionItemsPage(id, { olderThan: cursor, signal }),
+        fetchSessionItemsPage(id, { olderThan: cursor, signal, previewToolOutput: true }),
       );
     } catch (error) {
       // A cursor whose item was deleted can never be paged past. Stop the

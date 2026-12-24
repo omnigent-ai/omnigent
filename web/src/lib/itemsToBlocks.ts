@@ -448,6 +448,7 @@ function functionCallOutputToBlock(item: FunctionCallOutputItem): ToolResultBloc
     agentName: ctx.agent ?? "",
     output: item.output,
     ...(item.cancelled === true ? { cancelled: true } : {}),
+    ...(item.output_truncated === true ? { outputTruncated: true } : {}),
   };
 }
 
