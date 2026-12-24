@@ -208,13 +208,12 @@ def create_comments_router(
         Comments with no recorded author (``created_by is None``: legacy
         comments created before per-user attribution, or single-user mode)
         remain editable/deletable by any editor, since there is no author to
-        protect, but not by a comment-only collaborator. So the comment is read
-        first and the session is checked once: at ``LEVEL_EDIT`` for an
-        unattributed comment, otherwise at *level*, also when the comment
-        doesn't exist or its id isn't a uuid. Nothing about the comment is
-        reported before that check passes. This helper is only invoked when
-        permission enforcement is active (``permission_store`` set), so
-        single-user mode never reaches it.
+        protect, but not by a comment-only collaborator. The session is
+        checked once, at ``LEVEL_EDIT`` for an unattributed comment and at
+        *level* otherwise, and nothing about the comment is reported before
+        that check passes. This helper is only invoked when permission
+        enforcement is active (``permission_store`` set), so single-user mode
+        never reaches it.
 
         The synchronous store read is dispatched to a worker thread to keep
         the event loop unblocked, matching :func:`require_access`.

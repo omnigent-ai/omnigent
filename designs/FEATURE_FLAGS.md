@@ -146,6 +146,18 @@ more than owner (4), so writes wait for a later step.
    level constraint, which fails if a level-5 grant was moved in behind it.
    Older builds refuse to start until the downgrade has finished.
 
+With `comment_sharing` on, a Comment grant can read the session's workspace
+files without the owner's file-sharing opt-in, as an Edit grant can, because
+commenting needs them. The read-only sharing modes allow the comment level, so
+in those modes too, an owner who grants Comment shares the workspace files.
+
+A client that can show the comment level sends the request header
+`X-Omnigent-Permission-Levels: comment`, or the query parameter
+`omnigent_permission_levels=comment` on a WebSocket handshake, which can't set
+headers. Session and permission responses to any other client report a
+Commenter grant as Read (1), so its level checks don't read 5 as more than
+owner. The server enforces the stored level either way.
+
 ## Rollout and rollback
 
 `claude_empty_stdin_shell` is checked from the current runner process's
