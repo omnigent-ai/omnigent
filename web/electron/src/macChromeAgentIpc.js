@@ -20,6 +20,7 @@
 
 const { createMacChromeAgent, EXPIRED_ERROR, LATE_ERROR } = require("./macChromeAgent");
 const { runStep } = require("./macChromeStep");
+const { isLoopbackPreviewUrl } = require("./browserUrlPolicy");
 
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const TOKEN_RE = /^[A-Za-z0-9._~:-]{1,256}$/;
@@ -38,6 +39,12 @@ function sessionIdOf(args) {
 }
 
 const NO_CONSENT_ERROR = "this session's agent may not use your Mac's Chrome";
+// An older web app sends the session's host (`hostOptions`); a newer one, seeing
+// `loopbackAnyHost`, doesn't. The older one takes a localhost page that loads as proof that
+// the session's host is its managed host, which on Mac Chrome is no longer so: it gets that
+// navigation run in its embedded browser instead, by its own rule.
+const LEGACY_LOCALHOST_ERROR =
+  "this web app is older than the desktop's Mac Chrome; reload it to open localhost there";
 const WINDOW_CLOSED_ERROR = "the window that asked for this browser action closed";
 
 function userIdOf(args) {
@@ -196,8 +203,13 @@ function registerMacChromeAgentIpc(
 
   async function runOp(agent, sessionId, args, deadlineAt) {
     switch (args.op) {
-      case "navigate":
-        return await agent.navigate(sessionId, String(args.url ?? ""), { deadlineAt });
+      case "navigate": {
+        const url = String(args.url ?? "");
+        if (args.hostOptions && typeof args.hostOptions === "object" && isLoopbackPreviewUrl(url)) {
+          return { ok: false, error: LEGACY_LOCALHOST_ERROR, unavailable: true };
+        }
+        return await agent.navigate(sessionId, url, { deadlineAt });
+      }
       case "screenshot":
         return await agent.screenshot(sessionId, { deadlineAt });
       case "perform":
