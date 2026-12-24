@@ -66,21 +66,39 @@ def board(runtime_init: None, db_uri: str, tmp_path: Path) -> Any:
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
-@pytest.mark.parametrize("remote", [False, True])
-@pytest.mark.parametrize("project_socket", [False, True])
+@pytest.mark.parametrize(
+    ("remote", "project_socket", "board_traffic"),
+    [
+        (remote, project_socket, False)
+        for remote in (False, True)
+        for project_socket in (False, True)
+    ]
+    + [pytest.param(True, True, True, id="missed_hint_with_board_traffic")],
+)
 # Real socket isolation and resume guard transport wiring that a local helper review misses.
 def test_ticket_writes_reach_shared_viewers_and_reconnect(
-    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, remote: bool, project_socket: bool
+    board: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    remote: bool,
+    project_socket: bool,
+    board_traffic: bool,
 ) -> None:
     app, client, project, ticket = board
     _shares(db_uri, project, LEVEL_READ)
     if not remote:
         # The writer wake must deliver even with no useful rescan interval.
         monkeypatch.setattr(ticket_updates, "RESCAN_INTERVAL_S", 60)
+    if board_traffic:
+        app.state.feature_flags = resolve_feature_flags(
+            {FEATURES_ENV_VAR: "factory,factory_board_push"}
+        )
+        monkeypatch.setattr(ticket_updates, "BOARD_COALESCE_S", 0)
     watch = {
         "type": "watch",
         "session_ids": [],
         "tickets": [{"project_id": project, "ticket_id": ticket}],
+        **({"board": True} if board_traffic else {}),
     }
     actor = EventActor(user_id=ALICE)
     path = f"/v1/projects/{project}/factory/updates" if project_socket else "/v1/factory/updates"
@@ -90,24 +108,50 @@ def test_ticket_writes_reach_shared_viewers_and_reconnect(
         assert snapshot["items"] == []
         initial = _next_ticket(socket)
         deadline = None if remote else time.monotonic() + 15
-        if remote:
-            # An independent store writes the shared DB without this runtime's wake.
-            SqlAlchemyProjectTicketStore(db_uri).edit_ticket(
-                project,
-                ticket,
-                actor=actor,
-                edit=lambda _project, _ticket, _event: TicketChange(
-                    comment={"text": "Remote write"}
-                ),
-            )
-        else:
-            response = client.post(
-                f"/v1/projects/{project}/tickets/{ticket}/comments",
-                json={"text": "Local write"},
-                headers=AS_ALICE,
-            )
-            assert response.status_code == 200, response.text
-        changed = _next_ticket(socket, deadline=deadline)
+        traffic = None
+        if board_traffic:
+            unrelated = uuid.uuid4().hex
+
+            async def publish_board_traffic() -> None:
+                while True:
+                    app.state.factory.ticket_activity_hinted(
+                        project, [unrelated], ticket_stages={unrelated: "open"}
+                    )
+                    await asyncio.sleep(0.005)
+
+            traffic = socket.portal.start_task_soon(publish_board_traffic)
+        try:
+            if board_traffic:
+                _recv_until(socket, {"board_ticket_changed"}, deadline=time.monotonic() + 2)
+            if remote:
+                # An independent store writes the shared DB without this runtime's wake.
+                SqlAlchemyProjectTicketStore(db_uri).edit_ticket(
+                    project,
+                    ticket,
+                    actor=actor,
+                    edit=lambda _project, _ticket, _event: TicketChange(
+                        comment={"text": "Remote write"}
+                    ),
+                )
+            else:
+                response = client.post(
+                    f"/v1/projects/{project}/tickets/{ticket}/comments",
+                    json={"text": "Local write"},
+                    headers=AS_ALICE,
+                )
+                assert response.status_code == 200, response.text
+            if board_traffic:
+                changed = _recv_until(
+                    socket,
+                    {"ticket_activity", "ticket_removed"},
+                    max_frames=1000,
+                    deadline=time.monotonic() + 2,
+                )
+            else:
+                changed = _next_ticket(socket, deadline=deadline)
+        finally:
+            if traffic is not None:
+                traffic.cancel()
         assert changed == {**initial, "position": initial["position"] + 1}
         if remote:
             _shares(db_uri, project, None)
@@ -670,6 +714,7 @@ def test_project_socket_checks_access_on_watch(
 ) -> None:
     app, client, project, ticket = board
     monkeypatch.setattr(ticket_updates, "RESCAN_INTERVAL_S", 60)
+    monkeypatch.setattr(ticket_updates, "BOARD_COALESCE_S", 0)
     app.state.feature_flags = resolve_feature_flags(
         {FEATURES_ENV_VAR: "factory,factory_board_push"}
     )
@@ -742,6 +787,25 @@ def test_project_socket_checks_access_on_watch(
                     **frame,
                     "position": frame["position"] + 1,
                 }
+            elif combined:
+                # Record only the wake, after the independent write has committed.
+                _remote_comment(db_uri, project, ticket)
+                statements.clear()
+
+                async def publish() -> None:
+                    app.state.factory.ticket_activity_received(
+                        current_workspace_id(), project, [ticket], {ticket: "open"}
+                    )
+
+                socket.portal.call(publish)
+                changed = _recv_until(socket, {"ticket_activity"}, deadline=deadline)
+                assert changed == {**frame, "position": frame["position"] + 1}
+                assert _recv_until(socket, {"board_ticket_changed"}, deadline=deadline) == {
+                    "type": "board_ticket_changed",
+                    "project_id": project,
+                    "tickets": [{"id": ticket, "stage_id": "open"}],
+                }
+                assert sum("FROM projects" in sql for sql in statements) == 1, statements
         else:
             assert frame == {"type": "ticket_removed", "project_id": project, "ticket_id": ticket}
             assert sum("FROM projects" in sql for sql in statements) == 1, statements
