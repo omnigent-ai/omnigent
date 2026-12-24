@@ -27,6 +27,7 @@ from omnigent.db.utils import (
     get_or_create_engine,
 )
 from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
+from tests.db.test_migration_session_permissions_comment_level import _insert
 
 _BEFORE_SAVED_INPUTS = "c41f7a92d5b6"
 _SAVED_INPUTS = "4ba762d9ce13"
@@ -37,7 +38,6 @@ _INDEX = "ix_session_permissions_conversation_level"
 _COLUMNS = ["workspace_id", "conversation_id", "level", "user_id"]
 _CONVERSATION_INDEX = "ix_session_permissions_conversation_id"
 _SAVED_INPUT_INDEX = "ix_conversation_items_pending_status_position"
-_CONVERSATION = bytes([9]) * 16
 # Levels every revision admits; the comment level (5) needs 3fd1939f09ed.
 _GRANTS = [
     (0, "owner@example.com", 4),
@@ -57,23 +57,6 @@ def _indexes(engine: sa.Engine, table: str) -> dict[str | None, list[str | None]
     return {
         index["name"]: index["column_names"] for index in sa.inspect(engine).get_indexes(table)
     }
-
-
-def _insert(engine: sa.Engine, rows: list[tuple[int, str, int]]) -> None:
-    table = sa.Table(_TABLE, sa.MetaData(), autoload_with=engine)
-    with engine.begin() as connection:
-        connection.execute(
-            table.insert(),
-            [
-                {
-                    "workspace_id": ws,
-                    "user_id": user,
-                    "conversation_id": _CONVERSATION,
-                    "level": lv,
-                }
-                for ws, user, lv in rows
-            ],
-        )
 
 
 def _grants(engine: sa.Engine) -> set[tuple[int, str, int]]:
