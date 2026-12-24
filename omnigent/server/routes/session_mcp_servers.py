@@ -962,12 +962,12 @@ def _body_to_file_yaml(
     if body.transport == "http":
         result["url"] = body.url
         _apply_headers(result, body, existing)
-        _preserve_keys(result, existing, ("auth", "timeout", "retry"))
+        _preserve_keys(result, existing, ("auth", "timeout", "retry", "tools"))
     else:
         result["command"] = body.command
         if body.args:
             result["args"] = body.args
-        _preserve_keys(result, existing, ("env", "timeout", "retry"))
+        _preserve_keys(result, existing, ("env", "timeout", "retry", "tools", "cwd"))
     return result
 
 
@@ -981,12 +981,12 @@ def _body_to_inline_yaml(
     if body.transport == "http":
         result["url"] = body.url
         _apply_headers(result, body, existing)
-        _preserve_keys(result, existing, ("auth", "timeout", "retry"))
+        _preserve_keys(result, existing, ("auth", "timeout", "retry", "tools"))
     else:
         result["command"] = body.command
         if body.args:
             result["args"] = body.args
-        _preserve_keys(result, existing, ("env", "timeout", "retry"))
+        _preserve_keys(result, existing, ("env", "timeout", "retry", "tools", "cwd"))
     return result
 
 

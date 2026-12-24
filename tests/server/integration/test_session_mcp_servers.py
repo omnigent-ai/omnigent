@@ -192,6 +192,46 @@ async def test_update_mcp_server_can_rename_and_change_transport(
     assert [server["name"] for server in agent_resp.json()["mcp_servers"]] == ["local-search"]
 
 
+@pytest.mark.parametrize("inline", [False, True], ids=["sidecar", "inline"])
+@pytest.mark.parametrize("transport", ["stdio", "http"])
+async def test_update_mcp_server_keeps_tool_allowlist_and_stdio_cwd(
+    client: httpx.AsyncClient, inline: bool, transport: str
+) -> None:
+    """An edit keeps the allow-list, which the request cannot carry, and a stdio server's cwd."""
+    from tests.server.test_bundles import _MIN_CONFIG, _make_bundle_bytes
+
+    server = {"command": "npx", "tools": ["search_issues"], "cwd": "workspace"}
+    files = {"config.yaml": _MIN_CONFIG.format(name="search-agent")}
+    if inline:
+        files["config.yaml"] += yaml.safe_dump({"tools": {"search": {"type": "mcp", **server}}})
+    else:
+        files["tools/mcp/search.yaml"] = yaml.safe_dump(
+            {"name": "search", "transport": "stdio", **server}
+        )
+    session = await create_test_session(client, bundle=_make_bundle_bytes(files))
+
+    endpoint = {"stdio": {"command": "npx"}, "http": {"url": "https://example.com/mcp"}}
+    update = await client.put(
+        f"/v1/sessions/{session['id']}/agent/mcp-servers/search",
+        json={
+            "name": "search",
+            "transport": transport,
+            "description": "Updated",
+            **endpoint[transport],
+        },
+    )
+    assert update.status_code == 200, update.text
+
+    bundle = await _agent_bundle(client, session["id"])
+    if inline:
+        stored = _yaml_from_bundle(bundle, "config.yaml")["tools"]["search"]
+    else:
+        stored = _mcp_file_from_bundle(bundle, "search.yaml")
+    assert stored["description"] == "Updated"
+    assert stored["tools"] == ["search_issues"]
+    assert stored.get("cwd") == ("workspace" if transport == "stdio" else None)
+
+
 async def test_delete_mcp_server_removes_it_from_agent(client: httpx.AsyncClient) -> None:
     """DELETE removes the MCP declaration from the stored bundle."""
     session = await create_test_session(client, name="mcp-delete-agent")
@@ -341,8 +381,13 @@ async def _agent_bundle(client: httpx.AsyncClient, session_id: str) -> bytes:
 
 def _mcp_file_from_bundle(bundle: bytes, filename: str) -> dict[str, Any]:
     """Read one MCP YAML file from a bundle by basename."""
+    return _yaml_from_bundle(bundle, f"tools/mcp/{filename}")
+
+
+def _yaml_from_bundle(bundle: bytes, path: str) -> dict[str, Any]:
+    """Read a YAML mapping from the bundle."""
     with tarfile.open(fileobj=io.BytesIO(bundle), mode="r:gz") as tf:
-        member = next(m for m in tf.getmembers() if m.name.endswith(f"/tools/mcp/{filename}"))
+        member = next(m for m in tf.getmembers() if m.name.endswith(f"/{path}"))
         extracted = tf.extractfile(member)
         assert extracted is not None
         data = yaml.safe_load(extracted.read())
