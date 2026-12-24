@@ -1,5 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+/** Count listed rows, keeping a run's first two rows on the same page. */
+function listedRowsShown<T>(
+  rows: T[],
+  listedIndexes: number[],
+  limit: number,
+  continuesPrevious?: (row: T, previous: T) => boolean,
+): number {
+  const shown = Math.min(limit, listedIndexes.length);
+  const end = shown < listedIndexes.length ? listedIndexes[shown] : rows.length;
+  if (
+    end < rows.length &&
+    continuesPrevious?.(rows[end], rows[end - 1]) &&
+    (end < 2 || !continuesPrevious(rows[end - 1], rows[end - 2]))
+  ) {
+    return shown + 1;
+  }
+  return shown;
+}
+
 /** Most backend pages one Show more click fetches while looking for a listed row. */
 export const SIDEBAR_PAGES_PER_CLICK = 20;
 
@@ -35,20 +54,15 @@ export function useSidebarDisplayPagination<T>(
   const revealPosition = (listedAfterReveal === -1 ? listedIndexes.length : listedAfterReveal) - 1;
   const [window, setWindow] = useState({ key, limit: pageSize ?? Infinity });
   let limit = window.key === key ? window.limit : (pageSize ?? Infinity);
-  if (pageSize !== undefined && revealPosition >= limit) {
+  if (
+    pageSize !== undefined &&
+    revealPosition >= listedRowsShown(rows, listedIndexes, limit, continuesPrevious)
+  ) {
     limit += Math.ceil((revealPosition + 1 - limit) / pageSize) * pageSize;
   }
   if (window.key !== key || window.limit !== limit) setWindow({ key, limit });
-  let shown = Math.min(limit, listedIndexes.length);
-  let end = shown < listedIndexes.length ? listedIndexes[shown] : rows.length;
-  if (
-    end < rows.length &&
-    continuesPrevious?.(rows[end], rows[end - 1]) &&
-    (end < 2 || !continuesPrevious(rows[end - 1], rows[end - 2]))
-  ) {
-    shown += 1;
-    end = shown < listedIndexes.length ? listedIndexes[shown] : rows.length;
-  }
+  const shown = listedRowsShown(rows, listedIndexes, limit, continuesPrevious);
+  const end = shown < listedIndexes.length ? listedIndexes[shown] : rows.length;
   const visibleRows = useMemo(
     () => (pageSize === undefined ? rows : rows.slice(0, end)),
     [rows, end, pageSize],

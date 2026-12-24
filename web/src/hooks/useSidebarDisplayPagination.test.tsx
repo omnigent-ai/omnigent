@@ -83,29 +83,33 @@ it("keeps the first two rows of a run together and adds a full page after them",
   const continuesPrevious = (row: number, previous: number) =>
     row >= 4 && row <= 8 && previous >= 4 && previous <= 8;
   const { result, rerender } = renderHook(
-    ({ data, size }) =>
+    ({ data, size, revealIndex }) =>
       useSidebarDisplayPagination(
         data,
         "sessions",
         size,
         false,
         fetch,
-        -1,
+        revealIndex,
         undefined,
         undefined,
         continuesPrevious,
       ),
-    { initialProps: { data: rows, size: 5 } },
+    { initialProps: { data: rows, size: 5, revealIndex: -1 } },
   );
+  expect(result.current.rows).toEqual(rows.slice(0, 6));
+  rerender({ data: rows, size: 5, revealIndex: 5 });
   expect(result.current.rows).toEqual(rows.slice(0, 6));
   act(() => result.current.loadMore());
   expect(result.current.rows).toEqual(rows.slice(0, 11));
   // A boundary already inside a run stays at the configured size.
-  rerender({ data: rows, size: 6 });
+  rerender({ data: rows, size: 6, revealIndex: 5 });
   expect(result.current.rows).toEqual(rows.slice(0, 6));
-  rerender({ data: rows.slice(0, 6), size: 5 });
+  rerender({ data: rows.slice(0, 6), size: 5, revealIndex: 5 });
   expect(result.current.rows).toEqual(rows.slice(0, 6));
   expect(result.current.hasMore).toBe(false);
+  rerender({ data: rows, size: 5, revealIndex: 6 });
+  expect(result.current.rows).toEqual(rows.slice(0, 10));
   expect(fetch).not.toHaveBeenCalled();
 });
 
