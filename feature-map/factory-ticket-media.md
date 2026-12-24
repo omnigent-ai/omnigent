@@ -1,4 +1,4 @@
-# Factory inline ticket creation and media
+# Factory tickets, priority and media
 
 Create tickets beside the board and include image or video context in their
 descriptions and comments, with recoverable drafts and authenticated previews.
@@ -37,6 +37,9 @@ The ticket's activity shows it as an external link; each create still files a ne
   references to that session's Factory project, with summaries on hover or focus.
   Other chats, user messages, code, authored links and URL text stay unchanged.
 
+- `priority`: Ticket properties show and edit priority; board cards show its icon and
+  the board’s Sort menu orders stage lanes by priority, including grouped lanes.
+
 ## How to get to it (user POV)
 
 Open a Factory project as an Editor and choose New ticket from the header or an
@@ -61,6 +64,22 @@ An agent's non-image file output or saved link shows in the ticket's activity as
 row named by its title, or its filename, that opens the file in the shared viewer.
 In ticket activity, a comment's ordinary Markdown link to one of the project's files
 opens the same viewer. Modified and middle clicks keep the browser default; links in descriptions are unchanged.
+
+### Ticket priority
+
+On a server that returns ticket priority, open a card or a direct ticket link.
+Editors can click the priority chip or press P outside text fields and other menus.
+Filter “Change priority to…” by name, then choose No priority, Urgent, High, Medium
+or Low. The number keys 0–4 choose those levels even while the filter has focus;
+0 clears priority. Readers see the chip without an editor. Tickets without the
+priority field show no chip or picker.
+
+Cards show a priority icon except for No priority. In the board controls beside
+Filter and Group, choose Sort → Priority: Urgent, High, Medium, Low, then none,
+newest first within each level. This also sorts each stage cell when grouped by
+Owner or Kind. Default restores the existing order. Sort appears once a loaded
+ticket has priority support; search keeps its existing ordering. Changing sorts
+shows the usual lane loading state and starts a fresh first page.
 
 ### Completed-ticket final update
 
@@ -140,6 +159,13 @@ videos under 50 MB. Reuse the existing project's ticket when verifying edits.
   detected image types, ticket outputs, permissions and refusal on older servers.
 - Real server: attach an image and a short video in the inline panel, save it,
   edit the description and comment with media; reload and verify both previews.
+
+For `priority`, run `FactorySmokeJourneys.test.tsx`, `FactoryTicketCardStatus.test.tsx`
+and `FactoryTicketGroups.test.tsx`. With `just dev ui --server <url>`, open a ticket
+on a priority-capable server, choose each level and clear it with 0. Verify the
+current level with a screen reader, then switch Sort between Priority and Default
+on the plain board and with Owner or Kind grouping. Readers cannot edit; old
+servers show neither the ticket priority chip nor Priority sorting.
 
 For `completed-result`, use a disposable ticket in a project with an active stage
 and at least two end stages so one can be reclassified without removing the last:
