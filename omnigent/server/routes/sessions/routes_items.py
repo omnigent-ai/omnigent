@@ -97,6 +97,7 @@ _SPAWN_TREE_READ_CAP = SPAWN_TREE_READ_CAP
 # The item types ``GET /sessions/{id}/items`` can filter by.
 _ITEM_TYPE_PATTERN = f"^({'|'.join(ITEM_TYPE_TO_DATA_CLS)})$"
 _ITEM_PAGE_ADAPTER = TypeAdapter(PaginatedList)
+_ITEM_ADAPTER = TypeAdapter(dict[str, Any])
 _TOOL_OUTPUT_PREVIEW_CHARS = 400
 
 
@@ -684,7 +685,7 @@ def register_items_routes(
         response_model=None,
         responses={200: {"model": SessionItem}},
     )
-    async def get_session_item(request: Request, session_id: str, item_id: str) -> dict[str, Any]:
+    async def get_session_item(request: Request, session_id: str, item_id: str) -> Response:
         """
         Return one committed item of a session in full.
 
@@ -696,7 +697,7 @@ def register_items_routes(
         """
         user_id = _get_user_id(request, auth_provider)
 
-        def _read_item() -> ConversationItem | None:
+        def _read_item() -> bytes | None:
             with shared_read_scope():
                 access = require_access_and_level_sync(
                     user_id,
@@ -710,9 +711,12 @@ def register_items_routes(
                     conversation_store.get_conversation(session_id, label_keys=()) is None
                 ):
                     raise _session_not_found()
-                return conversation_store.get_item(session_id, item_id)
+                item = conversation_store.get_item(session_id, item_id, reject_ambiguous=True)
+            if item is None or item.response_id == PENDING_INPUT_RESPONSE_ID:
+                return None
+            return _ITEM_ADAPTER.dump_json(item.to_api_dict())
 
-        item = await asyncio.to_thread(_read_item)
-        if item is None or item.response_id == PENDING_INPUT_RESPONSE_ID:
+        body = await asyncio.to_thread(_read_item)
+        if body is None:
             raise OmnigentError("Item not found", code=ErrorCode.NOT_FOUND)
-        return item.to_api_dict()
+        return Response(content=body, media_type="application/json")
