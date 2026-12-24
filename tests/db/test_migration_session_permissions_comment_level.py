@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from importlib import import_module
 
 import pytest
@@ -218,78 +219,75 @@ def _revision(engine: sa.Engine) -> str:
         return connection.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
 
 
-def test_upgrade_retries_after_interruption_before_rename(db_uri: str) -> None:
+@pytest.fixture
+def sqlite_engine(db_uri: str) -> Iterator[sa.Engine]:
+    """The SQLite database, returned to head after the test."""
     engine = get_or_create_engine(db_uri)
     if engine.dialect.name != "sqlite":
         pytest.skip("Only SQLite rebuilds the table through a temporary copy")
+    try:
+        yield engine
+    finally:
+        _migrate_on_one_connection(engine, "head")
+
+
+def _interrupt_before_rename(engine: sa.Engine, revision: str, *, downgrade: bool = False) -> None:
+    """Fail the migration to ``revision`` just before the copy replaces the table."""
+
+    def interrupt(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith(f"ALTER TABLE {_TEMP_TABLE} RENAME"):
+            raise RuntimeError("interrupted before rename")
+
+    sa.event.listen(engine, "before_cursor_execute", interrupt)
+    try:
+        with pytest.raises(RuntimeError, match="interrupted before rename"):
+            _migrate_on_one_connection(engine, revision, downgrade=downgrade)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", interrupt)
+    # The rollback must discard the temporary copy, or the retry collides with it.
+    assert _TEMP_TABLE not in sa.inspect(engine).get_table_names()
+
+
+def test_upgrade_retries_after_interruption_before_rename(sqlite_engine: sa.Engine) -> None:
+    engine = sqlite_engine
     seeded = [
         (0, "owner@example.com", 4),
         (17, "reader@example.com", 1),
         (0, "editor@example.com", 2),
     ]
-    try:
-        _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
-        _insert(engine, seeded)
+    _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
+    _insert(engine, seeded)
 
-        def interrupt_before_rename(conn, cursor, statement, parameters, context, executemany):
-            if statement.startswith(f"ALTER TABLE {_TEMP_TABLE} RENAME"):
-                raise RuntimeError("interrupted before rename")
+    _interrupt_before_rename(engine, _REVISION)
+    assert _revision(engine) == _PREVIOUS
 
-        sa.event.listen(engine, "before_cursor_execute", interrupt_before_rename)
-        try:
-            with pytest.raises(RuntimeError, match="interrupted before rename"):
-                _migrate_on_one_connection(engine, _REVISION)
-        finally:
-            sa.event.remove(engine, "before_cursor_execute", interrupt_before_rename)
-        # The rollback must discard the temporary copy, or the retry collides with it.
-        assert _TEMP_TABLE not in sa.inspect(engine).get_table_names()
-        assert _revision(engine) == _PREVIOUS
+    _migrate_on_one_connection(engine, _REVISION)
 
-        _migrate_on_one_connection(engine, _REVISION)
-
-        assert _revision(engine) == _REVISION
-        assert _levels(engine) == {(ws, user, _CONVERSATION): level for ws, user, level in seeded}
-        _insert(engine, [(0, "commenter@example.com", 5)])
-        with pytest.raises(_CHECK_VIOLATION):
-            _insert(engine, [(0, "unknown@example.com", 6)])
-    finally:
-        _migrate_on_one_connection(engine, "head")
+    assert _revision(engine) == _REVISION
+    assert _levels(engine) == {(ws, user, _CONVERSATION): level for ws, user, level in seeded}
+    _insert(engine, [(0, "commenter@example.com", 5)])
+    with pytest.raises(_CHECK_VIOLATION):
+        _insert(engine, [(0, "unknown@example.com", 6)])
 
 
-def test_downgrade_retries_after_interruption_before_rename(db_uri: str) -> None:
-    engine = get_or_create_engine(db_uri)
-    if engine.dialect.name != "sqlite":
-        pytest.skip("Only SQLite rebuilds the table through a temporary copy")
+def test_downgrade_retries_after_interruption_before_rename(sqlite_engine: sa.Engine) -> None:
+    engine = sqlite_engine
     seeded = [
         (0, "owner@example.com", 4),
         (0, "commenter@example.com", 5),
         (17, "editor@example.com", 2),
     ]
-    try:
-        _insert(engine, seeded)
+    _insert(engine, seeded)
 
-        def interrupt_before_rename(conn, cursor, statement, parameters, context, executemany):
-            if statement.startswith(f"ALTER TABLE {_TEMP_TABLE} RENAME"):
-                raise RuntimeError("interrupted before rename")
+    _interrupt_before_rename(engine, _PREVIOUS, downgrade=True)
+    assert _revision(engine) == _REVISION
 
-        sa.event.listen(engine, "before_cursor_execute", interrupt_before_rename)
-        try:
-            with pytest.raises(RuntimeError, match="interrupted before rename"):
-                _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
-        finally:
-            sa.event.remove(engine, "before_cursor_execute", interrupt_before_rename)
-        # The rollback must discard the temporary copy, or the retry collides with it.
-        assert _TEMP_TABLE not in sa.inspect(engine).get_table_names()
-        assert _revision(engine) == _REVISION
+    _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
 
-        _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
-
-        assert _revision(engine) == _PREVIOUS
-        expected = {
-            (ws, user, _CONVERSATION): 1 if level == 5 else level for ws, user, level in seeded
-        }
-        assert _levels(engine) == expected
-        with pytest.raises(_CHECK_VIOLATION):
-            _insert(engine, [(0, "rejected@example.com", 5)])
-    finally:
-        _migrate_on_one_connection(engine, "head")
+    assert _revision(engine) == _PREVIOUS
+    expected = {
+        (ws, user, _CONVERSATION): 1 if level == 5 else level for ws, user, level in seeded
+    }
+    assert _levels(engine) == expected
+    with pytest.raises(_CHECK_VIOLATION):
+        _insert(engine, [(0, "rejected@example.com", 5)])

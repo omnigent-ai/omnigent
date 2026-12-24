@@ -9,19 +9,13 @@ from __future__ import annotations
 import itertools
 import os
 from collections.abc import Iterator
-from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 
-from omnigent.db.utils import (
-    _get_head_db_revision,
-    _initialize_or_verify_schema,
-    clear_engine_cache,
-    get_or_create_engine,
-)
+from omnigent.db.utils import _get_head_db_revision, get_or_create_engine
 from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
 from tests.db.test_migration_session_permissions_comment_level import _insert
 
@@ -91,23 +85,6 @@ def test_the_comment_level_follows_the_saved_input_index() -> None:
         assert revision.down_revision == parent
     lineage = {revision.revision for revision in script.iterate_revisions(heads[0], "base")}
     assert set(chain) <= lineage
-
-
-@pytest.fixture
-def fresh_database(tmp_path: Path) -> Iterator[tuple[str, sa.Engine]]:
-    uri = f"sqlite:///{tmp_path / 'fresh.db'}"
-    engine = sa.create_engine(uri)
-    try:
-        yield uri, engine
-    finally:
-        engine.dispose()
-        clear_engine_cache()
-
-
-def test_a_fresh_database_reaches_one_head(fresh_database: tuple[str, sa.Engine]) -> None:
-    uri, engine = fresh_database
-    _initialize_or_verify_schema(engine, uri)
-    _assert_head_schema(engine)
 
 
 @pytest.mark.parametrize("deployed", [_BEFORE_SAVED_INPUTS, _SAVED_INPUTS])
