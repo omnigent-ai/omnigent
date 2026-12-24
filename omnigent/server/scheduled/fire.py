@@ -3799,12 +3799,16 @@ async def _refuse_timer_wake_without_host_here(
     :class:`_SessionUnreachableError`, as the wake ladder would without anything to wake.
     A managed host whose provider reports its sandbox stopped, or whose wake is in
     flight, is left to the ladder: its row can still read live, and it is woken as usual.
+    So is any managed host when the deployment doesn't shard host traffic: as for a
+    client request, no other replica is taken to hold it, and a live row with no tunnel
+    here is a dead daemon for the ladder to wake.
     The host row is read at most once, and not at all when *host* is the row this
     dispatch already loaded, so the ladder never runs after a read that settled it.
 
     :returns: The host as read here, row or no row, for the ladder to reuse; ``None``
         when nothing was read.
     """
+    from omnigent.server.routes import _host_launch
     from omnigent.server.routes._sessions.orchestration import (
         ObservedManagedHost,
         observe_managed_host_connected_elsewhere,
@@ -3836,6 +3840,8 @@ async def _refuse_timer_wake_without_host_here(
         if host_is_live(host):
             raise elsewhere
         raise _SessionUnreachableError(f"no runner can be reached or woken for session {conv.id}")
+    if not _host_launch._deployment_is_sharded():
+        return ObservedManagedHost(host_id, host)
     connected, observed = await observe_managed_host_connected_elsewhere(
         conv, host, deps.app_state
     )

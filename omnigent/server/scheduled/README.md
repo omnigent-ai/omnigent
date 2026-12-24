@@ -948,7 +948,8 @@ whether new loops are enabled. Cancellation remains available when creation is o
   (`host_on_another_replica`). It comes due again after the deferred-start backoff: a
   one-shot until 30 minutes past its time, a repeating timer until just before the
   next tick after the claimed one. Past that, or once the feature is off, it fails. A
-  managed host whose provider reports its sandbox stopped is still woken. A refusal
+  managed host whose provider reports its sandbox stopped is still woken, and so is any
+  managed host in a deployment that doesn't shard host traffic. A refusal
   that may have come after the runner took the prompt fails
   (`host_on_another_replica`) and is never resent, so a wake can't arrive twice.
 - **History.** A timer claims one firing at a time and keeps only its newest run. It

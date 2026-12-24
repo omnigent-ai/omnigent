@@ -5138,7 +5138,7 @@ async def test_a_timer_whose_host_is_on_another_replica_is_refused_unsent(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sandbox", ["connected", "stopped", "in_flight"])
+@pytest.mark.parametrize("sandbox", ["connected", "stopped", "in_flight", "unsharded"])
 @pytest.mark.parametrize("retries", [True, False], ids=["timer_host_retries", "off"])
 async def test_a_timer_never_wakes_a_managed_host_connected_to_another_replica(
     db_uri: str, monkeypatch: pytest.MonkeyPatch, retries: bool, sandbox: str
@@ -5147,7 +5147,9 @@ async def test_a_timer_never_wakes_a_managed_host_connected_to_another_replica(
 
     Waking it here would restart a healthy host, and each retry would restart it again.
     A stopped sandbox or a wake already in flight goes on as before, without the early
-    check reading the host or asking the provider a second time.
+    check reading the host or asking the provider a second time. So does a live row on a
+    deployment that doesn't shard host traffic, where no other replica can hold the host:
+    its daemon is gone, and only the wake brings it back.
     """
     from omnigent.errors import WrongReplicaError
     from omnigent.runner.routing import RunnerRouter
@@ -5158,10 +5160,11 @@ async def test_a_timer_never_wakes_a_managed_host_connected_to_another_replica(
         ManagedSandboxConfig,
         ManagedSandboxDeployment,
     )
-    from omnigent.server.routes import sessions
+    from omnigent.server.routes import _host_launch, sessions
     from omnigent.stores.host_store import HostStore
     from tests.server.helpers import FakeSandboxLauncher
 
+    monkeypatch.setattr(_host_launch, "_deployment_is_sharded", lambda: sandbox != "unsharded")
     host_id = "7c1e9a24b5d84f3e8a6b0c2d4e6f8a10"
     hosts = HostStore(db_uri)
     hosts.register_managed_host(
@@ -5263,9 +5266,15 @@ async def test_a_timer_never_wakes_a_managed_host_connected_to_another_replica(
         assert len(queries) == (1 if retries and sandbox == "connected" else 3), queries
         assert all(sql.startswith("SELECT hosts.") for sql in queries), queries
         assert status_calls == ["sb-managed-elsewhere"]
-        # Off, a connected host is woken as before; a stopped sandbox is woken
-        # either way, and an in-flight wake is joined rather than repeated.
-        woke = {"connected": not retries, "stopped": True, "in_flight": False}[sandbox]
+        # Off, a connected host is woken as before; a stopped sandbox or an unsharded
+        # deployment's live row is woken either way, and an in-flight wake is joined
+        # rather than repeated.
+        woke = {
+            "connected": not retries,
+            "stopped": True,
+            "in_flight": False,
+            "unsharded": True,
+        }[sandbox]
         assert wakes[before:] == ([host_id] if woke else [])
     send.assert_not_awaited()
 
