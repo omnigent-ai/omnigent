@@ -480,7 +480,11 @@ async def test_auto_create_codex_terminal_keeps_loop_responsive_during_credentia
         lookup_release.set()
         await asyncio.gather(task, return_exceptions=True)
 
-    assert loop_progressed == [True], f"{dependency} resolution blocked the runner's event loop"
+    # The store-backed profile listing may look the host up once before the builder does;
+    # every lookup must still leave the loop running.
+    assert loop_progressed and all(loop_progressed), (
+        f"{dependency} resolution blocked the runner's event loop"
+    )
 
 
 _FULL_ACCESS_ARGS = ["--sandbox", "danger-full-access", "--ask-for-approval", "never"]

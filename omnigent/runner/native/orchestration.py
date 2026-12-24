@@ -5870,6 +5870,7 @@ async def _auto_create_codex_terminal(
         CodexAppServerResponseError,
         apply_codex_thread_effort,
         build_codex_native_server,
+        codex_profile_servable_models,
         codex_remote_resume_omits_permission_args,
         codex_session_meta_model_provider,
         fresh_codex_launch_catalog,
@@ -6003,6 +6004,9 @@ async def _auto_create_codex_terminal(
     # Validate an explicit pick against the launch's model list. A Default launch on
     # codex's own login pins the account default, so a ``model =`` line copied from the
     # shared config never governs it. Profile shapes resolve their default when built.
+    # Whether this launch already listed its profile's models, and the result, for the builder.
+    _profile_listing_attempted = False
+    _launch_models = None
     if codex_binding is None and (
         launch_config.model_override
         or (_codex_launch.model is None and _codex_launch.profile is None)
@@ -6025,6 +6029,9 @@ async def _auto_create_codex_terminal(
                     terminal_launch_args=_codex_terminal_args,
                 )
             # The list and any reload must use this session's provider.
+            _profile_listing_attempted = (
+                _catalog_launch is not None and _catalog_launch.profile is not None
+            )
             _launch_models = await codex_launch_models(
                 codex_path=_codex_cli_path, launch=_catalog_launch
             )
@@ -6450,6 +6457,28 @@ async def _auto_create_codex_terminal(
         memory_suppressed=memory_preference is not False,
         memory_guidance_task=_codex_memory_guidance_task,
     )
+    # The builder takes its profile's ids without listing the workspace again: reuse
+    # the override path's listing when it ran, else read the shared store.
+    _servable_models: tuple[str, ...] | None = None
+    if _codex_launch.profile is not None:
+        try:
+            if _profile_listing_attempted and _launch_models is None:
+                _servable_models = ()
+            elif (
+                _profile_listing_attempted
+                and _launch_models is not None
+                and not _launch_models.stale
+            ):
+                _servable_models = tuple(str(row["id"]) for row in _launch_models.rows)
+            else:
+                _servable_models = await codex_profile_servable_models(_codex_launch.profile)
+        except Exception:  # the builder lists the workspace itself when this fails
+            _logger.warning(
+                "codex profile model list unavailable for session=%s",
+                session_id,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
     # SDK initialization can block on DNS/auth before model discovery times out.
     # Keep it off the runner loop so heartbeats and other sessions can progress.
     app_server = await asyncio.to_thread(
@@ -6461,6 +6490,7 @@ async def _auto_create_codex_terminal(
         cwd=Path(workspace),
         model=_codex_launch.model,
         profile=_codex_launch.profile,
+        servable_models=_servable_models,
         extra_config_overrides=[
             *_codex_launch.config_overrides,
             *mcp_overrides,

@@ -17,6 +17,7 @@ from omnigent.harnesses.codex_native.app_server import (
     NativeCodexLaunch,
     build_codex_native_server,
     codex_launch_models,
+    codex_profile_servable_models,
 )
 
 # Bound at import, before the package conftest stubs it for every test.
@@ -152,6 +153,47 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Workspace:
         httpx, "Client", lambda **kwargs: real_client(**{**kwargs, "transport": transport})
     )
     return workspace
+
+
+def test_build_codex_native_server_pins_the_listed_models_without_listing(
+    workspace: _Workspace, tmp_path: Path
+) -> None:
+    """Ids the caller already listed pin the launch model with no workspace request."""
+    server = build_codex_native_server(
+        socket_path=tmp_path / "codex.sock",
+        codex_home=tmp_path / "codex-home",
+        cwd=tmp_path,
+        model=None,
+        profile=_PROFILE,
+        servable_models=("system.ai.gpt-5-6-sol", "system.ai.gpt-5-5"),
+        bridge_dir=tmp_path / "bridge",
+        codex_path=sys.executable,
+    )
+
+    assert 'model="system.ai.gpt-5-6-sol"' in server.config_overrides
+    assert workspace.requests == []
+
+
+@pytest.mark.parametrize(
+    ("failing", "expected"),
+    [
+        pytest.param(False, ("system.ai.gpt-5-6-sol", "system.ai.gpt-5-5"), id="relisted"),
+        pytest.param(True, ("system.ai.gpt-5-5",), id="relist-failed-serves-stored"),
+    ],
+)
+async def test_profile_servable_models_relists_a_stale_store_before_pinning(
+    workspace: _Workspace, failing: bool, expected: tuple[str, ...]
+) -> None:
+    """A stale stored list is re-listed for the default pick, or kept when that fails."""
+    fingerprint = _profile_fingerprint()
+    model_catalog_store.write_catalog(_PROFILE_STORE_HARNESS, fingerprint, _GPT_5_ROWS)
+    path = model_catalog_store.catalog_path(_PROFILE_STORE_HARNESS, fingerprint)
+    aged = path.stat().st_mtime - model_catalog_store.CATALOG_STALE_AFTER_S - 60
+    os.utime(path, (aged, aged))
+    workspace.failing = failing
+
+    assert await codex_profile_servable_models(_PROFILE) == expected
+    assert len(workspace.requests) == 1
 
 
 def _profile_fingerprint() -> str:

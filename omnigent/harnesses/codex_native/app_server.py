@@ -2565,6 +2565,35 @@ async def _profile_codex_launch_models(profile: str, *, reload: bool) -> CodexLa
     return CodexLaunchModels(rows=rows, stale=stale) if rows else None
 
 
+async def codex_profile_servable_models(profile: str) -> tuple[str, ...] | None:
+    """
+    List the ids a profile launch can pin, from the shared store, for its builder.
+
+    A stale stored list is not launch authority for the default model, so it is
+    re-listed; if that re-listing fails, the stored list, which the workspace
+    answered earlier, stands in. A failed or empty listing returns ``()`` and is
+    not listed again in the same launch.
+
+    :param profile: ``~/.databrickscfg`` profile name, e.g. ``"oss"``.
+    :returns: Servable ids in launch preference order, or ``None`` when the
+        profile resolves no workspace host.
+    """
+    from omnigent.models import model_catalog_store
+
+    host = await asyncio.to_thread(_profile_gateway_host, profile)
+    if host is None:
+        return None
+    fingerprint = model_catalog_store.fingerprint_of(profile, host)
+    if model_catalog_store.catalog_is_stale(_PROFILE_CATALOG_HARNESS, fingerprint):
+        models = await _profile_codex_launch_models(profile, reload=True)
+        if models is None:
+            stored = model_catalog_store.read_catalog(_PROFILE_CATALOG_HARNESS, fingerprint)
+            return tuple(str(row["id"]) for row in stored or [])
+    else:
+        models = await _profile_codex_launch_models(profile, reload=False)
+    return tuple(str(row["id"]) for row in models.rows) if models is not None else ()
+
+
 def _profile_model_rows(model_ids: tuple[str, ...]) -> list[_JsonObject]:
     """
     Build ``model/list``-shaped rows for workspace ids, launch default first.
@@ -4379,7 +4408,10 @@ class CodexDatabricksProfileMissingError(OmnigentError, OSError):
 
 
 def _databricks_launch_materialization(
-    *, model: str | None, profile: str
+    *,
+    model: str | None,
+    profile: str,
+    servable_models: Sequence[str] | None = None,
 ) -> _DatabricksLaunchMaterialization:
     """
     Resolve the Databricks-profile routing pieces of a Codex launch.
@@ -4394,6 +4426,7 @@ def _databricks_launch_materialization(
     :param model: Optional explicit model pin; ``None`` resolves the
         catalog default.
     :param profile: ``~/.databrickscfg`` profile name, e.g. ``"oss"``.
+    :param servable_models: Ids the caller already listed, or ``None`` to list here.
     :returns: The materialized overrides, pinned model, and host.
     :raises CodexDatabricksProfileMissingError: When the profile resolves no
         workspace host.
@@ -4402,7 +4435,9 @@ def _databricks_launch_materialization(
     if not host:
         raise CodexDatabricksProfileMissingError(profile)
     host = host.rstrip("/")
-    resolved_model = _resolve_databricks_codex_model(host, profile, model)
+    resolved_model = _resolve_databricks_codex_model(
+        host, profile, model, servable_models=servable_models
+    )
     base_url, auth_command, auth_refresh_interval_ms, auth_config = _databricks_codex_gateway(
         host, profile
     )
@@ -4457,7 +4492,13 @@ def _databricks_codex_gateway(
 
 
 # DATABRICKS-PATCH(codex-live-model-discovery)
-def _resolve_databricks_codex_model(host: str, profile: str, requested: str | None) -> str:
+def _resolve_databricks_codex_model(
+    host: str,
+    profile: str,
+    requested: str | None,
+    *,
+    servable_models: Sequence[str] | None = None,
+) -> str:
     """Resolve the codex launch model against what the workspace serves.
 
     Codex used to take its model from the bundled MLflow catalog — a
@@ -4478,11 +4519,16 @@ def _resolve_databricks_codex_model(host: str, profile: str, requested: str | No
     :param profile: Databricks CLI profile backing the launch.
     :param requested: Explicit model id, or ``None`` to take the newest
         servable one.
+    :param servable_models: Ids the caller already listed; ``None`` lists the
+        workspace here.
     :returns: The model id to pin on the codex launch.
     """
     from omnigent.models.databricks_model_discovery import select_servable_model
 
-    servable = _databricks_servable_codex_models(host, profile).ids
+    if servable_models is None:
+        servable = _databricks_servable_codex_models(host, profile).ids
+    else:
+        servable = tuple(servable_models)
     if requested:
         return select_servable_model(requested, servable) or requested
     if servable:
@@ -4613,6 +4659,7 @@ def build_codex_native_server(
     cwd: Path,
     model: str | None,
     profile: str | None,
+    servable_models: Sequence[str] | None = None,
     bridge_dir: Path,
     session_id: str | None = None,
     ap_server_url: str | None = None,
@@ -4639,6 +4686,8 @@ def build_codex_native_server(
     :param model: Optional Codex model id, e.g. ``"gpt-5.4-mini"``.
     :param profile: Optional Databricks CLI profile, e.g.
         ``"<your-profile>"``.
+    :param servable_models: The profile workspace's servable ids, already
+        listed by the caller; ``None`` lists the workspace here.
     :param bridge_dir: Native Codex bridge directory; the policy hook is
         pointed at it and reads the session id + Omnigent coordinates from it.
     :param session_id: Owning session for diagnostics before bridge state exists.
@@ -4705,7 +4754,9 @@ def build_codex_native_server(
     config_overrides: list[str] = []
     pinned_model = model
     if profile is not None:
-        databricks = _databricks_launch_materialization(model=model, profile=profile)
+        databricks = _databricks_launch_materialization(
+            model=model, profile=profile, servable_models=servable_models
+        )
         config_overrides.extend(databricks.config_overrides)
         env["DATABRICKS_HOST"] = databricks.host
         # A launch that names no model still routes through the profile's

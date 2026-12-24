@@ -21,6 +21,9 @@ from omnigent.entities.session_resources import SessionResourceView
 from omnigent.harnesses.codex_native import app_server as codex_app
 from omnigent.harnesses.codex_native import bridge as codex_native_bridge
 from omnigent.models import model_catalog_store
+from omnigent.models.databricks_model_discovery import (
+    discover_databricks_codex_models as _REAL_DISCOVER_CODEX_MODELS,
+)
 from omnigent.runner.app import ResolvedSpec
 from omnigent.runner.native import orchestration as runner_native
 from omnigent.runner.resource_registry import SessionResourceRegistry
@@ -1314,3 +1317,58 @@ async def test_stale_qualified_namesake_waits_for_fresh_catalog(
     assert harness.notices == []
     stored = model_catalog_store.read_catalog("codex-native", fingerprint)
     assert stored == (stale_rows if refresh == "error" else fresh_rows)
+
+
+@pytest.mark.asyncio
+async def test_back_to_back_profile_launches_without_an_override_list_the_workspace_once(
+    codex_launch_harness: _LaunchHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two profile launches with no override share one workspace listing across builds."""
+    harness = codex_launch_harness
+    assert isinstance(harness.agent_spec, AgentSpec)
+    harness.agent_spec.executor.config["profile"] = "session-provider"
+    harness.snapshot["model_override"] = None
+    harness.use_real_launch_building(monkeypatch)
+    # The profile's provider overrides are rejected by the remote-TUI argv builder,
+    # which runs after the builder; the argv itself is not under test here.
+    monkeypatch.setattr(
+        codex_app,
+        "build_codex_remote_args",
+        lambda **_kwargs: ["--remote", "ws://runner.test"],
+    )
+    requests: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        service = {
+            "name": "model-services/system.ai.gpt-6-2-sol",
+            "supported_api_types": ["codex/v1/responses"],
+        }
+        return httpx.Response(200, json={"model_services": [service]})
+
+    transport = httpx.MockTransport(answer)
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kwargs: real_client(**{**kwargs, "transport": transport})
+    )
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_codex_models",
+        _REAL_DISCOVER_CODEX_MODELS,
+    )
+
+    await harness.launch()
+    registry = SessionResourceRegistry()
+    registry.set_client_surface(_SESSION_ID, "desktop")
+    terminal = SessionResourceView(
+        id="terminal_codex_main", type="terminal", session_id=_SESSION_ID, name="Codex"
+    )
+    monkeypatch.setattr(registry, "launch_auxiliary_terminal", AsyncMock(return_value=terminal))
+    harness.registry = registry
+    await harness.launch()
+
+    assert len(requests) == 1
+    assert [build["servable_models"] for build in harness.builds] == [
+        ("system.ai.gpt-6-2-sol",),
+        ("system.ai.gpt-6-2-sol",),
+    ]
