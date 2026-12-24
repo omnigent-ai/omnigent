@@ -19,8 +19,11 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
-import type { Conversation } from "@/hooks/useConversations";
-import { getSessionState } from "@/hooks/useSessionState";
+import { type Conversation, useProjects } from "@/hooks/useConversations";
+import { rowSessionState } from "@/hooks/useSessionState";
+import { joinTitle } from "@/lib/documentTitle";
+import { getProject, projectByIdKey } from "@/lib/projectsApi";
+import type { Session } from "@/lib/types";
 import {
   factoryKeys,
   LEAD_IDENTITY_ID,
@@ -28,6 +31,7 @@ import {
   type IdentityPage,
 } from "@/lib/factoryApi";
 import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
+import { useFactoryRolePins } from "@/lib/factoryRolePinPreferences";
 import { factoryRoleAccessRefused, subscribeFactoryRoleAccess } from "@/lib/factoryRoleAccess";
 import { isFactoryRoleSession } from "@/lib/sessionCapabilities";
 import { isOwnedByViewer } from "@/shell/sidebarNav";
@@ -42,6 +46,38 @@ export function useFactorySessionProjectFixed() {
       featureOn && isFactoryRoleSession(session),
     [featureOn],
   );
+}
+
+/**
+ * Whether to hide global Pin and Archive for *session* because it is a Factory role's
+ * current session. Reads only a cached roster: once it names another active session,
+ * this older one keeps both actions for cleanup.
+ */
+export function useFactoryRoleSessionActionsHidden(
+  session: Pick<Conversation, "id" | "project_id" | "labels"> | null | undefined,
+): boolean {
+  const roleSession = useFactorySessionProjectFixed()(session);
+  const identityId = session?.labels?.["omnigent.project_identity_id"]?.trim() ?? "";
+  const selectActiveSession = useCallback(
+    (page: IdentityPage) =>
+      page.data.find((role) => role.id === apiRoleId(identityId))?.active_session_id,
+    [identityId],
+  );
+  const { data: activeSessionId } = useQuery({
+    ...roleIdentities(roleSession ? (session?.project_id ?? "") : ""),
+    enabled: false,
+    select: selectActiveSession,
+  });
+  return roleSession && (!activeSessionId || activeSessionId === session?.id);
+}
+
+/** Whether *session* is its Factory project's Lead, by its role label, while Factory is on. */
+export function useIsFactoryLeadSession(
+  session: Parameters<typeof isFactoryRoleSession>[0],
+): boolean {
+  const featureOn = useFactoryFeature();
+  const identityId = session?.labels?.["omnigent.project_identity_id"]?.trim();
+  return featureOn && !!identityId && apiRoleId(identityId) === LEAD_IDENTITY_ID;
 }
 
 function roleSettings(projectId: string) {
@@ -67,6 +103,12 @@ function identitySessionAwaiting(session: ProjectIdentity["active_session"]) {
   );
 }
 
+/** Roles needing a response or with a failed session stay visible even when unpinned. */
+function needsAttention(row: Conversation) {
+  const kind = rowSessionState(row)?.kind;
+  return kind === "awaiting" || kind === "error";
+}
+
 const factorySessionSummary = Symbol("factory session summary");
 
 export function isFactorySessionSummary(session: Conversation) {
@@ -83,7 +125,8 @@ function identitySessionRow(
     status:
       session.state === "running" || session.state === "waiting for approval"
         ? "running"
-        : session.state === "error" || session.state === "failed"
+        : // The roster's "failed" also covers a disconnected session; only "error" is a failure.
+          session.state === "error"
           ? "failed"
           : "idle",
     pending_elicitations_count:
@@ -147,23 +190,22 @@ function useSidebarRosterSessionUpdates(
   const watchKey = useId();
   const rostersRef = useRef(rosters);
   rostersRef.current = rosters;
-  const watchedIdsKey = [
-    ...new Set(
-      rosters.flatMap(({ roles }) =>
-        roles
-          .slice(0, 100)
-          .flatMap((role) =>
-            !role.retired && role.active_session ? [role.active_session.id] : [],
-          ),
+  const previousWatchedIds = useRef<string[]>([]);
+  const watchedIds = replaceEqualDeep(
+    previousWatchedIds.current,
+    [
+      ...new Set(
+        rosters.flatMap(({ roles }) =>
+          roles
+            .slice(0, 100)
+            .flatMap((role) =>
+              !role.retired && role.active_session ? [role.active_session.id] : [],
+            ),
+        ),
       ),
-    ),
-  ]
-    .sort()
-    .join(",");
-  const watchedIds = useMemo(
-    () => (watchedIdsKey ? watchedIdsKey.split(",") : []),
-    [watchedIdsKey],
+    ].sort(),
   );
+  previousWatchedIds.current = watchedIds;
   useEffect(() => {
     if (!watchedIds.length) return;
     registerSummarySessions?.(watchKey, watchedIds);
@@ -203,15 +245,27 @@ function useSidebarRosterSessionUpdates(
             const item = items.get(summary.id);
             if (!item) return role;
             const row = { ...identitySessionRow(summary, projectId, null), ...item };
+            const kind = rowSessionState(row)?.kind;
             return {
               ...role,
               active_session: {
+                ...summary,
+                ...Object.fromEntries(
+                  ["host_id", "harness", "sandbox_status", "is_sandbox"]
+                    .filter(
+                      (key) =>
+                        Object.hasOwn(item, key) && (key !== "harness" || item.harness !== "auto"),
+                    )
+                    .map((key) => [key, Reflect.get(item, key)]),
+                ),
                 id: row.id,
                 title: row.title ?? null,
                 state:
-                  getSessionState(row)?.kind === "awaiting"
+                  kind === "awaiting"
                     ? "waiting for approval"
-                    : (row.status ?? "idle"),
+                    : kind === "error"
+                      ? "error"
+                      : (row.status ?? "idle"),
                 pending_elicitations_count: row.pending_elicitations_count ?? 0,
                 blocked_on: row.blocked_on ?? null,
                 updated_at: row.updated_at,
@@ -225,7 +279,7 @@ function useSidebarRosterSessionUpdates(
   }, [client, watchedIds]);
 }
 
-function sidebarTeamProjects(rows: Conversation[]) {
+function sidebarTeamProjects(rows: Conversation[], folderProjectId: string | null) {
   const loaded = new Map(rows.map((row) => [row.id, row]));
   const labelled = new Set<string>();
   const missingHeads = new Set<string>();
@@ -239,19 +293,30 @@ function sidebarTeamProjects(rows: Conversation[]) {
       missingHeads.add(row.project_id);
     }
   }
-  return { projects: [...new Set([...labelled, ...missingHeads])], labelled, missingHeads, loaded };
+  return {
+    projects: [
+      ...new Set([...labelled, ...missingHeads, ...(folderProjectId ? [folderProjectId] : [])]),
+    ],
+    labelled,
+    missingHeads,
+    loaded,
+  };
 }
 
-/** A missing parent can be a role outside the loaded pages. Look up its
- * roster only when a role label or cached settings already establish Factory. */
-export function useSidebarTeamSessions(rows: Conversation[], viewerId: string | null = null) {
+/** List pinned and attention roles once per session, with the Lead pinned by default.
+ * Cached rosters also supply rows outside the loaded session pages. */
+export function useSidebarTeamSessions(
+  rows: Conversation[],
+  viewerId: string | null = null,
+  folderProjectId: string | null = null,
+) {
   const flattenedRows = useRef(new WeakMap<Conversation, Conversation>());
   const info = useServerInfo();
   const available = useFactoryFeature();
   const enabled = available && isFeatureEnabled(info, "factory");
   const { projects, labelled, missingHeads, loaded } = useMemo(
-    () => sidebarTeamProjects(enabled ? rows : []),
-    [enabled, rows],
+    () => sidebarTeamProjects(enabled ? rows : [], enabled ? folderProjectId : null),
+    [enabled, rows, folderProjectId],
   );
   const refused = useRefusedTeams(projects);
   const settings = useQueries({
@@ -275,6 +340,16 @@ export function useSidebarTeamSessions(rows: Conversation[], viewerId: string | 
     })),
     combine: (results) => results.map((result) => result.data?.data),
   });
+  const { isPinned } = useFactoryRolePins(
+    projects.filter(
+      (id, index) =>
+        settings[index] !== false &&
+        !refused.has(id) &&
+        (settings[index] === true || labelled.has(id) || rosters[index] !== undefined),
+    ),
+    viewerId,
+    enabled,
+  );
   useSidebarRosterSessionUpdates(
     projects.flatMap((projectId, index) =>
       settings[index] !== false && !refused.has(projectId) && rosters[index]
@@ -296,21 +371,22 @@ export function useSidebarTeamSessions(rows: Conversation[], viewerId: string | 
         hidden.add(sessionId);
         if (
           !role.retired &&
-          (role.is_lead ||
-            role.id === LEAD_IDENTITY_ID ||
+          (isPinned(id, role) ||
             (row
-              ? getSessionState(row)?.kind === "awaiting"
-              : identitySessionAwaiting(role.active_session)))
+              ? needsAttention(row)
+              : identitySessionAwaiting(role.active_session) ||
+                role.active_session?.state === "error"))
         ) {
           visible.add(sessionId);
           if (!row && role.active_session?.id === sessionId) {
             const peer = rows.find(
               (session) => session.project_id === id && isOwnedByViewer(session, viewerId),
             );
-            if (peer)
+            const ownerId = peer?.owner ?? (id === folderProjectId ? viewerId : null);
+            if (peer || ownerId !== null)
               summaries.set(sessionId, {
-                ...identitySessionRow(role.active_session, id, peer.owner ?? null),
-                permission_level: peer.permission_level,
+                ...identitySessionRow(role.active_session, id, ownerId),
+                permission_level: peer?.permission_level ?? null,
                 labels: { "omnigent.project_identity_id": role.id },
               });
           }
@@ -347,7 +423,7 @@ export function useSidebarTeamSessions(rows: Conversation[], viewerId: string | 
       }),
       ...summaries.values(),
     ];
-  }, [rows, viewerId, projects, loaded, refused, rosters, settings]);
+  }, [rows, viewerId, projects, loaded, refused, rosters, settings, isPinned, folderProjectId]);
 }
 
 /** Shared folders read one roster only while expanded, without fetching sessions. */
@@ -356,11 +432,14 @@ export function useSidebarSharedTeamSessions(
   expanded: boolean,
   ownerId: string | null,
   loadedSessions?: Conversation[],
+  viewerId: string | null = null,
 ) {
   const featureOn = useFactoryFeature();
   const projects = useMemo(() => (projectId ? [projectId] : []), [projectId]);
   const refused = useRefusedTeams(projects);
-  const canRead = featureOn && expanded && !!projectId && !refused.has(projectId);
+  const canReadPins = featureOn && !!projectId && !refused.has(projectId);
+  const canRead = canReadPins && expanded;
+  const { isPinned } = useFactoryRolePins(projects, viewerId, canReadPins);
   const roster = useQuery({
     ...roleIdentities(projectId ?? ""),
     ...sidebarObserver,
@@ -376,21 +455,32 @@ export function useSidebarSharedTeamSessions(
     );
     const byId = new Map<string, Conversation>();
     for (const role of roster.data?.data ?? []) {
+      const sessionId = role.active_session_id;
+      if (!sessionId) continue;
       const session =
-        loaded.get(role.active_session_id ?? "") ??
-        (role.active_session && identitySessionRow(role.active_session, projectId, ownerId ?? ""));
-      if (
-        role.retired ||
-        !session ||
-        (!role.is_lead &&
-          role.id !== LEAD_IDENTITY_ID &&
-          getSessionState(session)?.kind !== "awaiting")
-      )
+        loaded.get(sessionId) ??
+        (role.active_session?.id === sessionId &&
+          identitySessionRow(role.active_session, projectId, ownerId ?? ""));
+      if (role.retired || !session || (!isPinned(projectId, role) && !needsAttention(session)))
         continue;
-      byId.set(session.id, { ...session, family: undefined, parent_session_id: null });
+      byId.set(session.id, {
+        ...session,
+        labels: { ...session.labels, "omnigent.project_identity_id": role.id },
+        family: undefined,
+        parent_session_id: null,
+      });
     }
     return [...byId.values()];
-  }, [featureOn, projectId, ownerId, loadedSessions, roster.data, roster.isError, refused]);
+  }, [
+    featureOn,
+    projectId,
+    ownerId,
+    loadedSessions,
+    roster.data,
+    roster.isError,
+    refused,
+    isPinned,
+  ]);
   return {
     sessions,
     isLoading: roster.isLoading,
@@ -454,4 +544,33 @@ export function useFactorySessionTeam({
 
 export function useFactorySessionRole(session: Parameters<typeof useFactorySessionTeam>[0]) {
   return useFactorySessionTeam(session)?.role ?? null;
+}
+
+/**
+ * A top-level role session's tab title: its project's name for the Lead, and
+ * "<Role> · <Project>" for other roles. Reads only what the page has already
+ * loaded, and is null until the role and project are known.
+ */
+export function useFactoryRoleTabTitle(
+  session: Pick<Session, "id" | "parentSessionId" | "projectId" | "labels"> | null | undefined,
+): string | null {
+  const topLevelRole = session?.parentSessionId == null && isFactoryRoleSession(session);
+  const role = useFactorySessionRole({
+    sessionId: topLevelRole ? session?.id : null,
+    projectId: session?.projectId,
+    labels: session?.labels,
+    cacheOnly: true,
+  });
+  const projectId = role ? session?.projectId : null;
+  const { data: projects } = useProjects({ enabled: false });
+  const { data: sharedProject } = useQuery({
+    queryKey: projectByIdKey(projectId),
+    queryFn: () => getProject(projectId!),
+    enabled: false,
+  });
+  const projectName =
+    projects?.find((project) => project.id === projectId)?.name ??
+    (projectId != null && sharedProject?.id === projectId ? sharedProject.name : null);
+  if (!role || !projectName) return null;
+  return role.is_lead ? projectName : joinTitle(role.name, projectName);
 }

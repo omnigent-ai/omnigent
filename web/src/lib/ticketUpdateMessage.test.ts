@@ -77,6 +77,22 @@ describe("router ticket frames", () => {
   });
 
   it.each([
+    ["an unescaped partial Unicode escape", String.raw`before \u12`, { text: "before …" }],
+    ["an escaped Unicode escape", String.raw`before \\u12`, { text: String.raw`before \u12…` }],
+    ["an odd backslash run", String.raw`before \\\u1`, { text: "before \\…" }],
+    ["a partial escape at the string start", String.raw`\u12`, {}],
+    ["an escaped run at the string start", String.raw`\\u12`, { text: String.raw`\u12…` }],
+    ["an odd run at the string start", String.raw`\\\u1`, { text: "\\…" }],
+    ["an even run of four backslashes", String.raw`\\\\u12`, { text: String.raw`\\u12…` }],
+    ["no trailing escape", "plain text", { text: "plain text…" }],
+    ["a complete Unicode escape", String.raw`before \u0041`, { text: "before A…" }],
+  ])("recovers a cut snapshot with %s", (_label, value, expectedPayload) => {
+    expect(
+      parseTicketUpdateMessage(frame(`{"text": "${value}… [truncated]`, "comment"))?.events,
+    ).toEqual([expect.objectContaining({ payload: expectedPayload, cut: true })]);
+  });
+
+  it.each([
     [
       "a cut comment",
       "comment",
