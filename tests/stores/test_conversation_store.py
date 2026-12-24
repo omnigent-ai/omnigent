@@ -4709,9 +4709,8 @@ def test_list_conversations_agent_name_holds_one_connection_at_a_time(
     db_uri: str,
 ) -> None:
     """
-    Filtering by agent name resolves the agent ids in their own session before
-    the listing session opens. Holding both at once would take two pooled
-    connections per request and can exhaust the pool under concurrency.
+    Filtering by agent name must not hold two pooled connections at once,
+    which can exhaust the pool under concurrency.
 
     :param conversation_store: The conversation store fixture.
     :param agent_store: The agent store fixture.
@@ -4739,6 +4738,40 @@ def test_list_conversations_agent_name_holds_one_connection_at_a_time(
     assert {c.id for c in page.data} == {conv.id}
     assert peak_checked_out, "the listing must check out a connection"
     assert max(peak_checked_out) == 1
+
+
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+def test_list_conversations_pages_same_name_agents_in_workspace(
+    request: pytest.FixtureRequest, store_fixture: str
+) -> None:
+    from omnigent.db.db_models import workspace_scope
+
+    store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
+
+    def create(name: str, agent_id: str) -> Conversation:
+        return store.create_session_with_agent(
+            agent_id=agent_id,
+            agent_name=name,
+            agent_bundle_location="bundle",
+            agent_description=None,
+        ).conversation
+
+    copies = [create("worker", uuid.uuid4().hex) for _ in range(2)]
+    other_id = uuid.uuid4().hex
+    create("other", other_id)
+    with workspace_scope(17):
+        create("worker", other_id)
+
+    with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+        first = store.list_conversations(agent_name="worker", limit=1)
+    second = store.list_conversations(agent_name="worker", limit=1, after=first.last_id)
+    assert first.has_more and not second.has_more
+    assert {c.id for c in first.data + second.data} == {c.id for c in copies}
+    assert not store.list_conversations(agent_name="missing").data
+
+    # A shared database should not send every same-named agent id to the client.
+    reads = [s for s in statements if re.search(r"\b(?:agents|conversations)\b", s)]
+    assert len(reads) == (1 if store._engine is store._conv_engine else 2), reads
 
 
 def test_list_conversations_agent_id_none_disables_filter(

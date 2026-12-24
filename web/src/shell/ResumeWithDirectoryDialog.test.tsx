@@ -21,6 +21,8 @@ import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import { useChatStore } from "@/store/chatStore";
 import type { Session } from "@/lib/types";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
+import type * as SandboxProfilesModule from "@/lib/sandboxProfilesApi";
+import { fetchSandboxProfiles } from "@/lib/sandboxProfilesApi";
 
 // Heavy children are exercised by their own tests; stub them so this
 // test focuses on the dialog's prefill + bind + fallback logic.
@@ -65,6 +67,10 @@ vi.mock("./WorkspacePicker", async (importActual) => ({
   ),
 }));
 vi.mock("@/hooks/useHosts", () => ({ useHosts: vi.fn() }));
+vi.mock("@/lib/sandboxProfilesApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof SandboxProfilesModule>()),
+  fetchSandboxProfiles: vi.fn(),
+}));
 vi.mock("@/hooks/useHostFilesystem", () => ({ useHostFilesystem: vi.fn() }));
 vi.mock("@/hooks/useDirectorySessions", () => ({ useDirectorySessions: vi.fn() }));
 vi.mock("@/hooks/RunnerHealthProvider", () => ({
@@ -163,6 +169,7 @@ beforeEach(() => {
   useDirectorySessionsMock.mockReset();
   useRunnerHealthMock.mockReset();
   getSessionMock.mockReset();
+  vi.mocked(fetchSandboxProfiles).mockReset();
   launchRunnerMock.mockReset();
   updateSessionMock.mockReset().mockResolvedValue({} as Awaited<ReturnType<typeof updateSession>>);
   launchManagedHostMock
@@ -581,6 +588,162 @@ describe("ResumeWithDirectoryDialog (host-less session)", () => {
         launchManagedHostMock.mock.invocationCallOrder[0],
       );
       await waitFor(() => expect(onBound).toHaveBeenCalledTimes(1));
+    });
+
+    it("attaches the sandbox with the profile picked for it", async () => {
+      useHostsMock.mockReturnValue({ data: [] } as unknown as ReturnType<typeof useHosts>);
+      getSessionMock.mockResolvedValue(sourceSession({ id: "conv_imported", hostId: null }));
+      const profiles = [
+        { id: "standard", name: "Standard", description: "", provider: "modal", revision: "r1" },
+        {
+          id: "long-running",
+          name: "Long running",
+          description: "",
+          provider: "modal",
+          revision: "r7",
+        },
+      ];
+      vi.mocked(fetchSandboxProfiles).mockImplementation(async (_provider, options) => ({
+        profiles: profiles.filter((p) => !options?.profileId || p.id === options.profileId),
+        managed_providers: ["modal"],
+        default_profile_ids: { modal: "standard" },
+        next_cursor: null,
+      }));
+
+      renderHostless(
+        { workspace: "/home/previous/project" },
+        {
+          ...SANDBOX_SERVER,
+          managed_host_sandbox_profile: true,
+          features: { sandbox_profiles: true },
+        },
+      );
+
+      fireEvent.click(await screen.findByRole("button", { name: "Sandbox profile: Standard" }));
+      fireEvent.click(await screen.findByRole("option", { name: /Long running/ }));
+      await screen.findByRole("button", { name: "Sandbox profile: Long running" });
+      const bindBtn = screen.getByTestId("resume-dir-bind-button") as HTMLButtonElement;
+      await waitFor(() => expect(bindBtn.disabled).toBe(false));
+      fireEvent.click(bindBtn);
+
+      await waitFor(() => expect(launchManagedHostMock).toHaveBeenCalledTimes(1));
+      expect(launchManagedHostMock).toHaveBeenCalledWith("conv_imported", {
+        provider: "modal",
+        workspace: null,
+        profileId: "long-running",
+        profileRevision: "r7",
+      });
+    });
+
+    it("retries with the profile an earlier attach saved", async () => {
+      useHostsMock.mockReturnValue({ data: [] } as unknown as ReturnType<typeof useHosts>);
+      getSessionMock.mockResolvedValue(
+        sourceSession({
+          id: "conv_imported",
+          hostId: null,
+          sandboxProfile: {
+            id: "long-running",
+            name: "Long running",
+            description: "",
+            provider: "modal",
+            revision: "r7",
+          },
+        }),
+      );
+      vi.mocked(fetchSandboxProfiles).mockResolvedValue({
+        profiles: [
+          { id: "standard", name: "Standard", description: "", provider: "modal", revision: "r1" },
+        ],
+        managed_providers: ["modal"],
+        default_profile_ids: { modal: "standard" },
+        next_cursor: null,
+      });
+
+      renderHostless(
+        { workspace: "/home/previous/project" },
+        {
+          ...SANDBOX_SERVER,
+          managed_host_sandbox_profile: true,
+          features: { sandbox_profiles: true },
+        },
+      );
+
+      expect((await screen.findByTestId("resume-dir-saved-sandbox-profile")).textContent).toBe(
+        "Sandbox profile: Long running",
+      );
+      expect(screen.queryByRole("button", { name: /Sandbox profile:/ })).toBeNull();
+      fireEvent.click(screen.getByTestId("resume-dir-bind-button"));
+
+      await waitFor(() => expect(launchManagedHostMock).toHaveBeenCalledTimes(1));
+      expect(launchManagedHostMock).toHaveBeenCalledWith("conv_imported", {
+        provider: "modal",
+        workspace: null,
+      });
+      expect(fetchSandboxProfiles).not.toHaveBeenCalled();
+    });
+
+    it("leaves the profile to the server when the session can't be read", async () => {
+      useHostsMock.mockReturnValue({ data: [] } as unknown as ReturnType<typeof useHosts>);
+      getSessionMock.mockRejectedValue(new Error("unavailable"));
+      vi.mocked(fetchSandboxProfiles).mockResolvedValue({
+        profiles: [
+          { id: "standard", name: "Standard", description: "", provider: "modal", revision: "r1" },
+        ],
+        managed_providers: ["modal"],
+        default_profile_ids: { modal: "standard" },
+        next_cursor: null,
+      });
+
+      renderHostless(
+        { workspace: "/home/previous/project" },
+        {
+          ...SANDBOX_SERVER,
+          managed_host_sandbox_profile: true,
+          features: { sandbox_profiles: true },
+        },
+      );
+
+      await waitFor(() => expect(getSessionMock).toHaveBeenCalledWith("conv_imported"));
+      const bindBtn = screen.getByTestId("resume-dir-bind-button") as HTMLButtonElement;
+      await waitFor(() => expect(bindBtn.disabled).toBe(false));
+      expect(screen.queryByRole("button", { name: /Sandbox profile:/ })).toBeNull();
+      fireEvent.click(bindBtn);
+
+      await waitFor(() => expect(launchManagedHostMock).toHaveBeenCalledTimes(1));
+      expect(launchManagedHostMock).toHaveBeenCalledWith("conv_imported", {
+        provider: "modal",
+        workspace: null,
+      });
+      expect(fetchSandboxProfiles).not.toHaveBeenCalled();
+    });
+
+    it("offers no profile to a server that can't take one on attach", async () => {
+      useHostsMock.mockReturnValue({ data: [] } as unknown as ReturnType<typeof useHosts>);
+      vi.mocked(fetchSandboxProfiles).mockResolvedValue({
+        profiles: [
+          { id: "standard", name: "Standard", description: "", provider: "modal", revision: "r1" },
+        ],
+        managed_providers: ["modal"],
+        default_profile_ids: { modal: "standard" },
+        next_cursor: null,
+      });
+
+      renderHostless(
+        { workspace: "/home/previous/project" },
+        { ...SANDBOX_SERVER, features: { sandbox_profiles: true } },
+      );
+
+      await screen.findByTestId("resume-dir-sandbox-option-modal");
+      expect(screen.queryByRole("button", { name: /Sandbox profile:/ })).toBeNull();
+      fireEvent.click(screen.getByTestId("resume-dir-bind-button"));
+
+      await waitFor(() => expect(launchManagedHostMock).toHaveBeenCalledTimes(1));
+      expect(launchManagedHostMock).toHaveBeenCalledWith("conv_imported", {
+        provider: "modal",
+        workspace: null,
+      });
+      expect(fetchSandboxProfiles).not.toHaveBeenCalled();
+      expect(getSessionMock).not.toHaveBeenCalled();
     });
 
     it("lists the sandbox beside the machines that are online", async () => {

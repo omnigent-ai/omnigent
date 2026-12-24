@@ -91,6 +91,7 @@ from omnigent.factory.signoffs import (
     RISK_LABEL,
     SIGN_OFFS,
     given_sign_offs,
+    label_values,
     pending_sign_offs,
 )
 from omnigent.factory.stages import (
@@ -692,6 +693,8 @@ def _with_ask(
     caller: FactoryCaller,
     ticket: Ticket,
     raised: TicketEvent | None = None,
+    *,
+    previous_stage_id: str | None = None,
 ) -> dict[str, Any]:
     """*ticket* with its open ask, why, who it's routed to and its question, and when it
     finished (see :func:`completed_at`).
@@ -706,6 +709,8 @@ def _with_ask(
             ticket.labels,
             latest,
             requested_by=ticket.requested_by,
+            stage_id=ticket.stage_id,
+            previous_stage_id=previous_stage_id,
             owner=caller.project.user_id,
             settings=factory_settings(caller.project.config),
         )
@@ -822,9 +827,12 @@ def _settle(
     before: Sequence[Mapping[str, Any]],
     after: list[dict[str, str]],
     requested_by: str | None,
+    stage_id: str,
+    previous_stage_id: str | None = None,
     latest_ask: TicketEvent | None,
     comment: str | None,
     explicit: bool,
+    choice_question: bool = False,
     original_comment: str | None = None,
     original_labels: Sequence[Mapping[str, Any]] | None = None,
     filing: bool = False,
@@ -845,7 +853,13 @@ def _settle(
     )
     settings = factory_settings(caller.project.config)
     current = open_ask(
-        before, latest_ask, requested_by=requested_by, owner=owner, settings=settings
+        before,
+        latest_ask,
+        requested_by=requested_by,
+        owner=owner,
+        stage_id=stage_id,
+        previous_stage_id=previous_stage_id,
+        settings=settings,
     )
     routing_labels = original_labels if original_labels is not None else after
     # Raw secret equality is not stored, so resubmitting a redacted question refreshes routing.
@@ -860,7 +874,10 @@ def _settle(
             question=routing_question
             if routing_question is not None
             else needs_human(routing_labels),
+            choice_question=choice_question,
             roles=reads.role_names,
+            stage_id=stage_id,
+            previous_stage_id=previous_stage_id,
             settings=settings,
         )
         stored_question = comment if comment is not None else needs_human(after)
@@ -882,12 +899,31 @@ def _settle(
     acted = current is not None and answers(caller, current)
     if explicit or not acted:
         return _Settled(after, previous=current, acted=acted)
-    signed = [key for key in given if key in GATE_LABELS]
+    signed = [
+        key
+        for key in given
+        if key in GATE_LABELS or (key == APPROVED_LABEL and current.reason == APPROVED_LABEL)
+    ]
     if comment is not None:
         cleared_by = "comment"
-    elif signed and not pending_sign_offs(
-        after, requested_by=requested_by, owner=owner, settings=settings
-    ):
+    elif signed:
+        owed = set(
+            pending_sign_offs(
+                after,
+                requested_by=requested_by,
+                owner=owner,
+                stage_id=stage_id,
+                previous_stage_id=previous_stage_id,
+                agent_ask=current.asker is None,
+                settings=settings,
+            )
+        )
+        if current.reason != APPROVED_LABEL:
+            owed.discard(APPROVED_LABEL)
+        if current.reason in SIGN_OFFS and current.reason not in label_values(after):
+            owed.add(current.reason)
+        if owed:
+            return _Settled(after, previous=current, acted=True)
         cleared_by = signed[-1]
     else:
         return _Settled(after, previous=current, acted=True)
@@ -999,6 +1035,7 @@ def create_ticket(
             after=stored,
             filing=True,
             requested_by=requester,
+            stage_id=stage_id or _stages(current.project).initial.id,
             latest_ask=None,
             comment=None,
             explicit=True,
@@ -1180,9 +1217,12 @@ def update_ticket(
             before=ticket.labels,
             after=labels_after(ticket.labels, added, sorted(removed)),
             requested_by=ticket.requested_by,
+            stage_id=moved_to.id if moved_to else ticket.stage_id,
+            previous_stage_id=ticket.stage_id if moved_to else None,
             latest_ask=latest,
             comment=posted["text"] if posted is not None else None,
             explicit=explicit,
+            choice_question=bool(options),
             original_comment=comment,
             original_labels=labels_after(ticket.labels, validated_labels, sorted(removed)),
         )
@@ -1259,7 +1299,15 @@ def update_ticket(
     ticket, events = written
     asked = next((event for event in events if event.kind == ASK_EVENT), None)
     factory.ticket_events_written(ticket, events)
-    return _with_ask(factory, current, ticket, asked)
+    previous_stage_id = next(
+        (
+            event.payload["previous_stage"]["id"]
+            for event in events
+            if event.kind == "updated" and "previous_stage" in event.payload
+        ),
+        None,
+    )
+    return _with_ask(factory, current, ticket, asked, previous_stage_id=previous_stage_id)
 
 
 def comment_on_ticket(
@@ -1293,6 +1341,7 @@ def comment_on_ticket(
             before=ticket.labels,
             after=[dict(label) for label in ticket.labels],
             requested_by=ticket.requested_by,
+            stage_id=ticket.stage_id,
             latest_ask=latest,
             comment=posted["text"],
             explicit=False,
@@ -1664,6 +1713,7 @@ def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -
             ticket.labels,
             latest,
             requested_by=ticket.requested_by,
+            stage_id=ticket.stage_id,
             owner=caller.project.user_id,
             settings=factory_settings(caller.project.config),
         )
@@ -1841,13 +1891,16 @@ def _board_hit(
     caller: FactoryCaller,
     selected: _BoardFilter,
     asks: dict[str, TicketEvent],
+    settings: Mapping[str, Any],
 ) -> dict[str, str] | None:
     if selected.needs is not None:
         ask = open_ask(
             ticket.labels,
             asks.get(ticket.id),
             requested_by=ticket.requested_by,
+            stage_id=ticket.stage_id,
             owner=caller.project.user_id,
+            settings=settings,
         )
         if ask is None:
             return None
@@ -1876,6 +1929,7 @@ def _board_scan(
     Charge prefetched rows and the store's lookahead against the shared budget,
     including rows after a match cap. Sparse pages can be empty with a cursor.
     """
+    settings = factory_settings(caller.project.config) if selected.needs is not None else {}
     found: list[tuple[Ticket, dict[str, str]]] = []
     cursor, more = after, True
     while budget[0] > 1 and more:
@@ -1907,7 +1961,7 @@ def _board_scan(
                 continue
             if skip_number is not None and ticket.number == skip_number:
                 continue
-            hit = _board_hit(ticket, caller, selected, asks)
+            hit = _board_hit(ticket, caller, selected, asks, settings)
             if hit is not None:
                 found.append((ticket, hit))
                 if len(found) == limit:
@@ -1939,7 +1993,8 @@ def _named_board_hit(
             if selected.needs == "you"
             else {}
         )
-    hit = _board_hit(ticket, caller, selected, asks)
+    settings = factory_settings(caller.project.config) if selected.needs is not None else {}
+    hit = _board_hit(ticket, caller, selected, asks, settings)
     return (ticket, hit) if hit is not None else None
 
 

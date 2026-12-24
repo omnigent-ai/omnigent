@@ -11,6 +11,8 @@ import {
   deleteProjectTickets,
   clearProjectTickets,
   cleanupProjectSessions,
+  previewProjectSessionCleanup,
+  deleteProject,
   getProject,
   listProjects,
   renameProject,
@@ -260,8 +262,20 @@ describe("session cleanup", () => {
     vi.setSystemTime(0);
     try {
       const callTimes: number[] = [];
-      fetchMock.mockImplementation(async () => {
+      fetchMock.mockResolvedValueOnce(
+        mockResponse({ working: 2, uncertain: false, next_after: null }),
+      );
+      expect(await previewProjectSessionCleanup("p_1")).toBe(2);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      // The caller has shown the count and confirmed stopping collaborators.
+      fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
+        if (init.method === "DELETE") return mockResponse({ deleted: true });
         callTimes.push(Date.now());
+        if (callTimes.length === 2)
+          return mockResponse(
+            { error: { code: "conflict", cleanup_code: "partly_completed", retryable: true } },
+            { ok: false, status: 409 },
+          );
         return mockResponse({ remaining: exhausted || callTimes.length < 3 });
       });
       const outcome = cleanupProjectSessions("p_1").then(
@@ -280,8 +294,18 @@ describe("session cleanup", () => {
       } else {
         expect(settled.value).toBe(true);
         expect(callTimes).toEqual([0, 250, 750]);
+        await deleteProject("p_1");
       }
-      for (const [url, init] of fetchMock.mock.calls) {
+      const [previewUrl, previewInit] = fetchMock.mock.calls[0];
+      expect(previewUrl).toBe("/v1/projects/p_1/sessions:cleanup-preview");
+      expect(previewInit?.method).toBeUndefined();
+      const writes = fetchMock.mock.calls.slice(1);
+      if (!exhausted) {
+        const [deleteUrl, deleteInit] = writes.pop()!;
+        expect(deleteUrl).toBe("/v1/projects/p_1");
+        expect(deleteInit.method).toBe("DELETE");
+      }
+      for (const [url, init] of writes) {
         expect(url).toBe("/v1/projects/p_1/sessions:cleanup");
         expect(init.method).toBe("POST");
       }

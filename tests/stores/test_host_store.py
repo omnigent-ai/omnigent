@@ -12,7 +12,6 @@ from typing import Any
 
 import pytest
 from sqlalchemy import event, insert, update
-from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
@@ -1005,127 +1004,6 @@ def test_heartbeat_advances_updated_at_without_changing_status(
     assert fetched.status == "online"
 
 
-def test_idle_heartbeat_uses_one_update_without_reading_cleanup_marker(
-    host_store: HostStore,
-    db_uri: str,
-) -> None:
-    host_id = "12b05166b1e4ccd4dce299285b12442f"
-    host_store.upsert_on_connect(host_id, "laptop", "alice@example.com")
-    heartbeat_at = now_epoch()
-    _set_updated_at(db_uri, host_id, heartbeat_at)
-    statements: list[str] = []
-    engine = get_or_create_engine(db_uri)
-
-    def record(_connection, _cursor, statement, _parameters, _context, _executemany):
-        statements.append(statement)
-
-    event.listen(engine, "before_cursor_execute", record)
-    try:
-        assert (
-            host_store.heartbeat(host_id, observed_at=heartbeat_at, cleanup_wakeup_enabled=True)
-            is None
-        )
-    finally:
-        event.remove(engine, "before_cursor_execute", record)
-
-    host_statements = [
-        statement
-        for statement in statements
-        if statement.startswith(("UPDATE hosts", "SELECT hosts"))
-    ]
-    assert len(host_statements) == 1
-    assert host_statements[0].startswith("UPDATE hosts")
-    assert "project_session_cleanup_generation IS NULL" in host_statements[0]
-
-
-@pytest.mark.parametrize("reported_rowcount", [0, -1])
-def test_heartbeat_falls_back_for_zero_or_unknown_rowcount(
-    host_store: HostStore,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-    reported_rowcount: int,
-) -> None:
-    host_id = "12b05166b1e4ccd4dce299285b12442f"
-    host_store.upsert_on_connect(host_id, "laptop", "alice@example.com")
-    heartbeat_at = now_epoch()
-    _set_updated_at(db_uri, host_id, heartbeat_at)
-    monkeypatch.setattr(CursorResult, "rowcount", property(lambda _result: reported_rowcount))
-    statements: list[str] = []
-    engine = get_or_create_engine(db_uri)
-
-    def record(_connection, _cursor, statement, _parameters, _context, _executemany):
-        statements.append(statement)
-
-    event.listen(engine, "before_cursor_execute", record)
-    try:
-        assert (
-            host_store.heartbeat(host_id, observed_at=heartbeat_at, cleanup_wakeup_enabled=True)
-            is None
-        )
-    finally:
-        event.remove(engine, "before_cursor_execute", record)
-
-    host_statements = [
-        statement
-        for statement in statements
-        if statement.startswith(("UPDATE hosts", "SELECT hosts"))
-    ]
-    assert len(host_statements) == 3
-    assert host_statements[0].startswith("UPDATE hosts")
-    assert host_statements[1].startswith("UPDATE hosts")
-    assert host_statements[2].startswith("SELECT hosts.project_session_cleanup_generation")
-
-
-def test_heartbeat_reads_marked_generation_only_when_wakeup_gate_is_open(
-    host_store: HostStore,
-    db_uri: str,
-) -> None:
-    host_id = "12b05166b1e4ccd4dce299285b12442f"
-    generation = "a" * 32
-    host_store.upsert_on_connect(host_id, "laptop", "alice@example.com")
-    heartbeat_at = now_epoch()
-    with get_or_create_engine(db_uri).begin() as connection:
-        connection.execute(
-            update(SqlHost)
-            .where(SqlHost.host_id == host_id)
-            .values(
-                updated_at=heartbeat_at,
-                project_session_cleanup_generation=generation,
-            )
-        )
-
-    statements: list[str] = []
-    engine = get_or_create_engine(db_uri)
-
-    def record(_connection, _cursor, statement, _parameters, _context, _executemany):
-        statements.append(statement)
-
-    event.listen(engine, "before_cursor_execute", record)
-    try:
-        assert (
-            host_store.heartbeat(host_id, observed_at=heartbeat_at, cleanup_wakeup_enabled=False)
-            is None
-        )
-        assert not any(statement.startswith("SELECT hosts") for statement in statements)
-        assert (
-            host_store.heartbeat(host_id, observed_at=heartbeat_at, cleanup_wakeup_enabled=True)
-            == generation
-        )
-    finally:
-        event.remove(engine, "before_cursor_execute", record)
-
-    marker_reads = [
-        statement
-        for statement in statements
-        if statement.startswith("SELECT hosts.project_session_cleanup_generation")
-    ]
-    assert len(marker_reads) == 1
-    with Session(engine) as session:
-        row = session.get(SqlHost, (current_workspace_id(), host_id))
-        assert row is not None
-        assert row.project_session_cleanup_generation == generation
-
-
 def test_heartbeat_noop_for_unknown_host(host_store: HostStore) -> None:
     """
     Verify heartbeat is a no-op for a host that does not exist.
@@ -1196,7 +1074,6 @@ def test_managed_heartbeat_renews_connected_host_token(
             token_ttl_s=token_ttl_s,
             observed_at=heartbeat_at if write_state == "observed" else None,
             cancelled=cancelled.is_set,
-            cleanup_wakeup_enabled=True,
         )
     finally:
         event.remove(engine, "after_cursor_execute", record_statement)
@@ -1207,12 +1084,6 @@ def test_managed_heartbeat_renews_connected_host_token(
         )
     host_reads = [sql for sql in statements if sql.startswith("SELECT") and "\nFROM hosts " in sql]
     assert len(host_reads) == int(token_ttl_s is not None and write_state != "cancelled-before")
-    marker_reads = [
-        sql
-        for sql in statements
-        if sql.startswith("SELECT hosts.project_session_cleanup_generation")
-    ]
-    assert marker_reads == []
     for sql in host_reads:
         assert set(re.findall(r"hosts\.([a-z_]+)", sql.split("FROM")[0])) == {
             "user_id",

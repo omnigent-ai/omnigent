@@ -103,12 +103,16 @@ class ExecutorConfig:
         model response.
     :param extra: Arbitrary executor-specific kwargs merged into the
         underlying SDK call, e.g. ``{"stepwise_internal_turns": True}``.
+    :param factory_role_automation: Server-resolved active Factory role signal, or
+        ``None`` to keep the executor's last value. Kept out of ``extra`` so it never
+        reaches a provider request.
     """
 
     model: str | None = None
     temperature: float = 0.0
     max_tokens: int = 100000
     extra: ExecutorExtra = field(default_factory=dict)
+    factory_role_automation: bool | None = None
 
 
 # ---------------------------------------------------------------------------

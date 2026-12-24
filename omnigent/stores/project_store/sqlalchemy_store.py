@@ -5,14 +5,13 @@ from __future__ import annotations
 import builtins
 import json
 import re
-import secrets
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 import zstandard
 from sqlalchemy import (
@@ -20,25 +19,21 @@ from sqlalchemy import (
     Select,
     asc,
     delete,
-    literal,
     select,
     text,
-    tuple_,
     type_coerce,
     update,
 )
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy.engine import Connection, CursorResult, Engine, RowMapping
+from sqlalchemy.engine import Connection, Engine, RowMapping
 from sqlalchemy.exc import NoSuchTableError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.compression import decode, encode
 from omnigent.db.db_models import (
-    SqlHost,
     SqlPreference,
     SqlProject,
-    SqlProjectSessionCleanupIntent,
     SqlProjectTicketCounter,
     current_workspace_id,
 )
@@ -60,9 +55,7 @@ from omnigent.stores.project_store import (
     APPROVAL_MEMBERSHIP,
     FACTORY_CONFIG_KEY,
     ProjectOrderPreference,
-    ProjectSessionCleanupIntent,
     ProjectStore,
-    factory_config_enabled,
 )
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH, ProjectAccessProvider
 from omnigent.stores.project_store.factory_seal import (
@@ -85,10 +78,6 @@ _TICKET_COUNTER_PRIMARY_KEY = ["workspace_id", "project_id"]
 _TICKET_NUMBER_READINESS_RETRY_SECONDS = 60.0
 # Ownership checks read candidate ids by primary key in batches of this size.
 _ID_BATCH_SIZE = 500
-_PROJECT_CLEANUP_INTENT_TTL_SECONDS = 30 * 24 * 60 * 60
-_PROJECT_CLEANUP_INTENT_LEASE_SECONDS = 180
-_PROJECT_CLEANUP_INTENT_DELETE_BATCH_SIZE = 100
-_CLEANUP_INTENT_READINESS_RETRY_SECONDS = 5.0
 
 
 @dataclass
@@ -571,10 +560,6 @@ class SqlAlchemyProjectStore(ProjectStore):
         self._factory_tables_ready = factory_tables_ready or (lambda: True)
         self._sql_grants_ready = sql_grants_ready
         self._ticket_numbers_ready = ticket_numbers_ready
-        self._session_cleanup_intents_enabled: Callable[[], bool] = lambda: True
-        self._cleanup_intents_ready_cache = False
-        self._cleanup_intents_retry_at = 0.0
-        self._cleanup_intents_readiness_lock = threading.Lock()
         self._ticket_numbers_ready_cache: bool | None = None
         self._ticket_numbers_retry_at = 0.0
         self._ticket_numbers_last_error = False
@@ -596,34 +581,6 @@ class SqlAlchemyProjectStore(ProjectStore):
 
     def set_access_provider(self, provider: ProjectAccessProvider) -> None:
         self._access_provider = provider
-
-    def set_session_cleanup_intents_enabled(self, enabled: Callable[[], bool]) -> None:
-        """Use the live Factory background gate before touching cleanup intents."""
-        self._session_cleanup_intents_enabled = enabled
-
-    def session_cleanup_intents_enabled(self) -> bool:
-        return self._session_cleanup_intents_enabled()
-
-    def session_cleanup_intent_tables_ready(self, connection: Connection | None = None) -> bool:
-        """Check for the intent migration before using its table, caching success."""
-        if self._cleanup_intents_ready_cache:
-            return True
-        with self._cleanup_intents_readiness_lock:
-            if self._cleanup_intents_ready_cache:
-                return True
-            now = self._monotonic()
-            if now < self._cleanup_intents_retry_at:
-                return False
-            try:
-                bind = self._engine if connection is None else connection
-                ready = sa_inspect(bind).has_table("project_session_cleanup_intents")
-            except SQLAlchemyError:
-                ready = False
-            if ready:
-                self._cleanup_intents_ready_cache = True
-            else:
-                self._cleanup_intents_retry_at = now + _CLEANUP_INTENT_READINESS_RETRY_SECONDS
-            return ready
 
     def factory_tables_ready(self) -> bool:
         """Return the current readiness, or this deletion's saved decision."""
@@ -957,15 +914,13 @@ class SqlAlchemyProjectStore(ProjectStore):
     def delete(self, project_id: str, *, user_id: str | None) -> bool:
         """Delete an owned project. Idempotent; returns ``False`` if not found."""
 
-        def write(session: Session) -> bool | str:
+        def write(session: Session) -> bool | None:
             row = session.get(
                 SqlProject, (current_workspace_id(), project_id), with_for_update=True
             )
             if row is None or row.user_id != user_id:
                 return False
-            project_config = decode_config(row.config)
-            factory_enabled = FACTORY_CONFIG_KEY in project_config
-            factory_project_enabled = factory_config_enabled(project_config)
+            factory_enabled = FACTORY_CONFIG_KEY in decode_config(row.config)
             factory_tables_ready = self.factory_tables_ready()
             ticket_counter_ready = (
                 self._ticket_counter_ready_for_delete(session.connection())
@@ -998,11 +953,11 @@ class SqlAlchemyProjectStore(ProjectStore):
                     self.sql_grants_ready()
                     and delete_project_shares_batch(session, project_id) == SHARE_DELETE_BATCH
                 ):
-                    return "share"
+                    return None
                 cleanup = getattr(self._access_provider, "cleanup_project_grants", None)
                 if cleanup is not None and not cleanup(project_entity(row), session=session):
                     # Commit this batch before asking the caller to retry deletion.
-                    return "share"
+                    return None
                 session.execute(
                     delete(SqlPreference).where(
                         SqlPreference.workspace_id == current_workspace_id(),
@@ -1017,293 +972,17 @@ class SqlAlchemyProjectStore(ProjectStore):
                         SqlProjectTicketCounter.project_id == project_id,
                     )
                 )
-            if (
-                factory_project_enabled
-                and factory_tables_ready
-                and self.session_cleanup_intents_enabled()
-            ):
-                if not self.session_cleanup_intent_tables_ready(session.connection()):
-                    return "session"
-                intent_keys = session.execute(
-                    select(
-                        SqlProjectSessionCleanupIntent.host_id,
-                        SqlProjectSessionCleanupIntent.session_id,
-                    )
-                    .where(
-                        SqlProjectSessionCleanupIntent.workspace_id == current_workspace_id(),
-                        SqlProjectSessionCleanupIntent.project_id == project_id,
-                    )
-                    .order_by(
-                        SqlProjectSessionCleanupIntent.host_id,
-                        SqlProjectSessionCleanupIntent.session_id,
-                    )
-                    .limit(_PROJECT_CLEANUP_INTENT_DELETE_BATCH_SIZE + 1)
-                ).all()
-                if intent_keys:
-                    session.execute(
-                        delete(SqlProjectSessionCleanupIntent).where(
-                            SqlProjectSessionCleanupIntent.workspace_id == current_workspace_id(),
-                            SqlProjectSessionCleanupIntent.project_id == project_id,
-                            tuple_(
-                                SqlProjectSessionCleanupIntent.host_id,
-                                SqlProjectSessionCleanupIntent.session_id,
-                            ).in_(intent_keys[:_PROJECT_CLEANUP_INTENT_DELETE_BATCH_SIZE]),
-                        )
-                    )
-                if len(intent_keys) > _PROJECT_CLEANUP_INTENT_DELETE_BATCH_SIZE:
-                    return "session"
             session.delete(row)
             return True
 
         with self.project_deletion_scope():
-            outcome = run_write_transaction(self._session_immediate, "delete_project", write)
-        if isinstance(outcome, str):
+            deleted = run_write_transaction(self._session_immediate, "delete_project", write)
+        if deleted is None:
             raise OmnigentError(
-                f"Project {outcome} cleanup is incomplete; try deleting it again",
+                "Project share cleanup is incomplete; try deleting it again",
                 code=ErrorCode.CONFLICT,
-                fields={"retryable": True},
             )
-        return outcome
-
-    def record_session_cleanup_intent(
-        self,
-        project_id: str,
-        host_id: str,
-        session_id: str,
-        *,
-        owner_user_id: str | None,
-    ) -> bool:
-        """Persist and signal family work while the caller owns the project and host exists.
-
-        A missing or deleted host is retried by the owner after the host registers again.
-        """
-        now = now_epoch()
-
-        def write(session: Session) -> bool:
-            project = session.get(
-                SqlProject, (current_workspace_id(), project_id), with_for_update=True
-            )
-            if (
-                project is None
-                or project.user_id != owner_user_id
-                or not factory_config_enabled(decode_config(project.config))
-            ):
-                return False
-            if not self.session_cleanup_intent_tables_ready(session.connection()):
-                raise OmnigentError(
-                    "Session cleanup is temporarily unavailable",
-                    code=ErrorCode.CONFLICT,
-                    fields={"retryable": True},
-                )
-            host = session.get(SqlHost, (current_workspace_id(), host_id), with_for_update=True)
-            if host is None or host.deleted_at is not None:
-                return False
-            intent_id = (current_workspace_id(), project_id, host_id, session_id)
-            intent = session.get(SqlProjectSessionCleanupIntent, intent_id, with_for_update=True)
-            if intent is None:
-                session.add(
-                    SqlProjectSessionCleanupIntent(
-                        workspace_id=current_workspace_id(),
-                        project_id=project_id,
-                        host_id=host_id,
-                        session_id=session_id,
-                        owner_user_id=owner_user_id,
-                        created_at=now,
-                        available_at=now,
-                    )
-                )
-            elif intent.created_at < now - _PROJECT_CLEANUP_INTENT_TTL_SECONDS:
-                intent.owner_user_id = owner_user_id
-                intent.created_at = now
-                intent.available_at = now
-                intent.lease_token = None
-            host.project_session_cleanup_generation = secrets.token_hex(16)
-            return True
-
-        return run_write_transaction(
-            self._session_immediate, "record_project_session_cleanup_intent", write
-        )
-
-    def claim_session_cleanup_intent(
-        self,
-        host_id: str,
-        *,
-        workspace_id: int,
-        now: int | None = None,
-    ) -> ProjectSessionCleanupIntent | None:
-        """Claim one unexpired family intent for a live host, with a bounded lease."""
-        claimed_at = now_epoch() if now is None else now
-        cutoff = claimed_at - _PROJECT_CLEANUP_INTENT_TTL_SECONDS
-        if not self.session_cleanup_intent_tables_ready():
-            return None
-        with self._session("peek_project_session_cleanup_intents") as session:
-            has_work = session.scalar(
-                select(literal(1))
-                .select_from(SqlProjectSessionCleanupIntent)
-                .where(
-                    SqlProjectSessionCleanupIntent.workspace_id == workspace_id,
-                    SqlProjectSessionCleanupIntent.host_id == host_id,
-                    SqlProjectSessionCleanupIntent.available_at <= claimed_at,
-                )
-                .order_by(
-                    SqlProjectSessionCleanupIntent.available_at,
-                    SqlProjectSessionCleanupIntent.project_id,
-                    SqlProjectSessionCleanupIntent.session_id,
-                )
-                .limit(1)
-            )
-        if has_work is None:
-            return None
-
-        def write(session: Session) -> ProjectSessionCleanupIntent | None:
-            expired_keys = session.execute(
-                select(
-                    SqlProjectSessionCleanupIntent.project_id,
-                    SqlProjectSessionCleanupIntent.session_id,
-                )
-                .where(
-                    SqlProjectSessionCleanupIntent.workspace_id == workspace_id,
-                    SqlProjectSessionCleanupIntent.host_id == host_id,
-                    SqlProjectSessionCleanupIntent.created_at < cutoff,
-                )
-                .order_by(
-                    SqlProjectSessionCleanupIntent.created_at,
-                    SqlProjectSessionCleanupIntent.project_id,
-                    SqlProjectSessionCleanupIntent.session_id,
-                )
-                .limit(_PROJECT_CLEANUP_INTENT_DELETE_BATCH_SIZE + 1)
-            ).all()
-            if expired_keys:
-                session.execute(
-                    delete(SqlProjectSessionCleanupIntent).where(
-                        SqlProjectSessionCleanupIntent.workspace_id == workspace_id,
-                        SqlProjectSessionCleanupIntent.host_id == host_id,
-                        SqlProjectSessionCleanupIntent.created_at < cutoff,
-                        tuple_(
-                            SqlProjectSessionCleanupIntent.project_id,
-                            SqlProjectSessionCleanupIntent.session_id,
-                        ).in_(expired_keys[:_PROJECT_CLEANUP_INTENT_DELETE_BATCH_SIZE]),
-                    )
-                )
-            if len(expired_keys) > _PROJECT_CLEANUP_INTENT_DELETE_BATCH_SIZE:
-                return None
-            intent = session.execute(
-                select(SqlProjectSessionCleanupIntent)
-                .where(
-                    SqlProjectSessionCleanupIntent.workspace_id == workspace_id,
-                    SqlProjectSessionCleanupIntent.host_id == host_id,
-                    SqlProjectSessionCleanupIntent.available_at <= claimed_at,
-                )
-                .order_by(
-                    SqlProjectSessionCleanupIntent.available_at,
-                    SqlProjectSessionCleanupIntent.project_id,
-                    SqlProjectSessionCleanupIntent.session_id,
-                )
-                .limit(1)
-                .with_for_update(skip_locked=True)
-            ).scalar_one_or_none()
-            if intent is None:
-                return None
-            token = secrets.token_hex(16)
-            intent.lease_token = token
-            intent.available_at = claimed_at + _PROJECT_CLEANUP_INTENT_LEASE_SECONDS
-            return ProjectSessionCleanupIntent(
-                project_id=intent.project_id,
-                host_id=intent.host_id,
-                session_id=intent.session_id,
-                owner_user_id=intent.owner_user_id,
-                created_at=intent.created_at,
-                lease_token=token,
-            )
-
-        return run_write_transaction(
-            self._session_immediate, "claim_project_session_cleanup_intent", write
-        )
-
-    def release_session_cleanup_intent(
-        self,
-        intent: ProjectSessionCleanupIntent,
-        *,
-        retry_after_seconds: int = 30,
-    ) -> None:
-        """Release a failed pass for retry after a short bounded delay."""
-        if not self.session_cleanup_intent_tables_ready():
-            return
-        now = now_epoch()
-
-        def write(session: Session) -> None:
-            session.execute(
-                update(SqlProjectSessionCleanupIntent)
-                .where(
-                    SqlProjectSessionCleanupIntent.workspace_id == current_workspace_id(),
-                    SqlProjectSessionCleanupIntent.project_id == intent.project_id,
-                    SqlProjectSessionCleanupIntent.host_id == intent.host_id,
-                    SqlProjectSessionCleanupIntent.session_id == intent.session_id,
-                    SqlProjectSessionCleanupIntent.lease_token == intent.lease_token,
-                )
-                .values(lease_token=None, available_at=now + retry_after_seconds)
-            )
-
-        run_write_transaction(
-            self._session_immediate, "release_project_session_cleanup_intent", write
-        )
-
-    def complete_session_cleanup_intent(self, intent: ProjectSessionCleanupIntent) -> None:
-        """Delete only the lease this worker claimed."""
-        if not self.session_cleanup_intent_tables_ready():
-            return
-
-        def write(session: Session) -> None:
-            session.execute(
-                delete(SqlProjectSessionCleanupIntent).where(
-                    SqlProjectSessionCleanupIntent.workspace_id == current_workspace_id(),
-                    SqlProjectSessionCleanupIntent.project_id == intent.project_id,
-                    SqlProjectSessionCleanupIntent.host_id == intent.host_id,
-                    SqlProjectSessionCleanupIntent.session_id == intent.session_id,
-                    SqlProjectSessionCleanupIntent.lease_token == intent.lease_token,
-                )
-            )
-
-        run_write_transaction(
-            self._session_immediate, "complete_project_session_cleanup_intent", write
-        )
-
-    def clear_session_cleanup_generation(
-        self, host_id: str, generation: str, *, workspace_id: int
-    ) -> bool:
-        """Clear one wake generation only after every host intent has been removed."""
-        if not self.session_cleanup_intent_tables_ready():
-            return False
-
-        def write(session: Session) -> bool:
-            host = session.get(SqlHost, (workspace_id, host_id), with_for_update=True)
-            if host is None or host.project_session_cleanup_generation != generation:
-                return False
-            remaining = session.scalar(
-                select(literal(1))
-                .select_from(SqlProjectSessionCleanupIntent)
-                .where(
-                    SqlProjectSessionCleanupIntent.workspace_id == workspace_id,
-                    SqlProjectSessionCleanupIntent.host_id == host_id,
-                )
-                .limit(1)
-            )
-            if remaining is not None:
-                return False
-            result = session.execute(
-                update(SqlHost)
-                .where(
-                    SqlHost.workspace_id == workspace_id,
-                    SqlHost.host_id == host_id,
-                    SqlHost.project_session_cleanup_generation == generation,
-                )
-                .values(project_session_cleanup_generation=None)
-            )
-            return cast(CursorResult[tuple[object]], result).rowcount == 1
-
-        return run_write_transaction(
-            self._session_immediate, "clear_project_session_cleanup_generation", write
-        )
+        return deleted
 
     def get_order(self, *, user_id: str | None) -> builtins.list[str] | None:
         """Return the active order used by project-list endpoints."""

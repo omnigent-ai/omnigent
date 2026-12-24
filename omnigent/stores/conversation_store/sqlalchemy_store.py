@@ -24,6 +24,7 @@ from sqlalchemy import (
     case,
     delete,
     desc,
+    false,
     func,
     insert,
     inspect,
@@ -64,7 +65,6 @@ from omnigent.db.db_models import (
     SqlPreference,
     SqlProject,
     SqlProjectIdentity,
-    SqlProjectSessionCleanupIntent,
     SqlSessionPermission,
     SqlUser,
     SqlUserDailyCost,
@@ -3973,7 +3973,6 @@ class SqlAlchemyConversationStore(ConversationStore):
         expected_family_placements: Mapping[str, str | None] | None = None,
         protected_project_ids: Collection[str] | None = None,
         require_archived: bool = False,
-        require_no_cleanup_intents: bool = False,
     ) -> bool:
         """
         File a conversation into a first-class project (or unfile it).
@@ -3987,7 +3986,6 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param expected_family_placements: Required family member and source placement snapshot.
         :param protected_project_ids: Projects that cannot be entered or left by this move.
         :param require_archived: Detach only if every member remains archived through commit.
-        :param require_no_cleanup_intents: Refuse detachment while project cleanup is pending.
         :returns: ``True`` if a metadata row was updated; ``False`` if the
             conversation has no matching metadata row. A changed family raises a conflict.
         """
@@ -3996,26 +3994,6 @@ class SqlAlchemyConversationStore(ConversationStore):
             raise ValueError(
                 "Archived cleanup requires the source project and an empty destination"
             )
-
-        def require_cleanup_complete(session: Session) -> None:
-            if not require_no_cleanup_intents:
-                return
-            if not require_archived or expected_project_id is None:
-                raise ValueError("Cleanup intent guard requires archived project cleanup")
-            # Recording an intent takes the same project lock before inserting it.
-            session.get(
-                SqlProject, (current_workspace_id(), expected_project_id), with_for_update=True
-            )
-            pending = session.execute(
-                select(SqlProjectSessionCleanupIntent.project_id)
-                .where(
-                    SqlProjectSessionCleanupIntent.workspace_id == current_workspace_id(),
-                    SqlProjectSessionCleanupIntent.project_id == expected_project_id,
-                )
-                .limit(1)
-            ).first()
-            if pending is not None:
-                raise OmnigentError("Session cleanup remains pending", code=ErrorCode.CONFLICT)
 
         def clear_legacy_labels(labels_session: Session, ids: list[str]) -> None:
             # Clear until 0.29.0 because older servers still file sessions by this label.
@@ -4084,7 +4062,6 @@ class SqlAlchemyConversationStore(ConversationStore):
         if family_id is None:
 
             def move_standalone(session: Session) -> bool:
-                require_cleanup_complete(session)
                 if expected_family_placements is not None:
                     meta = session.get(
                         SqlConversationMetadata, (current_workspace_id(), conversation_id)
@@ -4198,7 +4175,6 @@ class SqlAlchemyConversationStore(ConversationStore):
             return count > 0
 
         def write(session: Session) -> bool:
-            require_cleanup_complete(session)
             self._lock_session_family(session, family_id)
             ids = family_members(session)
             with self._profile_label_session(
@@ -6895,23 +6871,17 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if cursor_id:
                     self._require_cursor_grant(cursor_id, cursor_viewer)
 
-        agent_ids_for_name: list[str] | None = None
-        if agent_name is not None:
-            # Agents live in the Omnigent DB — resolve to IDs first, then filter
-            # on the conversations.agent_id column directly. Resolved before the
-            # conversation session opens so a single-DB request never holds two
-            # pooled connections at once.
+        # Split databases can't join to agents. Resolve the IDs before opening
+        # the conversation session so the lookups don't overlap.
+        agent_ids_for_name: Sequence[str] | None = None
+        if agent_name is not None and self._conv_engine is not self._engine:
             with self._session("list_conversations") as agent_sess:
-                agent_ids_for_name = list(
-                    agent_sess.execute(
-                        select(SqlAgent.id).where(
-                            SqlAgent.workspace_id == current_workspace_id(),
-                            SqlAgent.name == agent_name,
-                        )
+                agent_ids_for_name = agent_sess.scalars(
+                    select(SqlAgent.id).where(
+                        SqlAgent.workspace_id == current_workspace_id(),
+                        SqlAgent.name == agent_name,
                     )
-                    .scalars()
-                    .all()
-                )
+                ).all()
 
         with self._conv_session("list_conversations") as session:
             # Bound the content-search scan server-side (Postgres only), the only
@@ -6995,7 +6965,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             if archived_only:
                 stmt = stmt.where(SqlConversation.archived.is_(True))
             elif not include_archived:
-                stmt = stmt.where(SqlConversation.archived.is_(False))
+                # MySQL needs equality, not IS FALSE, to walk the archived/updated index in order.
+                stmt = stmt.where(SqlConversation.archived == false())
 
             if parent_conversation_id is not None:
                 stmt = stmt.where(
@@ -7009,6 +6980,17 @@ class SqlAlchemyConversationStore(ConversationStore):
                 stmt = stmt.where(SqlConversation.agent_id.is_not(None))
             if agent_ids_for_name is not None:
                 stmt = stmt.where(SqlConversation.agent_id.in_(agent_ids_for_name))
+            elif agent_name is not None:
+                # Session-scoped copies can share a name. Match the bound agent by its
+                # primary key so copies never multiply the sessions on a page.
+                stmt = stmt.join_from(
+                    SqlConversation,
+                    SqlAgent,
+                    and_(
+                        SqlAgent.workspace_id == SqlConversation.workspace_id,
+                        SqlAgent.id == SqlConversation.agent_id,
+                    ),
+                ).where(SqlAgent.name == agent_name)
             if agent_id is not None:
                 # Conversations without an agent binding (legacy rows) correctly
                 # return no results: their agent_id column is NULL.

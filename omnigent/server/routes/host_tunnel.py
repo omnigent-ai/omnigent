@@ -263,8 +263,6 @@ def create_host_tunnel_router(
     on_host_connect: Callable[[str, str | None], Awaitable[None]] | None = None,
     on_host_disconnect: Callable[[str, str | None], Awaitable[None]] | None = None,
     on_host_update: Callable[[str, str | None], Awaitable[None]] | None = None,
-    on_host_heartbeat: Callable[[int, str, str], Awaitable[None]] | None = None,
-    project_cleanup_background_enabled: DeploymentGate = False,
     on_runner_exited: RunnerExitedCallback | None = None,
     on_session_recovery: Callable[[HostConnection, list[str]], Coroutine[Any, Any, None]]
     | None = None,
@@ -307,10 +305,6 @@ def create_host_tunnel_router(
         a host's tunnel closes. Receives the ``host_id``.
     :param on_host_update: Optional async callback fired when a connected
         host reports changed harness readiness. Receives ``host_id`` and owner.
-    :param on_host_heartbeat: Optional callback fired after a persisted heartbeat
-        finds a pending project cleanup generation. Receives workspace, host and generation.
-    :param project_cleanup_background_enabled: Live gate for the marker lookup; when closed,
-        heartbeats only refresh liveness and leave pending cleanup work for a later heartbeat.
     :param local_single_user: When ``True``, allow a host to re-own a
         ``host_id`` already registered under a different owner — needed
         only for the single-user loopback local server, where the owner
@@ -704,9 +698,6 @@ def create_host_tunnel_router(
                         connection_id=frame.connection_id,
                         managed_token=managed_token,
                         token_ttl_s=managed_token_ttl_s,
-                        workspace_id=conn.workspace_id,
-                        on_host_heartbeat=on_host_heartbeat,
-                        project_cleanup_background_enabled=project_cleanup_background_enabled,
                     ),
                     name=f"host-heartbeat:{host_id}",
                 )
@@ -1767,9 +1758,6 @@ async def _heartbeat_loop(
     connection_id: str | None = None,
     managed_token: str | None = None,
     token_ttl_s: int | None = None,
-    workspace_id: int = 0,
-    on_host_heartbeat: Callable[[int, str, str], Awaitable[None]] | None = None,
-    project_cleanup_background_enabled: DeploymentGate = False,
 ) -> None:
     """Persist liveness off the ping loop; renew tokens halfway through their TTL."""
     failure_count = 0
@@ -1782,27 +1770,19 @@ async def _heartbeat_loop(
         started_at = time.monotonic()
         renewal_started_at = monotonic()
         renewal_ttl_s = token_ttl_s if renewal_started_at >= next_token_renewal_at else None
-        cleanup_wakeup_enabled = deployment_gate_enabled(
-            project_cleanup_background_enabled, "project_session_cleanup_background"
-        )
         try:
             # A late managed heartbeat must still match its live credential.
             if managed_token is not None:
-                cleanup_generation = await asyncio.to_thread(
+                await asyncio.to_thread(
                     host_store.heartbeat,
                     host_id,
                     managed_token=managed_token,
                     token_ttl_s=renewal_ttl_s,
                     observed_at=now_epoch(),
                     cancelled=heartbeat_cancelled.is_set,
-                    cleanup_wakeup_enabled=cleanup_wakeup_enabled,
                 )
             else:
-                cleanup_generation = await asyncio.to_thread(
-                    host_store.heartbeat,
-                    host_id,
-                    cleanup_wakeup_enabled=cleanup_wakeup_enabled,
-                )
+                await asyncio.to_thread(host_store.heartbeat, host_id)
         except asyncio.CancelledError:
             heartbeat_cancelled.set()
             raise
@@ -1835,21 +1815,6 @@ async def _heartbeat_loop(
 
         if renewal_ttl_s is not None:
             next_token_renewal_at = renewal_started_at + renewal_ttl_s / 2
-        if on_host_heartbeat is not None and cleanup_generation is not None:
-            try:
-                await on_host_heartbeat(workspace_id, host_id, cleanup_generation)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                _logger.exception(
-                    "Host heartbeat callback failed for %s",
-                    host_id,
-                    extra=debug_event(
-                        "host_heartbeat_callback_failed",
-                        host_id=host_id,
-                        connection_id=connection_id,
-                    ),
-                )
         if failure_count:
             _logger.info(
                 "Host %s heartbeat persistence recovered after %d failure(s)",

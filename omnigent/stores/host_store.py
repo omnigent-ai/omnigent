@@ -820,8 +820,7 @@ class HostStore:
         token_ttl_s: int | None = None,
         observed_at: int | None = None,
         cancelled: Callable[[], bool] | None = None,
-        cleanup_wakeup_enabled: bool = False,
-    ) -> str | None:
+    ) -> None:
         """
         Refresh a host's last-seen timestamp while its tunnel is alive.
 
@@ -843,35 +842,34 @@ class HostStore:
             ``None`` persists only liveness, keeping the existing expiry.
         :param observed_at: Timestamp captured before dispatching the heartbeat.
         :param cancelled: Whether the originating tunnel abandoned this write.
-        :param cleanup_wakeup_enabled: Read the pending cleanup marker only while its live gate
-            is open.
-        :returns: A pending cleanup generation, or ``None`` when no work should be scheduled.
         """
         if token_ttl_s is not None and (managed_token is None or token_ttl_s <= 0):
             raise ValueError("token renewal requires a managed token and a positive TTL")
         updated_at = now_epoch() if observed_at is None else observed_at
 
-        def write(session: Session) -> str | None:
+        def write(session: Session) -> None:
             if cancelled is not None and cancelled():
-                return None
-            host_filters = [
-                SqlHost.workspace_id == current_workspace_id(),
-                SqlHost.host_id == host_id,
-                SqlHost.deleted_at.is_(None),
-            ]
+                return
+            statement = (
+                update(SqlHost)
+                .where(
+                    SqlHost.workspace_id == current_workspace_id(),
+                    SqlHost.host_id == host_id,
+                    SqlHost.deleted_at.is_(None),
+                )
+                .values(updated_at=updated_at)
+            )
             if managed_token is not None:
-                host_filters.extend(
-                    [
-                        SqlHost.token_hash == hash_host_launch_token(managed_token),
-                        SqlHost.token_expires_at.is_not(None),
-                        SqlHost.status == encode_host_status("online"),
-                        SqlHost.sandbox_provider.is_not(None),
-                        SqlHost.sandbox_id.is_not(None),
-                        or_(
-                            SqlHost.terminating_sandbox_id.is_(None),
-                            SqlHost.terminating_sandbox_id != SqlHost.sandbox_id,
-                        ),
-                    ]
+                statement = statement.where(
+                    SqlHost.token_hash == hash_host_launch_token(managed_token),
+                    SqlHost.token_expires_at.is_not(None),
+                    SqlHost.status == encode_host_status("online"),
+                    SqlHost.sandbox_provider.is_not(None),
+                    SqlHost.sandbox_id.is_not(None),
+                    or_(
+                        SqlHost.terminating_sandbox_id.is_(None),
+                        SqlHost.terminating_sandbox_id != SqlHost.sandbox_id,
+                    ),
                 )
                 if token_ttl_s is not None:
                     row = session.execute(
@@ -879,56 +877,21 @@ class HostStore:
                         {"workspace_id": current_workspace_id(), "host_id": host_id},
                     ).one_or_none()
                     if row is None:
-                        return None
+                        return
                     require_active_account(session, row.user_id, generation=row.account_generation)
                     expires_at = updated_at + token_ttl_s
-                    heartbeat_values = {
-                        "updated_at": updated_at,
-                        "token_expires_at": case(
+                    statement = statement.values(
+                        token_expires_at=case(
                             (SqlHost.token_expires_at < expires_at, expires_at),
                             else_=SqlHost.token_expires_at,
-                        ),
-                    }
-                else:
-                    heartbeat_values = {"updated_at": updated_at}
-            else:
-                heartbeat_values = {"updated_at": updated_at}
-
-            statement = update(SqlHost).where(*host_filters).values(**heartbeat_values)
-            if cleanup_wakeup_enabled:
-                fast_result = cast(
-                    CursorResult[tuple[object]],
-                    session.execute(
-                        statement.where(SqlHost.project_session_cleanup_generation.is_(None))
-                    ),
-                )
-                if cancelled is not None and cancelled():
-                    session.rollback()
-                    return None
-                # SQLAlchemy normalizes MySQL rowcounts to matched rows, so an unchanged
-                # timestamp still keeps the idle path to one UPDATE. Zero or unknown counts
-                # take the bounded marker-read fallback.
-                if fast_result.rowcount == 1:
-                    return None
-                session.execute(statement)
-                if cancelled is not None and cancelled():
-                    session.rollback()
-                    return None
-                generation = session.scalar(
-                    select(SqlHost.project_session_cleanup_generation).where(*host_filters)
-                )
-                if cancelled is not None and cancelled():
-                    session.rollback()
-                    return None
-                return generation
-
+                        )
+                    )
             session.execute(statement)
             # UPDATE may wait for a row lock after the tunnel has disconnected.
             if cancelled is not None and cancelled():
                 session.rollback()
-            return None
 
-        return run_write_transaction(self._session_immediate, "update_host_heartbeat", write)
+        run_write_transaction(self._session_immediate, "update_host_heartbeat", write)
 
     def is_online(self, host_id: str) -> bool:
         """

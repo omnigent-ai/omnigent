@@ -365,10 +365,10 @@ def _agent_authored(event: TicketEvent) -> bool:
     return event.actor.session_id is not None and event.actor.agent_id != SYSTEM_ACTOR
 
 
-def _routine_stage(settings: Mapping[str, Any], stage_id: object) -> bool:
-    """Whether a move to *stage_id* lands at or before the review stage, not on an end stage.
+def _routine_stage(settings: Mapping[str, Any], stage_id: object, previous_stage: object) -> bool:
+    """Whether a move lands through review or goes from review into the next check stage.
 
-    A move into review is routine for the router; the reviewer hand-off there is separate.
+    The check stage must have another active stage after it. End stages aren't routine.
     """
     stages = project_stages(settings)
     review = review_stage(settings, stages)
@@ -376,7 +376,15 @@ def _routine_stage(settings: Mapping[str, Any], stage_id: object) -> bool:
     if review is None or stage is None or stage.is_complete:
         return False
     order = [each.id for each in stages.stages]
-    return order.index(stage.id) <= order.index(review.id)
+    stage_index, review_index = order.index(stage.id), order.index(review.id)
+    if stage_index <= review_index:
+        return True
+    return (
+        isinstance(previous_stage, dict)
+        and previous_stage.get("id") == review.id
+        and stage_index == review_index + 1
+        and any(not each.is_complete for each in stages.stages[stage_index + 1 :])
+    )
 
 
 def _sender_names(roles: Mapping[str, ProjectIdentity]) -> dict[str, str]:
@@ -2346,11 +2354,11 @@ class FactoryNotifications:
     def _routine_agent_event(
         self, project: Project, event: TicketEvent, load_roles: _HopRoles
     ) -> bool:
-        """Whether an agent's *event* is routine, so the router isn't woken for it.
+        """Whether an agent's *event* is routine, including review's next check stage.
 
         Needs-human additions and removals, final updates, mentions of the router, assignee
-        changes and moves to a human review or an end stage still wake the router, as does
-        anything this doesn't recognize.
+        changes and other moves past review still wake the router, as does anything this
+        doesn't recognize.
         """
         if not _agent_authored(event):
             return False
@@ -2367,7 +2375,11 @@ class FactoryNotifications:
         if "labels" in changes and not event.label_routine:
             return False
         if "stage_id" in changes:
-            return _routine_stage(factory_settings(project.config), changes["stage_id"])
+            return _routine_stage(
+                factory_settings(project.config),
+                changes["stage_id"],
+                payload.get("previous_stage"),
+            )
         return True
 
     def _mentions_router(
@@ -2825,8 +2837,10 @@ class FactoryNotifications:
                 reviewed=reviewed,
                 mentioned=reviewer_ids[0] in mentioned_roles(text, names),
             )
-            # A worker's status in review waits for a new head or an ask to wake the Reviewer.
-            if (kind == "worker" and ask == "info") or not self._relay_allowed(event):
+            # A worker's or another reviewer's status in review waits for a new head or an
+            # ask to wake the Reviewer.
+            informational = kind in ("worker", "reviewer") and ask == "info"
+            if informational or not self._relay_allowed(event):
                 return NOTIFICATION_DIGEST_PENDING
             turn = relay_turn(ticket, author, text, author=kind, ask=ask)
             return _Plan([[_Delivery(reviewer, turn)]] if reviewer is not None else [], relay=True)

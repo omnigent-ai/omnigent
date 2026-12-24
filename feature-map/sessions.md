@@ -764,7 +764,8 @@ the header menu), and each place is a separate entry point.
   progress after leaving Settings. Results list every session saved in the run as
   it is saved, failures stay visible with their reasons, and sessions with no
   history sit in a collapsed skipped notice. Retry re-runs the original selection.
-- `resume-imported`: an imported session can be resumed onto a chosen local host.
+- `resume-imported`: an imported session can be resumed onto a chosen local host,
+  or onto a new managed sandbox with a chosen sandbox profile.
   Pi imports retain readable history and compaction checkpoints; continuation
   uses the latest summary, retained context and subsequent turns.
 - `recent-switcher`: the desktop app opens the five most recent sessions with
@@ -855,7 +856,9 @@ the header menu), and each place is a separate entry point.
   A Claude sub-agent shows its Claude session's transcript estimate as `~$x.xx`. The
   Agents list and graph show the same costs beside each agent.
 - `spaces`: with the server's `spaces` feature on, a session's side panel
-  shows the spaces linked to it as tabs, and **New → Space** adds one; with it
+  shows the spaces linked to it as tabs, and **New → Space** adds one (except
+  below edit access or in a read-only sub-agent session, where the linked
+  spaces still show); with it
   off none of this appears. A tab can fill the screen, leaving only the space
   and its **Open session** button. Full screen never changes the left sidebar:
   open or closed, it stays that way when a space fills the screen and when it
@@ -1407,10 +1410,13 @@ and their activity. Both confirmations precede any session changes. For an activ
 Factory project, the project owner's confirmation archives and unfiles every
 member's sessions in bounded batches and stops their runners. When a family
 runs on several hosts, cleanup continues on the corresponding servers before
-the family leaves the project. An older client that sends only project DELETE
-also starts a bounded cleanup pass; a retryable conflict means deletion is still
-pending and DELETE must be retried. Completed work is retained between passes;
-a family is unfiled only after all its members are archived. A session moved to
+the family leaves the project. Clients preview and confirm, repeat session cleanup
+until no members remain, then DELETE the empty project. An older client that sends
+only project DELETE receives a conflict with `cleanup_code="members_remaining"`
+and must upgrade and run cleanup. DELETE never archives, unfiles or stops sessions,
+and never contacts hosts. A refusal leaves sessions and runners unchanged.
+Completed work is retained between cleanup passes; a family is unfiled only after
+all its members are archived and their runner teardown is acknowledged. A session moved to
 another project during cleanup is not archived by that cleanup. After sessions
 are archived, ticket cleanup reports progress in bounded batches; an error keeps
 the dialog open for retry. Cancelling before cleanup starts leaves data unchanged;
@@ -1764,7 +1770,10 @@ a separate action that leaves the session connected.
 chat**, type `/side` in the parent composer, or choose **Start a new side chat**
 from the composer's add tray. Selecting assistant text also offers **Ask in side
 chat** unless the composer is read-only. Viewers and editors of a shared session
-see none of these. Hovering an assistant response in the parent also offers **Side
+see none of these. In a read-only sub-agent session (a Claude Code sub-agent, or
+a closed sub-agent other than a Codex side chat), the owner gets no
+**Workspace → + → Side chat** either; the tabbed workspace sidebar
+(`workspace_sidebar_v2`) doesn't apply this yet. Hovering an assistant response in the parent also offers **Side
 chat from here**, which starts a side chat whose copied history ends at that
 response. The parent then shows **1 side chat** (or **N side chats**, which opens a
 menu) under the response a side chat branched from; clicking opens its tab, also
@@ -1821,7 +1830,11 @@ queues the draft when Always steer is on.
 Closing the side chat discards the follow-ups queued on that device. Other
 devices keep their tabs and queued work. Closing still stops the chat's running
 turn, as before. A closed Codex side chat resumes on its next message or Resume,
-restoring its saved context if its native thread is gone. A chat-only
+restoring its saved context if its native thread is gone. Below edit access, and
+in a read-only sub-agent session, a side-chat tab (including one restored after a
+reload or from another device) opens read-only, so it can't send or resume; the
+tabbed workspace sidebar (`workspace_sidebar_v2`) doesn't apply this yet.
+Editors keep the behavior above. A chat-only
 side chat can also send messages from its direct URL without choosing a
 workspace. The side-chat composer opens the same `/` menu
 affordance as the main composer but with a narrower set — `/help` and the
@@ -2097,8 +2110,8 @@ feature overrides cannot enable unavailable ticket routes.
   regroup under that project.
 - **`project`, Factory deletion and older clients:**
   `tests/server/test_factory_access.py::test_factory_project_session_cleanup_and_delete`
-  covers the current cleanup flow; `tests/server/test_factory_access.py::test_legacy_project_delete_cleans_foreign_sessions_in_bounded_passes`
-  covers retrying DELETE. `tests/server/test_project_cleanup_label_budget.py` checks
+  covers the current cleanup flow; `tests/server/test_factory_access.py::test_legacy_project_delete_refuses_remaining_members_without_changes`
+  covers the legacy DELETE refusal without session or runner changes. `tests/server/test_project_cleanup_label_budget.py` checks
   bounded label reads, routing, and refusal to archive a session moved during cleanup.
 - **`siblings`, moving existing sessions:** use an owned active session and nest.
   Drag into the nest, then onto **Remove from nest** in the footer. Repeat through
@@ -2725,16 +2738,14 @@ its discoverability.
 
 ## Gotchas
 
-- With Factory access enabled, remote cleanup from legacy DELETE needs the cleanup
-  schema and the live Factory background gate; deploy the schema before opening
-  the gate. If the gate is off, the schema is
-  unavailable, or a host is connected to an older server, cleanup can remain
-  pending; retry deletion after the gate and schema are available and the host
-  connects to an updated server. Turning Factory access off follows the existing
-  non-Factory deletion path rather than queuing remote work.
-  Modern cleanup requests can instead be directed to the host's server. Cleanup
-  reads only the labels needed for routing, teardown and matching event triggers;
-  the legacy session PATCH still returns the subject's full labels.
+- Nonempty Factory projects require a client that previews, confirms and runs bounded
+  session cleanup before DELETE. Cleanup follows the owning host's replica through
+  replay-safe routing refusals; work is never queued for host heartbeats. Older
+  replicas keep their existing behavior, and cleanup needs no additional schema or
+  background gate. With Factory off, deletion follows the existing non-Factory path.
+  Cleanup reads only the labels needed for routing, teardown and matching event triggers.
+  Ordinary moves, including the legacy archive-and-unfile PATCH, cannot cross a
+  Factory project's boundary.
 - UI flag overrides require a known server identity and reported flags. Turning
   QuickPick off suspends the other overrides and hides the header flag. The flag
   is also absent where the app header is hidden, including the desktop terminal

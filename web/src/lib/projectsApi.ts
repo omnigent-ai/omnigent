@@ -200,7 +200,8 @@ export async function updateProjectConfig(id: string, config: ProjectConfig): Pr
   return (await res.json()) as Project;
 }
 
-/** Delete a project container after its members have been handled. */
+/** Delete the container. A members_remaining refusal leaves sessions untouched.
+ * Callers preview and confirm before cleanupProjectSessions, then retry DELETE. */
 export async function deleteProject(id: string): Promise<void> {
   const res = await authenticatedFetch(`/v1/projects/${encodeURIComponent(id)}`, {
     method: "DELETE",
@@ -299,6 +300,12 @@ export async function cleanupProjectSessions(
       }
       // oxlint-disable-next-line no-await-in-loop
       const error = await apiErrorFromResponse(res);
+      if (
+        error.status === 409 &&
+        error.errorFields.cleanup_code === "partly_completed" &&
+        error.retryable === true
+      )
+        continue;
       if (
         error.status === 404 ||
         (error.status === 409 &&

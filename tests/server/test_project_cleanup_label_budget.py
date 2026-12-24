@@ -262,53 +262,6 @@ def test_cleanup_archive_holds_project_lock_through_write(
 
 
 @pytest.mark.asyncio
-async def test_legacy_cleanup_reads_full_labels_only_for_response(
-    runtime_init: None, db_uri: str, tmp_path: Path
-) -> None:
-    from omnigent.server.auth import LEVEL_OWNER
-    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-
-    class FactoryOn(FeatureFlags):
-        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
-            return feature is Feature.FACTORY and user_id == ALICE
-
-    app, _ = _app(db_uri, tmp_path, FactoryOn())
-    store = SqlAlchemyConversationStore(db_uri)
-    engine = get_or_create_engine(db_uri)
-    try:
-        async with _client(app) as client:
-            root, project = await _seed(db_uri, client, opted_in=True, level=None)
-            sibling = store.create_conversation(agent_id=AGENT_ID, project_id=project)
-            SqlAlchemyPermissionStore(db_uri).grant(ALICE, sibling.id, LEVEL_OWNER)
-            store.add_new_sibling(root, sibling.id, user_id=ALICE, move_existing=True)
-            labels = {f"extra.{i}": "x" for i in range(256)}
-            store.set_labels(root, labels)
-            store.set_labels(sibling.id, labels)
-            reads: list[str] = []
-
-            def record(_conn, _cursor, statement, _params, _ctx, _many):
-                sql = " ".join(statement.lower().replace('"', "").split())
-                if sql.startswith("select") and "conversation_labels" in sql:
-                    reads.append(sql)
-
-            sa.event.listen(engine, "before_cursor_execute", record)
-            try:
-                response = await client.patch(
-                    f"/v1/sessions/{root}",
-                    headers=AS_ALICE,
-                    json={"archived": True, "project_id": "", "labels": {"omni_project": ""}},
-                )
-            finally:
-                sa.event.remove(engine, "before_cursor_execute", record)
-            assert response.status_code == 200, response.text
-            assert response.json()["labels"].items() >= labels.items()
-            full_reads = [sql for sql in reads if ".key in (" not in sql]
-            assert len(full_reads) == 1, full_reads
-    finally:
-        app.state.factory.close()
-
-
-@pytest.mark.asyncio
 async def test_cleanup_routes_side_chat_by_projected_ancestor_labels(
     runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

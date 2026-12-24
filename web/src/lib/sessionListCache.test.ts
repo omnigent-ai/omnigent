@@ -309,6 +309,13 @@ describe("nullsToUndefined", () => {
     expect(result.title).toBe("kept");
   });
 
+  it("keeps a null host_online, which means not host-bound rather than unobserved", () => {
+    const result = nullsToUndefined({ id: "a", host_online: null, host_id: null });
+
+    expect(result.host_online).toBeNull();
+    expect(result.host_id).toBeUndefined();
+  });
+
   it("converts a null permission_level to undefined (sidebar god-mode guard)", () => {
     // Sidebar treats permission_level === null as full access. A streamed null
     // must become undefined so a stream frame can never flip a row to owner.

@@ -436,8 +436,6 @@ def create_projects_router(
         request: Request,
         user_id: str | None,
         project: Project,
-        *,
-        defer_remote: bool = False,
     ) -> bool:
         if not project_uses_factory(project):
             raise OmnigentError(
@@ -491,16 +489,11 @@ def create_projects_router(
         remote: dict[str, list[tuple[Conversation, WrongReplicaError]]] = {}
         for session_id, members in batches:
             local[session_id], remote[session_id] = await preflight_project_family_archive(
-                request, members, conversation_store
+                request, members, conversation_store, reconcile_archived=True
             )
-        can_detach = any(all(member.archived for member in members) for _, members in batches)
+        can_detach = any(not members for _, members in batches)
         first_remote = next((error for errors in remote.values() for _, error in errors), None)
-        if (
-            first_remote is not None
-            and not defer_remote
-            and not any(local.values())
-            and not can_detach
-        ):
+        if first_remote is not None and not any(local.values()) and not can_detach:
             if first_remote.host_id is None:
                 raise first_remote
             raise WrongReplicaError(
@@ -516,7 +509,8 @@ def create_projects_router(
                     local[session_id],
                     remote[session_id],
                     conversation_store,
-                    queue_remote=defer_remote,
+                    wait_for_stop=True,
+                    defer_unfile=bool(remote[session_id]),
                 )
             remaining = await asyncio.to_thread(
                 conversation_store.list_project_conversation_ids_page, project.id, limit=1
@@ -598,10 +592,11 @@ def create_projects_router(
 
     @router.delete("/projects/{project_id}")
     async def delete_project(request: Request, project_id: str) -> dict[str, Any]:
-        """Delete one of the caller's projects after one bounded Factory cleanup pass.
+        """Delete an empty Factory project without changing sessions or contacting hosts.
 
-        The cleanup pass also supports older clients that only send DELETE. If more
-        than one pass is needed, the conflict response asks the caller to retry.
+        Clients must preview and confirm session cleanup, then repeat
+        ``POST /projects/{project_id}/sessions:cleanup`` until no members remain.
+        Older clients must upgrade before deleting a nonempty Factory project.
         Factory tickets must first be explicitly removed through
         ``POST /projects/{project_id}/tickets:delete-all``.
         """
@@ -627,13 +622,17 @@ def create_projects_router(
                             code=ErrorCode.CONFLICT,
                         )
                 if project is not None and project_uses_factory(project):
-                    if await cleanup_factory_project_members(
-                        request, user_id, project, defer_remote=True
-                    ):
+                    if conversation_store is None:
+                        raise OmnigentError("Session cleanup unavailable", code=ErrorCode.CONFLICT)
+                    members = await asyncio.to_thread(
+                        conversation_store.list_project_conversation_ids_page, project.id, limit=1
+                    )
+                    if members:
                         raise OmnigentError(
-                            "Session cleanup is incomplete; retry project deletion to continue.",
+                            "Factory project sessions remain. Upgrade your client and run "
+                            "session cleanup before deleting the project.",
                             code=ErrorCode.CONFLICT,
-                            fields={"cleanup_code": "members_remaining", "retryable": True},
+                            fields={"cleanup_code": "members_remaining"},
                         )
                 if factory_data_available:
                     assert project is not None

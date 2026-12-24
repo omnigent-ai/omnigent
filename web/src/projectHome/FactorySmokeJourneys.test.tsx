@@ -429,6 +429,7 @@ function serve({
           snapshot: "a".repeat(64),
           last_position: state.ticket.last_position,
           pending: [],
+          approvals: [],
           stored_commits: [],
         },
       );
@@ -3049,10 +3050,10 @@ it("combines a sign-off ask and pending approval into one card and submits the a
     raised_by_session_id: "conv_lead",
   };
   const approval = {
-    key: "risk-ok",
+    id: "risk-ok",
     name: "Risk approval",
     scope: "ticket" as const,
-    required: true,
+    stages: [],
     applies: true,
     recorded: false,
     eligible: true,

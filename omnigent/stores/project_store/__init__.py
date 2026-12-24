@@ -16,7 +16,6 @@ import builtins
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar
 
 if TYPE_CHECKING:
@@ -40,18 +39,6 @@ def factory_config_enabled(config: Mapping[str, Any]) -> bool:
 class ProjectOrderPreference(TypedDict):
     sort_mode: Literal["alphabetical", "manual"]
     ordered_project_ids: list[str] | None
-
-
-@dataclass(frozen=True)
-class ProjectSessionCleanupIntent:
-    """Claimed project-family cleanup work for one host-owning replica."""
-
-    project_id: str
-    host_id: str
-    session_id: str
-    owner_user_id: str | None
-    created_at: int
-    lease_token: str
 
 
 class ProjectStore(ABC):
@@ -87,14 +74,6 @@ class ProjectStore(ABC):
     def project_deletion_scope(self) -> Iterator[None]:
         """Allow stores with a readiness gate to snapshot it for a project deletion."""
         yield
-
-    def set_session_cleanup_intents_enabled(self, enabled: Callable[[], bool]) -> None:
-        """Set the live deployment gate for cleanup-intent storage operations."""
-        del enabled
-
-    def session_cleanup_intent_tables_ready(self) -> bool:
-        """Whether this store can read and write cleanup intents."""
-        return True
 
     def set_access_provider(self, provider: ProjectAccessProvider) -> None:
         """Bind the server's provider for stores that clean up grants during deletion."""
@@ -218,51 +197,6 @@ class ProjectStore(ABC):
         :param user_id: The requesting owner.
         :returns: ``True`` if removed; ``False`` if not found / not owned.
         """
-        ...
-
-    @abstractmethod
-    def record_session_cleanup_intent(
-        self,
-        project_id: str,
-        host_id: str,
-        session_id: str,
-        *,
-        owner_user_id: str | None,
-    ) -> bool:
-        """Persist host-owned cleanup work while the owner still owns a Factory project."""
-        ...
-
-    @abstractmethod
-    def claim_session_cleanup_intent(
-        self,
-        host_id: str,
-        *,
-        workspace_id: int,
-        now: int | None = None,
-    ) -> ProjectSessionCleanupIntent | None:
-        """Lease one pending family cleanup intent for a host."""
-        ...
-
-    @abstractmethod
-    def release_session_cleanup_intent(
-        self,
-        intent: ProjectSessionCleanupIntent,
-        *,
-        retry_after_seconds: int = 30,
-    ) -> None:
-        """Release a failed cleanup intent for a later host heartbeat."""
-        ...
-
-    @abstractmethod
-    def complete_session_cleanup_intent(self, intent: ProjectSessionCleanupIntent) -> None:
-        """Remove an intent after its remote family cleanup is complete."""
-        ...
-
-    @abstractmethod
-    def clear_session_cleanup_generation(
-        self, host_id: str, generation: str, *, workspace_id: int
-    ) -> bool:
-        """Clear a host wake only when its generation still matches and no intents remain."""
         ...
 
     @abstractmethod

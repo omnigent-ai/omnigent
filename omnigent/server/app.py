@@ -500,6 +500,9 @@ class ServerInfoResponse(BaseModel):
     # POST /v1/sessions/{id}/managed-host moves a session onto a new sandbox;
     # absent on older servers, which clients treat as unsupported.
     move_to_managed_sandbox: bool = False
+    # POST /v1/sessions/{id}/managed-host accepts ``sandbox_profile_id`` for a
+    # session with no host; older servers reject the field.
+    managed_host_sandbox_profile: bool = False
     # User agents (`omnigent agent add`, GET /v1/agents?scope=user); absent on
     # older servers, which clients treat as unsupported.
     agent_install: bool = False
@@ -3784,9 +3787,6 @@ def create_app(
             with monitor_event_loop():
                 yield
         finally:
-            cleanup_worker = getattr(app_inst.state, "project_session_cleanup_worker", None)
-            if cleanup_worker is not None:
-                await cleanup_worker.shutdown()
             if remove_ticket_activity_forwarder is not None:
                 await asyncio.to_thread(remove_ticket_activity_forwarder)
             await stop_child_question_registrations()
@@ -3905,15 +3905,6 @@ def create_app(
     app.state.background_title_coordinator = background_title_coordinator
     app.state.host_registry = host_registry
     app.state.host_sharded = host_sharded
-    app.state.project_cleanup_intent_store = (
-        project_store
-        if project_store is not None
-        and callable(getattr(project_store, "record_session_cleanup_intent", None))
-        else None
-    )
-    app.state.project_store = project_store
-    if project_store is not None:
-        project_store.set_session_cleanup_intents_enabled(factory_background_open)
     app.state.user_settings_store = user_settings_store
     from omnigent.db.db_models import current_workspace_id
     from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest
@@ -4187,6 +4178,7 @@ def create_app(
             ),
             agent_store=agent_store,
             agent_cache=agent_cache,
+            scheduled_task_store=scheduled_task_store,
             artifact_store=artifact_store,
             file_store=file_store,
             comment_store=comment_store,
@@ -5634,6 +5626,7 @@ def create_app(
                 "session_fork_workspaces": True,
                 "session_bundle_model_override": True,
                 "move_to_managed_sandbox": True,
+                "managed_host_sandbox_profile": True,
                 "agent_install": agent_store.supports_user_agents,
                 "agent_detail": True,
                 "agent_config_edit": agent_store.supports_config_edit
@@ -7497,31 +7490,6 @@ def create_app(
             if connection is not None and host_session_recoverer is not None:
                 host_session_recoverer.schedule_retirement(connection)
 
-        project_cleanup_worker = None
-        if (
-            plane != "project"
-            and project_store is not None
-            and conversation_store is not None
-            and app.state.project_cleanup_intent_store is not None
-        ):
-            from omnigent.server.project_session_cleanup import ProjectSessionCleanupWorker
-
-            project_cleanup_worker = ProjectSessionCleanupWorker(
-                app=app,
-                project_store=project_store,
-                conversation_store=conversation_store,
-                background_enabled=factory_background_open,
-                schema_ready=project_store.session_cleanup_intent_tables_ready,
-            )
-        app.state.project_session_cleanup_worker = project_cleanup_worker
-
-        async def _on_host_heartbeat(
-            workspace_id: int, host_id: str, cleanup_generation: str
-        ) -> None:
-            worker = app.state.project_session_cleanup_worker
-            if worker is not None:
-                worker.schedule_host(host_id, workspace_id, cleanup_generation)
-
         app.include_router(
             create_host_tunnel_router(
                 host_registry,
@@ -7535,8 +7503,6 @@ def create_app(
                 on_host_connect=_on_host_connected,
                 on_host_disconnect=_on_hosts_changed,
                 on_host_update=_on_hosts_changed,
-                on_host_heartbeat=_on_host_heartbeat,
-                project_cleanup_background_enabled=factory_background_open,
                 harness_install=app.state.harness_install,
                 sandbox_config=sandbox_config,
                 chrome_profile_setup=(

@@ -375,6 +375,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         automatic_task_changes=True,
         # Trust set pre-launch: ensure_claude_workspace_trusted (claude_native/bridge.py).
         workspace_trust_preanswered=True,
+        # Role automation create and update delegate to server review.
         factory_role_mode="default",
         factory_backlog_notes=True,
         parent_answerable_questions=True,
@@ -636,6 +637,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         instruction_delivery=_ID.COMPOSED_SESSION_SNAPSHOT,
         workspace_file_mentions=True,
         automatic_task_changes=True,
+        # Role automation create and update share native server review.
         # Runs roles without a launch mode; claude-native carries the native default.
         factory_role_mode=None,
         factory_backlog_notes=True,
