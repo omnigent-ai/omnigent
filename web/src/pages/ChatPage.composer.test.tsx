@@ -10642,11 +10642,13 @@ describe("Composer Factory question tray", () => {
     expect(screen.getByTestId("composer-subagent-tray").querySelector(".truncate")).not.toBeNull();
   });
 
-  it("pre-fills the suggested answer, marked, without saving it as a draft", () => {
+  it("pre-fills the suggested answer as normal editable text without saving it as a draft", () => {
     const props = renderLead();
     expect(textarea()).toHaveValue("Billing");
     expect(suggestionNote()).toBeVisible();
-    expect(composerCard()).toHaveClass(COMPOSER_SUGGESTION_TEXT_CLASS);
+    expect(composerCard()).toHaveClass("[&_.composer-input-text]:text-foreground");
+    expect(textarea()).toBeEnabled();
+    expect(textarea()).not.toHaveAttribute("readonly");
     expect(getSessionDraft("conv_test")).toBeUndefined();
 
     // Enter sends it as it is.

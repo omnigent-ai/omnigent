@@ -351,6 +351,9 @@ export interface PullRequest {
   merge_state_status?: string | null;
   /** Null when auto-merge is off; absent when the host can't report it. */
   auto_merge?: PullRequestAutoMerge | null;
+  /** GitHub's `reviewDecision`, e.g. "REVIEW_REQUIRED"; null when no review rule applies.
+   *  Absent from older hosts and providers that don't report it. */
+  review_decision?: string | null;
 }
 
 export interface PullRequestRepo {

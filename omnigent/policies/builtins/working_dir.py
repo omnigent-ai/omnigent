@@ -11,7 +11,8 @@ It gates two things, dispatched off ``sys_os_shell`` (the built-in OS shell
 tool) ``command`` strings:
 
 - **Directory changes** (``block_cd``) — ``cd`` / ``chdir`` / ``pushd`` /
-  ``popd`` shell built-ins, plus ``git -C <path> …`` (which runs git as if in
+  ``popd`` shell built-ins, plus ``git -C <path> …`` and
+  ``git --work-tree <path> …`` (which run git in, or against files under,
   another directory). When ``allowed_dirs`` is set, a ``cd`` into one of those
   directories (or a subdirectory) is permitted; everything else is gated.
 - **Worktree switches** (``block_worktree``) — ``git worktree add`` /
@@ -237,14 +238,16 @@ def _classify_segment(tokens: list[str], block_cd: bool, block_worktree: bool) -
 
 def _looks_like_dir_op(segment: str, block_cd: bool, block_worktree: bool) -> bool:
     """
-    Heuristic: does an un-tokenizable segment appear to switch dir/worktree?
+    Heuristic: does an unclassifiable segment appear to switch dir/worktree?
 
-    Used only when ``shlex`` cannot parse a segment (e.g. unbalanced quotes),
-    to decide whether to surface it for the configured action rather than let
-    a possibly-gated command through unchecked.
+    Used when a segment's real command cannot be classified — ``shlex`` cannot
+    parse it, a wrapper's flags were not modelled, or a process-spawning utility
+    (``xargs`` / ``find -exec`` / ``python -c``) runs git as a child — to decide
+    whether to surface it for the configured action rather than let a
+    possibly-gated command through unchecked.
 
-    :param segment: The raw, un-tokenizable command segment, e.g.
-        ``'cd "/etc'``.
+    :param segment: The raw command segment, e.g. ``'cd "/etc'`` or
+        ``"xargs git --work-tree=/etc checkout ."``.
     :param block_cd: Whether directory-change commands are gated.
     :param block_worktree: Whether worktree-switch commands are gated.
     :returns: ``True`` if the segment mentions a gated command keyword.
@@ -254,7 +257,8 @@ def _looks_like_dir_op(segment: str, block_cd: bool, block_worktree: bool) -> bo
     if re.search(r"\bgit\b", segment):
         if block_worktree and re.search(r"\bworktree\b", segment):
             return True
-        if block_cd and re.search(r"(?<!\S)-C\b", segment):
+        # A quote may precede the option when it is an element of interpreter code.
+        if block_cd and re.search(r"(?<![^\s'\"])(-C|--work-tree)\b", segment):
             return True
     return False
 
@@ -270,8 +274,8 @@ def block_working_dir_changes(
     """
     Build a policy callable that gates working-directory and worktree switches.
 
-    :param block_cd: Gate ``cd`` / ``chdir`` / ``pushd`` / ``popd`` and
-        ``git -C <path>``. Defaults to ``True``.
+    :param block_cd: Gate ``cd`` / ``chdir`` / ``pushd`` / ``popd``,
+        ``git -C <path>`` and ``git --work-tree <path>``. Defaults to ``True``.
     :param block_worktree: Gate ``git worktree add`` / ``move`` / ``remove``.
         Defaults to ``True``.
     :param allowed_dirs: Directories a ``cd`` / ``git -C`` may move into (the
@@ -462,7 +466,7 @@ POLICY_REGISTRY: list[dict[str, Any]] = [  # type: ignore[explicit-any]
         "description": (
             "Gates shell commands that switch the working directory "
             "(cd / chdir / pushd / popd, "
-            "git -C) or git worktrees (git worktree add / move / remove). "
+            "git -C, git --work-tree) or git worktrees (git worktree add / move / remove). "
             "Supports Omnigent, Claude/Codex, Cursor, Pi, Hermes, and Goose "
             "shell tools. Optionally allow cd into specific directories via allowed_dirs. "
             "Chained, wrapped (bash -c), and env-prefixed commands are parsed "
@@ -473,7 +477,7 @@ POLICY_REGISTRY: list[dict[str, Any]] = [  # type: ignore[explicit-any]
             "properties": {
                 "block_cd": {
                     "type": "boolean",
-                    "description": "Gate cd/chdir/pushd/popd and git -C.",
+                    "description": "Gate cd/chdir/pushd/popd, git -C and git --work-tree.",
                     "default": True,
                 },
                 "block_worktree": {

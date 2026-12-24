@@ -387,7 +387,7 @@ def _check_approvers(
     from uuid import uuid4
 
     def selections(work: WorkRules) -> dict[str, set[str]]:
-        return {rule.key: set(rule.approvers.members) for rule in work.approvals if rule.approvers}
+        return {rule.id: set(rule.approvers.members) for rule in work.approvals if rule.approvers}
 
     work = project_work_rules(settings)
     selected = selections(work) if isinstance(work, WorkRules) else {}
@@ -427,12 +427,6 @@ def _check_identity_settings(session: Session, project_id: str, settings: dict[s
     if RETIRED_SETTING in settings:
         settings[RETIRED_SETTING] = validate_retired_roles(settings[RETIRED_SETTING])
     present = set(identity_ids(session, project_id))
-    for identity_id in extras:
-        identity = get_envelope_row(
-            session, SqlProjectIdentity, (current_workspace_id(), project_id, identity_id)
-        )
-        if identity is not None and identity.created_by_session_id is not None:
-            raise _invalid("Extra reviewers must be identities created by a person")
     retired = retired_identities(settings)
     named = set(retired) | reviewers | ({router} if router else set())
     if named - present:
@@ -767,7 +761,7 @@ class SqlAlchemyFactorySettingsStore:
                 if key == WORK_RULES_SETTING:
                     if (
                         isinstance(value, KindEdit)
-                        or (isinstance(value, dict) and value["format"] == 2)
+                        or (isinstance(value, dict) and value["format"] == 3)
                     ) and not isinstance(expected_config, str):
                         raise OmnigentError(
                             "Reload work rules before saving", code=ErrorCode.CONFLICT
@@ -989,6 +983,20 @@ class SqlAlchemyFactorySettingsStore:
                 change = stage_change(before, scanned, moves)
             previous = {stage.id: stage for stage in before.stages}
             removed = sorted(previous.keys() - {stage.id for stage in change.stages.stages})
+            rules = project_work_rules(settings)
+            if isinstance(rules, WorkRules):
+                unavailable = set(previous) - {
+                    stage.id for stage in change.stages.stages if not stage.is_complete
+                }
+                affected = [
+                    rule.name
+                    for rule in rules.approvals
+                    if any(unavailable.intersection(condition.stages) for condition in rule.when)
+                ]
+                if affected:
+                    raise _invalid(
+                        "Remove this stage from these approvals first: " + ", ".join(affected)
+                    )
             moving: list[tuple[str, SqlProjectTicket]] = []
             for stage_id in removed:
                 tickets = lock_stage_tickets(
