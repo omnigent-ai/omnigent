@@ -535,6 +535,58 @@ describe("PermissionsModal", () => {
       ).toHaveTextContent(/^Commenter$/);
     });
 
+    // "Commenter" is longer than Viewer and Editor; a session's usual widths clip it.
+    it("widens every level select to fit Commenter when the server enables it", async () => {
+      listMock.mockResolvedValue(
+        grantList([{ user_id: "bob@example.com", conversation_id: "conv_abc", level: 1 }]),
+      );
+      render(<PermissionsModal sessionId="conv_abc" open={true} onOpenChange={() => {}} />, {
+        wrapper: createInfoWrapper({ comment_sharing_enabled: true }),
+      });
+      await waitFor(() => expect(screen.getByText("bob@example.com")).toBeInTheDocument());
+      expect(
+        screen.getByRole("combobox", { name: "Permission level for bob@example.com" }),
+      ).toHaveClass("w-32");
+      expect(screen.getByRole("combobox", { name: "New user permission" })).toHaveClass("w-32");
+    });
+
+    it("keeps a session's usual level widths when no comment level can show", async () => {
+      listMock.mockResolvedValue(
+        grantList([{ user_id: "bob@example.com", conversation_id: "conv_abc", level: 1 }]),
+      );
+      render(<PermissionsModal sessionId="conv_abc" open={true} onOpenChange={() => {}} />, {
+        wrapper: createInfoWrapper({ comment_sharing_enabled: false }),
+      });
+      await waitFor(() => expect(screen.getByText("bob@example.com")).toBeInTheDocument());
+      const row = screen.getByRole("combobox", { name: "Permission level for bob@example.com" });
+      expect(row).toHaveClass("w-28");
+      expect(row).not.toHaveClass("w-32");
+      const add = screen.getByRole("combobox", { name: "New user permission" });
+      expect(add).toHaveClass("w-24");
+      expect(add).not.toHaveClass("w-32");
+    });
+
+    it("widens every row for an existing comment grant after the server turns comment sharing off", async () => {
+      listMock.mockResolvedValue(
+        grantList([
+          { user_id: "bob@example.com", conversation_id: "conv_abc", level: 1 },
+          { user_id: "dana@example.com", conversation_id: "conv_abc", level: 5 },
+        ]),
+      );
+      render(<PermissionsModal sessionId="conv_abc" open={true} onOpenChange={() => {}} />, {
+        wrapper: createInfoWrapper({ comment_sharing_enabled: false }),
+      });
+      await waitFor(() => expect(screen.getByText("dana@example.com")).toBeInTheDocument());
+      // Both rows widen together, so the level column stays aligned.
+      for (const user of ["bob@example.com", "dana@example.com"]) {
+        expect(screen.getByRole("combobox", { name: `Permission level for ${user}` })).toHaveClass(
+          "w-32",
+        );
+      }
+      // The add form can't offer Commenter here, so it keeps its usual width.
+      expect(screen.getByRole("combobox", { name: "New user permission" })).toHaveClass("w-24");
+    });
+
     it("puts a picked Commenter back to Viewer when the server turns comment sharing off", async () => {
       listMock.mockResolvedValue(grantList([]));
       grantMock.mockResolvedValue({
@@ -2427,6 +2479,26 @@ describe("PermissionsModal", () => {
       // No role picker: both rows and the add form show a fixed Viewer.
       expect(screen.queryAllByRole("combobox")).toHaveLength(0);
       expect(screen.getAllByText("Viewer")).toHaveLength(3);
+    });
+
+    it("keeps its level widths when the server enables comment sharing", async () => {
+      listAutomationMock.mockResolvedValue(grantList([grantee("team-b")]));
+      const automation: SharedAutomation = {
+        id: "st_1",
+        name: "Nightly triage",
+        sessionMode: "new",
+      };
+
+      render(<PermissionsModal automation={automation} open onOpenChange={() => {}} />, {
+        wrapper: createInfoWrapper({ scheduled_task_sharing: true, comment_sharing_enabled: true }),
+      });
+
+      await screen.findByText("team-b");
+      // An automation never offers Commenter, so its row stays aligned with the column header.
+      const rowLevel = screen.getByText("Viewer", { selector: "span" });
+      expect(rowLevel).toHaveClass("w-28");
+      expect(rowLevel).not.toHaveClass("w-32");
+      expect(screen.getByText("Viewer", { selector: "p" })).toHaveClass("w-24");
     });
 
     it("offers no public access, link or mobile sharing", async () => {

@@ -424,6 +424,11 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
     permissions !== undefined &&
     publicLevel !== LEVEL_READ &&
     !userGrants.some((userGrant) => userGrant.level === LEVEL_READ);
+  // "Commenter" is longer than a session's other levels, so every row's level
+  // widens once it can show; the rows stay aligned.
+  const commentLevelShown =
+    sessionId !== null &&
+    (commentSharingEnabled || userGrants.some((p) => p.level === LEVEL_COMMENT));
 
   async function grantAccess(
     userId: string,
@@ -743,6 +748,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
                     }
                     youLabel={p.user_id === viewerId ? "you" : undefined}
                     commentSharingEnabled={commentSharingEnabled}
+                    wideLevel={commentLevelShown}
                   />
                 ))}
               </div>
@@ -834,7 +840,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
                   valueHasNoPii
                 >
                   <SelectTrigger
-                    className={cn("mt-1", space ? "w-32" : "w-24")}
+                    className={cn("mt-1", space || commentSharingEnabled ? "w-32" : "w-24")}
                     aria-label="New user permission"
                   >
                     {space ? (
@@ -1542,6 +1548,7 @@ function GrantRow({
   levels,
   youLabel,
   commentSharingEnabled,
+  wideLevel = false,
 }: {
   permission: ShareGrant;
   onRevoke: (userId: string) => void;
@@ -1554,6 +1561,8 @@ function GrantRow({
   /** Marks the viewer's own row. */
   youLabel?: string;
   commentSharingEnabled: boolean;
+  /** Fits the longest level the dialog can show (a session's Commenter). */
+  wideLevel?: boolean;
 }) {
   const isOwner = permission.level === LEVEL_OWNER;
   // Manage is not grantable from a session's dialog, so a pre-existing manage
@@ -1563,8 +1572,8 @@ function GrantRow({
   // Read-only sharing mode: existing grants can't be re-leveled, so the level
   // shows as a fixed label (like owner/manage) — but the row stays revocable.
   const fixedLevel = isOwner || isManage || readOnly || (levels !== undefined && levels.length < 2);
-  // A space's levels are longer words than a session's Read and Edit.
-  const levelWidth = levels ? "w-32" : "w-28";
+  // A space's levels, and a session's Commenter, are longer words than a session's Read and Edit.
+  const levelWidth = levels || wideLevel ? "w-32" : "w-28";
   // An automation's grants carry a display name; the ID follows when it differs.
   const name = permission.display_name ?? permission.user_id;
 
