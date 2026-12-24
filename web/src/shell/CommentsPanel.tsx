@@ -7,7 +7,7 @@ import {
   useState,
   type RefObject,
 } from "react";
-import { CheckIcon, Link2Icon, WandSparklesIcon, XIcon } from "lucide-react";
+import { CheckIcon, Link2Icon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useResizableCommentsPanel } from "@/hooks/useResizableCommentsPanel";
@@ -18,6 +18,7 @@ import { cn } from "@/lib/utils";
 import type { Comment } from "@/hooks/useComments";
 import type { ActiveSelection } from "./codeViewerHelpers";
 import { displayAnchorContent } from "./pdfCommentHelpers";
+import { AgentReviewButton } from "./AgentReviewButton";
 
 function avatarStyle(name: string): { backgroundColor: string; color: string } {
   let hash = 0;
@@ -359,15 +360,10 @@ export function CommentsPanel({
             <TooltipProvider>
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="xs"
-                    className="rounded-full px-3 gap-1.5"
+                  <AgentReviewButton
                     disabled={!canAddress || addressCount === 0 || addressPending}
                     onClick={onAddressAll}
                   >
-                    <WandSparklesIcon className="size-3.5" />
                     {addressesOtherFiles ? (
                       `Address All (${addressCount})`
                     ) : (
@@ -380,7 +376,7 @@ export function CommentsPanel({
                         )}
                       </>
                     )}
-                  </Button>
+                  </AgentReviewButton>
                 </TooltipTrigger>
                 {addressesOtherFiles && <TooltipContent>{addressScope}</TooltipContent>}
               </Tooltip>
