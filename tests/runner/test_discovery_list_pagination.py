@@ -1487,6 +1487,79 @@ def _opaque_created_by_server(
     return handler
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("listing", ["agents", "sessions", "created_sessions"])
+@pytest.mark.parametrize("failure", ["stale", "unmarked_stale", "unavailable", "network"])
+async def test_session_discovery_rejected_continuation(
+    tmp_path: Path, listing: str, failure: str
+) -> None:
+    """Expired positions require a restart; transient failures retain their position."""
+    rows = _worker_rows(1_500, {1_001, 1_003})
+    for row in rows:
+        row["archived"] = False
+    requests: list[dict[str, str]] = []
+    serve_sessions = _opaque_created_by_server(rows, requests)
+    reject = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/agents":
+            return httpx.Response(200, json={"data": []})
+        if request.url.path == "/v1/sessions/conv_caller/child_sessions":
+            return httpx.Response(200, json={"data": []})
+        if request.url.path == "/v1/sessions/conv_caller":
+            return httpx.Response(404)
+        if reject and request.url.path == "/v1/sessions":
+            after = request.url.params.get("after")
+            assert after is not None and after.startswith("token-")
+            if failure == "network":
+                raise httpx.ConnectError("connection interrupted", request=request)
+            # Recorded session-list response, with the private cursor redacted.
+            error: dict[str, object] = {
+                "code": "stale_cursor",
+                "message": (
+                    "pagination cursor '[redacted]' no longer exists; "
+                    "restart the enumeration without it"
+                ),
+            }
+            if failure != "unmarked_stale":
+                error["details"] = {"private_cursor": True}
+            return httpx.Response(503 if failure == "unavailable" else 400, json={"error": error})
+        return serve_sessions(request)
+
+    arguments = {"limit": 1}
+    if listing == "created_sessions":
+        arguments["created_by_this_session"] = True
+    section = "session_agents" if listing == "agents" else "sessions"
+    tool = "sys_agent_list" if listing == "agents" else "sys_session_list"
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://example.com"
+    ) as client:
+
+        async def call(arguments):
+            if listing == "agents":
+                return await _call_agent(client, tmp_path, arguments)
+            return await _call_session(client, arguments)
+
+        first = await call(arguments)
+        cursor = first["page"]["next_cursor"]
+        reject = True
+        rejected = await call({**arguments, "cursor": cursor})
+        if failure == "stale":
+            assert rejected == {
+                "error": f"{tool}: this listing's position expired; list again without a cursor.",
+                "code": "stale_cursor",
+            }
+            reject = False
+            restarted = await call(arguments)
+            assert restarted[section] == first[section]
+        else:
+            assert rejected["page"]["has_more"][section] is True
+            assert rejected["page"]["next_cursor"] == cursor
+            reject = False
+            retried = await call({**arguments, "cursor": rejected["page"]["next_cursor"]})
+            assert retried[section][0]["session_id"] != first[section][0]["session_id"]
+
+
 async def _list_created_sessions(
     client: httpx.AsyncClient, arguments: dict[str, object]
 ) -> list[str]:

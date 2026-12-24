@@ -151,8 +151,9 @@ class UserSettingsStore:
         user_id: str | None,
         query: str | Callable[[str], str | None],
         direction: str,
+        on_match: Callable[[], None] | None = None,
     ) -> str | None:
-        """Resolve a live matching cursor; a query callback may first gate its position."""
+        """Notify a token digest match before checking its lifetime and gated query."""
         try:
             token = uuid.UUID(token).hex
             slot = int(token[:2], 16)
@@ -180,9 +181,11 @@ class UserSettingsStore:
                 or not secrets.compare_digest(
                     value["digests"][direction], hashlib.sha256(token.encode()).hexdigest()
                 )
-                or type(value.get("expires")) is not int
-                or value["expires"] <= int(time.time())
             ):
+                return None
+            if on_match is not None:
+                on_match()
+            if type(value.get("expires")) is not int or value["expires"] <= int(time.time()):
                 return None
             position = value.get(direction)
             if not isinstance(position, str):

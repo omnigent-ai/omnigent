@@ -1218,6 +1218,20 @@ async def test_shared_boundary_owner_controls_private_cursor(
     )
     assert _listed(backward) == {first}
     enabled_owners.remove(BOB)
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        off = await client.get(
+            "/v1/sessions", params={**params, "after": first}, headers=alice["agent"]
+        )
+    assert off.status_code == 200, off.text
+    assert off.json() == {
+        "object": "list",
+        "data": [],
+        "first_id": hidden,
+        "last_id": hidden,
+        "has_more": True,
+        "page_boundary": {"id": hidden, "created_at": 2, "updated_at": 2},
+    }
+    assert not any(map(is_write_statement, statements))
     disabled = await client.get("/v1/sessions", params=following, headers=alice["agent"])
     assert disabled.status_code == 400 and hidden not in disabled.text
 
@@ -1321,28 +1335,28 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
             .values(title="Cursor selection")
         )
 
-    # Turning the owner's gate off restores the raw boundaries without cursor writes.
-    multi_user_app.state.feature_flags = _CallerFactoryOffFlags(
-        enabled_features=multi_user_app.state.feature_flags.enabled_features
-    )
-    with recorded_statements(db_uri, own_work_only=True) as statements:
-        off = await client.get("/v1/sessions", params={**params, "after": first}, headers=headers)
-    assert off.status_code == 200, off.text
-    assert off.json() == {
-        "object": "list",
-        "data": [],
-        "first_id": hidden,
-        "last_id": hidden,
-        "has_more": True,
-        "page_boundary": {"id": hidden, "created_at": 2, "updated_at": 2},
-    }
-    assert not any(map(is_write_statement, statements))
-    disabled_cursor = await client.get("/v1/sessions", params=following, headers=headers)
-    assert disabled_cursor.status_code == 400 and hidden not in disabled_cursor.text
-    _set_factory(multi_user_app, True)
     SqlAlchemyPermissionStore(db_uri).revoke(ALICE, hidden)
     stale = await client.get("/v1/sessions", params=following, headers=headers)
     assert stale.status_code == 400 and hidden not in stale.text
+    assert stale.json()["error"]["details"] == {"private_cursor": True}
+
+    child = _session(
+        db_uri,
+        store.get_conversation(first).agent_id,
+        parent_conversation_id=first,
+        title="Child selection",
+    )
+    permissions.revoke(ALICE, child)
+    permissions.grant(BOB, child, LEVEL_OWNER)
+    permissions.grant(ALICE, child, LEVEL_READ)
+    children = await client.get(
+        "/v1/sessions",
+        params={**params, "kind": "any", "search_query": "Child selection"},
+        headers=headers,
+    )
+    assert _listed(children) == {child}
+    assert page.json()["data"][0]["permission_level"] == LEVEL_OWNER
+    assert children.json()["data"][0]["permission_level"] == LEVEL_READ
 
 
 @pytest.mark.parametrize("cursor", ["private", "raw_granted", "raw_without_grant"])
@@ -1406,6 +1420,22 @@ async def test_split_database_cursor_grant_queries(
             assert response.status_code == (400 if cursor == "raw_without_grant" else 200)
             if cursor == "raw_granted":
                 assert _listed(response) == {hidden}
+            else:
+                assert (
+                    response.content
+                    == json.dumps(
+                        {
+                            "error": {
+                                "code": "stale_cursor",
+                                "message": (
+                                    f"pagination cursor {first!r} no longer exists; "
+                                    "restart the enumeration without it"
+                                ),
+                            }
+                        },
+                        separators=(",", ":"),
+                    ).encode()
+                )
             expected_sequence = [
                 "PRAGMA foreign_keys = ON",
                 "PRAGMA busy_timeout = 20000",
@@ -1461,6 +1491,7 @@ async def test_split_database_cursor_grant_queries(
         permissions.revoke(ALICE, hidden)
         stale = await client.get("/v1/sessions", params=following, headers=headers)
         assert stale.status_code == 400 and hidden not in stale.text
+        assert stale.json()["error"]["details"] == {"private_cursor": True}
 
 
 @pytest.mark.parametrize("order", ["asc", "desc"])
@@ -1528,17 +1559,58 @@ async def test_agent_scope_raw_and_private_before_with_tied_times(
     assert result["first_id"] == full[2]["id"] and result["last_id"] == full[3]["id"]
 
 
-async def test_private_cursor_uses_updated_time_when_creation_order_differs(
-    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
+async def test_private_cursor_content_search_uses_updated_time_and_worker_fingerprint(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import hashlib
+    import sys
+    from time import time
+
     import sqlalchemy as sa
 
     from omnigent.db.db_models import SqlConversation
     from omnigent.db.utils import get_or_create_engine
+    from omnigent.entities.conversation import MessageData, NewConversationItem
+    from omnigent.server.routes.sessions import routes_core
 
     _set_factory(multi_user_app, True)
     alice = await _alice_with_two_projects(multi_user_client, db_uri, factory_source=True)
     first, hidden, last = (alice[key] for key in ("own_session", "other_session", "started"))
+    query = "kestrel " * 4_999 + "kestrel!"
+    store = SqlAlchemyConversationStore(db_uri)
+    for session_id in (first, hidden, last):
+        store.append(
+            session_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="content-search",
+                    data=MessageData(role="user", content=[{"type": "input_text", "text": query}]),
+                )
+            ],
+        )
+    fingerprint_inputs = []
+    fingerprint_chunks = []
+    sha256 = hashlib.sha256
+
+    def checked_sha256(data=b"", **kwargs):
+        digest = sha256(data, **kwargs)
+        if sys._getframe(1).f_code.co_filename != routes_core.__file__:
+            return digest
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        fingerprint_inputs.append(data)
+
+        def checked_update(chunk):
+            fingerprint_chunks.append(chunk)
+            digest.update(chunk)
+
+        return SimpleNamespace(update=checked_update, hexdigest=digest.hexdigest)
+
+    monkeypatch.setattr(hashlib, "sha256", checked_sha256)
     with get_or_create_engine(db_uri).begin() as connection:
         for position, session_id in enumerate((first, hidden, last), 1):
             connection.execute(
@@ -1552,8 +1624,8 @@ async def test_private_cursor_uses_updated_time_when_creation_order_differs(
         "order": "asc",
         "sort_by": "updated_at",
         "limit": 1,
-        "search_query": "Updated selection",
-        "search_scope": "title",
+        "search_query": query,
+        "search_scope": "content",
     }
     client = multi_user_client
     denied = await client.get(
@@ -1567,6 +1639,29 @@ async def test_private_cursor_uses_updated_time_when_creation_order_differs(
         headers=alice["agent"],
     )
     assert _listed(continuation) == {last}
+
+    assert len(fingerprint_inputs) == 4
+    assert all(len(data) < 1024 for data in fingerprint_inputs)
+    assert len(fingerprint_chunks) == 6
+    assert all(len(chunk) <= 16 * 1024 for chunk in fingerprint_chunks)
+    assert b"".join(fingerprint_chunks) == query.encode() * 2
+    changed = await client.get(
+        "/v1/sessions",
+        params={**params, "search_query": query[:-1] + "?", "after": denied.json()["last_id"]},
+        headers=alice["agent"],
+    )
+    assert changed.status_code == 400 and hidden not in changed.text
+    assert changed.json()["error"]["details"] == {"private_cursor": True}
+    expired_at = time() + 901
+    with monkeypatch.context() as clock:
+        clock.setattr("time.time", lambda: expired_at)
+        expired = await client.get(
+            "/v1/sessions",
+            params={**params, "after": denied.json()["last_id"]},
+            headers=alice["agent"],
+        )
+    assert expired.status_code == 400 and hidden not in expired.text
+    assert expired.json()["error"]["details"] == {"private_cursor": True}
 
 
 async def test_agent_can_read_a_directly_shared_session_in_an_ordinary_project(

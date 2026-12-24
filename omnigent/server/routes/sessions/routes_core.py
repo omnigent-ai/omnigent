@@ -444,6 +444,7 @@ RoleSessionReplace = Callable[
     Awaitable[tuple[str, bool]],
 ]
 _SESSION_LIST_BATCH_SIZE = 1000
+_CURSOR_QUERY_CHUNK_CHARS = 16 * 1024
 # How many exact label keys one labels read may ask for.
 _MAX_LABEL_KEYS = 16
 # Wider re-reads one session-list page may spend making room for dropped side
@@ -3852,7 +3853,10 @@ def register_core_routes(
         :param after: Forward cursor, from a prior page's ``last_id``.
         :param before: Backward cursor, from a prior page's ``first_id``.
             Cursors may be opaque and expire; restart when one is stale.
-            Pages may be empty while ``has_more`` is true.
+            Pages may be empty while ``has_more`` is true. For a private
+            ``before`` cursor, ``has_more`` means more pages further back.
+            Raw ``before`` cursors keep prefix semantics: return the start
+            of the matching prefix, with ``has_more`` for a longer prefix.
         :param agent_id: When set, only return sessions bound
             to this agent, e.g. ``"ag_abc123"``. ``None``
             returns sessions across all agents.
@@ -3990,6 +3994,14 @@ def register_core_routes(
         def _cursor_fingerprint() -> str:
             nonlocal cursor_query
             if policy_can_filter and cursor_query is None:
+                query_digest = None
+                if normalized_query is not None:
+                    query_hash = hashlib.sha256()
+                    for offset in range(0, len(normalized_query), _CURSOR_QUERY_CHUNK_CHARS):
+                        query_hash.update(
+                            normalized_query[offset : offset + _CURSOR_QUERY_CHUNK_CHARS].encode()
+                        )
+                    query_digest = query_hash.hexdigest()
                 cursor_query = hashlib.sha256(
                     json.dumps(
                         [
@@ -3997,7 +4009,7 @@ def register_core_routes(
                             agent_name,
                             order,
                             sort_by,
-                            normalized_query,
+                            query_digest,
                             search_scope,
                             include_archived,
                             kind,
@@ -4242,7 +4254,9 @@ def register_core_routes(
                 break
             except StaleCursorError as error:
                 if error.cursor_id in private_cursors:
-                    raise StaleCursorError(private_cursors[error.cursor_id]) from None
+                    private_error = StaleCursorError(private_cursors[error.cursor_id])
+                    private_error.details = {"private_cursor": True}
+                    raise private_error from None
                 direction = "after" if error.cursor_id == after else "before"
                 if (
                     not scope_can_filter
@@ -4250,14 +4264,23 @@ def register_core_routes(
                     or error.cursor_id not in (after, before)
                 ):
                     raise
+                private_cursor_matched = False
+
+                def _mark_private_cursor() -> None:
+                    nonlocal private_cursor_matched
+                    private_cursor_matched = True
+
                 position = await asyncio.to_thread(
                     cursor_store.resolve_session_list_cursor,
                     error.cursor_id,
                     user_id=user_id,
                     query=_private_cursor_query,
                     direction=direction,
+                    on_match=_mark_private_cursor,
                 )
                 if position is None:
+                    if private_cursor_matched:
+                        error.details = {"private_cursor": True}
                     raise
                 private_cursors[position] = error.cursor_id
                 if direction == "after":
@@ -4356,13 +4379,16 @@ def register_core_routes(
         hidden_last = page.last_id if boundary_is_hidden(page.last_id) else None
         first_id, last_id = page.first_id, page.last_id
         if cursor_store is not None and (hidden_first is not None or hidden_last is not None):
-            private_first, private_last = await asyncio.to_thread(
-                cursor_store.save_session_list_cursors,
-                user_id=user_id,
-                query=_cursor_fingerprint(),
-                before=hidden_first,
-                after=hidden_last,
-            )
+
+            def _save_private_cursors() -> tuple[str | None, str | None]:
+                return cursor_store.save_session_list_cursors(
+                    user_id=user_id,
+                    query=_cursor_fingerprint(),
+                    before=hidden_first,
+                    after=hidden_last,
+                )
+
+            private_first, private_last = await asyncio.to_thread(_save_private_cursors)
             first_id = private_first if hidden_first is not None else first_id
             last_id = private_last if hidden_last is not None else last_id
         page_boundary = reads.page_boundary
