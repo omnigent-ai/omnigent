@@ -158,6 +158,7 @@ from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_parked_elicitations,
     _harness_pre_resolved_elicitations,
+    _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
 from omnigent.server.agent_session_scope import require_session_scope
@@ -1181,10 +1182,17 @@ def _signal_terminal_resolved_harness_elicitation(*args: Any, **kwargs: Any) -> 
     return _facade._signal_terminal_resolved_harness_elicitation(*args, **kwargs)
 
 
+# Most argument characters one mirrored result may compare against cached calls or parked
+# prompts, so a session full of large ones can't hold the event loop.
+MIRRORED_MATCH_MAX_ARGUMENTS_LENGTH = 4 * 1024 * 1024
+
+
 def _signal_terminal_resolved_harness_elicitation_impl(
     session_id: str,
     tool_name: str,
     tool_input: dict[str, Any] | None,
+    *,
+    arguments_length: int | None = None,
 ) -> None:
     """
     Resolve the parked prompt a mirrored tool result belongs to,
@@ -1227,6 +1235,10 @@ def _signal_terminal_resolved_harness_elicitation_impl(
     :param tool_name: Tool name the result is for, e.g. ``"Bash"``.
     :param tool_input: Tool input the result is for, e.g.
         ``{"command": "ls"}``, or ``None`` if unavailable.
+    :param arguments_length: The result's call arguments length, e.g. ``1024``. Each
+        parked prompt compared costs this much of
+        ``MIRRORED_MATCH_MAX_ARGUMENTS_LENGTH``; past it, nothing resolves.
+        ``None`` compares without a budget.
     """
     candidates = [
         parked
@@ -1238,11 +1250,23 @@ def _signal_terminal_resolved_harness_elicitation_impl(
     if not candidates:
         return
     mirrored_input = _canonical_tool_input(tool_input)
-    matches = [
-        parked
-        for parked in candidates
-        if _canonical_tool_input(parked.tool_input) == mirrored_input
-    ]
+    matches: list[_ParkedHarnessElicitation] = []
+    compared = 0
+    for parked in candidates:
+        if arguments_length is not None:
+            compared += arguments_length
+            if compared > MIRRORED_MATCH_MAX_ARGUMENTS_LENGTH:
+                _logger.debug(
+                    "Mirrored %s result in %s would compare past the matching budget; "
+                    "leaving its prompts to web verdict/timeout.",
+                    tool_name,
+                    session_id,
+                )
+                return
+        if _canonical_tool_input(parked.tool_input) == mirrored_input:
+            matches.append(parked)
+            if len(matches) > 1:
+                break
     if len(matches) == 1:
         matches[0].resolved_elsewhere.set()
         return

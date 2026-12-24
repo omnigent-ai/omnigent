@@ -3834,9 +3834,9 @@ async def _post_external_conversation_item(
         ``{"call_id": "...", "output": "..."}``.
     :param source_id: Producer-stable dedup key.
     :param response_id: Turn-scoped response id the item belongs to.
-    :returns: The HTTP response from the session event route.
+    :returns: The HTTP response from the session event route, which accepted the item.
     """
-    return await client.post(
+    response = await client.post(
         f"/v1/sessions/{session_id}/events",
         json={
             "type": "external_conversation_item",
@@ -3848,6 +3848,9 @@ async def _post_external_conversation_item(
             },
         },
     )
+    # A rejected mirror would leave a prompt parked without exercising correlation.
+    assert response.status_code < 300, response.text
+    return response
 
 
 async def test_non_gated_tool_output_does_not_resolve_pending_elicitation(

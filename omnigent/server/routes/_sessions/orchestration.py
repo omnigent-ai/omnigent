@@ -341,6 +341,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
 # primitives) live in _sessions.helpers.
 from omnigent.server.routes._sessions.helpers import (
     _PER_PROMPT_ELICITATION_ID_RE,
+    MIRRORED_MATCH_MAX_ARGUMENTS_LENGTH,
     SessionLiveness,
     _antigravity_subagent_labels_from_body,
     _antigravity_subagent_title,
@@ -5699,13 +5700,11 @@ def _resolve_parked_prompt_for_mirrored_result(session_id: str, call_id: str) ->
     if _has_unanswered_twin(session_id, identity):
         return
     _signal_terminal_resolved_harness_elicitation(
-        session_id, identity.tool_name, identity.tool_input
+        session_id,
+        identity.tool_name,
+        identity.tool_input,
+        arguments_length=identity.arguments_length,
     )
-
-
-# Most argument characters the twin check compares for one result, so a session full
-# of large unanswered calls can't hold the event loop; past it, the result settles nothing.
-_TWIN_CHECK_MAX_ARGUMENTS_LENGTH = 4 * 1024 * 1024
 
 
 def _has_unanswered_twin(session_id: str, identity: _MirroredToolCall) -> bool:
@@ -5715,7 +5714,7 @@ def _has_unanswered_twin(session_id: str, identity: _MirroredToolCall) -> bool:
     :param session_id: Session the result was mirrored into, e.g. ``"conv_abc123"``.
     :param identity: The answered call's tool identity.
     :returns: ``True`` when a twin exists, or when checking would compare more than
-        ``_TWIN_CHECK_MAX_ARGUMENTS_LENGTH`` characters, so the caller settles nothing.
+        ``MIRRORED_MATCH_MAX_ARGUMENTS_LENGTH`` characters, so the caller settles nothing.
     """
     compared = 0
     for other in _recent_mirrored_tool_calls.values():
@@ -5727,7 +5726,7 @@ def _has_unanswered_twin(session_id: str, identity: _MirroredToolCall) -> bool:
         ):
             continue
         compared += min(other.arguments_length, identity.arguments_length)
-        if compared > _TWIN_CHECK_MAX_ARGUMENTS_LENGTH:
+        if compared > MIRRORED_MATCH_MAX_ARGUMENTS_LENGTH:
             return True
         if other.tool_input == identity.tool_input:
             return True

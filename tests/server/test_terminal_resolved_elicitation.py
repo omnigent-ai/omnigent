@@ -523,3 +523,35 @@ def test_twin_check_over_its_comparison_budget_settles_nothing(
     )
 
     assert parked.resolved_elsewhere.is_set() is settles
+
+
+@pytest.mark.parametrize(
+    ("other_prompts", "settles"),
+    [pytest.param(12, True, id="within-budget"), pytest.param(13, False, id="over-budget")],
+)
+def test_parked_prompt_matching_over_its_comparison_budget_settles_nothing(
+    other_prompts: int, settles: bool
+) -> None:
+    """
+    Large parked prompts with no mirrored calls yet still cost a full compare each.
+
+    Past the budget the result clears nothing, leaving every prompt pending.
+    """
+    # Each input's arguments are 300,000 characters: 13 compares fit the 4 MiB budget, 14 don't.
+    body = "x" * (300_000 - len('{"content":""}') - 1)
+    answered = {"content": body + "z"}
+    parked = _park("e_large", "Write", answered)
+    others = [
+        _park(f"e_other_{index}", "Write", {"content": body + chr(ord("a") + index)})
+        for index in range(other_prompts)
+    ]
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_item("toolu_answered", "Write", answered)
+    )
+
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_output_item("toolu_answered")
+    )
+
+    assert parked.resolved_elsewhere.is_set() is settles
+    assert not any(other.resolved_elsewhere.is_set() for other in others)
