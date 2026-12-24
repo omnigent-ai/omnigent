@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
+import asyncio
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
@@ -12,10 +13,19 @@ from cachetools import LRUCache
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.errors import ErrorCode, OmnigentError
 
-# Both descendant and runner-sharing consumers fit in one fresh request budget.
+# Collection caps apply independently to descendants and runner sharers.
 CLEANUP_WALK_MEMBER_CAP = 16
 CLEANUP_WALK_PAYLOAD_BYTES = 16 * 1024
 CLEANUP_CONSUMER_STATEMENTS_PER_MEMBER = 24
+# All member teardowns in a request draw from this one allowance.
+CLEANUP_TEARDOWN_KEYS = 2048
+CLEANUP_TEARDOWN_STATEMENTS = 2048
+CLEANUP_MEMBER_TEARDOWN_KEYS = 1317
+CLEANUP_MEMBER_TEARDOWN_STATEMENTS = 1936
+
+# Admission reserves a whole member before mutation; one must fit a fresh request.
+assert CLEANUP_MEMBER_TEARDOWN_KEYS <= CLEANUP_TEARDOWN_KEYS
+assert CLEANUP_MEMBER_TEARDOWN_STATEMENTS <= CLEANUP_TEARDOWN_STATEMENTS
 
 
 class CleanupCollectionTooLarge(OmnigentError):
@@ -40,12 +50,20 @@ class CleanupPending(Exception):
 
 
 @dataclass
+class CleanupTeardownAllowance:
+    keys_left: int = CLEANUP_TEARDOWN_KEYS
+    statements_left: int = CLEANUP_TEARDOWN_STATEMENTS
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+@dataclass
 class CleanupBudget:
     keys_left: int = 500
     statements_left: int = 1024
     progressed: bool = False
     descendant_snapshots: dict[str, DescendantWalk] = field(default_factory=dict)
     runner_snapshots: dict[str, RunnerStatusWalk] = field(default_factory=dict)
+    teardown_allowance: CleanupTeardownAllowance = field(default_factory=CleanupTeardownAllowance)
 
     def reserve_consumer(self, count: int) -> None:
         statements = count * CLEANUP_CONSUMER_STATEMENTS_PER_MEMBER
@@ -112,8 +130,9 @@ def current_cleanup_budget() -> CleanupBudget | None:
 
 
 @contextmanager
-def cleanup_walk_scope() -> Iterator[CleanupBudget]:
-    budget = CleanupBudget()
+def cleanup_walk_scope(*, budget: CleanupBudget | None = None) -> Iterator[CleanupBudget]:
+    if budget is None:
+        budget = CleanupBudget()
     token = _cleanup_budget.set(budget)
     try:
         yield budget
@@ -126,3 +145,34 @@ def cleanup_walk_scope() -> Iterator[CleanupBudget]:
             if walk.complete and runner_status_walks.get(key) is walk:
                 runner_status_walks.pop(key, None)
         _cleanup_budget.reset(token)
+
+
+@asynccontextmanager
+async def cleanup_teardown_scope() -> AsyncIterator[CleanupBudget]:
+    parent = current_cleanup_budget()
+    assert parent is not None
+    allowance = parent.teardown_allowance
+    async with allowance.lock:
+        if (
+            allowance.keys_left < CLEANUP_MEMBER_TEARDOWN_KEYS
+            or allowance.statements_left < CLEANUP_MEMBER_TEARDOWN_STATEMENTS
+        ):
+            raise CleanupPending
+        allowance.keys_left -= CLEANUP_MEMBER_TEARDOWN_KEYS
+        allowance.statements_left -= CLEANUP_MEMBER_TEARDOWN_STATEMENTS
+        member = CleanupBudget(
+            keys_left=CLEANUP_MEMBER_TEARDOWN_KEYS,
+            statements_left=CLEANUP_MEMBER_TEARDOWN_STATEMENTS,
+            teardown_allowance=allowance,
+        )
+        completed = False
+        with cleanup_walk_scope(budget=member):
+            try:
+                yield member
+                completed = True
+            finally:
+                parent.progressed = parent.progressed or member.progressed
+                # Failed teardown may outlive its waiter; keep its reservation charged.
+                if completed:
+                    allowance.keys_left += member.keys_left
+                    allowance.statements_left += member.statements_left

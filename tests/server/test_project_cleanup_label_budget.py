@@ -168,9 +168,15 @@ async def test_cleanup_does_not_archive_a_session_moved_before_write(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("race", ["spawn", "pause", "overflow", "reserve"])
+@pytest.mark.parametrize(
+    "race", ["spawn", "pause", "overflow", "reserve", "combined", "two_members"]
+)
 async def test_cleanup_rechecks_descendants_after_archive_write(
-    runtime_init: None, db_uri: str, tmp_path: Path, race: str
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    race: str,
 ) -> None:
     import httpx
 
@@ -191,6 +197,7 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
     store = SqlAlchemyConversationStore(db_uri)
     engine = get_or_create_engine(db_uri)
     root = ""
+    roots: list[str] = []
     children: list[str] = []
     stopped: list[str] = []
     injected = False
@@ -200,7 +207,8 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
             assert request.url.path.endswith("/events")
             stopped.append(request.url.path.split("/")[3])
         else:
-            assert request.method == "DELETE" and request.url.path == f"/v1/sessions/{root}"
+            assert request.method == "DELETE"
+            assert request.url.path in {f"/v1/sessions/{member_id}" for member_id in roots}
         return httpx.Response(200)
 
     def race_archive(_conn, _cursor, statement, _params, _ctx, _many):
@@ -246,6 +254,91 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
         ):
             root, project = await _seed(db_uri, client, opted_in=True, level=None)
             set_runner_client(runner_client)
+            roots.append(root)
+            if race in {"combined", "two_members"}:
+                import json
+                from types import SimpleNamespace
+
+                if race == "two_members":
+                    second = store.create_conversation(
+                        agent_id=AGENT_ID, project_id=project, conversation_id="f" * 32
+                    )
+                    assert root < second.id
+                    roots.append(second.id)
+                host_id = "a" * 32
+                runner_ids = [letter * 32 for letter in "bc"[: len(roots)]]
+                sharers: list[str] = []
+                for group_index, (member_id, runner_id) in enumerate(
+                    zip(roots, runner_ids, strict=True)
+                ):
+                    store.set_host_id(member_id, host_id, workspace="/tmp/demo")
+                    store.set_runner_id(member_id, runner_id)
+                    parent_id = member_id
+                    for index in range(CLEANUP_WALK_MEMBER_CAP):
+                        child = store.create_conversation(
+                            agent_id=AGENT_ID,
+                            parent_conversation_id=parent_id,
+                            runner_id=f"{group_index * CLEANUP_WALK_MEMBER_CAP + index + 1:032x}",
+                        )
+                        store.set_host_id(child.id, host_id, workspace="/tmp/demo")
+                        children.append(child.id)
+                        common._session_status_cache[child.id] = "running"
+                        parent_id = child.id
+                    group_sharers = [
+                        store.create_conversation(agent_id=AGENT_ID, runner_id=runner_id).id
+                        for _ in range(CLEANUP_WALK_MEMBER_CAP - 1)
+                    ]
+                    sharers.extend(group_sharers)
+                    for session_id in [member_id, *group_sharers]:
+                        store.set_session_live_status(session_id, "running")
+                    common._session_status_cache[member_id] = "running"
+                connection = SimpleNamespace(pending_stops={})
+                host_stops = []
+
+                def acknowledge_stop(conn, text):
+                    frame = json.loads(text)
+                    assert frame["kind"] == "host.stop_runner"
+                    assert frame["runner_id"] in runner_ids and frame["stop_evidence"] is True
+                    host_stops.append(frame)
+                    conn.pending_stops[frame["request_id"]].set_result(
+                        {"status": "stopped", "exit_confirmed": True}
+                    )
+
+                monkeypatch.setattr(
+                    app.state.host_registry,
+                    "get",
+                    lambda candidate: connection if candidate == host_id else None,
+                )
+                monkeypatch.setattr(app.state.host_registry, "send_text", acknowledge_stop)
+                url = f"/v1/projects/{project}/sessions:cleanup"
+                if race == "two_members":
+                    response = await client.post(url, headers=AS_ALICE)
+                    assert response.status_code == 200 and response.json()["remaining"], (
+                        response.text
+                    )
+                    assert response.json()["progressed"] is True
+                    assert response.json()["remaining_members"] == 1
+                    first, pending = (store.get_conversation(member_id) for member_id in roots)
+                    assert first.archived and first.project_id is None
+                    assert not pending.archived and pending.project_id == project
+                    assert len(host_stops) == 1
+                    assert set(stopped) == {root, *children[:CLEANUP_WALK_MEMBER_CAP]}
+                for _ in range(3 if race == "combined" else 1):
+                    response = await client.post(url, headers=AS_ALICE)
+                    assert response.status_code == 200 and not response.json()["remaining"], (
+                        response.text
+                    )
+                assert len(host_stops) == len(roots)
+                assert set(stopped) == {*roots, *children}
+                for member_id in roots:
+                    member = store.get_conversation(member_id)
+                    assert member.archived and member.project_id is None
+                for session_id in [*children, *sharers]:
+                    member = store.get_conversation(session_id)
+                    assert member is not None and not member.archived and member.project_id is None
+                deleted = await client.delete(f"/v1/projects/{project}", headers=AS_ALICE)
+                assert deleted.status_code == 200, deleted.text
+                return
             sa.event.listen(engine, "before_cursor_execute", race_archive)
             try:
                 response = await client.post(
@@ -261,6 +354,7 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
                 assert stopped == [root]
             elif race in {"pause", "reserve"}:
                 assert response.status_code == 200 and response.json()["remaining"], response.text
+                assert response.json()["progressed"] is True
                 assert current.archived is (race == "pause")
                 assert current.project_id == project and not stopped
                 if race == "pause":
@@ -283,7 +377,8 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
                 assert store.get_conversation(root).project_id is None
     finally:
         set_runner_client(previous_client)
-        common._session_status_cache.pop(root, None)
+        for member_id in roots:
+            common._session_status_cache.pop(member_id, None)
         for child_id in children:
             common._session_status_cache.pop(child_id, None)
         app.state.factory.close()
@@ -821,7 +916,10 @@ async def test_cleanup_recovers_exact_session_stop_status(
     from omnigent.host.session_stop_tracking import SessionStopTracking
     from omnigent.process_logging import process_log_dir
     from omnigent.runner.lifetime_lock import runner_lifetime_lock_path
-    from omnigent.server.project_cleanup_walks import current_cleanup_budget
+    from omnigent.server.project_cleanup_walks import (
+        CLEANUP_MEMBER_TEARDOWN_KEYS,
+        current_cleanup_budget,
+    )
     from omnigent.server.project_session_cleanup import _STOP_RECEIPT_LABEL, _stop_receipt_value
     from omnigent.server.routes import _host_launch
     from omnigent.server.routes._sessions import helpers
@@ -919,7 +1017,8 @@ async def test_cleanup_recovers_exact_session_stop_status(
         frame = decode_host_frame(text)
         if isinstance(frame, HostSessionStopStatusFrame):
             budget = current_cleanup_budget()
-            assert budget is not None and budget.keys_left < 500
+            key_limit = CLEANUP_MEMBER_TEARDOWN_KEYS if "host.stop_runner" in sent else 500
+            assert budget is not None and budget.keys_left < key_limit
             if state == "timeout" and not recovered:
                 return
             replies.add(asyncio.create_task(answer_status(conn, frame)))
