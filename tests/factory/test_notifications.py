@@ -190,6 +190,9 @@ class _Board:
             self.sent,
             elect_scanner=lambda: True,
             batch_writes_enabled=lambda: self.flags.enabled(Feature.FACTORY_DIGEST_WRITES),
+            agent_role_mentions_enabled=lambda: self.flags.enabled(
+                Feature.FACTORY_AGENT_ROLE_MENTIONS
+            ),
         )
 
     def _enabled(self, owner: str | None) -> bool:
@@ -2627,6 +2630,11 @@ _WORKER = "the ticket's worker"
         ("worker", "CI is green at abc1234.", None),
         ("worker", "Pushed 4f9c2ab with the fix.", ("reviewer", _WORKER, _RE_REVIEW)),
         ("worker", "@Reviewer the log is attached.", ("reviewer", _WORKER, _RE_REVIEW)),
+        (
+            "worker",
+            "@Reliability Reviewer the log is attached.",
+            ("reliability", _WORKER, _RE_REVIEW),
+        ),
         ("preview", "Pushed 9d8e7f6 with the fix.", ("reviewer", _WORKER, _RE_REVIEW)),
         (
             "reviewer",
@@ -2646,6 +2654,7 @@ _WORKER = "the ticket's worker"
         "status",
         "new-head-past-gate-ok",
         "mention",
+        "second-listed-reviewer",
         "preview-engineer",
         "mention-of-worker",
         "co-reviewer",
@@ -2709,6 +2718,121 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
     assert f", {role_name}, commented on ticket" in relay.text
     reply = "" if then == _INFO else " Reply with omnigent_factory__ticket_comment."
     assert relay.text.split("TICKET_COMMENT>>>\n\n", 1)[1] == then + reply
+
+
+@pytest.mark.parametrize(
+    ("text", "availability", "expected"),
+    [
+        ("@Reviewer and @Reliability Reviewer", "live", ["Reviewer", "Reliability Reviewer"]),
+        ("@Reliability Reviewer", "offline", ["Reviewer"]),
+        ("@Reliability Reviewer", "refused", ["Reviewer"]),
+        ("@Reliability Reviewer pushed 4f9c2ab", "disabled", ["Reviewer"]),
+        ("@Reliability Reviewer", "disabled", []),
+        (
+            "@Engineer @QA @qa @Design @Docs @Reliability Reviewer",
+            "live",
+            ["QA", "Design", "Docs"],
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_worker_mentions_in_review(
+    board: _Board, text: str, availability: str, expected: list[str]
+) -> None:
+    """Explicit gates share a bounded tier and only fall back when none accepts."""
+    project = board.project()
+    roles = {
+        name: board.role(project, name)
+        for name in ("Engineer", "Reviewer", "QA", "Design", "Docs")
+    }
+    gate = board.role(project, "Reliability Reviewer", running=availability != "offline")
+    roles[gate.name] = gate
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes=reviewer_settings([roles["Reviewer"].id, gate.id])
+    )
+    author = roles["Engineer"].active_session_id
+    assert author is not None
+    ticket = board.ticket(project, author)
+    tickets.update_ticket(board.factory, board.person(project), ticket, stage_id="review")
+    await board.worker.run_pass()
+    board.sent.turns.clear()
+    if availability == "refused":
+        assert gate.active_session_id is not None
+        board.sent.refused.add(gate.active_session_id)
+    if availability == "disabled":
+        board.flags = resolve_feature_flags(
+            {FEATURES_ENV_VAR: "factory,-factory_agent_role_mentions"}
+        )
+    board.comment(project, ticket, text, by=author)
+    await board.worker.run_pass()
+    assert board.sent.to() == [roles[name].active_session_id for name in expected]
+    assert board.states(project, ticket) == [
+        NOTIFICATION_QUEUED if expected else NOTIFICATION_SKIPPED
+    ]
+
+
+@pytest.mark.asyncio
+async def test_agent_mentions_outside_review(board: _Board) -> None:
+    """Refused mentions retain the original skip or router escalation."""
+    project = board.project()
+    board.lead(project)
+    author = board.role(project, "Engineer").active_session_id
+    target = board.role(project, "Tester").active_session_id
+    assert author is not None and target is not None
+    ticket = board.ticket(project, author)
+    text = "@Engineer @Tester check the logs."
+    board.comment(project, ticket, text, by=author)
+    await board.worker.run_pass()
+    assert board.sent.to() == [target]
+    assert MENTIONED in board.sent.turns[0].text and author in board.sent.turns[0].text
+    board.sent.refused.add(target)
+    board.comment(project, ticket, text, by=author)
+    board.comment(project, ticket, "@Lead @Tester check the logs.", by=author)
+    await board.worker.run_pass()
+    board.sent.refused.clear()
+    board.flags = resolve_feature_flags({FEATURES_ENV_VAR: "factory,-factory_agent_role_mentions"})
+    board.comment(project, ticket, text, by=author)
+    await board.worker.run_pass()
+    assert board.sent.to() == [target]
+    assert board.states(project, ticket) == [
+        NOTIFICATION_QUEUED,
+        NOTIFICATION_SKIPPED,
+        NOTIFICATION_DIGEST_PENDING,
+        NOTIFICATION_SKIPPED,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_agent_mentions_share_review_relay_limit(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fan-out charges one accepted comment against the same budget across stage changes."""
+    monkeypatch.setattr(notifications, "RELAY_LIMIT", 2)
+    project = board.project()
+    author = board.session(project)
+    reviewer = board.role(project, "Reviewer")
+    tester = board.role(project, "Tester")
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+    )
+    ticket = board.ticket(project, author)
+    board.comment(project, ticket, "@Tester @Reviewer please check.", by=author)
+    await board.worker.run_pass()
+    assert board.sent.to() == [tester.active_session_id, reviewer.active_session_id]
+    tickets.update_ticket(board.factory, board.person(project), ticket, stage_id="review")
+    await board.worker.run_pass()
+    board.sent.turns.clear()
+    board.comment(project, ticket, "@Tester please check.", by=author)
+    board.comment(project, ticket, "New head 4f9c2ab.", by=author)
+    board.comment(project, ticket, "@Tester check again.", by=author)
+    await board.worker.run_pass()
+    assert board.sent.to() == [tester.active_session_id]
+    assert board.states(project, ticket) == [
+        NOTIFICATION_QUEUED,
+        NOTIFICATION_QUEUED,
+        NOTIFICATION_SKIPPED,
+        NOTIFICATION_SKIPPED,
+    ]
 
 
 @pytest.mark.parametrize(

@@ -3312,6 +3312,10 @@ def create_app(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                 "factory_digest_writes",
             ),
+            agent_role_mentions_enabled=lambda: deployment_gate_enabled(
+                lambda: app.state.feature_flags.enabled(Feature.FACTORY_AGENT_ROLE_MENTIONS),
+                "factory_agent_role_mentions",
+            ),
             # Merge checks read GitHub as the project owner's connected account.
             github_credential=lambda user_id: github_pr_status.viewer_credential(
                 app.state, user_id
@@ -4226,6 +4230,10 @@ def create_app(
             batch_writes_enabled=lambda: deployment_gate_enabled(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                 "factory_digest_writes",
+            ),
+            agent_role_mentions_enabled=lambda: deployment_gate_enabled(
+                lambda: app.state.feature_flags.enabled(Feature.FACTORY_AGENT_ROLE_MENTIONS),
+                "factory_agent_role_mentions",
             ),
             background_enabled=lambda: deployment_gate_enabled(
                 app.state.factory_background_gate, "factory_background_gate"

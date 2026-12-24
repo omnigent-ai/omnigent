@@ -9,7 +9,7 @@ events in pages across workspaces and settles each one:
   once the first one, the Reviewer, can take it. While the ticket is there, an agent's
   comment passes between the Reviewer and the worker. The Reviewer's comments don't go to
   the other reviewers. Their comments are relayed to the worker, not to the first Reviewer.
-- Anything else waits for the router's digest (``DIGEST_PENDING``).
+- Agents can address roles directly, ahead of the usual review relay or router digest.
 
 Each project's events are read in their workspace and as the project's owner, and only
 while Factory is on for that owner and the project has turned it on. Each turn acts as
@@ -238,9 +238,11 @@ def _delivery_deadline() -> float:
     return DELIVERY_TIMEOUT_SECONDS if deadline is None else deadline
 
 
-#: Most comments relayed on one ticket in review per window, so two agents can't loop.
+#: Most comments relayed on one ticket per window, so two agents can't loop.
 RELAY_LIMIT = 30
 RELAY_WINDOW_SECONDS = 3600.0
+# Allow a few specialist gates without letting one relay wake the whole project.
+AGENT_MENTION_LIMIT = 3
 _RECENT_COMMENTS = 20
 # Linked candidates examined for one event per pass; cursors are bounded per worker.
 CANDIDATES_PER_PASS = 100
@@ -354,6 +356,7 @@ class _Plan:
     # A listed recipient has no session yet, so the event stays pending after its tier.
     hold: bool = False
     router_id: str | None = None
+    on_refusal: int | None = None
 
 
 def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
@@ -503,6 +506,7 @@ class FactoryNotifications:
     :param default_owner_scope: Scope for request pushes when no owner hook is supplied.
     :param owned_projects: Resolve ownership once per distinct project each tick.
     :param batch_writes_enabled: Whether compatible readers permit new digest reservations.
+    :param agent_role_mentions_enabled: Whether agents can address project roles directly.
     :param interval_scale: Multiplies the loop's waits between passes (``POLL_SECONDS``,
         ``DIGEST_POLL_SECONDS`` and ``LEASE_POLL_SECONDS`` together), read once per tick.
         A negative value turns delivery off: the loop runs no passes, writes no lease, and
@@ -539,6 +543,7 @@ class FactoryNotifications:
         board_scan_delivery: BoardScanDelivery | None = None,
         elect_scanner: Callable[[], bool] = lambda: False,
         batch_writes_enabled: Callable[[], bool] = lambda: False,
+        agent_role_mentions_enabled: Callable[[], bool] = lambda: True,
         github_credential: Callable[[str | None], Awaitable[tuple[str, str | None]]] | None = None,
         interval_scale: Callable[[], float] | None = None,
         scan_interval: Callable[[], float] | None = None,
@@ -565,6 +570,7 @@ class FactoryNotifications:
         self._election_at = 0.0
         self._legacy_polling = False
         self._batch_writes_enabled = batch_writes_enabled
+        self._agent_role_mentions_enabled = agent_role_mentions_enabled
         self._interval_scale = interval_scale
         # The scale read at the start of this tick; 1.0 until the first read, None when off.
         self._scale: float | None = 1.0
@@ -2098,6 +2104,8 @@ class FactoryNotifications:
         )
         if any(done.values()) and not plan.hold:
             return event, NOTIFICATION_QUEUED
+        if plan.on_refusal is not None:
+            return event, plan.on_refusal
         return None
 
     def _route_deliveries(
@@ -2351,31 +2359,77 @@ class FactoryNotifications:
             return self._person_comment(project, ticket, event)
         load_roles = load_roles or self._pass_roles_for(project)
         plan = self._review(project, ticket, event, load_roles)
-        if (
-            isinstance(plan, int)
-            and plan == NOTIFICATION_DIGEST_PENDING
-            and self._routine_agent_event(project, event, load_roles)
-        ):
-            return NOTIFICATION_SKIPPED
-        return plan
-
-    def _routine_agent_event(
-        self, project: Project, event: TicketEvent, load_roles: _HopRoles
-    ) -> bool:
-        """Whether an agent's *event* is routine, including review's next check stage.
-
-        Needs-human additions and removals, final updates, mentions of the router, assignee
-        changes and other moves past review still wake the router, as does anything this
-        doesn't recognize.
-        """
+        if isinstance(plan, _Plan):
+            return plan
         if not _agent_authored(event):
-            return False
-        payload = event.payload
+            return NOTIFICATION_DIGEST_PENDING
         if event.kind == "comment":
-            escalates = payload.get("final") is True or payload.get("ask")
-            if escalates or payload.get("cleared_needs_human"):
-                return False
-            return not self._mentions_router(project, event, load_roles)
+            return self._agent_comment(
+                project, ticket, event, load_roles, outside_review=plan is None
+            )
+        if self._routine_agent_update(project, event):
+            return NOTIFICATION_SKIPPED
+        return NOTIFICATION_DIGEST_PENDING
+
+    def _agent_comment(
+        self,
+        project: Project,
+        ticket: Ticket,
+        event: TicketEvent,
+        load_roles: _HopRoles,
+        *,
+        outside_review: bool,
+    ) -> _Plan | int:
+        payload = event.payload
+        text = str(payload.get("text") or "")
+        escalates = (
+            payload.get("final") is True
+            or payload.get("ask")
+            or payload.get("cleared_needs_human")
+        )
+        fallback = NOTIFICATION_DIGEST_PENDING if escalates else NOTIFICATION_SKIPPED
+        if "@" not in text:
+            return fallback
+        route_mentions = outside_review and self._agent_role_mentions_enabled()
+        if escalates and not route_mentions:
+            return fallback
+        roles = load_roles()
+        router_id = effective_router(factory_settings(project.config), list(roles))
+        mentions = mentioned_roles(text, {role.id: role.name for role in roles.values()})
+        if router_id in mentions:
+            fallback = NOTIFICATION_DIGEST_PENDING
+        if not route_mentions:
+            return fallback
+        targets = self._mention_targets(roles, mentions, event, exclude=router_id)
+        if not targets or not self._relay_allowed(event):
+            return fallback
+        sessions = self._role_sessions(project, targets, load_roles)
+        if not sessions:
+            return fallback
+        turn = comment_turn(ticket, f"Session `{event.actor.session_id}`", text, MENTIONED)
+        return _Plan(
+            [[_Delivery(session, turn) for session in sessions.values()]],
+            relay=True,
+            on_refusal=fallback,
+        )
+
+    @staticmethod
+    def _mention_targets(
+        roles: Mapping[str, ProjectIdentity],
+        mentions: Sequence[str],
+        event: TicketEvent,
+        *,
+        exclude: str | None = None,
+    ) -> list[str]:
+        return [
+            role_id
+            for role_id in mentions
+            if role_id != exclude and roles[role_id].active_session_id != event.actor.session_id
+        ][:AGENT_MENTION_LIMIT]
+
+    def _routine_agent_update(self, project: Project, event: TicketEvent) -> bool:
+        """Whether an agent's update is routine, including review's next check stage."""
+        payload = event.payload
         changes = payload.get("changes")
         if event.kind != "updated" or not isinstance(changes, dict):
             return False
@@ -2389,16 +2443,6 @@ class FactoryNotifications:
                 payload.get("previous_stage"),
             )
         return True
-
-    def _mentions_router(
-        self, project: Project, event: TicketEvent, load_roles: _HopRoles
-    ) -> bool:
-        text = str(event.payload.get("text") or "")
-        if "@" not in text:
-            return False
-        roles = load_roles()
-        router_id = effective_router(factory_settings(project.config), list(roles))
-        return router_id in mentioned_roles(text, {role.id: role.name for role in roles.values()})
 
     def _roles(self, project: Project) -> dict[str, ProjectIdentity]:
         retired = retired_identities(factory_settings(project.config))
@@ -2782,19 +2826,18 @@ class FactoryNotifications:
 
     def _review(
         self, project: Project, ticket: Ticket, event: TicketEvent, load_roles: _HopRoles
-    ) -> _Plan | int:
-        """Hand a ticket moving into review to each listed reviewer, or pass an agent's
-        comment on it between the first reviewer and the worker."""
+    ) -> _Plan | int | None:
+        """Return None outside review, or a review handoff, relay or digest decision."""
         settings = factory_settings(project.config)
         stage = review_stage(settings, project_stages(settings))
         reviewer_ids = reviewer_identities(settings)
         if stage is None or not reviewer_ids:
-            return NOTIFICATION_DIGEST_PENDING
+            return None
         changes = event.payload.get("changes")
         moved_to = changes.get("stage_id") if isinstance(changes, dict) else None
         moved_in = event.kind == "updated" and moved_to == stage.id
         if not moved_in and (event.kind != "comment" or ticket.stage_id != stage.id):
-            return NOTIFICATION_DIGEST_PENDING
+            return None
         author = event.actor.session_id
         if moved_in:
             identity = None
@@ -2809,7 +2852,7 @@ class FactoryNotifications:
                 return _Plan([[]], automatic="ticket_update")
             # Once the ticket has left review, only the first reviewer gets the move.
             extras = reviewer_ids[1:] if ticket.stage_id == stage.id else []
-            others = self._reviewer_sessions(project, extras, load_roles) if extras else {}
+            others = self._role_sessions(project, extras, load_roles) if extras else {}
             deliveries = [
                 _Delivery(session, review_turn(ticket, stage.name))
                 for session in (first, *others.values())
@@ -2828,7 +2871,7 @@ class FactoryNotifications:
         reviewer = self._role_session(project, roles.get(reviewer_ids[0]))
         # The other listed reviewers' comments go to the worker as the Reviewer's do, never
         # to the first reviewer.
-        also_reviewing = self._reviewer_sessions(project, reviewer_ids[1:], load_roles)
+        also_reviewing = self._role_sessions(project, reviewer_ids[1:], load_roles)
         text = str(event.payload.get("text") or "")
         names = {role.id: role.name for role in roles.values()}
         router_id = effective_router(settings, list(roles))
@@ -2836,6 +2879,12 @@ class FactoryNotifications:
             reviewer is not None and author == reviewer.id
         )
         if not from_reviewer:
+            mentions = mentioned_roles(text, names)
+            targets = (
+                self._mention_targets(roles, mentions, event)
+                if mentions and _agent_authored(event) and self._agent_role_mentions_enabled()
+                else []
+            )
             kind = _relay_author(roles, author, router_id)
             signed = label_values(ticket.labels)
             reviewed = [signed.get(key, "") for key in _REVIEWED_LABELS]
@@ -2843,7 +2892,7 @@ class FactoryNotifications:
                 text,
                 author=kind,
                 reviewed=reviewed,
-                mentioned=reviewer_ids[0] in mentioned_roles(text, names),
+                mentioned=bool(targets) or reviewer_ids[0] in mentions,
             )
             # A worker's or another reviewer's status in review waits for a new head or an
             # ask to wake the Reviewer.
@@ -2851,7 +2900,13 @@ class FactoryNotifications:
             if informational or not self._relay_allowed(event):
                 return NOTIFICATION_DIGEST_PENDING
             turn = relay_turn(ticket, author, text, author=kind, ask=ask)
-            return _Plan([[_Delivery(reviewer, turn)]] if reviewer is not None else [], relay=True)
+            sessions = self._role_sessions(project, targets, load_roles)
+            tiers = (
+                [[_Delivery(session, turn) for session in sessions.values()]] if sessions else []
+            )
+            if reviewer is not None and reviewer.id not in sessions:
+                tiers.append([_Delivery(reviewer, turn)])
+            return _Plan(tiers, relay=True)
         if not self._relay_allowed(event):
             return NOTIFICATION_DIGEST_PENDING
         comments = self._runtime.tickets.recent_events(
@@ -2885,11 +2940,10 @@ class FactoryNotifications:
         )
         return _Plan(tiers, relay=True)
 
-    def _reviewer_sessions(
+    def _role_sessions(
         self, project: Project, identity_ids: Sequence[str], load_roles: _HopRoles
     ) -> dict[str, Conversation]:
-        """The live sessions of the listed reviewers *identity_ids*, by id and in order.
-        Nothing is read when there are none, as in a project with a single reviewer."""
+        """Live role sessions keyed by session id, in the order the roles were named."""
         if not identity_ids:
             return {}
         roles = load_roles()

@@ -104,6 +104,7 @@ class Feature(StrEnum):
     PULL_REQUEST_METADATA_SDK = "pull_request_metadata_sdk"
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
+    FACTORY_AGENT_ROLE_MENTIONS = "factory_agent_role_mentions"
     FACTORY_OUTBOX_ELECTION = "factory_outbox_election"
     FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
     FACTORY_TICKET_ACTIVITY_FORWARD = "factory_ticket_activity_forward"
@@ -775,6 +776,14 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
             "Reserve ticket digests by default when Factory is enabled. Opt out while any "
             "reader sharing the database predates the compatible reader floor"
         ),
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+        follows=Feature.FACTORY,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_AGENT_ROLE_MENTIONS,
+        description="Relay ticket comments from agents to the project roles they mention",
         owner="server",
         review_by_release="0.30.0",
         frontend_visible=False,
