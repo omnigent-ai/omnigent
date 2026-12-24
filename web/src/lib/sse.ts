@@ -362,12 +362,6 @@ function parseUsageByModel(raw: unknown): Record<string, ModelUsage> | undefined
  * `response.completed`. Normalize by extracting and lowercasing the
  * enum value.
  */
-export function parseStreamReady(data: Record<string, unknown>): SessionStreamReady | null {
-  const { epoch, session_seq: sessionSeq, resumed } = data;
-  if (typeof epoch !== "string" || typeof sessionSeq !== "number") return null;
-  return { epoch, sessionSeq, resumed: resumed === true };
-}
-
 function normalizeEventType(eventType: string): string {
   if (eventType.includes(".TaskStatus.")) {
     const parts = eventType.split(".");
@@ -375,6 +369,13 @@ function normalizeEventType(eventType: string): string {
     return `response.${status}`;
   }
   return eventType;
+}
+
+export function parseStreamReady(data: Record<string, unknown>): SessionStreamReady | null {
+  const { epoch, session_seq: sessionSeq, resumed } = data;
+  if (typeof epoch !== "string" || typeof sessionSeq !== "number" || !Number.isFinite(sessionSeq))
+    return null;
+  return { epoch, sessionSeq, resumed: resumed === true };
 }
 
 const BACKGROUND_TASK_KEYS = ["id", "type", "status", "description", "command"] as const;
