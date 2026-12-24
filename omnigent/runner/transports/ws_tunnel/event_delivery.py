@@ -301,20 +301,61 @@ class TunnelEventClient(httpx.AsyncClient):
         # Child-history callers inspect each item_id in the HTTP batch
         # acknowledgement; even a one-entry array needs a list response.
         session_id = unquote(match.group(1))
-        if (
-            (
-                isinstance(value, list)
-                and any(event.get("type") == "external_conversation_item" for event in events)
+        if isinstance(value, list) and any(
+            event.get("type") == "external_conversation_item" for event in events
+        ):
+            return await super().post(*args, **kwargs)
+        delivered = await self._submit(url, session_id, events)
+        if delivered is None:
+            return await super().post(*args, **kwargs)
+        return delivered[1]
+
+    async def post_events(
+        self, url: str, session_id: str, events: list[dict[str, Any]]
+    ) -> tuple[int, httpx.Response]:
+        """Deliver ordered source-keyed events, as many per tunnel batch as fit.
+
+        :param url: The session events route.
+        :param session_id: Session the events belong to.
+        :param events: Non-empty ordered events.
+        :returns: How many leading events were applied, and the response that ended delivery.
+        """
+        applied = 0
+        while True:
+            end = applied + 1
+            frame_bytes = len(
+                encode_frame(EventBatchFrame("0" * 32, session_id, events[applied:end]))
             )
-            or len(events) > _MAX_EVENTS
+            while end < len(events) and end - applied < _MAX_EVENTS:
+                frame_bytes += len(json.dumps(events[end])) + 2
+                if frame_bytes > _MAX_BATCH_BYTES:
+                    break
+                end += 1
+            chunk = events[applied:end]
+            delivered = await self._submit(url, session_id, chunk) if len(chunk) > 1 else None
+            if delivered is None:
+                post = super().post if len(chunk) > 1 else self.post
+                response = await post(url, json=chunk[0])
+                delivered = (int(response.is_success), response)
+                end = applied + 1
+            count, response = delivered
+            applied += count
+            if applied < end or applied == len(events):
+                return applied, response
+
+    async def _submit(
+        self, url: str | httpx.URL, session_id: str, events: list[dict[str, Any]]
+    ) -> tuple[int, httpx.Response] | None:
+        if (
+            len(events) > _MAX_EVENTS
             # The dispatcher assigns a 32-character UUID; both IDs count toward
             # the server's wire limit, even when the event payload alone fits.
             or len(encode_frame(EventBatchFrame("0" * 32, session_id, events)).encode("utf-8"))
             > _MAX_BATCH_BYTES
         ):
-            return await super().post(*args, **kwargs)
+            return None
         if not await self._event_dispatcher.wait_for_first_ready():
-            return await super().post(*args, **kwargs)
+            return None
         request = self.build_request("POST", url)
         try:
             submit = self._event_dispatcher.submit(session_id, events)
@@ -323,14 +364,16 @@ class TunnelEventClient(httpx.AsyncClient):
             else:
                 ack = await submit
         except TunnelIngestUnsupported:
-            return await super().post(*args, **kwargs)
+            return None
         except (ConnectionClosed, OSError):
             # Preview is best-effort. Final transcript items retain their
             # source cursor and will be retried after the tunnel returns.
             _logger.debug("Native event preview could not reach the server")
-            return await self._synthetic_response(503, request=request)
+            return 0, await self._synthetic_response(503, request=request)
         if ack.applied == len(events):
-            return await self._synthetic_response(202, request=request, json={"queued": False})
+            return ack.applied, await self._synthetic_response(
+                202, request=request, json={"queued": False}
+            )
         if ack.retryable:
             status = 503
         elif ack.error == ErrorCode.FORBIDDEN:
@@ -338,7 +381,7 @@ class TunnelEventClient(httpx.AsyncClient):
             status = 403
         else:
             status = 422
-        return await self._synthetic_response(
+        return ack.applied, await self._synthetic_response(
             status,
             json={"detail": ack.error or "event batch was not accepted"},
             request=request,

@@ -19,6 +19,15 @@ from omnigent.harnesses.claude_native.bridge import (
     TranscriptReadResult,
     record_hook_event,
 )
+from omnigent.runner.transports.ws_tunnel.event_delivery import (
+    RunnerEventDispatcher,
+    TunnelEventClient,
+)
+from omnigent.runner.transports.ws_tunnel.frames import (
+    EventAckFrame,
+    EventBatchFrame,
+    decode_frame,
+)
 from tests.harnesses.claude_native.forwarder._support import (
     _get_recorded_item_request,
     _get_recorded_request,
@@ -1704,3 +1713,64 @@ async def test_a_failed_array_retries_its_first_item_alone_then_batches_again(
         _source_ids(range(6, 7)),
     ]
     assert capability.supported is True
+
+
+@pytest.mark.asyncio
+async def test_live_items_share_a_tunnel_batch_and_advance_only_past_applied(
+    tmp_path: Path,
+) -> None:
+    """Live items go up in one tunnel batch; a rejection mid-batch keeps the unapplied rest."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    transcript = tmp_path / "sid.jsonl"
+    transcript.write_text(_assistant_lines(range(6)), encoding="utf-8")
+    state = forwarder.TranscriptForwardState(
+        transcript_path=transcript,
+        line_cursor=0,
+        byte_offset=0,
+        cursor_fingerprint=forwarder._jsonl_cursor_fingerprint(transcript, 0),
+    )
+    dispatcher = RunnerEventDispatcher()
+    frames: list[list[str]] = []
+    http_posts: list[list[str]] = []
+
+    async def _send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        frames.append([event["data"]["source_id"] for event in frame.events])
+        applied = 2 if len(frames) == 1 else len(frame.events)
+        dispatcher.acknowledge(EventAckFrame(frame.id, applied, "invalid_input"))
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        http_posts.append([event["data"]["source_id"] for event in body])
+        return httpx.Response(
+            202, json=[{"queued": False, "item_id": f"item-{i}"} for i in range(len(body))]
+        )
+
+    dispatcher.ready(_send)
+    tracker = forwarder._PostRetryTracker(base_delay_s=0.0)
+    async with TunnelEventClient(
+        event_dispatcher=dispatcher,
+        transport=httpx.MockTransport(_handle_request),
+        base_url="http://test",
+    ) as client:
+        for _ in range(2):
+            state = await forwarder._forward_available_items(
+                client=client,
+                session_id="conv_live",
+                bridge_dir=bridge_dir,
+                agent_name="claude-native-ui",
+                state=state,
+                retry_tracker=tracker,
+                dedupe=forwarder._ForwardDedupeState(),
+                batch_capability=forwarder._SessionEventBatchCapability(),
+            )
+            if len(frames) == 1:
+                assert state.seen_source_ids == tuple(_source_ids(range(2)))
+                assert state.byte_offset == 0
+                assert tracker.draining is True
+
+    assert frames == [_source_ids(range(6)), _source_ids(range(2, 3))]
+    assert http_posts == [_source_ids(range(3, 6))]
+    assert state.byte_offset == transcript.stat().st_size
