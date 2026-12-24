@@ -47,6 +47,11 @@ import {
   WORKSPACE_IMAGE_ATTR,
 } from "@/components/ai-elements/streamdown-security";
 import { WorkspaceMarkdownImage } from "./WorkspaceMarkdownImage";
+import { FactoryTicketLink, useFactoryTicketLinks } from "./FactoryTicketLink";
+import {
+  remarkFactoryTicketReferences,
+  ticketReferenceFromHref,
+} from "@/lib/factoryTicketReferences";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { ZoomableImage } from "@/components/ImageLightbox";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
@@ -1108,6 +1113,8 @@ export function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<
 }
 
 function MarkdownLinkContent(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
+  const ticketReference = ticketReferenceFromHref(props.href);
+  if (ticketReference) return <FactoryTicketLink reference={ticketReference} />;
   const personName = trustedPersonMentionName(props);
   if (personName !== null) {
     const node = props.node as { properties?: Record<string, unknown> } | undefined;
@@ -1560,6 +1567,7 @@ export function FilePathAwareMessageResponse({
   leadingCommand,
   isStreaming = false,
   linkPullRequestRefs = false,
+  linkFactoryTicketRefs = false,
   personMentions = NO_PERSON_MENTIONS,
   roleMentions = NO_ROLE_MENTIONS,
   components: componentOverrides,
@@ -1569,11 +1577,14 @@ export function FilePathAwareMessageResponse({
   breaks?: boolean;
   literalHtml?: boolean;
   linkPullRequestRefs?: boolean | PullRequestRefOptions;
+  linkFactoryTicketRefs?: boolean;
   personMentions?: readonly PersonMentionForm[];
   roleMentions?: readonly RoleMentionForm[];
   leadingCommand?: string;
 }) {
   const outputPathMenu = useOutputFilePathMenu();
+  const ticketScope = useFactoryTicketLinks();
+  const ticketProjectId = linkFactoryTicketRefs ? ticketScope?.projectId : undefined;
   const mentionForms = useMemo(
     () => [...roleMentions, ...personMentions.map(({ form, label }) => ({ form, label }))],
     [roleMentions, personMentions],
@@ -1593,6 +1604,7 @@ export function FilePathAwareMessageResponse({
       breaks ||
       literalHtml ||
       linkPullRequestRefs ||
+      ticketProjectId ||
       mentionForms.length > 0 ||
       leadingCommand !== undefined
         ? [
@@ -1621,6 +1633,7 @@ export function FilePathAwareMessageResponse({
                   ],
                 ]
               : []),
+            ...(ticketProjectId ? [remarkFactoryTicketReferences] : []),
             ...(literalHtml ? [remarkHtmlAsText] : []),
             ...(leadingCommand !== undefined
               ? [[remarkLeadingCommand, leadingCommand] as [typeof remarkLeadingCommand, string]]
@@ -1628,7 +1641,15 @@ export function FilePathAwareMessageResponse({
             ...(breaks ? [remarkBreaks] : []),
           ]
         : undefined,
-    [breaks, literalHtml, linkPullRequestRefs, mentionForms, personMentionMarker, leadingCommand],
+    [
+      breaks,
+      literalHtml,
+      linkPullRequestRefs,
+      ticketProjectId,
+      mentionForms,
+      personMentionMarker,
+      leadingCommand,
+    ],
   );
   const finalRehypePlugins = useMemo(
     () => [
@@ -1680,7 +1701,7 @@ export function FilePathAwareMessageResponse({
         <MessageResponse
           // Streamdown's memo ignores plugin changes, so a command published after
           // the first render needs a fresh tree.
-          key={`${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}`}
+          key={`${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}${ticketProjectId ? `:${ticketProjectId}` : ""}`}
           {...props}
           components={components}
           remarkPlugins={remarkPlugins}

@@ -1,9 +1,11 @@
-// Guards the cards a Factory role's newest reply pins at the end of its chat, and their stubs.
+// Guards pinned Factory cards, their stubs, and proposal drafts across chat switches.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
+import { Transcript } from "@/components/chat/Transcript";
+import { useChatStore } from "@/store/chatStore";
 import type { AnyBlock, BlockContext } from "@/lib/blocks";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
@@ -75,6 +77,8 @@ function serve({ level = LEVEL_MANAGE, pending = [PROPOSAL], sharedRefused = fal
       const method = init?.method ?? "GET";
       state.requests.push(`${method} ${url.pathname}`);
       const json = (value: unknown, status = 200) => Response.json(value, { status });
+      if (/^\/v1\/sessions\/[^/]+\/child_sessions$/.test(url.pathname))
+        return json({ data: [], has_more: false });
       if (url.pathname === `${PROJECT}/factory`)
         return json({
           project_id: PROJECT_ID,
@@ -173,7 +177,10 @@ function Chat({ blocks, pinning }: { blocks: AnyBlock[]; pinning: boolean }) {
   );
 }
 
-function renderChat(blocks: AnyBlock[], { factory = true, owned = true, pinning = true } = {}) {
+function renderChat(
+  blocks: AnyBlock[],
+  { factory = true, owned = true, pinning = true, transcript = false } = {},
+) {
   const client = new QueryClient({
     defaultOptions: { queries: { ...APP_QUERY_DEFAULTS, retry: false } },
   });
@@ -187,8 +194,25 @@ function renderChat(blocks: AnyBlock[], { factory = true, owned = true, pinning 
     <QueryClientProvider client={client}>
       <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: factory }}>
         <MemoryRouter>
-          <ConversationScopeContext.Provider value={SESSION}>
-            <Chat blocks={shown} pinning={pinning} />
+          <ConversationScopeContext.Provider value={transcript ? null : SESSION}>
+            {transcript ? (
+              <Transcript
+                setConversationEl={() => {}}
+                containerEl={null}
+                scroller={null}
+                setScroller={() => {}}
+                sendScrollNonce={0}
+                hasMoreHistory={false}
+                loadingMoreHistory={false}
+                isMobileViewport={false}
+                showsWorking={false}
+                agentsError={null}
+                sandboxLaunching={false}
+                spacerMeasureRef={{ current: null }}
+              />
+            ) : (
+              <Chat blocks={shown} pinning={pinning} />
+            )}
           </ConversationScopeContext.Provider>
         </MemoryRouter>
       </CapabilitiesProvider>
@@ -235,6 +259,46 @@ afterEach(() => {
 });
 
 describe("the pinned Factory cards", () => {
+  it("keep a waiting proposal draft when the transcript switches away and back", async () => {
+    serve();
+    const previous = useChatStore.getState();
+    onTestFinished(() => {
+      cleanup();
+      useChatStore.setState(previous);
+    });
+    const blocks = [said("u1"), replied("t1", `${proposalText()}\n\nSee T-5.`)];
+    useChatStore.setState({
+      conversationId: SESSION,
+      blocks,
+      sessionStatus: "idle",
+      loadingConversation: false,
+    });
+    const { client } = renderChat(blocks, { transcript: true });
+    // FactorySessionIdentity would otherwise fetch this session through the Factory-only stub.
+    client.setQueryData(["session", "other-chat"], { projectId: null });
+    const card = proposalCard(await pinned());
+    expect(await screen.findByRole("link", { name: "T-5" })).toHaveAttribute(
+      "href",
+      `/projects/${PROJECT_ID}/T-5`,
+    );
+    fireEvent.click(await within(card).findByRole("button", { name: "Edit" }));
+    editIn(card, "## Goals\nKeep my unsaved edits.");
+    act(() =>
+      useChatStore.setState({
+        conversationId: "other-chat",
+        blocks: [said("other-u"), replied("other-t", "Another conversation.")],
+        sessionStatus: "idle",
+        loadingConversation: false,
+      }),
+    );
+    expect(await screen.findByText("Another conversation.")).toBeVisible();
+    expect(screen.queryByRole("textbox", { name: "Edited mandate" })).toBeNull();
+    act(() => useChatStore.setState({ conversationId: SESSION, blocks: [...blocks] }));
+    expect(
+      await within(proposalCard(await pinned())).findByRole("textbox", { name: "Edited mandate" }),
+    ).toHaveValue("## Goals\nKeep my unsaved edits.");
+  });
+
   it("pin a waiting proposal above the team, with only the cards' names left in the reply", async () => {
     serve();
     renderChat([said("u1"), replied("t1", proposalText()), replied("t2", teamText())]);
