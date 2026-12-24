@@ -1,8 +1,10 @@
 """With the owner-only variable on, a non-owner gets an agent without its author's credentials."""
 
+import asyncio
 import io
 import tarfile
 import uuid
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -13,21 +15,28 @@ from fastapi.testclient import TestClient
 
 from omnigent.db.utils import clear_engine_cache
 from omnigent.errors import OmnigentError
+from omnigent.runner.mcp_manager import _connection_failure
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.bundles import (
     CREDENTIALS_REMOVED_ENV_MARKER,
     OWNER_ONLY_AGENT_CREDENTIALS_ENV,
     agent_for_user,
+    bind_agent_for_user,
     credential_free_agent_bundle,
     owner_only_agent_credentials_enabled,
     validate_agent_bundle,
 )
 from omnigent.server.routes.sessions.routes_agent import register_agent_routes
 from omnigent.server.routes.sessions.routes_core import register_core_routes
+from omnigent.server.scheduled.fire import FireDeps, _own_task_agent_binding
+from omnigent.server.schemas import mcp_server_summary
+from omnigent.spec.parser import parse
+from omnigent.spec.types import MCPServerConfig
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 
 OWNER = "owner@example.com"
 COLLABORATOR = "collaborator@example.com"
@@ -334,3 +343,162 @@ def test_adoption_copies_credentials_only_for_the_source_owner(stores) -> None:
     )
     assert artifacts.get(verbatim.bundle_location) == artifacts.get(source.bundle_location)
     assert SECRET.encode() in _members(artifacts.get(verbatim.bundle_location))["config.yaml"]
+
+
+@pytest.fixture
+def spec_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The variables the fixture spec references, so it parses."""
+    monkeypatch.setenv("REGION", "us-west-2")
+    monkeypatch.setenv("SEARCH_TOKEN", "caller-token")
+
+
+@pytest.mark.usefixtures("spec_variables")
+def test_credential_free_copy_parses_with_its_servers_marked(tmp_path: Path) -> None:
+    for name, data in _members(credential_free_agent_bundle(_bundle())).items():
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+    servers = {server.name: server for server in parse(tmp_path).mcp_servers}
+
+    assert servers["github"].credentials_removed
+    assert servers["search"].credentials_removed
+    assert servers["files"].credentials_removed
+
+
+@pytest.mark.usefixtures("spec_variables")
+def test_a_verbatim_bundle_parses_with_no_server_marked(tmp_path: Path) -> None:
+    for name, data in _members(_bundle()).items():
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+    assert not any(server.credentials_removed for server in parse(tmp_path).mcp_servers)
+
+
+def test_copy_failure_names_the_credentials_the_adopter_needs() -> None:
+    marked = MCPServerConfig(
+        name="remote",
+        transport="http",
+        url="https://mcp.example.com/mcp",
+        credentials_removed=True,
+    )
+
+    failure = _connection_failure(marked, "401 Unauthorized")
+    assert failure.startswith("needs your credentials")
+    assert "remote" in failure and failure.endswith("Error: 401 Unauthorized")
+    unmarked = replace(marked, credentials_removed=False)
+    assert _connection_failure(unmarked, "401 Unauthorized") == "401 Unauthorized"
+
+
+def test_mcp_summary_reports_removed_credentials_only_when_set() -> None:
+    server = MCPServerConfig(name="remote", transport="http", url="https://mcp.example.com/mcp")
+
+    assert (
+        "credentials_removed" not in mcp_server_summary(server, reveal_endpoint=True).model_dump()
+    )
+    marked = replace(server, credentials_removed=True)
+    assert (
+        mcp_server_summary(marked, reveal_endpoint=True).model_dump()["credentials_removed"]
+        is True
+    )
+
+
+def _task_deps(stores: dict[str, object], tasks: SqlAlchemyScheduledTaskStore) -> FireDeps:
+    return FireDeps(
+        scheduled_task_store=tasks,
+        agent_store=stores["agents"],
+        conversation_store=stores["conversations"],
+        permission_store=stores["permissions"],
+        host_store=None,
+        host_registry=None,
+        artifact_store=stores["artifacts"],
+    )
+
+
+def _task_on_owner_agent(
+    stores: dict[str, object], tmp_path: Path
+) -> tuple[SqlAlchemyScheduledTaskStore, str, str]:
+    """A collaborator's task saved on OWNER's agent, as tasks saved before copies were made."""
+    agent = stores["agents"].create_user_agent(
+        uuid.uuid4().hex, "shared-agent", "agents/shared.tar.gz", OWNER
+    )
+    stores["artifacts"].put(agent.bundle_location, _bundle())
+    tasks = SqlAlchemyScheduledTaskStore(f"sqlite:///{tmp_path / 'tasks.db'}")
+    task_id = uuid.uuid4().hex
+    tasks.create(task_id, "nightly", "Summarize", "FREQ=DAILY", COLLABORATOR, agent.id, "UTC")
+    return tasks, task_id, agent.id
+
+
+def _holds_secret(stores: dict[str, object], agent_id: str) -> bool:
+    agent = stores["agents"].get(agent_id)
+    return SECRET.encode() in b"".join(
+        _members(stores["artifacts"].get(agent.bundle_location)).values()
+    )
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_a_fire_records_only_a_verbatim_copy_on_the_task(
+    stores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    if not enabled:
+        monkeypatch.delenv(OWNER_ONLY_AGENT_CREDENTIALS_ENV)
+    tasks, task_id, agent_id = _task_on_owner_agent(stores, tmp_path)
+
+    run_task, _, persisted_agent_id = asyncio.run(
+        _own_task_agent_binding(_task_deps(stores, tasks), tasks.get(task_id))
+    )
+
+    assert run_task.agent_id != agent_id
+    assert _holds_secret(stores, run_task.agent_id) is not enabled
+    stored_agent_id = tasks.get(task_id).agent_id
+    if enabled:
+        # The credential-free copy serves this run only; the task still names OWNER's agent.
+        assert persisted_agent_id == agent_id == stored_agent_id
+    else:
+        assert persisted_agent_id == run_task.agent_id == stored_agent_id
+
+
+def test_turning_the_variable_off_gives_the_next_fire_the_verbatim_copy(
+    stores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tasks, task_id, agent_id = _task_on_owner_agent(stores, tmp_path)
+    deps = _task_deps(stores, tasks)
+
+    first, _, _ = asyncio.run(_own_task_agent_binding(deps, tasks.get(task_id)))
+    second, _, _ = asyncio.run(_own_task_agent_binding(deps, tasks.get(task_id)))
+    # Fires reuse one credential-free copy, and the task keeps OWNER's agent.
+    assert first.agent_id == second.agent_id != agent_id
+    assert tasks.get(task_id).agent_id == agent_id
+
+    monkeypatch.delenv(OWNER_ONLY_AGENT_CREDENTIALS_ENV)
+    after, _, persisted_agent_id = asyncio.run(_own_task_agent_binding(deps, tasks.get(task_id)))
+
+    assert after.agent_id not in (agent_id, first.agent_id)
+    assert _holds_secret(stores, after.agent_id)
+    assert persisted_agent_id == after.agent_id == tasks.get(task_id).agent_id
+
+
+def test_racing_first_fires_bind_the_one_copy(stores, monkeypatch: pytest.MonkeyPatch) -> None:
+    agents, artifacts = stores["agents"], stores["artifacts"]
+    agent = agents.create_user_agent(uuid.uuid4().hex, "shared-agent", "agents/src.tar.gz", OWNER)
+    artifacts.put(agent.bundle_location, _bundle())
+    copy_id = uuid.uuid4().hex
+    winner = agents.create_user_agent(copy_id, agent.name, "agents/winner.tar.gz", COLLABORATOR)
+    real_get = agents.get
+    lookups: list[str] = []
+
+    def get_before_the_winner_commits(agent_id: str):  # type: ignore[no-untyped-def]
+        # The first look happens before the other fire's insert lands.
+        if agent_id == copy_id and not lookups:
+            lookups.append(agent_id)
+            return None
+        return real_get(agent_id)
+
+    monkeypatch.setattr(agents, "get", get_before_the_winner_commits)
+
+    bound, redacted = bind_agent_for_user(
+        agents, artifacts, agent, COLLABORATOR, redacted_copy_id=copy_id
+    )
+
+    assert redacted and bound.id == winner.id

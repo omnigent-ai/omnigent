@@ -225,6 +225,8 @@ export interface McpServerRow {
   live?: McpLiveConnection;
   /** The harness's name for this server, for Reconnect; set only with a reported `live`. */
   liveName?: string;
+  /** Copied from another user's agent without its headers and env, so it needs the user's own. */
+  needsCredentials?: boolean;
 }
 
 /**
@@ -269,6 +271,11 @@ const MCP_LIVE_TONE = new Map<string, string>([
   ["failed", "text-destructive"],
   ["needs-auth", "text-amber-600 dark:text-amber-500"],
 ]);
+
+// The owner's headers and env stay with the owner, so the user supplies their own.
+const MCP_NEEDS_CREDENTIALS_NOTE =
+  "Needs your credentials: copied from another user's agent without their headers or env. " +
+  "Add your own headers in this agent's MCP servers, or set its variables in your environment.";
 
 /** Live states a Reconnect can change, as in Claude Code's own `/mcp`. */
 const MCP_RECONNECTABLE = new Set(["failed", "needs-auth", "enabled"]);
@@ -573,6 +580,14 @@ function McpServerRows({
                   >
                     {live ? "Account: " : ""}
                     {MCP_CONNECTION_LABEL[server.connection]}
+                  </div>
+                )}
+                {server.needsCredentials && live?.status !== "connected" && (
+                  <div
+                    data-testid={`mcp-needs-credentials-${server.name}`}
+                    className="break-words text-xs leading-4 text-amber-600 dark:text-amber-500"
+                  >
+                    {MCP_NEEDS_CREDENTIALS_NOTE}
                   </div>
                 )}
                 {live && (

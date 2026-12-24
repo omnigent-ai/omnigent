@@ -753,31 +753,70 @@ def agent_for_user(
     Without an artifact store or user agent support there is nowhere to put a
     copy, so *agent* is returned as is.
     """
+    return bind_agent_for_user(
+        agent_store, artifact_store, agent, user_id, caller_owns_source=caller_owns_source
+    )[0]
+
+
+def bind_agent_for_user(
+    agent_store: AgentStore,
+    artifact_store: ArtifactStore | None,
+    agent: Agent,
+    user_id: str | None,
+    *,
+    caller_owns_source: Callable[[], bool] | None = None,
+    redacted_copy_id: str | None = None,
+) -> tuple[Agent, bool]:
+    """:func:`agent_for_user`, also returning whether the copy is credential-free.
+
+    *caller_owns_source* says whether *user_id* is OWNER of the agent's session; such a caller
+    keeps the verbatim bundle, as ``agent/contents`` and fork do. Callers that rebind
+    persisted state use the returned flag to keep the credential-free copy out of it.
+    *redacted_copy_id* names the credential-free copy, so a caller that binds again and again
+    (a scheduled task's fires) reuses the one it already made instead of adding an agent each
+    time.
+    """
     if (
         artifact_store is None
         or not agent_store.supports_user_agents
         or not agent_needs_own_copy(agent, user_id)
     ):
-        return agent
-    credentials_removed = owner_only_agent_credentials_enabled() and not (
+        return agent, False
+    redacted = owner_only_agent_credentials_enabled() and not (
         caller_owns_source is not None and caller_owns_source()
     )
-    copy_id = generate_agent_id()
+    reuse_copy = False
+    if redacted and redacted_copy_id is not None:
+        existing = agent_store.get(redacted_copy_id)
+        if existing is not None:
+            return existing, True
+        copy_id = redacted_copy_id
+        reuse_copy = True
+    else:
+        copy_id = generate_agent_id()
     location = copy_agent_bundle(
         artifact_store,
         agent.bundle_location,
         copy_id,
-        credentials_removed=credentials_removed,
+        credentials_removed=redacted,
         cross_user=True,
     )
-    return agent_store.create_user_agent(
-        copy_id,
-        agent.name,
-        location,
-        owner=user_id,
-        # The copy is its new owner's own personal agent, out of every project.
-        description=agent.description,
-    )
+    try:
+        bound = agent_store.create_user_agent(
+            copy_id,
+            agent.name,
+            location,
+            owner=user_id,
+            # The copy is its new owner's own personal agent, out of every project.
+            description=agent.description,
+        )
+    except IntegrityError:
+        # Two first fires of one task race on its copy's id; the loser binds the winner's.
+        existing = agent_store.get(copy_id) if reuse_copy else None
+        if existing is None:
+            raise
+        return existing, True
+    return bound, redacted
 
 
 def bundle_location(agent_id: str, bundle_bytes: bytes) -> str:

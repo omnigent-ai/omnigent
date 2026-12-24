@@ -1181,13 +1181,17 @@ author gets a copy without those values when they:
 
 The copy keeps the servers, skills and other configuration. Header and `env` values that only
 name a variable (`${NAME}`, `$NAME`, optionally after `Bearer `) are kept. Other values are
-dropped. A server that lost values is marked `credentials_removed: true`. A stdio server that
+dropped. A server that lost values is marked `credentials_removed: true`. If a marked server
+fails to connect, the runner reports that it needs the caller's own credentials along with the
+error, and the `/mcp` panel shows a note on its row until it connects. A stdio server that
 lost `env` entries gets `OMNIGENT_CREDENTIALS_REMOVED: "1"` in its `env`, so it still starts
 with the runner's environment. Read-only callers keep the name-and-harness stub they already
 get. Unset, `""`, `0`, or any other value leaves these paths unchanged. The variable is read
 on each request, so turning it on or off takes effect without a restart. A copy made while it is on
 is stored and keeps its removed values after the variable is turned off; the adopter re-selects the
-source agent to get a verbatim copy.
+source agent to get a verbatim copy. A scheduled task saved on another user's agent is the
+exception: each run uses one copy without credentials, reused across runs, and the task keeps
+naming the source agent, so its next run after the variable is turned off gets a verbatim copy.
 
 ## Tools
 
