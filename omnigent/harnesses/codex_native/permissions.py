@@ -439,6 +439,8 @@ async def supervise_codex_hook_review_mirror(
                 else:
                     await pane_quiet.wait()
                     pane_quiet.clear()
+                    # Each quiet edge gets its own retries.
+                    failed_reads = 0
                 continue
             failed_reads = 0
             prompt = parse_codex_hook_review_prompt(screen)

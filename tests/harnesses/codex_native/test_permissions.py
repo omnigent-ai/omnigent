@@ -370,14 +370,15 @@ async def test_review_after_the_startup_window_still_gets_a_card(
     assert terminal.sent == ["Down", "Enter"]
 
 
+@pytest.mark.parametrize("edge_read_fails", [False, True], ids=["edge-read-ok", "edge-read-fails"])
 async def test_reads_that_keep_failing_after_the_window_wait_for_a_quiet_edge(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, edge_read_fails: bool
 ) -> None:
     """
     After the startup window, failed reads are retried only up to the cap.
 
     Past it, the mirror stops capturing the pane until it next goes quiet, and the
-    review that edge shows still gets its card.
+    review that edge shows still gets its card, even when the edge's first read fails.
     """
     monkeypatch.setattr(permissions, "_STARTUP_OBSERVATION_WINDOW_S", 0)
     monkeypatch.setattr(permissions, "_FAILED_READ_RETRIES", 2)
@@ -389,7 +390,8 @@ async def test_reads_that_keep_failing_after_the_window_wait_for_a_quiet_edge(
         await poll_until_async(lambda: terminal.reads >= 3)
         await asyncio.sleep(0.2)
         reads_while_waiting.append(terminal.reads)
-        terminal.screens = [HOOK_REVIEW_SCREEN]
+        failed_read: list[str | Exception] = [RuntimeError("tmux busy")] if edge_read_fails else []
+        terminal.screens = [*failed_read, HOOK_REVIEW_SCREEN]
         terminal.pane_went_quiet()
 
     reviewer = asyncio.create_task(review_appears_on_the_next_edge())
