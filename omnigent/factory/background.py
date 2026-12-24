@@ -150,16 +150,25 @@ def background_scope(workspace_id: int) -> Iterator[None]:
 
 @asynccontextmanager
 async def project_background_scope(
-    runtime: FactoryRuntime, workspace_id: int, project_id: str
+    runtime: FactoryRuntime,
+    workspace_id: int,
+    project_id: str,
+    *,
+    owner_scope: Callable[[str | None], AbstractContextManager[object]] | None = None,
 ) -> AsyncIterator[Project | None]:
     """Refresh the project gate under the workspace principal, then bind its owner."""
     with background_scope(workspace_id):
         project = await asyncio.to_thread(runtime.project, project_id)
         owner_id = project.user_id if project is not None else None
-        generation = (
-            await asyncio.to_thread(runtime.tickets.notification_owner_generation, owner_id)
-            if owner_id is not None
-            else None
-        )
-        with account_authority_scope(owner_id, generation):
+        scope: AbstractContextManager[object]
+        if owner_scope is not None and project is not None:
+            scope = await asyncio.to_thread(owner_scope, owner_id)
+        else:
+            generation = (
+                await asyncio.to_thread(runtime.tickets.notification_owner_generation, owner_id)
+                if owner_id is not None
+                else None
+            )
+            scope = account_authority_scope(owner_id, generation)
+        with scope:
             yield project

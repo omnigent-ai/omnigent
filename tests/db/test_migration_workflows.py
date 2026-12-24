@@ -11,10 +11,10 @@ from alembic import command
 from sqlalchemy.dialects.mysql import VARBINARY
 
 from omnigent.db import compression
-from omnigent.db.cockroachdb import _crdb_server_version, _prepare_crdb_schema_transaction
 from omnigent.db.db_models import SqlWorkflow
 from omnigent.db.utils import _build_alembic_config, clear_engine_cache, get_or_create_engine
 from omnigent.stores.workflow_store import WorkflowStore
+from tests._helpers.migrations import migration_connection
 
 _ROLLBACK_TARGET = "ce12af3da168@5d872cd6632a"
 _TABLE = "workflows"
@@ -22,12 +22,9 @@ _TABLE = "workflows"
 
 def _migrate(uri: str, engine: sa.Engine, revision: str, *, down: bool = False) -> None:
     config = _build_alembic_config(uri)
-    with engine.connect() as conn:
-        if engine.dialect.name == "cockroachdb":
-            _prepare_crdb_schema_transaction(conn, _crdb_server_version(engine))
+    with migration_connection(engine) as conn:
         config.attributes["connection"] = conn
         (command.downgrade if down else command.upgrade)(config, revision)
-        conn.commit()
 
 
 @pytest.mark.parametrize(

@@ -1171,3 +1171,36 @@ def test_batch_reads_forward_through_a_prefix(store: SpaceStore) -> None:
     results = scoped.read_json_batch(["../escape.json", "data/cards/one.json"])
     assert isinstance(results[0].error, InvalidInput)
     assert results[1].value == {"n": 1}
+
+
+class _CountingCapability(_Noting):
+    """The local files, counting each time their batching capability is read."""
+
+    def __init__(self, inner: SpaceFiles) -> None:
+        self.capability_reads = 0
+        super().__init__(inner)
+
+    @property
+    def batches_reads(self) -> bool:  # type: ignore[override]
+        self.capability_reads += 1
+        return self._batches_reads
+
+    @batches_reads.setter
+    def batches_reads(self, value: bool) -> None:
+        self._batches_reads = value
+
+
+@LOCAL_ONLY
+def test_a_prefix_asks_its_inner_store_for_batching_only_when_read(store: SpaceStore) -> None:
+    """PrefixedFiles asks its inner store for batches_reads only when read, not when built."""
+    inner = _CountingCapability(store.space_files(store.create(ALICE, "Board").id))
+    scoped = PrefixedFiles(inner, "code")
+    assert inner.capability_reads == 0
+
+    inner.batches_reads = True
+    assert scoped.batches_reads is True
+    assert inner.capability_reads == 1
+    # Each read asks again, so a change in the inner store shows through.
+    inner.batches_reads = False
+    assert scoped.batches_reads is False
+    assert inner.capability_reads == 2

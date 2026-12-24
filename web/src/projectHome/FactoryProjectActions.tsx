@@ -62,11 +62,15 @@ export function FactoryNewTicketTrigger({
       className={cn(
         appearance === "lane" && "justify-start text-muted-foreground",
         compact && "justify-center",
-        collapseBelowXl && "w-7 px-0 xl:w-auto xl:px-2.5",
+        collapseBelowXl && "w-7 px-0 xl:@3xl/project-header:w-auto xl:@3xl/project-header:px-2.5",
       )}
     >
       <PlusIcon />{" "}
-      <span className={compact ? "sr-only" : collapseBelowXl ? "hidden xl:inline" : undefined}>
+      <span
+        className={
+          compact ? "sr-only" : collapseBelowXl ? "hidden xl:@3xl/project-header:inline" : undefined
+        }
+      >
         New ticket
       </span>
     </Button>
@@ -74,9 +78,7 @@ export function FactoryNewTicketTrigger({
   return collapseBelowXl ? (
     <Tooltip>
       <TooltipTrigger asChild>{trigger}</TooltipTrigger>
-      <TooltipContent side="bottom" className="xl:hidden">
-        New ticket
-      </TooltipContent>
+      <TooltipContent side="bottom">New ticket</TooltipContent>
     </Tooltip>
   ) : (
     trigger
