@@ -15,7 +15,7 @@ import {
 import { factoryRuntimeConfigErrorMessage } from "@/lib/factoryRuntimeConfig";
 import { SANDBOX_HOST_CHOICE } from "@/lib/hostPreferences";
 import { createProjectFolder } from "@/lib/projectFolder";
-import type { Project } from "@/lib/projectsApi";
+import type { NewFactoryTemplate, Project } from "@/lib/projectsApi";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
 import { queueProjectSetup } from "@/projectHome/FactorySetupProject";
 import { friendlyDirectoryError, friendlyProjectError } from "@/shell/projectCreationErrors";
@@ -25,11 +25,13 @@ export interface HomeProjectIdea {
   title: string;
   /** Custom's name for the project, which leaves the prompt to the person; a card uses its title. */
   defaultName?: string;
+  template?: NewFactoryTemplate;
 }
 
 export interface HomeProjectDraft {
   /** The starter card's title, which marks the chosen card. */
   ideaTitle: string;
+  template?: NewFactoryTemplate;
   /** Custom: the person writes the prompt. */
   custom: boolean;
   name: string;
@@ -134,6 +136,7 @@ export function useHomeProject({
     setDefaultName(idea.defaultName ?? null);
     setDraft({
       ideaTitle: idea.title,
+      template: idea.template,
       custom: idea.defaultName !== undefined,
       name: idea.defaultName ?? idea.title,
       folder: "new",
@@ -230,7 +233,12 @@ export function useHomeProject({
       const config = await placement(request, name, isCurrent);
       if (config === null || !isCurrent()) return;
       const created = await factoryProject.create(
-        { name, config, launch: request.launch },
+        {
+          name,
+          config,
+          launch: request.launch,
+          ...(shownDraft.template ? { template: shownDraft.template } : {}),
+        },
         { isCurrent, onProgress },
       );
       if (!isCurrent()) return;
