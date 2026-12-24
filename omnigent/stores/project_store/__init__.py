@@ -186,7 +186,7 @@ class ProjectStore(ABC):
         ...
 
     @abstractmethod
-    def delete(self, project_id: str, *, user_id: str | None) -> bool:
+    def delete(self, project_id: str, *, user_id: str | None, require_empty: bool = False) -> bool:
         """
         Delete an owned project. Idempotent.
 
@@ -195,6 +195,7 @@ class ProjectStore(ABC):
 
         :param project_id: Opaque project identifier.
         :param user_id: The requesting owner.
+        :param require_empty: Refuse if session metadata remains in the locked transaction.
         :returns: ``True`` if removed; ``False`` if not found / not owned.
         """
         ...

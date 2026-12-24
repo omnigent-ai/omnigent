@@ -606,12 +606,13 @@ def create_projects_router(
             factory = getattr(request.app.state, "factory", None)
             project = None
             cleanup_users = None
+            live_cleanup = False
+            cleanup_fields: dict[str, Any] = {}
             if factory is not None:
                 project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
                 factory_data_available = (
                     factory.tables_ready() and project is not None and "factory" in project.config
                 )
-                cleanup_fields: dict[str, Any] = {}
                 live_cleanup = project is not None and project_uses_factory(
                     project, getattr(request.app.state, "factory", None)
                 )
@@ -663,7 +664,14 @@ def create_projects_router(
                             "Project cleanup is incomplete; retry deletion",
                             code=ErrorCode.CONFLICT,
                         )
-            deleted = await asyncio.to_thread(project_store.delete, project_id, user_id=user_id)
+            try:
+                deleted = await asyncio.to_thread(
+                    project_store.delete, project_id, user_id=user_id, require_empty=live_cleanup
+                )
+            except OmnigentError as exc:
+                if live_cleanup and exc.fields.get("cleanup_code") == "members_remaining":
+                    exc.fields = {**cleanup_fields, **exc.fields}
+                raise
             if not deleted:
                 raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
             if factory is not None and project is not None:

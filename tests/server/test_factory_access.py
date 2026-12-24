@@ -932,8 +932,9 @@ async def test_project_cleanup_recovers_missing_family_history(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("file_during_delete", [False, True], ids=["filed", "filing-race"])
 async def test_legacy_project_delete_refuses_remaining_members_without_changes(
-    runtime_init: None, db_uri: str, tmp_path: Path
+    runtime_init: None, db_uri: str, tmp_path: Path, file_during_delete: bool
 ) -> None:
     from omnigent.stores.host_store import HostStore
 
@@ -957,16 +958,61 @@ async def test_legacy_project_delete_refuses_remaining_members_without_changes(
             sessions.update_conversation(archived.id, archived=True)
             before = {sid: sessions.get_conversation(sid) for sid in (active, archived.id)}
             host_before = hosts.get_host(host_id)
-            with recorded_statements(db_uri, own_work_only=True) as statements:
-                response = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
+            if file_during_delete:
+                for session_id in before:
+                    assert sessions.set_conversation_project(session_id, None)
+            filed_during_delete = False
+
+            def file_before_delete(_connection: sa.Connection) -> None:
+                nonlocal filed_during_delete
+                if (
+                    not file_during_delete
+                    or filed_during_delete
+                    or (current_query_name() != "omnigent.project_store.delete_project")
+                ):
+                    return
+                filed_during_delete = True
+                assert any(
+                    name == "omnigent.conversation_store.count_project_cleanup_members"
+                    for name, _sql in statements
+                )
+                assert sessions.count_project_members(project_id) == 0
+                for session_id in before:
+                    assert sessions.set_conversation_project(session_id, project_id)
+
+            engine = get_or_create_engine(db_uri)
+            sa.event.listen(engine, "begin", file_before_delete)
+            try:
+                with _statements(db_uri) as statements:
+                    response = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
+            finally:
+                sa.event.remove(engine, "begin", file_before_delete)
+            assert filed_during_delete is file_during_delete
             assert response.status_code == 409, response.text
             error = response.json()["error"]
             assert error["cleanup_code"] == "members_remaining"
-            assert error["remaining_members"] == 2
+            assert error["remaining_members"] == (1 if file_during_delete else 2)
+            assert error["remaining_members_truncated"] is file_during_delete
             assert error["cleanup_batch_size"] == 256
             assert error["tickets_remaining"] is False
             assert "upgrade" in error["message"].lower() and "cleanup" in error["message"]
-            assert not any(map(is_write_statement, statements)), statements
+            write_queries = {name for name, sql in statements if is_write_statement(sql)}
+            assert write_queries == (
+                {
+                    "omnigent.conversation_store.move_session",
+                    "omnigent.factory.files.mark_project_files_deleting",
+                }
+                if file_during_delete
+                else set()
+            ), statements
+            member_probes = [
+                sql
+                for name, sql in statements
+                if name == "omnigent.project_store.delete_project"
+                and "FROM omnigent_conversation_metadata" in sql
+            ]
+            assert len(member_probes) == int(file_during_delete)
+            assert all("LIMIT" in sql for sql in member_probes)
             assert {sid: sessions.get_conversation(sid) for sid in before} == before
             assert hosts.get_host(host_id) == host_before
             assert SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE) is not None

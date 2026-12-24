@@ -32,6 +32,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.compression import decode, encode
 from omnigent.db.db_models import (
+    SqlConversationMetadata,
     SqlPreference,
     SqlProject,
     SqlProjectTicketCounter,
@@ -911,7 +912,7 @@ class SqlAlchemyProjectStore(ProjectStore):
 
         return run_write_transaction(self._session_immediate, "update_project", write)
 
-    def delete(self, project_id: str, *, user_id: str | None) -> bool:
+    def delete(self, project_id: str, *, user_id: str | None, require_empty: bool = False) -> bool:
         """Delete an owned project. Idempotent; returns ``False`` if not found."""
 
         def write(session: Session) -> bool | None:
@@ -920,6 +921,29 @@ class SqlAlchemyProjectStore(ProjectStore):
             )
             if row is None or row.user_id != user_id:
                 return False
+            if (
+                require_empty
+                and session.scalar(
+                    select(SqlConversationMetadata.id)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.project_id == project_id,
+                    )
+                    .limit(1)
+                )
+                is not None
+            ):
+                raise OmnigentError(
+                    "Factory project sessions remain. Upgrade your client and run "
+                    "session cleanup before deleting the project.",
+                    code=ErrorCode.CONFLICT,
+                    fields={
+                        "cleanup_code": "members_remaining",
+                        "remaining_members": 1,
+                        # The existence probe establishes only a lower bound.
+                        "remaining_members_truncated": True,
+                    },
+                )
             factory_enabled = FACTORY_CONFIG_KEY in decode_config(row.config)
             factory_tables_ready = self.factory_tables_ready()
             ticket_counter_ready = (
