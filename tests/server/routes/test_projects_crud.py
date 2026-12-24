@@ -35,6 +35,7 @@ from omnigent.runtime import user_session_stream
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import RESERVED_USER_LOCAL, UnifiedAuthProvider
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import (
@@ -475,8 +476,12 @@ async def test_session_projects_ignores_retired_labels(
     assert members.json()["data"] == []
 
 
+@pytest.mark.parametrize("factory_config_on", [False, True], ids=["plain", "factory"])
 async def test_session_projects_surfaces_config_icon(
     project_client: httpx.AsyncClient,
+    project_app: FastAPI,
+    db_uri: str,
+    factory_config_on: bool,
 ) -> None:
     """A first-class project's ``config.icon`` surfaces in the sidebar listing
     so the folder can render the emoji; a non-string/absent icon stays None."""
@@ -490,18 +495,60 @@ async def test_session_projects_surfaces_config_icon(
         )
     ).json()
 
-    resp = await project_client.get("/v1/sessions/projects")
-    assert resp.status_code == 200
-    assert resp.json() == [
-        {"id": fire["id"], "name": "Fire", "icon": "🔥", "muted": False, "factory_enabled": False},
-        {
-            "id": plain["id"],
-            "name": "Plain",
-            "icon": None,
-            "muted": False,
-            "factory_enabled": False,
-        },
-    ]
+    if factory_config_on:
+        settings = SqlAlchemyFactorySettingsStore(db_uri)
+        for project in (fire, plain):
+            settings.update(project["id"], actor_user_id=None, changes={"enabled": True})
+
+    resolutions: list[tuple[str, str | None]] = []
+    deployment_enabled = owner_enabled = False
+
+    class RecordingFlags(FeatureFlags):
+        def may_be_enabled(self, feature: Feature) -> bool:
+            if feature is Feature.FACTORY:
+                resolutions.append(("deployment", None))
+                return deployment_enabled
+            return super().may_be_enabled(feature)
+
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            if feature is Feature.FACTORY:
+                resolutions.append(("owner", user_id))
+                return owner_enabled
+            return super().enabled_for(feature, user_id)
+
+    project_app.state.feature_flags = RecordingFlags()
+    for deployment_enabled, owner_enabled in ((False, False), (True, False), (True, True)):
+        resolutions.clear()
+        resp = await project_client.get("/v1/sessions/projects")
+        assert resp.status_code == 200
+        assert resolutions == (
+            [("deployment", None), *([("owner", None)] if deployment_enabled else [])]
+            if factory_config_on
+            else []
+        )
+        cleanup = (
+            {"project_sessions_cleanup": True}
+            if factory_config_on and deployment_enabled and owner_enabled
+            else {}
+        )
+        assert resp.json() == [
+            {
+                "id": fire["id"],
+                "name": "Fire",
+                "icon": "🔥",
+                "muted": False,
+                "factory_enabled": factory_config_on,
+                **cleanup,
+            },
+            {
+                "id": plain["id"],
+                "name": "Plain",
+                "icon": None,
+                "muted": False,
+                "factory_enabled": factory_config_on,
+                **cleanup,
+            },
+        ]
 
 
 async def test_session_projects_surfaces_config_muted(

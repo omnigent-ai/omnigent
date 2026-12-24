@@ -23372,10 +23372,11 @@
     },
     "/v1/projects/{project_id}": {
       "delete": {
-        "description": "Delete an empty Factory project without changing sessions or contacting hosts.\n\nClients must confirm session cleanup, then repeat\n`POST /projects/{project_id}/sessions:cleanup` until no members remain.\nOlder clients must upgrade before deleting a nonempty Factory project.\nFactory tickets must first be explicitly removed through\n`POST /projects/{project_id}/tickets:delete-all`.",
+        "description": "Delete one of the caller's projects.\n\nMember sessions are not deleted; they are left for the caller to\nunfile (clearing their `project_id`). Factory tickets must first be\nexplicitly removed through POST `/projects/{project_id}/tickets:delete-all`\nuntil its `remaining` count is zero; this DELETE never removes tickets.\n\nWhen Factory is on for a Factory project that still has members, first repeat\n`POST /projects/{project_id}/sessions:cleanup` until none remain.\nOlder clients must upgrade to perform that cleanup.\n\n**Returns:** `{\"id\": ..., \"object\": \"project.deleted\", \"deleted\": True}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 401 if unauthenticated, 404 if not found / not owned by the caller; 409 if tickets remain or another bounded share-cleanup batch requires retrying DELETE.",
         "operationId": "delete_project_v1_projects__project_id__delete",
         "parameters": [
           {
+            "description": "The project to delete.",
             "in": "path",
             "name": "project_id",
             "required": true,

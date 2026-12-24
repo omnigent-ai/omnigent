@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
@@ -359,11 +359,26 @@ async def apply_project_family_cleanup(
     return remote_host_ids
 
 
+def factory_project_resolver(factory: FactoryRuntime | None) -> Callable[[Project], bool]:
+    """Resolve Factory lazily, caching deployment and owner flags for one request."""
+    may_be_enabled: bool | None = None
+    enabled_owners: dict[str | None, bool] = {}
+
+    def uses_factory(project: Project) -> bool:
+        nonlocal may_be_enabled
+        if not factory_config_enabled(project.config) or factory is None:
+            return False
+        if may_be_enabled is None:
+            may_be_enabled = factory.may_be_enabled()
+        if not may_be_enabled:
+            return False
+        if project.user_id not in enabled_owners:
+            enabled_owners[project.user_id] = factory.enabled_for(project.user_id)
+        return enabled_owners[project.user_id]
+
+    return uses_factory
+
+
 def project_uses_factory(project: Project, factory: FactoryRuntime | None) -> bool:
     """Honor the owner's live flag and the project's plain Factory setting."""
-    return (
-        factory is not None
-        and factory.may_be_enabled()
-        and factory.enabled_for(project.user_id)
-        and factory_config_enabled(project.config)
-    )
+    return factory_project_resolver(factory)(project)

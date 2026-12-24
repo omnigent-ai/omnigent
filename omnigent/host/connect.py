@@ -2961,20 +2961,26 @@ class HostProcess:
                 error=f"unknown runner: {frame.runner_id}",
             )
         try:
-            return await self._session_stops.finish(
-                handle.session_id or "", frame.runner_id, self._finish_claimed_stop(frame, handle)
+            result, _ = await self._session_stops.finish(
+                handle.session_id or "",
+                frame.runner_id,
+                self._finish_claimed_stop(frame, handle),
+                confirmed=lambda result: result[1],
             )
+            return result
         finally:
+            if self._runners.get(frame.runner_id) is handle:
+                self._runners.pop(frame.runner_id)
             handle.stop_in_progress = False
 
     async def _finish_claimed_stop(
         self, frame: HostStopRunnerFrame, handle: _RunnerHandle
-    ) -> HostStopRunnerResultFrame:
+    ) -> tuple[HostStopRunnerResultFrame, bool]:
         # The poll/terminate/wait round-trips are lock-free waitpid calls for a
         # direct-Popen runner, but blocking control-socket exchanges for a
         # zygote-forked one — run them off the loop so a wedged zygote can't
         # freeze the daemon's control handler.
-        await self._stop_runner_and_trigger(handle.proc, "runner_stopped")
+        confirmed = await self._stop_runner_and_trigger(handle.proc, "runner_stopped")
         _logger.info("Stopped runner %s", frame.runner_id)
         if self._chrome_browser is not None:
             # Sessions whose current runner this was end; their tabs go with them. A
@@ -2992,16 +2998,14 @@ class HostProcess:
                 await self._chrome_browser.close_runner_tabs(frame.runner_id, latest_launches)
             except Exception:
                 _logger.warning("Could not close the session's Chrome tabs", exc_info=True)
-        if self._runners.get(frame.runner_id) is handle:
-            self._runners.pop(frame.runner_id)
         _print_host_status(
             f"  ↓ Runner stopped: {frame.runner_id}",
             runner_id=frame.runner_id,
             session_id=handle.session_id,
         )
-        return HostStopRunnerResultFrame(
-            request_id=frame.request_id,
-            status="stopped",
+        return (
+            HostStopRunnerResultFrame(request_id=frame.request_id, status="stopped"),
+            confirmed,
         )
 
     def _spawn_superseded_stop(
@@ -3019,6 +3023,7 @@ class HostProcess:
                     handle.session_id or "",
                     runner_id,
                     self._stop_runner_and_trigger(handle.proc, "runner_superseded"),
+                    confirmed=bool,
                 )
                 self._complete_runner_stop(runner_id, handle)
                 _logger.info(
@@ -3035,6 +3040,8 @@ class HostProcess:
                     exc_info=True,
                 )
             finally:
+                if self._runners.get(runner_id) is handle:
+                    self._runners.pop(runner_id)
                 handle.stop_in_progress = False
 
         task = asyncio.create_task(_stop_and_log())
@@ -3050,11 +3057,11 @@ class HostProcess:
         self,
         proc: subprocess.Popen[bytes] | ZygoteRunnerProc,
         reason: str,
-    ) -> None:
-        """Finish runner termination before triggering host maintenance."""
+    ) -> bool:
+        """Attempt runner termination and report whether its exit was confirmed."""
         stop_task = asyncio.create_task(asyncio.to_thread(self._stop_runner_proc, proc))
         try:
-            await asyncio.shield(stop_task)
+            return await asyncio.shield(stop_task)
         except asyncio.CancelledError:
             with contextlib.suppress(Exception):
                 await stop_task
@@ -3064,7 +3071,7 @@ class HostProcess:
                 self._trigger_maintenance(reason)
 
     @staticmethod
-    def _stop_runner_proc(proc: subprocess.Popen[bytes] | ZygoteRunnerProc) -> None:
+    def _stop_runner_proc(proc: subprocess.Popen[bytes] | ZygoteRunnerProc) -> bool:
         """Terminate a runner: SIGTERM, brief wait, then SIGKILL. Blocking.
 
         Runs on a worker thread (see :meth:`_handle_stop`). Forked runners
@@ -3074,11 +3081,9 @@ class HostProcess:
         """
         if isinstance(proc, ZygoteRunnerProc):
             proc.stop()
-            if _proc.process_alive(proc.pid):
-                raise subprocess.TimeoutExpired(cmd="runner stop", timeout=10.0)
-            return
+            return not _proc.process_alive(proc.pid)
         if proc.poll() is not None:
-            return
+            return True
         proc.terminate()
         try:
             proc.wait(timeout=5.0)
@@ -3088,7 +3093,11 @@ class HostProcess:
             # exit (e.g. a zygote-forked runner whose zygote died and whose pid
             # probe is the only signal). The kill has been sent; give it a short
             # window, then move on.
-            proc.wait(timeout=5.0)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=5.0)
+                return True
+            return False
+        return True
 
     def _track_pending_runner_launch(
         self, runner_id: str, completion: asyncio.Future[None]

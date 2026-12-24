@@ -1581,8 +1581,13 @@ async def test_cleanup_shared_runner_accepts_owner_stopped_without_receipt(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("project_opted_in", [True, False], ids=["factory", "plain"])
 async def test_ordinary_archive_does_not_write_cleanup_receipt_when_owner_flag_off(
-    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    project_opted_in: bool,
 ) -> None:
     import json
     from types import SimpleNamespace
@@ -1608,18 +1613,21 @@ async def test_ordinary_archive_does_not_write_cleanup_receipt_when_owner_flag_o
     monkeypatch.setattr(app.state.host_registry, "send_text", send)
     try:
         async with _client(app) as client:
-            parent, _ = await _seed(db_uri, client, opted_in=True, level=None)
+            parent, _ = await _seed(db_uri, client, opted_in=project_opted_in, level=None)
             stores.set_host_id(parent, host_id, workspace="/tmp/demo")
             stores.set_runner_id(parent, runner_id)
             stores.update_conversation(parent, archived=True)
             with recorded_statements(db_uri, own_work_only=True) as statements:
-                assert await _archive_stop(
+                await _archive_stop(
                     parent,
                     stores,
                     app.state.runner_router,
                     app.state.host_registry,
                     cleanup_factory=app.state.factory,
+                    cleanup_owner_id=ALICE,
                 )
+            assert len(statements) == 11, statements
+            assert not any("from projects" in sql.lower() for sql in statements)
             assert _STOP_RECEIPT_LABEL not in stores.get_conversation(parent).labels
             assert not any("INSERT INTO conversation_labels" in sql for sql in statements)
     finally:

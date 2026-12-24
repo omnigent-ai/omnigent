@@ -573,13 +573,23 @@ def create_projects_router(
 
     @router.delete("/projects/{project_id}")
     async def delete_project(request: Request, project_id: str) -> dict[str, Any]:
-        """Delete an empty Factory project without changing sessions or contacting hosts.
+        """Delete one of the caller's projects.
 
-        Clients must confirm session cleanup, then repeat
-        ``POST /projects/{project_id}/sessions:cleanup`` until no members remain.
-        Older clients must upgrade before deleting a nonempty Factory project.
-        Factory tickets must first be explicitly removed through
-        ``POST /projects/{project_id}/tickets:delete-all``.
+        Member sessions are not deleted; they are left for the caller to
+        unfile (clearing their ``project_id``). Factory tickets must first be
+        explicitly removed through POST ``/projects/{project_id}/tickets:delete-all``
+        until its ``remaining`` count is zero; this DELETE never removes tickets.
+
+        When Factory is on for a Factory project that still has members, first repeat
+        ``POST /projects/{project_id}/sessions:cleanup`` until none remain.
+        Older clients must upgrade to perform that cleanup.
+
+        :param request: The incoming request, used to identify the user.
+        :param project_id: The project to delete.
+        :returns: ``{"id": ..., "object": "project.deleted", "deleted": True}``.
+        :raises OmnigentError: 401 if unauthenticated, 404 if not found / not
+            owned by the caller; 409 if tickets remain or another bounded
+            share-cleanup batch requires retrying DELETE.
         """
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)

@@ -1,5 +1,10 @@
 """Exact-generation teardown evidence survives acknowledgements and normal exits."""
 
+import logging
+import subprocess
+from pathlib import Path
+from unittest.mock import Mock
+
 import pytest
 
 from omnigent.host.session_stop_tracking import SessionStopTracking
@@ -65,17 +70,68 @@ async def test_cancelled_request_retains_stop_completion() -> None:
 
 
 @pytest.mark.asyncio
-async def test_failed_teardown_stays_pending_until_a_successful_retry() -> None:
+@pytest.mark.parametrize("raises", [True, False], ids=["exception", "unconfirmed"])
+async def test_failed_teardown_clears_active_entry_without_stop_evidence(raises: bool) -> None:
     tracking = SessionStopTracking()
     tracking.started("session", "runner")
     tracking.stopping("session", "runner")
+    tracking.started("session", "replacement")
 
-    async def teardown(*, fail: bool) -> None:
-        if fail:
-            raise TimeoutError("termination incomplete")
+    async def teardown() -> bool:
+        if raises:
+            raise subprocess.TimeoutExpired(cmd="runner stop", timeout=5.0)
+        return False
 
-    with pytest.raises(TimeoutError):
-        await tracking.finish("session", "runner", teardown(fail=True))
-    assert tracking.status("session", "runner") == "teardown_in_progress"
-    await tracking.finish("session", "runner", teardown(fail=False))
-    assert tracking.status("session", "runner") == "stopped"
+    if raises:
+        with pytest.raises(subprocess.TimeoutExpired):
+            await tracking.finish("session", "runner", teardown(), confirmed=bool)
+    else:
+        assert not await tracking.finish("session", "runner", teardown(), confirmed=bool)
+    assert tracking.status("session", "runner") == "unknown"
+    assert tracking.status("session", "replacement") == "running"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_kind", ["ordinary", "superseded"])
+@pytest.mark.parametrize("timed_out", [False, True], ids=["reaped", "timeout"])
+async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, stop_kind: str, timed_out: bool
+) -> None:
+    import asyncio
+
+    from omnigent.host.connect import HostProcess, _RunnerHandle
+    from omnigent.host.frames import HostStopRunnerFrame, HostStopRunnerResultFrame
+
+    process = Mock(spec=subprocess.Popen)
+    process.poll.return_value = None
+    process.wait.side_effect = [
+        subprocess.TimeoutExpired(cmd="runner stop", timeout=5.0),
+        subprocess.TimeoutExpired(cmd="runner stop", timeout=5.0) if timed_out else 0,
+    ]
+    handle = _RunnerHandle(process, tmp_path / "runner.log", session_id="session")
+    host = HostProcess.__new__(HostProcess)
+    host._runners = {"runner": handle}
+    host._session_stops = SessionStopTracking()
+    host._session_stops.started("session", "runner")
+    host._maintenance_janitor = None
+    host._chrome_browser = None
+    host._runner_stop_tasks = set()
+
+    if stop_kind == "ordinary":
+        result = await host._handle_stop(
+            HostStopRunnerFrame(request_id="stop", runner_id="runner")
+        )
+        assert result == HostStopRunnerResultFrame(request_id="stop", status="stopped")
+    else:
+        handle.stop_requested = handle.stop_in_progress = True
+        host._session_stops.stopping("session", "runner")
+        with caplog.at_level(logging.INFO, logger="omnigent.host.connect"):
+            host._spawn_superseded_stop("runner", handle, "session")
+            await asyncio.gather(*host._runner_stop_tasks)
+        assert "Stopped superseded runner runner for session session" in caplog.text
+
+    assert "runner" not in host._runners
+    assert not handle.stop_in_progress
+    assert host._session_stops.status("session", "runner") == (
+        "unknown" if timed_out else "stopped"
+    )

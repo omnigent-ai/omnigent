@@ -165,7 +165,7 @@ from omnigent.server.proactive_agent import reject_proactive_agent_id
 from omnigent.server.proactive_agent import (
     start_provisioning as start_proactive_provisioning,
 )
-from omnigent.server.project_session_cleanup import project_uses_factory
+from omnigent.server.project_session_cleanup import factory_project_resolver, project_uses_factory
 from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import SessionAccess
 from omnigent.server.routes._auth_helpers import (
@@ -3583,6 +3583,9 @@ def register_core_routes(
                         [project_id for _, project_id in source.sessions if project_id],
                         user_id=user_id,
                     )
+                uses_factory = factory_project_resolver(
+                    getattr(request.app.state, "factory", None)
+                )
                 for proj in projects:
                     icon = proj.config.get("icon")
                     summaries.append(
@@ -3592,9 +3595,7 @@ def register_core_routes(
                             icon=icon if isinstance(icon, str) else None,
                             muted=proj.config.get("muted") is True,
                             factory_enabled=factory_config_enabled(proj.config),
-                            project_sessions_cleanup=project_uses_factory(
-                                proj, getattr(request.app.state, "factory", None)
-                            ),
+                            project_sessions_cleanup=uses_factory(proj),
                         )
                     )
             from omnigent.stores.project_store import apply_project_order
@@ -5321,6 +5322,7 @@ def register_core_routes(
         withdraw_startup: bool = False,
         cleanup_project_id: str | None = None,
         wait_for_stop: bool = False,
+        cleanup_owner_id: str | None = None,
     ) -> bool:
         """Persist archive state and schedule teardown only after a successful write."""
         if expected_runner is not None:
@@ -5377,6 +5379,7 @@ def register_core_routes(
                 "after_turn": normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
                 == lifecycle_id,
                 "cleanup_factory": getattr(request.app.state, "factory", None),
+                "cleanup_owner_id": cleanup_owner_id,
             }
             if wait_for_stop:
                 from omnigent.db.db_models import current_workspace_id
@@ -5487,6 +5490,7 @@ def register_core_routes(
             withdraw_startup=withdraw_startup,
             cleanup_project_id=cleanup_project.id if cleanup_project is not None else None,
             wait_for_stop=wait_for_stop,
+            cleanup_owner_id=user_id if permission_store is not None else None,
         ):
             return False
         await asyncio.to_thread(
@@ -6802,7 +6806,11 @@ def register_core_routes(
                 raise _session_not_found()
         if body.archived is not None:
             await _set_session_archived(
-                request, session_id, body.archived, delete_worktree=body.delete_worktree
+                request,
+                session_id,
+                body.archived,
+                delete_worktree=body.delete_worktree,
+                cleanup_owner_id=user_id if permission_store is not None else None,
             )
             if body.archived is True and not archived_before:
                 session_triggers.notify("session.archived", session_id)

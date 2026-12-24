@@ -1352,6 +1352,7 @@ async def _archive_stop(
     host_session_recoverer: HostSessionRecoverer | None = None,
     require_stop_ack: bool = False,
     cleanup_factory: Any = None,
+    cleanup_owner_id: str | None = None,
 ) -> bool:
     """
     Stop an archived session and tear down its host-launched runner.
@@ -1543,15 +1544,15 @@ async def _archive_stop(
                     and cleanup_factory is not None
                     and conv.project_id
                     and cleanup_factory.may_be_enabled()
+                    and (not cleanup_factory.authenticated or cleanup_owner_id is not None)
+                    and cleanup_factory.enabled_for(cleanup_owner_id)
                 ):
-                    from omnigent.server.project_session_cleanup import project_uses_factory
+                    from omnigent.stores.project_store import factory_config_enabled
 
                     project = await asyncio.to_thread(
                         cleanup_factory.project, conv.project_id, refresh_gate=False
                     )
-                    record_stop = project is not None and project_uses_factory(
-                        project, cleanup_factory
-                    )
+                    record_stop = project is not None and factory_config_enabled(project.config)
                 if record_stop and runner_teardown_ok:
                     from omnigent.server.project_session_cleanup import (
                         _STOP_RECEIPT_LABEL,
@@ -1682,6 +1683,7 @@ def _spawn_archive_stop(
     after_turn: bool = False,
     require_stop_ack: bool = False,
     cleanup_factory: Any = None,
+    cleanup_owner_id: str | None = None,
 ) -> asyncio.Task[bool]:
     """
     Defer :func:`_archive_stop` past the undo grace, as a retained task.
@@ -1735,6 +1737,7 @@ def _spawn_archive_stop(
         options: dict[str, Any] = {"require_stop_ack": True} if require_stop_ack else {}
         if cleanup_factory is not None:
             options["cleanup_factory"] = cleanup_factory
+            options["cleanup_owner_id"] = cleanup_owner_id
         return await _archive_stop(
             session_id,
             conversation_store,

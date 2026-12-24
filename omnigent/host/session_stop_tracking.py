@@ -35,14 +35,23 @@ class SessionStopTracking:
             self._stopped[key] = True
 
     async def finish[Result](
-        self, session_id: str, runner_id: str, teardown: Awaitable[Result]
+        self,
+        session_id: str,
+        runner_id: str,
+        teardown: Awaitable[Result],
+        *,
+        confirmed: Callable[[Result], bool] | None = None,
     ) -> Result:
         """Retain completion even when the request awaiting teardown disconnects."""
 
         async def complete() -> Result:
-            result = await teardown
-            self.completed(session_id, runner_id)
-            return result
+            try:
+                result = await teardown
+                if confirmed is None or confirmed(result):
+                    self.completed(session_id, runner_id)
+                return result
+            finally:
+                self._active.pop((session_id, runner_id), None)
 
         return await await_joined(complete())
 
