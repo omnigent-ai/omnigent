@@ -11,18 +11,21 @@ resolve reads nothing. Owners' calls and other tools are not scoped.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import AsyncGenerator, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import event
 
 from omnigent.db.utils import clear_engine_cache
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runner import tool_dispatch
 from omnigent.server import mcp_identity
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, UnifiedAuthProvider
+from omnigent.server.routes._sessions.orchestration import _mcp_ok_text_json_response
 from omnigent.server.routes.sessions import create_sessions_router, routes_agent
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -266,21 +269,173 @@ def test_an_editor_lists_only_the_sessions_they_can_read(stores: Any, executed: 
     assert executed == ["sys_session_list"]
 
 
-def test_a_cursor_after_a_removed_session_is_dropped(stores: Any, executed: list[str]) -> None:
-    session = _Session(stores)
-    page = {"limit": 2, "has_more": {"sessions": True}, "next_cursor": "cursor-after-the-last-row"}
-    FAKE_RESULT["content"] = _listing(
-        [_row(session.shared.id), _row(session.private.id)], [], page
-    )
-    removed_last = _listed(_post(stores, session, EDITOR, "sys_session_list"))
-    FAKE_RESULT["content"] = _listing(
-        [_row(session.private.id), _row(session.shared.id)], [], page
-    )
-    kept_last = _listed(_post(stores, session, EDITOR, "sys_session_list"))
+def _cursor(position: str | None) -> str:
+    """A continuation cursor as the runner mints it, resuming after *position*."""
+    state = {"sessions": ("at", position) if position else ("end", None)}
+    return tool_dispatch._encode_discovery_cursor("sys_session_list", {}, state)  # type: ignore[return-value]
 
-    assert removed_last["page"] == {"limit": 2, "has_more": {"sessions": True}}
-    assert kept_last["page"] == page
-    assert kept_last["sessions"] == [_row(session.shared.id)]
+
+def test_a_cursor_is_kept_only_when_it_resumes_after_a_readable_session(
+    stores: Any, executed: list[str]
+) -> None:
+    session = _Session(stores)
+
+    def page_after(position: str | None, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        page = {"limit": 2, "has_more": {"sessions": True}, "next_cursor": _cursor(position)}
+        FAKE_RESULT["content"] = _listing(rows, [], page)
+        return _listed(_post(stores, session, EDITOR, "sys_session_list"))
+
+    readable = page_after(session.shared.id, [_row(session.private.id), _row(session.shared.id)])
+    unreadable = page_after(
+        session.private.id, [_row(session.shared.id), _row(session.private.id)]
+    )
+    # The runner can return no rows with a cursor past sessions it left out itself.
+    empty = page_after(session.private.id, [])
+    unreadable_boundary_after_readable_rows = page_after(
+        session.private.id, [_row(session.shared.id)]
+    )
+    FAKE_RESULT["content"] = _listing(
+        [_row(session.shared.id)],
+        [],
+        {"limit": 2, "has_more": {"sessions": True}, "next_cursor": "not-a-runner-cursor"},
+    )
+    opaque = _listed(_post(stores, session, EDITOR, "sys_session_list"))
+
+    assert readable["page"]["next_cursor"] == _cursor(session.shared.id)
+    assert readable["sessions"] == [_row(session.shared.id)]
+    for listing in (unreadable, empty, unreadable_boundary_after_readable_rows, opaque):
+        assert listing["page"] == {"limit": 2, "has_more": {"sessions": True}}
+
+
+def test_an_approval_request_passes_through_unfiltered(stores: Any, executed: list[str]) -> None:
+    # An ASK policy answers with a request for input, which the runner waits on and retries.
+    session = _Session(stores)
+    approval = {
+        "resultType": "input_required",
+        "inputRequests": {"elicit_1": {"method": "elicitation/create", "params": {}}},
+        "requestState": "state-token",
+    }
+    FAKE_RESULT["content"] = approval
+
+    body = _post(stores, session, EDITOR, "sys_session_list")
+
+    assert body["result"] == approval
+
+
+def _streamed_listing(monkeypatch: pytest.MonkeyPatch, listing: dict[str, Any]) -> None:
+    """Make the runner hand-off answer with a streamed result, as large results are."""
+    text_json = json.dumps(json.dumps(listing)).encode()
+
+    async def fake_tools_call(rpc_id: Any, *args: Any, **kwargs: Any) -> Any:
+        async def chunks() -> AsyncGenerator[bytes, None]:
+            for start in range(0, len(text_json), 4096):
+                yield text_json[start : start + 4096]
+
+        return _mcp_ok_text_json_response(rpc_id, chunks())
+
+    monkeypatch.setattr(routes_agent, "_handle_mcp_tools_call", fake_tools_call)
+
+
+def test_a_streamed_listing_is_filtered(stores: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    session = _Session(stores)
+    padded = {**_row(session.shared.id), "title": "x" * 70_000}
+    _streamed_listing(
+        monkeypatch, {"sub_agents": [], "sessions": [padded, _row(session.private.id)]}
+    )
+
+    listing = _listed(_post(stores, session, EDITOR, "sys_session_list"))
+
+    assert listing["sessions"] == [padded]
+
+
+def test_a_streamed_listing_over_the_read_bound_fails_closed(
+    stores: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = _Session(stores)
+    monkeypatch.setattr(routes_agent, "_LIST_FILTER_MAX_RESULT_BYTES", 1_000)
+    _streamed_listing(
+        monkeypatch,
+        {"sub_agents": [], "sessions": [{**_row(session.shared.id), "title": "x" * 2_000}]},
+    )
+
+    body = _post(stores, session, EDITOR, "sys_session_list")
+
+    assert "too large" in body["error"]["message"]
+    assert "result" not in body
+
+
+def _sub_agent_chain(stores: Any, root_id: str, depth: int) -> str:
+    """Create *depth* nested sub-agents under *root_id* and return the deepest one's id."""
+    conversation_store = stores[0]
+    parent = root_id
+    for _ in range(depth):
+        parent = conversation_store.create_conversation(parent_conversation_id=parent).id
+    return parent
+
+
+def test_a_parent_walk_past_its_bound_reads_as_unreadable(
+    stores: Any, executed: list[str]
+) -> None:
+    session = _Session(stores)
+    near = _sub_agent_chain(stores, session.shared.id, 2)
+    far = _sub_agent_chain(stores, session.shared.id, routes_agent._ACCESS_MAX_ANCESTORS)
+    FAKE_RESULT["content"] = _listing([_row(near), _row(far)], [])
+
+    listing = _listed(_post(stores, session, EDITOR, "sys_session_list"))
+
+    assert listing["sessions"] == [_row(near)]
+
+
+def _record_statements(engine: Any, seen: list[str], *fragments: str) -> None:
+    """Append to *seen* each SQL statement *engine* runs that contains every one of *fragments*."""
+
+    def record(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        if all(fragment in statement for fragment in fragments):
+            seen.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+
+
+def test_a_listing_reads_the_admin_status_and_labels_independently_of_its_size(
+    stores: Any, executed: list[str]
+) -> None:
+    # The initiator's admin status is read once a request, and the access checks load no labels.
+    conversation_store, permission_store, _agent_store = stores
+    session = _Session(stores)
+    admin_reads: list[str] = []
+    label_reads: list[str] = []
+    _record_statements(permission_store._engine, admin_reads, "is_admin", "FROM users")
+    _record_statements(conversation_store._conv_engine, label_reads, "FROM conversation_labels")
+
+    def list_sessions(count: int) -> tuple[int, int, int]:
+        ids = []
+        for _ in range(count):
+            conversation = conversation_store.create_conversation(title="Shared")
+            permission_store.grant(EDITOR, conversation.id, LEVEL_EDIT)
+            ids.append(conversation.id)
+        FAKE_RESULT["content"] = _listing([_row(conversation_id) for conversation_id in ids], [])
+        admin_reads.clear()
+        label_reads.clear()
+        listed = _listed(_post(stores, session, EDITOR, "sys_session_list"))["sessions"]
+        return len(admin_reads), len(label_reads), len(listed)
+
+    small = list_sessions(2)
+    large = list_sessions(20)
+
+    assert small[2] == 2
+    assert large[2] == 20
+    assert small[:2] == large[:2]
+
+
+@pytest.mark.parametrize("admin", [True, False])
+def test_an_admin_initiator_is_not_scoped(stores: Any, executed: list[str], admin: bool) -> None:
+    permission_store = stores[1]
+    session = _Session(stores)
+    permission_store.ensure_user(EDITOR, is_admin=admin)
+
+    body = _post(stores, session, EDITOR, REFUSED_TOOL)
+
+    assert _refused(body) is not admin
 
 
 def test_a_listing_naming_too_many_sessions_fails_closed(stores: Any, executed: list[str]) -> None:

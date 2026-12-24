@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 from collections.abc import Awaitable, Callable
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 from fastapi import (
     APIRouter,
@@ -16,7 +17,7 @@ from fastapi import (
     Request,
     UploadFile,
 )
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 
 from omnigent.automations_availability import (
     ACCEPTED_TOOL_GROUPS_HEADER,
@@ -70,6 +71,7 @@ from omnigent.server.auth import (
     LEVEL_READ,
     RESERVED_USER_LOCAL,
     AuthProvider,
+    effective_admin,
     local_single_user_enabled,
 )
 from omnigent.server.bundles import (
@@ -159,6 +161,14 @@ _TARGET_SESSION_ARGUMENTS = {
 # Bounds the access checks one filtered listing makes; the runner returns at most 100 session rows
 # a page, plus the caller's named sub-agents.
 _LIST_FILTER_MAX_SESSIONS = 200
+# Most sessions one access check walks up a sub-agent's parents; a longer chain reads as unreadable.
+_ACCESS_MAX_ANCESTORS = 32
+# Most session rows one filtered listing loads across all its checks; sessions checked after the
+# budget is spent read as unreadable.
+_LIST_FILTER_MAX_SESSION_READS = 2 * _LIST_FILTER_MAX_SESSIONS
+# Most bytes of a streamed sys_session_list result the filter reads; the runner bounds its
+# discovery output to 100,000 characters, which JSON escaping can grow.
+_LIST_FILTER_MAX_RESULT_BYTES = 2_000_000
 # Opt-in switch for scoping those tools; unset or any other value keeps the earlier behavior.
 MCP_PROXY_OWNER_TOOLS_OWNER_ONLY_ENV = "OMNIGENT_MCP_PROXY_OWNER_TOOLS_OWNER_ONLY"
 
@@ -166,6 +176,47 @@ MCP_PROXY_OWNER_TOOLS_OWNER_ONLY_ENV = "OMNIGENT_MCP_PROXY_OWNER_TOOLS_OWNER_ONL
 def mcp_proxy_owner_tools_owner_only() -> bool:
     """Whether non-owner calls of :data:`OWNER_CREDENTIALED_TOOL_NAMES` are scoped (default off)."""
     return os.environ.get(MCP_PROXY_OWNER_TOOLS_OWNER_ONLY_ENV, "").strip() == "1"
+
+
+class _KnownAdminStatus:
+    """A permission store that answers one principal's admin status from a value read once.
+
+    Every access check asks the store whether its principal is an admin; one request's checks
+    for the same initiator reuse a single read instead of repeating it per session.
+    """
+
+    def __init__(self, store: PermissionStore, user_id: str, is_admin: bool) -> None:
+        self._store = store
+        self._user_id = user_id
+        self._is_admin = is_admin
+
+    def is_admin(self, user_id: str) -> bool:
+        """Return the stored answer for the initiator; ask the store for anyone else."""
+        if user_id == self._user_id:
+            return self._is_admin
+        return self._store.is_admin(user_id)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._store, name)
+
+
+def _initiator_permissions(
+    initiator: str, permission_store: PermissionStore
+) -> PermissionStore | None:
+    """Read the initiator's admin status once; ``None`` when the initiator is an admin.
+
+    An admin reads every session, so their calls are not scoped. A principal the permission
+    store can't resolve (``INVALID_INPUT``) is not an admin.
+    """
+    try:
+        is_admin = permission_store.is_admin(initiator)
+    except OmnigentError as error:
+        if error.code != ErrorCode.INVALID_INPUT:
+            raise
+        is_admin = False
+    if effective_admin(is_admin):
+        return None
+    return cast(PermissionStore, _KnownAdminStatus(permission_store, initiator, is_admin))
 
 
 def _initiator_has_access(
@@ -181,7 +232,8 @@ def _initiator_has_access(
     """:func:`check_session_access`, where a principal the permission store can't resolve has no access.
 
     A turn's recorded actor may have left the workspace since, and a permission store may raise
-    ``INVALID_INPUT`` for a principal it doesn't know.
+    ``INVALID_INPUT`` for a principal it doesn't know. Session rows load without labels, and a
+    parent walk longer than :data:`_ACCESS_MAX_ANCESTORS` sessions denies access.
     """
     try:
         return check_session_access(
@@ -191,7 +243,9 @@ def _initiator_has_access(
             permission_store,
             conversation_store,
             conversation=conversation,
+            label_keys=(),
             ancestry=ancestry,
+            max_ancestors=_ACCESS_MAX_ANCESTORS,
         )
     except OmnigentError as error:
         if error.code != ErrorCode.INVALID_INPUT:
@@ -234,25 +288,55 @@ def _owner_tool_refusal(
     return None
 
 
+def _cursor_session_positions(cursor: object) -> list[str] | None:
+    """The positions a ``sys_session_list`` continuation cursor resumes after.
+
+    The runner's cursor is URL-safe base64 of JSON whose ``sections`` map each section to
+    ``[tag, position]``. Returns ``None`` when the cursor can't be read that way.
+    """
+    if not isinstance(cursor, str) or not cursor:
+        return None
+    try:
+        raw = base64.b64decode(cursor + "=" * (-len(cursor) % 4), altchars=b"-_", validate=True)
+        sections = json.loads(raw.decode("utf-8"))["sections"]
+        positions = []
+        for value in sections.values():
+            _tag, position = value
+            if position is not None:
+                if not isinstance(position, str):
+                    return None
+                positions.append(position)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    return positions
+
+
 def _readable_sessions_only(
     rpc_id: int | str | None,
-    response: Response,
+    body: bytes,
     initiator: str,
     permission_store: PermissionStore,
     conversation_store: ConversationStore,
-) -> Response:
+) -> Response | None:
     """Keep only the sessions *initiator* can read in a ``sys_session_list`` result.
 
-    A result of any other shape, or one naming more than :data:`_LIST_FILTER_MAX_SESSIONS`
-    sessions, is refused, so an unexpected result fails closed. A continuation cursor that
-    names a removed session is dropped.
+    Returns ``None`` when *body* passes unchanged: an error, or a request for input such as an
+    approval, which carries no listing. A result of any other shape, or one naming more than
+    :data:`_LIST_FILTER_MAX_SESSIONS` sessions, is refused, so an unexpected result fails
+    closed. A continuation cursor is kept only when every position it resumes after is a
+    session the initiator can read.
     """
     try:
-        data = json.loads(bytes(response.body))
+        data = json.loads(body)
     except ValueError:
         return _mcp_error_response(rpc_id, -32000, "sys_session_list result is unreadable")
+    if not isinstance(data, dict):
+        return _mcp_error_response(rpc_id, -32000, "sys_session_list result is unreadable")
     if "error" in data:
-        return response
+        return None
+    result = data.get("result")
+    if isinstance(result, dict) and result.get("resultType") == "input_required":
+        return None
     try:
         content = data["result"]["content"]
         if len(content) != 1 or content[0].get("type") != "text":
@@ -262,51 +346,111 @@ def _readable_sessions_only(
             raise ValueError("unexpected listing")
         # Global rows name their session by session_id; sub-agent rows by conversation_id.
         sections = {"sessions": "session_id", "sub_agents": "conversation_id"}
-        named = {
-            row.get(key)
-            for section, key in sections.items()
-            for row in listing.get(section) or []
-            if isinstance(row, dict)
-        }
+        named = list(
+            dict.fromkeys(
+                row.get(key)
+                for section, key in sections.items()
+                for row in listing.get(section) or []
+                if isinstance(row, dict)
+            )
+        )
         if len(named) > _LIST_FILTER_MAX_SESSIONS:
             return _mcp_error_response(
                 rpc_id,
                 -32000,
                 "sys_session_list result names too many sessions; pass a smaller limit",
             )
+        page = listing.get("page")
+        cursor = page.get("next_cursor") if isinstance(page, dict) else None
+        cursor_positions = _cursor_session_positions(cursor) if cursor is not None else []
         ancestry: dict[str, Conversation | None] = {}
-        readable = {
-            conversation_id
-            for conversation_id in named
-            if isinstance(conversation_id, str)
-            and _initiator_has_access(
-                initiator,
-                conversation_id,
-                LEVEL_READ,
-                permission_store,
-                conversation_store,
-                ancestry=ancestry,
+
+        def readable(conversation_id: object) -> bool:
+            return (
+                isinstance(conversation_id, str)
+                and len(ancestry) < _LIST_FILTER_MAX_SESSION_READS
+                and _initiator_has_access(
+                    initiator,
+                    conversation_id,
+                    LEVEL_READ,
+                    permission_store,
+                    conversation_store,
+                    ancestry=ancestry,
+                )
             )
-        }
+
+        readable_ids = {conversation_id for conversation_id in named if readable(conversation_id)}
         for section, key in sections.items():
             if section not in listing:
                 continue
-            rows = listing[section]
-            kept = [row for row in rows if isinstance(row, dict) and row.get(key) in readable]
-            page = listing.get("page")
-            if (
-                section == "sessions"
-                and rows
-                and kept[-1:] != rows[-1:]
-                and isinstance(page, dict)
-            ):
-                # The cursor continues after the last row, so it would carry that session's id.
-                page.pop("next_cursor", None)
-            listing[section] = kept
+            listing[section] = [
+                row
+                for row in listing[section]
+                if isinstance(row, dict) and row.get(key) in readable_ids
+            ]
+        if (
+            isinstance(page, dict)
+            and cursor is not None
+            and (
+                cursor_positions is None
+                or not all(
+                    position in readable_ids or readable(position) for position in cursor_positions
+                )
+            )
+        ):
+            # The cursor carries the session ids it resumes after.
+            page.pop("next_cursor", None)
         content[0]["text"] = json.dumps(listing)
     except (KeyError, TypeError, ValueError, AttributeError):
         return _mcp_error_response(rpc_id, -32000, "sys_session_list result is unreadable")
     return _mcp_ok_response(rpc_id, data["result"])
+
+
+async def _response_body(response: Response) -> bytes | None:
+    """The bytes of *response*, reading a streamed one up to :data:`_LIST_FILTER_MAX_RESULT_BYTES`.
+
+    Returns ``None`` when a streamed body is larger than that.
+    """
+    if not isinstance(response, StreamingResponse):
+        return bytes(response.body)
+    chunks: list[bytes] = []
+    size = 0
+    iterator = response.body_iterator
+    try:
+        async for chunk in iterator:
+            data = chunk.encode() if isinstance(chunk, str) else bytes(chunk)
+            size += len(data)
+            if size > _LIST_FILTER_MAX_RESULT_BYTES:
+                return None
+            chunks.append(data)
+    finally:
+        close = getattr(iterator, "aclose", None)
+        if close is not None:
+            await close()
+    return b"".join(chunks)
+
+
+async def _filtered_session_listing(
+    rpc_id: int | str | None,
+    response: Response,
+    initiator: str,
+    permission_store: PermissionStore,
+    conversation_store: ConversationStore,
+) -> Response:
+    """Apply :func:`_readable_sessions_only` to a ``sys_session_list`` response."""
+    body = await _response_body(response)
+    if body is None:
+        return _mcp_error_response(
+            rpc_id, -32000, "sys_session_list result is too large; pass a smaller limit"
+        )
+    filtered = await asyncio.to_thread(
+        _readable_sessions_only, rpc_id, body, initiator, permission_store, conversation_store
+    )
+    if filtered is not None:
+        return filtered
+    if isinstance(response, StreamingResponse):
+        return Response(content=body, media_type=response.media_type)
+    return response
 
 
 # User-Agent products of Omnigent clients that read bundles as written (see agent/contents).
@@ -1098,22 +1242,34 @@ def register_agent_routes(
             # The initiator is the turn's user for a runner's call, else the caller. A missing
             # initiator means no authenticated user (auth off), so there is no non-owner to scope.
             initiator = (actor or {}).get("run_as")
-            scoped = (
-                isinstance(tool_name, str)
+            # The initiator's checks share one read of their admin status; None for an admin.
+            initiator_permissions = (
+                await asyncio.to_thread(_initiator_permissions, initiator, permission_store)
+                if isinstance(tool_name, str)
                 and tool_name in OWNER_CREDENTIALED_TOOL_NAMES
                 and mcp_proxy_owner_tools_owner_only()
                 and permission_store is not None
+                and initiator is not None
+                else None
+            )
+            scoped = (
+                initiator_permissions is not None
                 and initiator is not None
                 and not await asyncio.to_thread(
                     _is_owner_initiator,
                     initiator,
                     session_id,
-                    permission_store,
+                    initiator_permissions,
                     conversation_store,
                     conv,
                 )
             )
-            if scoped and isinstance(tool_name, str) and initiator is not None:
+            if (
+                scoped
+                and isinstance(tool_name, str)
+                and initiator is not None
+                and initiator_permissions is not None
+            ):
                 arguments = params.get("arguments")
                 refusal = await asyncio.to_thread(
                     _owner_tool_refusal,
@@ -1121,7 +1277,7 @@ def register_agent_routes(
                     arguments if isinstance(arguments, dict) else {},
                     session_id,
                     initiator,
-                    permission_store,
+                    initiator_permissions,
                     conversation_store,
                 )
                 if refusal is not None:
@@ -1147,14 +1303,14 @@ def register_agent_routes(
                 authorized_caller=user_id,
                 required_policies=pi_ask_path_required_policies(params["name"]) if pi_ask else (),
             )
-            if scoped and tool_name == _SESSION_LIST_TOOL and initiator is not None:
-                return await asyncio.to_thread(
-                    _readable_sessions_only,
-                    rpc_id,
-                    response,
-                    initiator,
-                    permission_store,
-                    conversation_store,
+            if (
+                scoped
+                and tool_name == _SESSION_LIST_TOOL
+                and initiator is not None
+                and initiator_permissions is not None
+            ):
+                return await _filtered_session_listing(
+                    rpc_id, response, initiator, initiator_permissions, conversation_store
                 )
             return response
 
