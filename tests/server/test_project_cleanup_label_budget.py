@@ -30,6 +30,14 @@ async def test_cleanup_label_reads_remain_projected(
     try:
         async with _client(app) as client:
             root, project = await _seed(db_uri, client, opted_in=True, level=None)
+            from omnigent.db.db_models import SqlConversationMetadata
+
+            with store._engine.begin() as db:
+                db.execute(
+                    sa.update(SqlConversationMetadata)
+                    .where(SqlConversationMetadata.id == root)
+                    .values(workspace="/tmp/" + "directory/" * 40)
+                )
             sibling = store.create_conversation(agent_id=AGENT_ID, project_id=project)
             store.add_new_sibling(root, sibling.id, user_id=ALICE, move_existing=True)
             unrelated = {f"user.label.{n}": "value" for n in range(256)}
@@ -60,6 +68,9 @@ async def test_cleanup_label_reads_remain_projected(
                 kept = store.get_conversation(session_id)
                 assert kept is not None and kept.archived and kept.project_id is None
                 assert kept.labels.items() >= unrelated.items()
+                from omnigent.server.project_session_cleanup import _MEMBER_TEARDOWN_LABEL
+
+                assert len(kept.labels[_MEMBER_TEARDOWN_LABEL]) == 64
     finally:
         app.state.factory.close()
 
@@ -307,12 +318,27 @@ async def test_archive_stop_runner_routing_uses_projected_labels(db_uri: str) ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("walk_kind", ["descendants", "runner_statuses"])
-async def test_cleanup_walks_resume_with_a_total_read_budget(db_uri: str, walk_kind: str) -> None:
+async def test_cleanup_walks_resume_with_a_total_read_budget(
+    runtime_init: None, db_uri: str, walk_kind: str
+) -> None:
     import json
     from types import SimpleNamespace
 
-    from omnigent.server.project_cleanup_walks import CleanupPending, cleanup_walk_scope
-    from omnigent.server.routes._sessions.helpers import _collect_descendant_conversation_ids
+    from omnigent.runner.routing import RunnerRouter
+    from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+    from omnigent.server.host_session_recovery import HostSessionRecoverer
+    from omnigent.server.project_cleanup_walks import (
+        CLEANUP_WALK_MEMBER_CAP,
+        CLEANUP_WALK_PAYLOAD_BYTES,
+        CleanupCollectionTooLarge,
+        CleanupPending,
+        cleanup_walk_scope,
+        descendant_walks,
+        runner_status_walks,
+    )
+    from omnigent.server.routes._sessions import common
+    from omnigent.stores.host_store import HostStore
+    from tests._helpers.statements import recorded_statements
 
     store = SqlAlchemyConversationStore(db_uri)
     runner_id, host_id = "a" * 32, "b" * 32
@@ -321,42 +347,100 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(db_uri: str, walk_k
         store.create_conversation(
             agent_id=AGENT_ID, parent_conversation_id=root.id, runner_id=runner_id
         ).id
-        for _ in range(1100)
+        for _ in range(CLEANUP_WALK_MEMBER_CAP - 1)
     }
+    for session_id in {root.id, *children}:
+        store.set_host_id(session_id, host_id, workspace="/tmp/demo")
+        store.set_session_live_status(session_id, "running")
+        common._session_status_cache[session_id] = "running"
     frames = []
     connection = SimpleNamespace(pending_stops={})
 
     def send(conn, text):
         frame = json.loads(text)
         frames.append(frame)
-        conn.pending_stops[frame["request_id"]].set_result({"status": "stopped"})
+        conn.pending_stops[frame["request_id"]].set_result(
+            {"status": "stopped", "exit_confirmed": True}
+        )
 
     registry = SimpleNamespace(get=lambda _: connection, send_text=send)
-    calls = 0
-    while True:
-        calls += 1
-        with cleanup_walk_scope() as budget:
-            try:
-                if walk_kind == "descendants":
-                    found = await _collect_descendant_conversation_ids(
-                        store, root.id, cleanup=True
+    router = RunnerRouter(registry=TunnelRegistry(), conversation_store=store)
+    recoverer = HostSessionRecoverer(store, registry, HostStore(db_uri), router, None)
+
+    async def consume():
+        if walk_kind == "descendants":
+            return await orchestration._best_effort_stop(root.id, store, router, cleanup=True)
+        return await orchestration._stop_host_runner_intentionally(
+            root.id,
+            host_id,
+            runner_id,
+            registry,
+            store,
+            host_session_recoverer=recoverer,
+            cleanup_ack=True,
+        )
+
+    try:
+        calls = 0
+        while True:
+            calls += 1
+            with cleanup_walk_scope() as budget, recorded_statements(db_uri) as statements:
+                if calls == 1:
+                    budget.keys_left = CLEANUP_WALK_MEMBER_CAP // 2
+                try:
+                    result = await consume()
+                except CleanupPending:
+                    assert budget.progressed
+                    assert not frames
+                    walk = (
+                        descendant_walks[root.id]
+                        if walk_kind == "descendants"
+                        else runner_status_walks[runner_id]
                     )
-                    assert set(found) == children
+                    assert walk.payload_bytes <= CLEANUP_WALK_PAYLOAD_BYTES
                 else:
-                    assert await orchestration._stop_host_runner_intentionally(
-                        root.id, host_id, runner_id, registry, store, cleanup_ack=True
+                    assert (
+                        result is True
+                        if walk_kind == "runner_statuses"
+                        else set(result) == children
                     )
-            except CleanupPending:
-                assert budget.progressed
-                assert not frames
-            else:
-                break
-            finally:
-                assert 0 <= budget.keys_left <= 500
-                assert 0 <= budget.statements_left <= 1024
-        assert calls < 10
-    assert calls >= 3
-    assert len(frames) == (1 if walk_kind == "runner_statuses" else 0)
+                    break
+                finally:
+                    # Count actual consumer SQL, including recovery and settlement writes.
+                    work = [sql for sql in statements if not sql.startswith("PRAGMA ")]
+                    assert len(work) + len(frames) <= 1024 - budget.statements_left
+                    assert 0 <= budget.keys_left <= 500
+                    assert 0 <= budget.statements_left <= 1024
+            assert calls < 10
+        assert calls >= 2
+        assert len(frames) == (1 if walk_kind == "runner_statuses" else 0)
+        if walk_kind == "runner_statuses":
+            assert any("UPDATE omnigent_conversation_metadata" in sql for sql in statements)
+            for session_id in {root.id, *children}:
+                assert store.get_session_recovery(session_id).phase == "stopped"
+                assert store.get_conversation(session_id).live_status == "idle"
+        descendant_walks.pop(root.id, None)
+        runner_status_walks.pop(runner_id, None)
+        for _ in range(2):
+            store.create_conversation(
+                agent_id=AGENT_ID, parent_conversation_id=root.id, runner_id=runner_id
+            )
+        frames.clear()
+        with cleanup_walk_scope(), recorded_statements(db_uri) as statements:
+            with pytest.raises(CleanupCollectionTooLarge) as refusal:
+                await consume()
+        assert refusal.value.fields["retryable"] is False
+        assert not frames
+        assert not any(
+            sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE")) for sql in statements
+        )
+        assert root.id not in descendant_walks and runner_id not in runner_status_walks
+    finally:
+        for session_id in {root.id, *children}:
+            common._session_status_cache.pop(session_id, None)
+        descendant_walks.pop(root.id, None)
+        runner_status_walks.pop(runner_id, None)
+        await router.aclose()
 
 
 @pytest.mark.asyncio
@@ -367,6 +451,7 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(db_uri: str, walk_k
         ("malformed", False, True),
         ("failed", False, False),
         ("stopped", True, True),
+        ("legacy", True, False),
         ("malformed", True, False),
         ("failed", True, False),
     ],
@@ -384,7 +469,11 @@ async def test_cleanup_acknowledgements_preserve_default_stop_contract(
     def send(conn, text):
         frame = json.loads(text)
         conn.pending_stops[frame["request_id"]].set_result(
-            {"status": status, "error": "unknown runner: runner"}
+            {
+                "status": "stopped" if status == "legacy" else status,
+                "exit_confirmed": None if status == "legacy" else status == "stopped",
+                "error": "unknown runner: runner",
+            }
         )
 
     registry = SimpleNamespace(get=lambda _: connection, send_text=send)
@@ -406,6 +495,7 @@ async def test_cleanup_acknowledgements_preserve_default_stop_contract(
     "state",
     [
         "lost_acknowledgement",
+        "stop_timeout",
         "normal_exit",
         "expired_sharer_archive",
         "host_restarted",
@@ -439,15 +529,18 @@ async def test_cleanup_recovers_exact_session_stop_status(
 ) -> None:
     import json
     import os
+    import subprocess
     from contextlib import ExitStack
     from types import SimpleNamespace
+    from unittest.mock import Mock
 
     from omnigent.db.db_models import SqlConversationMetadata
-    from omnigent.host.connect import HostProcess
+    from omnigent.host.connect import HostProcess, _RunnerHandle
     from omnigent.host.frames import (
         CAP_SESSION_STOP_STATUS,
         HostSessionStopStatusFrame,
         HostSessionStopStatusResultFrame,
+        HostStopRunnerFrame,
         decode_host_frame,
         encode_host_frame,
     )
@@ -490,6 +583,11 @@ async def test_cleanup_recovers_exact_session_stop_status(
     host._runners = {}
     host._pending_runner_launches = {}
     host._runner_stop_tasks = set()
+    host._chrome_browser = None
+    host._maintenance_janitor = None
+    process = Mock(spec=subprocess.Popen)
+    process.poll.return_value = None
+    process.wait.side_effect = subprocess.TimeoutExpired(cmd="runner stop", timeout=5.0)
     ordinary_archive = False
     recovered = False
     reply_sent = False
@@ -498,6 +596,7 @@ async def test_cleanup_recovers_exact_session_stop_status(
     processes = ExitStack()
     lock_process = None
     lock_states = {
+        "stop_timeout",
         "host_restarted_exited",
         "host_restarted_live_lock",
         "host_restarted_lost_reply",
@@ -535,6 +634,11 @@ async def test_cleanup_recovers_exact_session_stop_status(
         assert isinstance(decoded, HostSessionStopStatusResultFrame)
         conn.pending_session_stop_status[frame.request_id].set_result(vars(decoded))
 
+    async def answer_stop(conn, frame):
+        result = await host._handle_stop(frame)
+        decoded = decode_host_frame(encode_host_frame(result))
+        conn.pending_stops[frame.request_id].set_result(vars(decoded))
+
     def send(conn, text):
         raw = json.loads(text)
         sent.append(raw["kind"])
@@ -545,6 +649,8 @@ async def test_cleanup_recovers_exact_session_stop_status(
             if state == "timeout" and not recovered:
                 return
             replies.add(asyncio.create_task(answer_status(conn, frame)))
+        elif isinstance(frame, HostStopRunnerFrame) and state == "stop_timeout":
+            replies.add(asyncio.create_task(answer_stop(conn, frame)))
         elif raw["kind"] == "host.runner_status":
             conn.pending_runner_status[raw["request_id"]].set_result({"status": "unknown"})
         elif state == "lost_acknowledgement":
@@ -561,7 +667,9 @@ async def test_cleanup_recovers_exact_session_stop_status(
     monkeypatch.setattr(
         sessions_facade, "_HOST_RUNNER_STATUS_TIMEOUT_S", 0.25 if state in lock_states else 0.01
     )
-    monkeypatch.setattr(helpers, "_STOP_RUNNER_RESULT_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(
+        helpers, "_STOP_RUNNER_RESULT_TIMEOUT_S", 0.25 if state == "stop_timeout" else 0.01
+    )
     monkeypatch.setattr(app.state.host_registry, "send_text", send)
     monkeypatch.setattr(
         app.state.host_registry,
@@ -596,7 +704,9 @@ async def test_cleanup_recovers_exact_session_stop_status(
             root, project = await _seed(db_uri, client, opted_in=True, level=None)
             store.set_host_id(root, host_id, workspace="/tmp/demo")
             store.set_runner_id(root, runner_id)
-            store.update_conversation(root, archived=state != "lost_acknowledgement")
+            store.update_conversation(
+                root, archived=state not in {"lost_acknowledgement", "stop_timeout"}
+            )
             tracking.started(root, runner_id)
             if state == "expired_sharer_archive":
                 assert app.state.factory.enabled_for(ALICE)
@@ -678,8 +788,13 @@ async def test_cleanup_recovers_exact_session_stop_status(
                         .where(SqlConversationMetadata.id == root)
                         .values(runner_id=None)
                     )
+            if state == "stop_timeout":
+                tracking.started(root, runner_id)
+                host._runners[runner_id] = _RunnerHandle(
+                    process, tmp_path / "runner.log", session_id=root
+                )
             url = f"/v1/projects/{project}/sessions:cleanup"
-            if state in lock_states:
+            if state in lock_states and state != "stop_timeout":
                 assert await asyncio.wait_for(
                     host._session_stop_status(root, runner_id), timeout=2
                 ) == (
@@ -706,6 +821,13 @@ async def test_cleanup_recovers_exact_session_stop_status(
                 assert sent.count("host.stop_runner") == (state == "lost_acknowledgement")
                 assert sent.count("host.session_stop_status") == 1
             else:
+                if state == "stop_timeout":
+                    assert process.wait.call_count == 2
+                    process.terminate.assert_called_once()
+                    process.kill.assert_called_once()
+                    assert tracking.status(root, runner_id) == "unknown"
+                    assert response.status_code == 409, response.text
+                    assert response.json()["error"]["retryable"] is True
                 if state == "host_restarted" or state in lock_states:
                     assert response.status_code == 409, response.text
                 current = store.get_conversation(root)
@@ -716,6 +838,7 @@ async def test_cleanup_recovers_exact_session_stop_status(
                 if state == "upgrade":
                     assert response.status_code == 409
                     assert response.json()["error"]["cleanup_code"] == "host_upgrade_required"
+                    assert response.json()["error"]["retryable"] is True
                     assert "Upgrade host 'local'" in response.json()["error"]["message"]
                     assert sent == []
                 recovered = True
@@ -857,5 +980,36 @@ async def test_cleanup_preview_counts_collaborator_activity_across_pages(
             assert current is not None and current.project_id is None
             deleted = await client.delete(f"/v1/projects/{project}", headers=AS_ALICE)
             assert deleted.status_code == 200
+
+            # Missing-history members count too, without scanning the whole range.
+            import uuid
+
+            from omnigent.db.db_models import SqlConversationMetadata
+            from omnigent.stores.conversation_store import PROJECT_MEMBER_COUNT_CAP
+            from tests._helpers.statements import recorded_statements
+
+            _, large_project = await _seed(db_uri, client, opted_in=True, level=None)
+            with store._engine.begin() as db:
+                db.execute(
+                    sa.insert(SqlConversationMetadata),
+                    [
+                        {"id": uuid.uuid4().hex, "project_id": large_project}
+                        for _ in range(PROJECT_MEMBER_COUNT_CAP + 4)
+                    ],
+                )
+            frames.clear()
+            with recorded_statements(db_uri) as statements:
+                refusal = await client.delete(f"/v1/projects/{large_project}", headers=AS_ALICE)
+            assert refusal.status_code == 409
+            fields = refusal.json()["error"]
+            assert fields["remaining_members"] == PROJECT_MEMBER_COUNT_CAP + 1
+            assert fields["remaining_members_truncated"] is True
+            counts = [
+                sql
+                for sql in statements
+                if "count(" in sql.lower() and "omnigent_conversation_metadata" in sql
+            ]
+            assert counts and all("limit" in sql.lower() for sql in counts)
+            assert not frames
     finally:
         app.state.factory.close()

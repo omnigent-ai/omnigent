@@ -1098,6 +1098,12 @@ async def _best_effort_stop(
         descendant_ids = await _collect_descendant_conversation_ids(
             conversation_store, session_id, **options
         )
+        if cleanup:
+            from omnigent.server.project_cleanup_walks import current_cleanup_budget
+
+            budget = current_cleanup_budget()
+            assert budget is not None
+            budget.reserve_consumer(len(descendant_ids) + 1)
         status = _session_status_with_child_rollup(session_id, descendant_ids)
         own_status = _session_status_from_cache(session_id)
     except CleanupPending:
@@ -1204,9 +1210,12 @@ async def _stop_host_runner_intentionally(
     lock = _intentional_runner_stop_locks.setdefault(runner_id, asyncio.Lock())
     async with lock:
         from omnigent.server.project_cleanup_walks import (
+            CLEANUP_WALK_MEMBER_CAP,
+            CleanupCollectionTooLarge,
             CleanupPending,
             RunnerStatusWalk,
             current_cleanup_budget,
+            require_cleanup_collection_size,
             runner_status_walks,
         )
 
@@ -1221,7 +1230,7 @@ async def _stop_host_runner_intentionally(
         try:
             while not walk.complete:
                 limit = (
-                    budget.take(_RUNNER_STOP_STATUS_BATCH_SIZE)
+                    budget.take(CLEANUP_WALK_MEMBER_CAP + 1 - len(statuses))
                     if budget is not None
                     else _RUNNER_STOP_STATUS_BATCH_SIZE
                 )
@@ -1233,11 +1242,21 @@ async def _stop_host_runner_intentionally(
                 )
                 if budget is not None:
                     budget.read(len(batch), limit)
+                if cleanup_ack:
+                    size = walk.payload_bytes + sum(
+                        len(key.encode()) + len((value or "").encode()) + 32
+                        for key, value in batch
+                    )
+                    require_cleanup_collection_size(len(statuses) + len(batch), size)
+                    walk.payload_bytes = size
                 statuses.update(batch)
                 if len(batch) < limit:
                     walk.complete = True
                     break
                 after = walk.after = batch[-1][0]
+        except CleanupCollectionTooLarge:
+            runner_status_walks.pop(runner_id, None)
+            raise
         except CleanupPending:
             raise
         except Exception:
@@ -1252,10 +1271,20 @@ async def _stop_host_runner_intentionally(
                 exc_info=True,
                 extra={"session_id": session_id},
             )
-        for related_id, handle in _runner_relay_tasks.items():
-            if handle.runner_id == runner_id and not handle.task.done():
-                statuses.setdefault(related_id, None)
+        if not cleanup_ack:
+            for related_id, handle in _runner_relay_tasks.items():
+                if handle.runner_id == runner_id and not handle.task.done():
+                    statuses.setdefault(related_id, None)
+        if cleanup_ack:
+            require_cleanup_collection_size(
+                len(statuses) + (session_id not in statuses),
+                walk.payload_bytes + len(session_id.encode()) + 32,
+            )
         statuses.setdefault(session_id, None)
+        if cleanup_ack:
+            if budget is not None:
+                # Includes conversation, recovery, settlement and control work.
+                budget.reserve_consumer(len(statuses))
         marked: set[str] = set()
         stop_targets: set[str] = set()
         completed_stop_relays: dict[str, tuple[_RelayHandle, int]] = {}
@@ -1467,7 +1496,7 @@ async def _archive_stop(
             exc_info=True,
             extra={"session_id": session_id},
         )
-    from omnigent.server.project_cleanup_walks import CleanupPending
+    from omnigent.server.project_cleanup_walks import CleanupCollectionTooLarge, CleanupPending
     from omnigent.server.project_session_cleanup import (
         HostUpgradeRequired,
         query_session_stop_status,
@@ -1501,7 +1530,13 @@ async def _archive_stop(
                     status = await _query_host_runner_status(
                         host_conn, host_registry, conv.runner_id
                     )
-                    runner_teardown_ok = status in ("dead", "unknown")
+                    runner_teardown_ok = status == "dead" or (
+                        status == "unknown"
+                        and await query_session_stop_status(
+                            conv, conversation_store, host_registry
+                        )
+                        == "stopped"
+                    )
                 elif receipt:
                     runner_teardown_ok = True
                 elif not owns_runner:
@@ -1524,12 +1559,7 @@ async def _archive_stop(
                         host_session_recoverer=host_session_recoverer,
                         **options,
                     )
-                if (
-                    require_stop_ack
-                    and not runner_teardown_ok
-                    and receipt_host is None
-                    and host_registry is not None
-                ):
+                if require_stop_ack and not runner_teardown_ok and host_registry is not None:
                     host_conn = host_registry.get(teardown_host_id)
                     if host_conn is not None:
                         runner_teardown_ok = (
@@ -1557,6 +1587,16 @@ async def _archive_stop(
                         and factory_config_enabled(project.config)
                         and cleanup_factory.enabled_for(project.user_id)
                     )
+                if record_stop and runner_teardown_ok and not require_stop_ack:
+                    # Legacy stop acknowledgements do not attest process exit.
+                    try:
+                        record_stop = (
+                            await query_session_stop_status(
+                                conv, conversation_store, host_registry
+                            )
+                        ) == "stopped"
+                    except HostUpgradeRequired:
+                        record_stop = False
                 if record_stop and runner_teardown_ok:
                     from omnigent.server.project_session_cleanup import (
                         _STOP_RECEIPT_LABEL,
@@ -1572,7 +1612,7 @@ async def _archive_stop(
                             )
                         },
                     )
-        except (CleanupPending, HostUpgradeRequired):
+        except (CleanupPending, CleanupCollectionTooLarge, HostUpgradeRequired):
             raise
         except Exception:  # noqa: BLE001
             runner_teardown_ok = False

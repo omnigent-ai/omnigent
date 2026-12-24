@@ -3021,7 +3021,11 @@ class HostProcess:
             session_id=handle.session_id,
         )
         return (
-            HostStopRunnerResultFrame(request_id=frame.request_id, status="stopped"),
+            HostStopRunnerResultFrame(
+                request_id=frame.request_id,
+                status="stopped",
+                exit_confirmed=confirmed if frame.stop_evidence else None,
+            ),
             confirmed,
         )
 

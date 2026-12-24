@@ -158,6 +158,8 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
         HostRunnerStatusFrame,
         HostStopRunnerFrame,
         HostStopRunnerResultFrame,
+        decode_host_frame,
+        encode_host_frame,
     )
 
     entered, release = asyncio.Event(), threading.Event()
@@ -193,7 +195,15 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
     with caplog.at_level(logging.INFO, logger="omnigent.host.connect"):
         if stop_kind == "ordinary":
             task = asyncio.create_task(
-                host._handle_stop(HostStopRunnerFrame(request_id="stop", runner_id="runner"))
+                host._handle_stop(
+                    decode_host_frame(
+                        encode_host_frame(
+                            HostStopRunnerFrame(
+                                request_id="stop", runner_id="runner", stop_evidence=True
+                            )
+                        )
+                    )
+                )
             )
         elif stop_kind == "superseded":
             handle.stop_requested = handle.stop_in_progress = True
@@ -226,7 +236,15 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
             else:
                 result = await task
     if stop_kind == "ordinary" and outcome != "error":
-        assert result == HostStopRunnerResultFrame(request_id="stop", status="stopped")
+        assert result == HostStopRunnerResultFrame(
+            request_id="stop", status="stopped", exit_confirmed=outcome == "reaped"
+        )
+        assert decode_host_frame(encode_host_frame(result)) == result
+        legacy = HostStopRunnerResultFrame(request_id="stop", status="stopped")
+        assert "exit_confirmed" not in encode_host_frame(legacy)
+        assert "stop_evidence" not in encode_host_frame(
+            HostStopRunnerFrame(request_id="stop", runner_id="runner")
+        )
     elif stop_kind == "superseded":
         assert result is None
         expected_log = (

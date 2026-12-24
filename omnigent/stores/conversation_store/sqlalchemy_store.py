@@ -158,6 +158,7 @@ from omnigent.stores.conversation_store import (
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    PROJECT_MEMBER_COUNT_CAP,
     RETIRED_PROJECT_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
@@ -3374,11 +3375,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._session("count_project_cleanup_members") as session:
             return (
                 session.scalar(
-                    select(func.count())
-                    .select_from(SqlConversationMetadata)
-                    .where(
-                        SqlConversationMetadata.workspace_id == current_workspace_id(),
-                        SqlConversationMetadata.project_id == project_id,
+                    select(func.count()).select_from(
+                        select(SqlConversationMetadata.id)
+                        .where(
+                            SqlConversationMetadata.workspace_id == current_workspace_id(),
+                            SqlConversationMetadata.project_id == project_id,
+                        )
+                        .limit(PROJECT_MEMBER_COUNT_CAP + 1)
+                        .subquery()
                     )
                 )
                 or 0

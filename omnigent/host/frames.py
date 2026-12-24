@@ -603,10 +603,12 @@ class HostStopRunnerFrame:
         e.g. ``"req_def456"``.
     :param runner_id: Runner to stop, e.g.
         ``"runner_token_abc123..."``.
+    :param stop_evidence: Include exact-generation exit confirmation for cleanup.
     """
 
     request_id: str
     runner_id: str
+    stop_evidence: bool = False
 
 
 @dataclass
@@ -618,11 +620,13 @@ class HostStopRunnerResultFrame:
     :param status: ``"stopped"`` or ``"failed"``.
     :param error: Error message when ``status`` is ``"failed"``.
         ``None`` on success.
+    :param exit_confirmed: Process exit was observed; omitted for legacy stop callers.
     """
 
     request_id: str
     status: str
     error: str | None = None
+    exit_confirmed: bool | None = None
 
 
 @dataclass
@@ -2420,22 +2424,24 @@ def encode_host_frame(frame: HostFrame) -> str:
             }
         )
     if isinstance(frame, HostStopRunnerFrame):
-        return _encode_payload(
-            {
-                "kind": HostFrameKind.STOP_RUNNER.value,
-                "request_id": frame.request_id,
-                "runner_id": frame.runner_id,
-            }
-        )
+        payload = {
+            "kind": HostFrameKind.STOP_RUNNER.value,
+            "request_id": frame.request_id,
+            "runner_id": frame.runner_id,
+        }
+        if frame.stop_evidence:
+            payload["stop_evidence"] = True
+        return _encode_payload(payload)
     if isinstance(frame, HostStopRunnerResultFrame):
-        return _encode_payload(
-            {
-                "kind": HostFrameKind.STOP_RUNNER_RESULT.value,
-                "request_id": frame.request_id,
-                "status": frame.status,
-                "error": frame.error,
-            }
-        )
+        payload = {
+            "kind": HostFrameKind.STOP_RUNNER_RESULT.value,
+            "request_id": frame.request_id,
+            "status": frame.status,
+            "error": frame.error,
+        }
+        if frame.exit_confirmed is not None:
+            payload["exit_confirmed"] = frame.exit_confirmed
+        return _encode_payload(payload)
     if isinstance(frame, HostRunnerExitedFrame):
         return _encode_payload(
             {
@@ -4118,6 +4124,7 @@ def _decode_stop_runner(msg: _JsonObject) -> HostStopRunnerFrame:
     return HostStopRunnerFrame(
         request_id=_required_str(msg, "request_id"),
         runner_id=_required_str(msg, "runner_id"),
+        stop_evidence=_optional_bool(msg, "stop_evidence"),
     )
 
 
@@ -4133,6 +4140,9 @@ def _decode_stop_runner_result(
         request_id=_required_str(msg, "request_id"),
         status=_required_str(msg, "status"),
         error=_optional_nullable_str(msg, "error"),
+        exit_confirmed=(
+            _required_bool(msg, "exit_confirmed") if "exit_confirmed" in msg else None
+        ),
     )
 
 

@@ -184,6 +184,12 @@ def _stop_recovery(
             previous.next_response_id or previous.response_id
         ) or current.host_id != previous.host_id:
             return
+        from omnigent.server.project_cleanup_walks import current_cleanup_budget
+
+        budget = current_cleanup_budget()
+        if budget is not None:
+            # Concurrent recovery replacement needs another bounded processing credit.
+            budget.reserve_consumer(1)
         previous = current
 
 

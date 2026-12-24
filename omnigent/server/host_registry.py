@@ -635,7 +635,7 @@ class HostConnection:
     pending_launches: dict[str, asyncio.Future[HostLaunchResult]] = field(
         default_factory=dict,
     )
-    pending_stops: dict[str, asyncio.Future[dict[str, str | None]]] = field(
+    pending_stops: dict[str, asyncio.Future[dict[str, str | bool | None]]] = field(
         default_factory=dict,
     )
     pending_session_stop_status: dict[str, asyncio.Future[dict[str, str | None]]] = field(

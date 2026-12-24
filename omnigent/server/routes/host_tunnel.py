@@ -1281,7 +1281,13 @@ async def _receive_loop(
         if isinstance(frame, HostStopRunnerResultFrame):
             future = conn.pending_stops.pop(frame.request_id, None)
             if future is not None and not future.done():
-                future.set_result({"status": frame.status, "error": frame.error})
+                result: dict[str, str | bool | None] = {
+                    "status": frame.status,
+                    "error": frame.error,
+                }
+                if frame.exit_confirmed is not None:
+                    result["exit_confirmed"] = frame.exit_confirmed
+                future.set_result(result)
             continue
 
         if isinstance(frame, HostRunnerExitedFrame):

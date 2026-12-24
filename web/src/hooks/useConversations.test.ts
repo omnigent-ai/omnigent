@@ -5339,6 +5339,7 @@ describe("useDeleteProject", () => {
           status: "needs_cleanup_confirmation",
           ticketCount: 0,
           remainingMembers: count,
+          remainingTruncated: false,
         });
       });
       expect(methods[0]).toBe("DELETE /v1/projects/p_1");

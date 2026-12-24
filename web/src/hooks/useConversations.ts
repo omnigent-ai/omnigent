@@ -3351,10 +3351,12 @@ export type DeleteProjectResult =
       status: "needs_cleanup_confirmation";
       ticketCount: number | "unknown";
       remainingMembers: number;
+      remainingTruncated: boolean;
     }
   | {
       status: "cleanup_paused";
       remainingMembers: number;
+      remainingTruncated: boolean;
       ticketCount: number | "unknown";
       requestsMade: number;
       requestLimit: number;
@@ -3375,7 +3377,7 @@ export function useDeleteProject() {
         confirmCleanup?: boolean;
         deleteTickets?: boolean;
         onTicketProgress?: (remaining: number) => void;
-        onSessionProgress?: (remaining: number) => void;
+        onSessionProgress?: (remaining: number, truncated?: boolean) => void;
       },
     ): Promise<DeleteProjectResult> => {
       const {
@@ -3397,6 +3399,7 @@ export function useDeleteProject() {
         const paused = (): DeleteProjectResult => ({
           status: "cleanup_paused",
           remainingMembers: attempt.remainingMembers,
+          remainingTruncated: attempt.remainingTruncated,
           ticketCount: attempt.ticketsRemaining ? "unknown" : 0,
           requestsMade: attempt.requests,
           requestLimit: attempt.limit,
@@ -3406,6 +3409,7 @@ export function useDeleteProject() {
           if (confirmCleanup && previous?.id === id) {
             attempt.begin({
               remaining_members: previous.attempt.remainingMembers,
+              remaining_members_truncated: previous.attempt.remainingTruncated,
               cleanup_batch_size: previous.attempt.batchSize,
               tickets_remaining: previous.attempt.ticketsRemaining,
             });
@@ -3431,6 +3435,7 @@ export function useDeleteProject() {
               status: "needs_cleanup_confirmation",
               ticketCount: attempt.ticketsRemaining ? "unknown" : 0,
               remainingMembers: attempt.remainingMembers,
+              remainingTruncated: attempt.remainingTruncated,
             };
           await cleanupProjectSessions(id, attempt);
           if (attempt.ticketsRemaining) await clearProjectTickets(id, onTicketProgress, attempt);
@@ -3445,7 +3450,10 @@ export function useDeleteProject() {
               )
             )
               throw error;
-            attempt.remaining(error.errorFields.remaining_members);
+            attempt.remaining(
+              error.errorFields.remaining_members,
+              error.errorFields.remaining_members_truncated,
+            );
             attempt.ticketsRemaining = error.errorFields.tickets_remaining === true;
             return paused();
           }

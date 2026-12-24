@@ -1861,34 +1861,44 @@ async def _collect_descendant_conversation_ids(
     """
     if cleanup:
         from omnigent.server.project_cleanup_walks import (
+            CLEANUP_WALK_MEMBER_CAP,
+            CleanupCollectionTooLarge,
             DescendantWalk,
             current_cleanup_budget,
             descendant_walks,
+            require_cleanup_collection_size,
         )
 
         budget = current_cleanup_budget()
         assert budget is not None
         walk = descendant_walks.setdefault(root_id, DescendantWalk([(root_id, None)], {root_id}))
-        while walk.pending:
-            limit = budget.take()
-            parent_id, after = walk.pending[-1]
-            page = await asyncio.to_thread(
-                conversation_store.list_child_conversation_ids_page,
-                parent_id,
-                after=after,
-                limit=limit,
-            )
-            budget.read(len(page), limit)
-            if len(page) < limit:
-                walk.pending.pop()
-            else:
-                last_id, created_at = page[-1]
-                walk.pending[-1] = (parent_id, (created_at, last_id))
-            for child_id, _ in page:
-                if child_id not in walk.seen:
-                    walk.seen.add(child_id)
-                    walk.descendants.append(child_id)
-                    walk.pending.append((child_id, None))
+        try:
+            while walk.pending:
+                limit = budget.take(CLEANUP_WALK_MEMBER_CAP + 1 - len(walk.descendants))
+                parent_id, after = walk.pending[-1]
+                page = await asyncio.to_thread(
+                    conversation_store.list_child_conversation_ids_page,
+                    parent_id,
+                    after=after,
+                    limit=limit,
+                )
+                budget.read(len(page), limit)
+                if len(page) < limit:
+                    walk.pending.pop()
+                else:
+                    last_id, created_at = page[-1]
+                    walk.pending[-1] = (parent_id, (created_at, last_id))
+                for child_id, _ in page:
+                    if child_id not in walk.seen:
+                        size = walk.payload_bytes + 3 * len(child_id.encode()) + 32
+                        require_cleanup_collection_size(len(walk.descendants) + 1, size)
+                        walk.payload_bytes = size
+                        walk.seen.add(child_id)
+                        walk.descendants.append(child_id)
+                        walk.pending.append((child_id, None))
+        except CleanupCollectionTooLarge:
+            descendant_walks.pop(root_id, None)
+            raise
         walk.complete = True
         return walk.descendants
 
@@ -9833,7 +9843,7 @@ async def _stop_session_host_runner(
         (in-process / test setups without a host tunnel).
     :param expect_already_stopped: Log host-reported failures at debug. Delivery
         failures still warn.
-    :param cleanup_ack: Require a literal stopped acknowledgement for cleanup.
+    :param cleanup_ack: Require a stopped acknowledgement with confirmed process exit.
     :param attempt: Optional caller-owned progress record that survives cancellation.
     :returns: ``True`` after a successful acknowledgement; ``False`` for an
         unavailable host, rejected send, timeout, or host-reported failure.
@@ -9857,10 +9867,12 @@ async def _stop_session_host_runner(
     from omnigent.host.frames import HostStopRunnerFrame, encode_host_frame
 
     request_id = secrets.token_hex(8)
-    future: asyncio.Future[dict[str, str | None]] = asyncio.get_running_loop().create_future()
+    future: asyncio.Future[dict[str, str | bool | None]] = (
+        asyncio.get_running_loop().create_future()
+    )
     conn.pending_stops[request_id] = future
     stop_frame = encode_host_frame(
-        HostStopRunnerFrame(request_id=request_id, runner_id=runner_id),
+        HostStopRunnerFrame(request_id=request_id, runner_id=runner_id, stop_evidence=cleanup_ack),
     )
     try:
         try:
@@ -9907,7 +9919,9 @@ async def _stop_session_host_runner(
             extra={"session_id": session_id},
         )
         return False
-    return not cleanup_ack or result.get("status") == "stopped"
+    return not cleanup_ack or (
+        result.get("status") == "stopped" and result.get("exit_confirmed") is True
+    )
 
 
 def _build_new_item(

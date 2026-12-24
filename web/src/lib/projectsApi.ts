@@ -219,7 +219,7 @@ export class ProjectCleanupPaused extends Error {
 
   constructor(attempt: ProjectDeletionAttempt) {
     super(
-      `Cleanup paused with ${attempt.remainingMembers} sessions remaining. Click Delete again to continue.`,
+      `Cleanup paused with ${attempt.remainingLabel} sessions remaining. Click Delete again to continue.`,
     );
     this.attempt = attempt;
   }
@@ -229,15 +229,16 @@ export class ProjectCleanupPaused extends Error {
 export class ProjectDeletionAttempt {
   requests = 0;
   remainingMembers = 0;
+  remainingTruncated = false;
   batchSize = 256;
   ticketsRemaining = false;
   limit = 2;
   private lowestRemaining = 0;
   private stalled = 0;
 
-  private readonly onProgress?: (remaining: number) => void;
+  private readonly onProgress?: (remaining: number, truncated?: boolean) => void;
 
-  constructor(onProgress?: (remaining: number) => void) {
+  constructor(onProgress?: (remaining: number, truncated?: boolean) => void) {
     this.onProgress = onProgress;
   }
 
@@ -256,16 +257,17 @@ export class ProjectDeletionAttempt {
     )
       throw new Error("Upgrade the server to use bounded project cleanup.");
     this.remainingMembers = members;
-    this.lowestRemaining = members;
+    this.remainingTruncated = fields.remaining_members_truncated === true;
+    this.lowestRemaining = this.remainingTruncated ? Infinity : members;
     this.batchSize = batch;
     this.ticketsRemaining = fields.tickets_remaining;
     this.limit =
       this.requests +
       1 +
-      3 * members +
+      3 * (this.remainingTruncated ? batch : members) +
       (this.ticketsRemaining ? TICKET_CLEANUP_REQUESTS_PER_CLICK : 0);
     if (!Number.isSafeInteger(this.limit)) throw new Error("Invalid project member count.");
-    this.onProgress?.(members);
+    this.onProgress?.(members, this.remainingTruncated);
   }
 
   async request(path: string, init: RequestInit): Promise<Response> {
@@ -279,21 +281,43 @@ export class ProjectDeletionAttempt {
     });
   }
 
-  remaining(value: unknown): number {
+  get remainingLabel(): string {
+    return this.remainingTruncated
+      ? `more than ${this.remainingMembers - 1}`
+      : `${this.remainingMembers}`;
+  }
+
+  remaining(value: unknown, truncated: unknown = false): number {
     if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
       throw new Error("Invalid session cleanup response.");
+    if (truncated !== undefined && typeof truncated !== "boolean")
+      throw new Error("Invalid session cleanup response.");
     this.remainingMembers = value;
-    this.onProgress?.(value);
+    this.remainingTruncated = truncated === true;
+    this.onProgress?.(value, this.remainingTruncated);
     return value;
   }
 
-  async observe(value: unknown): Promise<void> {
-    const remaining = this.remaining(value);
-    if (remaining < this.lowestRemaining) {
-      this.lowestRemaining = remaining;
+  async observe(
+    value: unknown,
+    truncated: unknown = false,
+    progressed = false,
+    minimumDelay = 0,
+  ): Promise<void> {
+    const remaining = this.remaining(value, truncated);
+    if (
+      (!this.remainingTruncated && remaining < this.lowestRemaining) ||
+      (this.remainingTruncated && progressed)
+    ) {
+      if (!this.remainingTruncated) this.lowestRemaining = remaining;
       this.stalled = 0;
+      if (minimumDelay > 0) {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, minimumDelay);
+        });
+      }
     } else {
-      await this.noProgress();
+      await this.noProgress(minimumDelay);
     }
   }
 
@@ -331,20 +355,34 @@ export async function cleanupProjectSessions(
           error.retryable)
       ) {
         if (error.errorFields.remaining_members !== undefined)
-          await attempt.observe(error.errorFields.remaining_members);
+          await attempt.observe(
+            error.errorFields.remaining_members,
+            error.errorFields.remaining_members_truncated,
+            false,
+            error.retryAfterMs ?? 0,
+          );
         else await attempt.noProgress(error.retryAfterMs ?? 0);
         return cleanupNextBatch(sliceKey);
       }
       throw error;
     }
-    const progress = (await res.json()) as { remaining?: unknown; remaining_members?: unknown };
+    const progress = (await res.json()) as {
+      remaining?: unknown;
+      remaining_members?: unknown;
+      remaining_members_truncated?: unknown;
+      progressed?: unknown;
+    };
     if (
       typeof progress.remaining !== "boolean" ||
       typeof progress.remaining_members !== "number" ||
       progress.remaining !== progress.remaining_members > 0
     )
       throw new Error("Invalid session cleanup response.");
-    await attempt.observe(progress.remaining_members);
+    await attempt.observe(
+      progress.remaining_members,
+      progress.remaining_members_truncated,
+      progress.progressed === true,
+    );
     return cleanupNextBatch(sliceKey);
   }
   return cleanupNextBatch();

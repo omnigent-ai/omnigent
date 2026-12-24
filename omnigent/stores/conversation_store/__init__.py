@@ -28,6 +28,9 @@ from omnigent.stores.conversation_store.activity_error import (
 )
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
 
+# Ten cleanup batches; the extra row is a truncation sentinel, never an exact total.
+PROJECT_MEMBER_COUNT_CAP = 2560
+
 _logger = logging.getLogger(__name__)
 
 
@@ -1491,7 +1494,7 @@ class ConversationStore(ABC):
         raise NotImplementedError
 
     def count_project_members(self, project_id: str) -> int:
-        """Count workspace-scoped project metadata, including missing history rows."""
+        """Count metadata up to PROJECT_MEMBER_COUNT_CAP + 1 (the overflow sentinel)."""
         raise NotImplementedError
 
     def list_project_conversation_ids_page(

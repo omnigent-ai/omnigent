@@ -987,14 +987,16 @@ async def test_project_cleanup_routes_each_family_member_to_its_host(
                 {
                     "session_id": frame["session_id"],
                     "runner_id": frame["runner_id"],
-                    "status": "unknown",
+                    "status": "stopped" if frame["runner_id"] in stopped else "unknown",
                 }
             )
         elif frame["kind"] == "host.runner_status":
             connection.pending_runner_status[frame["request_id"]].set_result({"status": "unknown"})
         else:
             stopped.add(frame["runner_id"])
-            connection.pending_stops[frame["request_id"]].set_result({"status": "stopped"})
+            connection.pending_stops[frame["request_id"]].set_result(
+                {"status": "stopped", "exit_confirmed": True}
+            )
 
     monkeypatch.setattr(sessions_facade, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0)
     for replica in (first, second):
@@ -1090,6 +1092,7 @@ async def test_cancelled_cleanup_joins_archive_write_and_host_stop(
     monkeypatch.setattr(_host_launch, "_host_sharded", True)
     monkeypatch.setattr(sessions_facade, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0)
     sent = asyncio.Event()
+    exit_confirmed = False
     frames: list[dict[str, Any]] = []
 
     def send_text(conn: Any, text: str) -> None:
@@ -1099,7 +1102,7 @@ async def test_cancelled_cleanup_joins_archive_write_and_host_stop(
                 {
                     "session_id": frame["session_id"],
                     "runner_id": frame["runner_id"],
-                    "status": "unknown",
+                    "status": "stopped" if exit_confirmed else "unknown",
                 }
             )
         elif frame["kind"] == "host.runner_status":
@@ -1142,7 +1145,10 @@ async def test_cancelled_cleanup_joins_archive_write_and_host_stop(
             assert stores.get_conversation(session_id).project_id == project_id
             frame = frames[0]
             assert frame["runner_id"] == runner_id
-            connection.pending_stops[frame["request_id"]].set_result({"status": "stopped"})
+            exit_confirmed = True
+            connection.pending_stops[frame["request_id"]].set_result(
+                {"status": "stopped", "exit_confirmed": True}
+            )
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(cleanup, 10)
             result = stores.get_conversation(session_id)
@@ -1193,6 +1199,7 @@ async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
         host_b: {"status": "stopped"},
     }
     sent: list[tuple[str, dict[str, Any]]] = []
+    confirmed_runners: set[str] = set()
     connections = {
         host: SimpleNamespace(
             hello=SimpleNamespace(
@@ -1222,7 +1229,9 @@ async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
                     {
                         "session_id": frame["session_id"],
                         "runner_id": frame["runner_id"],
-                        "status": "unknown",
+                        "status": "stopped"
+                        if frame["runner_id"] in confirmed_runners
+                        else "unknown",
                     }
                 )
                 return
@@ -1233,7 +1242,11 @@ async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
                 return
             host = next(key for key, value in connections.items() if value is connection)
             sent.append((host, frame))
-            connection.pending_stops[frame["request_id"]].set_result(replies[host])
+            if replies[host].get("status") == "stopped":
+                confirmed_runners.add(frame["runner_id"])
+            connection.pending_stops[frame["request_id"]].set_result(
+                {**replies[host], "exit_confirmed": replies[host].get("status") == "stopped"}
+            )
 
         monkeypatch.setattr(app.state.host_registry, "send_text", send)
     try:
@@ -1337,7 +1350,8 @@ async def test_cleanup_shared_runner_uses_owner_stop_receipt(
                     "session_id": frame["session_id"],
                     "runner_id": frame["runner_id"],
                     "status": "stopped"
-                    if archive_mode == "host_dead" and status[0] == "dead"
+                    if status[0] != "alive"
+                    and (stops or (archive_mode == "host_dead" and status[0] == "dead"))
                     else "running",
                 }
             )
@@ -1345,7 +1359,9 @@ async def test_cleanup_shared_runner_uses_owner_stop_receipt(
             conn.pending_runner_status[frame["request_id"]].set_result({"status": status[0]})
         else:
             stops.append(frame["runner_id"])
-            conn.pending_stops[frame["request_id"]].set_result(stop_result[0])
+            conn.pending_stops[frame["request_id"]].set_result(
+                {**stop_result[0], "exit_confirmed": stop_result[0].get("status") == "stopped"}
+            )
 
     for replica in (app, other):
         monkeypatch.setattr(replica.state.host_registry, "send_text", send)
@@ -1615,13 +1631,24 @@ async def test_ordinary_archive_cleanup_receipt_requires_owner_flag(
     app, _ = _app(db_uri, tmp_path, LiveFlags())
     stores = SqlAlchemyConversationStore(db_uri)
     host_id, runner_id = "a" * 32, "b" * 32
-    connection = SimpleNamespace(pending_stops={})
+    connection = SimpleNamespace(
+        host_id=host_id,
+        hello=SimpleNamespace(name="local", capabilities=["session_stop_status"]),
+        pending_stops={},
+        pending_session_stop_status={},
+    )
+    exit_status = "unknown"
     monkeypatch.setattr(app.state.host_registry, "get", lambda host: connection)
 
     def send(conn: Any, text: str) -> None:
         frame = json.loads(text)
-        assert frame["kind"] == "host.stop_runner"
-        conn.pending_stops[frame["request_id"]].set_result({"status": "stopped"})
+        if frame["kind"] == "host.session_stop_status":
+            conn.pending_session_stop_status[frame["request_id"]].set_result(
+                {**frame, "status": exit_status}
+            )
+        else:
+            assert "stop_evidence" not in frame
+            conn.pending_stops[frame["request_id"]].set_result({"status": "stopped"})
 
     monkeypatch.setattr(app.state.host_registry, "send_text", send)
     try:
@@ -1635,6 +1662,28 @@ async def test_ordinary_archive_cleanup_receipt_requires_owner_flag(
             stores.set_host_id(parent, host_id, workspace="/tmp/demo")
             stores.set_runner_id(parent, runner_id)
             stores.update_conversation(parent, archived=True)
+            if owner_enabled:
+                connection.hello.capabilities = []
+                assert await _archive_stop(
+                    parent,
+                    stores,
+                    app.state.runner_router,
+                    app.state.host_registry,
+                    cleanup_factory=app.state.factory,
+                    cleanup_caller_id=caller_id,
+                )
+                assert _STOP_RECEIPT_LABEL not in stores.get_conversation(parent).labels
+                connection.hello.capabilities = ["session_stop_status"]
+                assert await _archive_stop(
+                    parent,
+                    stores,
+                    app.state.runner_router,
+                    app.state.host_registry,
+                    cleanup_factory=app.state.factory,
+                    cleanup_caller_id=caller_id,
+                )
+                assert _STOP_RECEIPT_LABEL not in stores.get_conversation(parent).labels
+            exit_status = "stopped"
             with recorded_statements(db_uri, own_work_only=True) as statements:
                 await _archive_stop(
                     parent,

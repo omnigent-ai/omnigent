@@ -9333,7 +9333,11 @@ export function useProjectFolderMenu(
   // Set once the first Delete click finds members whose agents are working.
   const [cleanupConfirmation, setCleanupConfirmation] = useState(false);
   const [cleanupPaused, setCleanupPaused] = useState(false);
-  const [deleteMembersRemaining, setDeleteMembersRemaining] = useState<number | null>(null);
+  const [deleteMembersRemaining, setDeleteMembersRemaining] = useState<number | string | null>(
+    null,
+  );
+  const showDeleteMembersRemaining = (remaining: number, truncated = false) =>
+    setDeleteMembersRemaining(truncated ? `More than ${remaining - 1}` : remaining);
   const [deleteRunningCount, setDeleteRunningCount] = useState<number | null>(null);
   const [deleteTicketCount, setDeleteTicketCount] = useState<number | "unknown" | null>(null);
   const [deleteTicketsRemaining, setDeleteTicketsRemaining] = useState<number | null>(null);
@@ -9733,7 +9737,7 @@ export function useProjectFolderMenu(
                     id: projectId,
                     name: projectName,
                     ...(cleanupConfirmation
-                      ? { confirmCleanup: true, onSessionProgress: setDeleteMembersRemaining }
+                      ? { confirmCleanup: true, onSessionProgress: showDeleteMembersRemaining }
                       : {}),
                     ...(deleteRunningCount !== null ? { stopRunning: true } : {}),
                     ...(deleteTicketCount !== null
@@ -9745,13 +9749,19 @@ export function useProjectFolderMenu(
                       if (result.status === "cleanup_paused") {
                         setCleanupConfirmation(true);
                         setCleanupPaused(true);
-                        setDeleteMembersRemaining(result.remainingMembers);
+                        showDeleteMembersRemaining(
+                          result.remainingMembers,
+                          result.remainingTruncated,
+                        );
                         setDeleteRunningCount(0);
                         setDeleteTicketCount(result.ticketCount === 0 ? null : result.ticketCount);
                         return;
                       }
                       if (result.status === "needs_cleanup_confirmation") {
-                        setDeleteMembersRemaining(result.remainingMembers);
+                        showDeleteMembersRemaining(
+                          result.remainingMembers,
+                          result.remainingTruncated,
+                        );
                         setCleanupConfirmation(true);
                         setDeleteRunningCount(0);
                         if (result.ticketCount !== 0) setDeleteTicketCount(result.ticketCount);

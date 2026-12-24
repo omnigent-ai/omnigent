@@ -361,13 +361,86 @@ describe("session cleanup", () => {
     },
   );
 
-  it("stops when a batch reports no progress", async () => {
-    fetchMock.mockImplementation(
-      () =>
-        new Response(JSON.stringify({ remaining: true, remaining_members: 1, progressed: false })),
+  it("honors Retry-After when a partial failure also reports membership", async () => {
+    vi.useFakeTimers();
+    try {
+      fetchMock.mockImplementation(
+        () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "conflict",
+                cleanup_code: "partly_completed",
+                retryable: true,
+                remaining_members: 1,
+              },
+            }),
+            { status: 409, headers: { "Retry-After": "2" } },
+          ),
+      );
+      const result = expect(cleanupProjectSessions("p_1", attempt)).rejects.toThrow(
+        "Cleanup paused",
+      );
+      await vi.advanceTimersByTimeAsync(1999);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1999);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      await result;
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("uses bounded progress credits while membership is truncated", async () => {
+    attempt.begin({
+      remaining_members: 2561,
+      remaining_members_truncated: true,
+      cleanup_batch_size: 256,
+      tickets_remaining: false,
+    });
+    expect(attempt.remainingLabel).toBe("more than 2560");
+    expect(attempt.limit).toBe(769);
+    for (let index = 0; index < 4; index++) {
+      fetchMock.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            remaining: true,
+            remaining_members: 2561,
+            remaining_members_truncated: true,
+            progressed: true,
+          }),
+        ),
+      );
+    }
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          remaining: true,
+          remaining_members: 1,
+          remaining_members_truncated: false,
+          progressed: true,
+        }),
+      ),
     );
-    await expect(cleanupProjectSessions("p_1", attempt)).rejects.toThrow("Cleanup paused");
-    expect(fetchMock).toHaveBeenCalledTimes(3);
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          remaining: false,
+          remaining_members: 0,
+          remaining_members_truncated: false,
+          progressed: true,
+        }),
+      ),
+    );
+    await cleanupProjectSessions("p_1", attempt);
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+    expect(attempt.limit).toBe(769);
+    expect(attempt.remainingTruncated).toBe(false);
+    expect(attempt.remainingMembers).toBe(0);
   });
 
   it.each([

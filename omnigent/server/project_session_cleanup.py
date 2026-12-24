@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import secrets
 from collections.abc import Callable, Mapping
@@ -29,13 +30,16 @@ _ARCHIVE_CONCURRENCY = 32
 
 
 # This prefix is already protected from client writes by older replicas.
-_STOP_RECEIPT_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.stopped_runner.v1"
+_STOP_RECEIPT_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.stopped_runner.v2"
 _STOP_RECEIPT_ANCESTOR_LIMIT = 16
 _MEMBER_TEARDOWN_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.member.v1"
 
 
 def _member_teardown_value(member: Conversation) -> str:
-    return json.dumps([member.project_id, member.host_id, member.workspace, member.git_branch])
+    serialized = json.dumps(
+        [member.project_id, member.host_id, member.workspace, member.git_branch]
+    )
+    return hashlib.sha256(serialized.encode()).hexdigest()
 
 
 def _stop_receipt_value(session_id: str, host_id: str, runner_id: str) -> str:
@@ -108,7 +112,11 @@ async def query_session_stop_status(
         raise HostUpgradeRequired(
             f"Upgrade host '{connection.hello.name}' and retry project cleanup.",
             code=ErrorCode.CONFLICT,
-            fields={"cleanup_code": "host_upgrade_required", "host_id": owner.host_id},
+            fields={
+                "cleanup_code": "host_upgrade_required",
+                "host_id": owner.host_id,
+                "retryable": True,
+            },
         )
     budget = current_cleanup_budget()
     if budget is not None:
@@ -295,10 +303,10 @@ async def preflight_project_family_archive(
                     registry is None
                     or connection is None
                     or await _query_host_runner_status(connection, registry, member.runner_id)
-                    in ("dead", "unknown")
+                    == "dead"
                 ):
                     continue
-            if receipt_host is None and member.runner_id is not None:
+            if member.runner_id is not None:
                 registry = getattr(request.app.state, "host_registry", None)
                 if (
                     await query_session_stop_status(

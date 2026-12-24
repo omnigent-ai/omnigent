@@ -52,7 +52,7 @@ from omnigent.server.schemas import (
     UpdateProjectRequest,
 )
 from omnigent.server.session_orchestration import require_named_source_private
-from omnigent.stores.conversation_store import ConversationStore
+from omnigent.stores.conversation_store import PROJECT_MEMBER_COUNT_CAP, ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import (
     FACTORY_CONFIG_KEY,
@@ -500,7 +500,11 @@ def create_projects_router(
             raise WrongReplicaError(
                 first_remote.message, host_id=first_remote.host_id, replay_safe=True
             )
-        from omnigent.server.project_cleanup_walks import CleanupPending, current_cleanup_budget
+        from omnigent.server.project_cleanup_walks import (
+            CleanupCollectionTooLarge,
+            CleanupPending,
+            current_cleanup_budget,
+        )
 
         async def read_remaining_members() -> int | None:
             if not project_uses_factory(project, getattr(request.app.state, "factory", None)):
@@ -536,12 +540,13 @@ def create_projects_router(
             _logger.exception("Project session cleanup was interrupted")
             failure = error
         remaining = await read_remaining_members()
-        if isinstance(failure, HostUpgradeRequired):
+        if isinstance(failure, (HostUpgradeRequired, CleanupCollectionTooLarge)):
             raise failure
         if failure is not None or remaining is None:
             fields: dict[str, Any] = {"cleanup_code": "partly_completed", "retryable": True}
             if remaining is not None:
                 fields["remaining_members"] = remaining
+                fields["remaining_members_truncated"] = remaining > PROJECT_MEMBER_COUNT_CAP
             raise OmnigentError(
                 "Session cleanup may have partly run; retry cleanup to continue.",
                 code=ErrorCode.CONFLICT,
@@ -550,6 +555,7 @@ def create_projects_router(
         return {
             "remaining": bool(remaining),
             "remaining_members": remaining,
+            "remaining_members_truncated": remaining > PROJECT_MEMBER_COUNT_CAP,
             "progressed": progressed,
         }
 
@@ -557,8 +563,9 @@ def create_projects_router(
     async def cleanup_project_sessions(request: Request, project_id: str) -> dict[str, bool | int]:
         """Archive and unfile at most 256 Factory members, keeping families together.
 
-        ``remaining_members`` counts current metadata members, including missing history.
-        Repeat while that count decreases; paused cleanup resumes on a later request.
+        ``remaining_members`` includes missing history and is capped at 2561.
+        ``remaining_members_truncated`` means more than 2560 members remain.
+        Continue by ``progressed`` while truncated, then by decreasing exact counts.
         Ordinary projects use owner-checked session PATCHes instead.
         """
         user_id = require_user(request, auth_provider)
@@ -618,6 +625,9 @@ def create_projects_router(
                         * _PROJECT_DELETE_PAGES_PER_REQUEST,
                         "tickets_remaining": False,
                     }
+                    cleanup_fields["remaining_members_truncated"] = (
+                        cleanup_fields["remaining_members"] > PROJECT_MEMBER_COUNT_CAP
+                    )
                 if factory_data_available:
                     assert project is not None
                     remaining = await asyncio.to_thread(
