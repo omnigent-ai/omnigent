@@ -5568,6 +5568,7 @@ describe("useDeleteProject", () => {
     "uses separate cleanup safely (factory=%s, capability=%s, cleanup error=%s, delete races=%s)",
     async (factoryEnabled, capability, cleanupError, deleteRaces) => {
       vi.mocked(projectsApi.deleteProjectTickets).mockRestore();
+      if (!factoryEnabled) vi.mocked(projectsApi.previewProjectSessionCleanup).mockRestore();
       fetchMock.mockResolvedValueOnce(
         mockResponse({
           data: [
@@ -5652,9 +5653,13 @@ describe("useDeleteProject", () => {
         expect(result.current.isError).toBe(true);
         vi.useRealTimers();
       }
-      await waitFor(() =>
-        expect(failed ? result.current.isError : result.current.isSuccess).toBe(true),
-      );
+      await waitFor(() => {
+        if (!factoryEnabled)
+          expect(
+            fetchMock.mock.calls.filter(([url]) => String(url).includes("/sessions:cleanup")),
+          ).toEqual([]);
+        expect(failed ? result.current.isError : result.current.isSuccess).toBe(true);
+      });
       if (budgetCase) {
         expect(result.current.error?.message).toContain("Session cleanup is incomplete");
       } else if (failed) {

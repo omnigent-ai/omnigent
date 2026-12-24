@@ -3380,7 +3380,8 @@ export function useDeleteProject() {
         project?.factory_enabled === true && project.project_sessions_cleanup === true;
       const checkRunning = async (partialCleanup = false): Promise<DeleteProjectResult | null> => {
         if (stopRunning) return null;
-        const factoryRunningCount = await previewProjectSessionCleanup(id);
+        const factoryRunningCount =
+          project?.factory_enabled === true ? await previewProjectSessionCleanup(id) : 0;
         const runningCount = Math.max(
           members.filter(isSessionWorking).length,
           typeof factoryRunningCount === "number" ? factoryRunningCount : 0,

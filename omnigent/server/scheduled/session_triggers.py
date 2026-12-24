@@ -50,7 +50,11 @@ from omnigent.server.scheduled.schedule import (
     events_share_hosts,
     original_trigger_key,
 )
-from omnigent.server.session_sharing import factory_session_policy_scope, project_policy_read_scope
+from omnigent.server.session_sharing import (
+    factory_session_policy_enabled,
+    factory_session_policy_scope,
+    project_policy_read_scope,
+)
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
@@ -877,7 +881,7 @@ def _holds_grant(
         return cache[key]
     grant = permission_store.get(user_id, session_id)
     held = grant is not None
-    if grant is not None and grant.level != LEVEL_OWNER:
+    if grant is not None and grant.level != LEVEL_OWNER and factory_session_policy_enabled():
         root = load_root()
         if root is not None and root.project_id is not None:
             access = permission_store.filter_session_access(

@@ -1354,9 +1354,10 @@ def test_events_of_one_session_read_its_grant_once_per_render(
     from omnigent.server.scheduled.session_triggers import render_events_prompt
     from tests._helpers.statements import recorded_statements
 
-    conv = stores.session(title="Deploy")
+    conv = stores.session(owner=BOB, title="Deploy")
+    stores.permissions.grant(ALICE, conv.id, LEVEL_READ)
     child = stores.conversations.create_conversation(
-        agent_id=AGENT, parent_conversation_id=conv.id
+        agent_id=AGENT, parent_conversation_id=conv.id, project_id=uuid.uuid4().hex
     )
     keys = [
         f"event:omnigent:{conv.id}:turn.completed:r1",
@@ -1377,6 +1378,11 @@ def test_events_of_one_session_read_its_grant_once_per_render(
     # The grant was found, so the details the owner can read are there.
     assert rendered.count('"title": "Deploy"') == 2
     assert left_out == []
+
+    with recorded_statements(db_uri) as child_statements:
+        render_events_prompt("Review.", [keys[1]], owner_user_id=ALICE)
+    conversation_reads = [sql for sql in child_statements if "FROM conversations" in sql]
+    assert len(conversation_reads) == 1, conversation_reads
 
 
 def test_only_the_first_listed_tasks_sessions_wake_the_scheduler(

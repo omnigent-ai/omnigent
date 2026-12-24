@@ -244,6 +244,12 @@ async def test_gated_off_sharing_asks_no_provider_and_runs_no_factory_query(
         assert observed == [None, 404, [], [LEVEL_OWNER]]
 
         listing = await client.get("/v1/projects", headers=AS_BOB)
+        if not features:
+            with _statements(db_uri) as move_statements:
+                await _file(client, session_id, "")
+            assert not any(
+                "read_session_family_placements" in (name or "") for name, _ in move_statements
+            ), move_statements
     assert listing.json()["data"] == []
     # Shared discovery runs unless Factory is globally disabled.
     assert [name for name, _ in provider.calls] == (["shared_with_me"] if features else [])

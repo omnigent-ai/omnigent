@@ -5905,30 +5905,31 @@ def register_core_routes(
                     if owned is None:
                         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
                     target_factory = project_uses_factory(owned)
-                family_placements = await asyncio.to_thread(
-                    conversation_store.get_session_family_placements, session_id
-                )
-                target_project_id = body.project_id or None
-                moving_sources = {
-                    source_project_id
-                    for source_project_id in family_placements.values()
-                    if source_project_id != target_project_id
-                }
-                protected_factory_project_ids = (
-                    await asyncio.to_thread(
-                        factory_project_ids,
-                        conversation_store.storage_location,
-                        sorted(project_id for project_id in moving_sources if project_id),
+                if factory_session_policy_enabled():
+                    family_placements = await asyncio.to_thread(
+                        conversation_store.get_session_family_placements, session_id
                     )
-                    if moving_sources and not target_factory
-                    else set()
-                )
-                if moving_sources and (target_factory or protected_factory_project_ids):
-                    raise OmnigentError(
-                        "Sessions cannot move into or out of a Factory project. "
-                        "Create a new session in the project instead.",
-                        code=ErrorCode.FORBIDDEN,
+                    target_project_id = body.project_id or None
+                    moving_sources = {
+                        source_project_id
+                        for source_project_id in family_placements.values()
+                        if source_project_id != target_project_id
+                    }
+                    protected_factory_project_ids = (
+                        await asyncio.to_thread(
+                            factory_project_ids,
+                            conversation_store.storage_location,
+                            sorted(project_id for project_id in moving_sources if project_id),
+                        )
+                        if moving_sources and not target_factory
+                        else set()
                     )
+                    if moving_sources and (target_factory or protected_factory_project_ids):
+                        raise OmnigentError(
+                            "Sessions cannot move into or out of a Factory project. "
+                            "Create a new session in the project instead.",
+                            code=ErrorCode.FORBIDDEN,
+                        )
         if set_nest:
             from omnigent.server.session_orchestration import require_owned_session
 
