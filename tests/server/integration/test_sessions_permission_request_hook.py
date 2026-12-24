@@ -4428,6 +4428,166 @@ async def test_web_answer_to_one_identical_question_does_not_clear_its_twin(
     capture_task.cancel()
 
 
+async def test_expired_web_answer_credit_does_not_block_a_later_identical_answer(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A web answer whose result never mirrors must not block a later identical answer.
+
+    The answered question's result never arrives (an interrupt or a lost
+    transcript), so its credit would otherwise absorb the next identical
+    result. Once the credit is past its window it must stop mattering, and
+    the later prompt settles from its own terminal answer.
+    """
+    from omnigent.server.routes._sessions import orchestration
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(orchestration, "_web_answer_clock", lambda: clock["now"], raising=False)
+    agent = await create_test_agent(client, "test-expired-web-answer-credit")
+    session_id = await _create_session(client, agent["id"])
+    captured: list[dict[str, Any]] = []
+    capture_task = asyncio.create_task(_subscribe_into(session_id, captured))
+    await asyncio.sleep(0.05)
+    payload = {
+        **await _claude_permission_payload("AskUserQuestion"),
+        "tool_input": _IDENTICAL_QUESTION,
+    }
+    hook_one = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    elicitation_one = (
+        await _wait_for_event(
+            captured,
+            lambda e: e.get("type") == "response.elicitation_request",
+        )
+    )["elicitation_id"]
+    verdict = await _post_approval(client, session_id, elicitation_one, "accept")
+    assert verdict.status_code == 202, verdict.text
+    await asyncio.wait_for(hook_one, timeout=budget(5.0))
+    # The answered question's result is never mirrored.
+
+    # Far past any credit window, so the credit is expired whatever its length.
+    clock["now"] += 3600.0
+    hook_two = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    await _wait_for_event(
+        captured,
+        lambda e: (
+            e.get("type") == "response.elicitation_request"
+            and e.get("elicitation_id") != elicitation_one
+        ),
+    )
+    for call_id, item_type, item_data in (
+        (
+            "toolu_question_later",
+            "function_call",
+            {
+                "agent": "Claude",
+                "name": "AskUserQuestion",
+                "arguments": json.dumps(_IDENTICAL_QUESTION, separators=(",", ":")),
+                "call_id": "toolu_question_later",
+            },
+        ),
+        (
+            "toolu_question_later",
+            "function_call_output",
+            {"call_id": "toolu_question_later", "output": "answered"},
+        ),
+    ):
+        await _post_external_conversation_item(
+            client,
+            session_id,
+            item_type,
+            item_data,
+            source_id=f"src_{item_type}_{call_id}",
+            response_id="resp_later",
+        )
+    done, _pending = await asyncio.wait({hook_two}, timeout=budget(5.0))
+    if hook_two not in done:
+        hook_two.cancel()
+        raise AssertionError(
+            "an expired web-answer credit still blocked the later identical answer"
+        )
+    response = hook_two.result()
+    assert response.status_code == 200
+    assert response.headers.get("X-Omnigent-Elicitation-Resolved-Elsewhere") == "1"
+    capture_task.cancel()
+
+
+async def test_web_answer_credit_in_one_session_does_not_absorb_another_sessions_result(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A web answer in one session must not absorb an identical result in another.
+
+    Each session's credits stand alone, so a prompt parked in the second
+    session settles from its own terminal answer.
+    """
+    agent = await create_test_agent(client, "test-cross-session-web-answer-credit")
+    answered_session = await _create_session(client, agent["id"])
+    waiting_session = await _create_session(client, agent["id"])
+    payload = {
+        **await _claude_permission_payload("AskUserQuestion"),
+        "tool_input": _IDENTICAL_QUESTION,
+    }
+
+    captured_answered: list[dict[str, Any]] = []
+    capture_answered = asyncio.create_task(_subscribe_into(answered_session, captured_answered))
+    await asyncio.sleep(0.05)
+    hook_answered = asyncio.create_task(
+        client.post(f"/v1/sessions/{answered_session}/hooks/permission-request", json=payload)
+    )
+    elicitation_answered = (
+        await _wait_for_event(
+            captured_answered,
+            lambda e: e.get("type") == "response.elicitation_request",
+        )
+    )["elicitation_id"]
+    verdict = await _post_approval(client, answered_session, elicitation_answered, "accept")
+    assert verdict.status_code == 202, verdict.text
+    await asyncio.wait_for(hook_answered, timeout=budget(5.0))
+    capture_answered.cancel()
+
+    captured_waiting: list[dict[str, Any]] = []
+    capture_waiting = asyncio.create_task(_subscribe_into(waiting_session, captured_waiting))
+    await asyncio.sleep(0.05)
+    hook_waiting = asyncio.create_task(
+        client.post(f"/v1/sessions/{waiting_session}/hooks/permission-request", json=payload)
+    )
+    await _wait_for_event(
+        captured_waiting,
+        lambda e: e.get("type") == "response.elicitation_request",
+    )
+    await _post_external_conversation_item(
+        client,
+        waiting_session,
+        "function_call",
+        {
+            "agent": "Claude",
+            "name": "AskUserQuestion",
+            "arguments": json.dumps(_IDENTICAL_QUESTION, separators=(",", ":")),
+            "call_id": "toolu_question_waiting",
+        },
+        source_id="src_fc_waiting",
+        response_id="resp_waiting",
+    )
+    await _post_external_conversation_item(
+        client,
+        waiting_session,
+        "function_call_output",
+        {"call_id": "toolu_question_waiting", "output": "answered"},
+        source_id="src_fco_waiting",
+        response_id="resp_waiting",
+    )
+    done, _pending = await asyncio.wait({hook_waiting}, timeout=budget(5.0))
+    if hook_waiting not in done:
+        hook_waiting.cancel()
+        raise AssertionError("a web answer in another session absorbed this session's result")
+    assert hook_waiting.result().headers.get("X-Omnigent-Elicitation-Resolved-Elsewhere") == "1"
+    capture_waiting.cancel()
+
+
 async def test_pre_permission_tool_call_does_not_deny_permission_hook(
     client: httpx.AsyncClient,
 ) -> None:

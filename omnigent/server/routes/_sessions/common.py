@@ -925,11 +925,30 @@ _recent_mirrored_tool_calls: WorkspaceScopedCache[tuple[str, str], _MirroredTool
     WorkspaceScopedCache(lambda: cachetools.LRUCache(maxsize=2048))
 )
 
-# Web verdicts whose tool result has not been mirrored yet, counted by
-# ``(session_id, tool_name, canonical tool input)``. Each credit absorbs one
-# mirrored result of that identity, so an answered prompt's own result cannot
-# settle an identical prompt that is still waiting.
-_web_answered_prompt_credits: WorkspaceScopedCache[tuple[str, str, str], int] = (
+# A web verdict's credit waits this long for its tool result to be mirrored. An
+# AskUserQuestion result follows its answer at once, but an approved Bash can
+# run for minutes; a credit older than this has no result still to come.
+_WEB_ANSWER_CREDIT_TTL_S = 600.0
+
+
+@dataclass(frozen=True)
+class _WebAnswerCredit:
+    """
+    One web verdict whose tool result has not been mirrored yet.
+
+    :param tool_input: Canonical gated tool input, e.g. ``{"command": "ls"}``.
+    :param recorded_at: Clock reading when the verdict settled, e.g. ``1234.5``.
+    """
+
+    tool_input: dict[str, Any]
+    recorded_at: float
+
+
+# Web-answer credits by ``(session_id, tool_name)``. Each absorbs one mirrored
+# result with the same tool input, so an answered prompt's own result cannot
+# settle an identical prompt that is still waiting. Bounded by size and, per
+# credit, by ``_WEB_ANSWER_CREDIT_TTL_S``.
+_web_answered_prompt_credits: WorkspaceScopedCache[tuple[str, str], list[_WebAnswerCredit]] = (
     WorkspaceScopedCache(lambda: cachetools.LRUCache(maxsize=512))
 )
 

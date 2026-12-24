@@ -280,6 +280,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _TERMINAL_RESPONSE_EVENT_TYPES,
     _TURN_ACTOR_LABEL,
     _TURN_LEVEL_CAP_LABEL,
+    _WEB_ANSWER_CREDIT_TTL_S,
     _deferred_elicitation_clear_tasks,
     _intentional_runner_stop_locks,
     _intentional_stop_sessions,
@@ -325,6 +326,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_turn_end_notifications,
     _unbound_managed_launch_tasks,
     _web_answered_prompt_credits,
+    _WebAnswerCredit,
     genie_permission_turn_fields,
     get_caps,
     get_server_runner_router,
@@ -344,6 +346,7 @@ from omnigent.server.routes._sessions.helpers import (
     _blocked_on_for,
     _build_new_item,
     _build_policy_engine_from_spec,
+    _canonical_tool_input,
     _child_session_summary_from_conversation,
     _claude_native_owner_mode_from_args,
     _clear_model_options_hold,
@@ -5654,11 +5657,16 @@ def _resolve_parked_prompt_for_mirrored_result(session_id: str, call_id: str) ->
 
     Claude's ``PermissionRequest`` carries no ``tool_use_id``, so two calls
     with the same tool and input cannot be told apart by identity alone.
-    A result resolves a prompt only when the call is known and unanswered
-    (each call is claimed once, so a repeated result is a no-op), exactly
-    one unresolved prompt in the session has its identity, and no other
-    unanswered call in the session has that identity — that other call may
-    be the one this result belongs to.
+    The steps, in order:
+
+    1. The call must be known to this session and unanswered; each call is
+       claimed once, so a repeated result is a no-op.
+    2. A live web-answer credit with the same identity is spent and the
+       result clears nothing. The credit belongs to a prompt the web already
+       settled, whose own result this is.
+    3. Exactly one unresolved prompt in the session has the identity, and no
+       other unanswered call in the session has it; otherwise the result is
+       left to its prompt's web verdict or timeout.
 
     :param session_id: Session the result was mirrored into, e.g. ``"conv_abc123"``.
     :param call_id: The ``function_call_output``'s call id, e.g. ``"toolu_abc"``.
@@ -5689,22 +5697,29 @@ def _resolve_parked_prompt_for_mirrored_result(session_id: str, call_id: str) ->
     )
 
 
-def _web_answer_credit_key(
-    session_id: str, tool_name: str, tool_input: dict[str, Any] | None
-) -> tuple[str, str, str]:
-    """
-    Key a web-answer credit by session, tool and canonical input.
+# Clock that ages web-answer credits; tests replace it to expire credits without sleeping.
+_web_answer_clock: Callable[[], float] = time.monotonic
 
-    :param session_id: Session the prompt belongs to, e.g. ``"conv_abc123"``.
-    :param tool_name: Gated tool name, e.g. ``"AskUserQuestion"``.
-    :param tool_input: Gated tool input, or ``None`` when the prompt had none.
-    :returns: A key matching the mirrored result of the same call.
+
+def _unexpired_web_answer_credits(session_id: str, tool_name: str) -> list[_WebAnswerCredit]:
     """
-    return (
-        session_id,
-        tool_name,
-        json.dumps(tool_input or {}, sort_keys=True, separators=(",", ":")),
-    )
+    Return the session's live web-answer credits for one tool, dropping expired ones.
+
+    :param session_id: Session the credits belong to, e.g. ``"conv_abc123"``.
+    :param tool_name: Gated tool name, e.g. ``"Bash"``.
+    :returns: The credits still inside their window, possibly empty.
+    """
+    key = (session_id, tool_name)
+    credits = _web_answered_prompt_credits.get(key)
+    if credits is None:
+        return []
+    now = _web_answer_clock()
+    live = [credit for credit in credits if now - credit.recorded_at < _WEB_ANSWER_CREDIT_TTL_S]
+    if not live:
+        del _web_answered_prompt_credits[key]
+    elif len(live) != len(credits):
+        _web_answered_prompt_credits[key] = live
+    return live
 
 
 def _record_web_answer_credit(
@@ -5715,29 +5730,35 @@ def _record_web_answer_credit(
 
     :param session_id: Session the prompt belongs to, e.g. ``"conv_abc123"``.
     :param tool_name: Gated tool name, e.g. ``"Bash"``.
-    :param tool_input: Gated tool input, or ``None``.
+    :param tool_input: Gated tool input, or ``None`` when the prompt had none.
     """
-    key = _web_answer_credit_key(session_id, tool_name, tool_input)
-    _web_answered_prompt_credits[key] = _web_answered_prompt_credits.get(key, 0) + 1
+    live = _unexpired_web_answer_credits(session_id, tool_name)
+    credit = _WebAnswerCredit(
+        tool_input=_canonical_tool_input(tool_input), recorded_at=_web_answer_clock()
+    )
+    _web_answered_prompt_credits[(session_id, tool_name)] = [*live, credit]
 
 
 def _consume_web_answer_credit(session_id: str, identity: _MirroredToolCall) -> bool:
     """
-    Spend one web-answer credit on a mirrored result of the same identity.
+    Spend one live web-answer credit on a mirrored result with the same tool input.
 
     :param session_id: Session the result was mirrored into, e.g. ``"conv_abc123"``.
     :param identity: The mirrored call's tool identity.
     :returns: ``True`` when a credit was spent, so the result clears nothing.
     """
-    key = _web_answer_credit_key(session_id, identity.tool_name, identity.tool_input)
-    count = _web_answered_prompt_credits.get(key, 0)
-    if count <= 0:
-        return False
-    if count == 1:
-        del _web_answered_prompt_credits[key]
-    else:
-        _web_answered_prompt_credits[key] = count - 1
-    return True
+    live = _unexpired_web_answer_credits(session_id, identity.tool_name)
+    tool_input = _canonical_tool_input(identity.tool_input)
+    for index, credit in enumerate(live):
+        if credit.tool_input == tool_input:
+            key = (session_id, identity.tool_name)
+            remaining = live[:index] + live[index + 1 :]
+            if remaining:
+                _web_answered_prompt_credits[key] = remaining
+            else:
+                del _web_answered_prompt_credits[key]
+            return True
+    return False
 
 
 def _mirrored_tool_call(data: FunctionCallData, session_id: str) -> _MirroredToolCall:
