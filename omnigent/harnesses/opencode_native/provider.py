@@ -572,6 +572,14 @@ def _databricks_bearer_token(profile: str, url: str) -> str | None:
         except Exception as exc:  # noqa: BLE001 - SDK absent / bad profile.
             _logger.info("opencode MCP databricks config failed for %r: %r", profile, exc)
             return None
+        if not workspace_host:
+            # With no workspace to bind to, an allow-listed URL must not get the bearer.
+            _logger.warning(
+                "opencode MCP databricks profile %r resolved no workspace host; "
+                "not attaching the Databricks bearer",
+                profile,
+            )
+            raise _BearerUrlRefused(profile)
         if not databricks_bearer_url_permitted(url, workspace_host):
             _logger.warning(
                 "opencode MCP URL is not on profile %r's workspace or an allow-listed host; "

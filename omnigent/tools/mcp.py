@@ -233,6 +233,8 @@ def _resolve_databricks_token(profile: str, url: str | None = None) -> str:
             raise RuntimeError(
                 f"Failed to resolve Databricks token from profile {profile!r}: {exc}"
             ) from exc
+        if not workspace_host:
+            raise RuntimeError(f"Databricks profile {profile!r} resolved no workspace host")
         _require_url_on_profile_workspace(url, workspace_host, profile)
     try:
         client = WorkspaceClient(profile=profile)

@@ -92,6 +92,7 @@ class _ProfileStub:
         self.host_lookups: list[str] = []
         self.acquired: list[str] = []
         self.minted: list[str] = []
+        self.host = _WORKSPACE
 
     def config(
         self, profile: str | None = None, credentials_strategy: object = None, **_: object
@@ -99,7 +100,7 @@ class _ProfileStub:
         """The SDK config for a profile: host plus an ``authenticate`` that mints the bearer."""
         if credentials_strategy is not None:
             self.host_lookups.append(profile or "")
-            return SimpleNamespace(host=_WORKSPACE)
+            return SimpleNamespace(host=self.host)
         self.builds.append(profile or "")
         self.acquired.append(profile or "")
 
@@ -107,7 +108,7 @@ class _ProfileStub:
             self.minted.append(profile or "")
             return {"Authorization": f"Bearer {_TOKEN}"}
 
-        return SimpleNamespace(host=_WORKSPACE, authenticate=_authenticate)
+        return SimpleNamespace(host=self.host, authenticate=_authenticate)
 
     def client(self, profile: str | None = None, **_: object) -> SimpleNamespace:
         """``WorkspaceClient(profile=...)``: exposes the same config as ``.config``."""
@@ -177,6 +178,18 @@ def test_mcp_client_attaches_bearer_on_allow_listed_host(
     allowed_hosts_on: None, profile_stub: _ProfileStub, url: str
 ) -> None:
     assert _connection(url)._resolve_http_headers() == {"Authorization": f"Bearer {_TOKEN}"}
+
+
+@pytest.mark.parametrize("url", _ALLOWED_SPELLINGS)
+def test_mcp_client_refuses_allow_listed_host_when_profile_has_no_host(
+    allowed_hosts_on: None, profile_stub: _ProfileStub, url: str
+) -> None:
+    profile_stub.host = ""
+
+    with pytest.raises(RuntimeError, match="resolved no workspace host"):
+        _connection(url)._resolve_http_headers()
+    assert profile_stub.minted == []
+    assert profile_stub.acquired == []
 
 
 @pytest.mark.parametrize("url", _REFUSED_WITH_ALLOW_LIST)
@@ -318,6 +331,21 @@ def test_opencode_attaches_bearer_on_allow_listed_host(
         "probe"
     ] == (_bearer_entry(url))
     assert refused == []
+
+
+@pytest.mark.parametrize("url", _ALLOWED_SPELLINGS)
+def test_opencode_refuses_allow_listed_host_when_profile_has_no_host(
+    allowed_hosts_on: None, profile_stub: _ProfileStub, url: str
+) -> None:
+    profile_stub.host = ""
+    refused: list[str] = []
+
+    assert (
+        opencode_provider.build_opencode_mcp_block([_opencode_server(url)], refused=refused) == {}
+    )
+    assert refused == ["probe"]
+    assert profile_stub.minted == []
+    assert profile_stub.acquired == []
 
 
 @pytest.mark.parametrize("url", _REFUSED_WITH_ALLOW_LIST)
