@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -2165,7 +2166,7 @@ def test_a_late_index_removal_from_a_finished_change_keeps_a_newer_entry(
     resume = threading.Event()
     late = threading.current_thread()
 
-    def apply(self, operation):
+    def apply(self, operation, lookup=None):
         if (
             operation["kind"] == "ref_remove"
             and threading.current_thread() is not late
@@ -2173,7 +2174,7 @@ def test_a_late_index_removal_from_a_finished_change_keeps_a_newer_entry(
         ):
             paused.set()
             assert resume.wait(10)
-        return real_apply(self, operation)
+        return real_apply(self, operation, lookup)
 
     monkeypatch.setattr(ConstraintGuard, "_apply", apply)
     late_writer = spaces.service()
@@ -2217,7 +2218,7 @@ def test_a_late_rule_update_leaves_a_dependent_created_again_alone(
     resume = threading.Event()
     late = threading.current_thread()
 
-    def apply(self, operation):
+    def apply(self, operation, lookup=None):
         if (
             operation["kind"] in ("delete", "unset")
             and operation["collection"] == "runs"
@@ -2226,7 +2227,7 @@ def test_a_late_rule_update_leaves_a_dependent_created_again_alone(
         ):
             paused.set()
             assert resume.wait(10)
-        return real_apply(self, operation)
+        return real_apply(self, operation, lookup)
 
     monkeypatch.setattr(ConstraintGuard, "_apply", apply)
     late_writer = spaces.service()
@@ -2373,7 +2374,7 @@ def test_a_late_unset_checks_the_collection_its_deleted_record_was_in(
     resume = threading.Event()
     late = threading.current_thread()
 
-    def apply(self, operation):
+    def apply(self, operation, lookup=None):
         if (
             operation["kind"] == "unset"
             and operation["id"] == "d"
@@ -2382,7 +2383,7 @@ def test_a_late_unset_checks_the_collection_its_deleted_record_was_in(
         ):
             paused.set()
             assert resume.wait(10)
-        return real_apply(self, operation)
+        return real_apply(self, operation, lookup)
 
     monkeypatch.setattr(ConstraintGuard, "_apply", apply)
     space = spaces.store.get(app["id"])
@@ -2443,7 +2444,7 @@ def test_a_late_unset_leaves_a_reference_restored_to_a_card_created_again(
     resume = threading.Event()
     late = threading.current_thread()
 
-    def apply(self, operation):
+    def apply(self, operation, lookup=None):
         if (
             operation["kind"] == "unset"
             and operation["collection"] == "runs"
@@ -2452,7 +2453,7 @@ def test_a_late_unset_leaves_a_reference_restored_to_a_card_created_again(
         ):
             paused.set()
             assert resume.wait(10)
-        return real_apply(self, operation)
+        return real_apply(self, operation, lookup)
 
     monkeypatch.setattr(ConstraintGuard, "_apply", apply)
     late_writer = spaces.service()
@@ -2517,7 +2518,7 @@ def test_a_dependent_removed_while_its_rule_update_waited_counts_as_done(
     )
     original_run = ConstraintGuard._run
 
-    def stop_after_recording(self, epoch, started):
+    def stop_after_recording(self, epoch, started, lookup=None):
         raise RuntimeError("writer stopped")
 
     monkeypatch.setattr(ConstraintGuard, "_run", stop_after_recording)
@@ -2641,7 +2642,7 @@ def test_a_rule_update_that_fails_when_resumed_stays_pending_for_the_next_writer
     )
     original_run = ConstraintGuard._run
 
-    def stop_after_recording(self, epoch, started):
+    def stop_after_recording(self, epoch, started, lookup=None):
         raise RuntimeError("writer stopped")
 
     monkeypatch.setattr(ConstraintGuard, "_run", stop_after_recording)
@@ -3250,6 +3251,82 @@ def test_deleting_a_referenced_record_reads_only_the_records_that_name_it(
     assert len(entries) == constraints_module.MAX_PLAN_OPERATIONS + 1
 
 
+def _card_with_revisions(service: SpaceService, app: dict, count: int) -> dict:
+    document = card(service, app, "a", "todo")
+    for number in range(2, count + 1):
+        document = move(service, app, document, f"column-{number}", f"m-{number}")
+    return document
+
+
+def _history_reads(
+    monkeypatch: pytest.MonkeyPatch, record_id: str, newest: int
+) -> Callable[[], int]:
+    """Count reads of the card's revisions older than its newest two, which every head read
+    brings, and newer than its first, which every head read probes."""
+    revision = re.compile(rf"/cards/{record_id}/(?:s\d+/)?(\d+)\.json$")
+    numbers: list[int] = []
+    original_read = LocalSpaceFiles.read_json
+
+    def counting_read(self, path, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if found := revision.search(path):
+            numbers.append(int(found.group(1)))
+        return original_read(self, path, *args, **kwargs)
+
+    monkeypatch.setattr(LocalSpaceFiles, "read_json", counting_read)
+    return lambda: sum(1 < number < newest - 1 for number in numbers)
+
+
+def test_a_ruled_write_reads_the_records_recent_history_once(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = spaces.service()
+    unique = {"name": "one_title", "kind": "unique", "collection": "cards", "fields": ["title"]}
+    app = publish_ruled_board(service, [unique])
+    document = _card_with_revisions(service, app, 20)
+    history_reads = _history_reads(monkeypatch, "a", 20)
+
+    moved = move(service, app, document, "done", "m-new")
+
+    # The rules' answer and the write search the same 16 newest revisions for the operation;
+    # the newest two come with the head, so 14 are read, once.
+    assert history_reads() == 14
+    # A retry is still answered from the record, writing nothing.
+    before = spaces.snapshot()
+    assert move(service, app, document, "done", "m-new") == moved
+    assert spaces.snapshot() == before
+
+
+def test_a_ruled_write_whose_record_changed_after_its_answer_searches_again(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = spaces.service()
+    unique = {"name": "one_title", "kind": "unique", "collection": "cards", "fields": ["title"]}
+    app = publish_ruled_board(service, [unique])
+    document = _card_with_revisions(service, app, 20)
+    real_apply = ConstraintGuard._apply
+    finished: list[dict] = []
+
+    def apply(self, operation, lookup=None):  # type: ignore[no-untyped-def]
+        if operation["kind"] == "replace" and not finished:
+            # Another writer finishes this same change between the answer and the write.
+            finished.append(real_apply(self, operation))
+        return real_apply(self, operation, lookup)
+
+    monkeypatch.setattr(ConstraintGuard, "_apply", apply)
+
+    moved = move(service, app, document, "done", "m-new")
+
+    # The write found the record moved past what its answer searched, searched again and
+    # replayed the other writer's revision instead of refusing a stale version.
+    assert moved["version"] == finished[0]["version"]
+    assert rpc(service, app, "get", id="a")["version"] == moved["version"]
+    space = spaces.store.get(app["id"])
+    store = documents_module.ImmutableDocumentStore(
+        service._files(space), "data", limits=service_module._DATA_STORE_LIMITS
+    )
+    assert store.revision_count("cards", "a") == 21
+
+
 _RUN_CARD_RESTRICT = {
     "name": "run_card",
     "kind": "reference",
@@ -3443,7 +3520,7 @@ def test_a_change_left_half_done_is_finished_by_the_next_writer(
     app = publish_ruled_board(service, [WIP_LIMIT])
     original_run = ConstraintGuard._run
 
-    def stop_after_recording(self, epoch, started):
+    def stop_after_recording(self, epoch, started, lookup=None):
         raise RuntimeError("writer stopped")
 
     monkeypatch.setattr(ConstraintGuard, "_run", stop_after_recording)
