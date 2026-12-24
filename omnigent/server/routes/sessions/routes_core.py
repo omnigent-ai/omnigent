@@ -445,13 +445,23 @@ RoleSessionReplace = Callable[
     Awaitable[tuple[str, bool]],
 ]
 _SESSION_LIST_BATCH_SIZE = 1000
-_CURSOR_QUERY_CHUNK_CHARS = 16 * 1024
+# Four UTF-8 bytes per character keep each encoded slice within 16 KiB.
+_CURSOR_FILTER_CHUNK_CHARS = 4 * 1024
 # How many exact label keys one labels read may ask for.
 _MAX_LABEL_KEYS = 16
 # Wider re-reads one session-list page may spend making room for dropped side
 # chats. Past this a long run of side chats returns a short page with
 # ``has_more``, and the client continues from ``last_id``.
 _SIDE_CHAT_PAGE_REREADS = 3
+
+
+def _cursor_filter_digest(value: str | None) -> str | None:
+    if value is None:
+        return None
+    digest = hashlib.sha256()
+    for offset in range(0, len(value), _CURSOR_FILTER_CHUNK_CHARS):
+        digest.update(value[offset : offset + _CURSOR_FILTER_CHUNK_CHARS].encode())
+    return digest.hexdigest()
 
 
 def _project_levels(
@@ -3997,26 +4007,18 @@ def register_core_routes(
         def _cursor_fingerprint() -> str:
             nonlocal cursor_query
             if policy_can_filter and cursor_query is None:
-                query_digest = None
-                if normalized_query is not None:
-                    query_hash = hashlib.sha256()
-                    for offset in range(0, len(normalized_query), _CURSOR_QUERY_CHUNK_CHARS):
-                        query_hash.update(
-                            normalized_query[offset : offset + _CURSOR_QUERY_CHUNK_CHARS].encode()
-                        )
-                    query_digest = query_hash.hexdigest()
                 cursor_query = hashlib.sha256(
                     json.dumps(
                         [
-                            agent_id,
-                            agent_name,
+                            _cursor_filter_digest(agent_id),
+                            _cursor_filter_digest(agent_name),
                             order,
                             sort_by,
-                            query_digest,
+                            _cursor_filter_digest(normalized_query),
                             search_scope,
                             include_archived,
                             kind,
-                            project,
+                            _cursor_filter_digest(project),
                             pinned,
                             expand_families,
                             visibility,
@@ -4041,11 +4043,12 @@ def register_core_routes(
                 and owner.grants is not None
             }
 
-        def _owner_policy_enabled(root_id: str) -> bool:
+        def _owner_policy_enabled(row: Conversation | SessionListCursor) -> bool:
             if not scope_can_filter:
                 return False
             if permission_store is None:
                 return factory.enabled_for(None)
+            root_id = row.root_conversation_id
             if root_id not in owners:
                 owners[root_id] = conversation_store.get_session_owner_bounded(root_id)
             owner = owners[root_id]
@@ -4056,7 +4059,7 @@ def register_core_routes(
         def _private_cursor_query(position: str) -> str | None:
             nonlocal policy_can_filter
             row = conversation_store.get_session_list_cursor(position)
-            if row is None or not _owner_policy_enabled(row.root_conversation_id):
+            if row is None or not _owner_policy_enabled(row):
                 return None
             cursor_positions[position] = row
             policy_can_filter = True
@@ -4121,9 +4124,7 @@ def register_core_routes(
                         if row.id in boundary_ids
                     }
                     live_boundary_ids.update(
-                        row.id
-                        for row in boundary_rows.values()
-                        if _owner_policy_enabled(row.root_conversation_id)
+                        row.id for row in boundary_rows.values() if _owner_policy_enabled(row)
                     )
                     policy_can_filter = bool(live_boundary_ids)
                     if policy_can_filter:

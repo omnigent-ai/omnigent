@@ -1288,12 +1288,14 @@ async def test_shared_boundary_owner_controls_private_cursor(
     assert not any(map(is_write_statement, statements))
 
 
+@pytest.mark.parametrize("root_enabled", [True, False], ids=["root_on", "root_off"])
 @pytest.mark.parametrize("order", ["asc", "desc"])
 async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     multi_user_app: FastAPI,
     multi_user_client: httpx.AsyncClient,
     db_uri: str,
     order: str,
+    root_enabled: bool,
 ) -> None:
     import sqlalchemy as sa
 
@@ -1354,14 +1356,6 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
             assert invalid.json()["error"]["details"] == {"private_cursor": True}
         else:
             assert "details" not in invalid.json()["error"]
-    raw_backward = await client.get(
-        "/v1/sessions", params={**params, "before": last}, headers=headers
-    )
-    assert _listed(raw_backward) == {first}
-    previous = await client.get(
-        "/v1/sessions", params={**params, "before": forward["first_id"]}, headers=headers
-    )
-    assert _listed(previous) == {first}
 
     # Side chats disappear before agent scope, so their boundary rows must be checked too.
     store = SqlAlchemyConversationStore(db_uri)
@@ -1413,6 +1407,56 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     assert _listed(children) == {child}
     assert page.json()["data"][0]["permission_level"] == LEVEL_OWNER
     assert children.json()["data"][0]["permission_level"] == LEVEL_READ
+
+    enabled_owners = {ALICE if root_enabled else BOB}
+
+    class OwnerFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return (
+                user_id in enabled_owners
+                if feature is Feature.FACTORY
+                else super().enabled_for(feature, user_id)
+            )
+
+    multi_user_app.state.feature_flags = OwnerFlags(
+        enabled_features=multi_user_app.state.feature_flags.enabled_features
+    )
+    store.set_conversation_project(first, store.get_conversation(hidden).project_id)
+    child_params = {**params, "kind": "any", "search_query": "Child selection"}
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        private_child = await client.get("/v1/sessions", params=child_params, headers=headers)
+    assert private_child.status_code == 200, private_child.text
+    child_page = private_child.json()
+    if not root_enabled:
+        child_row = store.get_conversation(child)
+        assert child_page == {
+            "object": "list",
+            "data": [],
+            "first_id": child,
+            "last_id": child,
+            "has_more": False,
+            "page_boundary": {
+                "id": child,
+                "created_at": child_row.created_at,
+                "updated_at": child_row.updated_at,
+            },
+        }
+        assert not any(map(is_write_statement, statements))
+        return
+    assert any(map(is_write_statement, statements))
+    assert child_page["data"] == [] and child not in private_child.text
+    assert child_page["page_boundary"] is None
+    assert len(child_page["last_id"]) == 32
+    child_continuation = {**child_params, "after": child_page["last_id"]}
+    assert (
+        _listed(await client.get("/v1/sessions", params=child_continuation, headers=headers))
+        == set()
+    )
+    enabled_owners.remove(ALICE)
+    enabled_owners.add(BOB)
+    disabled = await client.get("/v1/sessions", params=child_continuation, headers=headers)
+    assert disabled.status_code == 400 and child not in disabled.text
+    assert disabled.json()["error"]["details"] == {"private_cursor": True}
 
 
 @pytest.mark.parametrize("cursor", ["private", "raw_granted"])
@@ -1617,6 +1661,17 @@ async def test_agent_scope_raw_and_private_before_with_tied_times(
     result = private_previous.json()
     assert [row["id"] for row in result["data"]] == [row["id"] for row in full[2:4]]
     assert result["first_id"] == full[2]["id"] and result["last_id"] == full[3]["id"]
+    assert result["has_more"] is True
+    exhausted = await client.get(
+        "/v1/sessions",
+        params={**params, "limit": 4, "before": denied.json()["first_id"]},
+        headers=alice["agent"],
+    )
+    assert exhausted.status_code == 200, exhausted.text
+    result = exhausted.json()
+    assert [row["id"] for row in result["data"]] == [row["id"] for row in full[:4]]
+    assert result["first_id"] == full[0]["id"] and result["last_id"] == full[3]["id"]
+    assert result["has_more"] is False
 
 
 async def test_private_cursor_content_search_uses_updated_time_and_worker_fingerprint(
@@ -1700,8 +1755,6 @@ async def test_private_cursor_content_search_uses_updated_time_and_worker_finger
     )
     assert _listed(continuation) == {last}
 
-    assert all(len(data) < 1024 for data in fingerprint_inputs)
-    assert all(len(chunk) <= 16 * 1024 for chunk in fingerprint_chunks)
     changed = await client.get(
         "/v1/sessions",
         params={**params, "search_query": query[:-1] + "?", "after": denied.json()["last_id"]},
@@ -1709,6 +1762,19 @@ async def test_private_cursor_content_search_uses_updated_time_and_worker_finger
     )
     assert changed.status_code == 400 and hidden not in changed.text
     assert changed.json()["error"]["details"] == {"private_cursor": True}
+    fingerprint_inputs.clear()
+    fingerprint_chunks.clear()
+    changed_filter = await client.get(
+        "/v1/sessions",
+        params={**params, "agent_name": "n" * 20_000, "after": denied.json()["last_id"]},
+        headers=alice["agent"],
+    )
+    assert changed_filter.status_code == 400 and hidden not in changed_filter.text
+    assert changed_filter.json()["error"]["details"] == {"private_cursor": True}
+    assert fingerprint_inputs
+    assert fingerprint_chunks
+    assert all(len(data) < 1024 for data in fingerprint_inputs)
+    assert all(len(chunk) <= 16 * 1024 for chunk in fingerprint_chunks)
     expired_at = time() + 901
     with monkeypatch.context() as clock:
         clock.setattr("time.time", lambda: expired_at)
