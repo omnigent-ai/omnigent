@@ -87,10 +87,13 @@ def _continuation_feature_on(app: FastAPI) -> None:
     )
 
 
-async def _bundled_create(client: httpx.AsyncClient, bundle: bytes) -> httpx.Response:
+async def _bundled_create(
+    client: httpx.AsyncClient, bundle: bytes, *, parent_session_id: str | None = None
+) -> httpx.Response:
+    metadata = {} if parent_session_id is None else {"parent_session_id": parent_session_id}
     return await client.post(
         "/v1/sessions",
-        data={"metadata": json.dumps({})},
+        data={"metadata": json.dumps(metadata)},
         files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
     )
 
@@ -233,6 +236,30 @@ async def test_a_failed_bundled_create_reports_the_error_it_raised(
     assert (failed.session_id, failed.http_status, failed.actor_id) == (None, None, None)
     assert failed.result is None
     assert isinstance(failed.error, Exception)
+
+
+async def test_a_bundled_sub_agent_create_reports_its_session(
+    client: httpx.AsyncClient, reports: RecordingObserver
+) -> None:
+    parent = await _bundled_create(
+        client, build_agent_bundle("activity-agent", executor=_CLAUDE_SDK)
+    )
+    assert parent.status_code == 201, parent.text
+    reports.activities.clear()
+
+    child = await _bundled_create(
+        client,
+        build_agent_bundle("activity-helper", executor=_CLAUDE_SDK),
+        parent_session_id=parent.json()["session_id"],
+    )
+
+    assert child.status_code == 201, child.text
+    child_id = child.json()["session_id"]
+    (created,) = reports.activities
+    assert isinstance(created, BundledSessionCreated)
+    assert (created.session_id, created.http_status, created.error) == (child_id, 201, None)
+    assert created.result is not None
+    assert created.result.session_id == child_id
 
 
 @pytest.mark.parametrize("client_gives_up", [False, True])
