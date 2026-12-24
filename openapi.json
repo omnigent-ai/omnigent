@@ -4393,6 +4393,18 @@
             "title": "Call Id",
             "type": "string"
           },
+          "cancelled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether the tool was interrupted before completing.",
+            "title": "Cancelled"
+          },
           "output": {
             "description": "The tool's string result.",
             "title": "Output",
@@ -11718,6 +11730,17 @@
           "call_id": {
             "title": "Call Id",
             "type": "string"
+          },
+          "cancelled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cancelled"
           },
           "created_at": {
             "description": "Unix epoch seconds of creation.",

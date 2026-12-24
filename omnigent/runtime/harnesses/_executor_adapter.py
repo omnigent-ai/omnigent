@@ -38,6 +38,7 @@ from omnigent.inner.executor import (
     ExecutorEvent,
     ExecutorWait,
     InjectionDeliveryAmbiguous,
+    InterruptOutcome,
     LiveMcpHarnessNotRunning,
     LiveMcpServerStatus,
     Message,
@@ -674,7 +675,8 @@ class ExecutorAdapter(HarnessApp):
             if self._current_ctx is ctx:
                 self._current_ctx = None
                 self._current_agent = None
-            if not clean_exit:
+            # A newer turn already running on this executor owns it; reaping would end that turn.
+            if not clean_exit and self._current_ctx is None:
                 self._abandon_executor(executor)
             turn_finished.set()
 
@@ -737,8 +739,25 @@ class ExecutorAdapter(HarnessApp):
         reach a session that is still running; an unconfirmed stop drops the executor at once
         and reaps it in the background, so the response stays within the runner's deadline.
         """
-        response = await super()._handle_interrupt_event()
         executor = self._executor
+        if executor is not None and executor.interrupt_requires_confirmation():
+            try:
+                async with asyncio.timeout(2.8):
+                    outcome = await executor.interrupt_session_outcome(self._session_key)
+            except Exception:
+                _logger.warning(
+                    "inner session %s interrupt failed", self._session_key, exc_info=True
+                )
+                return Response(status_code=503)
+            if outcome is InterruptOutcome.FAILED:
+                return Response(status_code=503)
+            if outcome is InterruptOutcome.ALREADY_FINISHED:
+                return Response(status_code=200)
+            if not self._in_flight:
+                return Response(status_code=204)
+            return await super()._handle_interrupt_event()
+
+        response = await super()._handle_interrupt_event()
         if executor is None:
             return response
         if not executor.resumes_after_interrupt():
