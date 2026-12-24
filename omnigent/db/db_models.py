@@ -106,8 +106,11 @@ class Uuid16(TypeDecorator[str]):
     def result_processor(self, dialect: Dialect, coltype: Any) -> _ResultProcessorType[str]:
         # Runs once per row for every id column, so hand SQLAlchemy the converter
         # itself instead of its per-value wrapper around process_result_value.
-        del dialect, coltype
-        return id_bytes_to_hex
+        to_bytes = self.impl_instance.result_processor(dialect, coltype)
+        if to_bytes is None:  # the driver returns bytes: sqlite, pymysql, psycopg
+            return id_bytes_to_hex
+        # D1 returns blobs as base64 text, which its LargeBinary processor decodes.
+        return lambda value: id_bytes_to_hex(to_bytes(value))
 
 
 class OmnigentBase(DeclarativeBase):
