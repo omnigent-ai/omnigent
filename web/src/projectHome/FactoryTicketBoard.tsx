@@ -85,6 +85,7 @@ import {
   type TicketGroup,
   type TicketReadState,
   type TicketReadPages,
+  type TicketSeenAcknowledgements,
 } from "@/lib/factoryApi";
 import { isSupersededWrite } from "@/lib/supersededWrite";
 import {
@@ -2196,6 +2197,24 @@ function FinishedStrip({
   );
 }
 
+/**
+ * Markers read before a ticket was marked seen, with the seen positions acknowledged
+ * while the read was in flight, so a late answer can't bring back a cleared dot.
+ */
+function withSeenAcknowledgedSince(
+  markers: TicketReadState[],
+  before: TicketSeenAcknowledgements | undefined,
+  after: TicketSeenAcknowledgements | undefined,
+): TicketReadState[] {
+  if (after === undefined || after === before) return markers;
+  return markers.map((marker) => {
+    const acknowledged = after[marker.ticket_id];
+    if (acknowledged === undefined || acknowledged === before?.[marker.ticket_id]) return marker;
+    const seen = Math.max(marker.seen_position ?? -1, acknowledged);
+    return { ...marker, seen_position: seen, unread: marker.last_position > seen };
+  });
+}
+
 function TicketLane({
   actions,
   viewerId,
@@ -2248,6 +2267,16 @@ function TicketLane({
   // Keep the small marker snapshots through view switches, with normal inactive retention.
   // Ticket pages still expire immediately so their cursors and cards always restart.
   useQuery<TicketReadPages>({ queryKey: readKey, queryFn: skipToken });
+  const seenKey = useMemo(
+    () => factoryKeys.boardSeenAcknowledgements(projectId, viewerId),
+    [projectId, viewerId],
+  );
+  // Kept while the lane shows, so a recovery read can't outlive the acknowledgements it checks.
+  useQuery<TicketSeenAcknowledgements>({
+    queryKey: seenKey,
+    queryFn: skipToken,
+    notifyOnChangeProps: [],
+  });
   // The lane's view as text: `actions` is a new object each render, but its key is not.
   const laneKeyText = JSON.stringify([
     ...factoryKeys.boardView(projectId, viewerId, actions),
@@ -2284,9 +2313,10 @@ function TicketLane({
     // Cleared when the lane changes view or unmounts, so a late read patches nothing.
     let current = true;
     const unregister = registerRateLimitRecovery(async () => {
-      // An early success can lift the page before its window ends; the reads wait for the end.
-      if (rateLimitRemainingMs() > 0) return false;
       for (const pending of [...unreadPages.current]) {
+        // An early success can lift the page before its window ends, and another request
+        // can open a new one between reads; the reads wait for the end.
+        if (rateLimitRemainingMs() > 0) return false;
         const [view, cursor] = JSON.parse(pending) as [string, string | null];
         // Pages recorded for another project or filter are not this view's to read.
         if (view !== laneKeyText) {
@@ -2294,6 +2324,7 @@ function TicketLane({
           continue;
         }
         const refusalsBefore = rateLimitRefusalCount();
+        const acknowledgedBefore = queryClient.getQueryData<TicketSeenAcknowledgements>(seenKey);
         // Sequential by design: stop at the first read the server refuses again.
         // oxlint-disable-next-line no-await-in-loop
         const page = await getReadState(projectId, stage.id, cursor).catch(() => null);
@@ -2303,9 +2334,14 @@ function TicketLane({
           continue;
         }
         unreadPages.current.delete(pending);
+        const markers = withSeenAcknowledgedSince(
+          page.data,
+          acknowledgedBefore,
+          queryClient.getQueryData<TicketSeenAcknowledgements>(seenKey),
+        );
         queryClient.setQueryData<TicketReadPages>(readKey, (previous) => ({
           ...previous,
-          [JSON.stringify(cursor)]: page.data,
+          [JSON.stringify(cursor)]: markers,
         }));
         queryClient.setQueryData<InfiniteData<LanePage>>(
           laneKey,
@@ -2316,8 +2352,8 @@ function TicketLane({
                 lanes.pageParams[index] === cursor
                   ? {
                       ...lanePage,
-                      readState: page.data,
-                      unread: page.data.filter((read) => read.unread).map((read) => read.ticket_id),
+                      readState: markers,
+                      unread: markers.filter((read) => read.unread).map((read) => read.ticket_id),
                     }
                   : lanePage,
               ),
@@ -2330,7 +2366,7 @@ function TicketLane({
       current = false;
       unregister();
     };
-  }, [queryClient, projectId, stage.id, readKey, laneKey, laneKeyText]);
+  }, [queryClient, projectId, stage.id, readKey, seenKey, laneKey, laneKeyText]);
   const lane = useInfiniteQuery({
     queryKey: laneKey,
     gcTime: 0,

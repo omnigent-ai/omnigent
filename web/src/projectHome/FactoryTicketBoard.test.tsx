@@ -8921,6 +8921,91 @@ describe("Factory board under a rate limit", () => {
       ),
     ).toHaveLength(2);
   });
+
+  it.each([
+    ["a cached page", false],
+    ["a cold page", true],
+  ])(
+    "keeps %s read when the ticket is marked seen while its recovered markers load",
+    async (_page, cold) => {
+      // A cold page waits on a window opened before the board loads; a cached page reads its
+      // markers first, and its reload's refused read opens the window.
+      if (cold) {
+        await observeServerResponse(() =>
+          Promise.resolve(
+            new Response("{}", {
+              status: 429,
+              headers: { "content-type": "application/json", "Retry-After": "1" },
+            }),
+          ),
+        );
+      }
+      let releaseSeen: () => void = () => {};
+      const seenHeld = new Promise<void>((resolve) => {
+        releaseSeen = resolve;
+      });
+      let releaseRecovery: () => void = () => {};
+      const recoveryHeld = new Promise<void>((resolve) => {
+        releaseRecovery = resolve;
+      });
+      let markerReads = 0;
+      const recovery = cold ? 1 : 3;
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        override: async (method, path, _body, url) => {
+          if (method === "POST" && path === `${ticketPath}/seen`) {
+            await seenHeld;
+            return undefined;
+          }
+          if (
+            path !== `/v1/projects/${PROJECT_ID}/read-state` ||
+            url.searchParams.get("stage_id") !== "open"
+          )
+            return undefined;
+          markerReads += 1;
+          if (!cold && markerReads === 2) return [429, refused, { "Retry-After": "1" }];
+          // The recovery's answer was read before the ticket was marked seen: still unread.
+          if (markerReads === recovery) await recoveryHeld;
+          return undefined;
+        },
+      });
+      const client = renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`, { banner: true });
+      const lane = await screen.findByRole("region", { name: "Open" });
+      const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+      const marker = () => within(card.parentElement!).getByTestId("factory-card-comments");
+      await waitFor(() =>
+        expect(recorded.some((request) => request.path.endsWith("/seen"))).toBe(true),
+      );
+      if (!cold) {
+        await waitFor(() => expect(marker()).toHaveAttribute("data-unread"));
+        await act(async () => {
+          await client.invalidateQueries({ predicate: (query) => query.queryKey.includes("lane") });
+        });
+      }
+      await waitFor(() => expect(markerReads).toBe(recovery), { timeout: 5_000 });
+
+      // The server acknowledges the ticket as read while the recovery's read is in flight.
+      releaseSeen();
+      await waitFor(() => expect(marker()).not.toHaveAttribute("data-unread"));
+      await act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 50);
+        });
+      });
+
+      // The earlier answer lands after the acknowledgement and must not restore the dot.
+      const markerUpdates = () =>
+        client.getQueryState([...factoryKeys.boardReadState(PROJECT_ID, identity.owner), "open"])
+          ?.dataUpdateCount ?? 0;
+      const beforeRecovery = markerUpdates();
+      releaseRecovery();
+      await waitFor(() => expect(markerUpdates()).toBeGreaterThan(beforeRecovery));
+      expect(marker()).not.toHaveAttribute("data-unread");
+      expect(markerReads).toBe(recovery);
+    },
+    15_000,
+  );
 });
 
 describe("Factory board groups", () => {

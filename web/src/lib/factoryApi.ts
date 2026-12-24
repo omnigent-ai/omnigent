@@ -413,6 +413,9 @@ export type TicketPullRequestRead =
 /** Read markers retained independently of disposable ticket pages, indexed by source cursor. */
 export type TicketReadPages = Record<string, TicketReadState[]>;
 
+/** The latest seen position the server acknowledged for each ticket the viewer read. */
+export type TicketSeenAcknowledgements = Record<string, number>;
+
 export interface TicketReadState {
   ticket_id: string;
   last_position: number;
@@ -552,6 +555,16 @@ export const factoryKeys = {
       projectId,
       "board",
       "read-state",
+      getOmnigentServerIdentity(),
+      getApiBasePath(),
+      viewer,
+    ] as const,
+  boardSeenAcknowledgements: (projectId: string, viewer: string | null) =>
+    [
+      "factory",
+      projectId,
+      "board",
+      "seen-acknowledgements",
       getOmnigentServerIdentity(),
       getApiBasePath(),
       viewer,
