@@ -130,19 +130,23 @@ class ZygoteRunnerProc:
         """Send ``SIGKILL`` to the runner (best-effort)."""
         self._signal(getattr(signal, "SIGKILL", signal.SIGTERM))
 
-    def stop(self, timeout: float = 5.0) -> None:
+    def stop(self, timeout: float = 5.0) -> bool:
         """Terminate without waiting for forkserver IPC, then escalate after *timeout*.
 
         The captured process identity protects against PID reuse. Only the
         forkserver poller may consume and cache this child's actual exit code.
+
+        :returns: Whether the captured runner's exit was confirmed.
         """
         process = self._process
-        if self.returncode is not None or process is None:
-            return
-        with contextlib.suppress(psutil.NoSuchProcess):
+        if self.returncode is not None:
+            return True
+        if process is None:
+            return False
+        try:
             for send_signal in (process.terminate, process.kill):
                 if not process.is_running() or not _proc.process_alive(self.pid):
-                    return
+                    return True
                 send_signal()
                 deadline = time.monotonic() + timeout
                 while process.is_running() and _proc.process_alive(self.pid):
@@ -151,7 +155,10 @@ class ZygoteRunnerProc:
                         break
                     time.sleep(min(0.05, remaining))
                 else:
-                    return
+                    return True
+        except psutil.NoSuchProcess:
+            return True
+        return False
 
     def _signal(self, sig: int) -> None:
         """Signal the captured runner, ignoring an exited or inaccessible process.

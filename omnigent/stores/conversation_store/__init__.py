@@ -2400,9 +2400,17 @@ class ConversationStore(ABC):
         return {member.id: member.project_id for member in self.get_session_family(session_id)}
 
     def archive_conversation_if_project(
-        self, conversation_id: str, *, expected_project_id: str
-    ) -> bool:
-        """Archive while the session still belongs to the expected project."""
+        self,
+        conversation_id: str,
+        *,
+        expected_project_id: str,
+        return_transition: bool = False,
+    ) -> bool | None:
+        """Archive while the session still belongs to the expected project.
+
+        By default return success. With ``return_transition``, return whether the
+        locked row changed, or ``None`` when the session or project did not match.
+        """
         raise NotImplementedError
 
     def get_session_family(

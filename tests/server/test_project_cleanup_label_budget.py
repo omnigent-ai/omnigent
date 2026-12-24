@@ -986,6 +986,7 @@ async def test_cleanup_recovers_exact_session_stop_status(
                     "stop_timeout",
                     "oversized_family",
                     "oversized_runner",
+                    "missing_runner",
                 },
             )
             tracking.started(root, runner_id)
@@ -1084,12 +1085,29 @@ async def test_cleanup_recovers_exact_session_stop_status(
             elif state == "non_owner":
                 connection.host_id = "e" * 32
             elif state == "missing_runner":
-                with store._engine.begin() as db:
-                    db.execute(
-                        sa.update(SqlConversationMetadata)
-                        .where(SqlConversationMetadata.id == root)
-                        .values(runner_id=None)
-                    )
+                from omnigent.entities import MessageData, NewConversationItem
+
+                history = store.append(
+                    root,
+                    [
+                        NewConversationItem(
+                            type="message",
+                            response_id="saved-response",
+                            data=MessageData(
+                                role="user",
+                                content=[{"type": "input_text", "text": "Keep this history"}],
+                            ),
+                        )
+                    ],
+                )
+                cleared = await client.patch(
+                    f"/v1/sessions/{root}", json={"runner_id": ""}, headers=AS_ALICE
+                )
+                assert cleared.status_code == 200, cleared.text
+                current = store.get_conversation(root)
+                assert current is not None and current.runner_id is None
+                assert current.host_id == host_id and current.project_id == project
+                assert not current.archived
             if state == "stop_timeout":
                 tracking.started(root, runner_id)
                 host._runners[runner_id] = _RunnerHandle(
@@ -1105,6 +1123,46 @@ async def test_cleanup_recovers_exact_session_stop_status(
                     else "unknown"
                 )
             response = await client.post(url, headers=AS_ALICE)
+            if state == "missing_runner":
+                assert response.status_code == 409, response.text
+                error = response.json()["error"]
+                assert error["cleanup_code"] == "runner_generation_missing"
+                assert error["message"] == (
+                    "Session runner generation is missing; have the session owner archive "
+                    "and unfile it in one update, then retry project cleanup."
+                )
+                assert error["session_id"] == root and error["retryable"] is False
+                assert store.list_items(root).data == history
+                assert not sent
+                monkeypatch.setattr(sessions_facade, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0)
+                archived = await client.patch(
+                    f"/v1/sessions/{root}", json={"archived": True}, headers=AS_ALICE
+                )
+                assert archived.status_code == 200, archived.text
+                await asyncio.gather(*list(orchestration._detached_stop_tasks))
+                still_filed = await client.post(url, headers=AS_ALICE)
+                assert still_filed.status_code == 409, still_filed.text
+                assert still_filed.json()["error"]["cleanup_code"] == "runner_generation_missing"
+                unfiled = await client.patch(
+                    f"/v1/sessions/{root}",
+                    json={"archived": True, "project_id": ""},
+                    headers=AS_ALICE,
+                )
+                assert unfiled.status_code == 200, unfiled.text
+                await asyncio.gather(*list(orchestration._detached_stop_tasks))
+                cleaned = await client.post(url, headers=AS_ALICE)
+                assert cleaned.status_code == 200 and cleaned.json()["remaining"] is False, (
+                    cleaned.text
+                )
+                deleted = await client.delete(f"/v1/projects/{project}", headers=AS_ALICE)
+                assert deleted.status_code == 200 and deleted.json()["deleted"] is True, (
+                    deleted.text
+                )
+                current = store.get_conversation(root)
+                assert current is not None and current.archived and current.project_id is None
+                assert current.host_id == host_id and current.runner_id is None
+                assert store.list_items(root).data == history
+                return
             if state in {
                 "normal_exit",
                 "lost_acknowledgement",

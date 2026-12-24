@@ -5331,6 +5331,7 @@ def register_core_routes(
         stopped_by: str | None = None,
         withdraw_startup: bool = False,
         cleanup_project_id: str | None = None,
+        cleanup_pin_key: str | None = None,
         wait_for_stop: bool = False,
         cleanup_caller_id: str | None = None,
     ) -> bool:
@@ -5373,12 +5374,21 @@ def register_core_routes(
                 return False
         else:
             if cleanup_project_id is not None:
-                if not await asyncio.to_thread(
+                transitioned = await asyncio.to_thread(
                     conversation_store.archive_conversation_if_project,
                     session_id,
                     expected_project_id=cleanup_project_id,
-                ):
+                    return_transition=True,
+                )
+                if transitioned is None:
                     return False
+                await asyncio.to_thread(
+                    conversation_store.delete_label,
+                    session_id,
+                    cleanup_pin_key or pinned_label_key(cleanup_caller_id),
+                )
+                if transitioned:
+                    session_triggers.notify("session.archived", session_id, bounded_labels=True)
             else:
                 updated = await asyncio.to_thread(
                     conversation_store.update_conversation, session_id, archived=archived
@@ -5572,14 +5582,13 @@ def register_core_routes(
             cleanup_project_id=cleanup_project.id if cleanup_project is not None else None,
             wait_for_stop=wait_for_stop,
             cleanup_caller_id=user_id if permission_store is not None else None,
+            cleanup_pin_key=pinned_label_key(user_id) if cleanup_project is not None else None,
         ):
             return False
-        await asyncio.to_thread(
-            conversation_store.delete_label, session_id, pinned_label_key(user_id)
-        )
-        if cleanup_project is not None and member is not None and not member.archived:
-            session_triggers.notify("session.archived", session_id, bounded_labels=True)
-        elif cleanup_project is None:
+        if cleanup_project is None:
+            await asyncio.to_thread(
+                conversation_store.delete_label, session_id, pinned_label_key(user_id)
+            )
             session_triggers.notify("session.archived", session_id)
         return True
 

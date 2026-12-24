@@ -3100,8 +3100,7 @@ class HostProcess:
         :param proc: The runner process handle (Popen or zygote shim).
         """
         if isinstance(proc, ZygoteRunnerProc):
-            proc.stop()
-            return not _proc.process_alive(proc.pid)
+            return proc.stop()
         if proc.poll() is not None:
             return True
         proc.terminate()

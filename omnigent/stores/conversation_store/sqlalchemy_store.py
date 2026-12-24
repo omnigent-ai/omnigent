@@ -8635,19 +8635,23 @@ class SqlAlchemyConversationStore(ConversationStore):
         return result.conversation if result is not None else None
 
     def archive_conversation_if_project(
-        self, conversation_id: str, *, expected_project_id: str
-    ) -> bool:
+        self,
+        conversation_id: str,
+        *,
+        expected_project_id: str,
+        return_transition: bool = False,
+    ) -> bool | None:
         """Hold the metadata lock until the archive commits, including on split stores."""
         now = now_epoch()
 
-        def write(metadata_session: Session) -> bool:
+        def write(metadata_session: Session) -> bool | None:
             metadata = metadata_session.get(
                 SqlConversationMetadata,
                 (current_workspace_id(), conversation_id),
                 with_for_update=True,
             )
             if metadata is None or metadata.project_id != expected_project_id:
-                return False
+                return None
             with self._profile_label_session(
                 metadata_session, operation="archive_project_member"
             ) as session:
@@ -8657,8 +8661,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                     with_for_update=True,
                 )
                 if row is None:
-                    return False
-                if not row.archived:
+                    return None
+                transitioned = not row.archived
+                if transitioned:
                     _upsert_labels(
                         session, conversation_id, {ARCHIVED_AT_LABEL_KEY: str(now)}, now
                     )
@@ -8670,9 +8675,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                         session, conversation_id, replace(recovery, phase="stopped")
                     )
                 self._clear_stuck_tool_call_labels(conversation_id, session=session)
-            return True
+            return transitioned
 
-        return run_write_transaction(self._session_immediate, "archive_project_member", write)
+        transitioned = run_write_transaction(
+            self._session_immediate, "archive_project_member", write
+        )
+        return transitioned if return_transition else transitioned is not None
 
     def archive_conversation_if_runner(
         self,

@@ -1269,20 +1269,30 @@ async def test_cancelled_cleanup_joins_archive_write_and_host_stop(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("move_tunnel", [False, True])
+@pytest.mark.parametrize(
+    ("move_tunnel", "pause_after_archive"), [(False, False), (True, False), (False, True)]
+)
 async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
     runtime_init: None,
     db_uri: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     move_tunnel: bool,
+    pause_after_archive: bool,
 ) -> None:
     import json
     from types import SimpleNamespace
 
+    from sqlalchemy.orm import Session
+
+    from omnigent.db import current_query_name
+    from omnigent.server.project_cleanup_walks import CleanupPending, current_cleanup_budget
     from omnigent.server.routes import _host_launch
     from omnigent.server.routes import sessions as sessions_facade
+    from omnigent.server.scheduled import session_triggers
+    from omnigent.stores.conversation_store import pinned_label_key
     from omnigent.stores.host_store import HostStore
+    from tests.server.scheduled.test_session_triggers import _Stores
 
     class LiveFlags(FeatureFlags):
         def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
@@ -1291,6 +1301,9 @@ async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
     first, _ = _app(db_uri, tmp_path, LiveFlags())
     second, _ = _app(db_uri, tmp_path, LiveFlags())
     stores = SqlAlchemyConversationStore(db_uri)
+    trigger_stores = _Stores(db_uri)
+    session_triggers.configure(trigger_stores.tasks, stores, trigger_stores.permissions)
+    archive_trigger = trigger_stores.task(events=["session.archived"], labels={"env": "archive"})
     hosts = HostStore(db_uri)
     host_a, host_b, runner_a, runner_b = (x * 32 for x in "abcd")
     hosts.upsert_on_connect(host_a, "first", ALICE)
@@ -1353,9 +1366,32 @@ async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
             )
 
         monkeypatch.setattr(app.state.host_registry, "send_text", send)
+    engine = get_or_create_engine(db_uri)
+    archive_committed = False
+    paused = False
+
+    def remember_archive(_session: Session) -> None:
+        nonlocal archive_committed
+        if pause_after_archive and (current_query_name() or "").endswith("archive_project_member"):
+            archive_committed = True
+
+    def pause_walk(_conn, _cursor, _statement, _params, _ctx, _many):
+        nonlocal paused
+        if (
+            archive_committed
+            and not paused
+            and current_cleanup_budget() is not None
+            and (current_query_name() or "").endswith("list_child_conversation_ids_page")
+        ):
+            paused = True
+            raise CleanupPending
+
+    sa.event.listen(Session, "after_commit", remember_archive)
+    sa.event.listen(engine, "before_cursor_execute", pause_walk)
     try:
         async with _client(first) as client:
             root, project_id = await _seed(db_uri, client, opted_in=True, level=None)
+            stores.set_labels(root, {pinned_label_key(ALICE): "true", "env": "archive"})
             sibling = stores.create_conversation(agent_id=AGENT_ID, project_id=project_id)
             stores.add_new_sibling(root, sibling.id, user_id=ALICE, move_existing=True)
             for session_id, host_id, runner_id in (
@@ -1366,9 +1402,16 @@ async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
                 stores.set_runner_id(session_id, runner_id)
             url = f"/v1/projects/{project_id}/sessions:cleanup"
             failed = await client.post(url, headers=AS_ALICE)
-            assert failed.status_code == 409, failed.text
+            assert failed.status_code == (200 if pause_after_archive else 409), failed.text
+            if pause_after_archive:
+                assert paused and failed.json()["remaining"] is True
             assert stores.get_conversation(root).archived
             assert stores.get_conversation(root).project_id == project_id
+            assert pinned_label_key(ALICE) not in stores.get_conversation(root).labels
+            await asyncio.to_thread(session_triggers.flush)
+            assert trigger_stores.events(archive_trigger) == [
+                {"type": "session.archived", "session_id": root}
+            ]
             async with _client(second) as peer:
                 progress = await peer.post(url, headers=AS_ALICE)
                 assert progress.status_code == 200 and progress.json()["remaining"] is True
@@ -1389,8 +1432,19 @@ async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
                 assert completed.status_code == 200 and completed.json()["remaining"] is False
             assert stores.get_conversation(root).project_id is None
             assert stores.get_conversation(sibling.id).project_id is None
-            assert [host for host, _ in sent] == [host_a, host_b, host_a, host_a]
+            await asyncio.to_thread(session_triggers.flush)
+            assert trigger_stores.events(archive_trigger) == [
+                {"type": "session.archived", "session_id": root}
+            ]
+            assert [host for host, _ in sent] == (
+                [host_b, host_a, host_a]
+                if pause_after_archive
+                else [host_a, host_b, host_a, host_a]
+            )
     finally:
+        sa.event.remove(Session, "after_commit", remember_archive)
+        sa.event.remove(engine, "before_cursor_execute", pause_walk)
+        session_triggers.configure(None)
         first.state.factory.close()
         second.state.factory.close()
 

@@ -275,9 +275,14 @@ async def preflight_project_family_archive(
     for member in members:
         if reconcile_archived and member.host_id is not None and member.runner_id is None:
             raise OmnigentError(
-                "Session runner generation is missing; retry after its host reconnects.",
+                "Session runner generation is missing; have the session owner archive "
+                "and unfile it in one update, then retry project cleanup.",
                 code=ErrorCode.CONFLICT,
-                fields={"cleanup_code": "runner_generation_missing"},
+                fields={
+                    "cleanup_code": "runner_generation_missing",
+                    "session_id": member.id,
+                    "retryable": False,
+                },
             )
         if member.archived:
             if not reconcile_archived:
