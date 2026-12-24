@@ -259,6 +259,24 @@ describe("opening", () => {
     expect(store.findTab("A")?.attention).toBeUndefined();
     expectInvariant(store);
   });
+
+  it.each<[string, WorkspacePlace]>([
+    ["a space", { kind: "space", id: "board" }],
+    ["the Chrome browser", { kind: "chrome" }],
+  ])("opens %s in its own bound tab, which another place can't take over", async (_name, place) => {
+    const { store } = makeStore();
+    await store.open({ place }, { opener: "user" });
+    const tab = store.selectedTab()!;
+    expect(tab.binding).toEqual(place);
+    // The same place reuses its tab; a file opened over it gets its own.
+    await store.open({ place }, { opener: "user" });
+    expect(store.selectedTabId()).toBe(tab.id);
+    expect(
+      store.tabs().filter((other) => "place" in other && other.place.kind === place.kind),
+    ).toHaveLength(1);
+    await store.open({ place: file("a.ts") }, { opener: "user", disposition: "current" });
+    expect(store.findTab(tab.id)?.place).toEqual(place);
+  });
 });
 
 describe("the unsaved-changes guard", () => {
@@ -1036,16 +1054,17 @@ describe("pinned tabs", () => {
   });
 
   it.each([
-    ["an app in place", { kind: "changes" } as const],
-    ["a shell in its slot", { kind: "terminal", key: "k" } as const],
-  ])("keeps a pinned New tab pinned once it turns into %s", async (_name, place) => {
+    ["an app in place", { kind: "changes" } as const, true],
+    ["a shell in its slot", { kind: "terminal", key: "k" } as const, true],
+    ["the Chrome browser, which can't be pinned", { kind: "chrome" } as const, false],
+  ])("keeps a pinned New tab's pin once it turns into %s", async (_name, place, pinned) => {
     const blank: WorkspaceTab = { id: "N", place: { kind: "new" }, openedBy: "user" };
     const { store } = makeStore({ initial: initial([a, blank], "N") });
     store.setPinned(["N"], true);
     const filled = store.fillNewTab("N", place)!;
-    expect(pinnedIds(store)).toEqual([filled]);
+    expect(pinnedIds(store)).toEqual(pinned ? [filled] : []);
     await store.closeOthers("A", () => undefined);
-    expect(order(store)).toEqual([filled, "A"]);
+    expect(order(store)).toEqual(pinned ? [filled, "A"] : ["A"]);
     expectInvariant(store);
   });
 
@@ -1383,20 +1402,6 @@ describe("space tabs", () => {
     expect(store.selectedTabId()).toBe("F");
     expect(store.reopenClosed()).toBeNull();
     expectInvariant(store);
-  });
-
-  it("opens a space in its own bound tab, which another place can't take over", async () => {
-    const { store } = makeStore();
-    await store.open({ place: { kind: "space", id: "board" } }, { opener: "user" });
-    const tab = store.selectedTab()!;
-    expect(tab).toMatchObject({ binding: { kind: "space", id: "board" } });
-    // The same space reuses its tab; a file opened over it gets its own.
-    await store.open({ place: { kind: "space", id: "board" } }, { opener: "user" });
-    expect(
-      store.tabs().filter((other) => "place" in other && other.place.kind === "space"),
-    ).toHaveLength(1);
-    await store.open({ place: file("a.ts") }, { opener: "user", disposition: "current" });
-    expect(store.findTab(tab.id)?.place).toEqual({ kind: "space", id: "board" });
   });
 
   it("reopens a space tab the viewer closed", async () => {
@@ -2025,32 +2030,6 @@ describe("the Chrome browser tab", () => {
     binding: { kind: "chrome" },
     openedBy: "user",
   };
-
-  it("keeps one tab, reused by every open, which another place can't take over", async () => {
-    const { store } = makeStore();
-    await store.open({ place: { kind: "chrome" } }, { opener: "user" });
-    const tab = store.selectedTab()!;
-    await store.open({ place: file("a.ts") }, { opener: "user", disposition: "current" });
-    expect(store.findTab(tab.id)?.place).toEqual({ kind: "chrome" });
-    await store.open({ place: { kind: "chrome" } }, { opener: "user" });
-    expect(store.selectedTabId()).toBe(tab.id);
-    expect(
-      store.tabs().filter((other) => "place" in other && other.place.kind === "chrome"),
-    ).toHaveLength(1);
-  });
-
-  it("fills a pinned New tab unpinned, as it can't be pinned", () => {
-    const pinnedNew: WorkspaceTab = {
-      id: "N",
-      place: { kind: "new" },
-      openedBy: "user",
-      pinned: true,
-    };
-    const { store } = makeStore({ initial: initial([pinnedNew, files], "N") });
-    const filled = store.fillNewTab("N", { kind: "chrome" })!;
-    expect(store.findTab(filled)).toMatchObject({ place: { kind: "chrome" } });
-    expect(store.findTab(filled)?.pinned).toBeUndefined();
-  });
 
   it("discards its tab as a close lands, with nothing to reopen", () => {
     const { store } = makeStore({ initial: initial([files, chrome], "B") });

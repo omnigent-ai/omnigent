@@ -102,7 +102,7 @@ import type { ChromeBrowserTab } from "@/components/ChromeBrowserPane/chromeBrow
 import { resetChromeBrowserTabsForTests } from "@/components/ChromeBrowserPane/useChromeBrowserTab";
 import { resetDesignTools } from "@/components/BrowserPane/designTools/core/designToolsStore";
 import { openLinkInChromeBrowser, takeChromeBrowserLink } from "@/lib/chromeBrowserLinks";
-import { writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { chromeFrame, FakeChromeWebSocket } from "@/test/fakeChromeWebSocket";
 
 // The tabs' content has its own suites; these tests cover which panel owns the keyboard, and
@@ -3874,7 +3874,7 @@ describe("the Chrome browser tab", () => {
     ["the viewer isn't the session's owner, as an admin", true, false],
   ])("offers no Chrome browser where %s", async (_, showChromeBrowser, owner) => {
     queryClient.setQueryData(["session", sessionId], { id: sessionId, sideChatAllowed: owner });
-    renderChrome({ showChromeBrowser });
+    renderChrome({ showChromeBrowser, permissionLevel: LEVEL_OWNER });
     expect(await screen.findByRole("option", { name: /^Browser/ })).toBeInTheDocument();
     expect(screen.queryByRole("option", { name: /^Chrome browser/ })).toBeNull();
     expect(
@@ -4023,6 +4023,25 @@ describe("the Chrome browser tab", () => {
     expect(chromeRecords()).toHaveLength(1);
   });
 
+  it("keeps Chrome open for a link sent while its last tab is closing", async () => {
+    renderChrome();
+    await startChrome([ONE]);
+    await userEvent.click(screen.getByRole("button", { name: "Close First page" }));
+    expect(sent("close_tab")).toEqual([{ type: "close_tab", id: "one" }]);
+    act(() => void openLinkInChromeBrowser(sessionId, "https://example.com/linked"));
+    await waitFor(() => expect(sent("new_tab")).toHaveLength(1));
+    const [request] = sent("new_tab");
+
+    // The host closes the last tab, showing a blank one in its place, then opens the link's.
+    const blank = hostTab("blank", "New Tab");
+    await hostSays([blank], "blank");
+    const linked = hostTab("linked", "Linked page");
+    await hostSays([blank, linked], "linked", { [String(request.request_id)]: "linked" });
+    isSelected("Linked page");
+    expect(chromeRecords()).toHaveLength(1);
+    expect(readSessionWorkspaceState(sessionId).chromeBrowserOpen).toBe(true);
+  });
+
   it("passes over the closed Chrome tab for Reopen while access is lost", async () => {
     const view = renderChrome();
     await startChrome([ONE]);
@@ -4096,6 +4115,16 @@ describe("the Chrome browser tab", () => {
     });
     await userEvent.click(screen.getByRole("tab", { name: "Second page" }));
     expect(labels.map(availableNow)).toEqual([false, true, true]);
+
+    // Move right takes the whole Chrome tab past Files, its host tabs as they were.
+    act(() =>
+      registeredPaletteCommands()
+        .find((command) => command.label === "Move workspace tab right")!
+        .run(),
+    );
+    const stripNames = () => screen.getAllByRole("tab").map((tab) => tab.textContent);
+    await waitFor(() => expect(stripNames()).toEqual(["Files", "First page", "Second page"]));
+    isSelected("Second page");
   });
 
   it("holds the Chrome tab on screen while Draw is open", async () => {
