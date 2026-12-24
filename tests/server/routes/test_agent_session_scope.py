@@ -1077,6 +1077,180 @@ async def test_a_capped_runner_confirmation_never_rebinds_or_restarts_a_relay(
         assert "/v1/sessions" in posts
 
 
+@pytest.mark.parametrize("order", ["asc", "desc"])
+@pytest.mark.parametrize("sort_by", ["created_at", "updated_at"])
+async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    order: str,
+    sort_by: str,
+) -> None:
+    import sqlalchemy as sa
+
+    from omnigent.db.db_models import SqlConversation
+    from omnigent.db.utils import get_or_create_engine
+    from tests._helpers.statements import is_write_statement
+
+    _set_factory(multi_user_app, True)
+    alice = await _alice_with_two_projects(multi_user_client, db_uri, factory_source=True)
+    first, hidden, last = (alice[key] for key in ("own_session", "other_session", "started"))
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    for session_id in (first, hidden, last):
+        permissions.grant(BOB, session_id, LEVEL_READ)
+    with get_or_create_engine(db_uri).begin() as connection:
+        for index, session_id in enumerate((first, hidden, last), 1):
+            position = index if order == "asc" else 4 - index
+            connection.execute(
+                sa.update(SqlConversation)
+                .where(SqlConversation.id == session_id)
+                .values(title="Cursor selection", created_at=position, updated_at=position)
+            )
+    params = {
+        "order": order,
+        "sort_by": sort_by,
+        "limit": 1,
+        "search_query": "Cursor selection",
+        "search_scope": "title",
+    }
+    client = multi_user_client
+    headers = alice["agent"]
+    page = await client.get("/v1/sessions", params=params, headers=headers)
+    assert _listed(page) == {first}
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        denied = await client.get(
+            "/v1/sessions", params={**params, "after": first}, headers=headers
+        )
+    assert denied.status_code == 200, denied.text
+    forward = denied.json()
+    assert forward["data"] == [] and forward["has_more"] is True
+    assert hidden not in denied.text and forward["page_boundary"] is None
+    assert len(forward["last_id"]) == 32
+    assert any(map(is_write_statement, statements))
+    following = {**params, "after": forward["last_id"]}
+    assert _listed(await client.get("/v1/sessions", params=following, headers=headers)) == {last}
+    for changed, caller in (
+        (following, _as_user(BOB)),
+        ({**following, "order": "desc" if order == "asc" else "asc"}, headers),
+        ({**params, "before": forward["last_id"]}, headers),
+    ):
+        invalid = await client.get("/v1/sessions", params=changed, headers=caller)
+        assert invalid.status_code == 400 and hidden not in invalid.text
+    backward = await client.get("/v1/sessions", params={**params, "before": last}, headers=headers)
+    assert backward.status_code == 200, backward.text
+    assert backward.json()["data"] == [] and hidden not in backward.text
+    assert _listed(
+        await client.get(
+            "/v1/sessions",
+            params={**params, "before": backward.json()["first_id"]},
+            headers=headers,
+        )
+    ) == {first}
+
+    # Side chats disappear before agent scope, so their boundary rows must be checked too.
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(hidden, {"omnigent.side_chat": "1"})
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        side = await client.get("/v1/sessions", params={**params, "before": last}, headers=headers)
+    assert side.status_code == 200, side.text
+    assert side.json()["data"] == [] and hidden not in side.text
+    grant_reads = [
+        statement
+        for statement in statements
+        if "FROM session_permissions" in statement
+        and "session_permissions.conversation_id IN (" in statement
+        and "SELECT session_permissions.workspace_id" in statement
+    ]
+    assert grant_reads and all("session_permissions.user_id =" in query for query in grant_reads)
+    store.delete_label(hidden, "omnigent.side_chat")
+
+    from omnigent.server.permissions import project_session_access_scope
+    from omnigent.server.session_sharing import factory_session_policy_scope, project_uses_factory
+
+    project = SqlAlchemyProjectStore(db_uri).get(
+        store.get_conversation(first).project_id, user_id=ALICE
+    )
+    assert not project_uses_factory(project)
+    with project_session_access_scope(multi_user_app.state.factory):
+        assert project_uses_factory(project)
+        with factory_session_policy_scope(None):
+            assert not project_uses_factory(project)
+        assert project_uses_factory(project)
+    assert not project_uses_factory(project)
+
+    # Turning the owner's gate off restores the raw boundaries without cursor writes.
+    multi_user_app.state.feature_flags = _CallerFactoryOffFlags(
+        enabled_features=multi_user_app.state.feature_flags.enabled_features
+    )
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        off = await client.get("/v1/sessions", params={**params, "after": first}, headers=headers)
+    assert off.status_code == 200, off.text
+    assert off.json() == {
+        "object": "list",
+        "data": [],
+        "first_id": hidden,
+        "last_id": hidden,
+        "has_more": True,
+        "page_boundary": {"id": hidden, "created_at": 2, "updated_at": 2},
+    }
+    assert not any(map(is_write_statement, statements))
+    with project_session_access_scope(multi_user_app.state.factory):
+        assert not project_uses_factory(project)
+    disabled_cursor = await client.get("/v1/sessions", params=following, headers=headers)
+    assert disabled_cursor.status_code == 400 and hidden not in disabled_cursor.text
+    _set_factory(multi_user_app, True)
+    SqlAlchemyPermissionStore(db_uri).revoke(ALICE, hidden)
+    stale = await client.get("/v1/sessions", params=following, headers=headers)
+    assert stale.status_code == 400 and hidden not in stale.text
+
+
+@pytest.mark.parametrize("order", ["asc", "desc"])
+@pytest.mark.parametrize("sort_by", ["created_at", "updated_at"])
+async def test_agent_scope_before_preserves_order_with_tied_times(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    order: str,
+    sort_by: str,
+) -> None:
+    import sqlalchemy as sa
+
+    from omnigent.db.db_models import SqlConversation
+    from omnigent.db.utils import get_or_create_engine
+
+    _set_factory(multi_user_app, True)
+    alice = await _alice_with_two_projects(multi_user_client, db_uri, factory_source=True)
+    store = SqlAlchemyConversationStore(db_uri)
+    source = store.get_conversation(alice["own_session"])
+    session_ids = [
+        _session(db_uri, source.agent_id, project_id=source.project_id, title="Tied selection")
+        for _ in range(6)
+    ]
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlConversation)
+            .where(SqlConversation.id.in_(session_ids))
+            .values(created_at=100, updated_at=100)
+        )
+    params = {
+        "order": order,
+        "sort_by": sort_by,
+        "search_query": "Tied selection",
+        "search_scope": "title",
+    }
+    client = multi_user_client
+    full = (await client.get("/v1/sessions", params=params, headers=alice["agent"])).json()["data"]
+    previous = await client.get(
+        "/v1/sessions",
+        params={**params, "limit": 2, "before": full[4]["id"]},
+        headers=alice["agent"],
+    )
+    assert previous.status_code == 200, previous.text
+    result = previous.json()
+    assert [row["id"] for row in result["data"]] == [row["id"] for row in full[2:4]]
+    assert result["first_id"] == full[2]["id"] and result["last_id"] == full[3]["id"]
+
+
 async def test_agent_can_read_a_directly_shared_session_in_an_ordinary_project(
     multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
 ) -> None:

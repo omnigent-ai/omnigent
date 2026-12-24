@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import dataclasses
 import functools
+import hashlib
 import json
 import re
 import secrets
@@ -70,6 +71,7 @@ from omnigent.errors import (
     ErrorImpact,
     ErrorPhase,
     OmnigentError,
+    StaleCursorError,
     WrongReplicaError,
 )
 from omnigent.harnesses.codex_native.side_chat import EFFORT_RESET_LABEL, is_side_chat_child
@@ -124,6 +126,7 @@ from omnigent.server.auth import (
     LEVEL_MANAGE,
     LEVEL_OWNER,
     LEVEL_READ,
+    RESERVED_USER_PUBLIC,
     AuthProvider,
     level_satisfies,
 )
@@ -966,6 +969,8 @@ class _SessionPageReads:
     family_info: dict[str, SessionFamily] = dataclasses.field(default_factory=dict)
     user_is_admin: bool = False
     batches: list[_SessionBatchReads] = dataclasses.field(default_factory=list)
+    side_boundaries: list[Conversation] = dataclasses.field(default_factory=list)
+    denied_side_boundaries: set[str] = dataclasses.field(default_factory=set)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3838,10 +3843,10 @@ def register_core_routes(
 
         :param limit: Maximum number of sessions to return
             (1-1000, default 20).
-        :param after: Cursor — return sessions after this
-            session ID in sort order, e.g. ``"conv_abc123"``.
-        :param before: Cursor — return sessions before this
-            session ID.
+        :param after: Forward cursor, from a prior page's ``last_id``.
+        :param before: Backward cursor, from a prior page's ``first_id``.
+            Cursors may be opaque and expire; restart when one is stale.
+            Pages may be empty while ``has_more`` is true.
         :param agent_id: When set, only return sessions bound
             to this agent, e.g. ``"ag_abc123"``. ``None``
             returns sessions across all agents.
@@ -3913,6 +3918,27 @@ def register_core_routes(
         after = after or None
         before = before or None
         normalized_query = search_query if search_query else None
+        cursor_query = hashlib.sha256(
+            json.dumps(
+                [
+                    agent_id,
+                    agent_name,
+                    order,
+                    sort_by,
+                    normalized_query,
+                    search_scope,
+                    include_archived,
+                    kind,
+                    project,
+                    pinned,
+                    expand_families,
+                    visibility,
+                ],
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
+        cursor_store = getattr(request.app.state, "user_settings_store", None)
+        private_cursors: dict[str, str] = {}
         # Map the visibility filter to store-level ACL params.
         # "mine": only sessions the caller owns — no accessible_by needed
         #   because owner-level implies access.
@@ -3963,11 +3989,19 @@ def register_core_routes(
             include_archived_param = include_archived
             archived_only_param = False
 
+        factory = getattr(request.app.state, "factory", None)
+        policy_can_filter = (
+            agent_scope_enabled(request) and factory is not None and factory.enabled_for(user_id)
+        )
+        backwards = policy_can_filter and before is not None and after is None
+
+        raw_rows: dict[str, Conversation] = {}
+
         def _list_store_page(page_limit: int) -> PagedList[Conversation]:
-            return conversation_store.list_conversations(
+            page = conversation_store.list_conversations(
                 limit=page_limit,
-                after=after,
-                before=before,
+                after=before if backwards else after,
+                before=None if backwards else before,
                 agent_id=agent_id,
                 agent_name=agent_name,
                 accessible_by=accessible_by_param,
@@ -3978,7 +4012,7 @@ def register_core_routes(
                 # spells that ``kind=any`` to keep the param required-ish
                 # and pattern-validated.
                 kind=None if kind == "any" else kind,
-                order=order,
+                order=("asc" if order == "desc" else "desc") if backwards else order,
                 sort_by=sort_by,
                 search_query=normalized_query,
                 search_scope=search_scope,
@@ -3989,6 +4023,11 @@ def register_core_routes(
                 # Pins are per-user: filter to the caller's own pin key.
                 pinned_owner=user_id,
             )
+            raw_rows.update((row.id, row) for row in page.data)
+            if backwards:
+                page.data.reverse()
+                page.first_id, page.last_id = page.last_id, page.first_id
+            return page
 
         def _read_page() -> _SessionPageReads:
             # One read-only burst over a single pool checkout per engine: the
@@ -3998,6 +4037,14 @@ def register_core_routes(
                 page = _list_page_without_side_chats(
                     _list_store_page, limit, allow_reread=before is None
                 )
+                # Presentation-hidden side chats need a cursor only if policy denies them.
+                side_boundaries = [
+                    raw_rows[row_id]
+                    for row_id in {page.first_id, page.last_id}
+                    if policy_can_filter
+                    and row_id in raw_rows
+                    and SIDE_CHAT_LABEL_KEY in (raw_rows[row_id].labels or {})
+                ]
                 boundary_row = page.data[-1] if page.data else None
                 page_boundary = (
                     {
@@ -4021,9 +4068,41 @@ def register_core_routes(
                 )
                 user_is_admin = (
                     permission_store.is_admin(user_id)
-                    if page.data and permission_store is not None and user_id is not None
+                    if (page.data or side_boundaries)
+                    and permission_store is not None
+                    and user_id is not None
                     else False
                 )
+                denied_side_boundaries: set[str] = set()
+                if side_boundaries and permission_store is not None and policy_can_filter:
+                    boundary_ids = [row.id for row in side_boundaries]
+                    grantees = {user_id, RESERVED_USER_PUBLIC}
+                    for row in side_boundaries:
+                        owner = conversation_store.get_session_owner_bounded(
+                            row.root_conversation_id
+                        )
+                        if owner.complete and owner.user_id is not None:
+                            grantees.add(owner.user_id)
+                    boundary_grants: dict[str, list[SessionPermission]] = {
+                        row_id: [] for row_id in boundary_ids
+                    }
+                    for grantee in grantees - {None}:
+                        for row_id, grants in permission_store.list_for_sessions(
+                            boundary_ids, user_id=grantee
+                        ).items():
+                            boundary_grants[row_id].extend(grants)
+                    levels = _project_levels(
+                        user_id, side_boundaries, boundary_grants, user_is_admin
+                    )
+                    denied_side_boundaries = {
+                        row.id
+                        for row in side_boundaries
+                        if row.id not in levels
+                        and _permission_level_from_grants(
+                            user_id, boundary_grants.get(row.id, []), user_is_admin
+                        )
+                        is None
+                    }
                 batches: list[_SessionBatchReads] = []
                 # Expanded families can contain many more rows than the source page.
                 for list_batch in batched(page.data, _SESSION_LIST_BATCH_SIZE):
@@ -4068,9 +4147,38 @@ def register_core_routes(
                 family_info=family_info,
                 user_is_admin=user_is_admin,
                 batches=batches,
+                side_boundaries=side_boundaries,
+                denied_side_boundaries=denied_side_boundaries,
             )
 
-        reads = await asyncio.to_thread(_read_page)
+        while True:
+            try:
+                reads = await asyncio.to_thread(_read_page)
+                break
+            except StaleCursorError as error:
+                if error.cursor_id in private_cursors:
+                    raise StaleCursorError(private_cursors[error.cursor_id]) from None
+                direction = "after" if error.cursor_id == after else "before"
+                if (
+                    not policy_can_filter
+                    or cursor_store is None
+                    or error.cursor_id not in (after, before)
+                ):
+                    raise
+                position = await asyncio.to_thread(
+                    cursor_store.resolve_session_list_cursor,
+                    error.cursor_id,
+                    user_id=user_id,
+                    query=cursor_query,
+                    direction=direction,
+                )
+                if position is None:
+                    raise
+                private_cursors[position] = error.cursor_id
+                if direction == "after":
+                    after = position
+                else:
+                    before = position
         page = reads.page
         family_info = reads.family_info
         user_is_admin = reads.user_is_admin
@@ -4135,13 +4243,49 @@ def register_core_routes(
         # Skip per-item liveness (runner_online / host_online) to keep connectivity
         # and host queries off GET /v1/sessions; web clients get liveness from WS
         # /v1/sessions/updates (preserved across HTTP refreshes) and /health.
+        hidden: set[str] = set()
         if agent_scope_enabled(request):
             # An agent lists only its own project's sessions, ones it started, and unfiled ones.
-            listed = [conv for batch in reads.batches for conv in batch.conversations]
+            listed = [
+                conv for batch in reads.batches for conv in batch.conversations
+            ] + reads.side_boundaries
             hidden = await asyncio.to_thread(
                 request.app.state.agent_session_scope.hidden_ids, request, listed
             )
             items = [item for item in items if item.id not in hidden]
+        visible_ids = {item.id for item in items}
+        side_ids = {row.id for row in reads.side_boundaries}
+        denied_ids = reads.denied_side_boundaries | hidden
+
+        def boundary_is_hidden(row_id: str | None) -> bool:
+            return bool(
+                row_id
+                and policy_can_filter
+                and (
+                    row_id in denied_ids or (row_id not in side_ids and row_id not in visible_ids)
+                )
+            )
+
+        hidden_first = page.first_id if boundary_is_hidden(page.first_id) else None
+        hidden_last = page.last_id if boundary_is_hidden(page.last_id) else None
+        first_id, last_id = page.first_id, page.last_id
+        if hidden_first is not None or hidden_last is not None:
+            if cursor_store is None:
+                raise OmnigentError(
+                    "Session list continuation unavailable", code=ErrorCode.CONFLICT
+                )
+            private_first, private_last = await asyncio.to_thread(
+                cursor_store.save_session_list_cursors,
+                user_id=user_id,
+                query=cursor_query,
+                before=hidden_first,
+                after=hidden_last,
+            )
+            first_id = private_first if hidden_first is not None else first_id
+            last_id = private_last if hidden_last is not None else last_id
+        page_boundary = reads.page_boundary
+        if policy_can_filter and page_boundary and page_boundary["id"] not in visible_ids:
+            page_boundary = None
         result = PaginatedList(
             # Preserve FastAPI's SQLAlchemy-prefix label filtering without
             # recursively re-encoding every field of these JSON-ready rows.
@@ -4152,11 +4296,11 @@ def register_core_routes(
                 )
                 for item in items
             ],
-            first_id=page.first_id,
-            last_id=page.last_id,
+            first_id=first_id,
+            last_id=last_id,
             has_more=page.has_more,
         ).model_dump()
-        result["page_boundary"] = reads.page_boundary
+        result["page_boundary"] = page_boundary
         return JSONResponse(content=result)
 
     def _comments_fingerprints_sync(

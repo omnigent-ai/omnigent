@@ -24,6 +24,7 @@ from omnigent.server.auth import (
     level_rank,
     level_satisfies,
 )
+from omnigent.server.session_sharing import factory_session_policy_scope
 from omnigent.server.sharing_settings import effective_public_level
 from omnigent.stores.conversation_store import BoundedSessionOwner, ConversationStore
 from omnigent.stores.permission_store import PermissionStore
@@ -51,6 +52,10 @@ def session_memory_owner_id(
 
 class ProjectSessionAccess(Protocol):
     """Session access a server's projects confer, beyond the sessions' own grants."""
+
+    def may_be_enabled(self) -> bool: ...
+
+    def enabled_for(self, owner_id: str | None) -> bool: ...
 
     def session_levels(
         self, user_id: str | None, sessions: Sequence[Conversation]
@@ -86,7 +91,8 @@ def project_session_access_scope(access: ProjectSessionAccess) -> Iterator[None]
     """Let the checks in this scope add the session access *access*'s projects confer."""
     token = _project_session_access.set(access)
     try:
-        yield
+        with factory_session_policy_scope(access):
+            yield
     finally:
         _project_session_access.reset(token)
 

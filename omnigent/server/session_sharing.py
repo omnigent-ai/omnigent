@@ -8,10 +8,13 @@ plain values, not a request, so background paths can call them too.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Protocol
 
+from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import (
     LEVEL_COMMENT,
@@ -25,6 +28,7 @@ from omnigent.server.auth import (
     workspace_sharing_blocked,
 )
 from omnigent.server.sharing_settings import PublicSharingMaxLevel
+from omnigent.stores.project_store import factory_config_enabled
 
 _logger = logging.getLogger(__name__)
 
@@ -56,6 +60,40 @@ SPACE_GRANT_LEVELS_BY_MODE: dict[str, frozenset[int]] = {
     "space": frozenset({LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE}),
     "template": frozenset({LEVEL_SPACE_TEMPLATE}),
 }
+
+
+class FactorySessionPolicy(Protocol):
+    """The live, owner-specific Factory gate; policy reads never open sealed settings."""
+
+    def may_be_enabled(self) -> bool: ...
+
+    def enabled_for(self, owner_id: str | None) -> bool: ...
+
+
+_factory_policy: ContextVar[FactorySessionPolicy | None] = ContextVar(
+    "factory_session_policy", default=None
+)
+
+
+@contextmanager
+def factory_session_policy_scope(factory: FactorySessionPolicy | None) -> Iterator[None]:
+    """Supply the live gate without caching its answer across operations."""
+    token = _factory_policy.set(factory)
+    try:
+        yield
+    finally:
+        _factory_policy.reset(token)
+
+
+def project_uses_factory(project: Project) -> bool:
+    """Honor the owner's live flag and the project's plain Factory setting."""
+    factory = _factory_policy.get()
+    return (
+        factory is not None
+        and factory.may_be_enabled()
+        and factory.enabled_for(project.user_id)
+        and factory_config_enabled(project.config)
+    )
 
 
 def is_reserved_grantee(user_id: str) -> bool:
