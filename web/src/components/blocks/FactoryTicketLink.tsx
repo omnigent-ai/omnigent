@@ -64,6 +64,10 @@ export function FactoryTicketLinksProvider({
   const enabled = project?.factory_enabled ?? settings.data?.enabled;
   // Keep summaries across message unmounts and chat switches; their keys include the project.
   const [summaries] = useState(() => new QueryClient());
+  useEffect(() => {
+    summaries.mount();
+    return () => summaries.unmount();
+  }, [summaries]);
   const value = useMemo(
     () => (projectId && enabled === true ? { projectId, summaries } : null),
     [projectId, enabled, summaries],

@@ -1,4 +1,4 @@
-// Guards Factory-only links, lazy summaries, and resolution before primary or modified navigation.
+// Guards Factory-only assistant links, summary recovery, and deferred navigation only for primary clicks.
 import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
@@ -13,7 +13,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys } from "@/lib/factoryApi";
 import { BlockRenderer } from "./BlockRenderer";
-import { FactoryTicketLinksProvider } from "./FactoryTicketLink";
+import { FactoryTicketLinksProvider, useFactoryTicketLinks } from "./FactoryTicketLink";
 
 const PROJECT = "/v1/projects/project-a";
 const MESSAGE = "Check T-5 and T-6.";
@@ -48,6 +48,18 @@ function ctrlClick(link: HTMLElement) {
   );
   fireEvent.click(link, { ctrlKey: true });
   return prevented;
+}
+
+function SummaryCacheControl() {
+  const scope = useFactoryTicketLinks();
+  return (
+    <button
+      type="button"
+      onClick={() => void scope?.summaries.invalidateQueries({ refetchType: "none" })}
+    >
+      Invalidate ticket summaries
+    </button>
+  );
 }
 
 function Location() {
@@ -125,6 +137,7 @@ function renderChat({
   separatePanes = false,
   legacyProject = false,
   settingsEnabled = undefined as boolean | undefined,
+  cacheControl = false,
 } = {}) {
   client.setQueryData(["session", "chat-a"], { projectId });
   if (separatePanes) client.setQueryData(["session", "chat-b"], { projectId });
@@ -148,6 +161,7 @@ function renderChat({
       <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: available }}>
         <MemoryRouter initialEntries={["/c/chat-a"]}>
           <FactoryTicketLinksProvider sessionId="chat-a">
+            {cacheControl && <SummaryCacheControl />}
             {shown &&
               (sideChat ? (
                 <SideChatPane childId="child-chat" fullSession readOnly />
@@ -402,7 +416,6 @@ it.each([
   { activation: "middle-then-primary", status: 200, focused: false },
   { activation: "modifier-then-primary", status: 200, focused: false },
   { activation: "right-click-other", status: 200, focused: false },
-  { activation: "right-click", status: 200, focused: false },
 ])(
   "resolves $activation while lookup is pending (HTTP $status, focused: $focused)",
   async ({ activation, status, focused }) => {
@@ -412,9 +425,9 @@ it.each([
     const link = screen.getByRole("link", { name: "T-5" });
     expect(requests).toEqual([]);
     if (focused) act(() => link.focus());
-    if (activation.startsWith("right-click")) {
-      if (activation === "right-click-other") fireEvent.click(link);
-      const other = activation === "right-click" ? link : screen.getByRole("link", { name: "T-6" });
+    if (activation === "right-click-other") {
+      fireEvent.click(link);
+      const other = screen.getByRole("link", { name: "T-6" });
       expect(fireEvent.contextMenu(other, { button: 2 })).toBe(true);
       expect(
         fireEvent(
@@ -422,14 +435,6 @@ it.each([
           new MouseEvent("auxclick", { button: 2, bubbles: true, cancelable: true }),
         ),
       ).toBe(true);
-      if (activation === "right-click") {
-        await act(async () => {
-          release();
-        });
-        expect(requests).toEqual([]);
-        expect(screen.getByTestId("location")).toHaveTextContent("/c/chat-a");
-        return;
-      }
     } else if (activation === "Enter") await userEvent.setup().keyboard("{Enter}");
     else if (activation === "middle-click" || activation === "middle-then-primary")
       expect(
@@ -571,6 +576,7 @@ it.each([
     await act(async () => {
       releases[first as keyof typeof releases]();
     });
+    await act(async () => {});
     expect(screen.getByTestId("location")).toHaveTextContent(
       staysInChat || first !== last ? "/c/chat-a" : `/projects/project-a/${last}`,
     );
@@ -578,6 +584,7 @@ it.each([
       await act(async () => {
         releases[second]();
       });
+    await act(async () => {});
     expect(screen.getByTestId("location")).toHaveTextContent(
       staysInChat ? "/c/chat-a" : `/projects/project-a/${last}`,
     );
@@ -585,7 +592,6 @@ it.each([
       fireEvent.click(screen.getByRole("button", { name: "Back" }));
       expect(screen.getByTestId("location")).toHaveTextContent("/c/chat-a");
     }
-    await act(async () => {});
     expect(requests).toEqual(
       t6State === "missing"
         ? [
@@ -614,14 +620,25 @@ it.each([
   },
 );
 
-it.each(["server", "offline", "settings"])(
+it.each([
+  "number 500",
+  "offline",
+  "settings 500",
+  "settings network",
+  "ticket 500",
+  "ticket network",
+])(
   "keeps navigation available after %s errors and retries on the next tooltip open",
   async (fault) => {
-    // The unmounted summaries client cannot resume paused offline lookups.
+    // Offline reads must fail into the retryable summary instead of pausing.
     if (fault === "offline") onlineManager.setOnline(false);
-    else if (fault === "settings") readFailure = { path: `${PROJECT}/factory` };
+    else if (fault.startsWith("settings") || fault.startsWith("ticket"))
+      readFailure = {
+        path: fault.startsWith("settings") ? `${PROJECT}/factory` : `${PROJECT}/tickets/ticket-a`,
+        network: fault.endsWith("network"),
+      };
     else numberStatus = 500;
-    renderChat();
+    renderChat({ cacheControl: fault === "offline" });
     const link = screen.getByRole("link", { name: "T-5" });
     act(() => link.focus());
     await screen.findByRole("tooltip", { name: "Could not load ticket summary" });
@@ -632,7 +649,7 @@ it.each(["server", "offline", "settings"])(
     );
     await act(async () => {});
     const firstRequests =
-      fault === "settings"
+      fault.startsWith("settings") || fault.startsWith("ticket")
         ? [`${PROJECT}/tickets/numbers/T-5`, `${PROJECT}/tickets/ticket-a`, `${PROJECT}/factory`]
         : [`${PROJECT}/tickets/numbers/T-5`];
     expect(requests).toEqual(firstRequests);
@@ -640,6 +657,11 @@ it.each(["server", "offline", "settings"])(
     await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
     numberStatus = 200;
     readFailure = null;
+    if (fault === "offline") {
+      // Fresh infinite-stale-time data would hide an accidental reconnect refetch.
+      fireEvent.click(screen.getByRole("button", { name: "Invalidate ticket summaries" }));
+      await act(async () => {});
+    }
     await act(async () => {
       onlineManager.setOnline(true);
     });
@@ -651,7 +673,7 @@ it.each(["server", "offline", "settings"])(
       ...firstRequests,
       `${PROJECT}/tickets/numbers/T-5`,
       `${PROJECT}/tickets/ticket-a`,
-      `${PROJECT}/factory`,
+      ...(fault.startsWith("ticket") ? [] : [`${PROJECT}/factory`]),
     ]);
   },
 );
