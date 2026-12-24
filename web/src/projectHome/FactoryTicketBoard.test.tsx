@@ -29,7 +29,11 @@ import type * as NewChatDialogModule from "@/shell/NewChatDialog";
 import * as imageSource from "@/lib/imageSource";
 import { ticketMediaMarkdown } from "./factoryTicketMediaFormat";
 import { stripBasePath } from "@/lib/basePath";
-import { resetRateLimitWindowForTests, rateLimitRemainingMs } from "@/lib/throttleWindow";
+import {
+  registerRateLimitRecovery,
+  resetRateLimitWindowForTests,
+  rateLimitRemainingMs,
+} from "@/lib/throttleWindow";
 import { observeServerResponse } from "@/lib/serverRestart";
 import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
 import { RateLimitBanner } from "@/components/RateLimitBanner";
@@ -7630,14 +7634,16 @@ describe("Factory ticket filters across navigation", () => {
     await paymentsBoard().findByRole("link", { name: /Payments mine waiting/ });
     expect(paymentsBoard().queryByRole("link", { name: /Payments mine quiet/ })).toBeNull();
 
-    // The window ends and the banner's recovery runs; the unfiltered page must not be read now.
-    // The window's end is the pass's trigger; its timer is due at the same moment.
-    await waitFor(() => expect(rateLimitRemainingMs()).toBe(0), { timeout: 5_000 });
-    await act(async () => {
-      await new Promise((resolve) => {
-        setTimeout(resolve, 0);
+    // A sentinel registered after the filtered lane's recovery runs once the window's pass has
+    // gone through it; the unfiltered page must not have been read by then.
+    const passRan = new Promise<void>((resolve) => {
+      const unregister = registerRateLimitRecovery(async () => {
+        unregister();
+        resolve();
+        return false;
       });
     });
+    await passRan;
     expect(openReads()).toBe(0);
   }, 15_000);
 });
@@ -8893,6 +8899,68 @@ describe("Factory board under a rate limit", () => {
     );
     expect(openStageReads()).toBe(1);
   });
+
+  it("keeps a newer marker read when an older recovery read lands after it", async () => {
+    // Another panel's refused request opens a one-second window before this board loads.
+    await observeServerResponse(() =>
+      Promise.resolve(
+        new Response("{}", {
+          status: 429,
+          headers: { "content-type": "application/json", "Retry-After": "1" },
+        }),
+      ),
+    );
+    // The recovery's read (the first one sent) is held and answers with the ticket already read.
+    let releaseRecovery: () => void = () => {};
+    const recoveryHeld = new Promise<void>((resolve) => {
+      releaseRecovery = resolve;
+    });
+    let markerReads = 0;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: async (_method, path, _body, url) => {
+        if (
+          path !== `/v1/projects/${PROJECT_ID}/read-state` ||
+          url.searchParams.get("stage_id") !== "open"
+        )
+          return undefined;
+        markerReads += 1;
+        if (markerReads > 1) return undefined;
+        await recoveryHeld;
+        return [
+          200,
+          {
+            object: "list",
+            data: [{ ticket_id: TICKET_ID, last_position: 1, seen_position: 1, unread: false }],
+            next_cursor: null,
+          },
+        ];
+      },
+    });
+    const client = renderHome(true, "/projects/Payments", { banner: true });
+    const lane = await screen.findByRole("region", { name: "Open" });
+    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    const marker = () => within(card.parentElement!).getByTestId("factory-card-comments");
+    await waitFor(() => expect(markerReads).toBe(1), { timeout: 5_000 });
+
+    // A board refresh reads the page while the recovery is held, and its newer answer is unread.
+    await act(async () => {
+      await client.invalidateQueries({ predicate: (query) => query.queryKey.includes("lane") });
+    });
+    await waitFor(() => expect(markerReads).toBe(2));
+    await waitFor(() => expect(marker()).toHaveAttribute("data-unread"));
+
+    // The older recovery answer lands last and must not clear the newer unread marker.
+    releaseRecovery();
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 50);
+      });
+    });
+    expect(marker()).toHaveAttribute("data-unread");
+    expect(markerReads).toBe(2);
+  }, 15_000);
 
   it("reads a page's markers again after its own refused marker read", async () => {
     let markerReads = 0;

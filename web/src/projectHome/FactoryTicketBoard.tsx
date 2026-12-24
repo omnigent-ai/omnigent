@@ -2286,6 +2286,14 @@ function TicketLane({
   const laneKey = useMemo<unknown[]>(() => JSON.parse(laneKeyText), [laneKeyText]);
   // Pages whose markers were not read during a rate-limit window: [lane view, cursor], as text.
   const unreadPages = useRef(new Set<string>());
+  // Bumped when an ordinary marker read of a page starts or succeeds, so an older recovery
+  // read of that page is dropped instead of overwriting the newer markers.
+  const markerReadGenerations = useRef(new Map<string, number>());
+  const bumpMarkerReadGeneration = (pending: string) =>
+    markerReadGenerations.current.set(
+      pending,
+      (markerReadGenerations.current.get(pending) ?? 0) + 1,
+    );
   // A page's markers: cached ones stay during a rate-limit window, and uncached ones are
   // deferred until the window's end (the recovery below) rather than sent now.
   const readMarkers = (
@@ -2298,9 +2306,11 @@ function TicketLane({
       unreadPages.current.add(pending);
       return Promise.resolve({ data: [], deferred: true });
     }
+    bumpMarkerReadGeneration(pending);
     return getReadState(projectId, stage.id, cursor).then(
       (page) => {
         unreadPages.current.delete(pending);
+        bumpMarkerReadGeneration(pending);
         return { data: page.data, deferred: false };
       },
       () => {
@@ -2325,6 +2335,7 @@ function TicketLane({
         }
         const refusalsBefore = rateLimitRefusalCount();
         const acknowledgedBefore = queryClient.getQueryData<TicketSeenAcknowledgements>(seenKey);
+        const generationBefore = markerReadGenerations.current.get(pending);
         // Sequential by design: stop at the first read the server refuses again.
         // oxlint-disable-next-line no-await-in-loop
         const page = await getReadState(projectId, stage.id, cursor).catch(() => null);
@@ -2333,6 +2344,8 @@ function TicketLane({
           if (rateLimitRefusalCount() > refusalsBefore) return true;
           continue;
         }
+        // A newer ordinary read of this page started or landed meanwhile; its markers win.
+        if (markerReadGenerations.current.get(pending) !== generationBefore) continue;
         unreadPages.current.delete(pending);
         const markers = withSeenAcknowledgedSince(
           page.data,
