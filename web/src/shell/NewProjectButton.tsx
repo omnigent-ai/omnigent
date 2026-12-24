@@ -31,6 +31,10 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { EmojiPicker } from "@/components/ProjectIconPicker";
 import { useProjects } from "@/hooks/useConversations";
+import { useAvailableAgents } from "@/hooks/useAvailableAgents";
+import { nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
+import { useFactoryRoleModes } from "@/lib/agentLabels";
+import { shouldGuardDialogDismiss } from "@/lib/dialogDismissGuard";
 import {
   type FactoryProjectPlacement,
   FactoryProjectSettingsError,
@@ -70,6 +74,11 @@ import {
   sandboxRepoProblem,
 } from "@/lib/sandboxRepositories";
 import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
+import { ProjectAgentFields } from "./ProjectAgentFields";
+import { useAgentModelChoices } from "@/hooks/useAgentModelChoices";
+import { identityPermissionModes } from "@/projectHome/FactoryIdentitySettings";
+import { friendlyDirectoryError, friendlyProjectError } from "./projectCreationErrors";
+import { homeProjectLeadIssue } from "./newSessionHome/homeProjectLead";
 import { joinPath } from "./WorkspacePicker";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 import type { PaletteCommand } from "@/store/paletteCommands";
@@ -117,67 +126,6 @@ function isSinglePathComponent(name: string): boolean {
     !name.includes("\\") &&
     !name.includes("\0")
   );
-}
-
-/** *otherFolder* says how to pick another folder where this one can't be made. */
-export function friendlyDirectoryError(
-  error: unknown,
-  otherFolder = "Uncheck the box to choose another location.",
-): string {
-  const message = error instanceof Error ? error.message.toLowerCase() : "";
-  if (message.includes("already exists")) {
-    return "That folder already exists. Choose a different folder.";
-  }
-  if (message.includes("permission denied") || message.includes("not your host")) {
-    return "You can’t create folders there. Reconnect your host or choose another location.";
-  }
-  if (
-    message.includes("host not found") ||
-    message.includes("host is offline") ||
-    message.includes("host unavailable") ||
-    message.includes("disconnected")
-  ) {
-    return "The host is offline. Reconnect it and try again.";
-  }
-  if (message.includes("timeout") || message.includes("timed out")) {
-    return "The host didn’t respond. Check its connection and try again.";
-  }
-  if (
-    message.includes("not a directory") ||
-    message.includes("parent is a file") ||
-    message.includes("path must")
-  ) {
-    return `That folder can’t be created. ${otherFolder}`;
-  }
-  return "The folder couldn’t be created. Check the host and try again.";
-}
-
-/** *fallback* is the copy for a failure with no specific advice. */
-export function friendlyProjectError(
-  error: unknown,
-  fallback = "The project couldn’t be created. Try again.",
-): string {
-  const originalMessage = error instanceof Error ? error.message : "";
-  const message = originalMessage.toLowerCase();
-  if (message.includes("already exists")) {
-    return "A project with this name already exists. Use a different name.";
-  }
-  if (message.includes("too long")) {
-    return "The project name is too long. Use a shorter name.";
-  }
-  if (message.includes("unauthorized") || message.includes("sign in")) {
-    return "Your session expired. Sign in and try again.";
-  }
-  if (
-    message.includes("failed to fetch") ||
-    message.includes("network") ||
-    message.includes("connection")
-  ) {
-    return "The project couldn’t be created. Check your connection and try again.";
-  }
-  const runtimeGuidance = factoryRuntimeConfigErrorMessage(error);
-  if (runtimeGuidance) return runtimeGuidance;
-  return fallback;
 }
 
 function friendlyCloneError(error: unknown): string {
@@ -289,6 +237,12 @@ export const NewProjectButton = memo(function NewProjectButton({
   const [runtimeIssue, setRuntimeIssue] = useState<FactoryRuntimeConfigIssue | null>(null);
   const [factoryEnabledChoice, setFactoryEnabledChoice] = useState<boolean | null>(null);
   const [factoryProject, setFactoryProject] = useState<Project | null>(null);
+  const [agentId, setAgentId] = useState<string | null>(null);
+  const [model, setModel] = useState(NO_RUN_ON_TARGET);
+  const [effort, setEffort] = useState(NO_RUN_ON_TARGET);
+  const [permissionMode, setPermissionMode] = useState(NO_RUN_ON_TARGET);
+  const agentPickerOpen = useRef(false);
+  const agentPickerClosedAt = useRef(0);
   const submissionGeneration = useRef(0);
   // Safari confirms an IME candidate with an Enter that isn't flagged as
   // composing, so track composition like the chat composer does.
@@ -296,6 +250,33 @@ export const NewProjectButton = memo(function NewProjectButton({
   const serverInfo = useServerInfo();
   const factoryAvailable = isFeatureEnabled(serverInfo, "factory");
   const factoryEnabled = factoryEnabledChoice ?? factoryAvailable;
+  const choosingFactoryAgent = open && factoryAvailable && factoryEnabled;
+  const availableAgents = useAvailableAgents({
+    enabled: choosingFactoryAgent,
+    pinnedAgentIds: agentId ? [agentId] : [],
+  });
+  const roleModes = useFactoryRoleModes(choosingFactoryAgent && agentId !== null);
+  const selectedAgent = availableAgents.data?.find((agent) => agent.id === agentId);
+  const nativeAgent = nativeCodingAgentForAvailableAgent(selectedAgent);
+  const harness = nativeAgent?.harness ?? selectedAgent?.harness ?? null;
+  const supportsProjectModes =
+    factoryAvailable &&
+    factoryEnabled &&
+    serverInfo !== "loading" &&
+    serverInfo.factory_project_permission_modes === true;
+  const permissionModes = supportsProjectModes ? identityPermissionModes(harness, roleModes) : [];
+  const savedPermissionMode = permissionModes.find(({ value }) => value === permissionMode)?.value;
+  const roleModesLoading = choosingFactoryAgent && agentId !== null && roleModes === undefined;
+  const projectLeadIssue =
+    choosingFactoryAgent && agentId
+      ? homeProjectLeadIssue({
+          harness,
+          agentName: selectedAgent?.display_name ?? "this agent",
+          permissionMode: savedPermissionMode,
+          modesSaved: supportsProjectModes,
+          roleModes,
+        })
+      : null;
   const repositoryCreation =
     serverInfo !== "loading" && isFeatureEnabled(serverInfo, "project_repository_creation");
   const sandboxProviders =
@@ -321,6 +302,15 @@ export const NewProjectButton = memo(function NewProjectButton({
   const runsOnSandbox = sandboxProvider !== undefined;
   const hostTarget = runOn !== null && !runsOnSandbox ? runOn : null;
   const hostName = hosts.find((host) => host.host_id === hostTarget)?.name ?? "the host";
+  const modelChoices = useAgentModelChoices(
+    choosingFactoryAgent ? (selectedAgent ?? null) : null,
+    hostTarget ?? onlineHosts[0]?.host_id ?? null,
+    { poll: false },
+  );
+  const shownEffort = modelChoices.shownEffort(
+    effort === NO_RUN_ON_TARGET ? null : effort,
+    model === NO_RUN_ON_TARGET ? null : model,
+  );
   // Folder UI applies to host targets (and the legacy folder-only dialog).
   const folderMode = !runsOnSandbox && (!repositoryCreation || sourceMode === "folder");
   const workingDirectoryRequired =
@@ -469,6 +459,11 @@ export const NewProjectButton = memo(function NewProjectButton({
       if (factoryAvailable) await retryFactorySetup(factoryProject);
       return;
     }
+    if (roleModesLoading) return;
+    if (projectLeadIssue) {
+      setSubmitError(projectLeadIssue);
+      return;
+    }
     const trimmed = name.trim();
     if (trimmed === "") return;
     workspaceEdit.current += 1;
@@ -613,7 +608,27 @@ export const NewProjectButton = memo(function NewProjectButton({
     const isCurrent = () => submission === submissionGeneration.current;
     try {
       const created = await createFactoryProject.create(
-        { name: trimmed, config, factory: factoryEnabled },
+        {
+          name: trimmed,
+          config,
+          factory: factoryEnabled,
+          roleModes,
+          ...(factoryAvailable && factoryEnabled && agentId
+            ? {
+                launch: {
+                  agentId,
+                  harness,
+                  model:
+                    modelChoices.harnessTakesModel && model !== NO_RUN_ON_TARGET
+                      ? model
+                      : undefined,
+                  effort:
+                    shownEffort.options !== null ? (shownEffort.value ?? undefined) : undefined,
+                  permissionMode: savedPermissionMode,
+                },
+              }
+            : {}),
+        },
         {
           isCurrent,
           onCreated: (project, factory) => {
@@ -668,6 +683,12 @@ export const NewProjectButton = memo(function NewProjectButton({
     setName("");
     setFactoryEnabledChoice(null);
     setFactoryProject(null);
+    setAgentId(null);
+    setModel(NO_RUN_ON_TARGET);
+    setEffort(NO_RUN_ON_TARGET);
+    setPermissionMode(NO_RUN_ON_TARGET);
+    agentPickerOpen.current = false;
+    agentPickerClosedAt.current = 0;
     setIcon(undefined);
     setRunOn(hostId);
     runOnPicked.current = false;
@@ -737,6 +758,17 @@ export const NewProjectButton = memo(function NewProjectButton({
     >
       <DialogContent
         className="sm:max-w-lg"
+        onInteractOutside={(event) => {
+          if (
+            factoryAvailable &&
+            factoryEnabled &&
+            shouldGuardDialogDismiss(event.target, {
+              selectOpen: agentPickerOpen.current,
+              msSinceSelectClose: Date.now() - agentPickerClosedAt.current,
+            })
+          )
+            event.preventDefault();
+        }}
         onClick={(e) => e.stopPropagation()}
         // emoji-mart preventDefaults the pointer event, so Radix's own
         // outside-dismissal never fires for clicks elsewhere in the modal.
@@ -1112,6 +1144,39 @@ export const NewProjectButton = memo(function NewProjectButton({
               saveImmediately={false}
             />
           )}
+          {factoryAvailable && factoryEnabled && (
+            <ProjectAgentFields
+              testIdPrefix="new-project"
+              modelCatalogEmptyHint="No model catalog available — connect a host to choose from its models"
+              agentId={agentId}
+              setAgentId={setAgentId}
+              model={model}
+              setModel={setModel}
+              effort={effort}
+              setEffort={setEffort}
+              permissionMode={permissionMode}
+              setPermissionMode={setPermissionMode}
+              agents={availableAgents.data ?? []}
+              choices={modelChoices}
+              permissionHarness={harness}
+              supportsProjectModes={supportsProjectModes}
+              roleModes={roleModes}
+              loading={availableAgents.isPending || availableAgents.isPlaceholderData}
+              entriesFailed={availableAgents.isError}
+              host={hosts.find((host) => host.host_id === hostTarget)}
+              sandboxSelected={runsOnSandbox}
+              disabled={isPending || configurationDisabled}
+              onDropdownOpenChange={(next) => {
+                agentPickerOpen.current = next;
+                if (!next) agentPickerClosedAt.current = Date.now();
+              }}
+            />
+          )}
+          {roleModesLoading && (
+            <p role="status" className="text-ui text-muted-foreground">
+              Loading agent permissions…
+            </p>
+          )}
           {runtimeIssue && (
             <p className="text-ui text-destructive" role="alert">
               {runtimeIssue.message}
@@ -1140,6 +1205,7 @@ export const NewProjectButton = memo(function NewProjectButton({
               (factoryProject === null && name.trim() === "") ||
               isPending ||
               repositorySubmitting ||
+              (factoryProject === null && roleModesLoading) ||
               (factoryProject !== null && !factoryAvailable)
             }
             onClick={() => void submit()}

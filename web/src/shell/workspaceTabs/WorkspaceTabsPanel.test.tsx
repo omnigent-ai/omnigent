@@ -873,6 +873,55 @@ describe("WorkspaceTabsPanel and the Workspace settings", () => {
   });
 });
 
+describe("pinning a page for every session from its tab's menu", () => {
+  it("offers it on a settings page's tab only, labelled by the setting as it changes", async () => {
+    renderPanels([{ conversationId: "s-pin-settings", showContentSearch: true }]);
+    const { store } = workspaceTabsSession("s-pin-settings");
+    await act(async () => {
+      await store.open({ place: { kind: "changes" } }, { opener: "user" });
+      await store.open({ place: { kind: "search" } }, { opener: "user" });
+    });
+    const entryOf = (kind: string) =>
+      document
+        .querySelector(
+          `[data-workspace-tab-id="${store.tabs().find((tab) => "place" in tab && tab.place.kind === kind)!.id}"]`,
+        )!
+        .closest("[data-tab-strip-entry]")!;
+    const menuRows = async (kind: string) => {
+      fireEvent.contextMenu(entryOf(kind));
+      const rows = (await screen.findAllByRole("menuitem")).map((row) => row.textContent ?? "");
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      return rows.filter((row) => row.endsWith("for every session"));
+    };
+    const stored = () => window.localStorage.getItem(PINNED_WORKSPACE_TABS_STORAGE_KEY);
+
+    expect(await menuRows("search")).toEqual([]);
+    expect(await menuRows("changes")).toEqual(["Pin for every session"]);
+    // A change in Settings relabels the row.
+    act(() => writePinnedWorkspaceTabs(["changes"]));
+    const pinnedInSettings = stored();
+    expect(await menuRows("changes")).toEqual(["Unpin for every session"]);
+    act(() => writePinnedWorkspaceTabs([]));
+    const unpinnedInSettings = stored();
+    expect(await menuRows("changes")).toEqual(["Pin for every session"]);
+
+    // Choosing the row stores what Settings stores.
+    fireEvent.contextMenu(entryOf("changes"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Pin for every session" }));
+    expect(stored()).toBe(pinnedInSettings);
+    // The strip follows the setting, as it does a change in Settings.
+    const changesPinned = () =>
+      isPinnedTab(store.tabs().find((tab) => "place" in tab && tab.place.kind === "changes")!);
+    await waitFor(() => expect(changesPinned()).toBe(true));
+
+    fireEvent.contextMenu(entryOf("changes"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Unpin for every session" }));
+    expect(stored()).toBe(unpinnedInSettings);
+    await waitFor(() => expect(changesPinned()).toBe(false));
+  });
+});
+
 describe("recently opened files, for Go to File", () => {
   it("lists a file opened from the Files tree, and from a Search result", async () => {
     renderPanels([{ conversationId: "s-recent-files", showContentSearch: true }]);

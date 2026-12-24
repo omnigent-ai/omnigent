@@ -1431,9 +1431,9 @@ def _factory_launch_args(snapshot: dict[str, Any], harness: str) -> list[str] | 
     ):
         return launch_args
 
-    from omnigent.factory.role_launch import role_relaunch_args
+    from omnigent.factory.role_launch import role_session_permission_args
 
-    return role_relaunch_args(harness, labels, launch_args)
+    return role_session_permission_args(harness, labels, launch_args)
 
 
 async def _kiro_native_launch_config(
@@ -7266,6 +7266,7 @@ async def _codex_discover_thread_and_forward(
                 # at startup, or the event stream ended before a thread was
                 # created. Stop forwarding (cleanup runs in ``finally``); any other
                 # error is a bug and propagates.
+                diag_instance = None
                 try:
                     diagnostics = collect_codex_startup_diagnostics(app_server)
                     # Capture the TUI's own exit status/output, not just the
@@ -7310,21 +7311,29 @@ async def _codex_discover_thread_and_forward(
                 # A timeout after the TUI already died is a symptom: attribute the
                 # exit itself rather than the generic TimeoutError.
                 exit_attribution: dict[str, object] = {}
+                exit_diagnosis = None
                 if isinstance(exc, _CodexTerminalExited) or diagnostics.get(
                     "terminal_exited_undetected"
                 ):
+                    from omnigent.inner.terminal import process_start_refused_recently
                     from omnigent.runner.launch_failure import classify_terminal_failure
 
                     exit_status = diagnostics.get("terminal_exit_status")
                     last_output = diagnostics.get("terminal_last_output")
-                    diagnosis = classify_terminal_failure(
+                    exit_diagnosis = classify_terminal_failure(
                         command="codex",
                         exit_status=exit_status if isinstance(exit_status, int) else None,
                         output=last_output if isinstance(last_output, str) else None,
+                        exit_signal=(
+                            diag_instance.last_exit_signal() if diag_instance is not None else None
+                        ),
+                        process_start_refused=process_start_refused_recently(),
                     )
                     exit_attribution["error_category"] = (
-                        diagnosis.category if diagnosis else ErrorCategory.RUNNER
+                        exit_diagnosis.category if exit_diagnosis else ErrorCategory.RUNNER
                     ).value
+                    if exit_diagnosis is not None and exit_diagnosis.error_code:
+                        exit_attribution["error_code"] = exit_diagnosis.error_code
                 failure_event = debug_event("codex_thread_start_failed", session_id=session_id)
                 failure_event["attributes"] = {
                     "harness": "codex-native",
@@ -7387,6 +7396,11 @@ async def _codex_discover_thread_and_forward(
                     )
                 if app_server is None or _AUTO_CODEX_APP_SERVERS.get(session_id) is app_server:
                     terminal_output = diagnostics.get("terminal_last_output")
+                    specific = (
+                        exit_diagnosis if exit_diagnosis and exit_diagnosis.error_code else None
+                    )
+                    if specific is not None:
+                        summary = f"{specific.title}: {specific.cause} {summary}"
                     write_bridge_startup_error(
                         bridge_dir,
                         f"{summary} Launch routing: {routing_summary}. "
@@ -7396,7 +7410,9 @@ async def _codex_discover_thread_and_forward(
                             if terminal_output
                             else ""
                         ),
-                        code="codex_thread_not_started",
+                        code=specific.error_code if specific else "codex_thread_not_started",
+                        title=specific.title if specific else None,
+                        remediation=specific.remediation if specific else None,
                     )
                 return
 
@@ -10548,6 +10564,7 @@ async def _auto_create_claude_terminal(
     _runner_auth = _RunnerDatabricksAuth(_auth_factory)
 
     from omnigent.harnesses.claude_native.main import (
+        _merge_default_model_arg,
         _serves_canonical_anthropic_ids,
         build_native_claude_terminal_env,
         claude_config_with_launch_model_pinned,
@@ -10902,6 +10919,7 @@ async def _auto_create_claude_terminal(
     # Bound here so the vocabulary record below reads the same rows the
     # launch validated against, whether or not that validation ran.
     launch_catalog: list[dict[str, object]] | None = None
+    defer_to_cli_default = False
     if claude_binding is None and (session_model_override or launch_model is None):
         from omnigent.harnesses.claude_native.main import (
             claude_catalog_launch_spelling,
@@ -11048,9 +11066,7 @@ async def _auto_create_claude_terminal(
                         extra={"session_id": session_id},
                     )
                     launch_model = unpinned_launch_model
-        if launch_model is None and (
-            launch_catalog or (discovery_failed and reported_resume_model)
-        ):
+        if launch_model is None and (launch_catalog or (discovery_failed and is_default_resume)):
             # Failed discovery cannot retire the model a Default session last ran.
             resumed_model: str | None = None
             reported_model = reported_resume_model
@@ -11119,6 +11135,7 @@ async def _auto_create_claude_terminal(
             # harness's ``reported_model`` records what it actually ran —
             # while the store's background re-probe converges the catalog.
             elif launch_catalog_was_stale:
+                defer_to_cli_default = True
                 _logger.info(
                     "claude catalog for session=%s is stale; deferring the Default "
                     "launch to the CLI's own default model",
@@ -11204,6 +11221,9 @@ async def _auto_create_claude_terminal(
             ),
         ),
     )
+    # Stale Default resumes deliberately leave model selection to the CLI.
+    if claude_config is not None and claude_config.require_model and not defer_to_cli_default:
+        base_claude_args = _merge_default_model_arg(base_claude_args, model=None, required=True)
 
     # Pass ``ap_server_url`` so ``build_hook_settings`` registers the
     # claude-native ``PermissionRequest`` command hook and writes
@@ -12969,14 +12989,31 @@ async def _session_labels_for_runner_spawn(
         ``"conv_abc123"``.
     :returns: String label mapping. Empty on lookup failure.
     """
+    labels = await _session_labels_or_none(server_client=server_client, session_id=session_id)
+    return {} if labels is None else labels
+
+
+async def _session_labels_or_none(
+    *,
+    server_client: httpx.AsyncClient,
+    session_id: str,
+    timeout_s: float = _SESSION_LABEL_LOOKUP_TIMEOUT_SECONDS,
+) -> dict[str, str] | None:
+    """
+    Fetch session labels, telling a failed lookup apart from a session with none.
+
+    :param server_client: Omnigent server client used to fetch the session
+        labels endpoint.
+    :param session_id: Omnigent session/conversation id, e.g.
+        ``"conv_abc123"``.
+    :param timeout_s: How long the lookup may take.
+    :returns: String label mapping, or ``None`` when the lookup failed.
+    """
     from omnigent.inner.databricks_executor import DatabricksAuthError
 
     path = f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/labels"
     try:
-        resp = await server_client.get(
-            path,
-            timeout=_SESSION_LABEL_LOOKUP_TIMEOUT_SECONDS,
-        )
+        resp = await server_client.get(path, timeout=timeout_s)
     except httpx.TimeoutException as exc:
         _logger.debug(
             "Timed out resolving session labels; session=%s error=%s",
@@ -12984,7 +13021,7 @@ async def _session_labels_for_runner_spawn(
             type(exc).__name__,
             extra={"session_id": session_id},
         )
-        return {}
+        return None
     except (httpx.HTTPError, DatabricksAuthError) as exc:
         # DatabricksAuthError: the host credential service couldn't sign the
         # request. Like any other lookup failure, that must not fail the turn.
@@ -12994,7 +13031,7 @@ async def _session_labels_for_runner_spawn(
             type(exc).__name__,
             extra={"session_id": session_id},
         )
-        return {}
+        return None
     if resp.status_code != 200:
         _logger.warning(
             "Failed to resolve session labels; session=%s status=%s",
@@ -13002,7 +13039,7 @@ async def _session_labels_for_runner_spawn(
             resp.status_code,
             extra={"session_id": session_id},
         )
-        return {}
+        return None
     try:
         labels = resp.json().get("labels")
     except ValueError:
@@ -13017,7 +13054,7 @@ async def _session_labels_for_runner_spawn(
             resp.status_code,
             extra={"session_id": session_id},
         )
-        return {}
+        return None
     if not isinstance(labels, dict):
         return {}
     return {str(key): str(value) for key, value in labels.items()}
