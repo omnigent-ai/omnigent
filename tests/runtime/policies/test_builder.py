@@ -70,6 +70,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from tests._helpers.conversation_store import FullRowsStore
 from tests.runtime.policies.conftest import make_fixed_function_policy_spec
 
 
@@ -2746,9 +2747,6 @@ def test_session_usage_pages_the_stores_usage_read(
     store = _UsagePageStore(db_uri)
     members = _seed_usage_page_tree(store)
     root = members[0]
-
-    class FullRowsStore(SqlAlchemyConversationStore):
-        pass
 
     full_rows = FullRowsStore(db_uri)
     assert full_rows.list_spawn_tree_usage_page(root.id, limit=10) is None

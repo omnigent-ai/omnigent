@@ -7170,7 +7170,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                 SqlConversation.root_conversation_id == stored_root_id,
             )
             if after is not None:
-                stmt = stmt.where(SqlConversation.id > self._conversation_storage_id(after))
+                stmt = stmt.where(
+                    keyset_after(
+                        self._conv_engine.dialect.name,
+                        (SqlConversation.id,),
+                        (self._conversation_storage_id(after),),
+                    )
+                )
                 cursor = SqlConversation.__table__.alias("tree_cursor")
                 cursor_exists = (
                     select(cursor.c.id)
@@ -7200,17 +7206,15 @@ class SqlAlchemyConversationStore(ConversationStore):
         if members and not joined:
             with self._session("list_spawn_tree_usage_page") as session:
                 for member_ids in batched([row.id for row in members], _USAGE_METADATA_BATCH_SIZE):
-                    usage_by_id.update(
-                        (str(row.id), row.session_usage)
-                        for row in session.execute(
-                            select(
-                                SqlConversationMetadata.id, SqlConversationMetadata.session_usage
-                            ).where(
-                                SqlConversationMetadata.workspace_id == current_workspace_id(),
-                                SqlConversationMetadata.id.in_(member_ids),
-                            )
-                        ).all()
-                    )
+                    for row in session.execute(
+                        select(
+                            SqlConversationMetadata.id, SqlConversationMetadata.session_usage
+                        ).where(
+                            SqlConversationMetadata.workspace_id == current_workspace_id(),
+                            SqlConversationMetadata.id.in_(member_ids),
+                        )
+                    ).all():
+                        usage_by_id[str(row.id)] = row.session_usage
         rows = [
             SpawnTreeUsage(
                 id=self._public_conversation_id(str(row.id)),
