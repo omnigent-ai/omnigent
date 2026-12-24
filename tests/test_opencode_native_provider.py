@@ -379,7 +379,7 @@ def test_build_mcp_block_http_databricks_injects_bearer(monkeypatch: pytest.Monk
 
     import omnigent.harnesses.opencode_native.provider as prov
 
-    monkeypatch.setattr(prov, "_databricks_bearer_token", lambda _p: "tok123")
+    monkeypatch.setattr(prov, "_databricks_bearer_token", lambda _p, _u: "tok123")
     servers = [
         N(
             name="dbx",

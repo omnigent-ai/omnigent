@@ -1244,6 +1244,30 @@ tools:
       Authorization: Bearer ${TOKEN}
 ```
 
+A remote MCP server can instead take a bearer from a Databricks config profile,
+resolved when it connects:
+
+```yaml
+tools:
+  workspace_mcp:
+    type: mcp
+    url: https://<workspace-host>/api/2.0/mcp/functions/main/default
+    auth:
+      type: databricks
+      profile: <your-profile>
+```
+
+The URL comes from the spec, which another user may have written. Set
+`OMNIGENT_MCP_DATABRICKS_AUTH_HOST_BINDING_ENABLED=1` where the runner runs to
+send the profile's bearer only to an HTTPS URL on that profile's workspace host.
+To allow other hosts (for example an MCP server hosted as a Databricks App), list
+them in `OMNIGENT_MCP_DATABRICKS_AUTH_ALLOWED_HOSTS`, comma-separated, as exact
+`host` or `host:port` entries (no wildcards; the URL must still be HTTPS). With the switch on, a server on any
+other URL gets no bearer: the generic MCP client fails to connect with an error,
+and OpenCode leaves the server out and shows a notice naming it. An explicit
+`Authorization` header in `headers` is sent as written. Unset, or any value other
+than `1`, keeps the earlier behavior.
+
 ### Python function tool
 
 ```yaml

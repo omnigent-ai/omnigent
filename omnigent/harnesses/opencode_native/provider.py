@@ -414,6 +414,8 @@ def _mcp_timeout(seconds: object) -> dict[str, int] | None:
 
 def build_opencode_mcp_block(
     servers: Sequence[MCPServerConfig],
+    *,
+    refused: list[str] | None = None,
 ) -> dict[str, dict[str, object]]:
     """
     Translate Omnigent MCP server declarations into v2 ``mcp.servers`` entries.
@@ -424,7 +426,11 @@ def build_opencode_mcp_block(
     each tool keeps its name and is individually permission-gated. Entries
     without a command / url are skipped.
 
+    An entry whose URL the host-binding gate refuses is left out and its name is
+    appended to *refused*; the other entries still build.
+
     :param servers: The agent spec's ``mcp_servers``.
+    :param refused: Receives the names of entries skipped by the host-binding gate.
     :returns: A ``mcp.servers`` map keyed by server name.
     """
     block: dict[str, dict[str, object]] = {}
@@ -451,7 +457,12 @@ def build_opencode_mcp_block(
             headers = dict(getattr(server, "headers", {}) or {})
             profile = getattr(server, "databricks_profile", None)
             if profile and "Authorization" not in headers:
-                token = _databricks_bearer_token(profile)
+                try:
+                    token = _databricks_bearer_token(profile, url)
+                except _BearerUrlRefused:
+                    if refused is not None:
+                        refused.append(str(name))
+                    continue
                 if token:
                     headers["Authorization"] = f"Bearer {token}"
             entry = {"type": "remote", "url": url, "codemode": False}
@@ -536,15 +547,43 @@ def build_opencode_omnigent_mcp_server(
     return {str(name): entry}
 
 
-def _databricks_bearer_token(profile: str) -> str | None:
-    """Resolve a bearer token for a ``~/.databrickscfg`` profile (best-effort)."""
+class _BearerUrlRefused(Exception):
+    """The host-binding gate is on and the profile bearer may not go to this MCP URL."""
+
+
+def _databricks_bearer_token(profile: str, url: str) -> str | None:
+    """Resolve *profile*'s bearer for the MCP server at *url* (best-effort).
+
+    While the host-binding gate is on, raises :class:`_BearerUrlRefused` unless *url*
+    is HTTPS on the profile's workspace host or an allow-listed host. The resulting
+    header is persisted into ``opencode.json``.
+    """
+    from omnigent.tools.mcp import (
+        databricks_bearer_url_permitted,
+        mcp_databricks_auth_host_binding_enabled,
+    )
+
     try:
         from databricks.sdk.core import Config
 
-        headers = Config(profile=profile).authenticate() or {}
+        config = Config(profile=profile)
+    except Exception as exc:  # noqa: BLE001 - SDK absent / bad profile.
+        _logger.info("opencode MCP databricks config failed for %r: %r", profile, exc)
+        return None
+    if mcp_databricks_auth_host_binding_enabled() and not databricks_bearer_url_permitted(
+        url, str(config.host or "")
+    ):
+        _logger.warning(
+            "opencode MCP URL is not on profile %r's workspace or an allow-listed host; "
+            "not attaching the Databricks bearer",
+            profile,
+        )
+        raise _BearerUrlRefused(profile)
+    try:
+        headers = config.authenticate() or {}
         authz = headers.get("Authorization", "")
         return authz.split(" ", 1)[1] if authz.lower().startswith("bearer ") else None
-    except Exception as exc:  # noqa: BLE001 - SDK absent / bad profile / auth failure.
+    except Exception as exc:  # noqa: BLE001 - auth failure.
         _logger.info("opencode MCP databricks token resolve failed for %r: %r", profile, exc)
         return None
 
