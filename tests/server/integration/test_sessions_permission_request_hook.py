@@ -4520,26 +4520,32 @@ async def test_policy_approval_does_not_absorb_the_terminal_answer_to_claudes_ow
 
 
 @pytest.mark.parametrize(
-    ("command_length", "twin_cleared"),
-    [(16, False), (70 * 1024, True)],
-    ids=["small-input-keeps-twin", "oversized-input-records-no-credit"],
+    ("filler", "command_length", "twin_cleared"),
+    [("x", 16, False), ("\x7f", 60 * 1024, False), ("x", 70 * 1024, True)],
+    ids=[
+        "small-input-keeps-twin",
+        "escape-heavy-input-under-the-cap-keeps-twin",
+        "oversized-input-records-no-credit",
+    ],
 )
 async def test_web_answer_credit_covers_only_inputs_within_the_size_cap(
-    client: httpx.AsyncClient, command_length: int, twin_cleared: bool
+    client: httpx.AsyncClient, filler: str, command_length: int, twin_cleared: bool
 ) -> None:
     """
     Only a prompt within the size cap gets a web-answer credit.
 
     With two identical Bash prompts parked, the web-answered one's result is
-    absorbed by its credit, so the twin stays parked. An oversized input gets
-    no credit and falls back to identity matching, which clears the twin.
+    absorbed by its credit, so the twin stays parked. That holds for an input
+    whose mirrored arguments escape to six times its body size (DEL becomes
+    ``\u007f``). An oversized input gets no credit and falls back to identity
+    matching, which clears the twin.
     """
     agent = await create_test_agent(client, "test-web-answer-credit-size-cap")
     session_id = await _create_session(client, agent["id"])
     captured: list[dict[str, Any]] = []
     capture_task = asyncio.create_task(_subscribe_into(session_id, captured))
     await asyncio.sleep(0.05)
-    tool_input = {"command": "echo " + "x" * command_length}
+    tool_input = {"command": "echo " + filler * command_length}
     payload = {**await _claude_permission_payload("Bash"), "tool_input": tool_input}
     hook_one = asyncio.create_task(
         client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)

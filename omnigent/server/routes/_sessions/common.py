@@ -941,8 +941,9 @@ _WEB_ANSWER_CREDITS_PER_TOOL = 16
 # small on the event loop. Larger prompts keep plain identity matching only.
 _WEB_ANSWER_CREDIT_MAX_INPUT_BYTES = 64 * 1024
 
-# Mirrored arguments are ASCII-escaped JSON: up to 3 characters per UTF-8 byte.
-_ESCAPED_ARGUMENTS_GROWTH = 3
+# Mirrored arguments are ASCII-escaped JSON: up to 6 characters per body byte, since
+# the hook body leaves DEL (U+007F) as 1 byte and the mirror writes it as ``\u007f``.
+_ESCAPED_ARGUMENTS_GROWTH = 6
 
 
 @dataclass(frozen=True)
