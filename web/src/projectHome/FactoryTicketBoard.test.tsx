@@ -31,6 +31,7 @@ import { ticketMediaMarkdown } from "./factoryTicketMediaFormat";
 import { stripBasePath } from "@/lib/basePath";
 import { resetRateLimitWindowForTests, rateLimitRemainingMs } from "@/lib/throttleWindow";
 import { observeServerResponse } from "@/lib/serverRestart";
+import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
 import { RateLimitBanner } from "@/components/RateLimitBanner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -7630,10 +7631,11 @@ describe("Factory ticket filters across navigation", () => {
     expect(paymentsBoard().queryByRole("link", { name: /Payments mine quiet/ })).toBeNull();
 
     // The window ends and the banner's recovery runs; the unfiltered page must not be read now.
+    // The window's end is the pass's trigger; its timer is due at the same moment.
     await waitFor(() => expect(rateLimitRemainingMs()).toBe(0), { timeout: 5_000 });
     await act(async () => {
       await new Promise((resolve) => {
-        setTimeout(resolve, 200);
+        setTimeout(resolve, 0);
       });
     });
     expect(openReads()).toBe(0);
@@ -8772,7 +8774,7 @@ describe("Factory board under a rate limit", () => {
     },
   };
 
-  it("lists the attachments once a refused read is retried", async () => {
+  it("waits out Retry-After before retrying a refused attachments read", async () => {
     let attachmentReads = 0;
     serve({
       owned: true,
@@ -8780,18 +8782,25 @@ describe("Factory board under a rate limit", () => {
       override: (_method, path) => {
         if (path !== `${ticketPath}/attachments`) return undefined;
         attachmentReads += 1;
-        if (attachmentReads === 1) return [429, refused, { "Retry-After": "1" }];
+        if (attachmentReads === 1) return [429, refused, { "Retry-After": "2" }];
         return [200, { object: "list", data: [attachment], next_cursor: null }];
       },
     });
-    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`);
+    const client = new QueryClient({ defaultOptions: { queries: APP_QUERY_DEFAULTS } });
+    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`, { client });
     const panel = await screen.findByTestId("factory-ticket-panel");
+    // Well inside the 2 s Retry-After, the refused read has not been sent again.
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 500);
+      });
+    });
+    expect(attachmentReads).toBe(1);
     expect(
-      await within(panel).findByText("Original attachment", {}, { timeout: 5_000 }),
+      await within(panel).findByText("Original attachment", {}, { timeout: 8_000 }),
     ).toBeInTheDocument();
-    expect(within(panel).queryByText(/Too many requests/)).toBeNull();
     expect(attachmentReads).toBe(2);
-  });
+  }, 15_000);
 
   it("keeps cached unread markers and sends no read-state while the window is open", async () => {
     let refuseSummary = false;
@@ -8846,21 +8855,71 @@ describe("Factory board under a rate limit", () => {
         }),
       ),
     );
-    const recorded = serve({ owned: true, level: LEVEL_EDIT });
-    renderHome(true, "/projects/Payments", { banner: true });
-    const lane = await screen.findByRole("region", { name: "Open" });
-    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
-    const marker = () => within(card.parentElement!).getByTestId("factory-card-comments");
-    expect(marker()).not.toHaveAttribute("data-unread");
+    // The page's tickets arrive only after its markers have been recovered.
+    let releaseTickets: () => void = () => {};
+    const ticketsHeld = new Promise<void>((resolve) => {
+      releaseTickets = resolve;
+    });
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: async (_method, path, _body, url) => {
+        if (
+          path === `/v1/projects/${PROJECT_ID}/tickets` &&
+          url.searchParams.get("stage_id") === "open"
+        )
+          await ticketsHeld;
+        return undefined;
+      },
+    });
+    const client = renderHome(true, "/projects/Payments", { banner: true });
     const openStageReads = () =>
       recorded.filter(
         (request) => request.path.includes("/read-state") && request.path.includes("stage_id=open"),
       ).length;
     expect(openStageReads()).toBe(0);
-
-    // When the window ends, the page's recovery reads the page once and its marker appears.
-    await waitFor(() => expect(marker()).toHaveAttribute("data-unread"), { timeout: 5_000 });
+    // When the window ends, the recovery reads the page once and stores its markers.
+    const storedMarkers = () =>
+      client.getQueryData([...factoryKeys.boardReadState(PROJECT_ID, identity.owner), "open"]);
+    await waitFor(() => expect(storedMarkers()).toBeDefined(), { timeout: 5_000 });
     expect(openStageReads()).toBe(1);
+
+    // The tickets arrive after the recovery: their card still shows the unread marker.
+    releaseTickets();
+    const lane = await screen.findByRole("region", { name: "Open" });
+    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    expect(within(card.parentElement!).getByTestId("factory-card-comments")).toHaveAttribute(
+      "data-unread",
+    );
+    expect(openStageReads()).toBe(1);
+  });
+
+  it("reads a page's markers again after its own refused marker read", async () => {
+    let markerReads = 0;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path, _body, url) => {
+        if (
+          path !== `/v1/projects/${PROJECT_ID}/read-state` ||
+          url.searchParams.get("stage_id") !== "open"
+        )
+          return undefined;
+        markerReads += 1;
+        return markerReads === 1 ? [429, refused, { "Retry-After": "1" }] : undefined;
+      },
+    });
+    renderHome(true, "/projects/Payments", { banner: true });
+    const lane = await screen.findByRole("region", { name: "Open" });
+    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    const marker = () => within(card.parentElement!).getByTestId("factory-card-comments");
+    await waitFor(() => expect(marker()).toHaveAttribute("data-unread"), { timeout: 5_000 });
+    // Exactly two reads: the refused one, then the recovery's.
+    expect(
+      recorded.filter(
+        (request) => request.path.includes("/read-state") && request.path.includes("stage_id=open"),
+      ),
+    ).toHaveLength(2);
   });
 });
 

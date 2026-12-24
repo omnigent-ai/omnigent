@@ -2257,22 +2257,26 @@ function TicketLane({
   const laneKey = useMemo<unknown[]>(() => JSON.parse(laneKeyText), [laneKeyText]);
   // Pages whose markers were not read during a rate-limit window: [lane view, cursor], as text.
   const unreadPages = useRef(new Set<string>());
-  // A page's markers during a rate-limit window: cached ones stay, uncached ones wait for the
-  // window's end (the recovery below) and no read is sent now.
-  const readMarkers = (cursor: string | null, cached: TicketReadState[] | undefined) => {
+  // A page's markers: cached ones stay during a rate-limit window, and uncached ones are
+  // deferred until the window's end (the recovery below) rather than sent now.
+  const readMarkers = (
+    cursor: string | null,
+    cached: TicketReadState[] | undefined,
+  ): Promise<{ data: TicketReadState[]; deferred: boolean }> => {
     const pending = JSON.stringify([laneKeyText, cursor]);
     if (rateLimitRemainingMs() > 0) {
-      if (cached === undefined) unreadPages.current.add(pending);
-      return Promise.resolve({ data: cached ?? [], next_cursor: null });
+      if (cached !== undefined) return Promise.resolve({ data: cached, deferred: false });
+      unreadPages.current.add(pending);
+      return Promise.resolve({ data: [], deferred: true });
     }
     return getReadState(projectId, stage.id, cursor).then(
       (page) => {
         unreadPages.current.delete(pending);
-        return page;
+        return { data: page.data, deferred: false };
       },
       () => {
         unreadPages.current.add(pending);
-        return { data: [], next_cursor: null };
+        return { data: [], deferred: true };
       },
     );
   };
@@ -2280,6 +2284,8 @@ function TicketLane({
     // Cleared when the lane changes view or unmounts, so a late read patches nothing.
     let current = true;
     const unregister = registerRateLimitRecovery(async () => {
+      // An early success can lift the page before its window ends; the reads wait for the end.
+      if (rateLimitRemainingMs() > 0) return false;
       for (const pending of [...unreadPages.current]) {
         const [view, cursor] = JSON.parse(pending) as [string, string | null];
         // Pages recorded for another project or filter are not this view's to read.
@@ -2330,25 +2336,29 @@ function TicketLane({
     gcTime: 0,
     queryFn: async ({ pageParam, signal }): Promise<LanePage> => {
       // Both read the same page of the stage, so each card gets its read marker.
-      const cachedReads =
-        queryClient.getQueryData<TicketReadPages>(readKey)?.[JSON.stringify(pageParam)];
+      const cursorKey = JSON.stringify(pageParam);
+      const cachedReads = queryClient.getQueryData<TicketReadPages>(readKey)?.[cursorKey];
       const [tickets, reads] = await Promise.all([
         listTickets(projectId, stage.id, pageParam, actions, signal),
         actions.needs || actions.owner !== undefined
-          ? Promise.resolve({ data: [], next_cursor: null })
+          ? Promise.resolve({ data: [], deferred: false })
           : readMarkers(pageParam, cachedReads),
       ]);
       signal.throwIfAborted();
-      if (reads.data.length > 0 && reads.data !== cachedReads) {
+      // A deferred read takes what the window-end recovery stored while the tickets loaded.
+      const markers = reads.deferred
+        ? (queryClient.getQueryData<TicketReadPages>(readKey)?.[cursorKey] ?? [])
+        : reads.data;
+      if (!reads.deferred && reads.data.length > 0 && reads.data !== cachedReads) {
         queryClient.setQueryData<TicketReadPages>(readKey, (previous) => ({
           ...previous,
-          [JSON.stringify(pageParam)]: reads.data,
+          [cursorKey]: reads.data,
         }));
       }
       return {
         tickets: tickets.data,
-        readState: reads.data,
-        unread: reads.data.filter((read) => read.unread).map((read) => read.ticket_id),
+        readState: markers,
+        unread: markers.filter((read) => read.unread).map((read) => read.ticket_id),
         next_cursor: tickets.next_cursor,
       };
     },
