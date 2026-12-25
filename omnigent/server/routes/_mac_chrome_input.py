@@ -3,16 +3,16 @@
 The desktop's Mac Chrome is signed in as the session's owner, so it serves only sessions
 nobody else can post into. Two rules decide that, and both must hold:
 
-- **Access:** no one but the owner can add input now. That means no editor, manager or
-  public-edit grant, no project share, and no shared side-chat source, using the existing
-  owner-private boundary with a bounded grant read.
+- **Access:** no one but the owner can add input now. That means no commenter, editor,
+  manager or public-edit grant, no project share, and no shared side-chat source, using the
+  existing owner-private boundary with a bounded grant read.
 - **Provenance:** no input from anyone else ever reached the session's tree. Input that
   isn't the owner's own marks the session and its tree's root for good
   (:data:`FOREIGN_INPUT_LABEL_KEY`), since a child's results reach its parents, so Mac
   Chrome is off for the whole tree from then on, while the embedded browser keeps working.
-  That covers any write to the session by someone with edit access who isn't its owner,
-  admins included, of any event type or route (:class:`ForeignSessionWriteMiddleware`); a
-  runner-attributed author who isn't the owner, or a peer message from a session that
+  That covers any write to the session by someone with comment or edit access who isn't its
+  owner, admins included, of any event type or route (:class:`ForeignSessionWriteMiddleware`);
+  a runner-attributed author who isn't the owner, or a peer message from a session that
   isn't itself eligible; writable terminal input from anyone but the owner; a session
   launched by one that isn't; and a child created by one, or by someone else.
 
@@ -163,10 +163,10 @@ def session_takes_only_owner_input(
     and no session its input comes through (it, its parents, a side chat's source) is
     marked for input from anyone else.
 
-    The access rule is the existing owner-private boundary: no one else holds edit access
-    (a grant, public edit or a project share) to its root, nor to the source of a side chat
-    it belongs to. Grants are read one bounded page at a time, failing closed. The marks
-    are read in the same walk, so they cost no extra query.
+    The access rule is the existing owner-private boundary: no one else holds comment or
+    edit access (a grant, public edit or a project share) to its root, nor to the source of
+    a side chat it belongs to. Grants are read one bounded page at a time, failing closed.
+    The marks are read in the same walk, so they cost no extra query.
 
     :param multi_user: Whether the server has signed-in users (an auth provider).
     :param conversation_cache: Rows this request already read, with the ownership labels
