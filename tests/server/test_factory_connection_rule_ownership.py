@@ -29,7 +29,7 @@ from omnigent.factory.beta.connection_rules import (
     ConnectionRuleStore,
     ConnectionRuleUnreadableError,
 )
-from omnigent.factory.beta.kinds import DOC_KINDS
+from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES, DOC_KINDS
 from omnigent.factory.beta.slack_link import unlink
 from omnigent.factory.beta.store import BetaRevisionConflictError, SqlAlchemyBetaFactoryStore
 from omnigent.factory.managed_tasks import (
@@ -52,6 +52,8 @@ from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemySche
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.db.test_envelope import _XorCipher
 from tests.factory._beta_helpers import opt_in_runtime
+
+UNVERIFIED_OWNER = {"kind": "unverified"}
 
 
 @pytest.fixture
@@ -227,6 +229,8 @@ def test_rule_revisions_do_not_change_watcher_generation(
             "unknown-provider",
             "account-unreadable",
             "missing-state",
+            "null-events",
+            "oversized",
         )
     ],
 )
@@ -259,6 +263,10 @@ def test_owned_watcher_refuses_mutations(
             payload["provider"] = "unknown"
         elif document_state == "account-unreadable":
             payload["account_ref"] = None
+        elif document_state == "null-events":
+            payload["events"] = None
+        elif document_state == "oversized":
+            payload["filters"] = {"padding": "x" * CONNECTION_RULE_MAX_BYTES}
         else:
             payload.pop("desired_state")
         assert beta.put_doc(project, "connection_rule", expected["connection_id"], payload)
@@ -294,8 +302,9 @@ def test_owned_watcher_refuses_mutations(
     permissions.ensure_user("reader@example.test")
     with pytest.raises(OmnigentError):
         permissions.grant_for_scheduled_task("reader@example.test", task.id, LEVEL_READ)
+    # An unreadable rule may still name this task, so its ownership is unverified.
     assert request_managed_tasks(request, [task]) == (
-        {task.id: expected} if document_state == "readable" else {}
+        {task.id: expected} if document_state == "readable" else {task.id: UNVERIFIED_OWNER}
     )
     assert (
         _to_response(task, shareable=False, hide_trigger_rrule=False, managed_by=expected)[
@@ -675,7 +684,7 @@ def test_managed_watcher_lock_with_hidden_connections(
             assert managed == {}
             assert not [sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]
         elif gate in ("cipher-unavailable", "beta-not-ready"):
-            assert managed == {}
+            assert managed == ({} if provider == "slack" else {task.id: UNVERIFIED_OWNER})
             if gate == "beta-not-ready":
                 assert not any("beta_factory_docs" in sql for sql in statements)
         else:

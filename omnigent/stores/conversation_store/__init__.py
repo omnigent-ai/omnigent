@@ -1915,7 +1915,8 @@ class ConversationStore(ABC):
             the first turn).
         :param share_workspace_files: Whether view-level collaborators may
             browse the workspace. ``True`` stores the share, ``False``
-            clears it (edit-only again), ``None`` leaves it unchanged.
+            clears it (back to the default, where browsing needs comment
+            access), ``None`` leaves it unchanged.
         :param terminal_launch_args: Per-session native-terminal
             pass-through args, e.g.
             ``["--dangerously-skip-permissions"]``. ``None`` leaves

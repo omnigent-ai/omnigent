@@ -126,7 +126,9 @@ class Feature(StrEnum):
     IMPORT_SKIP_KNOWN = "import_skip_known"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
     BOUNDED_STORE_READS = "bounded_store_reads"
+    COMMENT_SHARING = "comment_sharing"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
+    MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
     SIDEBAR_STATUS_PUSH = "sidebar_status_push"
 
 
@@ -948,11 +950,32 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         default_enabled=False,
     ),
     FeatureDefinition(
+        feature=Feature.COMMENT_SHARING,
+        description="Comment-only session sharing level",
+        owner="sharing",
+        review_by_release="0.28.0",
+        # Surfaced as /v1/info comment_sharing_enabled instead, which also
+        # reflects a per-request override passed to create_app.
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
         feature=Feature.TERMINAL_REWIND_CONTINUATION,
         description=(
             "Let Claude Code's own /rewind in a native terminal move the session to a fork "
             "that continues it: the fork copies the source's grants (at most 100) and at "
             "most 10000 history items; the runner asks /v1/info before it forks"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.MANAGED_RESUME_SINGLE_FLIGHT,
+        description=(
+            "Resume a dormant managed host once across server replicas: each resume claims "
+            "a shared lease, and a wake no request started skips a running sandbox whose "
+            "host is live on another replica"
         ),
         owner="server",
         review_by_release="0.34.0",
@@ -1173,6 +1196,16 @@ def bounded_store_reads_enabled() -> bool:
     existing SQL statements unchanged.
     """
     return _serving_feature_enabled(Feature.BOUNDED_STORE_READS)
+
+
+def managed_resume_single_flight_enabled() -> bool:
+    """
+    Whether a managed-host resume coordinates with other replicas, right now.
+
+    Read at each resume before any provider status call or lease write, so off adds
+    neither and resumes exactly as before.
+    """
+    return _serving_feature_enabled(Feature.MANAGED_RESUME_SINGLE_FLIGHT)
 
 
 def factory_ticket_activity_forward_enabled() -> bool:

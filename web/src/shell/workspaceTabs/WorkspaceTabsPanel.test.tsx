@@ -64,7 +64,7 @@ import { requestTerminalOpen, resetTerminalOpenRequestsForTests } from "../termi
 import { resetTerminalPlacement, usePublishMainTerminalKeys } from "../terminalPlacement";
 import { MOUNTED_SHELL_TAB_LIMIT } from "./shellTabBudget";
 import { SWITCH_APP_LABEL } from "../workspaceCommands/model";
-import { LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ } from "@/lib/permissionsApi";
+import { LEVEL_COMMENT, LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ } from "@/lib/permissionsApi";
 import { terminalsQueryKey } from "@/lib/terminals";
 import { readRecentWorkspaceFiles } from "@/lib/recentWorkspaceFiles";
 import { LOCAL_RECONNECT_DESCRIPTION, LOCAL_RECONNECT_TITLE } from "@/shell/ReconnectSessionDialog";
@@ -738,6 +738,30 @@ describe("WorkspaceTabsPanel diff links", () => {
       expect(placeViews.latest.get("files:src/app.ts")?.commentSelection).toBe(request),
     );
     expect(placeViews.latest.get("files:src/app.ts")?.position).toEqual({ line: 1 });
+  });
+
+  it("hands a commenter's review comment to the file tab as well", async () => {
+    const sessionId = "s-review-comment-commenter";
+    renderPanels([{ conversationId: sessionId, permissionLevel: LEVEL_COMMENT }]);
+    await act(async () => {
+      await workspaceTabsSession(sessionId).store.open(
+        { place: { kind: "changes" } },
+        { opener: "user" },
+      );
+    });
+    const request = {
+      id: "selection-commenter",
+      path: "src/app.ts",
+      start_index: 0,
+      end_index: 4,
+      anchor_content: "code",
+      text: "code",
+    };
+    await waitFor(() => expect(placeViews.latest.get("changes:")?.onCommentOnFile).toBeDefined());
+    await act(async () => placeViews.latest.get("changes:")!.onCommentOnFile!(request));
+    await waitFor(() =>
+      expect(placeViews.latest.get("files:src/app.ts")?.commentSelection).toBe(request),
+    );
   });
 
   it("does not offer review comments to a read-only viewer", async () => {

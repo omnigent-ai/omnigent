@@ -467,7 +467,7 @@ def test_private_manager_launch_send_read_and_sharing(
                     harness,
                 )
                 assert delivered.get("queued") is True or "item_id" in delivered
-                assert "shared with edit access cannot" not in json.dumps(get_mock_requests(mock))
+                assert "access cannot send messages" not in json.dumps(get_mock_requests(mock))
 
                 configure(
                     "SCHEDULED_MANAGER_TASK",

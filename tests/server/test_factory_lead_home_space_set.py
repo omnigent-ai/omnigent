@@ -1022,3 +1022,30 @@ async def test_a_session_with_more_grants_than_the_check_reads_is_refused(
     assert _linked(client, project) is None
     # The gateway's own reads plus two pages of the check.
     assert sum("FROM session_permissions" in sql for sql in statements) <= 6, statements
+
+
+async def test_a_commenter_refuses_the_home_link(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    """A commenter's comments reach the Lead's agent, so a Comment grant refuses the Home
+    link, as an editor's grant does."""
+    from omnigent.server.auth import LEVEL_COMMENT
+
+    client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
+    lead = await _with_turn(db_uri, lead)
+    session_id, _ = _session_of(lead)
+    space = _space(store)
+    failed, result = await _call(client, lead, "home_space_set", space_id=space)
+    assert not failed, result
+    assert _linked(client, project) == space
+
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("commenter@example.test")
+    permissions.grant("commenter@example.test", session_id, LEVEL_COMMENT)
+    failed, message = await _call(
+        client, lead, "home_space_set", parse_json=False, space_id=_space(store, "other")
+    )
+    assert failed and "owner's alone" in message, message
+    assert _linked(client, project) == space
