@@ -4960,10 +4960,11 @@ def _record_resume_lease_reads(
         (True, True, False),
         # Running but online nowhere: the forced resume re-execs the host, as before.
         (True, False, True),
-        # An idle-paused host can keep a fresh row after its tunnel drops.
+        # An idle-paused host can keep a fresh row after its tunnel drops, so only a
+        # provider that reports the sandbox running skips.
         (False, True, True),
-        (None, False, True),
-        (click.ClickException("status lookup failed"), False, True),
+        (None, True, True),
+        (click.ClickException("status lookup failed"), True, True),
     ],
     ids=[
         "running-online-skips",
@@ -4998,41 +4999,72 @@ async def test_requestless_resume_skips_only_a_running_sandbox_whose_host_is_liv
     assert host_store.claim_managed_recovery(current, "next", lease=MANAGED_RESUME_LEASE) is True
 
 
-async def test_concurrent_requestless_resumes_on_two_replicas_resume_once(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("winner_fails", "loser_skip_if_running", "loser_resumes"),
+    [
+        # A request's forced wake leaves a host the winner just woke alone.
+        (False, False, False),
+        # A failed winner leaves the host asleep, so the waiting wake resumes it.
+        (True, True, True),
+    ],
+    ids=["winner-wakes-request-loser-stays", "winner-fails-loser-resumes"],
+)
+async def test_two_replicas_waking_one_host_resume_it_once(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    winner_fails: bool,
+    loser_skip_if_running: bool,
+    loser_resumes: bool,
 ) -> None:
-    """Two replicas waking one host share its resume lease: the second leaves it to the first."""
+    """Two replicas waking one host share its resume lease: the second waits for the first."""
     import omnigent.server.managed_hosts as managed
 
     first_store = HostStore(db_uri)
     second_store = HostStore(db_uri)
     host = _register_sleeping_host(first_store, "3e5f7a9b1c2d4e6f8a0b2c4d6e8f0a1b")
-    fake = _StatusIsloFake(
-        running=False, on_host_start=_connect_on_start(first_store), can_resume=True
+    winner = _StatusIsloFake(
+        running=False,
+        on_host_start=_connect_on_start(first_store),
+        can_resume=True,
+        fail_on_resume=winner_fails,
     )
-    fake.resume_gate = threading.Event()
-    config = _injected_config(fake)
+    winner.resume_gate = threading.Event()
+    loser = _StatusIsloFake(
+        running=False, on_host_start=_connect_on_start(second_store), can_resume=True
+    )
 
     first = asyncio.create_task(
-        resume_managed_host(host.host_id, first_store, config, force=True, skip_if_running=True)
+        resume_managed_host(
+            host.host_id, first_store, _injected_config(winner), force=True, skip_if_running=True
+        )
     )
-    assert await asyncio.to_thread(fake.resume_entered.wait, 10)
+    assert await asyncio.to_thread(winner.resume_entered.wait, 10)
     # The other replica has its own process-local resume lock.
     monkeypatch.setattr(managed, "_resume_locks", {})
     lease_reads = _record_resume_lease_reads(monkeypatch, second_store)
     second = asyncio.create_task(
-        resume_managed_host(host.host_id, second_store, config, force=True, skip_if_running=True)
+        resume_managed_host(
+            host.host_id,
+            second_store,
+            _injected_config(loser),
+            force=True,
+            skip_if_running=loser_skip_if_running,
+        )
     )
     # It waits for the first replica's resume rather than starting its own.
     await poll_until_async(lambda: lease_reads, timeout_s=5)
     assert not second.done()
-    assert fake.resumed == []
-    fake.resume_gate.set()
-    await first
+    winner.resume_gate.set()
+    if winner_fails:
+        with pytest.raises(HTTPException):
+            await first
+    else:
+        await first
     await asyncio.wait_for(second, 10)
 
-    assert fake.resumed == [host.sandbox_id]
-    assert len(fake.host_starts) == 1
+    assert winner.resumed == ([] if winner_fails else [host.sandbox_id])
+    assert loser.resumed == ([host.sandbox_id] if loser_resumes else [])
+    assert len(winner.host_starts) + len(loser.host_starts) == 1
     assert first_store.is_online(host.host_id) is True
 
 
@@ -5064,33 +5096,6 @@ async def test_resume_claim_on_a_replaced_sandbox_retires_only_the_old_one(
     assert fake.terminated == [old_sandbox]
     current = host_store.get_host(host.host_id)
     assert current is not None and current.sandbox_id == "sb-new"
-
-
-async def test_resume_that_loses_the_claim_does_not_resume(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A wake from a request also leaves a host another replica is resuming to that replica."""
-    host_store = HostStore(db_uri)
-    host = _register_sleeping_host(host_store, "9c8b7a6f5e4d4c3b2a1f0e9d8c7b6a5f")
-    other_replica = HostStore(db_uri)
-    assert other_replica.claim_managed_recovery(host, "held", lease=MANAGED_RESUME_LEASE) is True
-    fake = _StatusIsloFake(
-        running=False, on_host_start=_connect_on_start(host_store), can_resume=True
-    )
-    lease_reads = _record_resume_lease_reads(monkeypatch, host_store)
-
-    loser = asyncio.create_task(
-        resume_managed_host(host.host_id, host_store, _injected_config(fake), force=True)
-    )
-    await poll_until_async(lambda: lease_reads, timeout_s=5)
-    assert not loser.done()
-    assert other_replica.update_managed_recovery(
-        host.host_id, "held", finished=True, lease=MANAGED_RESUME_LEASE
-    )
-    await asyncio.wait_for(loser, 10)
-
-    assert fake.resumed == []
-    assert fake.host_starts == []
 
 
 async def test_wake_that_loses_the_claim_settles_ready_once_the_winners_host_registers(
