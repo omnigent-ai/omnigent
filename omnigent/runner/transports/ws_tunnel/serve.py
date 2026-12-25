@@ -170,6 +170,8 @@ _RUNNER_TUNNEL_OPEN_TIMEOUT_S = 10.0
 _RUNNER_TUNNEL_REQUEST_SILENCE_TIMEOUT_S = (
     TUNNEL_KEEPALIVE_PING_INTERVAL_S + TUNNEL_KEEPALIVE_PING_TIMEOUT_S
 )
+_IDLE_SILENCE_SERVER_PINGS = 9
+_REQUEST_SILENCE_SERVER_PINGS = 12
 # Close timeout for a *graceful* (idle-reaper) shutdown. Larger than the
 # snappy reconnect close above because completing the WebSocket close
 # handshake is what confirms the server read our end-of-stream ([DONE])
@@ -1547,7 +1549,9 @@ async def _serve_tunnel_once(
         async def receive_frame() -> None:
             """Bound the read and inline pong with one elapsed ownership deadline."""
             started = asyncio.get_running_loop().time()
-            silence_timeout = RUNNER_TUNNEL_SILENCE_TIMEOUT_S
+            silence_timeout, request_silence_timeout = _silence_timeouts_s(
+                diagnostics.settings.get("app_ping_interval_s")
+            )
             operation = asyncio.create_task(receive_and_handle_frame())
             try:
                 while True:
@@ -1563,7 +1567,7 @@ async def _serve_tunnel_once(
                         return
                     # Only event subscriptions are known to detach safely;
                     # extend the same operation without cancelling a pending pong.
-                    if silence_timeout < _RUNNER_TUNNEL_REQUEST_SILENCE_TIMEOUT_S and (
+                    if silence_timeout < request_silence_timeout and (
                         any(
                             not task.done() and task not in passive_dispatch_tasks
                             for task in dispatch_tasks.values()
@@ -1573,7 +1577,7 @@ async def _serve_tunnel_once(
                             for channel in ws_channels.values()
                         )
                     ):
-                        silence_timeout = _RUNNER_TUNNEL_REQUEST_SILENCE_TIMEOUT_S
+                        silence_timeout = request_silence_timeout
                         continue
                     if shutdown_event is None or not shutdown_event.is_set():
                         _logger.warning(
@@ -2014,6 +2018,8 @@ async def _handle_tunnel_frame(
     elif isinstance(frame, PingFrame):
         if diagnostics is not None:
             diagnostics.app_ping_received()
+            if frame.interval_ms is not None:
+                diagnostics.settings["app_ping_interval_s"] = frame.interval_ms / 1000
         keep_warm = _keep_warm_for_pong(report_keep_warm)
         await send_text(encode_frame(PongFrame(ts=frame.ts, keep_warm=keep_warm)))
         if diagnostics is not None:
@@ -2092,6 +2098,18 @@ async def _handle_tunnel_frame(
         if closing_channel is None:
             return
         closing_channel.inbound.put_nowait(("close", (frame.code, frame.reason)))
+
+
+def _silence_timeouts_s(server_ping_interval_s: float | None) -> tuple[float, float]:
+    if server_ping_interval_s is None:
+        return RUNNER_TUNNEL_SILENCE_TIMEOUT_S, _RUNNER_TUNNEL_REQUEST_SILENCE_TIMEOUT_S
+    return (
+        min(_IDLE_SILENCE_SERVER_PINGS * server_ping_interval_s, RUNNER_TUNNEL_SILENCE_TIMEOUT_S),
+        min(
+            _REQUEST_SILENCE_SERVER_PINGS * server_ping_interval_s,
+            _RUNNER_TUNNEL_REQUEST_SILENCE_TIMEOUT_S,
+        ),
+    )
 
 
 def _keep_warm_for_pong(report_keep_warm: Callable[[], bool] | None) -> bool | None:

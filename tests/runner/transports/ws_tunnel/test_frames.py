@@ -312,6 +312,8 @@ def test_ping_pong_round_trip() -> None:
     decoded_p = decode_frame(encode_frame(p))
     assert isinstance(decoded_p, PingFrame)
     assert decoded_p.ts == 1709654400000
+    assert decoded_p.interval_ms is None
+    assert decode_frame(encode_frame(PingFrame(ts=1, interval_ms=5000))) == PingFrame(1, 5000)
 
     o = PongFrame(ts=1709654400000)
     decoded_o = decode_frame(encode_frame(o))

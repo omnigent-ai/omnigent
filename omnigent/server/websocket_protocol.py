@@ -10,6 +10,7 @@ other route keeps uvicorn's negotiation unchanged.
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Sequence
 from typing import Final
 
@@ -17,8 +18,10 @@ from uvicorn.protocols.websockets.websockets_impl import WebSocketProtocol
 from websockets.datastructures import Headers
 from websockets.extensions.base import Extension, ServerExtensionFactory
 from websockets.extensions.permessage_deflate import ServerPerMessageDeflateFactory
+from websockets.legacy.server import HTTPResponse
 
 TERMINAL_ATTACH_DEFLATE_LEVEL: Final[int] = 1
+RECEIVE_PROGRESS_EXTENSION: Final = "omnigent.websocket.receive_progress"
 _TERMINAL_ATTACH_PATH: Final = re.compile(r"/v1/sessions/[^/]+/resources/terminals/[^/]+/attach$")
 _TERMINAL_ATTACH_EXTENSIONS: Final[Sequence[ServerExtensionFactory]] = (
     ServerPerMessageDeflateFactory(compress_settings={"level": TERMINAL_ATTACH_DEFLATE_LEVEL}),
@@ -27,6 +30,21 @@ _TERMINAL_ATTACH_EXTENSIONS: Final[Sequence[ServerExtensionFactory]] = (
 
 class OmnigentWebSocketProtocol(WebSocketProtocol):
     """Compress terminal attach output at zlib level 1; leave every other route as uvicorn does."""
+
+    last_received_at: float = 0.0
+
+    def data_received(self, data: bytes) -> None:
+        self.last_received_at = time.monotonic()
+        super().data_received(data)
+
+    async def process_request(self, path: str, request_headers: Headers) -> HTTPResponse | None:
+        response = await super().process_request(path, request_headers)
+        extensions = self.scope.get("extensions")
+        if extensions is not None:
+            extensions[RECEIVE_PROGRESS_EXTENSION] = {
+                "last_received_at": lambda: self.last_received_at
+            }
+        return response
 
     def process_extensions(  # type: ignore[override]
         self,

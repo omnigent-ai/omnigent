@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 import pytest
+from fastapi import FastAPI
 
 from omnigent.server.routes.sessions import routes_events
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -82,3 +85,48 @@ async def test_binding_change_does_not_hide_offline_runner(
     assert errors[0]["code"] == "runner_failed_to_start"
     snapshot = (await client.get(f"/v1/sessions/{session_id}")).json()
     assert snapshot["status"] == "failed", snapshot
+
+
+@pytest.mark.parametrize("recently_dropped", [False, True], ids=["long_gone", "reconnecting"])
+async def test_hostless_send_waits_only_for_a_reconnecting_runner(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    recently_dropped: bool,
+) -> None:
+    """A send to a just-dropped host-less runner waits for it; a long-gone one fails at once."""
+    agent = await create_test_agent(client)
+    created = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+    assert SqlAlchemyConversationStore(db_uri).set_runner_id(session_id, "runner_dropped")
+    waits: list[tuple[str, float]] = []
+
+    async def record_wait(*_args: object, runner_id: str, timeout_s: float, **_kwargs: object):
+        waits.append((runner_id, timeout_s))
+
+    monkeypatch.setattr(routes_events, "_wait_for_runner_client", record_wait)
+    lease = (
+        asyncio.create_task(
+            app.state.tunnel_registry.wait_for_runner("runner_dropped", timeout_s=30)
+        )
+        if recently_dropped
+        else None
+    )
+    await asyncio.sleep(0)
+    body = {
+        "type": "message",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+    }
+    try:
+        response = await client.post(f"/v1/sessions/{session_id}/events", json=body)
+    finally:
+        if lease is not None:
+            lease.cancel()
+    assert response.status_code == 503, response.text
+    assert waits == (
+        [("runner_dropped", routes_events._HOSTLESS_RUNNER_RECONNECT_WAIT_S)]
+        if recently_dropped
+        else []
+    )

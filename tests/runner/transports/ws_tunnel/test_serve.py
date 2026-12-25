@@ -4415,3 +4415,32 @@ async def test_pending_sign_in_cancellation_clears_launch_marker(tmp_path, monke
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_advertised_server_ping_interval_shortens_the_silence_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A server that advertises its ping cadence is declared silent after a few missed pings."""
+    import websockets
+    from websockets.asyncio.server import ServerConnection
+
+    monkeypatch.setattr("omnigent.cli_auth.load_databricks_org_id", lambda _url: None)
+
+    async def peer(ws: ServerConnection) -> None:
+        await ws.recv()  # Runner hello.
+        await ws.send(encode_frame(PingFrame(ts=1, interval_ms=100)))
+        assert json.loads(await ws.recv())["kind"] == "pong"
+        await ws.wait_closed()
+
+    async with websockets.serve(peer, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        with pytest.raises(ConnectionError, match="server application ping timeout"):
+            async with asyncio.timeout(budget(10)):
+                await _serve_tunnel_once(
+                    _noop_app,
+                    tunnel_url=f"ws://127.0.0.1:{port}/v1/runners/runner_fast/tunnel",
+                    server_url=f"http://127.0.0.1:{port}",
+                    runner_id="runner_fast",
+                    runner_version="0.1.0",
+                )
