@@ -4724,18 +4724,27 @@ class SqlAlchemyConversationStore(ConversationStore):
     def get_session_recoveries(self, conversation_ids: list[str]) -> dict[str, SessionRecovery]:
         if not conversation_ids:
             return {}
+        if (
+            getattr(self.get_session_recovery, "__func__", None)
+            is not SqlAlchemyConversationStore.get_session_recovery
+        ):
+            return super().get_session_recoveries(conversation_ids)
+        rows = []
         with self._conv_session("get_session_recoveries") as session:
-            rows = session.execute(
-                select(
-                    SqlConversationLabel.conversation_id,
-                    SqlConversationLabel.key,
-                    SqlConversationLabel.value,
-                ).where(
-                    SqlConversationLabel.workspace_id == current_workspace_id(),
-                    SqlConversationLabel.conversation_id.in_(conversation_ids),
-                    SqlConversationLabel.key.in_(_RECOVERY_LABEL_KEYS),
+            for chunk in batched(conversation_ids, 500 // len(_RECOVERY_LABEL_KEYS)):
+                rows.extend(
+                    session.execute(
+                        select(
+                            SqlConversationLabel.conversation_id,
+                            SqlConversationLabel.key,
+                            SqlConversationLabel.value,
+                        ).where(
+                            SqlConversationLabel.workspace_id == current_workspace_id(),
+                            SqlConversationLabel.conversation_id.in_(chunk),
+                            SqlConversationLabel.key.in_(_RECOVERY_LABEL_KEYS),
+                        )
+                    ).all()
                 )
-            ).all()
         grouped: dict[str, list[Any]] = {}
         for conversation_id, key, value in rows:
             grouped.setdefault(conversation_id, []).append((key, value))
