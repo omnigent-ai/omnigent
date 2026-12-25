@@ -7135,7 +7135,7 @@ async def _maybe_relaunch_managed_sandbox(
         already decided it; ``None`` decides it from *conv* and *request*.
     :param request_driven: Whether a client request started this wake, when a
         caller already decided it; ``None`` decides it from *request*. A wake no
-        request started leaves a host its provider reports running alone.
+        request started leaves a running sandbox alone while its host is live elsewhere.
     :param unattended: Whether no user is waiting on this wake, e.g. an
         automation run. Such a caller joins an in-flight launch but does not
         start one while the session's recent failures are backing off.
@@ -7202,7 +7202,7 @@ async def _maybe_relaunch_managed_sandbox(
                 app_state=app_state,
                 provider=host.sandbox_provider,
                 keyed_wake=keyed_wake,
-                # A wake no request started skips a sandbox its provider reports running.
+                # A wake no request started skips a running sandbox whose host is live elsewhere.
                 skip_if_running=not (
                     isinstance(request, Request) if request_driven is None else request_driven
                 ),
@@ -8189,8 +8189,8 @@ def _kick_managed_wake_impl(
         which the seeded launch status names.
     :param keyed_wake: Whether the woken host routes by its own id (see
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
-    :param skip_if_running: Whether the resume leaves a sandbox its provider reports
-        running alone (see :func:`resume_managed_host`), as for a wake no request started.
+    :param skip_if_running: Whether the resume leaves a running sandbox alone while its
+        host is live elsewhere (see :func:`resume_managed_host`), as for a wake no request started.
     """
     _logger.info(
         "Managed host %s (session %s) is dormant but resumable; waking in background",
@@ -8281,8 +8281,8 @@ async def _run_managed_wake(
         classifier, or ``None`` to leave it unstamped.
     :param keyed_wake: Whether the woken host routes by its own id (see
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
-    :param skip_if_running: Whether the resume leaves a sandbox its provider reports
-        running alone (see :func:`resume_managed_host`).
+    :param skip_if_running: Whether the resume leaves a running sandbox alone while its
+        host is live elsewhere (see :func:`resume_managed_host`).
     """
     from omnigent.onboarding.sandboxes.base import SandboxGoneError
     from omnigent.server.managed_hosts import (

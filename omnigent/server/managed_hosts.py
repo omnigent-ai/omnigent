@@ -5314,6 +5314,8 @@ def host_sandbox_is_running(
 # a resume still holding it; one idle Lock per host woken is negligible.
 # custom-lint: disable-next=workspace-scoped-cache -- host_id lock; collision only serializes
 _resume_locks: dict[str, asyncio.Lock] = {}
+# How often a wake that lost the resume claim checks whether the winner still holds it.
+_RESUME_LEASE_POLL_S = 0.5
 
 
 async def resume_managed_host(
@@ -5351,8 +5353,8 @@ async def resume_managed_host(
     host tunnel even though the cross-replica DB row is still fresh.
     Single-flight and idempotent: concurrent callers serialize on a per-host
     lock, then claim the host's resume lease, which other replicas share. A
-    caller that loses the claim returns without resuming; the winner re-checks
-    liveness under the lease, so only the first wakes the host.
+    caller that loses the claim doesn't resume: it waits until the winner
+    finishes or its lease expires, then returns, so only the first wakes the host.
 
     Unlike a launch, a failed wake does NOT tear the sandbox down — the volume
     + workspace are the user's and must survive for a retry.
@@ -5366,10 +5368,10 @@ async def resume_managed_host(
         recreates its Pod with ephemeral HOME. Existing clones are kept.
     :param force: Skip the DB-liveness no-op gate when the caller has local
         evidence that the tunnel is gone.
-    :param skip_if_running: Leave the host alone when its provider reports the
-        sandbox running, for a wake no request started: nothing then proves the
-        sandbox isn't live on another replica. An unknown status or a failed lookup
-        resumes as before.
+    :param skip_if_running: For a wake no request started, leave the host alone
+        when its provider reports the sandbox running and its row reads online: the
+        host is then live on another replica. Every other case resumes as before,
+        including a running sandbox whose host is online nowhere.
     :param on_stage: Progress observer forwarded to the launcher's
         ``start_host`` (via :func:`_start_sandbox_host`), so a wake reports the
         launch-pipeline ``"starting"`` stage to the caller's progress surface
@@ -5428,8 +5430,9 @@ async def resume_managed_host(
             return
         if not claimed:
             _logger.info(
-                "Managed host %s is already being resumed; not resuming it again", host_id
+                "Managed host %s is already being resumed; waiting for that resume", host_id
             )
+            await _wait_out_resume_lease(host_store, host_id)
             return
         async with _held_lifecycle_lease(
             host_store, host_id, lease_token, lease=MANAGED_RESUME_LEASE
@@ -5437,9 +5440,17 @@ async def resume_managed_host(
             # Another replica may have woken the host before this claim.
             if not force and await asyncio.to_thread(host_store.is_online, host_id):
                 return
-            if skip_if_running and await _provider_reports_running(
-                launcher, host_id, host.sandbox_id
+            # The row is read only once the provider reports the sandbox running.
+            if (
+                skip_if_running
+                and await _provider_reports_running(launcher, host_id, host.sandbox_id)
+                and await asyncio.to_thread(host_store.is_online, host_id)
             ):
+                _logger.info(
+                    "Not resuming managed host %s without a request: its sandbox is running "
+                    "and the host is live on another replica",
+                    host_id,
+                )
                 return
             set_session_id = getattr(launcher, "set_session_id", None)
             if set_session_id is not None and session_id is not None:
@@ -5526,13 +5537,28 @@ async def _provider_reports_running(
     except Exception:
         _logger.debug("Sandbox status lookup failed for host %s", host_id, exc_info=True)
         return False
-    if running is not True:
-        return False
-    _logger.info(
-        "Not resuming managed host %s without a request: its provider reports it running",
-        host_id,
-    )
-    return True
+    return running is True
+
+
+async def _wait_out_resume_lease(host_store: HostStore, host_id: str) -> None:
+    """Wait while another replica holds the host's resume lease.
+
+    The winner renews its lease while it resumes, so a dead winner's lease expires and
+    ends the wait.
+    """
+    while True:
+        try:
+            if (
+                await asyncio.to_thread(
+                    host_store.managed_recovery_result, host_id, lease=MANAGED_RESUME_LEASE
+                )
+                is not None
+            ):
+                return
+        except ValueError:
+            # The resume finished or its lease expired, or the host is gone.
+            return
+        await asyncio.sleep(_RESUME_LEASE_POLL_S)
 
 
 async def _resume_preserving_host(
