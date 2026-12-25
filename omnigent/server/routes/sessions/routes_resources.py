@@ -65,7 +65,6 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     CAP_REQUEST_BODY_CHUNKS,
 )
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
-from omnigent.server import activity_reporting
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -75,6 +74,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.activity_logging import ActivityLog, activity_log
 from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import (
     LEVEL_COMMENT,
@@ -2954,11 +2954,13 @@ def register_resources_routes(
         :param file: The uploaded file (multipart form data).
         :returns: The session file resource object.
         """
-        with activity_reporting.activity_report(
+        with activity_log(
             "file.uploaded", session_id=session_id, http_status=201, request=request
-        ) as report:
-            report.result = await _store_session_file(request, session_id, file, report=report)
-        return report.result
+        ) as activity:
+            activity.result = await _store_session_file(
+                request, session_id, file, activity=activity
+            )
+        return activity.result
 
     async def _store_session_file(
         request: Request,
@@ -2966,7 +2968,7 @@ def register_resources_routes(
         file: UploadFile,
         *,
         initial_input: bool = False,
-        report: activity_reporting.ActivityReport | None = None,
+        activity: ActivityLog | None = None,
     ) -> dict[str, Any]:
         conv = await _validate_session(session_id, request, LEVEL_EDIT)
         if file_store is None or artifact_store is None:
@@ -3149,8 +3151,8 @@ def register_resources_routes(
                 )
                 return resource
 
-            if report is not None:
-                report.attributes.update(size=len(content), content_type=content_type)
+            if activity is not None:
+                activity.attributes.update(size=len(content), content_type=content_type)
             # Joined as one unit so cancellation can't separate a stored file from
             # its resource event or release the quota lock before both are written.
             return await await_joined(_store_and_announce(file_store, artifact_store))
@@ -4591,15 +4593,15 @@ def register_resources_routes(
             f"/v1/sessions/{session_id}/resources/environments"
             f"/{_runner_environment_segment(environment_id)}/shell"
         )
-        with activity_reporting.activity_report(
+        with activity_log(
             "shell.run",
             session_id=session_id,
             http_status=200,
             request=request,
             body=body,
             environment_id=environment_id,
-        ) as report:
-            report.result = await _proxy_fs_response(
+        ) as activity:
+            activity.result = await _proxy_fs_response(
                 session_id,
                 "POST",
                 path,
@@ -4609,7 +4611,7 @@ def register_resources_routes(
                 environment_id=environment_id,
                 publish_invalidation=False,
             )
-        return report.result
+        return activity.result
 
     # ── Pull requests (stored on the server) ──────────────────────
     # The server owns which PRs belong to a session. The runner or host fetches

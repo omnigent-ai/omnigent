@@ -869,7 +869,7 @@ async def test_saved_input_survives_service_recreation_and_dispatches_once(
         await runner.aclose()
 
 
-async def test_a_delivered_saved_input_reports_no_http_status(
+async def test_a_delivered_saved_input_logs_no_http_status(
     startup_env: _Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The server delivers a saved first message itself, with no HTTP response of its own.
@@ -1327,16 +1327,20 @@ async def test_multipart_input_keeps_attachment_in_session_namespace(
     assert blocks[0]["type"] == "input_file" and blocks[0]["filename"] == "context.txt"
     stored = SqlAlchemyFileStore(db_uri).get(blocks[0]["file_id"], session_id=session_id)
     assert stored is not None and stored.session_id == session_id
-    # A JSON create reports itself even once its request was cancelled, as it finishes
-    # unattended; a multipart create with an agent upload reports nothing then. The
+    # A JSON create logs itself even once its request was cancelled, as it finishes
+    # unattended; a multipart create with an agent upload logs nothing then. The
     # initial file isn't an upload of its own.
     created = observer.named("session.created")
     if cancelled and bundled:
         assert created == []
     else:
-        [report] = created
-        assert (report.session_id, report.http_status, report.error) == (session_id, 201, None)
-        assert report.attributes.get("bundled", False) is bundled
+        [activity] = created
+        assert (activity.session_id, activity.http_status, activity.error) == (
+            session_id,
+            201,
+            None,
+        )
+        assert activity.attributes.get("bundled", False) is bundled
     assert observer.named("file.uploaded") == []
     downloaded = await env.client.get(
         f"/v1/sessions/{session_id}/resources/files/{stored.id}/content"

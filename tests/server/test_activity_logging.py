@@ -1,4 +1,4 @@
-"""The server activity observer: installation and the report scope."""
+"""The server activity observer: installation and the ``activity_log`` scope."""
 
 from __future__ import annotations
 
@@ -12,11 +12,11 @@ from fastapi import FastAPI, HTTPException
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server import activity_reporting
-from omnigent.server.activity_reporting import (
-    ActivityReport,
-    activity_report,
-    report_activity,
+from omnigent.server.activity_logging import (
+    ActivityLog,
+    activity_log,
+    install_server_activity_observer,
+    log_activity,
 )
 from omnigent.server.app import create_app
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -35,7 +35,7 @@ class _RaisingHandle(RecordingObserver):
         super().__init__()
         self.exc = exc
 
-    def handle(self, report: ActivityReport) -> None:
+    def handle(self, activity: ActivityLog) -> None:
         raise self.exc
 
 
@@ -54,13 +54,13 @@ def _app(db_uri: str, tmp_path: Path, **kwargs: Any) -> FastAPI:
 # -- installation -----------------------------------------------------------------
 
 
-def test_an_installed_observer_receives_reports_until_none_is_installed() -> None:
+def test_an_installed_observer_receives_logs_until_none_is_installed() -> None:
     observer = observe_activity()
-    report_activity("comment.created", session_id="conv_a")
-    # With None installed, nothing is reported.
-    activity_reporting.install_server_activity_observer(None)
-    report_activity("comment.created", session_id="conv_b")
-    assert [r.session_id for r in observer.reports] == ["conv_a"]
+    log_activity("comment.created", session_id="conv_a")
+    # With None installed, nothing is logged.
+    install_server_activity_observer(None)
+    log_activity("comment.created", session_id="conv_b")
+    assert [r.session_id for r in observer.logs] == ["conv_a"]
 
 
 def test_create_app_installs_the_observer_it_is_passed_until_the_next_create_app(
@@ -68,11 +68,11 @@ def test_create_app_installs_the_observer_it_is_passed_until_the_next_create_app
 ) -> None:
     observer = RecordingObserver()
     _app(db_uri, tmp_path / "first", activity_observer=observer)
-    report_activity("comment.created", session_id="first")
+    log_activity("comment.created", session_id="first")
     # A later app passed no observer, so it removes this one.
     _app(db_uri, tmp_path / "second")
-    report_activity("comment.created", session_id="second")
-    assert [r.session_id for r in observer.reports] == ["first"]
+    log_activity("comment.created", session_id="second")
+    assert [r.session_id for r in observer.logs] == ["first"]
 
 
 async def test_the_lifespan_keeps_the_observer_create_app_installed(
@@ -81,35 +81,35 @@ async def test_the_lifespan_keeps_the_observer_create_app_installed(
     observer = RecordingObserver()
     app = _app(db_uri, tmp_path, activity_observer=observer)
     async with app.router.lifespan_context(app):
-        report_activity("comment.created", session_id="during")
-    report_activity("comment.created", session_id="after")
-    assert [r.session_id for r in observer.reports] == ["during", "after"]
+        log_activity("comment.created", session_id="during")
+    log_activity("comment.created", session_id="after")
+    assert [r.session_id for r in observer.logs] == ["during", "after"]
 
 
-# -- the report scope -------------------------------------------------------------
+# -- the activity_log scope -------------------------------------------------------
 
 
-def test_a_scope_reports_what_its_block_filled_in_once_it_ends() -> None:
+def test_a_scope_logs_what_its_block_filled_in_once_it_ends() -> None:
     observer = observe_activity()
     body = object()
-    with activity_report("session.forked", http_status=201, body=body, joined=False) as report:
-        assert observer.reports == []
-        report.session_id = "conv_1"
-        report.result = "the fork"
-        report.attributes["reason"] = "x"
-    # An operation with nothing left to run reports at the call.
-    report_activity("session.status", session_id="conv_2", status="idle", response_id=None)
-    [reported, at_once] = observer.reports
-    assert reported is report
-    assert (reported.name, reported.session_id, reported.http_status) == (
+    with activity_log("session.forked", http_status=201, body=body, joined=False) as activity:
+        assert observer.logs == []
+        activity.session_id = "conv_1"
+        activity.result = "the fork"
+        activity.attributes["reason"] = "x"
+    # An operation with nothing left to run logs at the call.
+    log_activity("session.status", session_id="conv_2", status="idle", response_id=None)
+    [logged, at_once] = observer.logs
+    assert logged is activity
+    assert (logged.name, logged.session_id, logged.http_status) == (
         "session.forked",
         "conv_1",
         201,
     )
-    assert reported.body is body
-    assert reported.result == "the fork"
-    assert reported.error is None
-    assert reported.attributes == {"joined": False, "reason": "x"}
+    assert logged.body is body
+    assert logged.result == "the fork"
+    assert logged.error is None
+    assert logged.attributes == {"joined": False, "reason": "x"}
     assert (at_once.name, at_once.session_id) == ("session.status", "conv_2")
     assert at_once.attributes == {"status": "idle", "response_id": None}
 
@@ -122,25 +122,25 @@ def test_a_scope_reports_what_its_block_filled_in_once_it_ends() -> None:
         (RuntimeError("boom"), None),
     ],
 )
-def test_a_scope_reports_a_failure_with_the_status_its_error_carries(
+def test_a_scope_logs_a_failure_with_the_status_its_error_carries(
     exc: Exception, status: int | None
 ) -> None:
     observer = observe_activity()
-    with pytest.raises(type(exc)), activity_report("shell.run", http_status=200) as report:
-        report.attributes["environment_id"] = "env_1"
+    with pytest.raises(type(exc)), activity_log("shell.run", http_status=200) as activity:
+        activity.attributes["environment_id"] = "env_1"
         raise exc
-    [reported] = observer.reports
-    assert reported.error is exc
-    assert reported.http_status == status
-    # What the block set before it failed stays on the report.
-    assert reported.attributes == {"environment_id": "env_1"}
+    [logged] = observer.logs
+    assert logged.error is exc
+    assert logged.http_status == status
+    # What the block set before it failed stays on the log.
+    assert logged.attributes == {"environment_id": "env_1"}
 
 
-async def test_a_cancelled_scope_reports_nothing() -> None:
+async def test_a_cancelled_scope_logs_nothing() -> None:
     observer = observe_activity()
 
     async def run() -> None:
-        with activity_report("session.created"):
+        with activity_log("session.created"):
             await asyncio.Event().wait()
 
     task = asyncio.create_task(run())
@@ -148,7 +148,7 @@ async def test_a_cancelled_scope_reports_nothing() -> None:
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert observer.reports == []
+    assert observer.logs == []
 
 
 # -- guarantees -------------------------------------------------------------------
@@ -157,12 +157,12 @@ async def test_a_cancelled_scope_reports_nothing() -> None:
 def test_an_observer_exception_is_logged_and_never_raised(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    activity_reporting.install_server_activity_observer(_RaisingHandle(RuntimeError("boom")))
-    with caplog.at_level(logging.WARNING, logger=activity_reporting.__name__):
-        with activity_report("comment.created") as report:
-            report.result = "kept"
+    install_server_activity_observer(_RaisingHandle(RuntimeError("boom")))
+    with caplog.at_level(logging.WARNING, logger="omnigent.server.activity_logging"):
+        with activity_log("comment.created") as activity:
+            activity.result = "kept"
         with pytest.raises(ValueError, match="the operation's own"):
-            with activity_report("comment.created"):
+            with activity_log("comment.created"):
                 raise ValueError("the operation's own")
     assert [r.getMessage() for r in caplog.records] == [
         "server activity observer failed on comment.created",
@@ -171,6 +171,6 @@ def test_an_observer_exception_is_logged_and_never_raised(
 
 
 def test_a_base_exception_from_handle_propagates() -> None:
-    activity_reporting.install_server_activity_observer(_RaisingHandle(_Stop()))
+    install_server_activity_observer(_RaisingHandle(_Stop()))
     with pytest.raises(_Stop):
-        report_activity("comment.created")
+        log_activity("comment.created")

@@ -106,7 +106,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
-from omnigent.server.activity_reporting import ActivityReport, activity_report, report_activity
+from omnigent.server.activity_logging import ActivityLog, activity_log, log_activity
 from omnigent.server.agent_session_scope import (
     agent_scope_enabled,
     require_session_events,
@@ -1648,9 +1648,9 @@ def register_events_routes(
                         ],
                         conversation_store,
                     )
-                    # Each item reports once the run is stored; a run that fails reports none.
+                    # Each item logs once the run is stored; a run that fails logs none.
                     for event in events:
-                        report_activity(
+                        log_activity(
                             "session.input",
                             session_id=session_id,
                             http_status=http_status,
@@ -1856,19 +1856,19 @@ def register_events_routes(
         http_status: int | None = None,
         **options: Any,
     ) -> dict[str, bool | str]:
-        """Submit a session event as :func:`_submit_event` does, and report it.
+        """Submit a session event as :func:`_submit_event` does, and log it.
 
         :param http_status: The status the events route answers with; ``None`` for an
             event the server submits itself or its runner sends.
         """
-        with activity_report(
+        with activity_log(
             "session.input",
             session_id=session_id,
             http_status=http_status,
             request=request,
             body=body,
-        ) as report:
-            return await _submit_event(request, session_id, body, report=report, **options)
+        ) as activity:
+            return await _submit_event(request, session_id, body, activity=activity, **options)
 
     async def _submit_event(
         request: Request | _RunnerEventContext | StartupInputContext,
@@ -1883,7 +1883,7 @@ def register_events_routes(
         require_confirmed_stop: bool = False,
         interrupt_target: Conversation | None = None,
         before_stop: Callable[[], Awaitable[None]] | None = None,
-        report: ActivityReport,
+        activity: ActivityLog,
     ) -> dict[str, bool | str]:
         """
         Submit a session event (input message, tool output,
@@ -2363,7 +2363,7 @@ def register_events_routes(
                     conv, agent_store=agent_store, agent_cache=agent_cache
                 ),
             )
-        report.conversation = conv
+        activity.conversation = conv
         if (
             body.type == "message"
             and _has_attachment_block(body.data.get("content"))
@@ -2747,11 +2747,11 @@ def register_events_routes(
                 # /events so postEvent doesn't throw on an unexpected
                 # response body. queued=False signals the event was
                 # handled synchronously (denied, not queued for a turn).
-                report.attributes.update(
+                activity.attributes.update(
                     outcome="denied", policy_verdict=_input_verdict.get("verdict")
                 )
                 return {"queued": False, "denied": True, "reason": reason}
-            report.attributes["policy_verdict"] = "allow"
+            activity.attributes["policy_verdict"] = "allow"
             start_fire_stage("input_validation", session_id=session_id)
         elif body.type == _SLASH_COMMAND_TYPE and conv.agent_id is not None:
             start_fire_stage("input_policy", session_id=session_id)
@@ -2781,11 +2781,11 @@ def register_events_routes(
                 # leading running is not).
                 _publish_input_deny_terminal(session_id, conv, reason)
                 _publish_status(session_id, "idle")
-                report.attributes.update(
+                activity.attributes.update(
                     outcome="denied", policy_verdict=_input_verdict.get("verdict")
                 )
                 return {"queued": False, "denied": True, "reason": reason}
-            report.attributes["policy_verdict"] = "allow"
+            activity.attributes["policy_verdict"] = "allow"
             start_fire_stage("input_validation", session_id=session_id)
         elif (
             body.type == "message"
@@ -3009,7 +3009,7 @@ def register_events_routes(
         if stop_codex_side_chat and is_session_closed(
             conv.labels, conv.title, conversation_id=conv.id
         ):
-            report.attributes["outcome"] = "accepted"
+            activity.attributes["outcome"] = "accepted"
             return {"queued": False}
         if body.type == _INTERRUPT_TYPE or stop_codex_side_chat:
             target_session_id = session_id
@@ -3040,7 +3040,7 @@ def register_events_routes(
                             session_id,
                             {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE},
                         )
-                    report.attributes["outcome"] = "accepted"
+                    activity.attributes["outcome"] = "accepted"
                     return {"queued": False}
                 if (
                     not isinstance(response_id, str)
@@ -3148,7 +3148,7 @@ def register_events_routes(
                     session_id,
                     {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE},
                 )
-            report.attributes["outcome"] = "accepted"
+            activity.attributes["outcome"] = "accepted"
             return {"queued": False}
         if body.type == _STOP_SESSION_TYPE:
             control_runner = await _get_runner_client(
@@ -3371,7 +3371,7 @@ def register_events_routes(
                 )
             except Exception:
                 pass
-            report.attributes["outcome"] = "accepted"
+            activity.attributes["outcome"] = "accepted"
             return {"queued": False}
         if body.type == _APPROVAL_TYPE:
             # Deliver the verdict through the shared resolver: it
@@ -3393,7 +3393,7 @@ def register_events_routes(
             await _apply_pending_policy_ask_writes(
                 session_id, conv, conversation_store, agent_store, body.data
             )
-            report.attributes["outcome"] = "accepted"
+            activity.attributes["outcome"] = "accepted"
             return {"queued": False}
         if body.type == _MCP_ELICITATION_TYPE:
             # The runner's inline MCP elicitation callback fires when
@@ -4015,10 +4015,10 @@ def register_events_routes(
                 background_tasks=bg_tasks,
                 blocked_on=blocked_on,
             )
-            # The event's data isn't checked for these, so another type is reported as None.
+            # The event's data isn't checked for these, so another type is logged as None.
             sent_outcome = data.get("turn_outcome")
             sent_completed = data.get("turn_completed")
-            report_activity(
+            log_activity(
                 "session.status",
                 session_id=session_id,
                 conversation=conv,
@@ -4609,7 +4609,7 @@ def register_events_routes(
                     created_by=created_by,
                     host_error_code=refusal_code,
                 )
-                report.attributes["outcome"] = "persisted_as_failure"
+                activity.attributes["outcome"] = "persisted_as_failure"
                 return _rejected_reply(item_id, str(exc))
             if runner_client is not None:
                 # The source's runner has never initialized this side chat.
@@ -4806,7 +4806,7 @@ def register_events_routes(
                             created_by=created_by,
                             host_error_code=host_error_code,
                         )
-                        report.attributes["outcome"] = "persisted_as_failure"
+                        activity.attributes["outcome"] = "persisted_as_failure"
                         return _rejected_reply(
                             item_id, _host_launch_failure_message(host_error, host_error_code)
                         )
@@ -4986,7 +4986,7 @@ def register_events_routes(
                     runner_router,
                     created_by=created_by,
                 )
-                report.attributes["outcome"] = "persisted_as_failure"
+                activity.attributes["outcome"] = "persisted_as_failure"
                 return _rejected_reply(item_id, offline_error.message)
             # Raise so the Omnigent server doesn't persist an item the
             # harness will never see. Other event paths (interrupt,
@@ -5321,7 +5321,7 @@ def register_events_routes(
             )
             if pending_background_title is not None:
                 pending_background_title.schedule(expected_seed_title=conv.title)
-            report.attributes["outcome"] = "accepted"
+            activity.attributes["outcome"] = "accepted"
             return {"queued": True, "item_id": item_id}
         if forwarding_cap is not None:
             if startup is None:
@@ -5405,7 +5405,7 @@ def register_events_routes(
         # stability) and relies on stableKey + FIFO instead.
         if dispatch.pending_id is not None:
             response["pending_id"] = dispatch.pending_id
-        report.attributes["outcome"] = "accepted" if dispatch.rejected is None else "rejected"
+        activity.attributes["outcome"] = "accepted" if dispatch.rejected is None else "rejected"
         if dispatch.rejected is not None:
             assert dispatch.item_id is not None  # the consumed message
             return {**response, **_rejected_reply(dispatch.item_id, dispatch.rejected)}

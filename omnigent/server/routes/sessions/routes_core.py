@@ -114,7 +114,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
-from omnigent.server.activity_reporting import ActivityReport, activity_report
+from omnigent.server.activity_logging import ActivityLog, activity_log
 from omnigent.server.agent_session_scope import (
     agent_scope_enabled,
     require_session_scope,
@@ -2231,10 +2231,10 @@ def register_core_routes(
         # the request ends, before an outliving create can finish reading them.
         form = await request.form(max_files=21) if content_type == "multipart/form-data" else None
         if form is not None and (form.get("bundle") is not None or "initial_files" not in form):
-            with activity_report(
+            with activity_log(
                 "session.created", http_status=201, request=request, bundled=True
-            ) as report:
-                result = await _create_bundled_session_from_multipart(request, user_id, report)
+            ) as activity:
+                result = await _create_bundled_session_from_multipart(request, user_id, activity)
             # Surface the freshly-minted session id (the request path has no
             # {session_id} on create); the middleware promotes a bag session_id
             # to the audit row's session_id column.
@@ -2527,16 +2527,16 @@ def register_core_routes(
         role_start = options.get("role_session") is not None
         created = False
         try:
-            with activity_report(
+            with activity_log(
                 "session.created",
                 http_status=None if role_start else 201,
                 request=None if role_start else request,
                 body=body,
-            ) as report:
+            ) as activity:
                 resp = await _create_validated_session_inner(
-                    request, user_id, body, report=report, **options
+                    request, user_id, body, activity=activity, **options
                 )
-                report.session_id, report.result = resp.id, resp
+                activity.session_id, activity.result = resp.id, resp
             created = True
             return resp
         finally:
@@ -2558,7 +2558,7 @@ def register_core_routes(
         propagate_identity_race: bool = False,
         level_cap: int | None = None,
         role_session: RoleSessionRequest | None = None,
-        report: ActivityReport,
+        activity: ActivityLog,
     ) -> SessionResponse:
         """Store, grant, and launch a session from a validated JSON create *body*.
 
@@ -2572,7 +2572,7 @@ def register_core_routes(
             project identity's session for.
         :param level_cap: The most the session may ever do in its project, set only by
             the server.
-        :param report: Gets the session once it stands, until a failure undoes it.
+        :param activity: Gets the session once it stands, until a failure undoes it.
         """
         creation_metadata(parent_session_id=body.parent_session_id, host_type=body.host_type)
         user_authored = (
@@ -2788,7 +2788,7 @@ def register_core_routes(
                     resp.labels.pop(PROJECT_IDENTITY_PENDING_LABEL_KEY, None)
             # Stored and seeded: a failure from here leaves the session, unless it's a
             # role start's.
-            report.session_id, report.result, report.conversation = resp.id, resp, conv
+            activity.session_id, activity.result, activity.conversation = resp.id, resp, conv
             # Managed host: schedule a BACKGROUND sandbox provision bound
             # to this session and return immediately — provisioning takes
             # tens of seconds and must not block the create POST. The
@@ -2823,7 +2823,7 @@ def register_core_routes(
             except (Exception, asyncio.CancelledError):
                 if role_session is not None:
                     await _finish_undo(unreturned)
-                    report.session_id = report.result = report.conversation = None
+                    activity.session_id = activity.result = activity.conversation = None
                 raise
             finally:
                 # Announce after managed labels are written. Public creates keep their
@@ -2833,7 +2833,7 @@ def register_core_routes(
                     session_triggers.notify("session.created", resp.id, occurrence="created")
 
         except IdentitySessionTaken as taken:
-            report.attributes["joined"] = True
+            activity.attributes["joined"] = True
             await _accept_initial_input(
                 request,
                 taken.winner_id,
@@ -2932,7 +2932,7 @@ def register_core_routes(
             if role_session is not None:
                 # Undo failed internal creates before a retry can make another session.
                 await _finish_undo(unreturned)
-                report.session_id = report.result = report.conversation = None
+                activity.session_id = activity.result = activity.conversation = None
             raise
 
     async def create_session_for_person(
@@ -2983,7 +2983,7 @@ def register_core_routes(
     async def _create_bundled_session_from_multipart(
         request: Request,
         user_id: str | None,
-        report: ActivityReport,
+        activity: ActivityLog,
     ) -> CreatedSessionResponse:
         """
         Handle multipart ``POST /v1/sessions`` with inline agent upload.
@@ -2994,7 +2994,7 @@ def register_core_routes(
             ``"alice@example.com"``. Used to authorize
             ``metadata.parent_session_id`` and enforce
             runner ownership on parent inheritance.
-        :param report: Gets the session once it stands.
+        :param activity: Gets the session once it stands.
         :returns: :class:`CreatedSessionResponse` with the new
             session id.
         :raises HTTPException: 422 when a required multipart part is
@@ -3443,7 +3443,7 @@ def register_core_routes(
                     user_id,
                     user_authored=True,
                 )
-            report.session_id, report.result = result.session_id, result
+            activity.session_id, activity.result = result.session_id, result
             _announce_session_added(user_id, result.session_id)
             session_triggers.notify("session.created", result.session_id, occurrence="created")
             # Managed bundle create: provision a sandbox host for the
@@ -4971,26 +4971,26 @@ def register_core_routes(
         :raises OmnigentError: 400 if the runner is not
             registered; 404 if no session exists.
         """
-        with activity_report(
+        with activity_log(
             "session.updated",
             session_id=session_id,
             http_status=200,
             request=request,
             body=body,
-        ) as report:
+        ) as activity:
             # A live effort/model change must read the settings its predecessor confirmed
             # or restored; otherwise a refusal can restore a value Codex never applied.
             if not body.silent and {"reasoning_effort", "model_override"} & body.model_fields_set:
                 live_change = _live_settings_change(session_id)
                 async with live_change.lock:
-                    report.result = await _update_session(
-                        request, session_id, body, include_usage, live_change, report=report
+                    activity.result = await _update_session(
+                        request, session_id, body, include_usage, live_change, activity=activity
                     )
             else:
-                report.result = await _update_session(
-                    request, session_id, body, include_usage, report=report
+                activity.result = await _update_session(
+                    request, session_id, body, include_usage, activity=activity
                 )
-        return report.result
+        return activity.result
 
     async def _set_session_archived(
         request: Request,
@@ -5100,7 +5100,7 @@ def register_core_routes(
         *,
         suppress_recovery_turn: bool = False,
         acting_user_id: str | None = None,
-        report: ActivityReport | None = None,
+        activity: ActivityLog | None = None,
     ) -> SessionResponse:
         """Apply the PATCH that :func:`update_session` documents."""
         began = live_change.position() if live_change is not None else 0
@@ -6249,10 +6249,10 @@ def register_core_routes(
                     updated.model_override,
                     conversation_store,
                 )
-        if report is not None and (model_override is not None or clear_model):
+        if activity is not None and (model_override is not None or clear_model):
             # The model change stands. ``conv`` is the session as it was before.
-            report.conversation = conv
-            report.attributes.update(
+            activity.conversation = conv
+            activity.attributes.update(
                 model=None if clear_model else updated.model_override,
                 clear_model=clear_model,
                 deferred=defer_side_settings,
@@ -6565,15 +6565,15 @@ def register_core_routes(
             source's agent was removed or a required bundle copy finds
             its source missing.
         """
-        with activity_report(
+        with activity_log(
             "session.forked",
             http_status=201,
             request=request,
             body=body,
-        ) as report:
+        ) as activity:
             fork = await _fork_session(request, source_id, body)
             assert fork is not None
-            report.session_id, report.result = fork.id, fork
+            activity.session_id, activity.result = fork.id, fork
         return fork
 
     async def _fork_session(
@@ -8413,16 +8413,16 @@ def register_core_routes(
             claimed = False
             try:
                 # A role restart has no response of its own.
-                with activity_report(
+                with activity_log(
                     "session.continued", request=request, reason="role_restart"
-                ) as report:
+                ) as activity:
                     if not await claim():
                         raise OmnigentError(
                             "The role session changed; retry", code=ErrorCode.CONFLICT
                         )
                     claimed = True
                     source = await revalidate()
-                    report.conversation = source
+                    activity.conversation = source
                     model_override, source_agent = await resolve_launch(source)
 
                     async def stop_and_revalidate() -> None:
@@ -8445,7 +8445,7 @@ def register_core_routes(
                         model_override=model_override,
                         source_agent=source_agent,
                     )
-                    report.session_id = fork_id
+                    activity.session_id = fork_id
                     try:
                         archived = await archive_session_for_person(request, user_id, source.id)
                     except Exception:
@@ -8524,13 +8524,13 @@ def register_core_routes(
             running turn; 403/404 when the caller does not own the session;
             503 when neither its runner nor its host can take the fork.
         """
-        with activity_report(
+        with activity_log(
             "session.continued",
             http_status=200,
             request=request,
             body=body,
             reason="rewind",
-        ) as report:
+        ) as activity:
             user_id = _get_user_id(request, auth_provider)
             access = await _require_access_and_level(
                 user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
@@ -8540,7 +8540,7 @@ def register_core_routes(
             )
             if conv is None:
                 raise _session_not_found()
-            report.conversation = conv
+            activity.conversation = conv
             harness = await asyncio.to_thread(
                 _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
             )
@@ -8566,7 +8566,7 @@ def register_core_routes(
                 reason="rewind",
                 copied_files=copied_files,
             )
-            report.session_id = new_session_id
+            activity.session_id = new_session_id
             # The rewound session already exists, so a failed lookup costs only
             # the attachments the composer would have restored.
             try:
@@ -8583,7 +8583,7 @@ def register_core_routes(
                     extra={"session_id": conv.id},
                 )
                 attachments = []
-            report.result = SessionRewindResponse(
+            activity.result = SessionRewindResponse(
                 session_id=new_session_id,
                 prompt="\n".join(
                     part["text"]
@@ -8596,7 +8596,7 @@ def register_core_routes(
                     part.get("type") in ("input_file", "input_image") for part in prompt.content
                 ),
             )
-        return report.result
+        return activity.result
 
     def _user_prompt_in_history(session_id: str, prompt: str) -> bool:
         """

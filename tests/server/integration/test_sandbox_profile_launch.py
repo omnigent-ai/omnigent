@@ -1703,8 +1703,8 @@ async def test_scheduler_profile_database_failure_preserves_owned_session(
     visible = await env.client.get(f"/v1/sessions/{session_id}")
     assert visible.status_code == 200, visible.text
     assert env.recording.allocations == []
-    # The request failed, but the create stands, so it's reported with its session.
-    (created,) = observer.reports
+    # The request failed, but the create stands, so it's logged with its session.
+    (created,) = observer.logs
     assert created.name == "session.created"
     assert created.attributes.get("bundled", False) is (transport != "json")
     assert (created.session_id, created.http_status, created.error) == (session_id, None, fault)

@@ -91,15 +91,15 @@ _RUNNER_NOT_AVAILABLE = (
 
 
 def _assert_persisted_as_failure(observer: RecordingObserver, session_id: str) -> None:
-    """Check the send's one report is its input, consumed as a failed turn."""
-    (reported,) = observer.reports
-    assert (reported.name, reported.session_id, reported.http_status) == (
+    """Check the send's one log is its input, consumed as a failed turn."""
+    (logged,) = observer.logs
+    assert (logged.name, logged.session_id, logged.http_status) == (
         "session.input",
         session_id,
         202,
     )
-    assert reported.attributes == {"outcome": "persisted_as_failure", "policy_verdict": "allow"}
-    assert reported.body.type == "message"
+    assert logged.attributes == {"outcome": "persisted_as_failure", "policy_verdict": "allow"}
+    assert logged.body.type == "message"
 
 
 def _host_offline_message() -> str:

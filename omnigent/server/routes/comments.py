@@ -18,7 +18,7 @@ from omnigent.entities import Comment
 from omnigent.entities.comment import PullRequestCommentAnchor
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
-from omnigent.server import activity_reporting
+from omnigent.server.activity_logging import activity_log
 from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import (
     _require_persisted_session_id,
@@ -266,13 +266,13 @@ def create_comments_router(
         :returns: The created comment as a serialized dict.
         :raises OmnigentError: 401/403/404 if the user lacks comment permission.
         """
-        with activity_reporting.activity_report(
+        with activity_log(
             "comment.created",
             session_id=session_id,
             http_status=200,
             request=request,
             body=body,
-        ) as report:
+        ) as activity:
             user_id = get_user_id(request, auth_provider)
             await _require_session_access(user_id, session_id, LEVEL_COMMENT)
             # Store writes run in a worker thread so a slow database doesn't stall the
@@ -293,7 +293,7 @@ def create_comments_router(
                 # client's Edit/Delete affordances key off ``created_by is None``.
                 created_by=attribution_user(user_id),
             )
-            report.result = comment
+            activity.result = comment
             session_triggers.notify("comment.created", session_id, occurrence=comment.id)
             return asdict(comment)
 

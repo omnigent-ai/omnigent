@@ -178,7 +178,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
-from omnigent.server.activity_reporting import report_activity
+from omnigent.server.activity_logging import log_activity
 from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -13313,7 +13313,7 @@ async def _relay_runner_stream_once(
                         ):
                             _session_response_opener_cache.pop(session_id, None)
                         conversation_events.response_id = None
-                        report_activity(
+                        log_activity(
                             "session.turn_ended",
                             session_id=session_id,
                             body=event,

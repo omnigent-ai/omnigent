@@ -1,8 +1,8 @@
-"""Activity reports from the server's routes, with a row for each place that reports.
+"""Activity logs from the server's routes, with a row for each place that logs.
 
-Each operation reports once it ends, to the observer an embedding application
+Each operation logs once it ends, to the observer an embedding application
 passes, with the session it concerns, the status the route answers with and the
-decisions it made. A refused or failed operation reports the error it raised.
+decisions it made. A refused or failed operation logs the error it raised.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.policies.registry import load_registry
 from omnigent.runtime import get_runner_client, pending_elicitations, set_runner_client
-from omnigent.server.activity_reporting import ActivityReport
+from omnigent.server.activity_logging import ActivityLog
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from omnigent.server.managed_hosts import parse_sandbox_config
@@ -93,29 +93,29 @@ _SHELL_RESULT = {
 }
 
 # Drives one operation on an app, its client and their database; returns the observer
-# that saw it and the session the operation's report must name.
+# that saw it and the session the operation's log must name.
 _Run = Callable[[FastAPI, httpx.AsyncClient, str], Awaitable[tuple[RecordingObserver, str | None]]]
 
 
-def _reported(
+def _logged(
     observer: RecordingObserver,
     name: str,
     session_id: str | None,
     status: int | None,
     attributes: dict[str, Any],
-) -> ActivityReport:
-    """Check *observer* saw one *name* report as given, and return it.
+) -> ActivityLog:
+    """Check *observer* saw one *name* log as given, and return it.
 
-    A report with an error status must carry the error it reports.
+    A log with an error status must carry the error it logs.
     """
-    (report,) = observer.named(name)
-    assert (report.session_id, report.http_status, report.attributes) == (
+    (activity,) = observer.named(name)
+    assert (activity.session_id, activity.http_status, activity.attributes) == (
         session_id,
         status,
         attributes,
     )
-    assert (report.error is not None) is (status is not None and status >= 400), report.error
-    return report
+    assert (activity.error is not None) is (status is not None and status >= 400), activity.error
+    return activity
 
 
 def _message() -> dict[str, Any]:
@@ -322,7 +322,7 @@ async def _control(
     session_id = await _session(client)
     observer = observe_activity()
     event = {"type": event_type, "data": {}}
-    # A batch's entry reports the status the route answers with, as a single event does.
+    # A batch's entry logs the status the route answers with, as a single event does.
     await _post(client, session_id, [event] if batched else event)
     return observer, session_id
 
@@ -341,12 +341,12 @@ async def _transcript_items_in_a_batch(
         "type": "external_conversation_item",
         "data": {"item_type": "message", "item_data": item_data, "response_id": "resp_1"},
     }
-    # A run of transcript items is stored in one call, and each reports once the run is stored.
+    # A run of transcript items is stored in one call, and each logs once the run is stored.
     response = await _post(client, session_id, [item])
     assert response.status_code == 202, response.text
-    (reported,) = observer.reports
-    assert reported.body.data == item["data"]
-    assert reported.conversation is not None and reported.conversation.id == session_id
+    (logged,) = observer.logs
+    assert logged.body.data == item["data"]
+    assert logged.conversation is not None and logged.conversation.id == session_id
     return observer, session_id
 
 
@@ -556,7 +556,7 @@ _FILE = {"size": 4, "content_type": "text/plain"}
         pytest.param(_slash_command_with_no_agent, "session.input", 400, {}, id="input-refused"),
     ],
 )
-async def test_an_operation_reports_once_it_ends(
+async def test_an_operation_logs_once_it_ends(
     app: FastAPI,
     client: httpx.AsyncClient,
     db_uri: str,
@@ -567,8 +567,8 @@ async def test_an_operation_reports_once_it_ends(
 ) -> None:
     observer, session_id = await run(app, client, db_uri)
 
-    report = _reported(observer, name, session_id, status, attributes)
-    assert report.request is not None
+    activity = _logged(observer, name, session_id, status, attributes)
+    assert activity.request is not None
 
 
 def _status(status: str, response_id: str, **data: Any) -> dict[str, Any]:
@@ -578,14 +578,14 @@ def _status(status: str, response_id: str, **data: Any) -> dict[str, Any]:
     }
 
 
-def _reported_status(status: str, response_id: str, **reported: Any) -> dict[str, Any]:
+def _logged_status(status: str, response_id: str, **logged: Any) -> dict[str, Any]:
     return {
         "status": status,
         "response_id": response_id,
         "turn_outcome": None,
         "turn_completed": None,
         "error_code": None,
-        **reported,
+        **logged,
     }
 
 
@@ -601,18 +601,18 @@ def _triggers_on(db_uri: str) -> Iterator[None]:
         session_triggers.configure(None)
 
 
-async def test_each_status_reports_once_in_order(
+async def test_each_status_logs_once_in_order(
     app: FastAPI, client: httpx.AsyncClient, db_uri: str
 ) -> None:
     session_id = await _session(client, _OPENCODE)
     observer = observe_activity()
     events = [
-        # Turn fields that aren't a string and a bool are reported as None.
+        # Turn fields that aren't a string and a bool are logged as None.
         _status("running", "resp_1", turn_outcome={}, turn_completed=[]),
         _status("idle", "resp_1", turn_completed=True, turn_outcome="completed"),
         _status("running", "resp_2"),
         _status("failed", "resp_2", output="It broke."),
-        # The session holds its failure over this idle, which still reports.
+        # The session holds its failure over this idle, which still logs.
         _status("idle", "resp_2"),
     ]
 
@@ -620,24 +620,22 @@ async def test_each_status_reports_once_in_order(
         for event in events:
             assert (await _post(client, session_id, event)).status_code == 202
 
-    reported = observer.named("session.status")
-    assert [r.attributes for r in reported] == [
-        _reported_status("running", "resp_1"),
-        _reported_status(
+    logged = observer.named("session.status")
+    assert [r.attributes for r in logged] == [
+        _logged_status("running", "resp_1"),
+        _logged_status(
             "idle",
             "resp_1",
             turn_outcome="completed",
             turn_completed=True,
             harness="opencode-native",
         ),
-        _reported_status("running", "resp_2"),
-        _reported_status("failed", "resp_2", error_code="native_turn_error"),
-        _reported_status("idle", "resp_2", harness="opencode-native"),
+        _logged_status("running", "resp_2"),
+        _logged_status("failed", "resp_2", error_code="native_turn_error"),
+        _logged_status("idle", "resp_2", harness="opencode-native"),
     ]
     assert _session_status_cache.get(session_id) == "failed"
-    assert {(r.session_id, r.http_status, r.request) for r in reported} == {
-        (session_id, None, None)
-    }
+    assert {(r.session_id, r.http_status, r.request) for r in logged} == {(session_id, None, None)}
 
 
 # -- the app with sign-in ---------------------------------------------------------------
@@ -722,7 +720,7 @@ _REVOKED = {"grantee": _BOB, "level": None}
         ),
     ],
 )
-async def test_a_signed_in_operation_reports_once_it_ends(
+async def test_a_signed_in_operation_logs_once_it_ends(
     auth_app: FastAPI,
     auth_client: httpx.AsyncClient,
     db_uri: str,
@@ -733,10 +731,10 @@ async def test_a_signed_in_operation_reports_once_it_ends(
 ) -> None:
     observer, session_id = await run(auth_app, auth_client, db_uri)
 
-    _reported(observer, name, session_id, status, attributes)
+    _logged(observer, name, session_id, status, attributes)
 
 
-async def test_a_create_that_fails_once_its_session_stands_reports_that_session(
+async def test_a_create_that_fails_once_its_session_stands_logs_that_session(
     auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
 ) -> None:
     # Every new session starts public, and the database refuses that grant, the create's
@@ -801,7 +799,7 @@ _DENIED = {"outcome": "denied", "policy_verdict": "deny"}
 
 
 @pytest.mark.parametrize("event", [_message(), _SKILL_COMMAND], ids=["message", "skill"])
-async def test_an_input_a_policy_denies_reports_the_verdict(
+async def test_an_input_a_policy_denies_logs_the_verdict(
     policy_app: FastAPI,
     policy_client: httpx.AsyncClient,
     policy_handlers: None,
@@ -813,7 +811,7 @@ async def test_an_input_a_policy_denies_reports_the_verdict(
     response = await _post(policy_client, session_id, event)
 
     assert response.json()["denied"] is True
-    _reported(observer, "session.input", session_id, 202, _DENIED)
+    _logged(observer, "session.input", session_id, 202, _DENIED)
 
 
 @pytest.mark.parametrize(
@@ -821,7 +819,7 @@ async def test_an_input_a_policy_denies_reports_the_verdict(
     [("decline", _DENIED), ("accept", {**_ACCEPTED, **_ALLOWED})],
     ids=["decline", "accept"],
 )
-async def test_an_approval_reports_accepted(
+async def test_an_approval_logs_accepted(
     policy_app: FastAPI,
     policy_client: httpx.AsyncClient,
     policy_handlers: None,
@@ -849,15 +847,15 @@ async def test_an_approval_reports_accepted(
     assert approval.status_code == 202, approval.text
     assert response.status_code == 202, response.text
     assert response.json().get("denied", False) is (action == "decline")
-    reports = observer.named("session.input")
-    assert sorted(r.body.type for r in reports) == ["approval", "slash_command"]
-    by_type = {r.body.type: r for r in reports}
+    logs = observer.named("session.input")
+    assert sorted(r.body.type for r in logs) == ["approval", "slash_command"]
+    by_type = {r.body.type: r for r in logs}
     assert by_type["slash_command"].attributes == verdict
     assert by_type["approval"].attributes == _ACCEPTED
     assert by_type["approval"].body.data["action"] == action
 
 
-async def test_a_create_that_fails_once_stored_is_undone_before_it_is_reported(
+async def test_a_create_that_fails_once_stored_is_undone_before_it_is_logged(
     app: FastAPI, client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: "workflows"})
@@ -880,10 +878,10 @@ async def test_a_create_that_fails_once_stored_is_undone_before_it_is_reported(
     left: list[bool] = []
 
     class _Checking(RecordingObserver):
-        """Records whether the stored session was still there when each report came."""
+        """Records whether the stored session was still there when each log came."""
 
-        def handle(self, report: ActivityReport) -> None:
-            super().handle(report)
+        def handle(self, activity: ActivityLog) -> None:
+            super().handle(activity)
             left.append(store.get_conversation(stored[0]) is not None)
 
     monkeypatch.setattr(SessionJournalStore, "append", failing_append)
@@ -896,7 +894,7 @@ async def test_a_create_that_fails_once_stored_is_undone_before_it_is_reported(
         )
 
     assert raised.value is fault
-    (failed,) = observer.reports
+    (failed,) = observer.logs
     assert (failed.session_id, failed.result, failed.error) == (None, None, fault)
     assert left == [False]
 
@@ -916,7 +914,7 @@ async def _sandbox_project(client: httpx.AsyncClient) -> str:
 
 
 @pytest.mark.parametrize("step", ["grant", "launch"])
-async def test_a_role_start_undone_by_a_later_step_reports_its_failure_with_no_session(
+async def test_a_role_start_undone_by_a_later_step_logs_its_failure_with_no_session(
     client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
     # A role's session is undone when its public grant or its sandbox launch fails.
@@ -950,7 +948,7 @@ async def test_a_role_start_undone_by_a_later_step_reports_its_failure_with_no_s
     assert (failed.error, failed.http_status, failed.request) == (fault, 500, None)
 
 
-async def test_a_rewind_reports_its_one_new_session(
+async def test_a_rewind_logs_its_one_new_session(
     app: FastAPI, client: httpx.AsyncClient, db_uri: str, live_runner: LiveRunner
 ) -> None:
     store = SqlAlchemyConversationStore(db_uri)
@@ -961,9 +959,9 @@ async def test_a_rewind_reports_its_one_new_session(
 
     assert response.status_code == 200, response.text
     new_id = response.json()["session_id"]
-    report = _reported(observer, "session.continued", new_id, 200, {"reason": "rewind"})
-    assert report.conversation is not None and report.conversation.id == source_id
-    # The fork that made it isn't reported on its own.
+    activity = _logged(observer, "session.continued", new_id, 200, {"reason": "rewind"})
+    assert activity.conversation is not None and activity.conversation.id == source_id
+    # The fork that made it isn't logged on its own.
     assert observer.named("session.forked") == []
 
 
@@ -1042,7 +1040,7 @@ _UNDELIVERED_FAILURE = {
         "incomplete",
     ],
 )
-async def test_a_relayed_turn_reports_its_end(
+async def test_a_relayed_turn_logs_its_end(
     db_uri: str,
     events: list[dict[str, Any]],
     ended: list[tuple[dict[str, Any], int | None, bool]],
@@ -1059,12 +1057,16 @@ async def test_a_relayed_turn_reports_its_end(
         store,  # type: ignore[arg-type]
     )
 
-    reports = observer.named("session.turn_ended")
-    assert len(reports) == len(ended)
-    for report, (end, tool_calls, texted) in zip(reports, ended, strict=True):
-        assert (report.session_id, report.request, report.http_status) == (session_id, None, None)
-        assert report.body == end
-        attributes = dict(report.attributes)
+    logs = observer.named("session.turn_ended")
+    assert len(logs) == len(ended)
+    for activity, (end, tool_calls, texted) in zip(logs, ended, strict=True):
+        assert (activity.session_id, activity.request, activity.http_status) == (
+            session_id,
+            None,
+            None,
+        )
+        assert activity.body == end
+        attributes = dict(activity.attributes)
         latency, first_token = attributes.pop("latency_ms"), attributes.pop("first_token_ms")
         assert attributes == {"response_id": end["response"]["id"], "tool_calls": tool_calls}
         assert (latency is None) is (tool_calls is None)
@@ -1073,9 +1075,7 @@ async def test_a_relayed_turn_reports_its_end(
             assert 0 <= first_token <= latency
 
 
-async def test_a_role_start_reports_its_session_with_no_request(
-    client_for: Any, db_uri: str
-) -> None:
+async def test_a_role_start_logs_its_session_with_no_request(client_for: Any, db_uri: str) -> None:
     # The server starts a role's first session in process, on a request with no route.
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
@@ -1085,10 +1085,10 @@ async def test_a_role_start_reports_its_session_with_no_request(
 
     assert started.status_code == 200, started.text
     session_id = started.json()["session_id"]
-    assert _reported(observer, "session.created", session_id, None, {}).request is None
+    assert _logged(observer, "session.created", session_id, None, {}).request is None
 
 
-async def test_a_role_restart_reports_its_one_new_session(restart_case: Any) -> None:
+async def test_a_role_restart_logs_its_one_new_session(restart_case: Any) -> None:
     async with restart_case() as case:
         observer = observe_activity()
 
@@ -1096,7 +1096,7 @@ async def test_a_role_restart_reports_its_one_new_session(restart_case: Any) -> 
 
         assert not failed, result
         attributes = {"reason": "role_restart"}
-        report = _reported(observer, "session.continued", result["session_id"], None, attributes)
-        assert report.conversation is not None and report.conversation.id == case.source
+        activity = _logged(observer, "session.continued", result["session_id"], None, attributes)
+        assert activity.conversation is not None and activity.conversation.id == case.source
         # The restart stops its source in process, so that stop has no response of its own.
-        _reported(observer, "session.input", case.source, None, _ACCEPTED)
+        _logged(observer, "session.input", case.source, None, _ACCEPTED)

@@ -1,36 +1,36 @@
-"""Report what the server did to an observer the embedding application passes in.
+"""Log what the server did to the embedding application's observer, not to the server's Python log.
 
 An application that embeds the server can pass an observer to
 :func:`omnigent.server.app.create_app` (``activity_observer=``). The server hands it one
-:class:`ActivityReport` for each operation below as the operation ends. No other
-operation is reported. A report holds the
+:class:`ActivityLog` for each operation below as the operation ends. No other
+operation is logged. Each log holds the
 objects the server already had in hand, such as the request, its body and the stored
 session, so it can carry message content, and the request's headers and cookies, which
 can hold the caller's credentials, even for a refused operation. Its ``attributes`` hold
 decisions the server made along the way, under the names listed with each operation; one
 the operation didn't reach is absent.
 
-When its request is cancelled, a create still runs to its end and is reported, with two
+When its request is cancelled, a create still runs to its end and is logged, with two
 exceptions. A create that names a ``parent_session_id`` stops with its request and isn't
-reported. Any other multipart create that uploads its agent isn't reported, though the work
-it started still finishes. A rewind is the same: it isn't reported, but its move into the
+logged. Any other multipart create that uploads its agent isn't logged, though the work
+it started still finishes. A rewind is the same: it isn't logged, but its move into the
 new session still finishes.
 
 ``session.created``
     A ``POST /v1/sessions`` create, or the server's own start of a project role's
     session, which has no request and an ``http_status`` of ``None``. A JSON create is
-    reported from the point it starts to store its session, so a request refused before
-    that isn't reported; a multipart create that uploads its agent reports every failure
+    logged from the point it starts to store its session, so a request refused before
+    that isn't logged; a multipart create that uploads its agent logs every failure
     once its form is read. ``bundled``: ``True`` for that multipart create.
     ``joined``: ``True`` when the create lost a race to start a project identity's
     session to one that became ready; it then returns that session, or raises an error
-    naming it. A role's start never joins: it reports the session it stores, even when
+    naming it. A role's start never joins: it logs the session it stores, even when
     it then loses that race and returns the winner or fails.
 ``session.forked``
     ``POST /v1/sessions/{id}/fork``.
 ``session.continued``
     A rewind or a role restart moved a session into a new one, made by a fork that isn't
-    reported on its own; ``conversation`` is the session it moved from. ``reason``:
+    logged on its own; ``conversation`` is the session it moved from. ``reason``:
     ``"rewind"`` or ``"role_restart"``.
 ``session.input``
     An event the server handled for a session: posted to the events route (``202``),
@@ -40,21 +40,21 @@ new session still finishes.
     or ``"persisted_as_failure"`` (stored as a failed turn), for an event that starts,
     steers or stops a turn. ``policy_verdict``: ``"allow"`` when the input-policy check
     let the event through, including an approved ask; its verdict when it denied the
-    event. A run of transcript items an events batch stores in one call reports each
-    item once the run is stored; a run that fails reports none of its items. A batch
-    entry the server handled reports ``http_status`` ``202``, even when a later entry
-    fails the request. An event saved while its session starts reports twice: when
+    event. A run of transcript items an events batch stores in one call logs each
+    item once the run is stored; a run that fails logs none of its items. A batch
+    entry the server handled logs ``http_status`` ``202``, even when a later entry
+    fails the request. An event saved while its session starts logs twice: when
     the events route saves it (``202``, with no ``outcome``), and when the server
     delivers it (its ``outcome``, with no ``http_status``).
 ``session.status``
-    A status edge a session's harness reported, reported at once rather than with the
+    A status edge a session's harness reported, logged at once rather than with the
     ``session.input`` that carried it. A trailing idle that a failed session holds back
-    from its shown status is still reported. ``status``, ``response_id``,
+    from its shown status is still logged. ``status``, ``response_id``,
     ``turn_outcome`` (a string), ``turn_completed`` (a bool), each ``None`` when the
     harness sent another type, ``error_code`` (the turn error's code), and ``harness``
     when the server resolved the session's harness to handle an idle.
 ``session.turn_ended``
-    A turn relayed from a session's runner ended, reported after the relay has tried
+    A turn relayed from a session's runner ended, logged after the relay has tried
     to store its terminal event; ``body`` is that event. ``response_id`` (the turn's),
     ``latency_ms`` (from the turn's ``response.in_progress`` to its end),
     ``first_token_ms`` (to its first text delta, ``None`` without one) and
@@ -75,9 +75,9 @@ new session still finishes.
     when cleared), ``clear_model`` and ``deferred`` (it takes effect at the next turn),
     with ``conversation`` the session as it was before.
 
-With no observer passed, nothing is reported.
+With no observer passed, nothing is logged.
 
-The observer is process-wide, since the relay reports with no request or app to hand:
+The observer is process-wide, since the relay logs with no request or app to hand:
 the most recent ``create_app`` call installs it.
 """
 
@@ -98,14 +98,14 @@ Attribute = str | int | float | bool | None
 
 
 @dataclass(kw_only=True, eq=False)
-class ActivityReport:
-    """One reported operation, filled in as the operation runs.
+class ActivityLog:
+    """One logged operation, filled in as the operation runs.
 
     :param name: The operation, e.g. ``"session.created"``; see the module docstring.
     :param session_id: The session it concerns. A create's is ``None`` until its
         session is stored, and again once a failure undoes it. The undo is best effort:
-        a step of it that fails is logged, and this is ``None`` even when that step was
-        the delete, which leaves the session stored.
+        a step of it that fails goes to the server's Python log, and this is ``None``
+        even when that step was the delete, which leaves the session stored.
     :param http_status: The status the server answers with, or the one the error
         carries when the operation failed; ``None`` when there is none, as for an
         operation with no response of its own.
@@ -134,16 +134,16 @@ class ActivityReport:
 
 
 class ServerActivityObserver(Protocol):
-    """Receives server activity reports.
+    """Receives the server's activity logs.
 
     ``handle`` is called synchronously on the server's event loop, on the path that did
     the work, so it must not block or wait; an observer queues its own I/O. An
-    ``Exception`` it raises is logged and never fails the operation. A report's fields
-    are live server objects, so treat them as read-only.
+    ``Exception`` it raises goes to the server's Python log and never fails the operation.
+    A log's fields are live server objects, so treat them as read-only.
     """
 
-    def handle(self, report: ActivityReport) -> None:
-        """Receive one report."""
+    def handle(self, activity: ActivityLog) -> None:
+        """Receive one log."""
         ...
 
 
@@ -151,13 +151,13 @@ _observer: ServerActivityObserver | None = None
 
 
 def install_server_activity_observer(observer: ServerActivityObserver | None) -> None:
-    """Install *observer* process-wide; with ``None``, nothing is reported."""
+    """Install *observer* process-wide; with ``None``, nothing is logged."""
     global _observer
     _observer = observer
 
 
 @contextlib.contextmanager
-def activity_report(
+def activity_log(
     name: str,
     *,
     session_id: str | None = None,
@@ -167,15 +167,15 @@ def activity_report(
     result: Any = None,
     conversation: Conversation | None = None,
     **attributes: Attribute,
-) -> Iterator[ActivityReport]:
-    """Report the operation the ``with`` block runs, once, as the block ends.
+) -> Iterator[ActivityLog]:
+    """Log the operation the ``with`` block runs, once, as the block ends.
 
-    The block fills in the report as it learns things. A block that ends normally is
-    reported as it stands; one that raises an ``Exception`` is reported with it as
+    The block fills in the log as it learns things. A block that ends normally is
+    logged as it stands; one that raises an ``Exception`` is logged with it as
     ``error`` and with the HTTP status it carries, then the exception propagates. A
-    cancellation isn't reported.
+    cancellation isn't logged.
     """
-    report = ActivityReport(
+    activity = ActivityLog(
         name=name,
         session_id=session_id,
         http_status=http_status,
@@ -186,18 +186,18 @@ def activity_report(
         attributes=dict(attributes),
     )
     try:
-        yield report
+        yield activity
     except Exception as exc:
-        report.error = exc
-        report.http_status = _http_status(exc)
-        _hand(report)
+        activity.error = exc
+        activity.http_status = _http_status(exc)
+        _hand(activity)
         raise
-    _hand(report)
+    _hand(activity)
 
 
-def report_activity(name: str, **fields: Any) -> None:
-    """Report an operation that has nothing left to run, as :func:`activity_report` does."""
-    with activity_report(name, **fields):
+def log_activity(name: str, **fields: Any) -> None:
+    """Log an operation that has nothing left to run, as :func:`activity_log` does."""
+    with activity_log(name, **fields):
         pass
 
 
@@ -210,12 +210,12 @@ def _http_status(exc: Exception) -> int | None:
     return None
 
 
-def _hand(report: ActivityReport) -> None:
-    """Hand *report* to the installed observer; an observer's ``Exception`` is logged."""
+def _hand(activity: ActivityLog) -> None:
+    """Hand *activity* to the installed observer; its ``Exception`` goes to the Python log."""
     observer = _observer
     if observer is None:
         return
     try:
-        observer.handle(report)
+        observer.handle(activity)
     except Exception:
-        _logger.warning("server activity observer failed on %s", report.name, exc_info=True)
+        _logger.warning("server activity observer failed on %s", activity.name, exc_info=True)

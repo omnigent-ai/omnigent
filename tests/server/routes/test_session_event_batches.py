@@ -321,9 +321,9 @@ def test_100_item_batch_one_append_one_auth() -> None:
     assert len(store.get_calls) == 1, f"Expected one authorization, got {len(store.get_calls)}"
     assert len(store.append_calls) == 1, f"Expected one append call, got {len(store.append_calls)}"
     assert len(store.append_calls[0]) == 100
-    # Each item reports once, from that one authorization and append.
-    reported = observer.named("session.input")
-    assert [r.body.data["response_id"] for r in reported] == [f"r{i}" for i in range(100)]
+    # Each item logs once, from that one authorization and append.
+    logged = observer.named("session.input")
+    assert [r.body.data["response_id"] for r in logged] == [f"r{i}" for i in range(100)]
 
 
 def test_ack_shape_matches_per_entry_contract() -> None:
@@ -558,8 +558,8 @@ def test_invalid_source_id_after_valid_items_partial_apply() -> None:
     assert sum(len(c) for c in store.append_calls) == 2
 
 
-def test_a_run_that_fails_reports_none_of_its_items() -> None:
-    """An earlier run that stores reports its items. A later run that fails reports none,
+def test_a_run_that_fails_logs_none_of_its_items() -> None:
+    """An earlier run that stores logs its items. A later run that fails logs none,
     not even the item stored before its invalid one."""
     batch = [
         _assistant_event(source_id="run_1"),
@@ -573,8 +573,8 @@ def test_a_run_that_fails_reports_none_of_its_items() -> None:
     assert resp.status_code in (400, 422), resp.text
     # The first run, the user message, and the second run's valid first item are stored.
     assert [len(c) for c in store.append_calls] == [1, 1, 1]
-    reported = [r.body.data.get("source_id") for r in observer.named("session.input")]
-    assert [source_id for source_id in reported if source_id is not None] == ["run_1"]
+    logged = [r.body.data.get("source_id") for r in observer.named("session.input")]
+    assert [source_id for source_id in logged if source_id is not None] == ["run_1"]
 
 
 # ── tests: non-OmnigentError mid-batch ───────────────────────────────────────

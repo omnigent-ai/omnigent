@@ -21,7 +21,6 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
-from omnigent.server import activity_reporting
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -30,6 +29,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.activity_logging import activity_log
 from omnigent.server.auth import (
     LEVEL_COMMENT,
     LEVEL_MANAGE,
@@ -137,13 +137,13 @@ def register_permissions_routes(
         :raises OmnigentError: 404 if no session or no access,
             401 if unauthenticated.
         """
-        with activity_reporting.activity_report(
+        with activity_log(
             "session.permission_changed",
             session_id=session_id,
             http_status=200,
             request=request,
             body=body,
-        ) as report:
+        ) as activity:
             user_id = _require_user(request, auth_provider)
             await _require_access(
                 user_id, session_id, LEVEL_MANAGE, permission_store, conversation_store
@@ -200,7 +200,7 @@ def register_permissions_routes(
             # appears in their sidebar without a list poll.
             _announce_session_added(grantee, session_id)
             add_audit_attrs(target_user_id=grantee, level=perm.level)
-            report.attributes.update(grantee=grantee, level=perm.level)
+            activity.attributes.update(grantee=grantee, level=perm.level)
             return PermissionObject(
                 user_id=perm.user_id,
                 conversation_id=perm.conversation_id,
@@ -246,7 +246,7 @@ def register_permissions_routes(
             target holds the owner grant, 400 when leaving a sub-agent
             session, 401 if unauthenticated.
         """
-        with activity_reporting.activity_report(
+        with activity_log(
             "session.permission_changed",
             session_id=session_id,
             http_status=204,

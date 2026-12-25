@@ -4896,7 +4896,7 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
             assert [response.status_code for response in responses] == expected, [
                 r.text for r in responses
             ]
-            # The role start reports the session it stored, with no error, though it lost the
+            # The role start logs the session it stored, with no error, though it lost the
             # race: it archived that session and then returned the winner or failed.
             [started] = [r for r in observer.named("session.created") if r.request is None]
             assert started.error is None and "joined" not in started.attributes
@@ -5196,10 +5196,10 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
     winner = identity.active_session_id
     assert responses[0].json()["id"] == winner
     assert responses[1].json()["id"] == winner
-    # Each start reports the session it returned; the one that lost reports that it joined.
-    reports = observer.named("session.created")
-    assert [(r.session_id, r.http_status) for r in reports] == [(winner, 201)] * 2
-    assert sorted(r.attributes.get("joined", False) for r in reports) == [False, True]
+    # Each start logs the session it returned; the one that lost logs that it joined.
+    logs = observer.named("session.created")
+    assert [(r.session_id, r.http_status) for r in logs] == [(winner, 201)] * 2
+    assert sorted(r.attributes.get("joined", False) for r in logs) == [False, True]
     conversations = SqlAlchemyConversationStore(db_uri)
     [loser] = [session_id for session_id in made if session_id != winner]
     retired = conversations.get_conversation(loser)

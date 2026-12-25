@@ -39,7 +39,8 @@ from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from omnigent.runtime import init as init_runtime
 from omnigent.runtime import pending_elicitations
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server import _elicitation_registry, activity_reporting, presence
+from omnigent.server import _elicitation_registry, presence
+from omnigent.server.activity_logging import install_server_activity_observer
 from omnigent.server.app import create_app
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -469,10 +470,10 @@ def _reset_server_activity_observer() -> Iterator[None]:
 
     The observer is process-wide, and ``create_app(activity_observer=...)``
     installs it, so one a test passed would otherwise see every later test's
-    reports in the same worker.
+    logs in the same worker.
     """
     yield
-    activity_reporting.install_server_activity_observer(None)
+    install_server_activity_observer(None)
 
 
 # Originals of the sessions-module globals that many tests monkeypatch.

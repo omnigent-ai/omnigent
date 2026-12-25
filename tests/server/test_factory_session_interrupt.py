@@ -643,7 +643,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
                     assert turn.cancelled()
                     if state in ("lead", "remote"):
                         # Tool stops have no HTTP response, including across replicas.
-                        # Ignore reports from replicas that refused routing.
+                        # Ignore logs from replicas that refused routing.
                         (stop,) = [
                             r
                             for r in observer.named("session.input")

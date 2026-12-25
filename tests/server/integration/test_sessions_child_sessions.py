@@ -2403,7 +2403,7 @@ async def test_codex_side_settings_are_saved_and_forwarded_only_to_child_turn(
     )
     assert response.status_code == 200, response.text
     assert response.json()["model_override"] == "gpt-6-sol"
-    # A side thread's settings are saved for its next turn, and reported as such.
+    # A side thread's settings are saved for its next turn, and logged as such.
     (changed,) = observer.named("session.updated")
     assert (changed.session_id, changed.attributes["deferred"]) == (child_id, True)
     assert response.json()["reasoning_effort"] == saved_effort

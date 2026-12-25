@@ -30,8 +30,7 @@ from omnigent.onboarding.sandboxes.types import SandboxCapabilities
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runtime import session_stream
-from omnigent.server import activity_reporting
-from omnigent.server.activity_reporting import ActivityReport
+from omnigent.server.activity_logging import ActivityLog, install_server_activity_observer
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.smart_routing import RoutingResult, RoutingSettings
 from tests._helpers.polling import poll_until_async
@@ -1486,24 +1485,24 @@ def record_calling_threads(
 
 
 class RecordingObserver:
-    """A server activity observer that records every report it's handed."""
+    """A server activity observer that records every log it's handed."""
 
     def __init__(self) -> None:
-        self.reports: list[ActivityReport] = []
+        self.logs: list[ActivityLog] = []
 
-    def handle(self, report: ActivityReport) -> None:
-        self.reports.append(report)
+    def handle(self, activity: ActivityLog) -> None:
+        self.logs.append(activity)
 
-    def named(self, name: str) -> list[ActivityReport]:
-        """The recorded reports of the operation *name*, in report order."""
-        return [r for r in self.reports if r.name == name]
+    def named(self, name: str) -> list[ActivityLog]:
+        """The recorded logs of the operation *name*, in the order they were logged."""
+        return [r for r in self.logs if r.name == name]
 
 
 def observe_activity(observer: RecordingObserver | None = None) -> RecordingObserver:
-    """Install *observer*, or a new one, to record the server's activity reports.
+    """Install *observer*, or a new one, to record the server's activity logs.
 
     ``create_app`` installs the observer it was passed, so call this once the app is built.
     """
     observer = observer if observer is not None else RecordingObserver()
-    activity_reporting.install_server_activity_observer(observer)
+    install_server_activity_observer(observer)
     return observer
