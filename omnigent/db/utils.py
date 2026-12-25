@@ -1129,6 +1129,10 @@ def _restore_after_error(context: ExceptionContext) -> None:
         _logger.debug("could not restore transactional mode after an error", exc_info=True)
 
 
+def _disable_auto_prepare(dbapi_connection: Any, _record: Any, _proxy: Any) -> None:
+    dbapi_connection.prepare_threshold = None
+
+
 def _install_write_tracking(engine: Engine) -> None:
     """Track per transaction whether any executed statement may have written."""
     with _write_tracking_lock:
@@ -1140,6 +1144,7 @@ def _install_write_tracking(engine: Engine) -> None:
             event.listen(engine, "before_cursor_execute", _autocommit_leading_reads)
             event.listen(engine, "after_cursor_execute", _restore_after_execute)
             event.listen(engine, "handle_error", _restore_after_error)
+            event.listen(engine, "checkout", _disable_auto_prepare)
 
 
 class _ConnectionBoundSession(Session):
