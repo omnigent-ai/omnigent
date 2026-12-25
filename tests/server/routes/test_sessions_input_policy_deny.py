@@ -15,7 +15,7 @@ from omnigent.errors import OmnigentError
 from omnigent.policies.types import PolicyAction, PolicyResult
 from omnigent.server.routes.sessions import create_sessions_router
 from omnigent.spec import AgentSpec
-from omnigent.spec.types import GuardrailsSpec
+from omnigent.spec.types import GuardrailsSpec, PolicySpec
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
@@ -73,7 +73,7 @@ def test_input_policy_deny_persists_item_readable_from_items_api(
     spec = AgentSpec(
         spec_version=1,
         name="test-agent",
-        guardrails=GuardrailsSpec(policies=[]),
+        guardrails=GuardrailsSpec(policies=[PolicySpec(name="block_token", on=None)]),
     )
     private_message = "private-policy-store-connection-details"
     reason = (
