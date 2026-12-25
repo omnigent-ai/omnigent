@@ -85,7 +85,7 @@ class _LongWaitFirstScheduling(LoadScopeScheduling):
         super()._assign_work_unit(node)
 
 
-@pytest.hookimpl(tryfirst=True)
+@pytest.hookimpl(tryfirst=True, optionalhook=True)
 def pytest_xdist_make_scheduler(
     config: pytest.Config, log: Producer
 ) -> LoadScopeScheduling | None:
