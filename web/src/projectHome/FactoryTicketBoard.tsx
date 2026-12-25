@@ -970,10 +970,11 @@ function FactoryProjectHome({
     mandateProposals.known &&
     (proposalWaiting || (setupVisible === false && mandateEmpty));
   const homeSpaceDismissal = useHomeSpaceNoticeDismissal(projectId);
-  // Suggest a Home space only once setup is known to be done, so one prompt shows at a time.
+  // Suggest a Home space only once setup and mandate proposals are known, so one prompt shows at a time.
   const homeSpaceNotice =
     !homeSpaceDismissal.dismissed &&
     setupVisible === false &&
+    mandateProposals.known &&
     !mandateNotice &&
     owner &&
     spacesEnabled &&
