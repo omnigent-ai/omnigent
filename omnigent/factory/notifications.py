@@ -10,7 +10,7 @@ events in pages across workspaces and settles each one:
   comment passes between the Reviewer and the worker. The Reviewer's comments don't go to
   the other reviewers. Their comments are relayed to the worker, not to the first Reviewer.
 - With batch writes and role mentions enabled, a worker's explicit role mentions
-  get one attempt each, independently of the Reviewer's relay. An optional
+  get at most one attempt each, independently of the Reviewer's relay. An optional
   acceptance never completes an outstanding review.
   Without a review relay, mentioned roles get comments that would otherwise be skipped.
   Asks, final updates, comments clearing needs-human and router mentions keep their digest.
@@ -250,6 +250,8 @@ RELAY_LIMIT = 30
 RELAY_WINDOW_SECONDS = 3600.0
 # Allow a few specialist gates without letting one relay wake the whole project.
 AGENT_MENTION_LIMIT = 3
+# Bound each notifier to 32,768 timestamps even if every ticket uses its entire window.
+MENTION_TICKETS_MAX = 1024
 _RECENT_COMMENTS = 20
 # Linked candidates examined for one event per pass; cursors are bounded per worker.
 CANDIDATES_PER_PASS = 100
@@ -372,6 +374,7 @@ class _Plan:
     router_id: str | None = None
     mentions: list[_Delivery] = field(default_factory=list)
     mentions_only: bool = False
+    mentions_exhausted: bool = False
 
 
 def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
@@ -621,7 +624,7 @@ class FactoryNotifications:
         # Delivery ids a held event already handed off, so its retries skip them.
         self._held_deliveries: OrderedDict[str, None] = OrderedDict()
         self._relays: dict[tuple[int, str, str], deque[tuple[str, float]]] = {}
-        self._mention_relays: dict[tuple[int, str, str], deque[tuple[str, float]]] = {}
+        self._mention_relays: OrderedDict[tuple[int, str, str], deque[float]] = OrderedDict()
         # Each project's roles, loaded once per delivery pass.
         self._pass_roles: dict[tuple[int, str], _HopRoles] = {}
         # The deployment's session lookup, and what it reported this pass by workspace and
@@ -991,12 +994,7 @@ class FactoryNotifications:
 
     async def _drop_lost_projects(self, resolve: ResolveProjects) -> None:
         """Recheck even quiet projects without resetting shared discovery cursors."""
-        retained = [
-            key[1]
-            for key in chain(
-                self._retry_at, self._candidate_cursors, self._relays, self._mention_relays
-            )
-        ]
+        retained = [key[1] for key in chain(self._retry_at, self._candidate_cursors, self._relays)]
         retained.extend(self._poll_delivery_tasks.values())
         ownership = await resolve(retained)
         for key in list(self._retry_at):
@@ -1005,14 +1003,13 @@ class FactoryNotifications:
         for key in list(self._candidate_cursors):
             if key[1] in ownership.not_owned:
                 del self._candidate_cursors[key]
-        for windows in (self._relays, self._mention_relays):
-            for key, relays in list(windows.items()):
-                if (
-                    key[1] in ownership.not_owned
-                    or not relays
-                    or self._clock() - relays[-1][1] >= RELAY_WINDOW_SECONDS
-                ):
-                    del windows[key]
+        for key, relays in list(self._relays.items()):
+            if (
+                key[1] in ownership.not_owned
+                or not relays
+                or self._clock() - relays[-1][1] >= RELAY_WINDOW_SECONDS
+            ):
+                del self._relays[key]
         for task, project_id in list(self._poll_delivery_tasks.items()):
             if project_id in ownership.not_owned:
                 del self._poll_delivery_tasks[task]
@@ -1036,6 +1033,7 @@ class FactoryNotifications:
         """
         again = False
         exhausted: set[int] = set()
+        self._expire_mentions(self._clock())
         self._pass_roles.clear()
         self._end_pass_sessions()
         self._attempted_batches.clear()
@@ -1838,6 +1836,58 @@ class FactoryNotifications:
         retry_at = min(hard_deadline, int(now) + max(retry_after, int(RETRY_MAX_SECONDS)))
         return retry_at, min(hard_deadline, retry_at + DELIVERY_RETRY_WINDOW)
 
+    async def _send_turn(
+        self,
+        event: TicketEvent,
+        delivery: _Delivery,
+        actor: TurnActor,
+        stable_id: str,
+        automatic: str | None,
+    ) -> bool | Literal["cancelled"] | None:
+        attempt = asyncio.create_task(
+            self._deliver(
+                delivery.session,
+                delivery.text,
+                actor=actor,
+                stable_id=stable_id,
+                automatic=automatic,
+            )
+        )
+        if _DELIVERY_DEADLINE.get() is None:
+            self._poll_delivery_tasks[attempt] = event.project_id
+        else:
+            self._push_delivery_tasks.add(attempt)
+        attempt.add_done_callback(self._delivery_finished)
+        try:
+            accepted = await asyncio.wait_for(
+                asyncio.shield(attempt),
+                timeout=_delivery_deadline(),
+            )
+        except asyncio.CancelledError:
+            # Losing one project's poll attempt must not cancel the whole pass.
+            caller = asyncio.current_task()
+            if attempt.cancelled() and caller is not None and not caller.cancelling():
+                return "cancelled"
+            raise
+        except FactoryDeliveryDeferred:
+            raise
+        except TimeoutError:
+            _logger.warning("Ticket event delivery timed out for %s", event.id)
+            _record_outcome("failed")
+            accepted = None
+        except Exception:
+            _record_outcome("failed")
+            if delivery.mention_id:
+                _logger.warning("Optional delivery failed for event %s", event.id)
+                return None
+            raise
+        finally:
+            if not attempt.done():
+                attempt.cancel()
+        if accepted is not None:
+            _record_outcome("delivered" if accepted else "failed")
+        return accepted
+
     async def _event(
         self,
         project: Project,
@@ -1921,14 +1971,15 @@ class FactoryNotifications:
         tiers = iter(plan.tiers)
         while (tier := await asyncio.to_thread(lambda: next(tiers, None))) is not None:
             mentions = plan.mentions
-            if mentions and not await asyncio.to_thread(self._agent_role_mentions_enabled):
-                mentions = []
-            writes_enabled = bool(tier or current or mentions) and await asyncio.to_thread(
+            claim_mentions = bool(mentions or plan.mentions_exhausted) and await asyncio.to_thread(
+                self._agent_role_mentions_enabled
+            )
+            writes_enabled = bool(tier or current or claim_mentions) and await asyncio.to_thread(
                 self._batch_writes_enabled
             )
-            if not writes_enabled:
+            if not writes_enabled or not claim_mentions:
                 mentions = []
-            if not tier and not current and not mentions:
+            if not tier and not current and not (claim_mentions and writes_enabled):
                 if plan.mentions_only:
                     return event, NOTIFICATION_SKIPPED
                 continue
@@ -1953,7 +2004,10 @@ class FactoryNotifications:
                     self._runtime.tickets.reserve_notification_route,
                     event,
                     proposed if reserve_primary else None,
-                    mention_ids=[item.mention_id for item in mentions if item.mention_id],
+                    # An empty claim keeps a held review from reviving a budget-skipped fan-out.
+                    mention_ids=[item.mention_id for item in mentions if item.mention_id]
+                    if claim_mentions
+                    else None,
                 )
                 if reserved is None:
                     return None
@@ -2029,52 +2083,22 @@ class FactoryNotifications:
             pending = False
             ambiguous_recipients: set[str] = set()
             capacity_deferrals: dict[str, tuple[int, int]] = {}
-            accepted_mentions: list[str] = []
-            for delivery in chain(tier, mentions):
-                if delivery.mention_id:
-                    turns = self._mention_window(event)
-                    if (
-                        len(turns) >= RELAY_LIMIT + AGENT_MENTION_LIMIT - 1
-                        or self._clock() >= event.created_at + PENDING_MAX_AGE_SECONDS
-                        or not await asyncio.to_thread(self._mentions_enabled)
-                    ):
-                        break
-                elif self._clock() >= recipient_deadline(delivery.session.id):
+            for delivery in tier:
+                if self._clock() >= recipient_deadline(delivery.session.id):
                     continue
-                stable_id = delivery.mention_id or delivery_id(event, delivery.session.id)
-                if not delivery.mention_id and stable_id in self._held_deliveries:
+                stable_id = delivery_id(event, delivery.session.id)
+                if stable_id in self._held_deliveries:
                     # Accepted on an earlier pass while the event was held.
                     taken.add(delivery.session.id)
                     outcomes[delivery.session.id] = True
                     continue
-                attempt = asyncio.create_task(
-                    self._deliver(
-                        delivery.session,
-                        delivery.text,
-                        actor=actor,
-                        stable_id=stable_id,
-                        automatic=current["automatic"],
-                    )
-                )
-                if _DELIVERY_DEADLINE.get() is None:
-                    self._poll_delivery_tasks[attempt] = project.id
-                else:
-                    self._push_delivery_tasks.add(attempt)
-                attempt.add_done_callback(self._delivery_finished)
                 try:
-                    accepted = await asyncio.wait_for(
-                        asyncio.shield(attempt),
-                        timeout=_delivery_deadline(),
+                    accepted = await self._send_turn(
+                        event, delivery, actor, stable_id, current["automatic"]
                     )
-                except asyncio.CancelledError:
-                    # Losing one project's poll attempt must not cancel the whole pass.
-                    caller = asyncio.current_task()
-                    if attempt.cancelled() and caller is not None and not caller.cancelling():
+                    if accepted == "cancelled":
                         return None
-                    raise
                 except FactoryDeliveryDeferred as exc:
-                    if delivery.mention_id:
-                        continue
                     accepted = None
                     if await asyncio.to_thread(self._batch_writes_enabled):
                         if (
@@ -2084,26 +2108,6 @@ class FactoryNotifications:
                             capacity_deferrals[delivery.session.id] = self._capacity_retry_budget(
                                 event.created_at, self._clock(), exc.retry_after
                             )
-                except TimeoutError:
-                    _logger.warning("Ticket event delivery timed out for %s", event.id)
-                    _record_outcome("failed")
-                    accepted = None
-                except Exception:
-                    _record_outcome("failed")
-                    if delivery.mention_id:
-                        _logger.warning("Optional delivery failed for event %s", event.id)
-                        continue
-                    raise
-                finally:
-                    if not attempt.done():
-                        attempt.cancel()
-                if accepted is not None:
-                    _record_outcome("delivered" if accepted else "failed")
-                if delivery.mention_id:
-                    if accepted:
-                        accepted_mentions.append(stable_id)
-                        self._mention_window(event).append((stable_id, self._clock()))
-                    continue
                 if accepted is None:
                     ambiguous_recipients.add(delivery.session.id)
                     pending = True
@@ -2125,21 +2129,19 @@ class FactoryNotifications:
                     return None
                 event = retained
                 route = event.payload[BATCH_PAYLOAD_KEY]["immediate_route"]
-            record = bool(
-                outcomes or route.get("current") or accepted_mentions
-            ) and await asyncio.to_thread(self._batch_writes_enabled)
-            if record and (outcomes or accepted_mentions):
-                recorded = await to_thread_joined(
-                    self._runtime.tickets.record_notification_route_outcomes,
-                    event,
-                    current,
-                    outcomes,
-                    accepted_mentions=accepted_mentions,
-                )
-                if recorded is None:
-                    return None
-                event = recorded
-            if record and (outcomes or route.get("current")):
+            if (outcomes or route.get("current")) and await asyncio.to_thread(
+                self._batch_writes_enabled
+            ):
+                if outcomes:
+                    recorded = await to_thread_joined(
+                        self._runtime.tickets.record_notification_route_outcomes,
+                        event,
+                        current,
+                        outcomes,
+                    )
+                    if recorded is None:
+                        return None
+                    event = recorded
                 route = event.payload[BATCH_PAYLOAD_KEY]["immediate_route"]
                 done = route.get("done", {})
                 taken = {
@@ -2155,7 +2157,40 @@ class FactoryNotifications:
                     )
                     for item in current["deliveries"]
                 )
+            # A slow optional send must never hold up the primary acknowledgement.
+            accepted_mentions: list[str] = []
+            for delivery in mentions:
+                if (
+                    not self._mention_allowed(event, RELAY_LIMIT + AGENT_MENTION_LIMIT - 1)
+                    or self._clock() >= event.created_at + PENDING_MAX_AGE_SECONDS
+                    or not await asyncio.to_thread(self._mentions_enabled)
+                ):
+                    break
+                assert delivery.mention_id
+                try:
+                    accepted = await self._send_turn(
+                        event, delivery, actor, delivery.mention_id, None
+                    )
+                except FactoryDeliveryDeferred:
+                    continue
+                if accepted == "cancelled":
+                    return None
+                if accepted:
+                    self._record_mention(event)
+                    accepted_mentions.append(delivery.mention_id)
             if plan.mentions_only:
+                # Only a standalone mention needs its acceptance to recover a lost settlement.
+                if accepted_mentions and await asyncio.to_thread(self._batch_writes_enabled):
+                    recorded = await to_thread_joined(
+                        self._runtime.tickets.record_notification_route_outcomes,
+                        event,
+                        current,
+                        {},
+                        accepted_mentions=accepted_mentions,
+                    )
+                    if recorded is None:
+                        return None
+                    event = recorded
                 return event, NOTIFICATION_QUEUED if accepted_mentions else NOTIFICATION_SKIPPED
             # Another replica may own a preferred responder or a mentioned role.
             # Keep the event pending; stable delivery IDs deduplicate the accepted turns.
@@ -2464,7 +2499,7 @@ class FactoryNotifications:
         if ticket is None:
             return NOTIFICATION_SKIPPED
         targets = self._mention_targets(roles, names, event, router_id)
-        sessions = self._role_sessions(project, targets, load_roles)
+        sessions = self._role_sessions(project, targets or (), load_roles)
         if not sessions:
             return self._mention_fallback(event)
         turn = comment_turn(ticket, f"Session `{event.actor.session_id}`", text, MENTIONED)
@@ -2493,22 +2528,24 @@ class FactoryNotifications:
         *,
         primary_roles: Sequence[str] = (),
         primary: Sequence[_Delivery] = (),
-    ) -> list[str]:
+    ) -> list[str] | None:
+        """Return eligible roles, or None for a fan-out permanently skipped for budget."""
         # A consumed fan-out must not look up specialists again while review is pending.
         if AGENT_MENTIONS_KEY in event.payload.get(BATCH_PAYLOAD_KEY, {}):
             return []
         text = str(event.payload.get("text") or "")
-        if "@" not in text or len(self._mention_window(event)) >= RELAY_LIMIT:
+        if "@" not in text:
             return []
         excluded = {event.actor.session_id, *(item.session.id for item in primary)}
         # Cap before checking liveness so offline mentions can't cause unbounded session reads.
-        return [
+        targets = [
             role_id
             for role_id in mentioned_roles(text, names, strict=True)
             if role_id != router_id
             and role_id not in primary_roles
             and roles[role_id].active_session_id not in excluded
         ][: AGENT_MENTION_LIMIT - len(primary)]
+        return None if targets and not self._mention_allowed(event, RELAY_LIMIT) else targets
 
     def _routine_agent_update(self, project: Project, event: TicketEvent) -> bool:
         """Whether an agent's update is routine, including review's next check stage."""
@@ -3003,11 +3040,11 @@ class FactoryNotifications:
                 names,
                 event,
                 router_id,
-                primary_roles=reviewer_ids[:1] if not informational else (),
+                primary_roles=reviewer_ids[:1],
                 primary=primary,
             )
             specialists = []
-            for target in targets:
+            for target in targets or ():
                 if target in reviewer_ids:
                     session = also_reviewing.get(roles[target].active_session_id or "")
                 else:
@@ -3024,10 +3061,11 @@ class FactoryNotifications:
             if informational and not specialists:
                 return self._mention_fallback(event)
             return _Plan(
-                [primary] if primary or specialists else [],
+                [primary] if primary or specialists or targets is None else [],
                 relay=True,
                 mentions=specialists,
                 mentions_only=informational,
+                mentions_exhausted=targets is None,
             )
         if not self._relay_allowed(event):
             return fallback
@@ -3073,14 +3111,36 @@ class FactoryNotifications:
         ]
         return {session.id: session for session in sessions if session is not None}
 
-    def _mention_window(self, event: TicketEvent) -> deque[tuple[str, float]]:
+    def _expire_mentions(self, now: float) -> None:
+        # Latest admission orders the windows, so the first live one ends the sweep.
+        while self._mention_relays:
+            oldest = next(iter(self._mention_relays.values()))
+            if now - oldest[-1] < RELAY_WINDOW_SECONDS:
+                break
+            self._mention_relays.popitem(last=False)
+
+    def _mention_allowed(self, event: TicketEvent, limit: int) -> bool:
         now = self._clock()
-        turns = self._mention_relays.setdefault(
-            (event.workspace_id, event.project_id, event.ticket_id), deque()
-        )
-        while turns and now - turns[0][1] >= RELAY_WINDOW_SECONDS:
+        self._expire_mentions(now)
+        key = (event.workspace_id, event.project_id, event.ticket_id)
+        turns = self._mention_relays.get(key)
+        if turns is None:
+            return len(self._mention_relays) < MENTION_TICKETS_MAX
+        while turns and now - turns[0] >= RELAY_WINDOW_SECONDS:
             turns.popleft()
-        return turns
+        if not turns:
+            del self._mention_relays[key]
+        return len(turns) < limit
+
+    def _record_mention(self, event: TicketEvent) -> None:
+        key = (event.workspace_id, event.project_id, event.ticket_id)
+        turns = self._mention_relays.get(key)
+        if turns is None:
+            if len(self._mention_relays) >= MENTION_TICKETS_MAX:
+                return
+            turns = self._mention_relays[key] = deque()
+        turns.append(self._clock())
+        self._mention_relays.move_to_end(key)
 
     def _relay_allowed(self, event: TicketEvent) -> bool:
         now = self._clock()

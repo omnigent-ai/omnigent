@@ -2513,7 +2513,7 @@ class SqlAlchemyProjectTicketStore:
         event: TicketEvent,
         candidate: dict[str, Any] | None,
         *,
-        mention_ids: Sequence[str] = (),
+        mention_ids: Sequence[str] | None = None,
     ) -> TicketEvent | None:
         """Freeze the next tier, or reuse the tier another owner already chose."""
 
@@ -2768,7 +2768,7 @@ class SqlAlchemyProjectTicketStore:
         change: Callable[[dict[str, Any], Session], dict[str, Any]],
         *,
         accepted_workers: Sequence[str] = (),
-        mention_ids: Sequence[str] = (),
+        mention_ids: Sequence[str] | None = None,
         accepted_mentions: Sequence[str] = (),
     ) -> TicketEvent | None:
         if current_workspace_id() != event.workspace_id:
@@ -2796,7 +2796,7 @@ class SqlAlchemyProjectTicketStore:
                 return None
             metadata = row.payload.get(BATCH_PAYLOAD_KEY, {})
             route = metadata.get("immediate_route", {})
-            if mention_ids:
+            if mention_ids is not None:
                 # Only the winner may send. A stale owner must re-plan against the saved route.
                 if AGENT_MENTIONS_KEY in metadata or route != event.payload.get(
                     BATCH_PAYLOAD_KEY, {}
