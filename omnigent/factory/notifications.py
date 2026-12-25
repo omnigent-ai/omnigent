@@ -369,7 +369,7 @@ class _Plan:
     tiers: Iterable[list[_Delivery] | None] = field(default_factory=list)
     automatic: str | None = None
     relay: bool = False
-    # A listed recipient has no session yet, so the event stays pending after its tier.
+    # A listed recipient still needs a session or capacity after this tier.
     hold: bool = False
     router_id: str | None = None
     mentions: list[_Delivery] = field(default_factory=list)
@@ -483,7 +483,7 @@ class SessionLookupUnavailableError(ConnectionError):
 
 
 class _SessionLookupBudgetError(Exception):
-    """A project used its session-lookup calls for this pass; its events wait for the next."""
+    """The project's session lookups must wait for the next pass to replenish its budget."""
 
 
 _NEEDS_LOOKUP_CALL = "The session lookup can't be called here; retry later"
@@ -1947,7 +1947,28 @@ class FactoryNotifications:
             else {}
         )
         current = route.get("current")
-        if current:
+        if (
+            current
+            and current["relay"]
+            and unfinished
+            and event.kind == "comment"
+            and _agent_authored(event)
+            and "@" in str(event.payload.get("text") or "")
+            and await asyncio.to_thread(
+                lambda: self._mentions_enabled() and not self._relay_allowed(event)
+            )
+        ):
+            # Only the optional turns can proceed while the frozen relay waits for capacity.
+            if AGENT_MENTIONS_KEY in event.payload[BATCH_PAYLOAD_KEY]:
+                return None
+            limited = await asyncio.to_thread(self._plan, project, event, roles)
+            if not isinstance(limited, _Plan) or limited.limited_relay_state is None:
+                return None
+            frozen = {item["session"] for item in current["deliveries"]}
+            mentions = [item for item in limited.mentions if item.session.id not in frozen]
+            plan = _Plan([[]], mentions=mentions, hold=True)
+            current = None
+        elif current:
             # Resume the reservation before resolving its unfinished recipients.
             plan = _Plan(
                 [[]],
@@ -3056,14 +3077,8 @@ class FactoryNotifications:
                 else:
                     try:
                         session = self._role_session(project, roles[target])
-                    except (
-                        SessionLookupUnavailableError,
-                        _SessionLookupBudgetError,
-                        SQLAlchemyError,
-                        EnvelopeDecodeError,
-                        EnvelopeCipherUnavailableError,
-                    ):
-                        # An unreadable specialist must not defer the primary review.
+                    except EnvelopeDecodeError:
+                        # A retry cannot repair permanent damage to a specialist's session.
                         if informational:
                             raise
                         exhausted = True

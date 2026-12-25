@@ -2852,23 +2852,30 @@ async def test_worker_mentions_in_review(
         ]
 
 
+@pytest.mark.parametrize("failure", ["decode", "driver", "cipher-unavailable"])
 @pytest.mark.usefixtures("enable_agent_mentions")
 @pytest.mark.asyncio
-async def test_unreadable_specialist_cannot_hold_review(board: _Board) -> None:
-    """A failed optional session read must not block other recipients of a new head."""
+async def test_unreadable_specialist_cannot_hold_review(board: _Board, failure: str) -> None:
+    """Permanent damage isolates one recipient while a transient read retries the whole ask."""
     project, ticket, author, reviewer = _legacy_review(board)
     qa = board.role(project, "QA").active_session_id
-    design = board.role(project, "Design").active_session_id
-    assert qa and design
+    assert qa
+    design = board.role(project, "Design").active_session_id if failure == "decode" else None
     await board.worker.run_pass()
     board.sent.turns.clear()
-    board.comment(project, ticket, "@QA @Design pushed 4f9c2ab.", by=author)
+    board.sent.attempts.clear()
+    targets = "@QA @Design" if failure == "decode" else "@QA"
+    board.comment(project, ticket, f"{targets} pushed 4f9c2ab.", by=author)
 
     def fail_qa_read(_connection, _cursor, statement, _parameters, context, _many):
         if "FROM conversations" in statement and any(
             values.get("conversation_id") in (qa, bytes.fromhex(qa))
             for values in context.compiled_parameters or []
         ):
+            if failure == "decode":
+                raise envelope.EnvelopeDecodeError("damaged specialist session")
+            if failure == "cipher-unavailable":
+                raise envelope.EnvelopeCipherUnavailableError("decryption unavailable")
             raise OperationalError("SELECT", {}, Exception("specialist read failed"))
 
     engine = get_or_create_engine(board.db_uri)
@@ -2877,8 +2884,27 @@ async def test_unreadable_specialist_cannot_hold_review(board: _Board) -> None:
         await board.worker.run_pass()
     finally:
         sa.event.remove(engine, "after_cursor_execute", fail_qa_read)
+    key = (0, project.id, ticket)
+    if failure == "decode":
+        assert design and board.sent.to() == [reviewer, design]
+    else:
+        store = board.factory.tickets
+        [event] = [e for e in store.list_events(project.id, ticket).items if e.kind == "comment"]
+        assert event.notification_state == NOTIFICATION_PENDING
+        assert ticket_store.BATCH_PAYLOAD_KEY not in event.payload
+        assert board.sent.attempts == []
+        assert not board.worker._relays.get(key) and not board.worker._mention_relays.get(key)
+        board.worker._pass_roles.clear()
+        with recorded_statements(board.db_uri, own_work_only=True) as statements:
+            result = await board.worker._event(project, event)
+        assert result and store.set_notification_state(*result)
+        if board.db_uri.startswith("sqlite"):
+            assert sum(sql.startswith("SELECT") for sql in statements) == 10
+            assert sum(sql.startswith("UPDATE") for sql in statements) == 2
+        await board.worker.run_pass()
+        assert board.sent.attempts == board.sent.to() == [reviewer, qa]
     assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
-    assert board.sent.to() == [reviewer, design]
+    assert len(board.worker._relays[key]) == len(board.worker._mention_relays[key]) == 1
 
 
 @pytest.mark.parametrize(
@@ -3321,6 +3347,55 @@ async def test_agent_mentions_disabled_resume_full_window(
     assert len(board.worker._relays[(0, project.id, ticket)]) == 4
     first = board.factory.tickets.first_event(project.id, ticket, "comment")
     assert first and board.worker._relay_allowed(first)
+
+
+@pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "disabled"])
+@pytest.mark.asyncio
+async def test_reserved_review_with_late_specialist_in_full_window(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    """A newly live specialist can take a turn while a frozen review waits for capacity."""
+    monkeypatch.setattr(notifications, "RELAY_LIMIT", 1)
+    project, ticket, author, reviewer = _legacy_review(board)
+    specialist = board.role(project, "QA", running=False)
+    now = time.time()
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        clock=lambda: now,
+        batch_writes_enabled=lambda: True,
+        agent_role_mentions_enabled=lambda: enabled,
+    )
+    await worker.run_pass()
+    board.sent.turns.clear()
+    board.sent.deferred.add(reviewer)
+    # The first reservation takes the last slot when delivery resumes.
+    board.comment(project, ticket, "Pushed 4f9c2aa.", by=author)
+    board.comment(project, ticket, "@QA pushed 4f9c2ab.", by=author)
+    await worker.run_pass()
+    store = board.factory.tickets
+    _, held = [e for e in store.list_events(project.id, ticket).items if e.kind == "comment"]
+    assert held.notification_state == NOTIFICATION_PENDING
+    route = held.payload[ticket_store.BATCH_PAYLOAD_KEY]["immediate_route"]
+    assert route["current"]["deliveries"][0]["session"] == reviewer
+    board.sent.deferred.clear()
+    board.sent.attempts.clear()
+    key = (0, project.id, ticket)
+    qa = board.session(project, specialist)
+    await worker.run_pass()
+    await worker.run_pass()
+    if enabled:
+        assert board.sent.attempts == board.sent.to() == [reviewer, qa]
+        assert len(worker._relays[key]) == len(worker._mention_relays[key]) == 1
+        saved = store.notification_event(held)
+        assert saved and saved.notification_state == NOTIFICATION_PENDING
+        assert saved.payload[ticket_store.BATCH_PAYLOAD_KEY]["immediate_route"] == route
+        now += notifications.RELAY_WINDOW_SECONDS
+        await worker.run_pass()
+        assert board.sent.attempts == board.sent.to() == [reviewer, qa, reviewer]
+    else:
+        assert board.sent.attempts == board.sent.to() == [reviewer, reviewer]
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED] * 2
 
 
 @pytest.mark.asyncio
