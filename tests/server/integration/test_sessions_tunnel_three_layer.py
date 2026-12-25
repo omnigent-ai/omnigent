@@ -1685,6 +1685,42 @@ async def test_runner_disconnect_grace_defers_failed_marking(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_isolated_session_status_cache")
+async def test_runner_owned_turn_status_leaves_a_dropped_turn_running(
+    tunnel_three_layer_stack: _TunnelStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With runner-owned turn status on, a drop past the grace does not fail the turn."""
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes import sessions as sessions_module
+
+    ap_client = tunnel_three_layer_stack.ap_client
+    ap_app = tunnel_three_layer_stack.ap_app
+    grace = 0.1
+    monkeypatch.setattr("omnigent.server.routes.sessions.RUNNER_DISCONNECT_GRACE_S", grace)
+    monkeypatch.setattr("omnigent.server.app.runner_owned_turn_status_enabled", lambda: True)
+    _stub_connect_hook_for_pumpless_ws(ap_app, monkeypatch)
+    create_resp = await ap_client.post(
+        "/v1/sessions",
+        data={"metadata": json.dumps({})},
+        files={"bundle": ("agent.tar.gz", _build_harness_agent_bundle(), "application/gzip")},
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    session_id = create_resp.json()["session_id"]
+    runner_id = "runner-owned-status"
+    get_conversation_store().replace_runner_id(session_id, runner_id)
+    communicator = await _connect_runner_tunnel(ap_app, runner_id)
+    await _send_hello_and_wait(communicator, ap_app, runner_id, harnesses=[_TEST_HARNESS_NAME])
+    sessions_module._session_status_cache[session_id] = "running"
+
+    await communicator.send_input({"type": "websocket.disconnect", "code": 1000})
+    await communicator.wait(timeout=budget(2.0))
+    await asyncio.sleep(grace * 5)
+
+    assert sessions_module._session_status_cache.get(session_id) == "running"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_isolated_session_status_cache")
 @pytest.mark.parametrize("reconnect_during_lookup", [True, False])
 async def test_runner_disconnect_rechecks_tunnel_after_session_lookup(
     tunnel_three_layer_stack: _TunnelStack,

@@ -125,6 +125,7 @@ class Feature(StrEnum):
     IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
     IMPORT_SKIP_KNOWN = "import_skip_known"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
+    RUNNER_OWNED_TURN_STATUS = "runner_owned_turn_status"
     BOUNDED_STORE_READS = "bounded_store_reads"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
 
@@ -936,6 +937,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
+        feature=Feature.RUNNER_OWNED_TURN_STATUS,
+        description=(
+            "A dropped runner connection leaves its turn unreachable instead of failing it; "
+            "only the runner, its host or the user can fail a turn"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
         feature=Feature.BOUNDED_STORE_READS,
         description=(
             "Use bounded, index-ordered SQL statements for conversation-store reads so each "
@@ -1151,6 +1162,11 @@ def import_skip_known_enabled() -> bool:
     the host skip the ones the store still has. Read before any probe, so off costs no reads.
     """
     return _serving_feature_enabled(Feature.IMPORT_SKIP_KNOWN)
+
+
+def runner_owned_turn_status_enabled() -> bool:
+    """Whether a dropped runner connection leaves its turn unreachable instead of failing it."""
+    return _serving_feature_enabled(Feature.RUNNER_OWNED_TURN_STATUS)
 
 
 def bounded_store_reads_enabled() -> bool:

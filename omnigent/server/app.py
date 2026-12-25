@@ -146,6 +146,7 @@ from omnigent.server.feature_flags import (
     factory_ticket_activity_forward_enabled,
     harness_install_enabled,
     resolve_feature_flags,
+    runner_owned_turn_status_enabled,
     serve_feature_flags,
 )
 from omnigent.server.fork_environment_instructions import ForkEnvironmentInstructionsProvider
@@ -6538,6 +6539,18 @@ def create_app(
                             "Send the message again to retry."
                         ),
                     )
+        if (
+            not idle_shutdown
+            and relaunch_host_id is None
+            and hold != "host_back_without_runner"
+            and runner_owned_turn_status_enabled()
+        ):
+            _logger.info(
+                "Runner %s disconnected; leaving %d bound session(s) unreachable",
+                runner_id,
+                len(affected),
+            )
+            return
         if idle_shutdown:
             # The sweep's stop path settles these to idle instead of failing them.
             _note_runner_idle_shutdown(runner_id, affected)
@@ -6759,6 +6772,8 @@ def create_app(
         """Whether host recovery owns the lost relay's outcome."""
         from omnigent.server.routes._sessions.orchestration import _host_recovery_owns_turn
 
+        if runner_owned_turn_status_enabled() and tunnel_registry.get(runner_id) is None:
+            return True
         task = _disconnect_grace_tasks.get(runner_id)
         if (task is None or task.done()) and host_session_recoverer is None:
             return False

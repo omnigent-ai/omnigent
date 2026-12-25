@@ -201,7 +201,7 @@ from omnigent.server.bundles import (
 from omnigent.server.child_questions import child_questions_turn_flag
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
-from omnigent.server.feature_flags import Feature
+from omnigent.server.feature_flags import Feature, runner_owned_turn_status_enabled
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.launch_resolver import (
     _derive_terminal_launch_args_from_spec,
@@ -11657,6 +11657,8 @@ async def _settle_orphaned_running_rows(
     :param may_settle: Whether the caller may settle a row, e.g. owners only.
     """
     if liveness_lookup is None:
+        return
+    if runner_owned_turn_status_enabled():
         return
     suspects = [
         conv
