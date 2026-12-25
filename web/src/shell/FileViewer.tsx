@@ -16,6 +16,11 @@ import {
   type ProjectFileDraft,
 } from "@/projectHome/projectFileDrafts";
 import { anchorStartIn } from "./commentAnchoring";
+import {
+  type CommentSelectionRequest,
+  FINISH_COMMENT_FIRST,
+  useCommentSelectionRequest,
+} from "./commentSelectionHandoff";
 // Right-panel file viewer with Shiki syntax highlighting and a comments side panel.
 //
 // Layout:
@@ -137,6 +142,7 @@ import {
   useDeleteComment,
   useUpdateComment,
 } from "@/hooks/useComments";
+import { useAddressableComments } from "@/hooks/useAddressableComments";
 import { CommentSenderProvider, useOptionalCommentSender } from "@/hooks/CommentSenderContext";
 import { markCommentsSeen } from "@/hooks/useSeenComments";
 import { useChatStore } from "@/store/chatStore";
@@ -423,6 +429,8 @@ interface FileViewerProps {
   syncUrl?: boolean;
   /** A comment whose thread opens with the file, as a `?comment=` link asks for. */
   linkedCommentId?: string;
+  /** A selection handed from another view, to start a comment on once the file loads. */
+  commentSelection?: CommentSelectionRequest;
   agentId?: string | null;
   position?: FilePosition;
   open: boolean;
@@ -493,6 +501,18 @@ interface FileViewerProps {
   sort?: ChangedSort;
 }
 
+/** The selection, tied to the open comment whose range it matches exactly, if any. */
+function withMatchingComment(
+  selection: ActiveSelection,
+  comments: readonly Comment[],
+): ActiveSelection {
+  if (selection.comment_id != null) return selection;
+  const comment = comments.find(
+    (c) => c.start_index === selection.start_index && c.end_index === selection.end_index,
+  );
+  return comment ? { ...selection, comment_id: comment.id } : selection;
+}
+
 /** The preview can't show comment anchors, so a linked or picked comment opens Source. */
 function previewHidesComments(path: string): boolean {
   return isDataTablePath(path) || isVegaLitePath(path);
@@ -540,6 +560,7 @@ function FileViewerBody({
   projectFallback,
   syncUrl = true,
   linkedCommentId,
+  commentSelection,
   position,
   open,
   mediaActive = true,
@@ -591,8 +612,9 @@ function FileViewerBody({
   // param writes to re-run the initialization logic.
   const initialDiffRef = useRef(syncUrl && searchParams.get("diff") === "1");
   const linkedFileRef = useRef(initialDiffRef.current ? { conversationId, path } : null);
+  // A stale ?comment= in the address bar doesn't take over a selection handed here.
   const initialCommentIdRef = useRef(
-    linkedCommentId ?? (syncUrl ? searchParams.get("comment") : null),
+    linkedCommentId ?? (syncUrl && !commentSelection ? searchParams.get("comment") : null),
   );
   // Seeded from the parent's persisted state on remount (e.g. returning to a
   // tab); defaults closed on a fresh open. The linked-comment / fresh-open
@@ -663,7 +685,6 @@ function FileViewerBody({
       : null;
   const commentsQuery = useComments(conversationId, path);
   const projectPaging = commentsQuery.projectPaging;
-  const sessionCommentsQuery = useComments(conversationId);
   const addComment = useAddComment(conversationId);
   const updateComment = useUpdateComment(conversationId);
   const deleteComment = useDeleteComment(conversationId);
@@ -1331,20 +1352,12 @@ function FileViewerBody({
       : null;
   }, [viewedSelection, viewerSelection, openComments, addressedComments]);
   const persistDraft = (body: string) => saveDraft({ body, selection: activeSelection });
-  // Address All sends Files drafts across paths; this file's own query supplies its drafts.
-  // Until both lists load, a send would silently skip the unloaded list's drafts.
-  const { ids: addressableCommentIds, fileCount: addressableFileCount } = useMemo(() => {
-    if (!commentsQuery.data || !sessionCommentsQuery.data) return { ids: [], fileCount: 0 };
-    const ids = new Set(openComments.map((c) => c.id));
-    const paths = new Set(openComments.length > 0 ? [path] : []);
-    for (const c of sessionCommentsQuery.data) {
-      if (isFileComment(c) && c.status === "draft" && c.path !== path) {
-        ids.add(c.id);
-        paths.add(c.path);
-      }
-    }
-    return { ids: [...ids], fileCount: paths.size };
-  }, [openComments, commentsQuery.data, sessionCommentsQuery.data, path]);
+  const { ids: addressableCommentIds, fileCount: addressableFileCount } = useAddressableComments(
+    conversationId,
+    path,
+    openComments,
+    commentsQuery.data !== undefined,
+  );
 
   // Local state triggers rendering; the WeakSet preserves dismissal across remounts.
   const [dismissedPosition, setDismissedPosition] = useState<FilePosition>();
@@ -1362,13 +1375,7 @@ function FileViewerBody({
     (selection: ActiveSelection | null, explicitSelection = false) => {
       // Comment navigation supersedes a citation, including clicks outside the editor.
       if (selection && filePosition) stopFilePosition(filePosition);
-      let nextSelection = selection;
-      if (selection && selection.comment_id == null) {
-        const comment = openComments.find(
-          (c) => c.start_index === selection.start_index && c.end_index === selection.end_index,
-        );
-        if (comment) nextSelection = { ...selection, comment_id: comment.id };
-      }
+      let nextSelection = selection && withMatchingComment(selection, openComments);
       if (project) setViewedSelection(nextSelection?.comment_id ? nextSelection : null);
       // Reading another comment must not move an unsent draft's anchor.
       if (
@@ -1632,6 +1639,25 @@ function FileViewerBody({
   );
   // A comment link shows the file its thread is on, this visit only; the saved preference stays.
   const [commentLinkFileView, setCommentLinkFileView] = useState(linkedCommentId !== undefined);
+  // Bypasses handleSetActiveSelection, which would stop the handoff's cited lines from showing.
+  useCommentSelectionRequest(
+    commentSelection,
+    path,
+    fileQuery.data && !fileQuery.isFetching && !commentsQuery.isPending && !isEditorDirty
+      ? fileContent
+      : null,
+    (selection) => {
+      commentsInitializedRef.current = true;
+      setCommentsOpen(true);
+      // Keep an unsent comment, and the view: a new selection would clear its text.
+      if (pendingBodyRef.current.trim()) {
+        toast.error(FINISH_COMMENT_FIRST);
+        return;
+      }
+      setCommentLinkFileView(true);
+      setActiveSelection(withMatchingComment(selection, openComments));
+    },
+  );
   const effectiveDiffActive = (diffActive && !commentLinkFileView) || isDeletedFile;
   const requestedDiff =
     open && isActiveViewport && effectiveDiffActive && !isImage && !isPdf && !isVideo && !isModel;

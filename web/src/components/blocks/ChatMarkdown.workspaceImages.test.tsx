@@ -568,8 +568,14 @@ describe("assistant workspace markdown images", () => {
   });
 
   it("waits for the workspace root and never fetches without a session", async () => {
+    // Only chat file links fall back to the bound workspace until the environment answers.
+    const coldViewer = {
+      ...VIEWER,
+      workspaceRoot: null,
+      pendingWorkspaceRoot: "/workspace/project",
+    };
     const result = renderMarkdown("![Screenshot](/workspace/project/shot.png)", {
-      viewer: { ...VIEWER, workspaceRoot: null },
+      viewer: coldViewer,
     });
     expect(await screen.findByText("shot.png")).toBeVisible();
     expect(fetchMock).not.toHaveBeenCalled();

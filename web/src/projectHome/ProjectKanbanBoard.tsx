@@ -52,6 +52,7 @@ import {
   useMoveToProject,
   useProjectSessions,
   useProjects,
+  useProjectNameResolution,
   type Conversation,
 } from "@/hooks/useConversations";
 import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
@@ -198,7 +199,7 @@ export function ProjectKanbanBoard({
   const viewerId = useViewerId();
   const isMobile = useIsMobileViewport();
   const { data: projects } = useProjects();
-  const projectId = projects?.find((project) => project.name === projectName)?.id ?? null;
+  const projectId = useProjectNameResolution(projectName, projects)?.id ?? null;
   const query = useProjectSessions(projectName, true);
   const loaded = useOptionalLoadedConversations();
   // Read marks, drafts and project mutes live outside the query cache; re-render when they change.
@@ -333,7 +334,7 @@ export function ProjectKanbanBoard({
   );
 }
 
-/** Phones show one lane at a time, picked from underline tabs; opens on the first lane with cards. */
+/** Phones show one lane at a time, picked from highlighted tabs; opens on the first lane with cards. */
 export function KanbanLaneTabs({
   cardCounts,
   renderLane,

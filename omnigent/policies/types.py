@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 from omnigent.spec.types import Phase, PolicyAction, StateUpdate
 
 if TYPE_CHECKING:
+    from omnigent.entities import ScheduledTask
     from omnigent.llms.client import Client
     from omnigent.llms.types import Response, ResponseStreamEvent
 
@@ -78,6 +79,22 @@ _log = logging.getLogger(__name__)
 # (``omnigent.runner.app`` and ``omnigent.runtime.harnesses._scaffold``)
 # can't drift if the set of fail-closed phases changes.
 FAIL_CLOSED_PHASES: tuple[str, ...] = ("PHASE_TOOL_CALL", "PHASE_REQUEST")
+
+
+def fails_closed(
+    phase: str, data: Mapping[str, object], fail_closed_phases: tuple[str, ...]
+) -> bool:
+    """Whether a missing or failed verdict for this evaluation denies.
+
+    A result check that names its tool (``request_data``) gates what is
+    surfaced, so it fails closed on every path that defaults a verdict.
+    Callers pass their module's ``FAIL_CLOSED_PHASES`` so a module-level
+    override still applies.
+    """
+    return phase in fail_closed_phases or (
+        phase == "PHASE_TOOL_RESULT" and isinstance(data.get("request_data"), dict)
+    )
+
 
 # Cumulative usage the policy engine reports before a session's first LLM call.
 INITIAL_USAGE: Mapping[str, float] = {
@@ -225,6 +242,9 @@ class EvaluationContext:
         policies should skip only explicit ``False`` to preserve those
         callers. The relay skips empty and whitespace-only segments.
         Surfaced as ``event["context"]["turn_final"]``.
+    :param path_pass: ``True`` when the engine evaluates one path of a call that
+        names several; the call itself is then evaluated once more with
+        ``False``. Surfaced as ``event["context"]["path_pass"]``.
     """
 
     phase: Phase
@@ -243,6 +263,13 @@ class EvaluationContext:
     conversation_id: str | None = None
     conversation_title: str | None = None
     turn_final: bool | None = None
+    # True while the engine checks one path of a multi-path call (see the engine).
+    path_pass: bool = False
+    # Only the MCP proxy can require a fresh check of the target at dispatch.
+    guarded_task_change: bool = False
+    claude_sdk_preapproved: bool = False
+    # Server-owned snapshot for this evaluation; never forwarded to policy events.
+    automation_task: ScheduledTask | None = None
 
 
 @dataclass(frozen=True)
