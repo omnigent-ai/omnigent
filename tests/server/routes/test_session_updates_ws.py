@@ -24,6 +24,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+import sqlalchemy as sa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocket, WebSocketDisconnect
@@ -31,8 +32,16 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 import omnigent.db.utils as db_utils
 import omnigent.server.routes.sessions as sessions_routes
 import omnigent.server.session_pull_requests as server_prs
+from omnigent.db.db_models import SqlUser, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
-from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
+from omnigent.server.auth import (
+    LEVEL_COMMENT,
+    LEVEL_EDIT,
+    LEVEL_OWNER,
+    LEVEL_READ,
+    UnifiedAuthProvider,
+)
+from omnigent.server.client_capabilities import ClientCapabilitiesMiddleware
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.routes._sessions.helpers import _publish_status
 from omnigent.server.routes.sessions import SessionLiveness, create_sessions_router
@@ -1349,6 +1358,40 @@ def test_daily_cost_attributed_via_root_for_sub_agent_without_owner_grant(
     assert conversation_store.get_daily_cost(ALICE, today) == pytest.approx(0.75)
 
 
+def test_daily_cost_of_an_ownerless_session_charges_its_editor_not_its_commenter(
+    app: FastAPI, stores, db_uri: str
+) -> None:
+    """With comment sharing on, a session whose owner account is deleted
+    charges its editor. A comment grant is stored as 5, above edit's 2, so the
+    owner fallback must rank it below edit."""
+    conversation_store, _agent_store, _permission_store = stores
+    today = datetime.now(UTC).strftime("%Y-%m-%d")
+    app.state.comment_sharing = lambda: True
+    session_id = _seed_session(stores, owner=ALICE, title="shared session")
+    with TestClient(app, headers={"X-Forwarded-Email": ALICE}) as owner:
+        for user_id, level in (("carol@example.com", LEVEL_COMMENT), (BOB, LEVEL_EDIT)):
+            resp = owner.put(
+                f"/v1/sessions/{session_id}/permissions",
+                json={"user_id": user_id, "level": level},
+            )
+            assert resp.status_code == 200, resp.text
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlUser)
+            .where(SqlUser.workspace_id == current_workspace_id(), SqlUser.id == ALICE)
+            .values(deleted_at=1)
+        )
+
+    resp = TestClient(app).post(
+        f"/v1/sessions/{session_id}/events",
+        json={"type": "external_session_usage", "data": {"cumulative_cost_usd": 0.75}},
+    )
+    assert resp.status_code == 202, resp.text
+
+    assert conversation_store.get_daily_cost(BOB, today) == pytest.approx(0.75)
+    assert conversation_store.get_daily_cost("carol@example.com", today) == 0.0
+
+
 def test_projects_changed_event_forwards_to_client(
     app: FastAPI, stores, fast_rescan: None
 ) -> None:
@@ -1426,3 +1469,36 @@ def test_updates_disconnect_does_not_close_a_socket_the_client_left(
             socket.send_json({"type": "watch", "session_ids": []})
             assert socket.receive_json()["type"] == "snapshot"
     close.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "url, expected",
+    [
+        ("/v1/sessions/updates?omnigent_permission_levels=comment", LEVEL_COMMENT),
+        ("/v1/sessions/updates", LEVEL_READ),
+    ],
+)
+def test_frames_report_comment_level_only_when_advertised(
+    app: FastAPI, stores, fast_rescan: None, url: str, expected: int
+) -> None:
+    """Browsers can't set WebSocket headers, so the capability rides the query
+    string; without it a commenter's row must read as read, not edit/owner.
+    Later ``changed`` frames come from the rescan loop, so they must see the
+    capability captured at connect time too."""
+    app.add_middleware(ClientCapabilitiesMiddleware)
+    session_id = _seed_session(stores, owner=ALICE, title="shared")
+    conversation_store, permission_store = stores[0], stores[2]
+    permission_store.ensure_user("carol@example.com")
+    permission_store.grant("carol@example.com", session_id, LEVEL_COMMENT)
+    with TestClient(app).websocket_connect(
+        url, headers={"X-Forwarded-Email": "carol@example.com"}
+    ) as ws:
+        ws.send_text(json.dumps({"type": "watch", "session_ids": [session_id]}))
+        snapshot = _recv_until(ws, {"snapshot"})
+        (item,) = snapshot["items"]  # type: ignore[misc]
+        assert item["permission_level"] == expected
+        conversation_store.update_conversation(session_id, title="renamed")
+        changed = _recv_until(ws, {"changed"})
+        (item,) = changed["items"]  # type: ignore[misc]
+        assert item["title"] == "renamed"
+        assert item["permission_level"] == expected

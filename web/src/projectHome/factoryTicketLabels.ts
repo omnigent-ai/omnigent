@@ -25,7 +25,7 @@ export function apiRoleId(identityId: string): string {
 
 /** The ticket's assignee label, or null when it has none. */
 export function ticketAssignee(labels: readonly TicketLabel[]): TicketLabel | null {
-  return labels.find((label) => label.key === ASSIGNEE_LABEL && label.value.trim()) ?? null;
+  return labels.find((label) => label.key === ASSIGNEE_LABEL && label.value?.trim()) ?? null;
 }
 
 /** Whether *role* is the one an assignee label names, by id or by its shown name. */
