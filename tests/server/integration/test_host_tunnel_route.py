@@ -18,11 +18,12 @@ import pytest
 from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI, HTTPException
 from sqlalchemy import select, update
+from sqlalchemy.exc import DataError, OperationalError
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlHost
 from omnigent.db.utils import get_or_create_engine, now_epoch
-from omnigent.errors import WrongReplicaError
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.host.frames import (
     CAP_MCP_TOOLS,
     CAP_SKILL_CONTENT,
@@ -64,7 +65,7 @@ from omnigent.server.routes._host_launch import host_absent_error
 from omnigent.server.routes.host_tunnel import create_host_tunnel_router
 from omnigent.server.routes.mcp_tools import create_mcp_tools_router
 from omnigent.server.routes.skill_content import create_skill_content_router
-from omnigent.stores.host_store import HostStore, host_is_live
+from omnigent.stores.host_store import HostStore, _HostOwnershipError, host_is_live
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
 from tests.server.helpers import FakeSandboxLauncher, wait_for_tunnel_registration
@@ -1525,15 +1526,37 @@ async def test_host_tunnel_upserts_db_on_connect(
     assert host.status == "online"
 
 
+@pytest.mark.parametrize(
+    ("failure", "retryable"),
+    [
+        pytest.param(RuntimeError("database unavailable"), True, id="runtime-error"),
+        pytest.param(
+            OperationalError(
+                "SELECT hosts", {}, Exception("connection refused: database is unavailable")
+            ),
+            True,
+            id="database-unavailable",
+        ),
+        pytest.param(
+            DataError(
+                "INSERT INTO hosts", {}, Exception("value too long for type character varying(64)")
+            ),
+            False,
+            id="value-too-long",
+        ),
+    ],
+)
 async def test_host_tunnel_reports_registration_failure(
     host_app: tuple[FastAPI, HostRegistry, HostStore],
     monkeypatch: pytest.MonkeyPatch,
+    failure: Exception,
+    retryable: bool,
 ) -> None:
     """A pre-registration server exception closes with an actionable stage."""
     app, registry, store = host_app
 
     def _fail_upsert(*args: object, **kwargs: object) -> None:
-        raise RuntimeError("database unavailable")
+        raise failure
 
     monkeypatch.setattr(store, "upsert_on_connect", _fail_upsert)
     comm = await _connect_route(app, _TUNNEL_PATH)
@@ -1546,13 +1569,87 @@ async def test_host_tunnel_reports_registration_failure(
     error = decode_host_frame(sent["text"])
     assert error == HostConnectionErrorFrame(
         stage="registration",
-        error="database unavailable",
-        retryable=True,
+        error=str(failure),
+        retryable=retryable,
     )
     close = await comm.receive_output(timeout=budget(1.0))
     assert close["type"] == "websocket.close"
     assert close["code"] == 4005
     assert registry.get(_HOST_ID) is None
+
+
+# Messages mirror what upsert_on_connect and require_active_account raise.
+@pytest.mark.parametrize(
+    ("failure", "retryable"),
+    [
+        pytest.param(
+            _HostOwnershipError(
+                "host_id already owned by a different user",
+                params={},
+                orig=Exception("UNIQUE constraint failed: hosts.host_id"),
+            ),
+            False,
+            id="host-id-owned-by-another-user",
+        ),
+        pytest.param(ValueError("host has been deleted"), False, id="deleted-host"),
+        pytest.param(
+            OmnigentError("account authority has been revoked", code=ErrorCode.UNAUTHORIZED),
+            True,
+            id="revoked-account",
+        ),
+    ],
+)
+async def test_registration_failure_retryability_follows_the_error(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception,
+    retryable: bool,
+) -> None:
+    """A registration failure is retryable only when reconnecting can recover it."""
+    app, registry, store = host_app
+
+    def _fail_upsert(*args: object, **kwargs: object) -> None:
+        raise failure
+
+    monkeypatch.setattr(store, "upsert_on_connect", _fail_upsert)
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await comm.send_input({"type": "websocket.receive", "text": _make_hello()})
+
+    sent = await comm.receive_output(timeout=budget(1.0))
+    assert decode_host_frame(sent["text"]) == HostConnectionErrorFrame(
+        stage="registration", error=str(failure), retryable=retryable
+    )
+    close = await comm.receive_output(timeout=budget(1.0))
+    assert close["type"] == "websocket.close"
+    assert close["code"] == 4005
+    assert registry.get(_HOST_ID) is None
+
+
+async def test_fault_after_connect_stays_retryable(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once registered, even a normally fatal exception class keeps the backoff."""
+    from omnigent.server.routes import host_tunnel
+
+    app, registry, store = host_app
+
+    async def _crash_receive_loop(*args: object, **kwargs: object) -> None:
+        raise ValueError("receive loop crashed")
+
+    monkeypatch.setattr(host_tunnel, "_receive_loop", _crash_receive_loop)
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await comm.send_input({"type": "websocket.receive", "text": _make_hello()})
+
+    sent = await comm.receive_output(timeout=budget(1.0))
+    assert decode_host_frame(sent["text"]) == HostConnectionErrorFrame(
+        stage="connected", error="receive loop crashed", retryable=True
+    )
+    close = await comm.receive_output(timeout=budget(1.0))
+    assert close["type"] == "websocket.close"
+    assert close["code"] == 4005
+    assert registry.get(_HOST_ID) is None
+    await asyncio.wait_for(_wait_offline(store, _HOST_ID), timeout=budget(2.0))
 
 
 async def test_host_tunnel_rejects_duplicate_name_without_retry(

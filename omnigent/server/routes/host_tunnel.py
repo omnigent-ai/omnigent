@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import anyio
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from sqlalchemy.exc import DataError, IntegrityError
 from starlette.websockets import WebSocketState
 
 from omnigent.db.db_models import InvalidUuidError, uuid_to_bytes
@@ -867,7 +868,7 @@ def create_host_tunnel_router(
                         "host_tunnel", phase="error", stage=stage, **connection_attrs()
                     ),
                 )
-            retryable = not name_conflict and stage in {"registration", "registry", "connected"}
+            retryable = _connection_error_is_retryable(exc, stage)
             close_code = 4009 if name_conflict else 4005
             close_reason = "duplicate host name" if name_conflict else "host connection failed"
             await _send_connection_error(
@@ -925,6 +926,29 @@ def create_host_tunnel_router(
                 )
 
     return router
+
+
+# Stages before registration reject the hello itself, so reconnecting cannot help.
+_RETRYABLE_STAGES = frozenset({"registration", "registry", "connected"})
+# Failures that recur for the same hello on every connect: name/ownership
+# conflicts, store-rejected registrations, and column data the database refuses.
+_DETERMINISTIC_REGISTRATION_ERRORS: tuple[type[Exception], ...] = (
+    IntegrityError,
+    DataError,
+    ValueError,
+)
+
+
+def _connection_error_is_retryable(exc: Exception, stage: str) -> bool:
+    """Whether reconnecting can recover from *exc* failing the tunnel at *stage*."""
+    if stage not in _RETRYABLE_STAGES:
+        return False
+    if stage == "connected":
+        # The server accepted this registration once; a later fault is a disconnect.
+        return True
+    # Other failures are assumed transient. A revoked account is refused again at
+    # the next upgrade, where the host applies its own sign-in retry policy.
+    return not isinstance(exc, _DETERMINISTIC_REGISTRATION_ERRORS)
 
 
 async def _send_connection_error(
